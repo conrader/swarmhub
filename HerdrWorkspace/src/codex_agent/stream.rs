@@ -571,7 +571,9 @@ async fn rpc(connection: &mut Connection, id: u64, method: &str, params: Value) 
 pub(crate) async fn apply_saved_reviewer(history: &crate::history::History, bot: &str) {
     use crate::ApiError;
     let _ = timeout(Duration::from_secs(4), async {
-        let key: String = {
+        // A bot with no Codex session has no reviewer to change. That is no storage error, so none is logged.
+        let key: Option<String> = {
+            use rusqlite::OptionalExtension;
             let db = history.db()?;
             db.query_row(
                 "SELECT j.launch_key FROM journal j JOIN bots b ON b.id=j.parent_bot_id
@@ -579,7 +581,10 @@ pub(crate) async fn apply_saved_reviewer(history: &crate::history::History, bot:
                  AND j.document_read_only=0 AND j.launch_tool_review=0
                  AND json_extract(j.launch_runtime,'$.harness')='Codex' ORDER BY j.id DESC LIMIT 1",
                 [bot], |row| row.get(0),
-            ).map_err(crate::history::StoreError::from)?
+            ).optional().map_err(crate::history::StoreError::from)?
+        };
+        let Some(key) = key else {
+            return Ok(());
         };
         let socket = note_path(history.file(), &key).with_extension("sock");
         let mut connection = connect_with_settings(&socket, true).await.ok_or(ApiError::Conflict("Codex is offline."))?;
