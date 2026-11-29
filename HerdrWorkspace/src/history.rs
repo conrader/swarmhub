@@ -873,6 +873,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-goals.sql"),
         include_str!("migrate-autonomy.sql"),
         include_str!("migrate-bot-goals-budget.sql"),
+        include_str!("migrate-multi-bot-goals.sql"),
     ]
 }
 

@@ -126,6 +126,10 @@ pub(crate) struct Goal {
     pub spent_usd: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
+    #[serde(skip_serializing_if = "is_not_required_approval")]
+    pub plan_approval: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subtasks: Vec<super::subtasks::Subtask>,
     pub detail: String,
     pub best: Option<Measurement>,
     pub created_ms: i64,
@@ -148,6 +152,10 @@ fn is_zero_spend(value: &f64) -> bool {
     *value <= 0.0
 }
 
+fn is_not_required_approval(value: &str) -> bool {
+    value == "not_required" || value.is_empty()
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StartOptions {
     pub step_limit: Option<i64>,
@@ -156,7 +164,7 @@ pub(crate) struct StartOptions {
     pub attachments: Vec<String>,
 }
 
-const GOAL: &str = "id,bot,objective,state,pause,iteration,step_limit,detail,best,created_ms,updated_ms,attempt,outbox,tries,stalls,seen,budget_usd,per_goal_budget,spent_usd,baseline_spend_usd,attachments";
+const GOAL: &str = "id,bot,objective,state,pause,iteration,step_limit,detail,best,created_ms,updated_ms,attempt,outbox,tries,stalls,seen,budget_usd,per_goal_budget,spent_usd,baseline_spend_usd,attachments,plan_approval";
 
 fn read_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
     let best: Option<String> = row.get(8)?;
@@ -185,6 +193,8 @@ fn read_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
         spent_usd: row.get(18)?,
         baseline_spend_usd: row.get(19)?,
         attachments: serde_json::from_str(&attachments).unwrap_or_default(),
+        plan_approval: row.get(21)?,
+        subtasks: Vec::new(),
     })
 }
 
@@ -219,21 +229,32 @@ fn one(db: &rusqlite::Connection, id: i64) -> rusqlite::Result<Option<Goal>> {
 
 /// The bot's newest goal, also one that has ended.
 pub(crate) fn latest(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Option<Goal>> {
-    db.query_row(
-        &format!("SELECT {GOAL} FROM bot_goals WHERE bot=?1 ORDER BY id DESC LIMIT 1"),
-        [bot],
-        read_goal,
-    )
-    .optional()
+    let Some(mut goal) = db
+        .query_row(
+            &format!("SELECT {GOAL} FROM bot_goals WHERE bot=?1 ORDER BY id DESC LIMIT 1"),
+            [bot],
+            read_goal,
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    goal.subtasks = super::subtasks::for_goal(db, goal.id)?;
+    Ok(Some(goal))
 }
 
 /// Every bot's newest goal, for the app's feed.
 pub(crate) fn latest_all(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Goal>> {
-    db.prepare_cached(&format!(
-        "SELECT {GOAL} FROM bot_goals WHERE id IN (SELECT max(id) FROM bot_goals GROUP BY bot) ORDER BY id"
-    ))?
-    .query_map([], read_goal)?
-    .collect()
+    let mut goals: Vec<Goal> = db
+        .prepare_cached(&format!(
+            "SELECT {GOAL} FROM bot_goals WHERE id IN (SELECT max(id) FROM bot_goals GROUP BY bot) ORDER BY id"
+        ))?
+        .query_map([], read_goal)?
+        .collect::<Result<_, _>>()?;
+    for goal in &mut goals {
+        goal.subtasks = super::subtasks::for_goal(db, goal.id)?;
+    }
+    Ok(goals)
 }
 
 fn active(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Option<Goal>> {
@@ -441,7 +462,8 @@ impl Goal {
              {{\"iteration\":\"{token}\",\"outcome\":\"...\",\"evidence\":\"...\"}}\n\
              Keep the person's objective, named target and constraints in scope. Take the largest useful authorized action now. A helper is optional unless the person requires delegation. If a method fails, do independent work yourself. An approval applies only to its stated action. Never retry or substitute a denied action.\n\
              Check the current state first. If the objective is already met, report complete with evidence even if another actor achieved it. For a numeric target measure the same resource before and after in the same unit. Include measurement in the final JSON: {{\"unit\":\"GB\",\"direction\":\"increase\",\"target\":20,\"before\":2,\"after\":3}}. Use the actual unit and target; direction is increase or decrease. Report no_progress for unchanged results. Requests, handoffs and repeated status checks alone are not progress.\n\
-             If only a method is blocked and a different authorized action is available, include alternateAction naming that concrete action. If the objective itself needs a decision, report blocked and ask once.",
+             If only a method is blocked and a different authorized action is available, include alternateAction naming that concrete action. If the objective itself needs a decision, report blocked and ask once.\n\
+             For multi-bot teamwork on this goal, delegate parallel specialist sub-tasks with MCP `goal_delegate` (use `mutating: true` for changes requiring check evidence + cross-provider review) and share findings via `goal_fact_add` / `goal_context_read`.",
             self.iteration, self.objective
         );
         if self.iteration == 1 && !self.attachments.is_empty() {
@@ -599,6 +621,11 @@ fn drop_pending(ctx: &Ctx<'_>, goal: i64) -> rusqlite::Result<()> {
     ctx.db.execute(
         "UPDATE bot_outbox SET state='dropped',outcome='stopped' WHERE goal=?1 AND state='pending'",
         [goal],
+    )?;
+    ctx.db.execute(
+        "UPDATE bot_goal_subtasks SET state='cancelled',updated_ms=?2
+         WHERE goal_id=?1 AND state IN ('pending','awaiting_approval','dispatched','reported','checked','in_review','changes_requested')",
+        params![goal, ctx.now],
     )?;
     Ok(())
 }

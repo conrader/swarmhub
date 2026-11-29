@@ -103,6 +103,24 @@ pub(crate) enum Ask {
         measurement_json: Option<String>,
         alternate_action: Option<String>,
     },
+    GoalDelegate {
+        request: Box<super::subtasks::DelegateRequest>,
+    },
+    GoalSubtaskReport {
+        request: Box<super::subtasks::SubtaskReportRequest>,
+    },
+    GoalSubtaskReview {
+        request: Box<super::subtasks::SubtaskReviewRequest>,
+    },
+    GoalFactAdd {
+        goal_id: Option<i64>,
+        kind: String,
+        key: Option<String>,
+        content: String,
+    },
+    GoalContextRead {
+        goal_id: Option<i64>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]

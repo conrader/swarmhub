@@ -387,6 +387,104 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 alternate_action,
             }
         }
+        "goal_delegate" => {
+            let assignee = required_str(args, "assignee")?.to_owned();
+            let objective = required_str(args, "objective")?.to_owned();
+            let expected_output = optional_str(args, "expected_output").unwrap_or_default();
+            let depends_on = match args.get("depends_on") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|v| {
+                        v.as_i64()
+                            .filter(|id| *id > 0)
+                            .ok_or_else(|| "Each entry in `depends_on` must be a positive integer.".to_owned())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err("Argument `depends_on` must be an array of positive integers.".into()),
+            };
+            let verification_mode = optional_str(args, "verification_mode");
+            let mutating = args.get("mutating").and_then(Value::as_bool).unwrap_or(false);
+            let reviewer = optional_str(args, "reviewer");
+            cli::Ask::GoalDelegate {
+                request: Box::new(super::subtasks::DelegateRequest {
+                    assignee,
+                    objective,
+                    expected_output,
+                    depends_on,
+                    verification_mode,
+                    mutating,
+                    reviewer,
+                }),
+            }
+        }
+        "goal_subtask_report" => {
+            let subtask_id = required_id(args, "subtask_id")?;
+            let summary = required_str(args, "summary")?.to_owned();
+            let blocked = args.get("blocked").and_then(Value::as_bool).unwrap_or(false);
+            let check_command = optional_str(args, "check_command");
+            let check_exit_code = args
+                .get("check_exit_code")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok());
+            let check_output = optional_str(args, "check_output");
+            let diff_stat = optional_str(args, "diff_stat");
+            let artifact_path = optional_str(args, "artifact_path");
+            let has_evidence = check_command.is_some()
+                || check_exit_code.is_some()
+                || check_output.is_some()
+                || diff_stat.is_some()
+                || artifact_path.is_some();
+            let evidence = has_evidence.then_some(super::subtasks::Evidence {
+                check_command,
+                check_exit_code,
+                check_output,
+                diff_stat,
+                artifact_path,
+            });
+            cli::Ask::GoalSubtaskReport {
+                request: Box::new(super::subtasks::SubtaskReportRequest {
+                    subtask_id,
+                    summary,
+                    blocked,
+                    evidence,
+                }),
+            }
+        }
+        "goal_subtask_review" => {
+            let subtask_id = required_id(args, "subtask_id")?;
+            let verdict = required_str(args, "verdict")?.to_ascii_lowercase();
+            let notes = required_str(args, "notes")?.to_owned();
+            cli::Ask::GoalSubtaskReview {
+                request: Box::new(super::subtasks::SubtaskReviewRequest {
+                    subtask_id,
+                    verdict,
+                    notes,
+                }),
+            }
+        }
+        "goal_fact_add" => {
+            let goal_id = match args.get("goal_id") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(required_id(args, "goal_id")?),
+            };
+            let kind = optional_str(args, "kind").unwrap_or_else(|| "finding".to_owned());
+            let key = optional_str(args, "key");
+            let content = required_str(args, "content")?.to_owned();
+            cli::Ask::GoalFactAdd {
+                goal_id,
+                kind,
+                key,
+                content,
+            }
+        }
+        "goal_context_read" => {
+            let goal_id = match args.get("goal_id") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(required_id(args, "goal_id")?),
+            };
+            cli::Ask::GoalContextRead { goal_id }
+        }
         other => return Err(format!("Unknown SwarmHub tool `{other}`.")),
     };
     Ok(Action::Bot(ask))
@@ -684,6 +782,105 @@ fn tool_definitions() -> Value {
                 "required": ["name"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "goal_delegate",
+            "description": "Delegate a parallel specialist sub-task under your active server-side goal. Independent sub-tasks run in parallel; `depends_on` forms a DAG; `mutating: true` enforces check evidence and cross-provider review.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assignee": { "type": "string", "description": "Registered specialist bot name or ID." },
+                    "objective": { "type": "string", "description": "Concrete sub-task objective." },
+                    "expected_output": { "type": "string", "description": "Expected deliverable or artifact." },
+                    "depends_on": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "Optional list of prerequisite sub-task IDs in this goal."
+                    },
+                    "verification_mode": {
+                        "type": "string",
+                        "enum": ["prose", "command_check", "artifact", "peer_review"],
+                        "description": "How completion is verified."
+                    },
+                    "mutating": {
+                        "type": "boolean",
+                        "description": "If true, requires observed check evidence (exit 0) and cross-provider review before finalization."
+                    },
+                    "reviewer": {
+                        "type": "string",
+                        "description": "Optional pinned reviewer bot name (must run on a distinct AI provider from assignee)."
+                    }
+                },
+                "required": ["assignee", "objective"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_subtask_report",
+            "description": "Report completion (or blocker) of an assigned multi-bot goal sub-task, attaching real check evidence when verification is required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "integer", "description": "Sub-task ID." },
+                    "summary": { "type": "string", "description": "Concise summary of the completed result or blocker." },
+                    "blocked": { "type": "boolean", "description": "Set true if blocked and unable to finish." },
+                    "check_command": { "type": "string", "description": "Verification command that was executed." },
+                    "check_exit_code": { "type": "integer", "description": "Exit code of the verification command (0 required to pass)." },
+                    "check_output": { "type": "string", "description": "Observed output / log tail from the verification command." },
+                    "diff_stat": { "type": "string", "description": "Optional git diff --stat or changed-files summary." },
+                    "artifact_path": { "type": "string", "description": "Optional output file/artifact path." }
+                },
+                "required": ["subtask_id", "summary"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_subtask_review",
+            "description": "Submit a structured cross-provider review verdict for a sub-task assigned to you for review.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "integer", "description": "Sub-task ID under review." },
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["approve", "request_changes", "escalate_to_human"],
+                        "description": "Review decision."
+                    },
+                    "notes": { "type": "string", "description": "Specific review reasoning or required changes." }
+                },
+                "required": ["subtask_id", "verdict", "notes"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_fact_add",
+            "description": "Record a shared finding, decision, constraint, or artifact on the active Goal Scratchpad so all teammates see it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "integer", "description": "Optional goal ID (defaults to your active goal)." },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["finding", "decision", "constraint", "artifact"],
+                        "description": "Type of shared fact (default: 'finding')."
+                    },
+                    "key": { "type": "string", "description": "Optional short label." },
+                    "content": { "type": "string", "description": "Fact content." }
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_context_read",
+            "description": "Read the shared Goal Scratchpad, all parallel sub-tasks, verification states, and recorded teammate facts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "integer", "description": "Optional goal ID (defaults to your active goal)." }
+                },
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -725,7 +922,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 27);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "bot_list",
@@ -750,6 +947,11 @@ mod tests {
             "helper_after",
             "helper_send",
             "helper_stop",
+            "goal_delegate",
+            "goal_subtask_report",
+            "goal_subtask_review",
+            "goal_fact_add",
+            "goal_context_read",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }

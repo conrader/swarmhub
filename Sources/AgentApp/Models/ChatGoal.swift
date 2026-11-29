@@ -347,7 +347,52 @@ struct ChatGoal: Codable, Equatable {
 
     /// The workspace's id for a goal it steps itself, also while SwarmHub is closed. Zero until the
     /// workspace has answered the request that started it. Such a goal never dispatches from this Mac.
+    struct SubtaskSummary: Codable, Equatable, Sendable, Identifiable {
+        let id: Int
+        let assigneeName: String
+        let assigneeProvider: String
+        let objective: String
+        let mutating: Bool
+        let state: String
+        var reviewerName: String? = nil
+        var reviewProvider: String = ""
+        var reviewVerdict: String? = nil
+        var reportSummary: String = ""
+
+        var providerBadge: String {
+            switch assigneeProvider.lowercased() {
+            case "claude": return "Claude"
+            case "codex": return "Codex"
+            case "gemini": return "Gemini"
+            case "opencode": return "OpenCode"
+            default: return assigneeProvider.isEmpty ? "Bot" : assigneeProvider.capitalized
+            }
+        }
+
+        var statusBadge: String {
+            switch state {
+            case "verified":
+                if !reviewProvider.isEmpty {
+                    let rev = reviewProvider.prefix(1).uppercased() + reviewProvider.dropFirst()
+                    return "Reviewed by \(rev) ✓"
+                }
+                return "Checked ✓"
+            case "checked": return "Checked ✓"
+            case "in_review": return "In Review"
+            case "awaiting_approval": return "Awaiting Approval"
+            case "dispatched": return "Running"
+            case "reported": return "Reported"
+            case "blocked": return "Blocked"
+            case "failed": return "Failed"
+            case "cancelled": return "Cancelled"
+            default: return "Queued"
+            }
+        }
+    }
+
     var serverGoal: Int?
+    var planApproval: String?
+    var subtasks: [SubtaskSummary]?
 
     /// Takes over what the workspace says about its goal.
     mutating func apply(_ server: HerdrClient.ServerGoal) {
@@ -357,6 +402,25 @@ struct ChatGoal: Codable, Equatable {
         iteration = server.iteration
         stepLimit = server.stepLimit
         if let budget = server.budgetUsd { budgetUSD = budget }
+        planApproval = server.planApproval
+        if let list = server.subtasks {
+            subtasks = list.map {
+                SubtaskSummary(
+                    id: $0.id,
+                    assigneeName: $0.assigneeName,
+                    assigneeProvider: $0.assigneeProvider,
+                    objective: $0.objective,
+                    mutating: $0.mutating,
+                    state: $0.state,
+                    reviewerName: $0.reviewerName,
+                    reviewProvider: $0.reviewProvider,
+                    reviewVerdict: $0.reviewVerdict,
+                    reportSummary: $0.reportSummary
+                )
+            }
+        } else {
+            subtasks = nil
+        }
         detail = server.detail
         attempt = nil
     }

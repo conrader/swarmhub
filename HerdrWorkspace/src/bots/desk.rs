@@ -178,6 +178,22 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             measurement_json.as_deref(),
             alternate_action.as_deref(),
         )?,
+        Ask::GoalDelegate { request } => super::subtasks::delegate(ctx, &bot, *request)?,
+        Ask::GoalSubtaskReport { request } => {
+            super::subtasks::report_subtask(ctx, &bot, *request)?
+        }
+        Ask::GoalSubtaskReview { request } => {
+            super::subtasks::review_subtask(ctx, &bot, *request)?
+        }
+        Ask::GoalFactAdd {
+            goal_id,
+            kind,
+            key,
+            content,
+        } => super::subtasks::add_fact(ctx, &bot, goal_id, &kind, key.as_deref(), &content)?,
+        Ask::GoalContextRead { goal_id } => {
+            super::subtasks::read_context(ctx.db, &bot, goal_id)?
+        }
     })
 }
 
@@ -266,6 +282,8 @@ async fn tick(w: &Workspace) {
             plans::raise_due(ctx)?;
             goals::overdue(ctx)?;
             goals::advance(ctx)?;
+            super::subtasks::expire_reviews(ctx)?;
+            super::subtasks::dispatch_ready(ctx)?;
             plans::note_main(ctx)?;
             Ok(())
         });

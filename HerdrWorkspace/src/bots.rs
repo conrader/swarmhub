@@ -32,6 +32,7 @@ mod notes;
 mod plans;
 mod routes;
 mod rules;
+pub(crate) mod subtasks;
 
 pub(crate) use cli::Ask;
 pub(crate) use desk::{answer, start_serving, stopped_agent};

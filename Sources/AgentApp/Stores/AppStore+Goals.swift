@@ -166,6 +166,20 @@ extension AppStore {
         sendQueuedNextMessage()
     }
 
+    func approveGoal(in bot: Bot) {
+        guard let id = bot.goal?.id, bot.goal?.serverGoal != nil else { return }
+        let server = herdrServer(for: bot), botID = bot.id
+        Task {
+            do {
+                let client = try herdrClient(for: server)
+                guard let answer = try await client.approveGoal(for: botID), bot.goal?.id == id else { return }
+                bot.goal?.apply(answer)
+                objectWillChange.send()
+                save()
+            } catch { return }
+        }
+    }
+
     func stopGoal(in bot: Bot) {
         guard let goal = bot.goal, goal.state.active else { return }
         if goal.serverGoal != nil {
