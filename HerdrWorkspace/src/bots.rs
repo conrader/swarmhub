@@ -27,6 +27,7 @@ pub(crate) mod completions;
 pub(crate) mod cli;
 pub(crate) mod desk;
 pub(crate) mod goals;
+pub(crate) mod mcp;
 mod notes;
 mod plans;
 mod routes;

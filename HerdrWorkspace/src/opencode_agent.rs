@@ -128,6 +128,11 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         plugins.push(entry);
     }
     let executable = env::current_exe()?;
+    if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
+        && let Some(exe) = executable.to_str()
+    {
+        attach_mcp(&mut config, exe);
+    }
     let config = serde_json::to_string(&config)?;
     let tty = terminal_path().unwrap_or_default();
     let command = || {
@@ -173,6 +178,23 @@ pub(crate) fn terminal_path() -> Option<OsString> {
         }
     }
     None
+}
+
+fn attach_mcp(config: &mut Value, executable: &str) {
+    let Some(root) = config.as_object_mut() else {
+        return;
+    };
+    let mcp = root.entry("mcp").or_insert_with(|| json!({}));
+    if let Some(servers) = mcp.as_object_mut() {
+        servers.insert(
+            "swarmhub".into(),
+            json!({
+                "type": "local",
+                "command": [executable, "mcp"],
+                "enabled": true
+            }),
+        );
+    }
 }
 
 fn write_plugin(directory: &Path, name: &str, contents: &str) -> std::io::Result<()> {
@@ -255,4 +277,29 @@ pub fn valid_reply_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_mcp_registers_swarmhub_and_preserves_existing_servers() {
+        let mut config = json!({
+            "plugins": ["/tmp/p"],
+            "mcp": {
+                "other": { "type": "local", "command": ["other-mcp"], "enabled": true }
+            }
+        });
+        attach_mcp(&mut config, "/opt/bin/swarmhub-herdr");
+        assert_eq!(
+            config["mcp"]["swarmhub"],
+            json!({
+                "type": "local",
+                "command": ["/opt/bin/swarmhub-herdr", "mcp"],
+                "enabled": true
+            })
+        );
+        assert!(config["mcp"]["other"].is_object());
+    }
 }

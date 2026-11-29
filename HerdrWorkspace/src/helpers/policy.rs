@@ -116,7 +116,31 @@ pub(crate) struct Policy {
     difficulties: BTreeMap<Difficulty, Tier>,
 }
 
+/// Default concurrent helpers per agent when spawning on demand without a saved `helper-policy.json`.
+pub(crate) const DEFAULT_ON_DEMAND_MAX_RUNNING: usize = 3;
+
 impl Policy {
+    /// Synthesizes a safe default policy when no `helper-policy.json` has been written yet so bots
+    /// can spawn helper bots on demand using their own or default runtime.
+    pub(crate) fn on_demand_default(tier: Tier) -> Self {
+        let mut difficulties = BTreeMap::new();
+        for level in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
+            difficulties.insert(
+                level,
+                Tier {
+                    template: tier.template.clone(),
+                    model: tier.model.clone(),
+                },
+            );
+        }
+        Self {
+            max_running: DEFAULT_ON_DEMAND_MAX_RUNNING,
+            stop_after_seconds: STOP_AFTER_SECONDS,
+            stop_unanswered_after_seconds: STOP_UNANSWERED_AFTER_SECONDS,
+            difficulties,
+        }
+    }
+
     pub(crate) fn load(journal: &Path) -> Result<Self, Unusable> {
         let file = match OpenOptions::new()
             .read(true)
@@ -270,6 +294,17 @@ mod tests {
         let closed = Policy::parse(br#"{"max_running":0,"difficulties":{}}"#).unwrap();
         assert!(closed.admit(0).is_err());
         assert!(closed.tier(Difficulty::Easy).is_err());
+
+        let fallback = Policy::on_demand_default(Tier {
+            template: "swarmhub-claude".into(),
+            model: "sonnet".into(),
+        });
+        assert_eq!(fallback.max_running, DEFAULT_ON_DEMAND_MAX_RUNNING);
+        for level in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
+            assert_eq!(fallback.tier(level).unwrap().template, "swarmhub-claude");
+        }
+        assert!(fallback.admit(2).is_ok());
+        assert!(fallback.admit(3).is_err());
     }
 
     #[test]

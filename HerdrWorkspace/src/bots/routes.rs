@@ -330,6 +330,12 @@ struct NewGoal {
     objective: String,
     #[serde(default)]
     step_limit: Option<i64>,
+    #[serde(default)]
+    budget_usd: Option<f64>,
+    #[serde(default)]
+    per_goal_budget: bool,
+    #[serde(default)]
+    attachments: Vec<String>,
 }
 
 async fn goal(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
@@ -342,9 +348,19 @@ async fn goal(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
 /// Sets the bot's goal. The workspace types its steps from here on, also with no app open.
 async fn set_goal(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
     answered((|| {
-        let wanted: NewGoal = body(&bytes, "Send the objective in words, and optionally step_limit.")?;
+        let wanted: NewGoal = body(&bytes, "Send the objective in words, and optionally step_limit, budget_usd, per_goal_budget, and attachments.")?;
         let set = for_bot(&w, &id, |ctx, bot| {
-            goals::start(ctx, bot, &wanted.objective, wanted.step_limit)
+            goals::start_with(
+                ctx,
+                bot,
+                &wanted.objective,
+                goals::StartOptions {
+                    step_limit: wanted.step_limit,
+                    budget_usd: wanted.budget_usd,
+                    per_goal_budget: wanted.per_goal_budget,
+                    attachments: wanted.attachments.clone(),
+                },
+            )
         })?
         .map_err(|why| invalid(&why))?;
         desk::kick();

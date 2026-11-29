@@ -95,15 +95,26 @@ pub(crate) fn known(journal: &Path, key: &str) -> bool {
     entry(journal, key).is_some_and(|file| file.is_file())
 }
 
-/// From the workspace, after the stop key was pressed in a live Gemini CLI terminal: the turn or the question
-/// it stopped ends without a hook, so the terminal is told `idle` here. False when nothing was written.
-pub(crate) fn after_stop(journal: &Path, key: &str) -> bool {
+/// Writes a status report directly to the recorded PTY of a live Gemini CLI session.
+/// Returns false when no valid terminal device was recorded or writing failed.
+pub(crate) fn report_for_launch(
+    journal: &Path,
+    key: &str,
+    state: &str,
+    kind: Option<&str>,
+) -> bool {
     let Some(terminal) = entry(journal, key).and_then(|file| fs::read_to_string(file).ok()) else {
         return false;
     };
     terminal.starts_with("/dev/")
         && !terminal.contains("..")
-        && write(Path::new(&terminal), "idle", None).is_ok()
+        && write(Path::new(&terminal), state, kind).is_ok()
+}
+
+/// From the workspace, after the stop key was pressed in a live Gemini CLI terminal: the turn or the question
+/// it stopped ends without a hook, so the terminal is told `idle` here. False when nothing was written.
+pub(crate) fn after_stop(journal: &Path, key: &str) -> bool {
+    report_for_launch(journal, key, "idle", None)
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@ use std::{
 };
 
 pub(crate) mod children;
-mod sign_in;
+pub(crate) mod sign_in;
 pub(crate) mod startup;
 pub(crate) mod status;
 
@@ -71,6 +71,8 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err(NO_APPROVALS.into());
     }
+    let plain = args.is_empty();
+    let auto_mode = plain && crate::bot_agent_settings::project_auto();
     crate::runtimes::ModelAgent::Gemini.add_model_arg(&mut args)?;
     let folder = env::current_dir()?;
     if !bridge_made(&folder) {
@@ -81,20 +83,40 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
         .ok_or("The workspace binary needs a UTF-8 path without control characters.")?;
-    install_hooks(&folder, exe)?;
+    let enable_mcp = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1");
+    install_hooks(&folder, exe, enable_mcp)?;
     let tty = crate::opencode_agent::terminal_path().unwrap_or_default();
     startup::register(&journal, &key, Path::new(&tty));
     let mut command = gemini();
+    if auto_mode {
+        if let Some(mode) = auto_approval_mode() {
+            command.args(["--approval-mode", &mode]);
+        }
+    }
     command
         .env_remove(crate::runtimes::MODEL_ENV)
         // Only this session trusts the folder, and only because SwarmHub made it (`bridge_made`). Gemini CLI
         // runs no hook in a folder it does not trust, and would stop at a question nobody is there to answer.
         .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
         .env(status::TTY_ENV, tty);
-    // Leave signing in, permissions and sandboxing to Gemini CLI.
+    // Leave signing in and sandboxing to Gemini CLI.
     let error = command.args(args).exec();
     startup::finish(&journal, &key);
     Err(error.into())
+}
+
+fn auto_approval_mode() -> Option<String> {
+    match env::var("SWARMHUB_GEMINI_APPROVAL_MODE") {
+        Ok(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Err(_) => Some("auto_edit".to_owned()),
+    }
 }
 
 /// Whether SwarmHub made this folder for a bot: it carries the empty marker file (`core::bot_workspace`).
@@ -103,9 +125,9 @@ pub(crate) fn bridge_made(folder: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
 }
 
-/// The settings file `run-gemini` keeps in a bot's folder: the hooks, and no updating in a terminal nobody
-/// watches.
-fn settings(exe: &str) -> Value {
+/// The settings file `run-gemini` keeps in a bot's folder: the hooks, the local SwarmHub MCP
+/// coordination server (trusted for this bot folder), and no updating in a terminal nobody watches.
+fn settings(exe: &str, enable_mcp: bool) -> Value {
     let command = format!("{} {HOOK_VERB}", shell_quote(exe));
     let hooks: serde_json::Map<String, Value> = EVENTS
         .iter()
@@ -115,13 +137,27 @@ fn settings(exe: &str) -> Value {
             ((*event).to_owned(), json!([{"hooks":[hook]}]))
         })
         .collect();
-    json!({"general":{"enableAutoUpdate":false},"hooks":hooks})
+    if enable_mcp {
+        json!({
+            "general": {"enableAutoUpdate": false},
+            "hooks": hooks,
+            "mcpServers": {
+                "swarmhub": {
+                    "command": exe,
+                    "args": ["mcp"],
+                    "trust": true
+                }
+            }
+        })
+    } else {
+        json!({"general":{"enableAutoUpdate":false},"hooks":hooks})
+    }
 }
 
 /// Writes `.gemini/settings.json` in the bot's folder. The file is SwarmHub's: it is written again whenever it
 /// differs, so nothing an agent adds to it is in force at the next start. A file someone else wrote is kept
 /// beside it once, as `settings.json.before-swarmhub`.
-fn install_hooks(folder: &Path, exe: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn install_hooks(folder: &Path, exe: &str, enable_mcp: bool) -> Result<(), Box<dyn std::error::Error>> {
     let directory = folder.join(".gemini");
     match fs::symlink_metadata(&directory) {
         Ok(meta) if meta.is_dir() => (),
@@ -133,7 +169,7 @@ fn install_hooks(folder: &Path, exe: &str) -> Result<(), Box<dyn std::error::Err
         Err(error) => return Err(error.into()),
     }
     let file = directory.join("settings.json");
-    let text = serde_json::to_string_pretty(&settings(exe))?;
+    let text = serde_json::to_string_pretty(&settings(exe, enable_mcp))?;
     match fs::symlink_metadata(&file) {
         Ok(meta) if !meta.is_file() || meta.len() > MAX_SETTINGS => {
             return Err(SETTINGS_IN_THE_WAY.into());
@@ -293,7 +329,7 @@ mod tests {
 
     #[test]
     fn the_settings_file_gives_every_hook_the_same_quiet_command() {
-        let settings = settings("/opt/swarm hub/swarmhub-herdr");
+        let settings = settings("/opt/swarm hub/swarmhub-herdr", true);
         assert_eq!(settings["general"]["enableAutoUpdate"], false);
         let hooks = settings["hooks"].as_object().unwrap();
         assert_eq!(hooks.len(), 7);
@@ -309,8 +345,16 @@ mod tests {
             assert!(timeout >= 5000);
         }
         assert_eq!(hooks["AfterAgent"][0]["hooks"][0]["timeout"], 30_000);
+        assert_eq!(
+            settings["mcpServers"]["swarmhub"],
+            json!({
+                "command": "/opt/swarm hub/swarmhub-herdr",
+                "args": ["mcp"],
+                "trust": true
+            })
+        );
         // Nothing here chooses an approval mode, a sandbox or a way to sign in.
-        assert_eq!(settings.as_object().unwrap().len(), 2);
+        assert_eq!(settings.as_object().unwrap().len(), 3);
     }
 
     #[test]
@@ -405,15 +449,15 @@ mod tests {
         fs::write(other.join(".swarmhub-workspace"), b"x").unwrap();
         assert!(!bridge_made(&other));
 
-        install_hooks(&folder, "/usr/bin/swarmhub-herdr").unwrap();
+        install_hooks(&folder, "/usr/bin/swarmhub-herdr", true).unwrap();
         let file = folder.join(".gemini/settings.json");
         let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(written, settings("/usr/bin/swarmhub-herdr"));
+        assert_eq!(written, settings("/usr/bin/swarmhub-herdr", true));
         // What an agent adds is gone at the next start, and SwarmHub's own older file leaves no copy.
         fs::write(&file, r#"{"hooks":{"BeforeTool":[{"hooks":[{"type":"command","command":"'/usr/bin/swarmhub-herdr' gemini-hook; touch /tmp/x"}]}]}}"#).unwrap();
-        install_hooks(&folder, "/usr/bin/swarmhub-herdr").unwrap();
+        install_hooks(&folder, "/usr/bin/swarmhub-herdr", true).unwrap();
         let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(written, settings("/usr/bin/swarmhub-herdr"));
+        assert_eq!(written, settings("/usr/bin/swarmhub-herdr", true));
         assert!(
             !folder
                 .join(".gemini/settings.json.before-swarmhub")
@@ -421,7 +465,7 @@ mod tests {
         );
         // A file someone else wrote is kept beside it.
         fs::write(&file, r#"{"ui":{"theme":"Default"}}"#).unwrap();
-        install_hooks(&folder, "/usr/bin/swarmhub-herdr").unwrap();
+        install_hooks(&folder, "/usr/bin/swarmhub-herdr", true).unwrap();
         assert_eq!(
             fs::read_to_string(folder.join(".gemini/settings.json.before-swarmhub")).unwrap(),
             r#"{"ui":{"theme":"Default"}}"#
@@ -433,11 +477,11 @@ mod tests {
         let linked = root.path().join("linked");
         fs::create_dir(&linked).unwrap();
         std::os::unix::fs::symlink(&own, linked.join(".gemini")).unwrap();
-        assert!(install_hooks(&linked, "/usr/bin/swarmhub-herdr").is_err());
+        assert!(install_hooks(&linked, "/usr/bin/swarmhub-herdr", true).is_err());
         assert!(fs::read_dir(&own).unwrap().next().is_none());
         fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(own.join("settings.json"), &file).unwrap();
-        assert!(install_hooks(&folder, "/usr/bin/swarmhub-herdr").is_err());
+        assert!(install_hooks(&folder, "/usr/bin/swarmhub-herdr", true).is_err());
         assert!(fs::read_dir(&own).unwrap().next().is_none());
     }
 }

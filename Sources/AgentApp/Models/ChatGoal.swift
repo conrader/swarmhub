@@ -356,6 +356,7 @@ struct ChatGoal: Codable, Equatable {
         state = State(rawValue: server.state) ?? state
         iteration = server.iteration
         stepLimit = server.stepLimit
+        if let budget = server.budgetUsd { budgetUSD = budget }
         detail = server.detail
         attempt = nil
     }

@@ -26,7 +26,7 @@ pub(crate) const SILENT: &str = "The workspace did not answer in time. Run `swar
 pub(crate) const TOO_LONG: &str = "That is too long. Use up to 12 KB of plain text; put longer material in a file and name the file.";
 const ANSWERED: &str = "This is the workspace's answer, not a sandbox failure: running the command outside the sandbox would give the same answer.";
 /// Starting an agent can take more than a minute on a busy machine.
-const PATIENCE: Duration = Duration::from_secs(170);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(170);
 const WAIT_SECONDS: u64 = 100;
 const MAX_WAIT_SECONDS: u64 = 590;
 const POLL: Duration = Duration::from_secs(2);

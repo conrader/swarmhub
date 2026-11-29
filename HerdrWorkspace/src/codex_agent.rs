@@ -74,6 +74,14 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     let mut server_configs = hooks;
     server_configs.extend(remote_auto.iter().cloned());
     server_configs.extend(server_only_auto);
+    if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
+        server_configs.push(mcp_config(path));
+    }
+    if let Ok(cwd) = env::current_dir()
+        && let Some(trusted_dir) = subfolder_trust_config(&cwd)
+    {
+        server_configs.push(trusted_dir);
+    }
     let mut cmd = executable();
     // The terminal may be unattended. Leave optional upgrades to interactive launches outside SwarmHub.
     cmd.args(["-c", "check_for_update_on_startup=false"]);
@@ -100,6 +108,28 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Codex enforces its sandbox and handles requests for broader access.
     Err(cmd.args(args).exec().into())
+}
+
+pub(crate) fn mcp_config(path: &str) -> String {
+    format!("mcp_servers.swarmhub={{command={},args=[\"mcp\"]}}", json!(path))
+}
+
+/// Trusts the session's working directory for Codex's app server when it is a SwarmHub-managed
+/// bot folder or lies inside `SWARMHUB_AGENT_CWD`, preventing read-only sandbox stalls in
+/// subfolders under `codex --remote`.
+pub(crate) fn subfolder_trust_config(cwd: &Path) -> Option<String> {
+    let managed = crate::gemini_agent::bridge_made(cwd)
+        || crate::core::agent_cwd()
+            .ok()
+            .flatten()
+            .is_some_and(|root| cwd.starts_with(&root));
+    if !managed {
+        return None;
+    }
+    let path = cwd
+        .to_str()
+        .filter(|path| !path.is_empty() && !path.chars().any(char::is_control))?;
+    Some(format!("projects.{}.trust_level=\"trusted\"", json!(path)))
 }
 
 pub(crate) fn auto_configs(
@@ -262,5 +292,24 @@ mod tests {
         assert!(server_only[0].starts_with("sandbox_workspace_write.writable_roots=["));
         assert!(server_only[0].contains(spool.to_str().unwrap()));
         assert!(server_only[0].contains(results.to_str().unwrap()));
+    }
+
+    #[test]
+    fn mcp_and_subfolder_trust_configs_format_cleanly() {
+        assert_eq!(
+            super::mcp_config("/opt/bin/swarmhub-herdr"),
+            r#"mcp_servers.swarmhub={command="/opt/bin/swarmhub-herdr",args=["mcp"]}"#
+        );
+        let scratch = tempfile::tempdir().unwrap();
+        let plain = scratch.path().join("unmanaged");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(super::subfolder_trust_config(&plain), None);
+        let managed = scratch.path().join("bot-folder");
+        std::fs::create_dir(&managed).unwrap();
+        std::fs::write(managed.join(".swarmhub-workspace"), b"").unwrap();
+        let flag = super::subfolder_trust_config(&managed).unwrap();
+        assert!(flag.starts_with("projects."));
+        assert!(flag.ends_with(".trust_level=\"trusted\""));
+        assert!(flag.contains(managed.to_str().unwrap()));
     }
 }

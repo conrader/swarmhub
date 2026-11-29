@@ -22,6 +22,9 @@ const DETAIL_CHARS: usize = 800;
 /// Steps a goal may take when the person set no limit: an unattended goal must not run without end.
 pub(crate) const DEFAULT_STEPS: i64 = 40;
 const MAX_STEPS: i64 = 500;
+const MAX_BUDGET_USD: f64 = 10_000.0;
+const MAX_ATTACHMENTS: usize = 16;
+const MAX_ATTACHMENT_CHARS: usize = 512;
 /// A step that was typed and has no reply after this long pauses the goal.
 const STEP_MS: i64 = 3_600_000;
 const SEEN: usize = 32;
@@ -115,10 +118,20 @@ pub(crate) struct Goal {
     pub pause: Option<String>,
     pub iteration: i64,
     pub step_limit: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_usd: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub per_goal_budget: bool,
+    #[serde(skip_serializing_if = "is_zero_spend")]
+    pub spent_usd: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
     pub detail: String,
     pub best: Option<Measurement>,
     pub created_ms: i64,
     pub updated_ms: i64,
+    #[serde(skip)]
+    baseline_spend_usd: Option<f64>,
     #[serde(skip)]
     attempt: Option<String>,
     #[serde(skip)]
@@ -131,11 +144,25 @@ pub(crate) struct Goal {
     seen: Vec<String>,
 }
 
-const GOAL: &str = "id,bot,objective,state,pause,iteration,step_limit,detail,best,created_ms,updated_ms,attempt,outbox,tries,stalls,seen";
+fn is_zero_spend(value: &f64) -> bool {
+    *value <= 0.0
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StartOptions {
+    pub step_limit: Option<i64>,
+    pub budget_usd: Option<f64>,
+    pub per_goal_budget: bool,
+    pub attachments: Vec<String>,
+}
+
+const GOAL: &str = "id,bot,objective,state,pause,iteration,step_limit,detail,best,created_ms,updated_ms,attempt,outbox,tries,stalls,seen,budget_usd,per_goal_budget,spent_usd,baseline_spend_usd,attachments";
 
 fn read_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
     let best: Option<String> = row.get(8)?;
     let seen: String = row.get(15)?;
+    let per_goal: i64 = row.get(17)?;
+    let attachments: String = row.get(20)?;
     Ok(Goal {
         id: row.get(0)?,
         bot: row.get(1)?,
@@ -153,13 +180,18 @@ fn read_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
         tries: row.get(13)?,
         stalls: row.get(14)?,
         seen: serde_json::from_str(&seen).unwrap_or_default(),
+        budget_usd: row.get(16)?,
+        per_goal_budget: per_goal != 0,
+        spent_usd: row.get(18)?,
+        baseline_spend_usd: row.get(19)?,
+        attachments: serde_json::from_str(&attachments).unwrap_or_default(),
     })
 }
 
 fn save(ctx: &Ctx<'_>, goal: &Goal) -> rusqlite::Result<()> {
     ctx.db.execute(
         "UPDATE bot_goals SET state=?2,pause=?3,iteration=?4,detail=?5,best=?6,attempt=?7,outbox=?8,tries=?9,
-                stalls=?10,seen=?11,updated_ms=?12 WHERE id=?1",
+                stalls=?10,seen=?11,spent_usd=?12,baseline_spend_usd=?13,updated_ms=?14 WHERE id=?1",
         params![
             goal.id,
             goal.state,
@@ -172,6 +204,8 @@ fn save(ctx: &Ctx<'_>, goal: &Goal) -> rusqlite::Result<()> {
             goal.tries,
             goal.stalls,
             serde_json::to_string(&goal.seen).unwrap_or_else(|_| "[]".into()),
+            goal.spent_usd,
+            goal.baseline_spend_usd,
             ctx.now
         ],
     )?;
@@ -402,7 +436,7 @@ impl Goal {
         let mut text = format!(
             "[Goal step {}, from SwarmHub] The person set this goal for you: {}\n\
              (The person did not write this now. Work on one step toward the goal. Your standing rules say what needs the person's yes.)\n\
-             End your reply with one JSON line for this step. Set outcome to progress, complete, blocked, no_progress, or failed.\n\
+             End your reply with one JSON line for this step (or call the `goal_report` MCP tool). Set outcome to progress, complete, blocked, no_progress, or failed.\n\
              For progress name the new result. For complete give evidence that the entire objective was met. Otherwise explain what is needed.\n\
              {{\"iteration\":\"{token}\",\"outcome\":\"...\",\"evidence\":\"...\"}}\n\
              Keep the person's objective, named target and constraints in scope. Take the largest useful authorized action now. A helper is optional unless the person requires delegation. If a method fails, do independent work yourself. An approval applies only to its stated action. Never retry or substitute a denied action.\n\
@@ -410,6 +444,21 @@ impl Goal {
              If only a method is blocked and a different authorized action is available, include alternateAction naming that concrete action. If the objective itself needs a decision, report blocked and ask once.",
             self.iteration, self.objective
         );
+        if self.iteration == 1 && !self.attachments.is_empty() {
+            text.push_str("\nAttached files for this goal:");
+            for file in &self.attachments {
+                text.push_str("\n- ");
+                text.push_str(file);
+            }
+        }
+        if let Some(limit) = self.budget_usd {
+            text.push_str(&format!(
+                "\nSpending budget: ${:.2} / ${:.2} USD{}.",
+                self.spent_usd,
+                limit,
+                if self.per_goal_budget { " (this goal)" } else { " (session)" }
+            ));
+        }
         if let Some((target, unit)) = free_space_target(&self.objective) {
             text.push_str(&format!(
                 "\nRequired measurement: free space on the requested volume, target {target} {unit}, direction increase."
@@ -438,21 +487,87 @@ fn told(ctx: &Ctx<'_>, goal: &Goal, line: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Sets a goal for the bot. A goal it still had ends.
+/// Reads the latest reported session spend (USD) for a bot's active/newest journal session, if any.
+fn current_session_spend_usd(db: &rusqlite::Connection, bot: &Bot) -> Option<f64> {
+    let usage: Option<String> = db
+        .query_row(
+            "SELECT session_usage FROM journal WHERE agent=?1 AND session_usage IS NOT NULL ORDER BY id DESC LIMIT 1",
+            [&bot.agent_name],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let parsed: serde_json::Value = serde_json::from_str(&usage?).ok()?;
+    parsed
+        .get("opencode_cost_usd")
+        .or_else(|| parsed.get("cost_usd"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+}
+
+/// Sets a goal for the bot with default options (used by tests).
+#[cfg(test)]
 pub(crate) fn start(
     ctx: &Ctx<'_>,
     bot: &Bot,
     objective: &str,
     step_limit: Option<i64>,
 ) -> rusqlite::Result<Result<Goal, String>> {
+    start_with(
+        ctx,
+        bot,
+        objective,
+        StartOptions {
+            step_limit,
+            ..StartOptions::default()
+        },
+    )
+}
+
+/// Sets a goal for the bot with optional step limit, server-enforced spending budget, and attached file references.
+pub(crate) fn start_with(
+    ctx: &Ctx<'_>,
+    bot: &Bot,
+    objective: &str,
+    options: StartOptions,
+) -> rusqlite::Result<Result<Goal, String>> {
     let objective = objective.trim();
     if objective.is_empty() || objective.chars().count() > OBJECTIVE_CHARS {
         return Ok(Err(format!("Give the goal in at most {OBJECTIVE_CHARS} characters.")));
     }
-    let limit = step_limit.unwrap_or(DEFAULT_STEPS);
+    let limit = options.step_limit.unwrap_or(DEFAULT_STEPS);
     if !(1..=MAX_STEPS).contains(&limit) {
         return Ok(Err(format!("Set between 1 and {MAX_STEPS} steps.")));
     }
+    if let Some(budget) = options.budget_usd
+        && (!budget.is_finite() || budget <= 0.0 || budget > MAX_BUDGET_USD)
+    {
+        return Ok(Err(format!(
+            "Set a spending limit above $0 and at most ${MAX_BUDGET_USD:.0}."
+        )));
+    }
+    if options.attachments.len() > MAX_ATTACHMENTS {
+        return Ok(Err(format!(
+            "Attach at most {MAX_ATTACHMENTS} file references to a goal."
+        )));
+    }
+    let mut attachments = Vec::with_capacity(options.attachments.len());
+    for raw in options.attachments {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_ATTACHMENT_CHARS
+            || trimmed.chars().any(char::is_control)
+        {
+            return Ok(Err("Each attached file reference must be plain text up to 512 characters.".into()));
+        }
+        attachments.push(trimmed.to_owned());
+    }
+    let baseline = if options.budget_usd.is_some() && options.per_goal_budget {
+        current_session_spend_usd(ctx.db, bot)
+    } else {
+        None
+    };
     if let Some(mut earlier) = active(ctx.db, &bot.id)? {
         drop_pending(ctx, earlier.id)?;
         earlier.state = "stopped".into();
@@ -463,8 +578,18 @@ pub(crate) fn start(
         save(ctx, &earlier)?;
     }
     let id: i64 = ctx.db.query_row(
-        "INSERT INTO bot_goals (bot,objective,step_limit,created_ms,updated_ms) VALUES (?1,?2,?3,?4,?4) RETURNING id",
-        params![bot.id, objective, limit, ctx.now],
+        "INSERT INTO bot_goals (bot,objective,step_limit,budget_usd,per_goal_budget,spent_usd,baseline_spend_usd,attachments,created_ms,updated_ms)
+         VALUES (?1,?2,?3,?4,?5,0.0,?6,?7,?8,?8) RETURNING id",
+        params![
+            bot.id,
+            objective,
+            limit,
+            options.budget_usd,
+            i64::from(options.per_goal_budget),
+            baseline,
+            serde_json::to_string(&attachments).unwrap_or_else(|_| "[]".into()),
+            ctx.now
+        ],
         |row| row.get(0),
     )?;
     Ok(Ok(one(ctx.db, id)?.expect("the goal was just saved")))
@@ -533,12 +658,12 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .collect::<Result<_, _>>()?;
     let mut stepped = 0;
     for mut goal in ready {
-        if super::one(ctx.db, &goal.bot)?.is_none() {
+        let Some(bot) = super::one(ctx.db, &goal.bot)? else {
             goal.state = "stopped".into();
             goal.detail = "The bot was removed.".into();
             save(ctx, &goal)?;
             continue;
-        }
+        };
         let waiting: bool = ctx.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state IN ('pending','typing'))",
             [&goal.bot],
@@ -546,6 +671,28 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         )?;
         if waiting {
             continue;
+        }
+        if let Some(budget) = goal.budget_usd {
+            if let Some(current) = current_session_spend_usd(ctx.db, &bot) {
+                if goal.per_goal_budget {
+                    let baseline = *goal.baseline_spend_usd.get_or_insert(current);
+                    goal.spent_usd = (current - baseline).max(0.0);
+                } else {
+                    goal.spent_usd = current;
+                }
+            }
+            if goal.spent_usd >= budget {
+                goal.state = "stopped".into();
+                goal.detail = format!(
+                    "Spending limit reached (${:.2} / ${:.2}). {}",
+                    goal.spent_usd, budget, goal.detail
+                )
+                .trim()
+                .to_owned();
+                save(ctx, &goal)?;
+                told(ctx, &goal, &format!("Goal stopped: {}", goal.detail))?;
+                continue;
+            }
         }
         if goal.iteration >= goal.step_limit {
             goal.state = "stopped".into();
@@ -578,6 +725,126 @@ pub(crate) struct Settled {
     pub text: String,
     /// A line for the person after the reply: the goal is complete, paused or stopped.
     pub after: Option<String>,
+}
+
+/// Human-readable summary of a bot's current or newest goal, for MCP `goal_status`.
+pub(crate) fn status_text(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result<String> {
+    let Some(goal) = latest(db, &bot.id)? else {
+        return Ok("This bot has no server-side goal.".into());
+    };
+    let mut lines = vec![format!(
+        "Goal #{} · state: {} · step {}/{}",
+        goal.id, goal.state, goal.iteration, goal.step_limit
+    )];
+    lines.push(format!("Objective: {}", goal.objective));
+    if let Some(budget) = goal.budget_usd {
+        lines.push(format!(
+            "Budget: ${:.2} / ${:.2} USD{}",
+            goal.spent_usd,
+            budget,
+            if goal.per_goal_budget { " (this goal)" } else { " (session)" }
+        ));
+    }
+    if !goal.attachments.is_empty() {
+        lines.push(format!("Attachments: {}", goal.attachments.join(", ")));
+    }
+    if let Some(pause) = &goal.pause {
+        lines.push(format!("Paused because: {pause}"));
+    }
+    if let Some(attempt) = &goal.attempt
+        && goal.state == "running"
+    {
+        lines.push(format!("Active iteration token: {attempt}"));
+    }
+    if let Some(best) = &goal.best {
+        lines.push(format!(
+            "Best measurement: {} {} (target {})",
+            best.after, best.unit, best.target
+        ));
+    }
+    if !goal.detail.is_empty() {
+        lines.push(format!("Detail: {}", goal.detail));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Settles the active goal step directly from a structured MCP `goal_report` call.
+pub(crate) fn report_direct(
+    ctx: &Ctx<'_>,
+    bot: &Bot,
+    iteration: &str,
+    outcome_str: &str,
+    evidence: &str,
+    measurement_json: Option<&str>,
+    alternate_action: Option<&str>,
+) -> rusqlite::Result<Result<String, String>> {
+    let Some(mut goal) = active(ctx.db, &bot.id)? else {
+        return Ok(Err("This bot has no active server-side goal.".into()));
+    };
+    if goal.state != "running" {
+        return Ok(Err(format!(
+            "Goal #{} is currently '{}', not running a step.",
+            goal.id, goal.state
+        )));
+    }
+    let Some(expected) = goal.attempt.as_deref() else {
+        return Ok(Err("This goal step has already been reported.".into()));
+    };
+    if !expected.eq_ignore_ascii_case(iteration.trim()) {
+        return Ok(Err(format!(
+            "Iteration token mismatch. Expected `{expected}` for goal #{} step {}.",
+            goal.id, goal.iteration
+        )));
+    }
+    let outcome = match outcome_str.trim().to_ascii_lowercase().as_str() {
+        "progress" => Outcome::Progress,
+        "complete" => Outcome::Complete,
+        "blocked" => Outcome::Blocked,
+        "no_progress" => Outcome::NoProgress,
+        "failed" => Outcome::Failed,
+        _ => {
+            return Ok(Err(
+                "Outcome must be progress, complete, blocked, no_progress, or failed.".into(),
+            ));
+        }
+    };
+    if evidence.trim().is_empty() {
+        return Ok(Err("Provide non-empty evidence for the goal step report.".into()));
+    }
+    let measurement = match measurement_json {
+        Some(raw) => match serde_json::from_str::<Measurement>(raw) {
+            Ok(m) => Some(m),
+            Err(_) => return Ok(Err("Invalid measurement object.".into())),
+        },
+        None => None,
+    };
+    let report = Report {
+        iteration: iteration.trim().to_owned(),
+        outcome,
+        evidence: evidence.trim().to_owned(),
+        measurement,
+        alternate_action: alternate_action.map(str::to_owned),
+    };
+    goal.finish(&report);
+    save(ctx, &goal)?;
+    let name = notes::line(&bot.name);
+    let objective = plans::one_line(&goal.objective, 160);
+    let after = match (goal.state.as_str(), goal.pause.as_deref()) {
+        ("completed", _) => Some(format!("Goal completed: {objective}")),
+        ("stopped", _) => Some(format!("Goal stopped: {}", plans::one_line(&goal.detail, 240))),
+        ("waiting", Some("blocked")) => Some(format!(
+            "Goal paused: {name} needs your answer. It goes on when you reply in this chat."
+        )),
+        ("waiting", _) => Some(format!("Goal paused: {}", plans::one_line(&goal.detail, 240))),
+        _ => None,
+    };
+    if let Some(line) = after.as_deref() {
+        told(ctx, &goal, line)?;
+    }
+    Ok(Ok(format!(
+        "Recorded report for goal #{} step {}. State is now `{}`.",
+        goal.id, goal.iteration, goal.state
+    )))
 }
 
 /// The bot's agent answered the step typed from outbox row `outbox`.
@@ -985,5 +1252,72 @@ mod tests {
         f.replies(NOON + 72 * MINUTE, "I looked at the mirrors.");
         let unconfirmed = f.goal();
         assert_eq!((unconfirmed.state.as_str(), unconfirmed.pause.as_deref()), ("waiting", Some("unconfirmed")));
+    }
+
+    #[test]
+    fn server_goals_enforce_spending_limits_carry_attachments_and_accept_mcp_reports() {
+        let f = Fixture::new();
+        // Seed initial session spend ($1.25) so per-goal budget measures delta cleanly.
+        f.history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
+                params![r#"{"total_tokens":1000,"opencode_cost_usd":1.25}"#, f.key],
+            )
+            .unwrap();
+        let started = f
+            .at(NOON, |ctx| {
+                start_with(
+                    ctx,
+                    &f.bot,
+                    "Verify staging deploy",
+                    StartOptions {
+                        step_limit: Some(10),
+                        budget_usd: Some(2.0),
+                        per_goal_budget: true,
+                        attachments: vec!["/work/deploy.log".into(), "checklist.md".into()],
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(started.budget_usd, Some(2.0));
+        assert!(started.per_goal_budget);
+        assert_eq!(started.attachments, vec!["/work/deploy.log", "checklist.md"]);
+        assert_eq!(f.at(NOON, advance), 1);
+        let prompt = pending(&f.history).pop().unwrap().1;
+        assert!(prompt.contains("Attached files for this goal:"));
+        assert!(prompt.contains("/work/deploy.log"));
+        assert!(prompt.contains("Spending budget: $0.00 / $2.00 USD (this goal)."));
+        assert!(prompt.contains("goal_report"));
+
+        // Report step 1 directly via MCP `goal_report` (no trailing JSON needed in reply).
+        let (_, token) = f.typed(NOON);
+        let reported = f
+            .at(NOON + MINUTE, |ctx| {
+                report_direct(ctx, &f.bot, &token, "progress", "Checked deploy log", None, None)
+            })
+            .unwrap();
+        assert!(reported.contains("State is now `queued`"));
+        // Subsequent plain prose turn reply must NOT pause the goal as unconfirmed.
+        f.replies(NOON + MINUTE, "I checked the deploy log and recorded progress.");
+        assert_eq!(f.goal().state, "queued");
+
+        // Increase session spend to $3.50 ($2.25 delta > $2.00 per-goal budget): next advance stops cleanly.
+        f.history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE journal SET session_usage=?1 WHERE launch_key=?2",
+                params![r#"{"total_tokens":9000,"opencode_cost_usd":3.50}"#, f.key],
+            )
+            .unwrap();
+        assert_eq!(f.at(NOON + 2 * MINUTE, advance), 0);
+        let capped = f.goal();
+        assert_eq!(capped.state, "stopped");
+        assert!(capped.detail.contains("Spending limit reached ($2.25 / $2.00)"));
+        let summary = status_text(&f.history.db().unwrap(), &f.bot).unwrap();
+        assert!(summary.contains("Budget: $2.25 / $2.00 USD (this goal)"));
+        assert!(summary.contains("Attachments: /work/deploy.log, checklist.md"));
     }
 }
