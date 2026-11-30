@@ -5,7 +5,9 @@
 [![MIT license](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/conrader/swarmhub?style=flat-square)](https://github.com/conrader/swarmhub)
 
-**SwarmHub is a native Mac chat app that runs Claude Code, Codex, Gemini CLI, and OpenCode as persistent bots on your Mac or over SSH on your own servers.** You bring the subscriptions or API providers you already use, follow each bot's tool steps as it works, and hand work from one bot to the next; the code is MIT-licensed.
+**SwarmHub is a native Mac chat app that runs Claude Code, Codex, Gemini CLI, and OpenCode as persistent bots on your Mac or over SSH on your own servers.** You bring the subscriptions or API providers you already use, follow each bot's tool steps as it works, and hand work from one bot to the next.
+
+**$0 · Free forever (MIT)** for SwarmHub. Your AI provider bills separately.
 
 [Website](https://swarmhub.org) · [Download for Mac](https://github.com/conrader/swarmhub/releases/latest) · [Quick start](#quick-start) · [Features](docs/FEATURES.md) · [Guide](docs/guide.md)
 
@@ -33,7 +35,7 @@ If the sample handoff fits how you work, [star SwarmHub on GitHub](https://githu
 | Terminal with an agent CLI | You want direct control of one shell session in a project folder. | Read the CLI output in that session. |
 | Cursor | You want an agent to edit the code that is open in your editor. | Inspect its changes and commands beside your code. |
 | Web chat | You want to discuss a question, a screenshot, or an uploaded file in a browser. | Read the reply against what you put in the conversation. |
-| **SwarmHub** | You want named CLI bots on your Mac or SSH server that keep running and pass work to each other. | Open a bot’s chat, expand its tool steps, and answer pending approvals in **Needs Attention**. |
+| **SwarmHub** | You want named CLI bots on your Mac or SSH server that keep running and pass work to each other. | Open a bot’s chat, expand its tool steps, and answer pending approvals in **Needs Attention**, when supported. |
 
 ## How it works
 
@@ -75,7 +77,7 @@ The native app requires macOS 14 or later. The machine that runs your bots needs
 
 1. **Open SwarmHub.** On a fresh install the setup window opens by itself. Later, open it with **Set up…** in the quick switcher (⌘K). To run from source instead, use `./scripts/run.sh` from a checkout on a Mac with Xcode.
 2. **Choose where bots run.** Pick **This Mac** or **A server**, then **Continue**. On a Mac that is not set up yet, **Set Up This Mac** installs Herdr Core and the SwarmHub service. For a server, enter the SSH host you use in Terminal and press **Connect**; if the workspace is not installed there yet, **Set up on server** installs it. See the [server setup guide](docs/guide.md#get-started).
-3. **Create the main bot.** Choose **Create a bot**, name it, and pick its **AI** and **Model**. **Model** starts on **Recommended**, shown with the model it resolves to. On Codex that is a model from the Sol family (IDs such as `gpt-6.2-sol`) when your account offers one, then Terra, then the first model listed. On Claude Code it is Sonnet when offered. On OpenCode it is the default of the provider you connected there, such as OpenRouter, or you can pick a listed model such as DeepSeek or Qwen. Create the bot to open its chat immediately, or use **More options** for the optional steps.
+3. **Create the main bot.** Choose **Create a bot**, name it, and pick its **AI** and **Model**. **Model** starts on **Recommended**, shown with a model name or **agent default**. On Codex that is a model from the Sol family (IDs such as `gpt-6.2-sol`) when your account offers one, then Terra, then the first model listed. On Claude Code it is Sonnet when offered. On OpenCode it is the default of the provider you connected there, such as OpenRouter, or you can pick a listed model such as DeepSeek or Qwen. Create the bot to open its chat immediately, or use **More options** for the optional steps.
 4. **Send a first task.** In the new bot’s chat, choose **Draft release notes**, edit the changes, and press Send. The finished reply shows elapsed time, observed tool calls, and the launch model when the server reports it. Compare the answer with [the sample output](docs/guide.md#release-notes-example). Your agent provider handles billing.
 
 ## Migration
