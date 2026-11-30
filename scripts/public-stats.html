@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwarmHub Public Stats</title>
+<style>
+:root {
+  color-scheme: dark;
+  --page: #0B0E14;
+  --card: #131926;
+  --line: #323b49;
+  --muted: #abb6c6;
+  --ink: #f5f5ef;
+  --sage: #a9d4a2;
+  --apricot: #f1ab79;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+}
+[hidden] { display: none !important; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+main, header, footer { max-width: 78rem; margin: auto; padding-inline: clamp(1rem, 4vw, 3rem); }
+header, nav, .brand, .section-head, .legend { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+header, .section-head { justify-content: space-between; }
+header { padding-block: 1rem; border-bottom: 1px solid var(--line); }
+.brand { gap: .6rem; font-size: 1.15rem; font-weight: 700; letter-spacing: -.045em; }
+a { color: var(--sage); text-underline-offset: .25em; }
+nav a, button, summary { display: inline-flex; align-items: center; min-height: 44px; }
+nav a { font-size: .9rem; }
+nav a:last-child { padding-inline: 1rem; border: 1px solid var(--line); border-radius: .5rem; color: var(--ink); text-decoration: none; }
+button, summary { color: var(--sage); cursor: pointer; font: inherit; }
+button { border: 0; background: none; padding: 0; text-decoration: underline; text-underline-offset: .25em; }
+a:hover, button:hover, summary:hover { color: white; }
+:focus-visible { outline: 2px solid var(--apricot); outline-offset: 3px; }
+h1, h2, h3, p { margin: 0; }
+h1 { margin: 0 0 .4rem; font-size: clamp(2.4rem, 6vw, 4.5rem); line-height: 1.05; letter-spacing: -.06em; }
+h2 { font-size: 1.35rem; line-height: 1.25; letter-spacing: -.035em; }
+h3 { font-size: 1rem; }
+.intro { margin-block: clamp(2rem, 5vw, 4.25rem) 1.5rem; }
+.meta, th, .dates, .scale { color: var(--muted); font: .8rem/1.5 var(--mono); }
+.metrics, .pair, .breakdown { display: grid; gap: 1rem; }
+.metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.metric, .panel { background: var(--card); border: 1px solid var(--line); border-radius: .85rem; padding: clamp(1rem, 2vw, 1.5rem); min-width: 0; }
+.metric { display: flex; flex-direction: column; align-items: start; }
+.metric h2 { font-size: .95rem; letter-spacing: 0; color: var(--muted); }
+.value { font: 500 clamp(1.65rem, 3vw, 2.8rem)/1.35 var(--mono); overflow-wrap: anywhere; }
+.metric .meta { margin-top: auto; }
+.metric:first-child .value { color: var(--sage); }
+.metric:nth-child(2) .value { color: var(--apricot); }
+#github-load { font-size: .82rem; }
+.panel, footer { margin-top: 1rem; }
+.section-head { margin-bottom: 1.25rem; }
+.legend { font-size: .85rem; color: var(--muted); }
+.legend span::before { content: ""; display: inline-block; width: .75rem; height: .75rem; border-radius: 2px; background: var(--sage); margin-right: .4rem; }
+.legend span:last-child::before { background: var(--apricot); }
+.plot { display: grid; grid-template-columns: auto 1fr; column-gap: .75rem; }
+.scale { display: flex; justify-content: space-between; flex-direction: column; text-align: right; }
+#bars { height: 11rem; display: grid; grid-template-columns: repeat(30, minmax(0, 1fr)); gap: clamp(1px, .4vw, 8px);
+  border-block: 1px solid var(--line);
+  background: repeating-linear-gradient(to top, transparent 0 calc(25% - 1px), var(--line) 25%); }
+.day { display: flex; align-items: end; gap: 1px; }
+.bar { flex: 1; background: var(--sage); border-radius: 2px 2px 0 0; }
+.bar:last-child { background: var(--apricot); }
+.dates { grid-column: 2; display: flex; justify-content: space-between; margin-top: .4rem; }
+details { margin-top: .45rem; }
+summary { display: list-item; align-content: center; width: fit-content; font-size: .85rem; }
+.pair { grid-template-columns: 1.3fr 1fr; }
+.breakdown { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+table { width: 100%; border-collapse: collapse; margin-top: .65rem; font: .87rem/1.5 var(--mono); }
+th, td { padding: .55rem .2rem; border-bottom: 1px solid var(--line); text-align: right; overflow-wrap: anywhere; }
+th:first-child, td:first-child { text-align: left; }
+tbody tr:last-child td { border-bottom: none; }
+.empty { color: var(--muted); padding-block: 1rem; }
+footer { padding-block: 1.5rem 2.5rem; color: var(--muted); font-size: .9rem; }
+@media (max-width: 800px) {
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pair, .breakdown { grid-template-columns: 1fr; }
+  .pair { gap: 0; }
+}
+@media (max-width: 450px) {
+  nav { gap: .65rem; }
+  nav a:last-child { padding-inline: .5rem; }
+  .metrics { gap: .6rem; }
+  .value { font-size: 1.6rem; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 30 30">
+<title>SwarmHub</title>
+<g transform="translate(15 15) scale(0.042) translate(-512 -491)"><g transform="rotate(-11 330 360)"><path d="M312.99 210L347.01 210C385.3 210 404.45 210 425.06 216.52C447.56 224.71 465.29 242.44 473.48 264.94C480 285.55 480 304.7 480 342.99L480 377.01C480 415.3 480 434.45 473.48 455.06C465.29 477.56 447.56 495.29 425.06 503.48C404.45 510 385.3 510 347.01 510L312.99 510C274.7 510 255.55 510 234.94 503.48C212.44 495.29 194.71 477.56 186.52 455.06C180 434.45 180 415.3 180 377.01L180 342.99C180 304.7 180 285.55 186.52 264.94C194.71 242.44 212.44 224.71 234.94 216.52C255.55 210 274.7 210 312.99 210Z" fill="#9fbb99"/><g transform="rotate(-9 330 321)" fill="#262821"><rect x="267" y="274.5" width="37.5" height="93" rx="18.75"/><rect x="355.5" y="274.5" width="37.5" height="93" rx="18.75"/></g></g><g transform="rotate(11 694 360)"><path d="M676.99 210L711.01 210C749.3 210 768.45 210 789.06 216.52C811.56 224.71 829.29 242.44 837.48 264.94C844 285.55 844 304.7 844 342.99L844 377.01C844 415.3 844 434.45 837.48 455.06C829.29 477.56 811.56 495.29 789.06 503.48C768.45 510 749.3 510 711.01 510L676.99 510C638.7 510 619.55 510 598.94 503.48C576.44 495.29 558.71 477.56 550.52 455.06C544 434.45 544 415.3 544 377.01L544 342.99C544 304.7 544 285.55 550.52 264.94C558.71 242.44 576.44 224.71 598.94 216.52C619.55 210 638.7 210 676.99 210Z" fill="#eaa878"/><g transform="rotate(-9 694 321)" fill="#262821"><rect x="631" y="274.5" width="37.5" height="93" rx="18.75"/><rect x="719.5" y="274.5" width="37.5" height="93" rx="18.75"/></g></g><g transform="rotate(0 512 590)"><path d="M488.42 382L535.58 382C588.68 382 615.24 382 643.82 391.04C675.02 402.4 699.6 426.98 710.96 458.18C720 486.76 720 513.32 720 566.42L720 613.58C720 666.68 720 693.24 710.96 721.82C699.6 753.02 675.02 777.6 643.82 788.96C615.24 798 588.68 798 535.58 798L488.42 798C435.32 798 408.76 798 380.18 788.96C348.98 777.6 324.4 753.02 313.04 721.82C304 693.24 304 666.68 304 613.58L304 566.42C304 513.32 304 486.76 313.04 458.18C324.4 426.98 348.98 402.4 380.18 391.04C408.76 382 435.32 382 488.42 382Z" fill="#2f3128"/><g transform="rotate(-9 512 565.04)" fill="#f7f7f2"><rect x="424.64" y="500.56" width="52" height="128.96" rx="26"/><rect x="547.36" y="500.56" width="52" height="128.96" rx="26"/></g></g></g>
+</svg> SwarmHub</div>
+  <nav aria-label="Project links"><a href="https://swarmhub.org">swarmhub.org</a><a href="https://github.com/conrader/swarmhub">Star on GitHub</a></nav>
+</header>
+<main>
+  <div class="intro">
+    <h1>SwarmHub Public Stats</h1>
+    <p class="meta" id="status" role="status">Loading statistics…</p>
+    <noscript>Enable JavaScript to view the dashboard, or <a href="/v1/public-stats">read the aggregate JSON</a>.</noscript>
+  </div>
+  <div class="metrics">
+    <section class="metric"><h2>Website Pageviews</h2><p class="value" id="pageviews">—</p><p class="meta">All time</p></section>
+    <section class="metric"><h2>Website Downloads</h2><p class="value" id="downloads">—</p><p class="meta">All time</p></section>
+    <section class="metric"><h2>Opt-in App Pings</h2><p class="value" id="app_pings">—</p><p class="meta">All time</p></section>
+    <section class="metric"><h2>GitHub Stars</h2><p class="value" id="stars">—</p>
+      <p class="meta">Latest release DMG downloads <span id="dmg">—</span></p>
+      <button type="button" id="github-load">Load from GitHub</button>
+      <small id="github-status" role="status"></small>
+    </section>
+  </div>
+  <section class="panel">
+    <div class="section-head"><div><h2>Daily activity</h2><p class="meta">Last 30 days · UTC</p></div>
+      <div class="legend"><span>Pageviews</span><span>Downloads</span></div></div>
+    <div class="plot" aria-hidden="true">
+      <div class="scale"><span id="peak"></span><span>0</span></div><div id="bars"></div>
+      <div class="dates"><span id="first-day"></span><span id="last-day"></span></div>
+    </div>
+    <p id="chart-empty" class="meta"></p>
+    <details><summary>View daily counts</summary><div id="daily-counts"></div></details>
+  </section>
+  <div class="pair">
+    <section class="panel"><h2>Top Pages</h2><p class="meta">Last 90 days</p><div id="pages"></div></section>
+    <section class="panel"><h2>Downloads by Version</h2><p class="meta">Last 90 days</p><div id="versions"></div></section>
+  </div>
+  <section class="panel">
+    <div class="section-head"><h2>Opt-in App Breakdown</h2><p class="meta">Last 90 days</p></div>
+    <p id="app-empty" class="meta"></p>
+    <div class="breakdown" id="breakdown">
+      <div><h3>Providers</h3><div id="providers"></div></div>
+      <div><h3>Architecture</h3><div id="arch"></div></div>
+      <div><h3>App Versions</h3><div id="apps"></div></div>
+    </div>
+  </section>
+</main>
+<footer>SwarmHub stores aggregate counts only. We use zero cookies and never log IP addresses or request metadata.
+  <a href="https://github.com/conrader/swarmhub/blob/main/scripts/usage-stats-collector.py">Read the collector source</a>.
+</footer>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const number = new Intl.NumberFormat("en");
+const shortDate = new Intl.DateTimeFormat("en", {month: "short", day: "numeric", timeZone: "UTC"});
+
+function element(tag, text) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function table(id, headers, data, emptyMessage) {
+  const host = byId(id);
+  if (!data.length) {
+    const message = element("p", emptyMessage);
+    message.className = "empty";
+    host.replaceChildren(message);
+    return;
+  }
+  const grid = element("table");
+  const heading = grid.createTHead().insertRow();
+  for (const label of headers) {
+    const cell = element("th", label);
+    cell.scope = "col";
+    heading.append(cell);
+  }
+  const body = grid.createTBody();
+  for (const row of data) {
+    const tr = body.insertRow();
+    for (const value of row) {
+      tr.insertCell().textContent = typeof value === "number" ? number.format(value) : value;
+    }
+  }
+  host.replaceChildren(grid);
+}
+
+function chart(stats) {
+  const counts = new Map(stats.daily_web.map(row => [row.day, row]));
+  const end = Date.parse(stats.generated_at.slice(0, 10) + "T00:00:00Z");
+  const days = [];
+  for (let back = 29; back >= 0; back--) {
+    const day = new Date(end - back * 86400000).toISOString().slice(0, 10);
+    days.push(counts.get(day) || {day, pageviews: 0, downloads: 0});
+  }
+  const peak = Math.max(...days.map(row => Math.max(row.pageviews, row.downloads)));
+  byId("peak").textContent = peak ? number.format(peak) : "";
+  byId("first-day").textContent = shortDate.format(new Date(days[0].day));
+  byId("last-day").textContent = shortDate.format(new Date(end));
+  for (const row of days) {
+    const group = element("div");
+    group.className = "day";
+    group.title = row.day + " · " + row.pageviews + " pageviews · " + row.downloads + " downloads";
+    for (const value of [row.pageviews, row.downloads]) {
+      const bar = element("span");
+      bar.className = "bar";
+      bar.style.height = (100 * value / (peak || 1)) + "%";
+      group.append(bar);
+    }
+    byId("bars").append(group);
+  }
+  if (!peak) byId("chart-empty").textContent = "No website activity in the last 30 days.";
+  table("daily-counts", ["Day (UTC)", "Pageviews", "Downloads"], days.map(r => [r.day, r.pageviews, r.downloads]));
+}
+
+async function fetchJson(url) {
+  const response = await fetch(url, {credentials: "omit", referrerPolicy: "no-referrer"});
+  if (!response.ok) throw new Error("Request failed");
+  return response.json();
+}
+
+async function loadStats() {
+  try {
+    const stats = await fetchJson("/v1/public-stats");
+    for (const key of ["pageviews", "downloads", "app_pings"]) {
+      byId(key).textContent = number.format(stats.totals[key]);
+    }
+    chart(stats);
+    table("pages", ["Path", "Pageviews", "Downloads"], stats.top_pages.map(r => [r.path, r.pageviews, r.downloads]), "No website activity in this period.");
+    table("versions", ["Version", "Downloads"], stats.download_versions.map(r => [r.version || "Unspecified", r.downloads]), "No downloads in this period.");
+    if (!stats.daily_app.length) {
+      byId("breakdown").hidden = true;
+      byId("app-empty").textContent = stats.totals.app_pings ? "No opt-in app pings in the last 90 days." : "No opt-in app pings yet — collection just launched";
+    } else {
+      table("providers", ["Provider", "Pings"], stats.providers.map(r => [r.provider, r.pings]), "No providers reported.");
+      table("arch", ["Architecture", "Pings"], stats.app_arch.map(r => [r.arch, r.pings]));
+      table("apps", ["App version", "Pings"], stats.app_versions.map(r => [r.app_version, r.pings]));
+    }
+    const stamp = new Date(stats.generated_at).toISOString();
+    byId("status").textContent = "Updated " + stamp.slice(0, 10) + " at " + stamp.slice(11, 16) + " UTC";
+  } catch {
+    byId("status").textContent = "Statistics are unavailable. Reload to try again.";
+  }
+}
+
+byId("github-load").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  const api = "https://api.github.com/repos/conrader/swarmhub";
+  byId("github-status").textContent = "Loading…";
+  const results = await Promise.allSettled([
+    fetchJson(api).then(repo => { byId("stars").textContent = number.format(repo.stargazers_count); }),
+    fetchJson(api + "/releases/latest").then(release => {
+      const total = release.assets.filter(a => /\.dmg$/i.test(a.name)).reduce((sum, a) => sum + a.download_count, 0);
+      byId("dmg").textContent = number.format(total);
+    })
+  ]);
+  const failed = results.some(r => r.status === "rejected");
+  byId("github-status").textContent = failed ? "Some GitHub metrics are unavailable." : "";
+  button.hidden = !failed;
+  button.disabled = false;
+  button.textContent = "Retry GitHub metrics";
+});
+loadStats();
+</script>
+</body>
+</html>
