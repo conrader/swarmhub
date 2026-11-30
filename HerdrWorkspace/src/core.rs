@@ -12,6 +12,9 @@ const LABEL: &str = "swarmhub.workspace";
 const LABEL_VALUE: &str = "agent";
 const LAUNCH_LABEL: &str = "swarmhub.launch";
 const TEMPLATE_LABEL: &str = "swarmhub.direct-template";
+/// A terminal that signs an AI program in again (`crate::ai_sign_in`): never a bot's agent, never in the roster.
+const SIGN_IN_VALUE: &str = "sign-in";
+const SIGN_IN_LABEL: &str = "swarmhub.sign-in";
 #[cfg(any(test, feature = "fleet-test-fixture"))]
 pub(crate) const COMPLETION_START: &str = "fixture.terminal.run";
 #[cfg(any(test, feature = "fleet-test-fixture"))]
@@ -565,6 +568,38 @@ impl Core {
         Ok(list.terminals)
     }
 
+    /// Starts `line` in a terminal that signs `program` in, or returns the one that is still doing so.
+    pub(crate) async fn start_sign_in(&self, program: &str, line: &str) -> Result<Terminal, Failure> {
+        #[derive(Deserialize)]
+        struct List {
+            terminals: Vec<Terminal>,
+        }
+        let list: List = self
+            .rpc("terminal.list", json!({"labels":{(LABEL):SIGN_IN_VALUE}}), 5, false)
+            .await?;
+        if let Some(open) = list.terminals.into_iter().find(|t| t.signs_in() == Some(program) && t.require_live().is_ok()) {
+            return Ok(open);
+        }
+        let mut params = json!({
+            "name":format!("sign-in-{program}"),"argv":[],"line":line,"wait":false,"no_parent":true,
+            "labels":{(LABEL):SIGN_IN_VALUE,(SIGN_IN_LABEL):program},"size":{"cols":200,"rows":40},
+            "env":{(crate::vault::KEY_FILE):""}
+        });
+        if let Some(path) = agent_path() {
+            params["env"]["PATH"] = path.into();
+        }
+        if let Some(cwd) = agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))? {
+            params["cwd"] = cwd.into();
+        }
+        let terminal: Terminal = self.rpc("terminal.run", params, 30, true).await?;
+        if terminal.signs_in() == Some(program) { Ok(terminal) } else { Err(Failure::Uncertain) }
+    }
+
+    /// What a sign-in terminal shows now.
+    pub(crate) async fn sign_in_screen(&self, terminal: &Terminal) -> Result<String, Failure> {
+        Ok(self.read_screen(terminal).await?.text)
+    }
+
     pub async fn templates(&self) -> Result<Vec<Template>, Failure> {
         #[derive(Deserialize)]
         struct List {
@@ -695,6 +730,19 @@ impl Core {
             .await?;
         terminal.hydrate_template();
         if terminal.address == id && terminal.created_ms == created && terminal.managed() {
+            Ok(terminal)
+        } else {
+            Err(Failure::Missing)
+        }
+    }
+
+    /// A sign-in terminal this server started, by its address and start time.
+    pub(crate) async fn sign_in_terminal(&self, id: &str, created: u64) -> Result<Terminal, Failure> {
+        if !local_address(id) {
+            return Err(Failure::Missing);
+        }
+        let terminal: Terminal = self.rpc("terminal.get", json!({"terminal":id}), 5, false).await?;
+        if terminal.address == id && terminal.created_ms == created && terminal.signs_in().is_some() {
             Ok(terminal)
         } else {
             Err(Failure::Missing)
@@ -1002,6 +1050,13 @@ impl Terminal {
 
     pub(crate) fn turn(&self) -> u64 {
         self.turn
+    }
+
+    /// The AI program this terminal signs in, when it is one of the server's sign-in terminals.
+    pub(crate) fn signs_in(&self) -> Option<&str> {
+        (local_address(&self.address) && self.labels.get(LABEL).is_some_and(|label| label == SIGN_IN_VALUE))
+            .then(|| self.labels.get(SIGN_IN_LABEL).map(String::as_str))
+            .flatten()
     }
 
     fn managed(&self) -> bool {

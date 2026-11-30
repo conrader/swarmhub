@@ -1,4 +1,5 @@
 mod activity;
+mod ai_sign_in;
 mod agent;
 mod alerts;
 mod appearance;
@@ -185,6 +186,9 @@ impl Workspace {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = std::env::args_os().nth(1) {
+        if command == "sign-in" {
+            return ai_sign_in::cli();
+        }
         if command == "codex-account" || command == "claude-account" {
             return runtime_account::cli(command == "codex-account").await;
         }
@@ -376,7 +380,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(memory_proposals::routes())
         .merge(email_drafts::routes())
         .merge(runtimes::model_discovery::routes())
-        .merge(runtime_account::routes())
+        .merge(runtime_account::routes().merge(ai_sign_in::routes()))
         .merge(opencode_agent::models::routes())
         .merge(slack_events::routes())
         .merge(terminal::routes())

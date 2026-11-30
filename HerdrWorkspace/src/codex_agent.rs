@@ -15,7 +15,7 @@ pub(crate) mod stream;
 pub(crate) mod trust;
 pub(crate) use models::Catalog as ModelCatalog;
 
-fn executable() -> Command {
+pub(crate) fn executable() -> Command {
     crate::service::agent_command("codex", "SWARMHUB_CODEX_BIN")
 }
 

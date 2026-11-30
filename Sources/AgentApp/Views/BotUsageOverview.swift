@@ -68,6 +68,9 @@ private struct RuntimeAccountRow: View {
     let template: String?
     @State private var account: HerdrClient.RuntimeAccount?
     @State private var unavailable = false
+    @State private var signIn: HerdrClient.SignInStart?
+    @State private var signInError: String?
+    @State private var checks = 0
 
     var body: some View {
         HStack(spacing: 6) {
@@ -79,9 +82,18 @@ private struct RuntimeAccountRow: View {
                 case .unreported: Text("CLI account unreported")
                 }
             } else if unavailable { Text("CLI status unavailable") }
+            if account?.state != .signedIn && (account != nil || unavailable) {
+                Spacer(minLength: 2)
+                Button("Sign in…") { startSignIn() }.buttonStyle(.link)
+            }
         }
         .font(.caption).foregroundStyle(.secondary)
-        .task {
+        .contextMenu { Button("Sign in again…") { startSignIn() } }
+        .help(signInError ?? "")
+        .sheet(item: $signIn) { start in
+            AISignInSheet(server: server, start: start) { checks += 1 }
+        }
+        .task(id: checks) {
             while !Task.isCancelled {
                 do {
                     let next = try await store.herdrClient(for: server).runtimeAccount(template: template)
@@ -97,6 +109,17 @@ private struct RuntimeAccountRow: View {
                     unavailable = true
                 }
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
+    }
+
+    private func startSignIn() {
+        Task {
+            do {
+                signIn = try await store.herdrClient(for: server).startSignIn(template: template)
+                signInError = nil
+            } catch {
+                signInError = error.localizedDescription
             }
         }
     }

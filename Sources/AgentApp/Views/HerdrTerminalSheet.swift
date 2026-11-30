@@ -122,6 +122,65 @@ struct SetupSignInSheet: View {
     }
 }
 
+/// An AI program signing in again on its server, in the terminal the server started for it: the sign-in page opens
+/// here on the Mac, the one-time code can be copied, and the sheet closes when the program's login ends.
+struct AISignInSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let server: HerdrServer
+    let start: HerdrClient.SignInStart
+    let finished: () -> Void
+    @State private var terminal: (url: URL, token: String)?
+    @State private var status: HerdrClient.SignInStatus?
+    @State private var copied = false
+    @State private var error: String?
+
+    var body: some View {
+        let title = "Sign in to " + start.program
+        TerminalSheetLayout(heading: title) {
+            if let page = status?.page { Button("Open sign-in page") { NSWorkspace.shared.open(page) }.keyboardShortcut(.defaultAction) }
+            if let code = status?.code {
+                Button(copied ? "Copied" : "Copy code \(code)") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(code, forType: .string)
+                    copied = true
+                }
+            }
+            Button("Done") { dismiss() }
+        } content: {
+            Text(AISignInSheet.hint(code: status?.code != nil)).font(.callout).foregroundStyle(.secondary)
+            if let error { Text(error).foregroundStyle(AppColor.caution).textSelection(.enabled) }
+            if let terminal {
+                TerminalSurface(url: terminal.url, token: terminal.token, agent: start.agent, name: title,
+                                target: nil, confirmed: {}, failed: { error = $0 })
+            } else if error == nil { ProgressView("Connecting…") }
+        }
+        .task {
+            do {
+                let client = try store.herdrClient(for: server)
+                terminal = (try await client.connectedBaseURL().appendingPathComponent("chat-terminal"), client.token)
+                while !Task.isCancelled {
+                    let next = try await client.signInStatus(start.agent)
+                    try Task.checkCancellation()
+                    guard next.live else {
+                        finished()
+                        dismiss()
+                        return
+                    }
+                    // Keep the link once found: the terminal may scroll it away while the person signs in.
+                    status = .init(live: true, url: next.url ?? status?.url, code: next.code ?? status?.code)
+                    try await Task.sleep(for: .seconds(1))
+                }
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+
+    static func hint(code: Bool) -> String {
+        code ? "Open the sign-in page on any device, sign in, and enter the code."
+             : "Open the sign-in page, sign in, and if it shows a code, paste it into the terminal below."
+    }
+}
+
 struct TerminalSheetLayout<Controls: View, Content: View>: View {
     let heading: String
     @ViewBuilder var controls: () -> Controls

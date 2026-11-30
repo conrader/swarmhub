@@ -172,7 +172,11 @@ async fn session(w: Workspace, id: String, created: u64, mut ws: WebSocket) {
         if let Some(expected) = &connect.expected_core {
             if w.core.identify().await.ok()?.core.id != *expected { return None; }
         }
-        let agent = w.core.agent(&id, created).await.ok()?;
+        // A bot's agent, or a terminal that signs an AI program in again.
+        let agent = match w.core.agent(&id, created).await {
+            Ok(agent) => agent,
+            Err(_) => w.core.sign_in_terminal(&id, created).await.ok()?,
+        };
         agent.require_live().ok()?;
         attach(
             &w.core.0,
