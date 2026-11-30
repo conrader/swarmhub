@@ -117,6 +117,7 @@ private func item(_ id: String, enabled: Bool = true) -> QuickSwitcherModel.Item
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let first = Bot(name: "Forge", backend: .herdr), second = Bot(name: "Scout", backend: .herdr)
     store.bots = [first, second]
+    store.setAutoHideFinishedHelpers(false)
     let owner = HerdrClient.AgentRef(address: "qa", createdMs: 1)
     let shell = HerdrClient.Helper(address: "worker", createdMs: 2, name: "Build", state: "live")
     let leaf = HerdrClient.NativeThread(id: "leaf", parent: "root", name: "Check", model: nil,

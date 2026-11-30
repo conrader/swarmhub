@@ -23,6 +23,7 @@ import Foundation
     var didLaunchRecovery = false; var roundsAtLaunch: Set<UUID> = []
     var pathDown = false
     var connectivityTask: Task<Void, Never>?; var terminateObserver: NSObjectProtocol?
+    var finishedHelperHideTask: Task<Void, Never>?; var finishedHelperHideDeadline: Date?
     /// P28: queued steers per turn (keyed by the turn's first reply row) and the row a split turn now streams into.
     var steers: [UUID: PendingSteer] = [:]; var parts: [UUID: ChatMessage] = [:]
     /// Requests still awaiting a delivery result, including after their turn ends.

@@ -19,8 +19,24 @@ struct SettingsSimplePane: View {
                 SettingsPersonSection()
                 appearanceGroup
                 SettingBlock(title: "Finished helpers", detail: "Choose which helper conversations stay in the sidebar. Their replies remain available in session history.") {
-                    VStack(alignment: .leading) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Toggle("Automatically hide finished helpers", isOn: Binding(get: { store.autoHideFinishedHelpers }, set: store.setAutoHideFinishedHelpers))
+                        if store.autoHideFinishedHelpers {
+                            let mins = store.autoHideFinishedHelpersMinutes
+                            Stepper(
+                                value: Binding(get: { store.autoHideFinishedHelpersMinutes }, set: store.setAutoHideFinishedHelpersMinutes),
+                                in: AppStore.autoHideFinishedHelpersMinutesRange
+                            ) {
+                                HStack {
+                                    Text("Hide after")
+                                    Spacer()
+                                    Text(mins == 0 ? "Immediately" : "\(mins) min").monospacedDigit()
+                                }
+                            }
+                            .frame(maxWidth: 360)
+                            .accessibilityLabel("Hide finished helpers after minutes")
+                            .accessibilityValue(mins == 0 ? "Immediately" : "\(mins) minutes")
+                        }
                         if store.hasRemovedSidebarHelpers {
                             Button("Restore manually removed helpers") { store.restoreSidebarHelpers() }
                         }

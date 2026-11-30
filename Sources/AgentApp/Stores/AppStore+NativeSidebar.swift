@@ -110,6 +110,20 @@ enum SidebarSessionItem: Identifiable {
         }
     }
 
+    var finishedAt: Date? {
+        guard finished else { return nil }
+        switch self {
+        case .native(let row, _, _):
+            let ms = row.thread.completedMs ?? row.thread.createdMs
+            return ms > 0 ? Date(timeIntervalSince1970: Double(ms) / 1000) : nil
+        case .workspace(let row):
+            if let ms = row.helper.reply?.atMs, ms > 0 {
+                return Date(timeIntervalSince1970: Double(ms) / 1000)
+            }
+            return row.helper.createdMs > 0 ? Date(timeIntervalSince1970: Double(row.helper.createdMs) / 1000) : nil
+        }
+    }
+
     func withVisibleChildren(_ hasChildren: Bool) -> Self {
         switch self {
         case .workspace(var row):
@@ -212,14 +226,36 @@ extension AppStore {
         let visible = listedSessionRows(under: parent, for: bot, includingFolded: includeNestedFolds)
         let removed = removedHelpers(for: bot)
         guard autoHideFinishedHelpers || !removed.isEmpty else { return visible }
+        let current = now()
+        let delay = TimeInterval(autoHideFinishedHelpersMinutes * 60)
         // A finished parent can still own a working child, including inside a folded branch.
         let full = includeNestedFolds ? visible : listedSessionRows(under: parent, for: bot, includingFolded: true)
         var keep = Set<SidebarSessionID>()
         var parentsWithChildren = Set<SidebarSessionID>()
         var ancestors: [SidebarSessionItem] = []
+        var nextExpiry: Date?
         for item in full {
             while let last = ancestors.last, last.depth >= item.depth { ancestors.removeLast() }
-            if !item.finished || (!autoHideFinishedHelpers && !removed.contains(item.removalKey)) {
+            let manuallyRemoved = item.finished && removed.contains(item.removalKey)
+            let autoHidden: Bool
+            if item.finished && autoHideFinishedHelpers {
+                if delay <= 0 {
+                    autoHidden = true
+                } else if let ended = item.finishedAt {
+                    let hideAt = ended.addingTimeInterval(delay)
+                    if current >= hideAt {
+                        autoHidden = true
+                    } else {
+                        autoHidden = false
+                        if nextExpiry == nil || hideAt < nextExpiry! { nextExpiry = hideAt }
+                    }
+                } else {
+                    autoHidden = true
+                }
+            } else {
+                autoHidden = false
+            }
+            if !manuallyRemoved && !autoHidden {
                 keep.insert(item.sidebarID)
                 for ancestor in ancestors {
                     keep.insert(ancestor.sidebarID)
@@ -228,9 +264,25 @@ extension AppStore {
             }
             ancestors.append(item)
         }
+        if let nextExpiry { scheduleFinishedHelperAutoHide(at: nextExpiry, now: current) }
         return visible.compactMap { item in
             guard keep.contains(item.sidebarID) else { return nil }
             return item.withVisibleChildren(parentsWithChildren.contains(item.sidebarID))
+        }
+    }
+
+    private func scheduleFinishedHelperAutoHide(at deadline: Date, now current: Date) {
+        guard launchWorkEnabled else { return }
+        if let existing = turns.finishedHelperHideDeadline, existing <= deadline, turns.finishedHelperHideTask != nil { return }
+        turns.finishedHelperHideTask?.cancel()
+        turns.finishedHelperHideDeadline = deadline
+        let wait = max(0.25, deadline.timeIntervalSince(current) + 0.25)
+        turns.finishedHelperHideTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled, let self else { return }
+            self.turns.finishedHelperHideTask = nil
+            self.turns.finishedHelperHideDeadline = nil
+            self.objectWillChange.send()
         }
     }
 
@@ -273,10 +325,38 @@ private extension SidebarSessionItem {
 }
 
 extension AppStore {
-    var autoHideFinishedHelpers: Bool { defaults.bool(forKey: "sidebar.autoHideFinishedHelpers") }
+    static let autoHideFinishedHelpersKey = "sidebar.autoHideFinishedHelpers"
+    static let autoHideFinishedHelpersMinutesKey = "sidebar.autoHideFinishedHelpersMinutes"
+    static let defaultAutoHideFinishedHelpersMinutes = 5
+    static let autoHideFinishedHelpersMinutesRange = 0...120
+
+    var autoHideFinishedHelpers: Bool {
+        defaults.object(forKey: Self.autoHideFinishedHelpersKey) as? Bool ?? true
+    }
 
     func setAutoHideFinishedHelpers(_ enabled: Bool) {
-        defaults.set(enabled, forKey: "sidebar.autoHideFinishedHelpers")
+        defaults.set(enabled, forKey: Self.autoHideFinishedHelpersKey)
+        turns.finishedHelperHideTask?.cancel()
+        turns.finishedHelperHideTask = nil
+        turns.finishedHelperHideDeadline = nil
+        objectWillChange.send()
+    }
+
+    var autoHideFinishedHelpersMinutes: Int {
+        guard let raw = defaults.object(forKey: Self.autoHideFinishedHelpersMinutesKey) as? Int else {
+            return Self.defaultAutoHideFinishedHelpersMinutes
+        }
+        return min(max(raw, Self.autoHideFinishedHelpersMinutesRange.lowerBound),
+                   Self.autoHideFinishedHelpersMinutesRange.upperBound)
+    }
+
+    func setAutoHideFinishedHelpersMinutes(_ minutes: Int) {
+        let clamped = min(max(minutes, Self.autoHideFinishedHelpersMinutesRange.lowerBound),
+                          Self.autoHideFinishedHelpersMinutesRange.upperBound)
+        defaults.set(clamped, forKey: Self.autoHideFinishedHelpersMinutesKey)
+        turns.finishedHelperHideTask?.cancel()
+        turns.finishedHelperHideTask = nil
+        turns.finishedHelperHideDeadline = nil
         objectWillChange.send()
     }
 
