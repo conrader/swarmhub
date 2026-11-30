@@ -1,21 +1,39 @@
 # SwarmHub
 
-**One native Mac chat app for your own team of AI agents.** Run Claude Code, Codex, Gemini CLI, and OpenCode as persistent chat bots on your Mac or over SSH on your own servers—with Auto mode, live tool steps, on-demand helpers, server-kept multi-bot `/goal` loops, and zero-token triggers. You can also bring an existing Grok bot to your Mac and pick any model it runs on.
+[![Latest release](https://img.shields.io/github/v/release/conrader/swarmhub?style=flat-square&label=release)](https://github.com/conrader/swarmhub/releases/latest)
+![macOS 14 or later](https://img.shields.io/badge/macOS-14%2B-14161A?style=flat-square&logo=apple)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/conrader/swarmhub?style=flat-square)](https://github.com/conrader/swarmhub)
 
-[Website (swarmhub.org)](https://swarmhub.org) · [Mac releases](https://github.com/conrader/swarmhub/releases/latest) · [Try the sample](#try-the-sample) · [Quick start](#quick-start)
+**SwarmHub is a native Mac chat app that runs Claude Code, Codex, Gemini CLI, and OpenCode as persistent bots on your Mac or over SSH on your own servers.** You bring the subscriptions or API providers you already use, follow each bot's tool steps as it works, and hand work from one bot to the next; the code is MIT-licensed.
+
+[Website](https://swarmhub.org) · [Download for Mac](https://github.com/conrader/swarmhub/releases/latest) · [Quick start](#quick-start) · [Features](docs/FEATURES.md) · [Guide](docs/guide.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/chat-main-bot.png">
   <img src="docs/screenshots/light/chat-main-bot.png" alt="SwarmHub Mac chat showing a team of specialist bots with inline approval cards." width="760">
 </picture>
 
-### Try the sample
+## Quick start
 
-On a fresh install, close the setup window and choose **Look around with sample bots** in the main window. Patch opens with a release-notes request. Choose **Hand off to Scout**, then **Read Patch’s draft** to review the result. Expand **Jarvis** to inspect its **tests** and **rename** sessions. The example is stored locally and uses no model quota. In a new real bot’s chat, choose **Draft release notes** for an editable prompt. Compare the answer with [the sample output](docs/guide.md#release-notes-example).
+1. **Download.** Open the [latest release](https://github.com/conrader/swarmhub/releases/latest) and take the `.dmg` from its assets. It is a signed, Apple-notarized build for Apple silicon and Intel Macs on macOS 14 or later. Open it and drag SwarmHub to Applications.
+2. <a id="try-the-sample"></a>**Try the sample: about 30 seconds, no model quota.** On a fresh install, close the setup window and choose **Look around with sample bots** in the main window. Patch opens with a release-notes request. Choose **Hand off to Scout**, then **Read Patch’s draft** to review the result. Expand **Jarvis** to inspect its **tests** and **rename** sessions. The example is stored locally and uses no model quota.
+3. **Connect your own agents.** Install and sign in to Claude Code, Codex, Gemini CLI (beta), or OpenCode, then follow [Set up your own bots](#set-up-your-own-bots). Bots run on this Mac or on a macOS or Linux server over SSH. Your agent provider handles billing.
 
-### Switching from Grok Bot
+<!-- HOMEBREW SLOT. The tap conrader/homebrew-swarmhub is not published yet, so no brew command is offered here.
+     When the cask PR lands and the tap passes its audit, add this line to step 1, beside the DMG:
+     brew install --cask conrader/swarmhub/swarmhub -->
 
-Choose **Bring my Grok bot**, select a bot, and review the available history. You can import recent messages from the local cache. The archive stays readable on your Mac. The bot’s new agent gets the imported bot’s instructions and reads the imported conversation before its first reply, so it can carry on; a long conversation is summarised first.
+If the sample handoff fits how you work, [star SwarmHub on GitHub](https://github.com/conrader/swarmhub). It helps other developers find it.
+
+## Why SwarmHub
+
+| Where you work | When it fits | How you review the work |
+| --- | --- | --- |
+| Terminal with an agent CLI | You want direct control of one shell session in a project folder. | Read the CLI output in that session. |
+| Cursor | You want an agent to edit the code that is open in your editor. | Inspect its changes and commands beside your code. |
+| Web chat | You want to discuss a question, a screenshot, or an uploaded file in a browser. | Read the reply against what you put in the conversation. |
+| **SwarmHub** | You want named CLI bots on your Mac or SSH server that keep running and pass work to each other. | Open a bot’s chat, expand its tool steps, and answer pending approvals in **Needs Attention**. |
 
 ## How it works
 
@@ -51,14 +69,20 @@ The full picture, with the message flow, the security boundaries and a map of th
 
 Details: [Features](docs/FEATURES.md).
 
-## Quick start
+## Set up your own bots
 
-The native app requires macOS 14 or later. Check the version on the [releases page](https://github.com/conrader/swarmhub/releases). The Herdr-based app starts at 0.8.0. The new welcome screen and run summaries described here are in this checkout.
+The native app requires macOS 14 or later. The machine that runs your bots needs at least one agent CLI installed and signed in: Claude Code, Codex, Gemini CLI (beta), or OpenCode.
 
-1. Open the packaged app, or run `./scripts/run.sh` from this checkout on a Mac with Xcode.
-2. Choose **Codex**, **Claude Code**, **Both**, or **API provider**, then **Set up on this Mac**. For Codex, Recommended prefers Sol, then Terra. With Claude Code, it prefers Sonnet. For API access, connect OpenRouter or another provider in OpenCode and use its configured default or choose a listed model such as DeepSeek or Qwen. **Set Up This Mac** installs Herdr Core and the SwarmHub service if needed. For a remote machine, use the [server setup guide](docs/guide.md#get-started).
-3. Review the bot and model. Create the bot to open its chat immediately, or use **More options** for project setup when available. Choosing Both creates one main bot. Add another later for a specific task.
-4. Choose **Draft release notes**, edit the changes, and press Send. The finished reply shows elapsed time, observed tool calls, and the launch model when the server reports it. Your agent provider handles billing.
+1. **Open SwarmHub.** On a fresh install the setup window opens by itself. Later, open it with **Set up…** in the quick switcher (⌘K). To run from source instead, use `./scripts/run.sh` from a checkout on a Mac with Xcode.
+2. **Choose where bots run.** Pick **This Mac** or **A server**, then **Continue**. On a Mac that is not set up yet, **Set Up This Mac** installs Herdr Core and the SwarmHub service. For a server, enter the SSH host you use in Terminal and press **Connect**; if the workspace is not installed there yet, **Set up on server** installs it. See the [server setup guide](docs/guide.md#get-started).
+3. **Create the main bot.** Choose **Create a bot**, name it, and pick its **AI** and **Model**. **Model** starts on **Recommended**, shown with the model it resolves to. On Codex that is a model from the Sol family (IDs such as `gpt-6.2-sol`) when your account offers one, then Terra, then the first model listed. On Claude Code it is Sonnet when offered. On OpenCode it is the default of the provider you connected there, such as OpenRouter, or you can pick a listed model such as DeepSeek or Qwen. Create the bot to open its chat immediately, or use **More options** for the optional steps.
+4. **Send a first task.** In the new bot’s chat, choose **Draft release notes**, edit the changes, and press Send. The finished reply shows elapsed time, observed tool calls, and the launch model when the server reports it. Compare the answer with [the sample output](docs/guide.md#release-notes-example). Your agent provider handles billing.
+
+## Migration
+
+### Switching from Grok Bot
+
+Choose **Bring my Grok bot**, select a bot, and review the available history. You can import recent messages from the local cache. The archive stays readable on your Mac. The bot’s new agent gets the imported bot’s instructions and reads the imported conversation before its first reply, so it can carry on; a long conversation is summarised first.
 
 ## Screens
 
