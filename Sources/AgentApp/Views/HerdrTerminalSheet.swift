@@ -138,7 +138,7 @@ struct AISignInSheet: View {
     var body: some View {
         let title = "Sign in to " + start.program
         TerminalSheetLayout(heading: title) {
-            if let page = status?.page { Button("Open sign-in page") { NSWorkspace.shared.open(page) }.keyboardShortcut(.defaultAction) }
+            if let page = status?.page { Button("Open sign-in page") { ExternalLink.open(page) }.keyboardShortcut(.defaultAction) }
             if let code = status?.code {
                 Button(copied ? "Copied" : "Copy code \(code)") {
                     NSPasteboard.general.clearContents()

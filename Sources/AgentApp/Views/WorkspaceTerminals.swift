@@ -332,6 +332,7 @@ struct TerminalOutput: View {
     @State private var output: String?
     /// Where a detached worker's log is drawn as a terminal; nil for a live agent's screen.
     @State private var jobLog: URL?
+    @State private var askedJobLog = false
     @State private var problem: String?
 
     var body: some View {
@@ -375,7 +376,13 @@ struct TerminalOutput: View {
                         struct Tail: Decodable { let text: String? }
                         let tail: Tail = try await client.get("/api/codejobs/\(host)/\(owner.uuidString.lowercased())/\(key)/output")
                         guard let tail = tail.text else { problem = "The worker has ended or its output is unavailable."; return }
-                        if jobLog == nil { jobLog = try await client.connectedBaseURL().appendingPathComponent("job-log") }
+                        // An older server has no job-log page: its log stays in the text grid.
+                        if !askedJobLog {
+                            if try await client.workspace().jobLog == true {
+                                jobLog = try await client.connectedBaseURL().appendingPathComponent("job-log")
+                            }
+                            askedJobLog = true
+                        }
                         text = tail
                     }
                     try Task.checkCancellation()

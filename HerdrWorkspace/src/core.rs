@@ -15,6 +15,8 @@ const TEMPLATE_LABEL: &str = "swarmhub.direct-template";
 /// A terminal that signs an AI program in again (`crate::ai_sign_in`): never a bot's agent, never in the roster.
 const SIGN_IN_VALUE: &str = "sign-in";
 const SIGN_IN_LABEL: &str = "swarmhub.sign-in";
+/// The template whose environment a sign-in terminal runs in: two templates of one program may sign in different accounts.
+const SIGN_IN_TEMPLATE_LABEL: &str = "swarmhub.sign-in-template";
 #[cfg(any(test, feature = "fleet-test-fixture"))]
 pub(crate) const COMPLETION_START: &str = "fixture.terminal.run";
 #[cfg(any(test, feature = "fleet-test-fixture"))]
@@ -568,8 +570,8 @@ impl Core {
         Ok(list.terminals)
     }
 
-    /// Starts `line` in a terminal that signs `program` in, or returns the one that is still doing so.
-    pub(crate) async fn start_sign_in(&self, program: &str, line: &str) -> Result<Terminal, Failure> {
+    /// Starts `line` in a terminal that signs `program` in for `template`, or returns the one that is still doing so.
+    pub(crate) async fn start_sign_in(&self, program: &str, template: &str, line: &str) -> Result<Terminal, Failure> {
         #[derive(Deserialize)]
         struct List {
             terminals: Vec<Terminal>,
@@ -577,12 +579,15 @@ impl Core {
         let list: List = self
             .rpc("terminal.list", json!({"labels":{(LABEL):SIGN_IN_VALUE}}), 5, false)
             .await?;
-        if let Some(open) = list.terminals.into_iter().find(|t| t.signs_in() == Some(program) && t.require_live().is_ok()) {
+        let same = |t: &Terminal| {
+            t.signs_in() == Some(program) && t.labels.get(SIGN_IN_TEMPLATE_LABEL).map(String::as_str) == Some(template)
+        };
+        if let Some(open) = list.terminals.into_iter().find(|t| same(t) && t.require_live().is_ok()) {
             return Ok(open);
         }
         let mut params = json!({
             "name":format!("sign-in-{program}"),"argv":[],"line":line,"wait":false,"no_parent":true,
-            "labels":{(LABEL):SIGN_IN_VALUE,(SIGN_IN_LABEL):program},"size":{"cols":200,"rows":40},
+            "labels":{(LABEL):SIGN_IN_VALUE,(SIGN_IN_LABEL):program,(SIGN_IN_TEMPLATE_LABEL):template},"size":{"cols":200,"rows":40},
             "env":{(crate::vault::KEY_FILE):""}
         });
         if let Some(path) = agent_path() {
@@ -592,7 +597,7 @@ impl Core {
             params["cwd"] = cwd.into();
         }
         let terminal: Terminal = self.rpc("terminal.run", params, 30, true).await?;
-        if terminal.signs_in() == Some(program) { Ok(terminal) } else { Err(Failure::Uncertain) }
+        if same(&terminal) { Ok(terminal) } else { Err(Failure::Uncertain) }
     }
 
     /// What a sign-in terminal shows now.
