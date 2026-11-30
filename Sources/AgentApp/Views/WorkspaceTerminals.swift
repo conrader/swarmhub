@@ -204,7 +204,9 @@ struct WorkspaceTerminals: View {
                 FloatingWindowLevel(floating: floating)
             }
         }
-        .frame(minWidth: docked ? 240 : 540, idealWidth: docked ? 330 : 740, minHeight: docked ? 180 : 320)
+        .frame(minWidth: docked ? ChromeMetrics.infoWidth.min : 540,
+               idealWidth: docked ? ChromeMetrics.infoWidth.ideal : 740,
+               minHeight: docked ? 180 : 320)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(docked ? "inspector.terminal" : "workspace.terminals")
         .task(id: server.id + (selected == nil ? "-list" : "-preview")) {

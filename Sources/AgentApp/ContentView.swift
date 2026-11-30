@@ -30,9 +30,19 @@ struct ContentView: View {
     }
 
     @ViewBuilder private func inspector<Panel: View>(@ViewBuilder details: () -> Panel) -> some View {
-        if let request = store.inspectorTerminal {
-            WorkspaceTerminals(request: request, docked: true).id(request.id)
-        } else { details() }
+        let showingTerminal = store.inspectorTerminal != nil
+        ZStack {
+            details()
+                .opacity(showingTerminal ? 0 : 1)
+                .allowsHitTesting(!showingTerminal)
+                .accessibilityHidden(showingTerminal)
+            if let request = store.inspectorTerminal {
+                WorkspaceTerminals(request: request, docked: true)
+                    .id(request.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(AppColor.panel)
+            }
+        }
     }
 
     private func workspace(detailsVisible: Bool) -> some View {
