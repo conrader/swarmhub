@@ -1,12 +1,12 @@
 # SwarmHub
 
-**Bring your Grok bot to your Mac and choose the model it runs on.** Start with one assistant on your Mac or your server, then add a bot when you have a job for it. Use Codex, Claude Code, both, or your own API provider through OpenCode. Google's Gemini CLI can run a bot too, in beta. Each bot can use **Recommended** or a model you pick.
+**One native Mac chat app for your own team of AI agents.** Run Claude Code, Codex, Gemini CLI, and OpenCode as persistent chat bots on your Mac or over SSH on your own servers—with Auto mode, live tool steps, on-demand helpers, server-kept multi-bot `/goal` loops, and zero-token triggers. You can also bring an existing Grok bot to your Mac and pick any model it runs on.
 
-[Mac releases](https://github.com/conrader/swarmhub/releases) · [Try the sample](#try-the-sample) · [Set up a real bot](#quick-start)
+[Website (swarmhub.org)](https://swarmhub.org) · [Mac releases](https://github.com/conrader/swarmhub/releases/latest) · [Try the sample](#try-the-sample) · [Quick start](#quick-start)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/chat-steps.png">
-  <img src="docs/screenshots/light/chat-steps.png" alt="A bot working in chat with the commands it runs visible under its reply." width="760">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/chat-main-bot.png">
+  <img src="docs/screenshots/light/chat-main-bot.png" alt="SwarmHub Mac chat showing a team of specialist bots with inline approval cards." width="760">
 </picture>
 
 ### Try the sample
@@ -35,17 +35,19 @@ The full picture, with the message flow, the security boundaries and a map of th
 
 ## What you can do
 
-- **Finish a task in Mac chat.** Review a permission request, answer a terminal prompt, and open the files or Pages published with the reply.
-- **Choose where bots run.** This Mac, or a server the app reaches with your SSH login. A server by address and access key is under **Advanced**. The setup window checks the connection and says what is wrong when it fails.
-- **Keep a team of bots.** A bot has a name, an avatar, instructions, an AI and a model. The AIs and models offered are the ones your server lists; the app keeps no list of its own.
+- **Auto mode and per-bot autonomy levels.** Auto mode is on by default: bots work inside their sandboxes and an automatic command reviewer handles routine wider-access requests. Set **Details → Approvals → Autonomy** per bot (or across the whole server) to **Asks first**, **Asks when it matters**, or **Does not ask**.
+- **Server-kept & multi-bot `/goal` loops.** Start `/goal` with optional `--steps`, `--budget` / `--goal-budget`, and file attachments; the server steps the goal even while your Mac sleeps. Lead bots can fan out up to 4 parallel sub-tasks with a shared Goal Scratchpad, cross-provider review gate, and inline **Approve & Run** under **Asks first** autonomy.
+- **Structured MCP tools and on-demand helpers across all four AIs.** Claude Code, Codex, Gemini CLI, and OpenCode automatically register SwarmHub's local stdio MCP server (`swarmhub-herdr mcp`), giving bots typed tools for teammate handoffs, check-ins, promises, goal reporting, server triggers, and spawning/steering/stopping short-lived coding helpers on demand. Helpers show under their parent bot with live steps and terminal peek.
+- **Zero-token triggers & external alerts.** Watch GitHub checks, service health, and HMAC-signed webhooks without burning tokens while healthy (cooldown deduplication, daily action caps, consecutive-failure circuit breaker), and send ntfy or Slack alerts when SwarmHub is closed.
+- **Finish a task in Mac chat.** Paste screenshots (`⌘V`) or attach files, review permission requests, answer terminal prompts, and open files or Pages published with the reply.
+- **Choose where bots run.** This Mac, or remote macOS / Linux servers over SSH with one-click **Set up on server** and dynamic local port forwarding.
+- **Keep a team of bots.** Each bot has its own name, avatar, instructions, AI runtime, and model—switch models mid-thread without losing context, or export/import shareable Team Packs without secrets.
 - **Let the main bot build the team.** Each server has one main bot, marked with a star. It creates other bots, at once or after asking you. Any other bot that wants a new bot asks the main bot.
 - **Tell your bots about yourself once.** Use **Get to know me** to start an optional introduction. What it learns is kept as **About you**, a short text every bot reads. Nothing is added without your OK, and you can edit it in **Settings → General**.
-- **Have bots write to each other.** A bot names another bot and writes to it; the app passes the message on and the answer back, and both chats show everything. Fixed limits stop two bots from going on by themselves.
-- **Hand work to helpers.** A bot can start short-lived helpers for parts of its work. Choose a coding model for each bot’s helpers or use the server’s defaults by task difficulty. Helpers show under the bot and open read-only.
 - **Work on projects on other servers.** Add the servers your projects live on, name folders on them as projects, and choose for each bot which it may use.
 - **Share skills.** A server's library of skills, agents, MCP servers, plugins and hooks ([skillshare](https://skillshare.runkids.cc)) is managed in the app: sync it, switch things on and off, install skills from a repository after a security check, update and remove them.
-- **Keep everything up to date.** **Settings → Software Update** shows the app, which updates through Sparkle, and for each server the version of the bridge (the app calls it the workspace) and of Herdr Core, with one button when something is behind. See [Updates](docs/updates.md).
-- **Also in the app:** group chats with `@Name`, attachments (documents are sent as text), import from Grok Bot, sample bots that answer locally.
+- **Keep everything up to date.** **Settings → Software Update** updates the Mac app via Sparkle, the workspace server (`swarmhub-herdr`), and Herdr Core with one click. See [Updates](docs/updates.md).
+- **Also in the app:** group chats with `@Name`, scheduled routines, import from Grok Bot, and local sample bots.
 
 Details: [Features](docs/FEATURES.md).
 
@@ -114,7 +116,7 @@ Rendered by the app (`AgentApp --render-setup`) with sample content. No real ser
 | [Architecture](docs/architecture.md) | The pieces, how a message travels, what is enforced in code, the security boundaries, where the code is. |
 | [The bridge's manual](HerdrWorkspace/README.md) | Running the bridge, its HTTP API, agent templates, helpers, projects, the browser workspace. |
 | [How bots communicate](docs/bot-communication.md) | Server-side handoffs, check-ins, limits and promises. [Implementation](docs/architecture.md#communication-the-target-and-today). |
-| [Approvals](docs/approvals.md) | A second specification, mostly not built yet. |
+| [Approvals](docs/approvals.md) | Autonomy levels, Auto mode, and command reviewer design. |
 | [Features](docs/FEATURES.md) · [Limits](docs/ROADMAP-AND-LIMITS.md) | What the Mac app does, and what it does not. |
 | [Technical reference](docs/reference.md) | Build, files on disk, command-line flags, card syntax. |
 | [Updates](docs/updates.md) | Software Update, how a server updates itself, what is trusted, release steps. |
@@ -122,11 +124,11 @@ Rendered by the app (`AgentApp --render-setup`) with sample content. No real ser
 
 ## Status
 
-- The Mac app is the only app. There is no iPhone, Windows, Linux or Android app. The bridge also serves a [browser workspace](HerdrWorkspace/README.md) to the same agents, with features the Mac app does not have (workspace-wide Library search, Page editing, routines, and connected files).
-- On this Mac, setup installs Herdr Core and the bridge. Install and sign in to the agent program yourself. Remote servers need a manual first install. The app updates compatible bridges ([Updates](docs/updates.md)). "Get a ready-made server from us" in the setup window is marked "Coming soon": it is planned, and nothing is behind it yet.
+- The Mac app is the only native app. There is no iPhone, Windows, Linux or Android app yet (`Apps/iOS-seed` is starting material only). External alerts when SwarmHub is closed use ntfy or Slack webhooks (**Settings → Servers**). The workspace server also serves a [browser workspace](HerdrWorkspace/README.md) to the same agents.
+- On this Mac, setup installs Herdr Core and the workspace service; install and sign in to your agent CLI (or install Codex, OpenCode, or Gemini CLI from **Settings → Servers**). Remote SSH servers can be bootstrapped directly from **Settings → Servers → Add a server → Set up on server**, and updated in one click ([Updates](docs/updates.md)). "Get a ready-made server from us" in the setup window is marked "Coming soon".
 - All agents on a server run as one account. The per-bot choices (projects, helpers) are bookkeeping, not isolation: see [Trust and security](docs/architecture.md#trust-and-security).
-- Bots can hand work to a teammate, plan a check-in, or watch a public PR for failing CI. Open **Details → Team activity** to see who owns the work. [Bot communication](docs/bot-communication.md) · [Approvals](docs/approvals.md)
-- An agent gets text only. An attached image stays in the chat.
+- Bots can hand work to teammates, fan out multi-bot `/goal` sub-tasks, spawn on-demand helpers, plan check-ins, or watch GitHub PRs/health/webhooks with zero-token triggers. Open **Details → Team activity** to see who owns the work. [Bot communication](docs/bot-communication.md) · [Approvals](docs/approvals.md)
+- Paste screenshots (`⌘V`) or attach files and documents in chat; supported agent runtimes receive attached screenshots and files alongside your prompt.
 
 ## Repository
 
