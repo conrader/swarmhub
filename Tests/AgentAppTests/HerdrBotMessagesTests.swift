@@ -128,8 +128,8 @@ private func pair(_ one: Bot, _ other: Bot) -> String { HerdrBotRelay.pair(id(on
     #expect(pair == "a+b" && pair == HerdrBotRelay.pair("a", "b") && HerdrBotRelay.rounds(nil).isEmpty && HerdrBotRelay.rounds("a+b:3,a+c:1,junk,x:0") == ["a+b": 3, "a+c": 1] && HerdrBotRelay.joined(rounds: ["a+c": 1, "a+b": 3]) == "a+b:3,a+c:1")
     #expect(HerdrBotMessage.target(named: "Legal", among: others, from: "a", rounds: [pair: HerdrBotRelay.roundLimit - 1]) == .bot("b")
             && HerdrBotMessage.target(named: "Legal", among: others, from: "a", rounds: [pair: HerdrBotRelay.roundLimit]) == .refused(.spent)
-            && HerdrBotMessage.target(named: "Legal", among: others, from: "d", rounds: [pair: HerdrBotRelay.roundLimit]) == .bot("b"), "the same two bots write to each other eight times at most; another bot still may")
-    #expect(HerdrBotRelay.roundLimit == 8 && note.contains("write to it again to follow up") && note.contains("at most 8 times about one matter"), "the bots are told that they may follow up, and where it ends")
+            && HerdrBotMessage.target(named: "Legal", among: others, from: "d", rounds: [pair: HerdrBotRelay.roundLimit]) == .bot("b"), "the same two bots write to each other twenty times at most; another bot still may")
+    #expect(HerdrBotRelay.roundLimit == 20 && note.contains("write to it again to follow up") && note.contains("at most 20 times about one matter"), "the bots are told that they may follow up, and where it ends")
     let refused = HerdrBotRelay.refusal(.unknown, to: "Nobody", names: ["Legal", "Ops"])
     #expect(refused.hasPrefix("[From SwarmHub]\nNo bot named \"Nobody\"") && refused.hasSuffix(HerdrBotMessage.roster(["Legal", "Ops"])) && HerdrBotMessage.messages(in: refused).isEmpty)
     for refusal in [HerdrBotMessage.Refusal.ambiguous, .closed, .spent] { #expect(HerdrBotRelay.refusal(refusal, to: "X", names: []).contains("not sent")) }
@@ -278,11 +278,11 @@ private final class SlowClock: @unchecked Sendable {
     func hush() { lock.withLock { quiet = true } }
 }
 
-/// Bots that take minutes for every turn never write six times in ten minutes, so the exchange itself has an end:
-/// when two bots have written to each other eight times the ninth message is refused, the sender is told once to
+/// Bots that take minutes for every turn never write twenty times in ten minutes, so the exchange itself has an end:
+/// when two bots have written to each other twenty times the twenty-first message is refused, the sender is told once to
 /// bring the matter to the person, and a sender that tries again is not told a second time. Only the person starts a
 /// new exchange.
-@MainActor @Test func twoBotsWriteToEachOtherEightTimesAtMost() async throws {
+@MainActor @Test func twoBotsWriteToEachOtherTwentyTimesAtMost() async throws {
     let clock = SlowClock()
     let (store, script, bots) = exchangeStore { bot, text in
         if bot == "Boppy", text.hasPrefix("["), !clock.isQuiet { clock.pass(300); return "Once more.\n\n" + write(to: "Legal", "And again?") }
@@ -290,19 +290,21 @@ private final class SlowClock: @unchecked Sendable {
     }
     store.now = { clock.now }
     let boppy = try #require(bots["Boppy"]), legal = try #require(bots["Legal"])
+    let limit = HerdrBotRelay.roundLimit
+    #expect(limit == 20)
     say(store, boppy, "Ask Legal: Is clause 4 fine?")
     try await waitUntil { lines(boppy).contains("Boppy’s message to “Legal” was not sent either. Boppy was not told again, so it stops here.") && store.isIdle(boppy) && store.isIdle(legal) }
     let sent = relayed(legal, HerdrBotRelay.message)
-    #expect(script.heard("Legal").count == HerdrBotRelay.roundLimit && sent.count == 8 && sent.last?.metadata[HerdrBotRelay.ExchangeKey.rounds] == "\(pair(boppy, legal)):8" && sent.last?.metadata[HerdrBotRelay.ExchangeKey.chain] == "\(id(boppy)),\(id(legal))")
+    #expect(script.heard("Legal").count == limit && sent.count == limit && sent.last?.metadata[HerdrBotRelay.ExchangeKey.rounds] == "\(pair(boppy, legal)):\(limit)" && sent.last?.metadata[HerdrBotRelay.ExchangeKey.chain] == "\(id(boppy)),\(id(legal))")
     let notices = relayed(boppy, HerdrBotRelay.notice)
-    #expect(notices.count == 1 && notices[0].content.contains("You and \"Legal\" have written to each other 8 times about this") && store.herdrRelayCaption(notices[0]) == "Not sent to Legal", "told once")
-    #expect(lines(legal).contains("Boppy and Legal have written to each other 8 times about this, which is the limit. Boppy was told to bring the matter to you."), "the other bot's chat says so, and its agent is not woken")
-    #expect(script.heard("Boppy").count == 10 && relayed(boppy, HerdrBotRelay.answer).count == 8 && !lines(boppy).contains { $0.contains("it has written to other bots") }, "the ten-minute limit never applied")
+    #expect(notices.count == 1 && notices[0].content.contains("You and \"Legal\" have written to each other \(limit) times about this") && store.herdrRelayCaption(notices[0]) == "Not sent to Legal", "told once")
+    #expect(lines(legal).contains("Boppy and Legal have written to each other \(limit) times about this, which is the limit. Boppy was told to bring the matter to you."), "the other bot's chat says so, and its agent is not woken")
+    #expect(script.heard("Boppy").count == limit + 2 && relayed(boppy, HerdrBotRelay.answer).count == limit && !lines(boppy).contains { $0.contains("it has written to other bots") }, "the ten-minute limit never applied")
     // The person writes again: a new exchange.
     clock.hush()
     say(store, boppy, "Ask Legal: One more?")
-    try await waitUntil { relayed(boppy, HerdrBotRelay.answer).count == 9 && answered(boppy, relayed(boppy, HerdrBotRelay.answer).last) && store.isIdle(boppy) && store.isIdle(legal) }
-    #expect(script.heard("Legal").count == 9 && relayed(legal, HerdrBotRelay.message).last?.metadata[HerdrBotRelay.ExchangeKey.rounds] == "\(pair(boppy, legal)):1")
+    try await waitUntil { relayed(boppy, HerdrBotRelay.answer).count == limit + 1 && answered(boppy, relayed(boppy, HerdrBotRelay.answer).last) && store.isIdle(boppy) && store.isIdle(legal) }
+    #expect(script.heard("Legal").count == limit + 1 && relayed(legal, HerdrBotRelay.message).last?.metadata[HerdrBotRelay.ExchangeKey.rounds] == "\(pair(boppy, legal)):1")
 }
 
 /// The receiver answers by addressing the sender with a block: those words are its answer, not a new message.

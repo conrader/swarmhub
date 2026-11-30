@@ -110,7 +110,7 @@ impl Default for Settings {
         Self {
             ask_seconds: 600,
             handoff_accept_seconds: 300,
-            pair_messages: 8,
+            pair_messages: 20,
             messages_per_window: 20,
             window_seconds: 600,
             deliver_seconds: 600,
@@ -945,7 +945,7 @@ mod tests {
                 set.handoff_accept_seconds,
                 set.pair_messages
             ),
-            (600, 300, 8)
+            (600, 300, 20)
         );
         assert_eq!(
             (

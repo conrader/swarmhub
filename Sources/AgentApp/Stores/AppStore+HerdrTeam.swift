@@ -241,7 +241,7 @@ extension AppStore {
     static func herdrTeamHistoryTone(kind: String, code: String?, text: String) -> String? {
         guard kind != "said" else { return nil }
         if let code, herdrWarningHistoryCodes.contains(code) { return "warning" }
-        if text.contains("was not sent:") || text.contains("could not be delivered") || text.contains("was not sent either") {
+        if text.contains("was not sent:") || text.contains("was not sent.") || text.contains("could not be delivered") || text.contains("was not sent either") {
             return "warning"
         }
         return nil
