@@ -47,6 +47,7 @@ import SwiftUI
         if let path = ProcessInfo.processInfo.environment["AGENTAPP_SNAPSHOT"] { SnapshotRenderer.capture(store: appStore, to: path); exit(0) }
         _updater = StateObject(wrappedValue: AppUpdater())
         SoftwareUpdateModel.shared.startDailyChecks(store: appStore)
+        AnonymousUsageStats.sendIfEnabled(store: appStore)
     }
     var body: some Scene {
         normalScenes

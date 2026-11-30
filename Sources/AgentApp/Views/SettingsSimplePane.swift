@@ -7,6 +7,7 @@ struct SettingsSimplePane: View {
     @AppStorage("appearance") private var appearance = AppTheme.defaultPreference; @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @AppStorage(AppIconAppearance.preferenceKey) private var appIcon = AppIconAppearance.defaultPreference
     @AppStorage("notifications") private var notifications = false
+    @AppStorage(AnonymousUsageStats.enabledKey) private var anonymousUsageStats = false
     @AppStorage(UserIdentity.key) private var accountName = ""
     @AppStorage(AppStore.aboutYouKey) private var aboutYou = ""
     @ObservedObject private var motion = AvatarMotionSettings.shared
@@ -46,6 +47,25 @@ struct SettingsSimplePane: View {
                         guard enabled, Bundle.main.bundleIdentifier != nil else { return }
                         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
                     }
+                SettingBlock(title: "Anonymous usage statistics",
+                             detail: "Off by default. When enabled, SwarmHub sends one daily count with app version, macOS version, CPU architecture, and coarse provider buckets—never prompts, bot names, paths, IP addresses, or identifiers.") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle("Share anonymous daily usage counts", isOn: $anonymousUsageStats)
+                            .onChange(of: anonymousUsageStats) { _, enabled in
+                                if enabled { AnonymousUsageStats.sendIfEnabled(store: store) }
+                            }
+                        DisclosureGroup("View exact data sent") {
+                            Text(AnonymousUsageStats.previewJSON(from: store))
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+                        }
+                        .font(.caption)
+                    }
+                }
             }.padding(.horizontal, 32).padding(.vertical, 24).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
