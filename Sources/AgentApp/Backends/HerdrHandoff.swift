@@ -238,7 +238,8 @@ extension HerdrBackend {
         guard !sources.isEmpty else { return context }
         let workspace = try await client.workspace()
         guard let core = workspace.core else { return context }
-        let launch = client.liveAgent(named: agentName, in: workspace).map {
+        let liveAgent = client.liveAgent(named: agentName, in: workspace)
+        let launch = liveAgent.map {
             HerdrAgentLaunch(server: serverID, core: core, address: $0.address, createdMs: $0.createdMs)
         }
         var session: HerdrClient.HandoffSession?
@@ -262,14 +263,28 @@ extension HerdrBackend {
             let names = candidate.map { $0.uploadName.lowercased() }
             var attach = workspace.attachments == true && Set(names).count == names.count &&
                 (try? HerdrClient.TaskFile.validate(candidate)) != nil
-            // Preserve the normal first-task budget and room for the scoped Codex steer reference.
+            // Only reserve space for `launchInstructions` when this turn will actually prepend them
+            // (a fresh launch, or a warm agent that has not received its first task yet).
+            let sendsInstructions = liveAgent == nil
+                || (liveAgent?.warm == true && session?.rows.contains(where: \.reachedAgent) != true)
             func room(_ hasFiles: Bool) -> Int {
-                min(HerdrClient.messageBytes, HerdrClient.firstMessageBudget(instructions: launchInstructions, hasFiles: hasFiles)) - context.text.utf8.count - 64
+                let limit = sendsInstructions
+                    ? min(HerdrClient.messageBytes, HerdrClient.firstMessageBudget(instructions: launchInstructions, hasFiles: hasFiles))
+                    : HerdrClient.messageBytes
+                return limit - context.text.utf8.count - 64
             }
             if attach && room(true) < 256 { attach = false }
             let budget = room(attach || !context.files.isEmpty)
             guard budget >= 256 else {
-                context.omitted.append((source, "The question used the available message space."))
+                let why: String
+                if !context.included.isEmpty && text.utf8.count <= 1_024 {
+                    why = "Earlier context used the available message space."
+                } else if sendsInstructions && text.utf8.count <= 1_024 {
+                    why = "This bot’s standing instructions used the available first-message space."
+                } else {
+                    why = "The question used the available message space."
+                }
+                context.omitted.append((source, why))
                 continue
             }
             let separator = "\n\nCurrent user message:\n"

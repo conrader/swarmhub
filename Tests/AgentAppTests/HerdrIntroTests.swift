@@ -23,6 +23,10 @@ import Testing
     #expect(HerdrAboutYou.additions(in: note).isEmpty && HerdrBotRequest.requests(in: note).isEmpty, "the note itself asks the app for nothing")
     let again = HerdrIntro.note(name: "Robin", about: "Goes by Sam.", again: true)
     #expect(again.contains("Goes by Sam.") && !again.contains("just finished setting you up") && again.contains("cannot add project servers"))
+    #expect(!note.contains("cross-AI reviewer"), "single or unknown AI does not mention cross-AI review")
+    let multiAI = HerdrIntro.note(name: "Robin", projects: "Settings → Servers → Projects", connectedAIs: ["Codex", "Claude", "Claude"])
+    #expect(multiAI.contains("Multiple AIs are connected (Claude, Codex)") && multiAI.contains("cross-AI reviewer"))
+    #expect(multiAI.utf8.count < 2_800, "multi-AI intro stays within the first-task budget (\(multiAI.utf8.count) bytes)")
 }
 
 @MainActor @Test func everyBotReadsAboutYouAndOnlyTheMainBotProposesAdditions() throws {

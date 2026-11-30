@@ -228,22 +228,44 @@ private func pair(_ one: Bot, _ other: Bot) -> String { HerdrBotRelay.pair(id(on
     #expect(lines(boppy).contains("Boppy wrote to Legal: “And clause 5, second question?”") && lines(legal).filter { $0 == "Legal’s answer was passed back to Boppy." }.count == 2)
 }
 
-/// Two bots cannot answer each other for ever. A sender that follows up after every answer has six messages passed on
-/// in ten minutes; the seventh is not sent, nobody answers it, and the exchange ends.
+private final class TargetCycle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let targets = ["Legal", "Jarvis", "Tax"]
+    private var cursor = 1
+    func next() -> String {
+        lock.withLock {
+            let name = targets[cursor % targets.count]
+            cursor += 1
+            return name
+        }
+    }
+}
+
+/// Bots cannot answer each other for ever, even rotating across peers so no single pair hits `roundLimit`.
+/// A sender that follows up after every answer has `messageLimit` (20) messages passed on in ten minutes; the next is
+/// not sent, nobody answers it, and the exchange ends.
 @MainActor @Test func twoBotsCannotAnswerEachOtherForEver() async throws {
+    let cycle = TargetCycle()
     let (store, script, bots) = exchangeStore { bot, text in
-        if bot == "Boppy", text.hasPrefix("[") { return "Once more.\n\n" + write(to: "Legal", "And again?") }
+        if bot == "Boppy", text.hasPrefix("[") {
+            return "Once more.\n\n" + write(to: cycle.next(), "And again?")
+        }
         return standard(bot, text)
     }
-    let boppy = try #require(bots["Boppy"]), legal = try #require(bots["Legal"])
+    let boppy = try #require(bots["Boppy"]), legal = try #require(bots["Legal"]), jarvis = try #require(bots["Jarvis"]), tax = try #require(bots["Tax"])
+    let limit = HerdrBotRelay.messageLimit
     say(store, boppy, "Ask Legal: Is clause 4 fine?")
-    try await waitUntil { lines(boppy).contains { $0.contains("was not sent: it has written to other bots 6 times in the last 10 minutes") } && store.isIdle(boppy) && store.isIdle(legal) }
-    #expect(script.heard("Legal").count == 6 && relayed(legal, HerdrBotRelay.message).count == 6, "six messages reach the other bot")
-    #expect(relayed(boppy, HerdrBotRelay.notice).isEmpty && script.heard("Boppy").count == 7 && relayed(boppy, HerdrBotRelay.answer).count == 6, "its seventh try is answered by nobody, so it ends")
+    try await waitUntil {
+        lines(boppy).contains { $0.contains("was not sent: it has written to other bots \(limit) times in the last 10 minutes") }
+            && store.isIdle(boppy) && store.isIdle(legal) && store.isIdle(jarvis) && store.isIdle(tax)
+    }
+    let totalSent = script.heard("Legal").count + script.heard("Jarvis").count + script.heard("Tax").count
+    #expect(totalSent == limit && relayed(boppy, HerdrBotRelay.answer).count == limit, "twenty messages reach the other bots")
+    #expect(relayed(boppy, HerdrBotRelay.notice).isEmpty && script.heard("Boppy").count == limit + 1, "the twenty-first try is answered by nobody, so it ends")
     // The person writes again: a new exchange, but the ten minutes still count.
     say(store, boppy, "Ask Legal: One more?")
     try await waitUntil { store.isIdle(boppy) && lines(boppy).filter { $0.contains("was not sent: it has written to other bots") }.count == 2 }
-    #expect(script.heard("Legal").count == 6)
+    #expect(script.heard("Legal").count + script.heard("Jarvis").count + script.heard("Tax").count == limit)
 }
 
 /// A clock the scripted agents move, so their turns are minutes apart.
@@ -339,22 +361,37 @@ private final class SlowClock: @unchecked Sendable {
     #expect(names.dropLast().allSatisfy { script.heard($0).count == 2 } && script.heard("Six").count == 1)
 }
 
-/// One bot may have six messages passed on in ten minutes; the seventh is not sent and says so in its chat.
-@MainActor @Test func aBotMayWriteSixTimesInTenMinutes() async throws {
+/// One bot may have twenty messages passed on in ten minutes; the twenty-first is not sent and says so in its chat.
+@MainActor @Test func aBotMayWriteTwentyTimesInTenMinutes() async throws {
     let (store, script, bots) = exchangeStore()
     var clock = Date(timeIntervalSinceReferenceDate: 2_000_000)
     store.now = { clock }
     let boppy = try #require(bots["Boppy"]), legal = try #require(bots["Legal"])
-    for round in 1...HerdrBotRelay.messageLimit {
+    let limit = HerdrBotRelay.messageLimit
+    #expect(limit == 20)
+    for round in 1...limit {
         say(store, boppy, "Ask Legal: Question \(round)?")
         try await waitUntil { relayed(boppy, HerdrBotRelay.answer).count == round && answered(boppy, relayed(boppy, HerdrBotRelay.answer).last) && store.isIdle(boppy) && store.isIdle(legal) }
     }
     say(store, boppy, "Ask Legal: One too many?")
-    try await waitUntil { store.isIdle(boppy) && lines(boppy).contains("Boppy’s message to “Legal” was not sent: it has written to other bots 6 times in the last 10 minutes.") }
-    #expect(script.heard("Legal").count == 6 && relayed(boppy, HerdrBotRelay.notice).isEmpty, "the seventh stays with the sender, and its agent is not sent anything for it")
+    let expectedLine = "Boppy’s message to “Legal” was not sent: it has written to other bots \(limit) times in the last 10 minutes."
+    try await waitUntil { store.isIdle(boppy) && lines(boppy).contains(expectedLine) }
+    let warningRow = try #require(boppy.messages.last { $0.role == .system && $0.content == expectedLine })
+    #expect(warningRow.metadata[TurnKey.tone] == "warning")
+    #expect(script.heard("Legal").count == limit && relayed(boppy, HerdrBotRelay.notice).isEmpty, "the next stays with the sender, and its agent is not sent anything for it")
     clock += HerdrBotRelay.window + 1
     say(store, boppy, "Ask Legal: And now?")
-    try await waitUntil { script.heard("Legal").count == 7 && relayed(boppy, HerdrBotRelay.answer).count == 7 && store.isIdle(boppy) && store.isIdle(legal) }
+    try await waitUntil { script.heard("Legal").count == limit + 1 && relayed(boppy, HerdrBotRelay.answer).count == limit + 1 && store.isIdle(boppy) && store.isIdle(legal) }
+}
+
+/// Refused, rate-limited, undelivered, or timed-out server team history notices get a warning tone, not a checkmark.
+@MainActor @Test func herdrTeamHistoryWarningToneMatchesBlockedAndFailedNotices() {
+    for code in ["limit_rate", "limit_pair", "not_sent", "undelivered", "expired", "stopped", "job_completion_blocked", "checkin_unanswered", "promise_overdue"] {
+        #expect(AppStore.herdrTeamHistoryTone(kind: "notice", code: code, text: "Notice") == "warning")
+    }
+    #expect(AppStore.herdrTeamHistoryTone(kind: "notice", code: nil, text: "Infra's message to Admin was not sent: it has written to other bots 20 times in the last 10 minutes, which is the limit.") == "warning")
+    #expect(AppStore.herdrTeamHistoryTone(kind: "notice", code: "routine_result", text: "Routine completed.") == nil)
+    #expect(AppStore.herdrTeamHistoryTone(kind: "said", code: "limit_rate", text: "Infra's message was not sent:") == nil)
 }
 
 /// A name no bot has, or two bots have, is refused back to the sender with the names it can write to.

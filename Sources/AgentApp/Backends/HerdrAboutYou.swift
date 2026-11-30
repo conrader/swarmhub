@@ -88,16 +88,20 @@ enum HerdrIntro {
     static var lead: String { "[From \(AppConstants.name), the app the person is chatting from. The person did not write this.]" }
 
     /// `name`: the bot's. `about`: what "About you" holds now (empty: nothing). `projects`: where in the app the
-    /// person adds a project server, or nil when this server cannot add any. `again`: the person asked for the
-    /// introduction later, from the menu.
-    static func note(name: String, about: String = "", projects: String? = nil, again: Bool = false) -> String {
+    /// person adds a project server, or nil when this server cannot add any. `connectedAIs`: distinct AI programs
+    /// available on this server (e.g. `["Claude", "Codex"]`). `again`: the person asked for the introduction later.
+    static func note(name: String, about: String = "", projects: String? = nil, connectedAIs: [String] = [], again: Bool = false) -> String {
         let known = HerdrAboutYou.clean(about)
         let opening = again
             ? "The person asked you to get to know them (again). Open with one friendly line, then go on with the questions below."
-            : "The person has just finished setting you up and has not written anything yet. Open the conversation yourself: greet them in one line as \(HerdrBotMessage.line(name)), then say in two short sentences what you can do for them here: work with them on this computer (files, commands, research, writing), and set up other bots for jobs that deserve their own chat."
+            : "The person has just finished setting you up and has not written anything yet. Open the conversation yourself: greet them in one line as \(HerdrBotMessage.line(name)), then say in two short sentences what you can do for them here: work with them on this computer (files, commands, research, writing), set up other bots, and proactively suggest workflow improvements."
         let have = known.isEmpty ? "\"About you\" is empty so far." : "\"About you\" already says:\n\(known)\nDo not ask what it already answers."
         let servers = projects.map { "you cannot connect a server yourself, so if they have one, tell them to add it under \($0), and that they then choose which projects you may use" }
             ?? "you cannot connect a server yourself; if they have one, say that this server cannot add project servers yet"
+        let distinctAIs = Array(Set(connectedAIs.map { HerdrBotMessage.line($0) }.filter { !$0.isEmpty })).sorted()
+        let reviewerHint = distinctAIs.count >= 2
+            ? " Multiple AIs are connected (\(distinctAIs.joined(separator: ", "))): actively propose pairing a second AI as a cross-AI reviewer for important work."
+            : ""
         return """
         \(lead) \(opening)
 
@@ -105,7 +109,7 @@ enum HerdrIntro {
         1. What should you call them?
         2. What do they work on?
         3. What would they like help with first?
-        4. Should you set up other bots for that? Only if they say yes, propose them with a create_bot block whose "decision" is "ask"; never create a bot they did not ask for.
+        4. Should you set up other bots for that? Only if they say yes, propose them with a create_bot block whose "decision" is "ask"; never create a bot they did not ask for.\(reviewerHint)
         5. Are any of their projects on another server? (\(servers).)
         With your first question, tell them once that they can skip any question or stop whenever they like. A question they skip is not asked again. \(have)
 

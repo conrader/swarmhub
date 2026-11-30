@@ -202,3 +202,43 @@ private let answering: @Sendable (String) -> String? = { _ in "the answer" }
     try await waitUntil { store.runningTurns.isEmpty }
     #expect(bridge.sent.map(\.route) == ["launch-with-files", "message"] && bot.messages.filter { $0.role == .system }.count == 1)
 }
+
+@Test func liveAgentWithLargeStandingInstructionsStillCarriesHistory() async throws {
+    let (handoff, id) = fixture()
+    let name = HerdrBackend.agentName(botName: "Ada", botID: id)
+    let hugeInstructions = String(repeating: "Rule line for standing prompt.\n", count: 300) // ~9 KB (capped at instructionsBytes)
+    let hugeNotes = String(repeating: "App standing note line.\n", count: 350) // ~8.4 KB (capped at notesBytes)
+    let source = HerdrHandoffSource(lead: handoff.lead, prepare: { _ in handoff })
+    let attached = HerdrClient.TaskFile(name: "note.txt", mime: "text/plain", data: Data("hi".utf8))
+
+    // Already-running non-warm agent: instructions are NOT sent again, so a short question (even with a file) keeps the full handoff budget.
+    let liveBridge = HandoffBridge()
+    liveBridge.seed(agent: name, warm: false)
+    var liveBackend = HerdrBackend(client: liveBridge.client(), botName: "Ada", botID: id, template: nil, instructions: hugeInstructions)
+    liveBackend.helperNote = hugeNotes
+    let liveContext = try await liveBackend.questionContext(text: "Are you checking quota on each AI ?", files: [attached], sources: [source])
+    #expect(liveContext.omitted.isEmpty && liveContext.included.count == 1 && liveContext.files.count > 1)
+
+    // Fresh launch with oversized standing instructions + attached file + short question:
+    // omission blames standing instructions, not the 35-byte user question.
+    let freshBridge = HandoffBridge()
+    var freshBackend = HerdrBackend(client: freshBridge.client(), botName: "Ada", botID: id, template: nil, instructions: hugeInstructions)
+    freshBackend.helperNote = hugeNotes
+    let freshContext = try await freshBackend.questionContext(text: "Are you checking quota on each AI ?", files: [attached], sources: [source])
+    #expect(freshContext.omitted.count == 1)
+    #expect(freshContext.omitted.first?.1 == "This bot’s standing instructions used the available first-message space.")
+}
+
+@Test @MainActor func failedCarryOverAndHandoffNoticesUseWarningTone() throws {
+    let bridge = HandoffBridge()
+    let (store, bot) = try handoffStore(bridge, lines: handoffConversation(exchanges: 2))
+    let launch = HerdrAgentLaunch(server: store.herdrServers[0].id, core: "core-1", address: "t1", createdMs: 1)
+    store.grokHandoffFailed(HerdrHandoffFailure(launch: launch, why: "The connection broke."), botID: bot.id)
+    let grokRow = try #require(bot.messages.last { $0.role == .system })
+    #expect(grokRow.metadata[TurnKey.tone] == "warning")
+
+    store.setHerdrCarryOver(AppStore.HerdrCarryOver(old: nil, at: Date()), for: bot)
+    store.herdrCarryFailed(HerdrHandoffFailure(launch: launch, why: "The connection broke."), botID: bot.id)
+    let carryRow = try #require(bot.messages.last { $0.role == .system })
+    #expect(carryRow.metadata[TurnKey.tone] == "warning")
+}

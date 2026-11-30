@@ -64,7 +64,11 @@ enum AppOnlyLine {
     static let modelsNotChanged = LineTemplate("", "’s model change was not applied. ", "")
     static let modelsUndone = LineTemplate("You undid the switch to ", ": ", " went back to what they ran before.")
 
-    static func line(_ text: String) -> ChatMessage { ChatMessage(role: .system, content: text, metadata: [key: "1"]) }
+    static func line(_ text: String, tone: String? = nil) -> ChatMessage {
+        var metadata = [key: "1"]
+        if let tone { metadata[TurnKey.tone] = tone }
+        return ChatMessage(role: .system, content: text, metadata: metadata)
+    }
 
     /// Rows the app wrote for the user only: tagged lines, the restart notes and the "Waiting" line.
     static func isAppOnly(_ row: ChatMessage, knownBotNames: [String] = []) -> Bool {

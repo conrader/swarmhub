@@ -31,7 +31,7 @@ enum HerdrMessageLine {
 /// passes the reply back into the sender's chat, so both chats show everything the bots said. A bot that is asked
 /// while it answers another bot's message may write to one further bot first; its own answer then goes back when that
 /// bot has answered. A bot that has its answer may write to the same bot again (a follow-up), as Grok Bot's Bots
-/// hand work to each other and reply later. What keeps an exchange from running by itself is in `HerdrBotRelay`. The same two bots write to each other eight times at most, and one bot has six
+/// hand work to each other and reply later. What keeps an exchange from running by itself is in `HerdrBotRelay`. The same two bots write to each other eight times at most, and one bot has twenty
 /// messages passed on in ten minutes. The person ends an exchange by stopping the bot that is answering.
 extension AppStore {
     // MARK: Who can be written to
@@ -101,7 +101,7 @@ extension AppStore {
             }
         }
         if !owed.isEmpty, messages.count > 1 {
-            notice(HerdrMessageLine.oneWhileAnswering.render(bot.name, messages[0].to), in: bot); messages = [messages[0]]
+            notice(HerdrMessageLine.oneWhileAnswering.render(bot.name, messages[0].to), in: bot, tone: "warning"); messages = [messages[0]]
         }
         let times = Self.herdrMessageTimesKey(bot.id)
         // `carried`: something else now stands for the answer this bot owes (its message to a further bot, or the
@@ -109,7 +109,7 @@ extension AppStore {
         var carried = false, askedOn: Bot?
         for message in messages {
             guard herdrAllowed(times, limit: HerdrBotRelay.messageLimit) else {
-                notice(HerdrMessageLine.tooMany.render(bot.name, message.to, "\(HerdrBotRelay.messageLimit)", "\(Int(HerdrBotRelay.window / 60))"), in: bot)
+                notice(HerdrMessageLine.tooMany.render(bot.name, message.to, "\(HerdrBotRelay.messageLimit)", "\(Int(HerdrBotRelay.window / 60))"), in: bot, tone: "warning")
                 continue
             }
             herdrCount(times)
@@ -125,17 +125,17 @@ extension AppStore {
                 if herdrPassOn(HerdrBotRelay.message(from: bot.name, message.text), to: target, kind: HerdrBotRelay.message, asker: bot, name: bot.name, extra: metadata) {
                     notice(HerdrMessageLine.sent.render(bot.name, target.name, HerdrMessageLine.quote(message.text)), in: bot)
                     carried = true; askedOn = target
-                } else { notice(HerdrMessageLine.notSent.render(bot.name, target.name), in: bot) }
+                } else { notice(HerdrMessageLine.notSent.render(bot.name, target.name), in: bot, tone: "warning") }
             case .refused(let refusal):
                 // A bot is told once why a message was not sent. One that answers that with another message that
                 // cannot be sent is not told again, or it could go on trying for ever with nobody but the app.
                 if part?.metadata[HerdrBotRelay.Key.kind] == HerdrBotRelay.notice {
-                    notice(HerdrMessageLine.refusedAgain.render(bot.name, message.to, bot.name), in: bot)
+                    notice(HerdrMessageLine.refusedAgain.render(bot.name, message.to, bot.name), in: bot, tone: "warning")
                     continue
                 }
                 // At the limit of two bots the other one's chat says so too; its agent is not woken for it.
                 if refusal == .spent, let other = HerdrBotMessage.bots(named: message.to, among: candidates).first.flatMap({ match in peers.first { Self.herdrID($0) == match.id } }) {
-                    notice(HerdrMessageLine.limitReached.render(bot.name, other.name, "\(HerdrBotRelay.roundLimit)", bot.name), in: other)
+                    notice(HerdrMessageLine.limitReached.render(bot.name, other.name, "\(HerdrBotRelay.roundLimit)", bot.name), in: other, tone: "warning")
                 }
                 if herdrPassOn(HerdrBotRelay.refusal(refusal, to: message.to, names: open), to: bot, kind: HerdrBotRelay.notice, asker: bot, name: message.to, extra: metadata) { carried = true }
             }
@@ -155,14 +155,14 @@ extension AppStore {
         metadata[Self.groupHandoffReturnKey] = source
         if herdrPassOn(HerdrBotRelay.reply(from: bot.name, visible), to: asker, kind: HerdrBotRelay.answer, asker: asker, name: bot.name, extra: metadata) {
             notice(HerdrMessageLine.answered.render(bot.name, asker.name), in: bot)
-        } else { notice(HerdrMessageLine.answerNotPassed.render(bot.name, asker.name), in: bot) }
+        } else { notice(HerdrMessageLine.answerNotPassed.render(bot.name, asker.name), in: bot, tone: "warning") }
     }
 
     /// An exchange ended at `bot` without its answer: every bot that waits for one reads why. They are not sent a
     /// message for it, so nothing starts again by itself; their person reads the line and may ask again.
     private func herdrExchangeBroke(at bot: Bot, owed: [String], line: LineTemplate) {
         guard let nearest = owed.last.flatMap(herdrBot(id:)) else { return }
-        for waiting in owed.compactMap(herdrBot(id:)) where waiting.id != bot.id { notice(line.render(bot.name, nearest.name), in: waiting) }
+        for waiting in owed.compactMap(herdrBot(id:)) where waiting.id != bot.id { notice(line.render(bot.name, nearest.name), in: waiting, tone: "warning") }
     }
 
     // MARK: Stop

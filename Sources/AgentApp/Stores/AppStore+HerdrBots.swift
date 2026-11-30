@@ -33,8 +33,8 @@ extension AppStore {
     }
 
     /// A small line in a bot's chat: app-only, never sent to the agent (`AppOnlyLine`).
-    func notice(_ text: String, in bot: Bot) {
-        bot.messages.append(AppOnlyLine.line(text)); objectWillChange.send(); save()
+    func notice(_ text: String, in bot: Bot, tone: String? = nil) {
+        bot.messages.append(AppOnlyLine.line(text, tone: tone)); objectWillChange.send(); save()
     }
 
     /// `bot` is its server's main bot.

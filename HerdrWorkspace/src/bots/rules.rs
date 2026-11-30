@@ -2893,14 +2893,14 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_sends_at_most_six_new_messages_in_ten_minutes_and_may_still_answer() {
+    fn a_bot_sends_at_most_twenty_new_messages_in_ten_minutes_and_may_still_answer() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra", "Shop"]);
         let set = Settings {
             pair_messages: 64,
             ..Settings::default()
         };
         let waiting = sent(&history, T0, &set, "Infra", Kind::Ask, "Jarvis", "Status?").unwrap();
-        for index in 0..6 {
+        for index in 0..20 {
             let to = if index % 2 == 0 { "Infra" } else { "Shop" };
             sent(
                 &history,
@@ -2915,7 +2915,7 @@ mod tests {
         }
         let refused = sent(
             &history,
-            T0 + 7_000,
+            T0 + 21_000,
             &set,
             "Jarvis",
             Kind::Tell,
@@ -2923,7 +2923,7 @@ mod tests {
             "FYI",
         )
         .unwrap_err();
-        assert!(refused.contains("sent 6 messages to other bots in the last 10 minutes"));
+        assert!(refused.contains("sent 20 messages to other bots in the last 10 minutes"));
         assert_eq!(
             lines(&history, "Jarvis")
                 .iter()
@@ -2940,7 +2940,7 @@ mod tests {
         assert!(
             closed(
                 &history,
-                T0 + 8_000,
+                T0 + 22_000,
                 &set,
                 "Jarvis",
                 waiting,

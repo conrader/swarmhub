@@ -125,7 +125,7 @@ extension AppStore {
         let earlier = state.failures?.launch == failure.launch ? (state.failures?.count ?? 0) : 0
         state.failures = GrokHandoffState.Failures(launch: failure.launch, count: earlier + 1, why: failure.why, at: now())
         setGrokHandoffState(state, for: botID)
-        grokChatLine(GrokHandoffCopy.failed(bot.name, why: failure.why, again: earlier + 1 < HerdrHandoff.attempts), in: bot)
+        grokChatLine(GrokHandoffCopy.failed(bot.name, why: failure.why, again: earlier + 1 < HerdrHandoff.attempts), in: bot, tone: "warning")
     }
 
     /// The person asked for the handoff again (the header's "Try again", or the switch turned on): the next message
@@ -139,8 +139,8 @@ extension AppStore {
 
     /// One app-only line in the bot's chat, above the message of the turn that is running (the agent read, or did
     /// not read, the conversation before that message); at the end when no turn runs.
-    func grokChatLine(_ text: String, in bot: Bot) {
-        let line = AppOnlyLine.line(text)
+    func grokChatLine(_ text: String, in bot: Bot, tone: String? = nil) {
+        let line = AppOnlyLine.line(text, tone: tone)
         if let reply = turn(in: bot)?.assistant, let index = bot.messages.firstIndex(where: { $0 === reply }) {
             bot.messages.insert(line, at: index > 0 && bot.messages[index - 1].role == .user ? index - 1 : index)
         } else {
