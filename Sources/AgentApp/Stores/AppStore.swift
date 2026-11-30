@@ -424,7 +424,8 @@ import UserNotifications
             user.metadata[ChoiceReply.quoteKey] = String(SwarmhubBlock.visibleText(source.content).suffix(1200))
         }
         // An approval is a one-time instruction. Repeating it in later goal steps could send the draft again.
-        var revised = bot.sampleProfile == nil && !user.isDraftApproval && metadata[GoalKey.attempt] == nil ? bot.goal : nil
+        // Server-owned goals run on the workspace server; normal chat messages must not be hijacked as local goal steps.
+        var revised = bot.sampleProfile == nil && !user.isDraftApproval && metadata[GoalKey.attempt] == nil && bot.goal?.serverGoal == nil ? bot.goal : nil
         var stepGuidance = ""
         if revised?.state.active == true {
             guard goalDestinationMatches(bot) else { return false }

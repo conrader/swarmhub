@@ -144,7 +144,7 @@ extension AppStore {
         if hasRoleReview(for: pending, manager: manager) { return nil }
         if !byPerson, !mayCreateWithoutReview(pending, manager: manager) { return nil }
         if pending.request.reviewReason != nil {
-            guard reviewedLaunch?.template.supportsToolReview == true, pendingHerdrBots(for: manager).contains(where: { $0.id == pending.id && $0.request == pending.request }) else { return nil }
+            guard byPerson, pendingHerdrBots(for: manager).contains(where: { $0.id == pending.id && $0.request == pending.request }) else { return nil }
         }
         guard !pending.taken else { dismissHerdrBot(pending, manager: manager); return nil }
         let request = pending.request, server = herdrServer(for: manager)
@@ -196,13 +196,15 @@ extension AppStore {
     /// like the main bot. `byPerson`: Create was pressed, so a bot that asked for this one is told now.
     @discardableResult func acceptHerdrBot(_ pending: PendingHerdrBot, manager: Bot, byPerson: Bool = true) async -> Bot? {
         var templates: [HerdrClient.Template] = [], offered: [HerdrClient.Template.Model] = []
-        var reviewedLaunch: (id: UUID, template: HerdrClient.Template)?
         let server = herdrServer(for: manager)
         var confirmedRoleID: UUID?
         let readOnly = pending.request.documentReadOnly == true
         let cap = pending.request.sessionCapCents
         let flagged = pending.request.reviewReason != nil
-        if flagged || readOnly || cap != nil || pending.request.runtime != nil || pending.request.model != nil {
+        if flagged {
+            guard byPerson, pendingHerdrBots(for: manager).contains(where: { $0.id == pending.id && $0.request == pending.request }) else { return nil }
+        }
+        if readOnly || cap != nil || pending.request.runtime != nil || pending.request.model != nil {
             do {
                 let client = try herdrClient(for: server)
                 templates = try await client.workspace().templates.filter { $0.error == nil }
@@ -221,20 +223,7 @@ extension AppStore {
                     }
                     confirmedRoleID = id
                 }
-                if flagged {
-                    guard byPerson, let template = (proposed?.supportsToolReview == true ? proposed : templates.first { $0.supportsToolReview == true }) else {
-                        throw HerdrMoveError.toolReviewUnavailable
-                    }
-                    guard pendingHerdrBots(for: manager).contains(where: { $0.id == pending.id && $0.request == pending.request }) else { return nil }
-                    // Retrying a proposal after a connection loss addresses the same workspace settings.
-                    let digest = SHA256.hash(data: Data(("swarmhub-reviewed-bot:" + pending.id).utf8))
-                    let id = digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
-                    guard try await client.setToolReview(true, for: id).reviewEveryTool == true else {
-                        throw HerdrMoveError.toolReviewUnavailable
-                    }
-                    reviewedLaunch = (id, template)
-                }
-                if let template = reviewedLaunch?.template ?? proposed, pending.request.model != nil {
+                if let template = proposed, pending.request.model != nil {
                     offered = (try? await client.models(for: template)) ?? template.models ?? []
                 }
             } catch {
@@ -246,14 +235,10 @@ extension AppStore {
                     presentError("Couldn’t set the session limit on \(server.name). \(error.localizedDescription)", reason: .setup, bot: manager)
                     return nil
                 }
-                if flagged {
-                    presentError("Couldn’t check tool approval settings on \(server.name). \(error.localizedDescription)", reason: .setup, bot: manager)
-                    return nil
-                }
             }
         }
         guard server == herdrServer(for: manager) else { return nil }
-        let bot = createHerdrBot(pending, manager: manager, templates: templates, offered: offered, byPerson: byPerson, reviewedLaunch: reviewedLaunch, confirmedRoleID: confirmedRoleID)
+        let bot = createHerdrBot(pending, manager: manager, templates: templates, offered: offered, byPerson: byPerson, confirmedRoleID: confirmedRoleID)
         if byPerson, let bot {
             tellHerdrAsker(of: pending, HerdrBotRelay.decision(.created(bot.name), main: manager.name))
             recordProposalDecision("Bot created", pending: pending, manager: manager, server: server)

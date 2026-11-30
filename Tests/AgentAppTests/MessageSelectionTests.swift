@@ -161,6 +161,28 @@ struct MessageSelectionTests {
         #expect(copied.count == 1, "other windows cannot copy this transcript's selection")
     }
 
+    @MainActor @Test func commandCopyWorksForHighlightedTranscriptTextEvenWhenWindowOwnsFocus() throws {
+        var copied: [String] = []
+        let selection = MessageSelection(copyText: { copied.append($0) })
+        let (window, _) = copyWindow(selection)
+        defer { window.contentView = nil; window.close() }
+        let row = ChatMessage(role: .assistant, content: "Hello SwarmHub copy test")
+        selection.characters.show(UUID(), rows: [row.id]) { _ in row.content }
+        selection.characters.selectAll()
+        #expect(selection.characters.hasText)
+        // Simulate SwiftUI dropping firstResponder back to the window during a re-render.
+        window.makeFirstResponder(nil)
+        #expect(window.firstResponder === window)
+        let event = try commandCopyEvent(in: window)
+        #expect(selection.handle(event, in: window) == nil && copied == ["Hello SwarmHub copy test"])
+
+        // An editable text view (composer) still keeps Cmd+C to itself.
+        let editor = CopyingTextView(frame: NSRect(x: 0, y: 110, width: 200, height: 80))
+        window.contentView?.addSubview(editor)
+        #expect(window.makeFirstResponder(editor))
+        #expect(selection.handle(event, in: window) === event && copied.count == 1)
+    }
+
     @MainActor private func copyWindow(_ selection: MessageSelection) -> (NSWindow, MessageSelectionReader) {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 300), styleMask: [.borderless], backing: .buffered, defer: true)

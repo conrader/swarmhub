@@ -494,7 +494,20 @@ struct HerdrAgentControls: View {
         model = HerdrModelChoice.recommended
         store.setHerdrTemplate(value, for: bot)
         store.setHerdrModel(model, for: bot)
-        Task { await loadModels(); await applyChoice() }
+        let nextSupportsToolReview = effective?.supportsToolReview == true
+        Task {
+            if bot.requiresToolReview == true, !nextSupportsToolReview {
+                let server = store.herdrServer(for: bot)
+                if let client = try? store.herdrClient(for: server),
+                   let saved = try? await client.setToolReview(false, for: bot.id, existingAgents: store.herdrExistingAgentNames(for: bot)),
+                   saved.reviewEveryTool == false {
+                    bot.requiresToolReview = false
+                    store.save()
+                }
+            }
+            await loadModels()
+            await applyChoice()
+        }
     }
 
     private func chooseModel(_ value: String) {

@@ -2403,7 +2403,7 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
                 if proposals_only:
                     qa_inbox_proposals(window, store, pending[0], decisions, declined_attempts)
                     payment = next(b for b in json.loads(store.read_text())["bots"] if b["name"] == "Payments")
-                    assert payment["requiresToolReview"] and payment["id"].lower() in tool_reviews
+                    assert not payment.get("requiresToolReview") and payment["id"].lower() not in tool_reviews
                     return
                 if named_review_only:
                     # Watch a named review arrive while the chat remains open on the same request.
