@@ -867,6 +867,21 @@ private let detachedRosterFixture = Testing.ConditionTrait.enabled("Requires bri
         #expect(store.openHerdrHelper == selection)
         #expect(store.openHerdrHelper?.codejob?.job.title == "github-stars-audit")
         #expect(!store.showsDirectChat(bot))
+
+        let other = Bot(name: "Vised", backend: .herdr)
+        store.bots = [bot, other]
+        let otherJob = HerdrClient.CodejobActivity.Job(owner: other.id, job: String(repeating: "c", count: 64), state: .working, provider: .claude, label: "xreview-claude")
+        store.herdrCodejobReads[server.id] = .init(server: server, hosts: [
+            .init(host: "ovh", complete: true, jobs: [
+                .init(owner: bot.id, job: jobID, state: .working, provider: .codex, label: "github-stars-audit"),
+                otherJob
+            ])
+        ], observed: .now)
+        store.herdrLive(.helpers(list([helper])), botID: bot.id)
+        let visedScoped = HerdrActiveHelpersSection.scopedOverview(store.herdrHelperOverview, for: other, on: server)
+        #expect(visedScoped.rows.isEmpty)
+        #expect(visedScoped.codejobs.map(\.bot.id) == [other.id])
+        #expect(visedScoped.codejobs.map(\.job.title) == ["xreview-claude"])
     }
 
     private func makeStore() -> AppStore {

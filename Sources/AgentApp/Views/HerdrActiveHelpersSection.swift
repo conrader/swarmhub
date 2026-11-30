@@ -2,21 +2,40 @@ import SwiftUI
 
 struct HerdrActiveHelpersSection: View {
     @EnvironmentObject private var store: AppStore
+    var bot: Bot? = nil
 
     @State private var details: HerdrHelperOverview.Row?
 
+    static func scopedOverview(_ overview: HerdrHelperOverview, for bot: Bot?, on server: HerdrServer?) -> HerdrHelperOverview {
+        guard let bot else { return overview }
+        var filtered = overview
+        filtered.rows = overview.rows.filter { $0.bot.id == bot.id }
+        filtered.nativeRows = overview.nativeRows.filter { $0.bot.id == bot.id }
+        filtered.codejobs = overview.codejobs.filter { $0.bot.id == bot.id }
+        if let server {
+            filtered.disconnected = overview.disconnected.filter { $0.id == server.id }
+            filtered.checking = overview.checking.filter { $0.id == server.id }
+            filtered.unavailable = overview.unavailable.filter { $0.id == server.id }
+            filtered.withoutDetachedActivity = overview.withoutDetachedActivity.filter { $0.id == server.id }
+            filtered.unattributed = overview.unattributed.filter { $0.server.id == server.id }
+        }
+        return filtered
+    }
+
     var body: some View {
-        let overview = store.herdrHelperOverview
+        let server = bot.map { store.herdrServer(for: $0) }
+        let overview = Self.scopedOverview(store.herdrHelperOverview, for: bot, on: server)
         if overview.hasBots {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Helpers and detached workers").font(.headline).accessibilityAddTraits(.isHeader)
-                    .help("Active helper sessions and detached sb-codejob workers reported for your bots.")
+                    .help(bot.map { "Active helper sessions and detached workers for \($0.name)." }
+                          ?? "Active helper sessions and detached sb-codejob workers reported for your bots.")
                 ForEach(overview.rows) { row in
-                    ActiveHelperRow(bot: row.bot, groupName: row.groupName, helper: row.helper) { details = row }
+                    ActiveHelperRow(bot: row.bot, groupName: row.groupName, helper: row.helper, omitBotName: bot != nil) { details = row }
                 }
                 ForEach(overview.nativeRows) { row in
                     VStack(alignment: .leading, spacing: 3) {
-                        Text([row.bot.name, row.groupName, row.target.title].compactMap { $0 }.joined(separator: " · "))
+                        Text([bot == nil ? row.bot.name : nil, row.groupName, row.target.title].compactMap { $0 }.joined(separator: " · "))
                             .font(.callout.weight(.medium)).foregroundStyle(.primary)
                         Text(row.target.detail)
                         Button("Preview output", systemImage: "terminal") {
@@ -29,7 +48,7 @@ struct HerdrActiveHelpersSection: View {
                     let server = store.herdrServer(for: row.bot)
                     let target = LiveTerminal(host: row.id.host, job: row.job, botName: row.bot.name)
                     VStack(alignment: .leading, spacing: 3) {
-                        Label("\(row.bot.name) · \(row.job.title)", systemImage: "terminal")
+                        Label(bot == nil ? "\(row.bot.name) · \(row.job.title)" : row.job.title, systemImage: "terminal")
                             .font(.callout.weight(.medium)).foregroundStyle(.primary)
                         HStack(spacing: 8) {
                             Button("Open", systemImage: "arrow.right.circle") {
@@ -78,6 +97,7 @@ private struct ActiveHelperRow: View {
     @ObservedObject var bot: Bot
     let groupName: String?
     let helper: HerdrClient.Helper
+    var omitBotName = false
     let openDetails: () -> Void
     @State private var expanded = false
 
@@ -85,7 +105,7 @@ private struct ActiveHelperRow: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
                 HerdrHelperGlyph(helper: helper)
-                Text([bot.name, groupName, helper.name].compactMap { $0 }.joined(separator: " · ")).font(.callout.weight(.medium)).foregroundStyle(.primary)
+                Text([omitBotName ? nil : bot.name, groupName, helper.name].compactMap { $0 }.joined(separator: " · ")).font(.callout.weight(.medium)).foregroundStyle(.primary)
                 Spacer(minLength: 4)
                 Button("Details", action: openDetails).buttonStyle(.link)
                     .accessibilityLabel("Details for \(helper.name), helper of \(bot.name)\(groupName.map { " in " + $0 } ?? "")")
