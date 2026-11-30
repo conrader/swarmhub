@@ -60,3 +60,56 @@ import Testing
     await #expect(throws: HerdrClient.Failure.http(409, "Session is busy.")) { try await client.selectModel("a/conflict", for: ref, core: "c") }
     #expect(MockHTTPProtocol.recorded(http.host).map(\.httpMethod) == ["GET","POST","GET","POST","GET","POST"])
 }
+
+@Test func memoryProposalPublishesCardWithoutEndingTheTurnEarly() throws {
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let initial = try decoder.decode([HerdrClient.Item].self, from: Data(#"[{"id":21,"kind":"task","state":"sent"},{"id":22,"kind":"reply","text":"A memory was suggested.","detail":"Memory suggestion","memory_proposal":"pending"}]"#.utf8))
+    var follower = HerdrTurnFollower(after: 20)
+    follower.take(rows: initial)
+    let cards = follower.drain().compactMap { if case .published(let item) = $0 { return item }; return nil }
+    #expect(cards.count == 1 && cards[0].id == 22 && cards[0].kind == .memory)
+    let now = ContinuousClock.now
+    if case .waiting = follower.judgeSaved(now: now) {
+        // Expected: memory suggestion alone does not prematurely end the turn before the bot's reply.
+    } else {
+        Issue.record("Memory proposal row prematurely completed the turn")
+    }
+    let reply = try decoder.decode([HerdrClient.Item].self, from: Data(#"[{"id":23,"kind":"reply","text":"Got it — I will update Patryk."}]"#.utf8))
+    follower.take(rows: reply)
+    if case .reply(let text) = follower.judgeSaved(now: now) {
+        #expect(text == "Got it — I will update Patryk.")
+    } else {
+        Issue.record("Expected final reply after real assistant row arrived")
+    }
+    #expect(follower.replyIDs == [22, 23])
+}
+
+@Test func memoryProposalClientEndpointsReadSaveAndDismiss() async throws {
+    let http = MockHTTPProtocol.serve { request in
+        switch (request.httpMethod, request.url?.path) {
+        case ("GET", "/api/memory-proposals/2729"):
+            return (200, ["text": "Always update Patryk.", "state": "pending", "profile": ["id": 7, "name": "Boppy", "remaining_bytes": 5000]])
+        case ("POST", "/api/memory-proposals/2729"):
+            return (200, ["profile_id": 7, "revision": 4])
+        case ("POST", "/api/memory-proposals/2729/dismiss"):
+            return (200, ["dismissed": true])
+        default:
+            return (404, ["error": "unexpected"])
+        }
+    }
+    let client = HerdrClient(baseURL: URL(string: "http://\(http.host)")!, token: "fixture", session: http.session)
+    let loaded = try await client.memoryProposal(messageID: 2729)
+    #expect(loaded.text == "Always update Patryk." && loaded.state == "pending" && loaded.profile?.id == 7 && loaded.profile?.remainingBytes == 5000)
+    try await client.saveMemoryProposal(messageID: 2729, profileID: 7, text: "Always update Patryk.")
+    try await client.dismissMemoryProposal(messageID: 2729)
+    #expect(MockHTTPProtocol.recorded(http.host).map(\.httpMethod) == ["GET", "POST", "POST"])
+}
+
+@Test func terminalBrowserRequestCarriesFloatingOption() throws {
+    let base = TerminalBrowserRequest(server: SampleWorkspace.server)
+    #expect(!base.floating)
+    let floating = TerminalBrowserRequest(server: SampleWorkspace.server, floating: true)
+    let decoded = try JSONDecoder().decode(TerminalBrowserRequest.self, from: JSONEncoder().encode(floating))
+    #expect(decoded.floating)
+}

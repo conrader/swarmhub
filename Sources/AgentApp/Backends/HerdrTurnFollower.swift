@@ -117,7 +117,7 @@ struct HerdrTurnFollower: Sendable {
 
     // MARK: What it means
 
-    var replyIDs: [Int] { replies.map(\.id) }
+    var replyIDs: [Int] { (replies + memoryProposals).map(\.id).sorted() }
     var replyModel: (String, RunSummary.ModelSource)? {
         let items = replies
         guard items.contains(where: { $0.codexModel != nil }) else { return nil }
@@ -129,7 +129,8 @@ struct HerdrTurnFollower: Sendable {
         guard names.count == 1 else { return (names.joined(separator: ", "), .combined) }
         return (names[0], items.allSatisfy { $0.codexRerouted == true } ? .rerouted : .configured)
     }
-    private var replies: [HerdrClient.Item] { rows.values.filter { $0.kind == "reply" }.sorted { $0.id < $1.id } }
+    private var replies: [HerdrClient.Item] { rows.values.filter { $0.kind == "reply" && !$0.isMemoryProposal }.sorted { $0.id < $1.id } }
+    private var memoryProposals: [HerdrClient.Item] { rows.values.filter(\.isMemoryProposal).sorted { $0.id < $1.id } }
     private var answered: String { replies.map(\.text).joined(separator: "\n\n") }
 
     /// The saved rows and the reply so far. A message steered into the turn is one more task: the agent may answer
@@ -177,12 +178,14 @@ struct HerdrTurnFollower: Sendable {
                     else if starting && !began { max(quietLimit, startQuietLimit) }
                     else { quietLimit }
         guard now - since >= limit else { return .waiting }
+        if !memoryProposals.isEmpty { return .reply(answered) }
         return .failed(startNotObserved ? .startNotObserved : .silent)
     }
 
     /// The session is over: the turn's replies if its hook saved any as it closed, else the turn ended unanswered.
     func ended() throws -> String {
         if let spendFailure { throw spendFailure }
+        if replies.isEmpty, !memoryProposals.isEmpty { return "" }
         guard !replies.isEmpty else { throw HerdrClient.Failure.ended }
         return answered
     }

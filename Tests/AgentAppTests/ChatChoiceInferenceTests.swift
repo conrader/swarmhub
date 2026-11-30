@@ -68,6 +68,7 @@ import Testing
         .choices(prompt: "Which way should I go?", options: ["Start now", "Wait for Infra"])
     ])
     let entry = (marker: HerdrBackend.choiceMarker, note: note)
+    #expect(note.contains("do not add a duplicate `choices` fence"))
     #expect(HerdrClient.notes(reminder: nil, once: [entry], tasks: ["an earlier message"]) == [note])
     #expect(HerdrClient.notes(reminder: nil, once: [entry], tasks: [note]).isEmpty)
 }

@@ -7,7 +7,7 @@ struct HerdrReplyResults: Codable, Sendable, Equatable {
 
 /// The journal row identifies the card. Pages also carry a separate document ID.
 struct HerdrPublishedResult: Identifiable, Codable, Sendable, Equatable {
-    enum Kind: String, Codable { case file, page }
+    enum Kind: String, Codable { case file, page, memory }
     let id: Int
     let kind: Kind
     let title: String
@@ -19,6 +19,14 @@ struct HerdrPublishedResult: Identifiable, Codable, Sendable, Equatable {
 
     func matchesPage(_ term: String) -> Bool {
         kind == .page && (term.isEmpty || title.localizedStandardContains(term) || excerpt?.localizedStandardContains(term) == true)
+    }
+
+    init(memoryJournalID: Int) {
+        id = memoryJournalID
+        kind = .memory
+        title = "Memory suggestion"
+        pageID = nil
+        revision = nil
     }
 
     init(page: HerdrClient.RoutinePage, journalID: Int, routineAt: Date? = nil) {
@@ -36,10 +44,11 @@ struct HerdrPublishedResult: Identifiable, Codable, Sendable, Equatable {
         switch row.kind {
         case "artifact": kind = .file
         case "page" where (row.pageId ?? 0) > 0: kind = .page
+        case "reply" where row.isMemoryProposal: kind = .memory
         default: return nil
         }
         id = row.id
-        title = row.detail.flatMap { $0.isEmpty ? nil : $0 } ?? (kind == .file ? "Published file" : "Published Page")
+        title = row.detail.flatMap { $0.isEmpty ? nil : $0 } ?? (kind == .file ? "Published file" : kind == .memory ? "Memory suggestion" : "Published Page")
         pageID = row.pageId
         revision = row.pageRevision
     }
@@ -183,5 +192,30 @@ extension HerdrClient {
         let response = try await raw(request("/api/library/files/\(id)/download", method: "GET", body: nil))
         guard (200..<300).contains(response.status) else { throw Self.failure(status: response.status, body: response.data) }
         return response.data
+    }
+
+    struct MemoryProposal: Decodable, Sendable, Equatable {
+        struct Profile: Decodable, Sendable, Equatable {
+            let id: Int
+            let name: String
+            let remainingBytes: Int
+        }
+        let text: String?
+        let state: String
+        let profile: Profile?
+    }
+
+    func memoryProposal(messageID: Int) async throws -> MemoryProposal {
+        try await get("/api/memory-proposals/\(messageID)")
+    }
+
+    func saveMemoryProposal(messageID: Int, profileID: Int, text: String) async throws {
+        struct Saved: Decodable { let profileId: Int; let revision: Int }
+        let _: Saved = try await post("/api/memory-proposals/\(messageID)", ["profile_id": profileID, "text": text])
+    }
+
+    func dismissMemoryProposal(messageID: Int) async throws {
+        struct Dismissed: Decodable { let dismissed: Bool }
+        let _: Dismissed = try await send(request("/api/memory-proposals/\(messageID)/dismiss", method: "POST", body: Data("{}".utf8)))
     }
 }

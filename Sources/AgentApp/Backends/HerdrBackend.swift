@@ -112,7 +112,7 @@ struct HerdrBackend: AgentBackend {
     """
     static let choiceMarker = "Choice cards for the person"
     static let choiceNote = """
-    \(choiceMarker): When you need the person to choose, end your reply with a `choices` fence. Put the question first and each short answer on a `- ` list line. Include Yes and No for a yes/no question, or Both when it is an option. Use `choices-multiple` with the same list format when several answers are allowed. The person checks options, can add text, then sends one reply.
+    \(choiceMarker): When you need the person to choose, end your reply with a `choices` fence (question first, each short option on a `- ` line; include Yes/No or Both when relevant; use `choices-multiple` when several apply). Only one bot owns each choice: if another bot is already asking the person, do not add a duplicate `choices` fence—point to its chat instead.
 
     ```choices
     Which way should I go?

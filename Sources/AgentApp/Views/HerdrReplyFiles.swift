@@ -7,9 +7,161 @@ struct HerdrReplyFiles: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(results.items) { item in
-                PublishedResultRow(messageID: messageID, serverID: results.serverID, item: item)
+                if item.kind == .memory {
+                    HerdrMemoryProposalCard(serverID: results.serverID, journalID: item.id)
+                } else {
+                    PublishedResultRow(messageID: messageID, serverID: results.serverID, item: item)
+                }
             }
         }.id(results.serverID)
+    }
+}
+
+private struct HerdrMemoryProposalCard: View {
+    @EnvironmentObject private var store: AppStore
+    let serverID: String
+    let journalID: Int
+    @State private var proposal: HerdrClient.MemoryProposal?
+    @State private var draft = ""
+    @State private var loading = true
+    @State private var acting = false
+    @State private var statusText: String?
+    @State private var error: String?
+    @State private var reloadToken = 0
+
+    private var server: HerdrServer? { store.herdrServer(id: serverID) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if loading {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading memory suggestion…").font(.caption).foregroundStyle(.secondary)
+                }
+            } else if let proposal {
+                switch proposal.state {
+                case "saved":
+                    Label(
+                        proposal.profile.map { "Saved to \($0.name)’s standing instructions" } ?? "Saved to standing instructions",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .font(.callout.weight(.medium)).foregroundStyle(.green)
+                case "dismissed":
+                    Label("Memory suggestion dismissed", systemImage: "xmark.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                default:
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles").foregroundStyle(Color.accentColor)
+                        Text("Memory suggestion").font(.callout.weight(.semibold))
+                        if let profile = proposal.profile {
+                            Text(profile.name)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(AppColor.separator.opacity(0.45), in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        if let remaining = proposal.profile?.remainingBytes {
+                            Text("\(draft.utf8.count) / \(min(512, remaining)) B")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    TextField("Standing instruction to remember", text: $draft, axis: .vertical)
+                        .textFieldStyle(.roundedBorder)
+                        .lineLimit(2...5)
+                        .disabled(acting)
+                    if let error {
+                        Text(error).font(.caption).foregroundStyle(AppColor.caution)
+                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            Task { await saveProposal() }
+                        } label: {
+                            if acting { ProgressView().controlSize(.small) }
+                            else { Text("Save to instructions") }
+                        }
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
+                        .disabled(acting || proposal.profile == nil || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("Dismiss") {
+                            Task { await dismissProposal() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(acting)
+                        if proposal.profile == nil {
+                            Text("Waiting for agent profile…").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } else if let statusText {
+                Text(statusText).font(.caption).foregroundStyle(.secondary)
+            } else if let error {
+                HStack(spacing: 8) {
+                    Text(error).font(.caption).foregroundStyle(.secondary)
+                    Button("Retry") { reloadToken += 1 }.controlSize(.small)
+                }
+            }
+        }
+        .padding(10)
+        .background(AppColor.card, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(AppColor.separator, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.memoryProposal")
+        .task(id: reloadToken) {
+            await loadProposal()
+        }
+    }
+
+    private func loadProposal() async {
+        loading = true
+        error = nil
+        statusText = nil
+        defer { loading = false }
+        guard let server else {
+            statusText = "Memory suggestion (server unavailable)."
+            return
+        }
+        do {
+            let client = try store.herdrClient(for: server)
+            let loaded = try await client.memoryProposal(messageID: journalID)
+            proposal = loaded
+            if let text = loaded.text, draft.isEmpty { draft = text }
+        } catch HerdrClient.Failure.http(404, _) {
+            statusText = "Update this workspace server to review memory suggestions inline."
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func saveProposal() async {
+        guard let server, let profileID = proposal?.profile?.id else { return }
+        let cleaned = draft.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        acting = true
+        error = nil
+        defer { acting = false }
+        do {
+            let client = try store.herdrClient(for: server)
+            try await client.saveMemoryProposal(messageID: journalID, profileID: profileID, text: cleaned)
+            proposal = HerdrClient.MemoryProposal(text: nil, state: "saved", profile: proposal?.profile)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func dismissProposal() async {
+        guard let server else { return }
+        acting = true
+        error = nil
+        defer { acting = false }
+        do {
+            let client = try store.herdrClient(for: server)
+            try await client.dismissMemoryProposal(messageID: journalID)
+            proposal = HerdrClient.MemoryProposal(text: nil, state: "dismissed", profile: proposal?.profile)
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 }
 

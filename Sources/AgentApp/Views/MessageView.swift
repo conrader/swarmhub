@@ -99,7 +99,7 @@ struct MessageView: View {
                         .font(.caption).foregroundStyle(.secondary)
                         .help(message.metadata[GoalKey.evidence] ?? outcome)
                 }
-                if let results = message.publishedResults { HerdrReplyFiles(messageID: message.id, results: results) }
+                if let results = resolvedPublishedResults { HerdrReplyFiles(messageID: message.id, results: results) }
                 if message.turnState == .finished, let summary = message.runSummary {
                     Text(summary.line).font(.caption).foregroundStyle(.secondary)
                         .help("Elapsed time and tool calls reported to SwarmHub. The model label comes from this reply’s session.")
@@ -149,6 +149,27 @@ struct MessageView: View {
             }
     }
 
+    private var resolvedPublishedResults: HerdrReplyResults? {
+        if let results = message.publishedResults { return results }
+        guard message.role == .assistant,
+              message.content.trimmingCharacters(in: .whitespacesAndNewlines) == "A memory was suggested.",
+              let journal = message.metadata["herdrJournal"]?.split(separator: " ").first,
+              let split = journal.lastIndex(of: ":"),
+              let id = Int(journal[journal.index(after: split)...]) else { return nil }
+        let serverID = String(journal[..<split])
+        guard !serverID.isEmpty else { return nil }
+        return HerdrReplyResults(serverID: serverID, items: [HerdrPublishedResult(memoryJournalID: id)])
+    }
+
+    private var showsAssistantBody: Bool {
+        if message.role == .assistant,
+           message.content.trimmingCharacters(in: .whitespacesAndNewlines) == "A memory was suggested.",
+           resolvedPublishedResults?.items.contains(where: { $0.kind == .memory }) == true {
+            return false
+        }
+        return true
+    }
+
     @ViewBuilder private var content: some View {
         if let passedOn = store.herdrPassedOnRow(message) {
             // A message between bots, on either side of it: one folded row in the colour of the bot whose words it is.
@@ -181,7 +202,7 @@ struct MessageView: View {
                         }
                     }
             }
-        } else {
+        } else if showsAssistantBody {
             OrderedReply(message: message, actionTarget: actionTarget, stepsExpanded: stepsExpanded)
         }
     }

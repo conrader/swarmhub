@@ -67,6 +67,39 @@ pub fn routes() -> Router<Workspace> {
             "/api/history/{core}/{id}/{created}/memory-proposals/{message}/dismiss",
             post(dismiss),
         )
+        .route(
+            "/api/memory-proposals/{message}",
+            get(read_by_id).post(save_by_id),
+        )
+        .route(
+            "/api/memory-proposals/{message}/dismiss",
+            post(dismiss_by_id),
+        )
+}
+
+fn read_proposal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
+    let instructions: Option<String> = row.get(5)?;
+    let profile = if let Some(id) = row.get(3)? {
+        let size = instructions.as_deref().unwrap_or("").trim().len();
+        Some(Profile {
+            id,
+            name: row.get(4)?,
+            remaining_bytes: (6 * 1024_usize).saturating_sub(if size == 0 {
+                0
+            } else {
+                size + 2
+            }),
+        })
+    } else {
+        None
+    };
+    Ok(Proposal {
+        text: row.get(0)?,
+        state: row.get(1)?,
+        profile,
+        revision: row.get(2)?,
+        instructions,
+    })
 }
 
 fn proposal(db: &Connection, source: &Location) -> Result<Proposal, ApiError> {
@@ -76,30 +109,21 @@ fn proposal(db: &Connection, source: &Location) -> Result<Proposal, ApiError> {
            JOIN journal l ON l.launch_key=m.launch LEFT JOIN profiles p ON p.id=l.profile_id
           WHERE j.id=?1 AND j.core_id=?2 AND j.address=?3 AND j.created_ms=?4",
         params![source.message, source.core, source.id, source.created],
-        |row| {
-            let instructions: Option<String> = row.get(5)?;
-            let profile = if let Some(id) = row.get(3)? {
-                let size = instructions.as_deref().unwrap_or("").trim().len();
-                Some(Profile {
-                    id,
-                    name: row.get(4)?,
-                    remaining_bytes: (6 * 1024_usize).saturating_sub(if size == 0 {
-                        0
-                    } else {
-                        size + 2
-                    }),
-                })
-            } else {
-                None
-            };
-            Ok(Proposal {
-                text: row.get(0)?,
-                state: row.get(1)?,
-                profile,
-                revision: row.get(2)?,
-                instructions,
-            })
-        },
+        read_proposal_row,
+    )
+    .optional()
+    .map_err(StoreError::from)?
+    .ok_or(ApiError::NotFound)
+}
+
+fn proposal_by_id(db: &Connection, message: i64) -> Result<Proposal, ApiError> {
+    db.query_row(
+        "SELECT m.text,m.state,m.saved_revision,p.id,p.name,p.instructions
+           FROM memory_proposals m JOIN journal j ON j.id=m.message
+           JOIN journal l ON l.launch_key=m.launch LEFT JOIN profiles p ON p.id=l.profile_id
+          WHERE j.id=?1",
+        params![message],
+        read_proposal_row,
     )
     .optional()
     .map_err(StoreError::from)?
@@ -112,6 +136,14 @@ async fn read(
 ) -> Result<Json<Proposal>, ApiError> {
     let db = w.history.db()?;
     Ok(Json(proposal(&db, &source)?))
+}
+
+async fn read_by_id(
+    State(w): State<Workspace>,
+    Path(message): Path<i64>,
+) -> Result<Json<Proposal>, ApiError> {
+    let db = w.history.db()?;
+    Ok(Json(proposal_by_id(&db, message)?))
 }
 
 fn validate(input: &str) -> Result<&str, Failure> {
@@ -154,16 +186,7 @@ fn validate(input: &str) -> Result<&str, Failure> {
     Ok(text)
 }
 
-async fn save(
-    State(w): State<Workspace>,
-    Path(source): Path<Location>,
-    Json(body): Json<Review>,
-) -> Result<Json<Value>, ApiError> {
-    let mut db = w.history.db()?;
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(StoreError::from)?;
-    let current = proposal(&tx, &source)?;
+fn apply_save(tx: &Connection, message: i64, current: Proposal, body: &Review) -> Result<Value, ApiError> {
     let profile = current.profile.ok_or(ApiError::Conflict(
         "This suggestion is waiting for its saved agent profile.",
     ))?;
@@ -173,7 +196,7 @@ async fn save(
         ));
     }
     if let Some(revision) = current.revision {
-        return Ok(Json(json!({"profile_id":profile.id,"revision":revision})));
+        return Ok(json!({"profile_id":profile.id,"revision":revision}));
     }
     if current.state != "pending" {
         return Err(ApiError::Conflict("This memory suggestion was dismissed."));
@@ -194,11 +217,40 @@ async fn save(
     ).map_err(StoreError::from)?;
     tx.execute(
         "UPDATE memory_proposals SET state='saved',text=NULL,saved_revision=?2 WHERE message=?1",
-        params![source.message, revision],
+        params![message, revision],
     )
     .map_err(StoreError::from)?;
+    Ok(json!({"profile_id":profile.id,"revision":revision}))
+}
+
+async fn save(
+    State(w): State<Workspace>,
+    Path(source): Path<Location>,
+    Json(body): Json<Review>,
+) -> Result<Json<Value>, ApiError> {
+    let mut db = w.history.db()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)?;
+    let current = proposal(&tx, &source)?;
+    let out = apply_save(&tx, source.message, current, &body)?;
     tx.commit().map_err(StoreError::from)?;
-    Ok(Json(json!({"profile_id":profile.id,"revision":revision})))
+    Ok(Json(out))
+}
+
+async fn save_by_id(
+    State(w): State<Workspace>,
+    Path(message): Path<i64>,
+    Json(body): Json<Review>,
+) -> Result<Json<Value>, ApiError> {
+    let mut db = w.history.db()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)?;
+    let current = proposal_by_id(&tx, message)?;
+    let out = apply_save(&tx, message, current, &body)?;
+    tx.commit().map_err(StoreError::from)?;
+    Ok(Json(out))
 }
 
 async fn dismiss(
@@ -217,6 +269,28 @@ async fn dismiss(
     tx.execute(
         "UPDATE memory_proposals SET state='dismissed',text=NULL WHERE message=?1",
         [source.message],
+    )
+    .map_err(StoreError::from)?;
+    tx.commit().map_err(StoreError::from)?;
+    Ok(Json(json!({"dismissed":true})))
+}
+
+async fn dismiss_by_id(
+    State(w): State<Workspace>,
+    Path(message): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let mut db = w.history.db()?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)?;
+    if proposal_by_id(&tx, message)?.revision.is_some() {
+        return Err(ApiError::Conflict(
+            "This suggestion has already been saved to the profile.",
+        ));
+    }
+    tx.execute(
+        "UPDATE memory_proposals SET state='dismissed',text=NULL WHERE message=?1",
+        [message],
     )
     .map_err(StoreError::from)?;
     tx.commit().map_err(StoreError::from)?;

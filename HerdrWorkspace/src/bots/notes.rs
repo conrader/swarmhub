@@ -139,7 +139,7 @@ pub(crate) fn standing(
         note.push_str(&format!("\n- Queue fixture jobs with `{cmd} bot job submit KEY -`. Record reviews and reserve fixes with `bot job review -`. Escalate at the limit.\n- Recover completions with `bot completion inbox [JOB:ATTEMPT]`. Acknowledge with `bot completion ack JOB:ATTEMPT` and reuse its key.\n- File a park with `{cmd} bot park file ID -`."));
     }
     if bot.main && bot.takes_initiative {
-        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent waiting at a prompt, a helper that stopped without an answer, a hand-off nobody accepted, a server that cannot be reached, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. Start other work that changes, sends, deletes or spends only with the person's yes.");
+        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent waiting at a prompt, a helper that stopped without an answer, a hand-off nobody accepted, a server that cannot be reached, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. Start other work that changes, sends, deletes or spends only with the person's yes. Only one bot asks the person for any decision or `choices` card: never duplicate a peer's choice card, and tell the peer in your bot reply when you put the choice card in your chat.");
         note.push_str("\n- Proactively look for ways to improve how work gets done here (clearer bot/helper splits, check-ins, automation, or fixing recurring friction) and propose concrete improvements briefly; act once the person agrees.");
         if connected_ais.len() >= 2 {
             let ais = connected_ais.iter().map(|name| line(name)).collect::<Vec<_>>().join(", ");
@@ -165,7 +165,7 @@ pub(crate) fn ask(cmd: &str, from: &str, id: i64, text: &str, set: &Settings) ->
     let from = line(from);
     format!(
         "{MESSAGE_LEAD} {from}, {PASSED_ON} ask #{id}\n{text}\n\
-         ({from} needs an answer. {} Answer with: {cmd} bot reply {id} \"YOUR ANSWER\" (or refuse: {cmd} bot decline {id} \"WHY\"). If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Unanswered, it lapses {} from now.)",
+         ({from} needs an answer. {} Answer with: {cmd} bot reply {id} \"YOUR ANSWER\" (or refuse: {cmd} bot decline {id} \"WHY\"). If the person must decide, only one bot asks them: either put the `choices` card in your chat and tell {from} in your reply that you are asking, or let {from} ask. If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\". Unanswered, it lapses {} from now.)",
         unseen(),
         span(set.ask_seconds)
     )
@@ -206,7 +206,7 @@ pub(crate) fn answer(from: &str, id: i64, text: &str) -> String {
     let from = line(from);
     format!(
         "{ANSWER_LEAD} {from}, {PASSED_ON} to your ask #{id}\n{text}\n\
-         (This is {from}'s answer to what you asked it. The person did not write it. Go on with the work you asked this for, and tell the person what they need to know.)"
+         (This is {from}'s answer to what you asked it. The person did not write it. Go on with the work you asked this for, and tell the person what they need to know. If {from} is already asking the person to approve or choose, do not add a duplicate `choices` card here—just point the person to {from}'s chat.)"
     )
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn report(from: &str, id: i64, text: &str, from_person: bool) -> Stri
     };
     format!(
         "{REPORT_LEAD} {from}, {PASSED_ON} on your hand-off #{id}\n{text}\n\
-         ({from} took this work over from you and reports its result. The person did not write this.{person})"
+         ({from} took this work over from you and reports its result. The person did not write this.{person} If {from} is already asking the person to approve or choose, do not add a duplicate `choices` card here—just point the person to {from}'s chat.)"
     )
 }
 
@@ -500,6 +500,8 @@ mod tests {
         assert!(answer("Infra", 12, "5432").starts_with(
             "[Answer from the bot Infra, passed on by SwarmHub] to your ask #12\n5432\n"
         ));
+        assert!(answer("Jarvis", 12, "Holding for approval.").contains("do not add a duplicate `choices` card here"));
+        assert!(asked.contains("only one bot asks them"));
         assert!(report("Infra", 14, "Done.", true).contains("tell them the result"));
         assert!(declined("Infra", 14, "hand-off", "Not mine.").contains("Bring it to the person"));
         assert!(expired("Infra", 12, "ask", 600, None).contains("within 10 minutes"));
