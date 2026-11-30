@@ -112,3 +112,57 @@ struct TerminalMirror: NSViewRepresentable {
         }
     }
 }
+
+/// A detached worker's log drawn as a terminal (`job-log` on the server): the terminal's font size, colours and
+/// scrollback, following new output. The app reads the log and passes the text in; the page reads nothing itself.
+struct JobLogTerminal: NSViewRepresentable {
+    let url: URL
+    let text: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.setValue(false, forKey: "drawsBackground")
+        view.navigationDelegate = context.coordinator
+        context.coordinator.text = text
+        view.load(URLRequest(url: url))
+        return view
+    }
+
+    func updateNSView(_ view: WKWebView, context: Context) {
+        context.coordinator.text = text
+        context.coordinator.show(in: view)
+    }
+
+    static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        view.navigationDelegate = nil
+        view.stopLoading()
+    }
+
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+        let url: URL
+        var text = ""
+        private var loaded = false
+        private var shown: String?
+        init(url: URL) { self.url = url }
+
+        func show(in view: WKWebView) {
+            guard loaded, shown != text else { return }
+            shown = text
+            view.callAsyncJavaScript("window.showJobLog(text)", arguments: ["text": text], in: nil, in: .page) { _ in }
+        }
+
+        func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+            action.targetFrame?.isMainFrame == true && action.request.url == url ? .allow : .cancel
+        }
+
+        func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
+            guard view.url == url else { return }
+            loaded = true
+            show(in: view)
+        }
+    }
+}

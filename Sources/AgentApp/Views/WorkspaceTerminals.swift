@@ -330,6 +330,8 @@ struct TerminalOutput: View {
     private struct Mirror { let url: URL; let token: String; let ref: HerdrClient.AgentRef; let core: String? }
     @State private var mirror: Mirror?
     @State private var output: String?
+    /// Where a detached worker's log is drawn as a terminal; nil for a live agent's screen.
+    @State private var jobLog: URL?
     @State private var problem: String?
 
     var body: some View {
@@ -337,6 +339,8 @@ struct TerminalOutput: View {
             if let problem { Text(problem).font(.callout).foregroundStyle(.secondary) }
             if let mirror {
                 TerminalMirror(url: mirror.url, token: mirror.token, agent: mirror.ref, core: mirror.core) { problem = $0 }
+            } else if let output, let jobLog {
+                JobLogTerminal(url: jobLog, text: output)
             } else if let output {
                 TerminalTextGrid(output: output, readable: false)
             } else if problem == nil { ProgressView("Connecting…") }
@@ -371,6 +375,7 @@ struct TerminalOutput: View {
                         struct Tail: Decodable { let text: String? }
                         let tail: Tail = try await client.get("/api/codejobs/\(host)/\(owner.uuidString.lowercased())/\(key)/output")
                         guard let tail = tail.text else { problem = "The worker has ended or its output is unavailable."; return }
+                        if jobLog == nil { jobLog = try await client.connectedBaseURL().appendingPathComponent("job-log") }
                         text = tail
                     }
                     try Task.checkCancellation()
