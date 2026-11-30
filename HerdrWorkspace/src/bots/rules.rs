@@ -475,20 +475,29 @@ pub(crate) fn send(
     }
     let (between, first_message) = pair_traffic(ctx.db, work.id, &sender.id, &receiver.id)?;
     if between >= ctx.set.pair_messages {
-        let guidance = match saved_final_status(ctx.db, work.id)? {
+        let saved = saved_final_status(ctx.db, work.id)?;
+        let guidance = match saved {
             Some(entry) => format!("The final status for work #{} is in history entry #{entry}.", work.id),
             None => format!(
                 "An authorized launch of either bot can record the outcome and anything still open with `{} bot final-status {first_message} \"SUMMARY\"`. Bring the matter to the person if this launch cannot file.",
                 ctx.cmd
             ),
         };
-        let line = format!(
+        let reason = format!(
             "{from}'s message to {name} was not sent. {from} and {name} have exchanged {between} messages about this, which is the limit. {guidance} An open ask still takes `bot reply ID TEXT`."
         );
-        limit_line(ctx, &sender.id, Limit::Pair { first_message }, &line)?;
-        limit_line(ctx, &receiver.id, Limit::Pair { first_message }, &line)?;
+        let chat_notice = match saved {
+            Some(entry) => format!(
+                "{from}'s message to {name} was not sent: {from} and {name} have exchanged {between} messages about this, which is the limit. The final status is in history entry #{entry}."
+            ),
+            None => format!(
+                "{from}'s message to {name} was not sent: {from} and {name} have exchanged {between} messages about this, which is the limit. {from} was told to bring it to you."
+            ),
+        };
+        limit_line(ctx, &sender.id, Limit::Pair { first_message }, &chat_notice)?;
+        limit_line(ctx, &receiver.id, Limit::Pair { first_message }, &chat_notice)?;
         return Ok(Err(SendRefusal::PairLimit {
-            reason: line,
+            reason,
             work: work.id,
             peer: receiver.id,
         }));
@@ -2541,7 +2550,7 @@ mod tests {
     fn final_status_cap_block_records_refusal_without_a_ninth_message_or_wake() {
         let (_dir, history) = testing::journal(&["A", "B"]);
         history.db().unwrap().execute("UPDATE bots SET main=0 WHERE main=1", []).unwrap();
-        let set = Settings { messages_per_window: 8, ..Settings::default() };
+        let set = Settings { pair_messages: 8, messages_per_window: 8, ..Settings::default() };
         let b = testing::session(&history, "B", "t1");
         super::super::noted(&history, "b-id", &b).unwrap();
         replied(&history, "B", &b, "Ready.", T0, &set);
@@ -2602,14 +2611,14 @@ mod tests {
     }
 
     #[test]
-    fn the_same_two_bots_exchange_at_most_eight_messages_about_one_piece_of_work() {
+    fn the_same_two_bots_exchange_at_most_twenty_messages_about_one_piece_of_work() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let set = Settings {
             messages_per_window: 100,
             ..Settings::default()
         };
-        // Four asks and their four answers are eight messages.
-        for round in 0..4 {
+        // Ten asks and their ten answers are twenty messages.
+        for round in 0..10 {
             let now = T0 + round * 10_000;
             let ask = sent(&history, now, &set, "Jarvis", Kind::Ask, "Infra", "Next?").unwrap();
             deliver(&history, now, &set);
@@ -2626,7 +2635,7 @@ mod tests {
         }
         let refused = sent(
             &history,
-            T0 + 50_000,
+            T0 + 110_000,
             &set,
             "Jarvis",
             Kind::Ask,
@@ -2635,14 +2644,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            refused.contains("exchanged 8 messages")
+            refused.contains("exchanged 20 messages")
                 && refused.contains("Bring the matter to the person")
+                && refused.contains("swarmhub-herdr bot final-status 1 \"SUMMARY\"")
         );
         // The other direction is the same pair.
         assert!(
             sent(
                 &history,
-                T0 + 51_000,
+                T0 + 111_000,
                 &set,
                 "Jarvis",
                 Kind::Tell,
@@ -2651,20 +2661,20 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_messages"), 8);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_messages"), 20);
         assert!(
-            deliver(&history, T0 + 52_000, &set).is_empty(),
+            deliver(&history, T0 + 112_000, &set).is_empty(),
             "the other bot's agent is not woken at a limit"
         );
-        // Both chats get one line about it, however often the sender tries.
+        // Both chats get one clean plain-English line about it (without CLI jargon), however often the sender tries.
         for bot in ["Jarvis", "Infra"] {
             let limits: Vec<_> = lines(&history, bot)
                 .into_iter()
                 .filter(|line| line.1.as_deref() == Some("limit_pair"))
                 .collect();
             assert_eq!(limits.len(), 1, "{bot}");
-            assert_eq!(limits[0].2, refused);
-            assert!(refused.contains("swarmhub-herdr bot final-status 1 \"SUMMARY\""));
+            assert!(limits[0].2.contains("exchanged 20 messages") && limits[0].2.contains("bring it to you"));
+            assert!(!limits[0].2.contains("bot final-status") && !limits[0].2.contains("bot reply ID TEXT"));
         }
         let db = history.db().unwrap();
         let line = entries(
@@ -2684,7 +2694,7 @@ mod tests {
         // What is still open may always be closed: a limit leaves nothing hanging.
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let last = sent(&history, T0, &set, "Jarvis", Kind::Ask, "Infra", "One").unwrap();
-        for _ in 0..7 {
+        for _ in 0..19 {
             sent(&history, T0, &set, "Jarvis", Kind::Tell, "Infra", "More").unwrap();
         }
         assert!(

@@ -388,7 +388,7 @@ Each of these is checked in the workspace, in one database transaction, before a
 
 **Limits.** A new ask, tell or hand-off is refused when:
 
-- the same two bots have exchanged `pair_messages` (8) messages about this piece of work, counting every kind in both directions;
+- the same two bots have exchanged `pair_messages` (20) messages about this piece of work, counting every kind in both directions;
 - the sender has sent `messages_per_window` (20) new messages in the last `window_seconds` (600).
 
 At a limit the sender's command is refused. Both bots' histories get one limit notice for the person (only the sender's, for the rate limit). The other bot's agent is not woken. A reply, an acceptance or a refusal of something that is still open always goes through, so a limit leaves nothing hanging.
@@ -654,7 +654,7 @@ A promise's `state` is `open`, `raised` (due, and the bot was reminded), `overdu
 | --- | --- | --- | --- |
 | `ask_seconds` | 600 | 30 to 86400 | Time to answer an ask. |
 | `handoff_accept_seconds` | 300 | 30 to 86400 | Time to accept a hand-off. |
-| `pair_messages` | 8 | 2 to 64 | Messages between the same two bots about one piece of work. |
+| `pair_messages` | 20 | 2 to 64 | Messages between the same two bots about one piece of work. |
 | `messages_per_window` | 20 | 1 to 100 | New messages one bot sends within `window_seconds`. |
 | `window_seconds` | 600 | 60 to 86400 | |
 | `deliver_seconds` | 600 | 60 to 3600 | How long a message waits to be typed before it is given up. |

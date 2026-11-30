@@ -31,7 +31,7 @@ enum HerdrMessageLine {
 /// passes the reply back into the sender's chat, so both chats show everything the bots said. A bot that is asked
 /// while it answers another bot's message may write to one further bot first; its own answer then goes back when that
 /// bot has answered. A bot that has its answer may write to the same bot again (a follow-up), as Grok Bot's Bots
-/// hand work to each other and reply later. What keeps an exchange from running by itself is in `HerdrBotRelay`. The same two bots write to each other eight times at most, and one bot has twenty
+/// hand work to each other and reply later. What keeps an exchange from running by itself is in `HerdrBotRelay`. The same two bots write to each other twenty times at most, and one bot has twenty
 /// messages passed on in ten minutes. The person ends an exchange by stopping the bot that is answering.
 extension AppStore {
     // MARK: Who can be written to

@@ -127,7 +127,7 @@ extension HerdrBotRelay {
     /// write to each other at most `roundLimit` times in it (each message with the answer that comes back), and one
     /// bot has at most `messageLimit` messages passed on within `window`. Two bots that keep answering each other
     /// therefore stop after `roundLimit` messages, and only a message of the person starts a new exchange.
-    static let messageLimit = 20, roundLimit = 8
+    static let messageLimit = 20, roundLimit = 20
 
     /// Two bots, whoever of them writes: the key their messages are counted under.
     static func pair(_ one: String, _ other: String) -> String { [one.lowercased(), other.lowercased()].sorted().joined(separator: "+") }
