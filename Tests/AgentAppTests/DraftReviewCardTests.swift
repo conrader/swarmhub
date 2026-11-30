@@ -181,4 +181,26 @@ import Testing
         #expect(HerdrClient.notes(reminder: nil, once: backend.notes, tasks: [HerdrBackend.choiceNote]) == [entry.note])
         #expect(HerdrClient.notes(reminder: nil, once: backend.notes, tasks: [HerdrBackend.choiceNote, entry.note]).isEmpty)
     }
+
+    @Test func draftSendControlDeactivatesAndDimsAfterSending() {
+        let botID = UUID()
+        let target = ConversationActionTarget.bot(botID: botID)
+        let card = ChatMessage(role: .assistant, content: "```message\nVia: WhatsApp\nTo: Patryk\n\nHi!\n```")
+
+        let ready = DraftCardSendControl.resolve(message: card, target: target, index: 0, targetIsStreaming: false)
+        #expect(ready == DraftCardSendControl(canEdit: true, canSend: true, buttonTitle: "Send"))
+
+        let streaming = DraftCardSendControl.resolve(message: card, target: target, index: 0, targetIsStreaming: true)
+        #expect(streaming == DraftCardSendControl(canEdit: true, canSend: false, buttonTitle: "Send"))
+
+        card.metadata["draftSent.0"] = "1"
+        let sent = DraftCardSendControl.resolve(message: card, target: target, index: 0, targetIsStreaming: false)
+        #expect(sent == DraftCardSendControl(canEdit: false, canSend: false, buttonTitle: "Sent"))
+
+        #expect(NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: true, isPressed: false) == 1)
+        #expect(NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: true, isPressed: true) < 1)
+        #expect(NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: false, isPressed: false) < 0.2)
+        #expect(NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: false, isPressed: true) ==
+                NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: false, isPressed: false))
+    }
 }

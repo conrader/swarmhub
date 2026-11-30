@@ -445,6 +445,19 @@ private struct PageDraftCard: View {
     }
 }
 
+struct DraftCardSendControl: Equatable {
+    let canEdit: Bool
+    let canSend: Bool
+    let buttonTitle: String
+
+    static func resolve(message: ChatMessage, target: ConversationActionTarget?, index: Int, targetIsStreaming: Bool) -> Self {
+        let sent = message.metadata["draftSent.\(index)"] != nil
+        let canEdit = target != nil && index >= 0 && !sent && !message.isStreaming
+            && (message.turnState == nil || message.turnState == .finished)
+        return Self(canEdit: canEdit, canSend: canEdit && !targetIsStreaming, buttonTitle: sent ? "Sent" : "Send")
+    }
+}
+
 private struct DraftCardView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject var message: ChatMessage
@@ -463,7 +476,11 @@ private struct DraftCardView: View {
     }
 
     private var sentState: String? { message.metadata["draftSent.\(index)"] }
-    private var canEdit: Bool { target != nil && index >= 0 && sentState == nil && !message.isStreaming }
+    private var sendControl: DraftCardSendControl {
+        DraftCardSendControl.resolve(message: message, target: target, index: index,
+                                     targetIsStreaming: target.map(store.isStreaming(for:)) == true)
+    }
+    private var canEdit: Bool { sendControl.canEdit }
     private var editing: Bool { isEditing && canEdit }
     private var title: String {
         if current.isEmail { return "Review email" }
@@ -524,8 +541,9 @@ private struct DraftCardView: View {
                 }
                 Spacer()
                 Button("Copy") { copyToPasteboard(draftText) }
-                Button("Send", action: send)
-                    .buttonStyle(NeutralPrimaryButtonStyle()).disabled(!canEdit || target.map(store.isStreaming(for:)) == true)
+                Button(sendControl.buttonTitle, action: send)
+                    .buttonStyle(NeutralPrimaryButtonStyle())
+                    .disabled(!sendControl.canSend)
             }.padding(10)
         }.frame(maxWidth: 500, alignment: .leading).background(AppColor.card, in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(AppColor.separator, lineWidth: 0.5))
     }
@@ -543,7 +561,7 @@ private struct DraftCardView: View {
     }
 
     private func send() {
-        guard let target else { return }
+        guard let target, sendControl.canSend else { return }
         if store.performCardAction(target: target, sourceID: message.id, index: index, expected: .draft(draft),
                                    editedDraft: current == draft ? nil : current) {
             isEditing = false
