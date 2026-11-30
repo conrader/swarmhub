@@ -739,4 +739,37 @@ extension ChatGoalTests {
         #expect(sessionGoal.serverSpentUSD == 1.25)
         #expect(sessionGoal.spendProgress?.contains("Session spend:") == true)
     }
+
+    @MainActor @Test func normalChatMessageIsNotHijackedOrStoppedByWaitingServerGoal() async throws {
+        let backend = GoalBackend()
+        let store = goalStore(backend), bot = addGoalBot(store, "SwarmHub")
+        let server = store.herdrServer(for: bot)
+        store.applyServerGoals([
+            HerdrClient.ServerGoal(
+                id: 1, bot: bot.id.uuidString.lowercased(), objective: "Gather github stars to 50",
+                state: "waiting", pause: "unconfirmed", iteration: 1, stepLimit: 40,
+                detail: "The reply had no confirmed goal outcome. Review it before resuming."
+            )
+        ], server: server)
+        #expect(bot.goal?.serverGoal == 1 && bot.goal?.state == .waiting)
+
+        #expect(store.send(text: "u were not woken up by these jobs"))
+        try await waitUntil { await backend.requests.count == 1 }
+        // Simulate a server goal poll arriving while the normal chat turn is running.
+        store.applyServerGoals([
+            HerdrClient.ServerGoal(
+                id: 1, bot: bot.id.uuidString.lowercased(), objective: "Gather github stars to 50",
+                state: "waiting", pause: "unconfirmed", iteration: 1, stepLimit: 40,
+                detail: "The reply had no confirmed goal outcome. Review it before resuming."
+            )
+        ], server: server)
+        await backend.emit(.replace("Got it, checking the OVH outputs now."), step: 0)
+        await backend.end(0)
+        try await waitUntil { store.isIdle(bot) }
+        let user = try #require(bot.messages.first { $0.role == .user })
+        let reply = try #require(bot.messages.last { $0.role == .assistant })
+        #expect(user.metadata[GoalKey.attempt] == nil)
+        #expect(reply.turnState == .finished && reply.content == "Got it, checking the OVH outputs now.")
+        #expect(bot.goal?.serverGoal == 1 && bot.goal?.state == .waiting)
+    }
 }

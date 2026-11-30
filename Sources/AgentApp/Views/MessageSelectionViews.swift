@@ -56,9 +56,12 @@ import SwiftUI
     /// when messages remain picked. Explicitly copying messages from their context menu still works.
     func canCopy(in window: NSWindow) -> Bool {
         guard reader?.window === window else { return false }
-        if characters.hasText { return window.firstResponder === reader }
-        guard !state.isEmpty, count > 0 else { return false }
         let responder = window.firstResponder
+        let inOtherText = (responder is NSText || responder is NSTextInputClient || responder is NSTextField)
+            && !(responder is TranscriptTextView)
+            || (responder as? NSControl)?.currentEditor() != nil
+        if characters.hasText { return !inOtherText }
+        guard !state.isEmpty, count > 0 else { return false }
         return !(responder is NSText || responder is NSTextInputClient || responder is NSTextField)
             && (responder as? NSControl)?.currentEditor() == nil
     }
@@ -116,13 +119,13 @@ import SwiftUI
             characters.end(at: event.locationInWindow)
             return nil
         case .keyDown:
-            if flags == .command, event.charactersIgnoringModifiers == "a", window.firstResponder === reader {
+            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "a", window.firstResponder === reader {
                 selectAll()
                 return nil
             }
-            guard !state.isEmpty || (characters.hasText && window.firstResponder === reader) else { return event }
+            guard !state.isEmpty || characters.hasText else { return event }
             if event.keyCode == 53 { clear(); return nil } // Escape
-            if flags == .command, event.charactersIgnoringModifiers == "c", copyIfAllowed(in: window) { return nil }
+            if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "c", copyIfAllowed(in: window) { return nil }
             return event
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:

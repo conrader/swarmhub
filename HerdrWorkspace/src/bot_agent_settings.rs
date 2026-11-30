@@ -301,7 +301,7 @@ async fn save(
             Edit::ToolReview(edit) => tx.execute(
                 "INSERT INTO bot_agent_settings(bot,review_every_tool,auto_changed_ms,auto_mode) VALUES(?1,?2,?3,NOT ?2)
                  ON CONFLICT(bot) DO UPDATE SET review_every_tool=excluded.review_every_tool,
-                 auto_mode=CASE WHEN excluded.review_every_tool THEN 0 ELSE auto_mode END,
+                 auto_mode=CASE WHEN excluded.review_every_tool THEN 0 ELSE 1 END,
                  auto_changed_ms=CASE WHEN review_every_tool!=excluded.review_every_tool THEN excluded.auto_changed_ms ELSE auto_changed_ms END",
                  params![bot,edit.review_every_tool,crate::history::now()]),
             Edit::Model(_) => tx.execute(

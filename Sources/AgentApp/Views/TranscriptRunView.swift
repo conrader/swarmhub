@@ -164,6 +164,24 @@ final class TranscriptTextView: NSTextView {
         selection.begin(self, event: event)
     }
 
+    override func copy(_ sender: Any?) {
+        if let selection, selection.hasText {
+            let text = selection.copiedText
+            if !text.isEmpty { copyToPasteboard(text); return }
+        }
+        super.copy(sender)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "c",
+           (selection?.hasText == true || selectedRange().length > 0) {
+            copy(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func selectAll(_ sender: Any?) {
         if let selection, let window, selection.reader?.window === window { selection.selectAll() } else { super.selectAll(sender) }
     }
