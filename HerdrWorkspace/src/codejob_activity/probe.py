@@ -14,7 +14,7 @@ STATUS = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]+\.json")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
-def private_directory(path):
+def private_directory(path, allow_group_write=False):
     # Open each component relative to the pinned descriptor. A replaced symlink
     # in a project or runner directory must never expand the read scope.
     fd = os.open("/", DIRECTORY)
@@ -24,7 +24,8 @@ def private_directory(path):
             os.close(fd)
             fd = child
         info = os.fstat(fd)
-        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        mask = 0o002 if allow_group_write else 0o022
+        if info.st_uid != os.geteuid() or info.st_mode & mask:
             raise ValueError()
         return fd
     except BaseException:
@@ -118,7 +119,21 @@ class Darwin:
         return False
 
 
-def activity(rec, processes, executables):
+def auto_provider(exe):
+    low = exe.lower()
+    base = os.path.basename(low)
+    if base == "codex" or "/@openai/codex/" in low:
+        return "codex"
+    if base == "claude" or "/claude/versions/" in low:
+        return "claude"
+    if base == "gemini":
+        return "gemini"
+    if base == "opencode":
+        return "opencode"
+    return None
+
+
+def activity(rec, processes, executables, auto_exec=False):
     pid, supervisor = rec["pid"], rec["supervisor_pid"]
     if any(type(n) is not int or n <= 1 for n in (pid, supervisor)):
         raise ValueError()
@@ -169,7 +184,8 @@ def activity(rec, processes, executables):
         # entry or 'codex' in a shell command can all precede actual execution.
         try:
             identity = processes.process(current)
-            provider = executables.get(processes.executable(current))
+            exe = processes.executable(current)
+            provider = executables.get(exe) or (auto_provider(exe) if auto_exec else None)
             if provider:
                 # Recheck the sampled PID and ancestry (exit / PID reuse).
                 ancestor = current
@@ -204,9 +220,25 @@ def log_tail(directory, name):
         return source.read(8192).decode("utf-8", errors="replace")
 
 
+def norm_key(name):
+    return re.sub(r"[^a-z0-9]+", "", name.lower())
+
+
+def safe_slug(filename):
+    stem = filename[:-5]
+    parts = stem.split("-", 1)
+    raw = parts[1] if len(parts) == 2 else stem
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("._-")[:64]
+    return cleaned if cleaned and cleaned[0].isalnum() else None
+
+
 def snapshot(scope):
-    if socket.gethostname() != scope["hostname"]:
+    auto = bool(scope.get("auto"))
+    include_labels = bool(scope.get("include_labels")) or auto
+    expected_host = scope.get("hostname") or socket.gethostname()
+    if socket.gethostname() != expected_host:
         raise ValueError()
+    runner_host = scope.get("runner_host") or expected_host
     if sys.platform == "darwin":
         processes = Darwin()
     elif sys.platform.startswith("linux"):
@@ -214,25 +246,59 @@ def snapshot(scope):
     else:
         raise ValueError()
     executables = {}
-    for provider, path in scope["executables"].items():
+    for provider, path in (scope.get("executables") or {}).items():
         resolved = os.path.realpath(path)
         if resolved in executables or not os.path.isfile(resolved):
-            raise ValueError()
+            if not auto:
+                raise ValueError()
+            continue
         executables[resolved] = provider
     rows, complete = [], True
+    root_raw = scope.get("root") or os.environ.get("SB_CODEJOB_WORKROOT") or "~/work"
+    root_path = Path(os.path.realpath(os.path.expanduser(root_raw)))
+    if auto and not root_path.is_dir():
+        return {"text": None} if "preview" in scope else dict(complete=True, jobs=[])
     bindings = {}
-    for owner in scope["owners"]:
-        bindings.setdefault(owner["agent"], []).append(owner)
-    for agent, owners in bindings.items():
-        folder = Path(scope["root"], agent)
+    if auto:
+        by_key = {}
+        for owner in scope["owners"]:
+            key = norm_key(owner["agent"])
+            if key and key not in by_key:
+                by_key[key] = owner["bot_id"]
         try:
-            directory = private_directory(folder)
+            root_fd = private_directory(root_path, allow_group_write=True)
+            try:
+                with os.scandir(root_fd) as root_entries:
+                    for entry in root_entries:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        key = norm_key(entry.name)
+                        bot_id = by_key.get(key)
+                        if bot_id is None and key.endswith("caretaker"):
+                            bot_id = by_key.get(key[:-9])
+                        if bot_id:
+                            bindings.setdefault(entry.name, []).append(
+                                {"agent": entry.name, "workdir": "/", "bot_id": bot_id}
+                            )
+            finally:
+                os.close(root_fd)
+        except (OSError, ValueError):
+            return {"text": None} if "preview" in scope else dict(complete=False, jobs=[])
+    else:
+        for owner in scope["owners"]:
+            bindings.setdefault(owner["agent"], []).append(owner)
+    for agent, owners in bindings.items():
+        folder = root_path / agent
+        try:
+            directory = private_directory(folder, allow_group_write=auto)
             try:
                 with os.scandir(directory) as entries:
                     for i, entry in enumerate(entries):
                         if i >= 16384:
                             raise ValueError()
                         if not STATUS.fullmatch(entry.name):
+                            continue
+                        if auto and not entry.is_file(follow_symlinks=False):
                             continue
                         try:
                             rec = record(directory, entry.name)
@@ -242,7 +308,7 @@ def snapshot(scope):
                                 continue
                             if rec["ended"] is not None or rec["exit_code"] is not None:
                                 continue
-                            if (rec["host"] != scope["runner_host"] or rec["agent"] != agent or
+                            if (rec["host"] != runner_host or rec["agent"] != agent or
                                     rec["log"] != str(folder / (entry.name[:-5] + ".log"))):
                                 raise ValueError()
                             workdir = Path(rec["workdir"])
@@ -254,28 +320,34 @@ def snapshot(scope):
                             if len(owners_here) != 1:
                                 raise ValueError()
                             try:
-                                state, provider = activity(rec, processes, executables)
+                                state, provider = activity(rec, processes, executables, auto_exec=auto)
                             except Gone:
                                 continue
                             except (OSError, KeyError, ValueError, TypeError, IndexError):
                                 state, provider = "unknown", None
                             # The log basename is unique across same-second launches.
-                            # Hash it so even a sensitive slug stays on its host.
+                            # Hash it so even a sensitive slug stays on its host unless explicitly opted in.
                             job = hashlib.sha256(os.fsencode(folder / entry.name)).hexdigest()
                             if "preview" in scope:
                                 if (job == scope["preview"]["job"] and
                                         owners_here[0]["bot_id"].lower() == scope["preview"]["owner"] and state == "working"):
                                     text = log_tail(directory, entry.name[:-5] + ".log")
-                                    if activity(rec, processes, executables) == (state, provider):
+                                    if activity(rec, processes, executables, auto_exec=auto) == (state, provider):
                                         return {"text": text}
                                 continue
-                            rows.append(dict(job=job, owner=owners_here[0]["bot_id"], state=state, provider=provider))
+                            item = dict(job=job, owner=owners_here[0]["bot_id"], state=state, provider=provider)
+                            if include_labels:
+                                slug = safe_slug(entry.name)
+                                if slug:
+                                    item["label"] = slug
+                            rows.append(item)
                         except (OSError, KeyError, ValueError, TypeError, RecursionError):
                             complete = False
             finally:
                 os.close(directory)
         except (OSError, ValueError):
-            complete = False
+            if not auto:
+                complete = False
     if "preview" in scope:
         return {"text": None}
     if len(rows) > 256:

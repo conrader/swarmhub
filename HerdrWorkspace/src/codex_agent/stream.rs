@@ -612,6 +612,10 @@ pub(crate) async fn apply_saved_reviewer(history: &crate::history::History, bot:
     }).await;
 }
 
+pub(crate) fn has_socket(journal: &Path, key: &str) -> bool {
+    note_path(journal, key).with_extension("sock").exists()
+}
+
 pub(crate) async fn steer(journal: &Path, key: &str, reference: &str, text: &str) -> Result<(), crate::ApiError> {
     use crate::{ApiError, core::Failure};
     timeout(Duration::from_secs(15), async {

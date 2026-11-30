@@ -26,16 +26,22 @@ struct HerdrActiveHelpersSection: View {
                     }.inspectorCard(padding: 8)
                 }
                 ForEach(overview.codejobs) { row in
+                    let server = store.herdrServer(for: row.bot)
+                    let target = LiveTerminal(host: row.id.host, job: row.job, botName: row.bot.name)
                     VStack(alignment: .leading, spacing: 3) {
-                        Label("\(row.bot.name) · \(row.job.description)", systemImage: "terminal")
+                        Label("\(row.bot.name) · \(row.job.title)", systemImage: "terminal")
                             .font(.callout.weight(.medium)).foregroundStyle(.primary)
-                        if row.job.isWorking {
-                            Button("Preview output", systemImage: "terminal") {
-                                let target = LiveTerminal(host: row.id.host, job: row.job, botName: row.bot.name)
-                                store.previewInInspector(TerminalBrowserRequest(server: store.herdrServer(for: row.bot), target: target))
+                        HStack(spacing: 8) {
+                            Button("Open", systemImage: "arrow.right.circle") {
+                                store.open(row.bot, helper: .externalCodejob(botID: row.bot.id, host: row.id.host, job: row.job, server: server))
                             }.controlSize(.small)
+                            if row.job.isWorking {
+                                Button("Preview output", systemImage: "terminal") {
+                                    store.previewInInspector(TerminalBrowserRequest(server: server, target: target))
+                                }.controlSize(.small)
+                            }
                         }
-                        Text("sb-codejob · \(row.id.host) · \(row.id.job.prefix(8))")
+                        Text(target.detail)
                     }.inspectorCard(padding: 8)
                 }
                 if overview.confirmedEmpty {

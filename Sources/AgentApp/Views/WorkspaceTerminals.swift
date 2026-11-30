@@ -48,8 +48,9 @@ struct LiveTerminal: Identifiable, Hashable, Codable {
 
     init(host: String, job: HerdrClient.CodejobActivity.Job, botName: String) {
         id = .job(host: host, owner: job.owner, key: job.job)
-        title = botName + " · " + job.description
-        detail = host + " · " + String(job.job.prefix(8))
+        title = botName + " · " + job.title
+        detail = [job.providerLabel, host, job.label == nil ? String(job.job.prefix(8)) : nil]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -320,7 +321,7 @@ private struct FloatingWindowLevel: NSViewRepresentable {
     }
 }
 
-private struct TerminalOutput: View {
+struct TerminalOutput: View {
     @EnvironmentObject private var store: AppStore
     let server: HerdrServer
     let target: LiveTerminal

@@ -268,3 +268,33 @@ func busyDeliveryNeverPostsOnAnUnconfirmedSession(outcome: String) async throws 
     _ = await consumer.result
     #expect(MockHTTPProtocol.recorded(host).allSatisfy { $0.httpMethod == "GET" })
 }
+
+@Test func terminalTurnSteerEnablesLiveSteeringForGeminiClaudeAndAntigravity() async throws {
+    for (harness, expectedSteerable) in [("Antigravity CLI", true), ("Claude Code", true), ("Gemini CLI", true), ("OpenCode", false)] {
+        let id = UUID(), name = HerdrBackend.agentName(botName: "DMT", botID: id)
+        let (host, session) = MockHTTPProtocol.serve { req in
+            switch (req.httpMethod, req.url?.path) {
+            case ("GET", "/api/workspace"):
+                return (200, [
+                    "core": "c",
+                    "codex_turn_steer": true,
+                    "terminal_turn_steer": true,
+                    "templates": [["name": "tpl", "description": "", "runtime": ["harness": harness]]],
+                    "agents": [["name": name, "address": "a1", "created_ms": 1, "state": "live", "template": "tpl", "status": ["state": "idle"]]]
+                ])
+            case ("GET", "/api/history/c/a1/1"):
+                return (200, ["items": []])
+            case ("GET", "/api/history/c/a1/1/draft"):
+                return (200, ["tools": []])
+            case ("POST", "/api/agents/a1/1/messages"):
+                return (200, ["queued": false])
+            default:
+                return (404, [:])
+            }
+        }
+        let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "fixture", session: session)
+        let turn = try await client.deliver("Extract sales CSV", name: name, template: "tpl")
+        #expect((turn.steerReference != nil) == expectedSteerable, "harness \(harness)")
+        #expect(turn.submittedText == "Extract sales CSV")
+    }
+}

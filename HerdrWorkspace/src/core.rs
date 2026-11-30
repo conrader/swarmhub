@@ -722,6 +722,18 @@ impl Core {
         self.send_terminal(agent, task, false).await
     }
 
+    /// Type into a live terminal only while it is actively working (mid-turn steer).
+    pub(crate) async fn send_if_working(
+        &self,
+        agent: &Terminal,
+        task: &str,
+    ) -> Result<TerminalSend, Failure> {
+        crate::person_profile::validate_prompt(task)?;
+        agent.require_live()?;
+        let params = json!({"terminal":agent.address,"text":task,"if":"working"});
+        self.rpc("terminal.send", params, 15, true).await
+    }
+
     async fn send_terminal(
         &self,
         agent: &Terminal,

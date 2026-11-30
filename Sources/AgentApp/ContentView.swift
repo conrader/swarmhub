@@ -60,6 +60,8 @@ struct ContentView: View {
                     Group {
                         if let native = helper.native {
                             NativeSessionView(bot: bot, selection: helper, native: native)
+                        } else if let codejob = helper.codejob {
+                            ExternalCodejobView(bot: bot, codejob: codejob)
                         } else {
                             HerdrHelperView(bot: bot, selection: helper)
                         }

@@ -14,7 +14,17 @@ struct HerdrHelperSelection: Hashable, Sendable {
         let server: HerdrServer
     }
     var native: Native? = nil
+    struct Codejob: Hashable, Sendable {
+        let host: String
+        let job: HerdrClient.CodejobActivity.Job
+        let server: HerdrServer
+    }
+    var codejob: Codejob? = nil
     var parent: HerdrHelperParent { .init(botID: botID, groupRuntime: groupRuntime, source: source, archive: archive) }
+
+    static func externalCodejob(botID: UUID, host: String, job: HerdrClient.CodejobActivity.Job, server: HerdrServer) -> Self {
+        .init(botID: botID, helperID: "codejob:\(host):\(job.job)", codejob: .init(host: host, job: job, server: server))
+    }
 }
 
 /// A bot can delegate from its direct chat and independently from each of its group sessions.

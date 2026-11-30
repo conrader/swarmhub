@@ -113,7 +113,8 @@ struct HerdrHelperModelSection: View {
                     Text("Asks when it matters").tag("balanced")
                     Text("Does not ask").tag("full")
                 }
-                .pickerStyle(.segmented).labelsHidden().disabled(saving)
+                .pickerStyle(.menu).labelsHidden().disabled(saving)
+                .tint(Color(nsColor: .secondaryLabelColor))
                 .accessibilityLabel("Autonomy").accessibilityIdentifier("bot.autonomy")
                 Text(Self.autonomyDetail(saved.effectiveAutonomy, bot: bot.name)).foregroundStyle(.secondary)
                 Button("Use this level for every bot on \(server.name)") { Task { await setAutonomyForAll(saved.effectiveAutonomy) } }
@@ -121,6 +122,7 @@ struct HerdrHelperModelSection: View {
                     .accessibilityIdentifier("bot.autonomyAll")
             }
             .font(.callout)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .inspectorCard()
             VStack(alignment: .leading, spacing: 7) {
