@@ -28,7 +28,7 @@ fn resolve_agy_binary(explicit: Option<std::ffi::OsString>, home: Option<&Path>)
         .then_some(candidate)
 }
 
-fn agy_command(home: Option<&Path>) -> std::process::Command {
+pub(crate) fn agy_command(home: Option<&Path>) -> std::process::Command {
     let mut cmd = match resolve_agy_binary(env::var_os("SWARMHUB_ANTIGRAVITY_BIN"), home) {
         Some(bin) => std::process::Command::new(bin),
         None => crate::service::agent_command("agy", "SWARMHUB_ANTIGRAVITY_BIN"),

@@ -375,6 +375,40 @@ struct HerdrClient: Sendable {
         return try await get(path, timeout: 40)
     }
 
+    /// A sign-in the server started for an AI program, in a terminal of its own (`ai_sign_in.rs`).
+    struct SignInStart: Decodable, Sendable, Equatable, Identifiable {
+        let agent: AgentRef
+        /// The program's name, as "Codex" or "Claude Code".
+        let program: String
+        var id: AgentRef { agent }
+    }
+
+    /// Whether the sign-in terminal still runs, and the link and one-time code it shows.
+    struct SignInStatus: Decodable, Sendable, Equatable {
+        let live: Bool
+        var url: String? = nil
+        var code: String? = nil
+
+        /// The link to open, only when it is a web address.
+        var page: URL? {
+            guard let link = url.flatMap(URL.init(string:)), link.scheme == "https", link.host != nil else { return nil }
+            return link
+        }
+    }
+
+    /// Starts the program of `template` (nil: the one new bots use) signing in again on the server.
+    func startSignIn(template: String?) async throws -> SignInStart {
+        guard let template else { return try await post("/api/runtime-account/sign-in", [:], timeout: 40) }
+        guard template != ".", template != "..", template.range(of: #"\A[a-z0-9._-]{1,32}\z"#, options: .regularExpression) != nil
+        else { throw Failure.invalidURL }
+        return try await post("/api/runtime-account/\(template)/sign-in", [:], timeout: 40)
+    }
+
+    func signInStatus(_ agent: AgentRef) async throws -> SignInStatus {
+        guard agent.address.range(of: #"\A[A-Za-z0-9._-]{1,64}\z"#, options: .regularExpression) != nil else { throw Failure.invalidURL }
+        return try await get("/api/runtime-account/sign-in/\(agent.address)/\(agent.createdMs)")
+    }
+
     func models(for template: Template) async throws -> [Template.Model] {
         var found = template.models ?? []
         if template.discoverModels == true {

@@ -240,6 +240,11 @@ async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Account>, Api
     Ok(Json(account.clone()))
 }
 
+/// Forgets every account reading, so the next check asks the programs again (after a sign-in).
+pub(crate) fn forget() {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 fn cell(core: &str, template: &Template) -> Arc<OnceCell<Account>> {
     let now = Instant::now();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
