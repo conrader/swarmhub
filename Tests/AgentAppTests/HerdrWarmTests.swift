@@ -355,6 +355,29 @@ private final class WarmBridge: @unchecked Sendable {
     #expect(posted == (!guarded && pendingReview ? [] : ["/api/agents/t1/5" + expected]))
 }
 
+@Test func sidebarNamesTheModelByItsShortName() {
+    #expect(HerdrProgramName.shortModel("claude-opus-5-5") == "Opus")
+    #expect(HerdrProgramName.shortModel("claude-fable-5-2") == "Fable")
+    #expect(HerdrProgramName.shortModel("gemini-4-neon-high") == "Neon")
+    #expect(HerdrProgramName.shortModel("Gemini 4 Neon (High)") == "Neon")
+    #expect(HerdrProgramName.shortModel("gemini-3.8-flash-high") == "Flash")
+    #expect(HerdrProgramName.shortModel("astra-2-xhigh") == "Astra")
+    #expect(HerdrProgramName.shortModel("gpt-5.5-codex") == "Codex")
+    #expect(HerdrProgramName.shortModel("gpt-5") == nil)
+}
+
+@MainActor @Test func sidebarShowsTheRunningModelInsteadOfTheProgram() {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Apex", backend: .herdr)
+    store.bots = [bot]
+    let agent = HerdrClient.Agent(address: "t1", name: "apex", state: "live", createdMs: 44, template: "gem", status: nil)
+    let template = HerdrClient.Template(name: "gem", description: nil, error: nil, runtime: .init(harness: "Antigravity CLI", provider: nil, model: nil, displayName: "Gemini"))
+    let profile = HerdrClient.Profile(id: 1, runtimeName: "apex", sessions: [.init(address: "t1", createdMs: 44, runtime: .init(harness: "Antigravity CLI", provider: nil, model: "Gemini 4 Neon (High)", modelId: "gemini-4-neon-high", displayName: "Gemini"))])
+    store.herdrAgentReadings[bot.id] = .init(templates: [template], ownTemplate: nil, sharedTemplate: nil, ownModel: nil, offered: [], agent: agent, profiles: [profile])
+    store.herdrAgentPresence[bot.id] = .init(server: store.herdrServer(for: bot), agent: agent, program: "Gemini")
+    #expect(store.sidebarProgram(for: bot) == "Neon")
+}
+
 @MainActor @Test func sidebarUsesTheRecordedLaunchIfItsTemplateHasSinceChangedAI() {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let bot = Bot(name: "Patch", backend: .herdr)
