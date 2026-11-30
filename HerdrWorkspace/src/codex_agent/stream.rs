@@ -92,7 +92,6 @@ const UNUSED: &[&str] = &[
     "turn/moderationMetadata",
     "hook/started",
     "hook/completed",
-    "account/rateLimits/updated",
 ];
 
 type Failed = Box<dyn std::error::Error>;
@@ -401,6 +400,11 @@ pub async fn run() -> Result<(), Failed> {
                                 note(&format!("Could not save Codex session telemetry: {error}"));
                             }
                         }
+                        if let Some(snapshot) = follower.quota.take()
+                            && let Err(error) = crate::ai_quota::save_codex(&journal, &snapshot)
+                        {
+                            note(&format!("Could not save Codex usage limits: {error}"));
+                        }
                         if let Some(command) = follower.command.take() {
                             feed.show_command(&command).await;
                         }
@@ -440,7 +444,8 @@ pub async fn run() -> Result<(), Failed> {
                 reconnect_at = Instant::now() + connect_again;
                 if connection.is_some() {
                     connect_again = RECONNECT;
-                    let requests = follower.list_threads();
+                    let mut requests = follower.list_threads();
+                    requests.extend(follower.read_quota());
                     send_all(&mut connection, requests).await;
                 }
             }
@@ -692,6 +697,10 @@ struct Follower {
     skipped: HashSet<String>,
     retries: Vec<(Instant, String, u8)>,
     listing: Option<u64>,
+    /// The request for the account's usage limits, sent on each connection.
+    quota_read: Option<u64>,
+    /// A usage-limit snapshot to save (`crate::ai_quota`).
+    quota: Option<Value>,
     // A completed final message can precede turn/completed, whose items are often empty.
     // Keep it separate from the preview, which can also contain partial text or commentary.
     // Providers may omit `phase` (`null`), so track whether `final_answer` was explicit.
@@ -861,6 +870,13 @@ impl Follower {
         vec![request]
     }
 
+    /// The account's usage limits, read once per connection; rolling updates follow as notifications.
+    fn read_quota(&mut self) -> Vec<Value> {
+        let (id, request) = self.request("account/rateLimits/read", json!({"excludeResetCreditDetails":true}));
+        self.quota_read = Some(id);
+        vec![request]
+    }
+
     fn skip(&mut self, thread: &str) {
         if self.skipped.len() >= REMEMBERED {
             self.skipped.clear();
@@ -915,6 +931,7 @@ impl Follower {
             }
         }
         match method.as_str() {
+            "account/rateLimits/updated" => self.quota = Some(params["rateLimits"].clone()),
             "thread/settings/updated" if self.joined.contains(thread) => {
                 self.configured(thread, model_id(&params["threadSettings"]["model"]));
             }
@@ -1073,6 +1090,11 @@ impl Follower {
             return Vec::new();
         };
         if self.children.answer(id, result.as_ref()) { return Vec::new(); }
+        if self.quota_read == Some(id) {
+            self.quota_read = None;
+            self.quota = result.as_ref().map(|result| crate::ai_quota::codex_read(result).clone());
+            return Vec::new();
+        }
         if self.listing == Some(id) {
             self.listing = None;
             let threads: Vec<String> = result
