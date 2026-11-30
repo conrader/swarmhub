@@ -743,7 +743,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "helper_start",
-            "description": "Spawn a helper agent on demand for a focused sub-task. Pair with `helper_after` so you are woken automatically with its answer when done.",
+            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Pair with `helper_after` so you are woken automatically with its answer when done.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

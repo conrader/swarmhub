@@ -111,7 +111,7 @@ impl Default for Settings {
             ask_seconds: 600,
             handoff_accept_seconds: 300,
             pair_messages: 8,
-            messages_per_window: 6,
+            messages_per_window: 20,
             window_seconds: 600,
             deliver_seconds: 600,
             checkin_gap_seconds: 300,
@@ -554,9 +554,20 @@ pub(crate) fn noted(history: &History, bot: &str, key: &str) -> Result<(), Store
 
 /// The note a new agent of a registered bot reads with its first task, and the bot it is for. `None` for an
 /// agent of no registered bot, which is told nothing.
+#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn launch_note(
     w: &crate::Workspace,
     agent: &str,
+) -> Result<Option<(String, String)>, StoreError> {
+    launch_note_for(w, agent, &[])
+}
+
+/// Same as `launch_note`, with the distinct AI programs connected on this server so the main bot knows when
+/// cross-AI review can be proposed.
+pub(crate) fn launch_note_for(
+    w: &crate::Workspace,
+    agent: &str,
+    connected_ais: &[String],
 ) -> Result<Option<(String, String)>, StoreError> {
     let db = w.history.db()?;
     let Some(bot) = of_agent(&db, agent)? else {
@@ -566,7 +577,14 @@ pub(crate) fn launch_note(
     let auto = crate::bot_agent_settings::for_bot(&db, &bot.id)?.effective_autonomy();
     Ok(Some((
         bot.id.clone(),
-        notes::standing(&bot, &others, &command(), w.fleet_authority().configured().is_ok(), auto),
+        notes::standing(
+            &bot,
+            &others,
+            &command(),
+            w.fleet_authority().configured().is_ok(),
+            auto,
+            connected_ais,
+        ),
     )))
 }
 
@@ -936,7 +954,7 @@ mod tests {
                 set.checkin_gap_seconds,
                 set.checkins_per_bot
             ),
-            (6, 600, 300, 10)
+            (20, 600, 300, 10)
         );
         assert!(set.problem().is_none());
         let short = Settings {

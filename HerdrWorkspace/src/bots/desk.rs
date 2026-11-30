@@ -833,6 +833,15 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             .ok()
             .and_then(|db| super::all(&db).ok())
             .unwrap_or_default();
+        let connected_ais = w
+            .core
+            .templates()
+            .await
+            .ok()
+            .map(|templates| {
+                crate::runtimes::Catalog::load(w.history.file()).connected_programs(&templates)
+            })
+            .unwrap_or_default();
         format!(
             "{}\n\n{}",
             notes::standing(
@@ -840,7 +849,8 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
                 &others,
                 &super::command(),
                 w.fleet_authority().configured().is_ok(),
-                auto
+                auto,
+                &connected_ais,
             ),
             item.text
         )

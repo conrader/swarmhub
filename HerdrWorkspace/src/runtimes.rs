@@ -285,6 +285,27 @@ impl Catalog {
             })
     }
 
+    /// Distinct short names of the valid AI programs currently connected on this server (e.g. `["Claude", "Codex"]`).
+    pub fn connected_programs(&self, templates: &[Template]) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for template in templates {
+            if template.error.is_some() || !valid_name(&template.name) {
+                continue;
+            }
+            let runtime = self.runtime(template);
+            let label = runtime
+                .display_name
+                .as_deref()
+                .or_else(|| (!runtime.harness.is_empty()).then_some(runtime.harness.as_str()))
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            if let Some(name) = label {
+                names.insert(name.to_owned());
+            }
+        }
+        names.into_iter().collect()
+    }
+
     pub fn choice(&self, template: Template) -> Choice {
         let runtime = self.runtime(&template);
         let discover_models = model_discovery::Probe::for_template(self, &template).is_some();
@@ -674,5 +695,17 @@ mod tests {
         assert!(model_agent("/usr/bin/swarmhub-herdr run-gemini --model pro").is_none());
         assert_eq!(ModelAgent::Gemini.selection("flash"), "gemini:flash");
         assert!(ModelAgent::Gemini.accepts("gemini-3-pro-preview"));
+
+        let mut broken = template("swarmhub-broken", "/usr/bin/swarmhub-herdr run-claude");
+        broken.error = Some("bad".into());
+        assert_eq!(
+            catalog.connected_programs(&[
+                codex(),
+                template("swarmhub-claude", "/usr/bin/swarmhub-herdr run-claude"),
+                template("swarmhub-claude-alt", "/usr/bin/swarmhub-herdr run-claude"),
+                broken,
+            ]),
+            ["Claude", "Codex"]
+        );
     }
 }

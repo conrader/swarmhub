@@ -670,7 +670,10 @@ struct HerdrClient: Sendable {
             let reference = UUID().uuidString
             let marked = "[SwarmHub turn \(reference)]\n" + text
             // Keep the normal turn usable when it occupies the full first-message budget.
-            if marked.utf8.count <= min(Self.messageBytes, Self.firstMessageBudget(instructions: instructions, hasFiles: !files.isEmpty)) {
+            let steerBudget = (active == nil || active?.warm == true)
+                ? min(Self.messageBytes, Self.firstMessageBudget(instructions: instructions, hasFiles: !files.isEmpty))
+                : Self.messageBytes
+            if marked.utf8.count <= steerBudget {
                 steerReference = reference
                 if (current.bridge?.api ?? 0) >= 3 {
                     wireReference = reference

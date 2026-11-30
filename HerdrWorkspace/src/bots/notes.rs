@@ -86,7 +86,14 @@ pub(crate) fn autonomy_changed(level: Autonomy) -> String {
 }
 
 /// What a bot's agent reads once, with its first task: how to behave towards the person, and the commands.
-pub(crate) fn standing(bot: &Bot, all: &[Bot], cmd: &str, fleet_configured: bool, level: Autonomy) -> String {
+pub(crate) fn standing(
+    bot: &Bot,
+    all: &[Bot],
+    cmd: &str,
+    fleet_configured: bool,
+    level: Autonomy,
+    connected_ais: &[String],
+) -> String {
     let rules = asking(level);
     let mut note = format!(
         "{STANDING_LEAD} \"{}\"] These hold for this whole conversation.\n{rules}{}",
@@ -112,12 +119,12 @@ pub(crate) fn standing(bot: &Bot, all: &[Bot], cmd: &str, fleet_configured: bool
              {cmd} bot ask NAME \"TEXT\"      ask; answer arrives later, do not poll\n  \
              {cmd} bot tell NAME \"TEXT\"     FYI; no answer comes\n  \
              {cmd} bot handoff NAME \"TEXT\"  delegate work; it reports back when done\n  \
-             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  spawn a helper on demand (pair with `helper after NAME \"NEXT\"`)\n  \
+             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  run parallel/background work as a visible helper (not detached shell scripts) so live steps & steering show in the sidebar (pair with `helper after NAME \"NEXT\"`)\n  \
              The other bot knows nothing of this conversation: include all context. The person reads both chats. A bot message says how to answer it.\n"
         ));
     } else {
         note.push_str(&format!(
-            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. You may still spawn helpers on demand via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"`.\n"
+            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run parallel/background work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not detached shell scripts) so live steps and steering show in the sidebar.\n"
         ));
     }
     if bot.takes_initiative {
@@ -133,6 +140,13 @@ pub(crate) fn standing(bot: &Bot, all: &[Bot], cmd: &str, fleet_configured: bool
     }
     if bot.main && bot.takes_initiative {
         note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent waiting at a prompt, a helper that stopped without an answer, a hand-off nobody accepted, a server that cannot be reached, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. Start other work that changes, sends, deletes or spends only with the person's yes.");
+        note.push_str("\n- Proactively look for ways to improve how work gets done here (clearer bot/helper splits, check-ins, automation, or fixing recurring friction) and propose concrete improvements briefly; act once the person agrees.");
+        if connected_ais.len() >= 2 {
+            let ais = connected_ais.iter().map(|name| line(name)).collect::<Vec<_>>().join(", ");
+            note.push_str(&format!(
+                "\n- Multiple AIs are connected here ({ais}): for non-trivial code, plans, or risky changes, actively propose cross-AI review (a second AI reviewing the author's work via a reviewer bot, helper, or command reviewer) to catch blind spots."
+            ));
+        }
     }
     note
 }
@@ -353,7 +367,7 @@ mod tests {
             .iter()
             .map(|name| testing::bot(&history, name))
             .collect();
-        let note = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Balanced);
+        let note = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Balanced, &[]);
         assert!(note.starts_with("[SwarmHub notes for the bot \"Infra\"]"));
         for said in [
             "Do what the person asks of you",
@@ -389,7 +403,7 @@ mod tests {
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.
-        let careful = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Careful);
+        let careful = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Careful, &[]);
         for said in [
             "you only offer",
             "wait for the person's yes",
@@ -404,7 +418,7 @@ mod tests {
             assert!(asks.contains("tells you not to ask about a kind of action"));
         }
         // The person can turn asking off altogether, and back on. Then no note tells the bot to ask.
-        let full = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Full);
+        let full = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Full, &[]);
         for said in [
             "The person chose that you do not ask for permission",
             "Deleting, sending, spending and deploying that the task calls for are yours to decide",
@@ -417,24 +431,48 @@ mod tests {
         let told = autonomy_changed(Autonomy::Full);
         assert!(told.starts_with("[From SwarmHub] The person changed how much you ask") && told.contains("do not ask for permission"));
         assert!(crate::core::validate_task(&note).is_ok());
-        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Balanced);
+        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Balanced, &["Claude".into()]);
         assert!(main.contains("You are the main bot") && main.contains("never ask whether you may look") && main.contains("coordinate one owner"));
+        assert!(main.contains("Proactively look for ways to improve how work gets done"));
+        assert!(!main.contains("Multiple AIs are connected here"));
+        let main_multi = standing(
+            &all[0],
+            &all,
+            "swarmhub-herdr",
+            false,
+            Autonomy::Balanced,
+            &["Claude".into(), "Codex".into()],
+        );
+        assert!(
+            main_multi.contains("Multiple AIs are connected here (Claude, Codex)")
+                && main_multi.contains("actively propose cross-AI review")
+        );
+        assert!(crate::core::validate_task(&main_multi).is_ok());
+        let non_main_multi = standing(
+            &all[1],
+            &all,
+            "swarmhub-herdr",
+            false,
+            Autonomy::Balanced,
+            &["Claude".into(), "Codex".into()],
+        );
+        assert!(!non_main_multi.contains("Multiple AIs are connected here") && !non_main_multi.contains("Proactively look for ways to improve"));
         // The switches take the commands away, not only the permission.
         let silent = Bot {
             may_message: false,
             takes_initiative: false,
             ..all[0].clone()
         };
-        let note = standing(&silent, &all, "swarmhub-herdr", false, Autonomy::Careful);
+        let note = standing(&silent, &all, "swarmhub-herdr", false, Autonomy::Careful, &["Claude".into(), "Codex".into()]);
         assert!(note.contains("do not write to other bots, ask the person instead"));
         assert!(!note.contains("bot ask") && !note.contains("checkin in"));
-        assert!(!note.contains("You are the main bot"));
+        assert!(!note.contains("You are the main bot") && !note.contains("Multiple AIs are connected here"));
         // A bot that takes no messages is not offered to the others.
         let closed = Bot {
             takes_messages: false,
             ..all[2].clone()
         };
-        let note = standing(&all[1], &[all[0].clone(), all[1].clone(), closed], "x", false, Autonomy::Careful);
+        let note = standing(&all[1], &[all[0].clone(), all[1].clone(), closed], "x", false, Autonomy::Careful, &[]);
         assert!(note.contains("\"Jarvis\"") && !note.contains("\"Shop\""));
     }
 

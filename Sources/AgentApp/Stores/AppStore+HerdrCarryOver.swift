@@ -191,7 +191,7 @@ extension AppStore {
         let earlier = state.failedFor == failure.launch ? state.failures : 0
         state.failedFor = failure.launch; state.failures = earlier + 1
         setHerdrCarryOver(state, for: bot)
-        grokChatLine(HerdrCarryCopy.failed(bot.name, why: failure.why, again: earlier + 1 < HerdrHandoff.attempts), in: bot)
+        grokChatLine(HerdrCarryCopy.failed(bot.name, why: failure.why, again: earlier + 1 < HerdrHandoff.attempts), in: bot, tone: "warning")
     }
 }
 

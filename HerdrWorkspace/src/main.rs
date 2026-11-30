@@ -924,10 +924,10 @@ async fn launch_agent(
             }
         }
     }
-    let template = w
-        .core
-        .templates()
-        .await?
+    let templates = w.core.templates().await?;
+    let catalog = runtimes::Catalog::load(w.history.file());
+    let connected_ais = catalog.connected_programs(&templates);
+    let template = templates
         .into_iter()
         .find(|template| {
             template.name == body.template
@@ -939,7 +939,6 @@ async fn launch_agent(
     if !api_first_task && opencode_agent::first_task::OptIn::requested(&template) {
         return Err(Failure::Input(runtimes::INVALID_API_TEMPLATE).into());
     }
-    let catalog = runtimes::Catalog::load(w.history.file());
     let runtime = catalog.runtime(&template);
     if body
         .expected_runtime
@@ -994,7 +993,7 @@ async fn launch_agent(
         first_instructions.to_owned()
     };
     // The agent of a registered bot reads the workspace's notes for bots with its first task (`bots`).
-    let bot_note = bots::launch_note(&w, &body.name)?;
+    let bot_note = bots::launch_note_for(&w, &body.name, &connected_ais)?;
     let hints: Vec<&str> = body
         .collect_results
         .then_some(warm::RESULTS_HINT)

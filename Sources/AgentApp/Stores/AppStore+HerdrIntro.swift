@@ -85,7 +85,9 @@ extension AppStore {
         guard createsHerdrBots(bot), isIdle(bot) else { return false }
         // Recorded first, so a note that could not be sent is not sent again by itself at the next launch.
         defaults.set(Self.introStarted, forKey: Self.herdrIntroKey(bot.id)); objectWillChange.send()
-        let note = HerdrIntro.note(name: bot.name, about: aboutYou, projects: SettingsLayout.path(.servers, HerdrProjectsCopy.title), again: again)
+        let server = herdrServer(for: bot)
+        let connectedAIs = Array(Set(herdrBots(on: server).compactMap { herdrProgramName(for: $0) }.map(HerdrProgramName.botName))).sorted()
+        let note = HerdrIntro.note(name: bot.name, about: aboutYou, projects: SettingsLayout.path(.servers, HerdrProjectsCopy.title), connectedAIs: connectedAIs, again: again)
         return send(text: note, bot: bot, conversation: bot, replyToID: nil, waitWhenFull: true, metadata: [HerdrIntro.Key.kind: again ? HerdrIntro.again : HerdrIntro.first])
     }
 }

@@ -194,6 +194,7 @@ extension AppStore {
                         var metadata = ["herdrTeamEntry": entry]
                         if let journal { metadata["herdrJournal"] = journal }
                         if item.kind == "message", let exchange = item.message { metadata["herdrExchangeTitle"] = exchange.title }
+                        if let tone = Self.herdrTeamHistoryTone(kind: item.kind, code: item.code, text: item.text) { metadata[TurnKey.tone] = tone }
                         let row = ChatMessage(role: item.kind == "said" ? .assistant : .system, content: item.text,
                             createdAt: Date(timeIntervalSince1970: Double(item.atMs) / 1000), metadata: metadata)
                         if let publication {
@@ -228,5 +229,21 @@ extension AppStore {
                 defaults.set(readThrough, forKey: readKey)
             }
         }
+    }
+
+    private static let herdrWarningHistoryCodes: Set<String> = [
+        "limit_rate", "limit_pair", "not_sent", "undelivered", "expired", "stopped",
+        "job_completion_blocked", "checkin_unanswered", "promise_overdue"
+    ]
+
+    /// Warning tone for server-emitted team history notices that report a refusal, limit, timeout, or failure
+    /// so `MessageView` renders a warning icon instead of a checkmark.
+    static func herdrTeamHistoryTone(kind: String, code: String?, text: String) -> String? {
+        guard kind != "said" else { return nil }
+        if let code, herdrWarningHistoryCodes.contains(code) { return "warning" }
+        if text.contains("was not sent:") || text.contains("could not be delivered") || text.contains("was not sent either") {
+            return "warning"
+        }
+        return nil
     }
 }
