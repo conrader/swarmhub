@@ -18,6 +18,23 @@ enum HerdrProgramName {
         return words.joined(separator: " ")
     }
 
+    /// The words in a model name that say who made it, how hard it thinks, or which build it is, not which model it is.
+    static let modelNoise: Set<String> = [
+        "claude", "gemini", "gpt", "chatgpt", "openai", "anthropic", "google", "models", "model", "latest", "preview",
+        "exp", "experimental", "min", "minimal", "low", "medium", "high", "xhigh", "max", "thinking", "instruct", "chat",
+    ]
+
+    /// The model's own short name, from its id or label: "claude-opus-5-5" is Opus, "gemini-4-neon-high" and
+    /// "Gemini 4 Neon (High)" are Neon. nil when the name is only a maker and a version ("gpt-5"); the caller then
+    /// shows the agent program's name.
+    static func shortModel(_ model: String) -> String? {
+        let words = baseName(model).lowercased().split { !($0.isLetter || $0.isNumber || $0 == ".") }
+        guard let word = words.first(where: { word in
+            word.count >= 3 && !word.contains(where: \.isNumber) && !modelNoise.contains(String(word))
+        }) else { return nil }
+        return word.prefix(1).uppercased() + word.dropFirst()
+    }
+
     private static func baseName(_ name: String) -> String {
         let base = name.replacingOccurrences(of: #"(?:\s*\([^()]*\))+$"#, with: "", options: .regularExpression)
         return base.isEmpty ? name : base

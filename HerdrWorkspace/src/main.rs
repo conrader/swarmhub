@@ -1,3 +1,6 @@
+// The bot MCP tool list in bots/mcp.rs is one large json! literal.
+#![recursion_limit = "256"]
+
 mod activity;
 mod agent;
 mod alerts;

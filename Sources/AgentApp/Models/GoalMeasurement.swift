@@ -8,6 +8,9 @@ extension ChatGoal {
         let target: Double
         let before: Double
         let after: Double
+        /// Other people move this number, days after the work that moves it: stars, followers, sign-ups.
+        /// A new result counts as progress on such a goal while the number stays flat.
+        var lagging: Bool? = nil
 
         var valid: Bool {
             !unit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && unit.count <= 80

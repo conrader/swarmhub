@@ -67,7 +67,21 @@ extension AppStore {
     func herdrProgramName(for bot: Bot) -> String? { herdrAgentReadings[bot.id]?.runtime?.programName }
 
     /// A bot with an open session may already have a different AI configured for its next launch.
+    /// The short name of the model the bot's agent runs on ("Opus", "Neon", "Flash"), else the agent program's name.
     func sidebarProgram(for bot: Bot) -> String? {
+        let program = sidebarProgramName(for: bot)
+        guard bot.sampleModelLabel == nil, let reading = herdrAgentReadings[bot.id] else { return program }
+        // A model recorded for another session than the live one is not what runs now.
+        if let session = herdrPresence(for: bot)?.session, reading.session != session { return program }
+        let model: String? = switch reading.running {
+        case .model(let id, _): id
+        case .none: reading.model?.id
+        case .unstated, .unknown: nil
+        }
+        return model.flatMap(HerdrProgramName.shortModel) ?? program
+    }
+
+    private func sidebarProgramName(for bot: Bot) -> String? {
         if let model = bot.sampleModelLabel { return model.components(separatedBy: " · ")[0] }
         let reading = herdrAgentReadings[bot.id]
         if let presence = herdrPresence(for: bot) {

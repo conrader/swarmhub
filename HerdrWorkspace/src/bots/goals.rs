@@ -28,6 +28,10 @@ const MAX_ATTACHMENT_CHARS: usize = 512;
 /// A step that was typed and has no reply after this long pauses the goal.
 const STEP_MS: i64 = 3_600_000;
 const SEEN: usize = 32;
+/// Said when a goal stalls on a number its steps did not move: the goal may need another kind of target.
+pub(crate) const FLAT_HINT: &str = "The measured number did not move. If other people move it, days after the work \
+(stars, followers, sign-ups), change the goal to what the bot does: for example \"get listed in 10 places that link \
+to the repo\" instead of \"reach 50 stars\". Or resume it: the bot can mark such a number lagging.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,6 +48,10 @@ pub(crate) struct Measurement {
     target: f64,
     before: f64,
     after: f64,
+    /// Other people move this number, days after the work that moves it: stars, followers, sign-ups.
+    /// A new result counts as progress on such a goal while the number stays flat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    lagging: bool,
 }
 
 impl Measurement {
@@ -379,6 +387,14 @@ impl Goal {
                     Outcome::NoProgress,
                     format!("The reported measurement is short of the target. {evidence}"),
                 ),
+                // A threshold the objective names is the bot's own work to move, so it never lags.
+                Some(reading)
+                    if report.outcome == Outcome::Progress
+                        && reading.lagging
+                        && free_space_target(&self.objective).is_none() =>
+                {
+                    (Outcome::Progress, evidence)
+                }
                 Some(reading)
                     if report.outcome == Outcome::Progress
                         && (!reading.improves(reading.before)
@@ -446,7 +462,9 @@ impl Goal {
             self.state = "stopped".into();
             self.detail = format!("Step limit reached. {}", self.detail).trim().to_owned();
         } else if self.state == "queued" && self.stalls >= 2 {
-            let detail = format!("Two steps produced no new progress. {}", self.detail);
+            let flat = report.measurement.as_ref().is_some_and(|reading| !reading.lagging && !reading.improves(reading.before));
+            let hint = if flat { format!("{FLAT_HINT} ") } else { String::new() };
+            let detail: String = format!("Two steps produced no new progress. {hint}{}", self.detail).chars().take(DETAIL_CHARS).collect();
             self.pause("stalled", detail);
         }
         outcome
@@ -462,6 +480,7 @@ impl Goal {
              {{\"iteration\":\"{token}\",\"outcome\":\"...\",\"evidence\":\"...\"}}\n\
              Keep the person's objective, named target and constraints in scope. Take the largest useful authorized action now. A helper is optional unless the person requires delegation. If a method fails, do independent work yourself. An approval applies only to its stated action. Never retry or substitute a denied action.\n\
              Check the current state first. If the objective is already met, report complete with evidence even if another actor achieved it. For a numeric target measure the same resource before and after in the same unit. Include measurement in the final JSON: {{\"unit\":\"GB\",\"direction\":\"increase\",\"target\":20,\"before\":2,\"after\":3}}. Use the actual unit and target; direction is increase or decrease. Report no_progress for unchanged results. Requests, handoffs and repeated status checks alone are not progress.\n\
+             If other people move the number days after the work (stars, followers, sign-ups, reviews), add \"lagging\":true to measurement: a concrete new result then counts as progress while the number is flat. Complete still needs the target reached.\n\
              If only a method is blocked and a different authorized action is available, include alternateAction naming that concrete action. If the objective itself needs a decision, report blocked and ask once.\n\
              For multi-bot teamwork on this goal, delegate parallel specialist sub-tasks with MCP `goal_delegate` (use `mutating: true` for changes requiring check evidence + cross-provider review) and share findings via `goal_fact_add` / `goal_context_read`.",
             self.iteration, self.objective
@@ -1168,6 +1187,45 @@ mod tests {
         f.step(NOON + 13 * MINUTE, "failed", "The profiler crashed", "");
         assert_eq!(f.goal().state, "queued", "one failure after Resume is not two");
         assert!(f.at(NOON + 14 * MINUTE, |ctx| resume(ctx, &f.bot.id)).is_none(), "nothing waits");
+    }
+
+    #[test]
+    fn new_work_on_a_lagging_metric_counts_while_the_number_is_flat() {
+        let stars = |before: u32, after: u32, lagging: bool| {
+            format!(",\"measurement\":{{\"unit\":\"stars\",\"direction\":\"increase\",\"target\":50,\"before\":{before},\"after\":{after}{}}}", if lagging { ",\"lagging\":true" } else { "" })
+        };
+        let f = Fixture::new();
+        f.at(NOON, |ctx| start(ctx, &f.bot, "Gather github stars to 50", None)).unwrap();
+        f.step(NOON, "progress", "Opened a PR to awesome-agents", &stars(4, 4, true));
+        f.step(NOON + 5 * MINUTE, "progress", "Posted Show HN", &stars(4, 4, true));
+        f.step(NOON + 10 * MINUTE, "progress", "Listed on a directory", &stars(4, 4, true));
+        let going = f.goal();
+        assert_eq!((going.state.as_str(), going.pause.as_deref()), ("queued", None), "three new results, number flat");
+        assert_eq!(f.at(NOON + 15 * MINUTE, advance), 1);
+        assert!(pending(&f.history).pop().unwrap().1.contains("\"lagging\":true"));
+        let (_, token) = f.typed(NOON + 15 * MINUTE);
+        // Completion still needs the target reached, lagging or not.
+        f.replies(NOON + 16 * MINUTE, &format!("{{\"iteration\":\"{token}\",\"outcome\":\"complete\",\"evidence\":\"Done\",\"measurement\":{{\"unit\":\"stars\",\"direction\":\"increase\",\"target\":50,\"before\":4,\"after\":5,\"lagging\":true}}}}"));
+        assert!(f.goal().detail.starts_with("The reported measurement is short of the target."));
+        // The same result again is still a stall.
+        f.step(NOON + 20 * MINUTE, "progress", "Listed on a directory", &stars(5, 5, true));
+        let stalled = f.goal();
+        assert_eq!((stalled.state.as_str(), stalled.pause.as_deref()), ("waiting", Some("stalled")));
+        // A flat number without the mark is no progress, as before.
+        f.at(NOON + 25 * MINUTE, |ctx| resume(ctx, &f.bot.id));
+        f.step(NOON + 25 * MINUTE, "progress", "Wrote a blog post", &stars(5, 5, false));
+        f.step(NOON + 30 * MINUTE, "progress", "Wrote another post", &stars(5, 5, false));
+        let flat = f.goal();
+        assert_eq!(flat.pause.as_deref(), Some("stalled"));
+        assert!(flat.detail.starts_with(&format!("Two steps produced no new progress. {FLAT_HINT}")), "{}", flat.detail);
+
+        // A free-space threshold is the bot's own work to move: the mark does not apply.
+        let g = Fixture::new();
+        g.at(NOON, |ctx| start(ctx, &g.bot, "Get 20 GB free on OVH", None)).unwrap();
+        let flat = ",\"measurement\":{\"unit\":\"GB\",\"direction\":\"increase\",\"target\":20,\"before\":2,\"after\":2,\"lagging\":true}";
+        g.step(NOON, "progress", "Looked at logs", flat);
+        g.step(NOON + 5 * MINUTE, "progress", "Looked at caches", flat);
+        assert_eq!(g.goal().pause.as_deref(), Some("stalled"));
     }
 
     #[test]

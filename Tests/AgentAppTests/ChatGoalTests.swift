@@ -563,6 +563,32 @@ extension ChatGoalTests {
         #expect(goal.finish(done).outcome == .complete && goal.state == .completed)
     }
 
+    @MainActor @Test func newWorkOnALaggingMetricCountsWhileTheNumberIsFlat() throws {
+        let store = goalStore(GoalBackend())
+        let bot = addGoalBot(store, "SwarmHub")
+        var goal = ChatGoal(objective: "Gather github stars to 50", destination: store.goalDestination(for: bot))
+        func stars(_ outcome: ChatGoal.Report.Outcome, _ evidence: String, _ before: Double, _ after: Double, lagging: Bool? = true) -> ChatGoal.Report {
+            .init(iteration: goal.begin(), outcome: outcome, evidence: evidence,
+                  measurement: .init(unit: "stars", direction: .increase, target: 50, before: before, after: after, lagging: lagging))
+        }
+        #expect(goal.finish(stars(.progress, "Opened a PR to awesome-agents", 4, 4)).outcome == .progress)
+        #expect(goal.finish(stars(.progress, "Posted Show HN", 4, 4)).outcome == .progress)
+        #expect(goal.finish(stars(.progress, "Listed on a directory", 4, 4)).outcome == .progress)
+        #expect(goal.state == .queued)
+        #expect(goal.finish(stars(.complete, "Done", 4, 5)).outcome == .noProgress)
+        #expect(goal.finish(stars(.progress, "Listed on a directory", 5, 5)).outcome == .progress)
+        #expect(goal.state == .waiting, "the same result again is still a stall")
+        goal.resume()
+        #expect(goal.finish(stars(.progress, "Wrote a blog post", 5, 5, lagging: nil)).outcome == .noProgress)
+        #expect(goal.finish(stars(.progress, "Wrote another post", 5, 5, lagging: nil)).outcome == .noProgress)
+        #expect(goal.state == .waiting && goal.detail.hasPrefix("Two steps produced no new progress. " + ChatGoal.flatHint))
+
+        var disk = ChatGoal(objective: "Get 20 GB free on OVH", destination: goal.destination)
+        let flat = ChatGoal.Report(iteration: disk.begin(), outcome: .progress, evidence: "Looked at logs",
+                                   measurement: .init(unit: "GB", direction: .increase, target: 20, before: 2, after: 2, lagging: true))
+        #expect(disk.finish(flat).outcome == .noProgress)
+    }
+
     @MainActor @Test func aQuotedApprovalIsDeliveredOnceAndDoesNotAmendTheGoal() async throws {
         let backend = GoalBackend(), store = goalStore(backend), objective = "Inspect the archive"
         let bot = addGoalBot(store, "Infra")
