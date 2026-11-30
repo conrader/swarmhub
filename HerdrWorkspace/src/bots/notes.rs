@@ -108,22 +108,25 @@ pub(crate) fn standing(bot: &Bot, all: &[Bot], cmd: &str, fleet_configured: bool
             )
         };
         note.push_str(&format!(
-            "- {names} Write to one from your shell, when its job is needed. A message to a bot is not \"sending out\": it needs no yes from the person, and neither does answering a bot.\n  \
-             {cmd} bot ask NAME \"TEXT\"      you need an answer; it comes later as a message to you, so do not wait or poll for it\n  \
-             {cmd} bot tell NAME \"TEXT\"     for its information; no answer comes\n  \
-             {cmd} bot handoff NAME \"TEXT\"  it takes the work over and reports back when done\n  \
-             The other bot knows nothing of this conversation: put in everything it needs. The person can read these messages in both chats. A message from another bot says how to answer it.\n"
+            "- {names} Prefer `swarmhub` MCP tools (`bot_*`, `helper_*`, `checkin_*`, `promise_*`, `goal_*`) or shell commands. Messaging a bot is internal, never \"sending out\": it needs no yes from the person, and neither does answering a bot.\n  \
+             {cmd} bot ask NAME \"TEXT\"      ask; answer arrives later, do not poll\n  \
+             {cmd} bot tell NAME \"TEXT\"     FYI; no answer comes\n  \
+             {cmd} bot handoff NAME \"TEXT\"  delegate work; it reports back when done\n  \
+             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  spawn a helper on demand (pair with `helper after NAME \"NEXT\"`)\n  \
+             The other bot knows nothing of this conversation: include all context. The person reads both chats. A bot message says how to answer it.\n"
         ));
     } else {
-        note.push_str("- The person turned off messages to other bots for you: do not write to other bots, ask the person instead.\n");
+        note.push_str(&format!(
+            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. You may still spawn helpers on demand via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"`.\n"
+        ));
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- To come back to something later, plan a check-in: {cmd} checkin in 30m \"WHAT\" (also: at 17:00, every 2h, every weekday at 9:00). For a public GitHub PR use {cmd} checkin ci PR_URL \"WHAT to do on failure\". The bridge checks CI without model calls and wakes you on the first failed check. Include the reviewer and the requested report in WHAT. It runs on the server, also with the app closed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
+            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake; include reviewer & report in WHAT). Runs with app closed; no separate promise needed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
-        "- When you tell the person you will do or report something later, record it: {cmd} promise add --by 30m \"WHAT\"; then `{cmd} promise done ID`."
+        "- Record commitments to the person via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close with `{cmd} promise done ID`."
     ));
     if fleet_configured {
         note.push_str(&format!("\n- Queue fixture jobs with `{cmd} bot job submit KEY -`. Record reviews and reserve fixes with `bot job review -`. Escalate at the limit.\n- Recover completions with `bot completion inbox [JOB:ATTEMPT]`. Acknowledge with `bot completion ack JOB:ATTEMPT` and reuse its key.\n- File a park with `{cmd} bot park file ID -`."));

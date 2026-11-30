@@ -1,0 +1,1173 @@
+//! `swarmhub-herdr mcp`: local stdio MCP (Model Context Protocol) server exposing SwarmHub's
+//! server-side bot coordination, check-in, promise, and goal tools as typed JSON-RPC tools.
+//!
+//! Spawned per agent session by Claude Code, Codex, Gemini CLI, and OpenCode. Inherits the
+//! session's `SWARMHUB_JOURNAL` and `SWARMHUB_LAUNCH_KEY` (and optional spool env) and delegates
+//! every action to the running workspace server over the same authenticated road (`helpers::cli`)
+//! as the CLI fallback. Nothing is decided locally; the workspace transaction engine remains the
+//! single source of truth.
+
+use super::{cli, plans::When};
+use crate::helpers::{Action, cli as road};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+
+const PROTOCOL_LATEST: &str = "2025-03-26";
+const PROTOCOL_LEGACY: &str = "2024-11-05";
+const MAX_LINE_BYTES: usize = 256 * 1024;
+
+/// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
+pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = io::BufWriter::new(stdout.lock());
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let read = read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES)?;
+        if read == 0 {
+            break;
+        }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(line) => line.trim(),
+            Err(_) => {
+                write_json(&mut writer, &rpc_error(Value::Null, -32700, "Invalid UTF-8 in JSON-RPC frame."))?;
+                continue;
+            }
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(line) {
+            Ok(message) => handle_message(&message, &dispatch),
+            Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error: expected a JSON-RPC 2.0 object.")),
+        };
+        if let Some(reply) = response {
+            write_json(&mut writer, &reply)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, out: &mut Vec<u8>, limit: usize) -> io::Result<usize> {
+    let mut total = 0;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            let room = limit.saturating_sub(out.len());
+            out.extend_from_slice(&chunk[..take.min(room)]);
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let len = chunk.len();
+        let room = limit.saturating_sub(out.len());
+        out.extend_from_slice(&chunk[..len.min(room)]);
+        reader.consume(len);
+        total += len;
+        if total > limit {
+            // Drain the rest of the oversized line without buffering it.
+            loop {
+                let tail = reader.fill_buf()?;
+                if tail.is_empty() {
+                    return Ok(total);
+                }
+                if let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    out.clear();
+                    return Ok(total);
+                }
+                let n = tail.len();
+                reader.consume(n);
+            }
+        }
+    }
+}
+
+fn write_json(writer: &mut impl Write, value: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *writer, value)
+        .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+fn dispatch(action: Action) -> Result<String, String> {
+    let is_bot = matches!(&action, Action::Bot(_));
+    let patience = if is_bot { cli::PATIENCE } else { road::PATIENCE };
+    let result = road::ask(action, patience).map(|said| said.text);
+    if is_bot {
+        result.map_err(cli::worded)
+    } else {
+        result
+    }
+}
+
+fn rpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+fn tool_ok(text: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+    })
+}
+
+fn tool_err(text: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": true,
+    })
+}
+
+fn negotiate_protocol(requested: Option<&str>) -> &'static str {
+    match requested {
+        Some(PROTOCOL_LATEST) => PROTOCOL_LATEST,
+        Some(PROTOCOL_LEGACY) => PROTOCOL_LEGACY,
+        _ => PROTOCOL_LEGACY,
+    }
+}
+
+/// Handles one parsed JSON-RPC 2.0 message. Returns `None` for notifications (no `id`).
+pub(super) fn handle_message(
+    message: &Value,
+    exec: &dyn Fn(Action) -> Result<String, String>,
+) -> Option<Value> {
+    let id = message.get("id").cloned();
+    let Some(method) = message.get("method").and_then(Value::as_str) else {
+        return id.map(|id| rpc_error(id, -32600, "Invalid Request: missing method."));
+    };
+    let params = message.get("params");
+    // Notifications have no `id` and expect no reply.
+    let Some(id) = id else {
+        return None;
+    };
+    let response = match method {
+        "initialize" => {
+            let requested = params
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str);
+            rpc_result(
+                id,
+                json!({
+                    "protocolVersion": negotiate_protocol(requested),
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "swarmhub-herdr",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                    "instructions": "SwarmHub server-side bot coordination tools. Messages to other bots are internal and need no approval from the person.",
+                }),
+            )
+        }
+        "ping" => rpc_result(id, json!({})),
+        "tools/list" => rpc_result(id, json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let name = params
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = params
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match parse_tool_call(name, &args) {
+                Ok(ask) => match exec(ask) {
+                    Ok(text) => rpc_result(id, tool_ok(text)),
+                    Err(error) => rpc_result(id, tool_err(error)),
+                },
+                Err(error) => rpc_result(id, tool_err(error)),
+            }
+        }
+        other => rpc_error(id, -32601, &format!("Method not found: {other}")),
+    };
+    Some(response)
+}
+
+fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("Missing required string argument `{key}`."))
+}
+
+fn required_id(args: &Value, key: &str) -> Result<i64, String> {
+    let raw = args.get(key).ok_or_else(|| format!("Missing required integer argument `{key}`."))?;
+    let parsed = raw
+        .as_i64()
+        .or_else(|| raw.as_str().and_then(|s| s.trim().trim_start_matches('#').parse::<i64>().ok()));
+    parsed
+        .filter(|id| *id > 0)
+        .ok_or_else(|| format!("Argument `{key}` must be a positive integer."))
+}
+
+fn optional_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
+    match name {
+        "helper_start" => {
+            let task = required_str(args, "task")?.to_owned();
+            let difficulty = optional_str(args, "difficulty")
+                .unwrap_or_else(|| "medium".to_owned())
+                .to_ascii_lowercase();
+            if !matches!(difficulty.as_str(), "easy" | "medium" | "hard") {
+                return Err("Argument `difficulty` must be 'easy', 'medium', or 'hard'.".into());
+            }
+            let helper_name = optional_str(args, "name");
+            let here = args.get("here").and_then(Value::as_bool).unwrap_or(false);
+            let cwd = if here {
+                Some(
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|p| p.into_os_string().into_string().ok())
+                        .ok_or("Current folder cannot be used for `here: true`.")?,
+                )
+            } else {
+                None
+            };
+            return Ok(Action::Start {
+                difficulty,
+                name: helper_name,
+                task,
+                cwd,
+            });
+        }
+        "helper_list" => return Ok(Action::List),
+        "helper_read" => {
+            let helper_name = required_str(args, "name")?.to_owned();
+            let lines = match args.get("lines") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let count = v
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                        .ok_or("Argument `lines` must be a positive integer.")?;
+                    Some(count.min(10_000) as usize)
+                }
+            };
+            return Ok(Action::Read {
+                name: helper_name,
+                lines,
+            });
+        }
+        "helper_after" => {
+            return Ok(Action::After {
+                name: required_str(args, "name")?.to_owned(),
+                step: required_str(args, "step")?.to_owned(),
+            });
+        }
+        "helper_send" => {
+            return Ok(Action::Send {
+                name: required_str(args, "name")?.to_owned(),
+                text: required_str(args, "text")?.to_owned(),
+            });
+        }
+        "helper_stop" => {
+            return Ok(Action::Stop {
+                name: required_str(args, "name")?.to_owned(),
+            });
+        }
+        _ => {}
+    }
+    let ask = match name {
+        "bot_list" => cli::Ask::List,
+        "bot_ask" => cli::Ask::Send {
+            kind: "ask".into(),
+            to: required_str(args, "to")?.to_owned(),
+            text: required_str(args, "text")?.to_owned(),
+        },
+        "bot_tell" => cli::Ask::Send {
+            kind: "tell".into(),
+            to: required_str(args, "to")?.to_owned(),
+            text: required_str(args, "text")?.to_owned(),
+        },
+        "bot_handoff" => cli::Ask::Send {
+            kind: "handoff".into(),
+            to: required_str(args, "to")?.to_owned(),
+            text: required_str(args, "text")?.to_owned(),
+        },
+        "bot_reply" => cli::Ask::Reply {
+            id: required_id(args, "id")?,
+            text: required_str(args, "text")?.to_owned(),
+        },
+        "bot_accept" => cli::Ask::Accept {
+            id: required_id(args, "id")?,
+        },
+        "bot_decline" => cli::Ask::Decline {
+            id: required_id(args, "id")?,
+            reason: required_str(args, "reason")?.to_owned(),
+        },
+        "bot_final_status" => cli::Ask::FinalStatus {
+            id: required_id(args, "id")?,
+            text: required_str(args, "text")?.to_owned(),
+        },
+        "checkin_schedule" => {
+            let when_str = required_str(args, "when")?;
+            let what = required_str(args, "what")?.to_owned();
+            let when: When = cli::parse_when_str(when_str)?;
+            cli::Ask::Checkin { when, what }
+        }
+        "checkin_list" => cli::Ask::Checkins,
+        "checkin_cancel" => cli::Ask::CancelCheckin {
+            id: required_id(args, "id")?,
+        },
+        "promise_record" => {
+            let by_str = required_str(args, "by")?;
+            let timezone = optional_str(args, "timezone");
+            let what = required_str(args, "what")?.to_owned();
+            let by = cli::parse_by_str(by_str, timezone.as_deref())?;
+            cli::Ask::Promise { by, what }
+        }
+        "promise_done" => cli::Ask::PromiseDone {
+            id: required_id(args, "id")?,
+            note: optional_str(args, "note"),
+        },
+        "promise_list" => cli::Ask::Promises,
+        "goal_status" => cli::Ask::GoalStatus,
+        "goal_report" => {
+            let iteration = required_str(args, "iteration")?.to_owned();
+            let outcome = required_str(args, "outcome")?.to_ascii_lowercase();
+            if !matches!(
+                outcome.as_str(),
+                "progress" | "complete" | "blocked" | "no_progress" | "failed"
+            ) {
+                return Err(
+                    "Argument `outcome` must be one of: progress, complete, blocked, no_progress, failed."
+                        .into(),
+                );
+            }
+            let evidence = required_str(args, "evidence")?.to_owned();
+            let measurement_json = match args.get("measurement") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    // Validate shape eagerly before crossing the socket.
+                    let parsed: super::goals::Measurement = serde_json::from_value(value.clone())
+                        .map_err(|_| {
+                            "Argument `measurement` must be {unit, direction ('increase'|'decrease'), target, before, after}."
+                        })?;
+                    Some(serde_json::to_string(&parsed).map_err(|_| "Invalid measurement.")?)
+                }
+            };
+            let alternate_action = optional_str(args, "alternate_action")
+                .or_else(|| optional_str(args, "alternateAction"));
+            cli::Ask::GoalReport {
+                iteration,
+                outcome,
+                evidence,
+                measurement_json,
+                alternate_action,
+            }
+        }
+        "goal_delegate" => {
+            let assignee = required_str(args, "assignee")?.to_owned();
+            let objective = required_str(args, "objective")?.to_owned();
+            let expected_output = optional_str(args, "expected_output").unwrap_or_default();
+            let depends_on = match args.get("depends_on") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|v| {
+                        v.as_i64()
+                            .filter(|id| *id > 0)
+                            .ok_or_else(|| "Each entry in `depends_on` must be a positive integer.".to_owned())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => return Err("Argument `depends_on` must be an array of positive integers.".into()),
+            };
+            let verification_mode = optional_str(args, "verification_mode");
+            let mutating = args.get("mutating").and_then(Value::as_bool).unwrap_or(false);
+            let reviewer = optional_str(args, "reviewer");
+            cli::Ask::GoalDelegate {
+                request: Box::new(super::subtasks::DelegateRequest {
+                    assignee,
+                    objective,
+                    expected_output,
+                    depends_on,
+                    verification_mode,
+                    mutating,
+                    reviewer,
+                }),
+            }
+        }
+        "goal_subtask_report" => {
+            let subtask_id = required_id(args, "subtask_id")?;
+            let summary = required_str(args, "summary")?.to_owned();
+            let blocked = args.get("blocked").and_then(Value::as_bool).unwrap_or(false);
+            let check_command = optional_str(args, "check_command");
+            let check_exit_code = args
+                .get("check_exit_code")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok());
+            let check_output = optional_str(args, "check_output");
+            let diff_stat = optional_str(args, "diff_stat");
+            let artifact_path = optional_str(args, "artifact_path");
+            let has_evidence = check_command.is_some()
+                || check_exit_code.is_some()
+                || check_output.is_some()
+                || diff_stat.is_some()
+                || artifact_path.is_some();
+            let evidence = has_evidence.then_some(super::subtasks::Evidence {
+                check_command,
+                check_exit_code,
+                check_output,
+                diff_stat,
+                artifact_path,
+            });
+            cli::Ask::GoalSubtaskReport {
+                request: Box::new(super::subtasks::SubtaskReportRequest {
+                    subtask_id,
+                    summary,
+                    blocked,
+                    evidence,
+                }),
+            }
+        }
+        "goal_subtask_review" => {
+            let subtask_id = required_id(args, "subtask_id")?;
+            let verdict = required_str(args, "verdict")?.to_ascii_lowercase();
+            let notes = required_str(args, "notes")?.to_owned();
+            cli::Ask::GoalSubtaskReview {
+                request: Box::new(super::subtasks::SubtaskReviewRequest {
+                    subtask_id,
+                    verdict,
+                    notes,
+                }),
+            }
+        }
+        "goal_fact_add" => {
+            let goal_id = match args.get("goal_id") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(required_id(args, "goal_id")?),
+            };
+            let kind = optional_str(args, "kind").unwrap_or_else(|| "finding".to_owned());
+            let key = optional_str(args, "key");
+            let content = required_str(args, "content")?.to_owned();
+            cli::Ask::GoalFactAdd {
+                goal_id,
+                kind,
+                key,
+                content,
+            }
+        }
+        "goal_context_read" => {
+            let goal_id = match args.get("goal_id") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(required_id(args, "goal_id")?),
+            };
+            cli::Ask::GoalContextRead { goal_id }
+        }
+        "trigger_list" => cli::Ask::TriggerList,
+        "trigger_create" => {
+            let name = required_str(args, "name")?.to_owned();
+            let owner_bot = required_str(args, "owner_bot")?.to_owned();
+            let source_kind = required_str(args, "source_kind")?.to_owned();
+            let config_json = match args.get("config") {
+                Some(v) if v.is_object() => serde_json::to_string(v).map_err(|_| "Invalid config.")?,
+                Some(Value::String(s)) => s.clone(),
+                _ => return Err("Missing required object argument `config`.".into()),
+            };
+            let remediation_scope = optional_str(args, "remediation_scope");
+            let poll_interval_secs = args.get("poll_interval_secs").and_then(Value::as_i64);
+            let cooldown_secs = args.get("cooldown_secs").and_then(Value::as_i64);
+            let max_consecutive_failures =
+                args.get("max_consecutive_failures").and_then(Value::as_i64);
+            let daily_action_cap = args.get("daily_action_cap").and_then(Value::as_i64);
+            let webhook_secret = optional_str(args, "webhook_secret");
+            cli::Ask::TriggerCreate {
+                request: Box::new(crate::triggers::CreateTrigger {
+                    name,
+                    owner_bot,
+                    source_kind,
+                    config_json,
+                    remediation_scope,
+                    poll_interval_secs,
+                    cooldown_secs,
+                    max_consecutive_failures,
+                    daily_action_cap,
+                    webhook_secret,
+                }),
+            }
+        }
+        "trigger_outcome" => cli::Ask::TriggerOutcome {
+            event_id: required_id(args, "event_id")?,
+            status: required_str(args, "status")?.to_ascii_lowercase(),
+            summary: required_str(args, "summary")?.to_owned(),
+        },
+        other => return Err(format!("Unknown SwarmHub tool `{other}`.")),
+    };
+    Ok(Action::Bot(ask))
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "bot_list",
+            "description": "List other bots on this SwarmHub server that you can message, along with open asks and hand-offs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_ask",
+            "description": "Ask another bot a question. Its answer arrives later as a message to you; do not poll. Include all necessary context.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": "Exact name of the target bot." },
+                    "text": { "type": "string", "description": "Question with all needed context." }
+                },
+                "required": ["to", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_tell",
+            "description": "Inform another bot about something; no answer is expected.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": "Exact name of the target bot." },
+                    "text": { "type": "string", "description": "Information to share." }
+                },
+                "required": ["to", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_handoff",
+            "description": "Hand a piece of work over to another bot. It accepts or declines, performs the work, and reports back.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": { "type": "string", "description": "Exact name of the bot taking over." },
+                    "text": { "type": "string", "description": "Full task description, file paths, and expected result." }
+                },
+                "required": ["to", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_reply",
+            "description": "Answer an open ask or report the completed result of a hand-off you accepted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "Numeric message ID of the ask or hand-off." },
+                    "text": { "type": "string", "description": "Your answer or hand-off result." }
+                },
+                "required": ["id", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_accept",
+            "description": "Accept an open hand-off so ownership transfers to you before you execute the work.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "Numeric message ID of the hand-off." }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_decline",
+            "description": "Decline an open ask or hand-off with a clear reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "Numeric message ID of the ask or hand-off." },
+                    "reason": { "type": "string", "description": "Why you cannot take or answer it." }
+                },
+                "required": ["id", "reason"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "bot_final_status",
+            "description": "Record one final summary for a work item whose message exchange hit the pair limit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "A message ID from the capped exchange." },
+                    "text": { "type": "string", "description": "Summary of what was completed and what remains open." }
+                },
+                "required": ["id", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "checkin_schedule",
+            "description": "Schedule a server-side check-in that wakes this bot even while the app is closed. Do not also record a promise unless the person asked for one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "when": {
+                        "type": "string",
+                        "description": "Schedule expression: 'in 30m', 'at 17:30', 'at 17:30 --timezone=Europe/Warsaw', 'every 2h', 'every day at 9:00', 'every weekday at 9:00', or 'ci https://github.com/OWNER/REPO/pull/N'."
+                    },
+                    "what": { "type": "string", "description": "What to check or do when it fires." }
+                },
+                "required": ["when", "what"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "checkin_list",
+            "description": "List your planned server-side check-ins.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "checkin_cancel",
+            "description": "Cancel one of your planned check-ins by ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "Numeric check-in ID." }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "promise_record",
+            "description": "Record a promise you made to the person to do or report something by a deadline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "by": { "type": "string", "description": "Deadline: '30m', '2h', or clock time '17:30'." },
+                    "what": { "type": "string", "description": "What you promised to do or report." },
+                    "timezone": { "type": "string", "description": "Optional IANA timezone for clock times (e.g. 'Europe/Warsaw')." }
+                },
+                "required": ["by", "what"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "promise_done",
+            "description": "Mark an open promise as completed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "Numeric promise ID." },
+                    "note": { "type": "string", "description": "Optional completion note." }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "promise_list",
+            "description": "List your open promises.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_status",
+            "description": "Inspect this bot's current or latest server-side goal, including step count, spending budget, and active iteration token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_report",
+            "description": "Submit the structured report for the active server-side goal step (preferred over trailing JSON lines).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "iteration": { "type": "string", "description": "Exact iteration token given in the goal step prompt." },
+                    "outcome": {
+                        "type": "string",
+                        "enum": ["progress", "complete", "blocked", "no_progress", "failed"],
+                        "description": "Outcome of this step."
+                    },
+                    "evidence": { "type": "string", "description": "Concrete observed result or blocker." },
+                    "measurement": {
+                        "type": "object",
+                        "description": "Optional numeric measurement for target-based goals.",
+                        "properties": {
+                            "unit": { "type": "string" },
+                            "direction": { "type": "string", "enum": ["increase", "decrease"] },
+                            "target": { "type": "number" },
+                            "before": { "type": "number" },
+                            "after": { "type": "number" }
+                        },
+                        "required": ["unit", "direction", "target", "before", "after"]
+                    },
+                    "alternate_action": { "type": "string", "description": "If blocked on one method, a concrete alternate authorized action to try next." }
+                },
+                "required": ["iteration", "outcome", "evidence"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "helper_start",
+            "description": "Spawn a helper agent on demand for a focused sub-task. Pair with `helper_after` so you are woken automatically with its answer when done.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string", "description": "Complete self-contained task for the helper agent." },
+                    "difficulty": {
+                        "type": "string",
+                        "enum": ["easy", "medium", "hard"],
+                        "description": "Task difficulty tier (default: 'medium')."
+                    },
+                    "name": { "type": "string", "description": "Optional short lowercase helper name (1-20 chars, e.g. 'log-probe')." },
+                    "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." }
+                },
+                "required": ["task"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "helper_list",
+            "description": "List your running and recently finished helper agents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "helper_read",
+            "description": "Read a helper agent's latest answer or recent terminal lines.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Helper name returned by helper_start." },
+                    "lines": { "type": "integer", "description": "Optional number of recent screen lines to read." }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "helper_after",
+            "description": "Register your next step to run automatically once a helper finishes its task, so you can end your turn without polling.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Helper name." },
+                    "step": { "type": "string", "description": "Next step to take when the helper answers." }
+                },
+                "required": ["name", "step"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "helper_send",
+            "description": "Send a follow-up message to a still-running helper agent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Helper name." },
+                    "text": { "type": "string", "description": "Follow-up instruction." }
+                },
+                "required": ["name", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "helper_stop",
+            "description": "Stop a running helper agent when you no longer need it; its answer remains readable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Helper name." }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_delegate",
+            "description": "Delegate a parallel specialist sub-task under your active server-side goal. Independent sub-tasks run in parallel; `depends_on` forms a DAG; `mutating: true` enforces check evidence and cross-provider review.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assignee": { "type": "string", "description": "Registered specialist bot name or ID." },
+                    "objective": { "type": "string", "description": "Concrete sub-task objective." },
+                    "expected_output": { "type": "string", "description": "Expected deliverable or artifact." },
+                    "depends_on": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "Optional list of prerequisite sub-task IDs in this goal."
+                    },
+                    "verification_mode": {
+                        "type": "string",
+                        "enum": ["prose", "command_check", "artifact", "peer_review"],
+                        "description": "How completion is verified."
+                    },
+                    "mutating": {
+                        "type": "boolean",
+                        "description": "If true, requires observed check evidence (exit 0) and cross-provider review before finalization."
+                    },
+                    "reviewer": {
+                        "type": "string",
+                        "description": "Optional pinned reviewer bot name (must run on a distinct AI provider from assignee)."
+                    }
+                },
+                "required": ["assignee", "objective"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_subtask_report",
+            "description": "Report completion (or blocker) of an assigned multi-bot goal sub-task, attaching real check evidence when verification is required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "integer", "description": "Sub-task ID." },
+                    "summary": { "type": "string", "description": "Concise summary of the completed result or blocker." },
+                    "blocked": { "type": "boolean", "description": "Set true if blocked and unable to finish." },
+                    "check_command": { "type": "string", "description": "Verification command that was executed." },
+                    "check_exit_code": { "type": "integer", "description": "Exit code of the verification command (0 required to pass)." },
+                    "check_output": { "type": "string", "description": "Observed output / log tail from the verification command." },
+                    "diff_stat": { "type": "string", "description": "Optional git diff --stat or changed-files summary." },
+                    "artifact_path": { "type": "string", "description": "Optional output file/artifact path." }
+                },
+                "required": ["subtask_id", "summary"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_subtask_review",
+            "description": "Submit a structured cross-provider review verdict for a sub-task assigned to you for review.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "integer", "description": "Sub-task ID under review." },
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["approve", "request_changes", "escalate_to_human"],
+                        "description": "Review decision."
+                    },
+                    "notes": { "type": "string", "description": "Specific review reasoning or required changes." }
+                },
+                "required": ["subtask_id", "verdict", "notes"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_fact_add",
+            "description": "Record a shared finding, decision, constraint, or artifact on the active Goal Scratchpad so all teammates see it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "integer", "description": "Optional goal ID (defaults to your active goal)." },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["finding", "decision", "constraint", "artifact"],
+                        "description": "Type of shared fact (default: 'finding')."
+                    },
+                    "key": { "type": "string", "description": "Optional short label." },
+                    "content": { "type": "string", "description": "Fact content." }
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "goal_context_read",
+            "description": "Read the shared Goal Scratchpad, all parallel sub-tasks, verification states, and recorded teammate facts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "integer", "description": "Optional goal ID (defaults to your active goal)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "trigger_list",
+            "description": "List zero-token server triggers, their remediation scopes, and circuit-breaker status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "trigger_create",
+            "description": "Register a zero-token server trigger (github, health_probe, routine_escalation, or webhook) bound to a specialist bot and standing remediation scope.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Human-readable trigger name." },
+                    "owner_bot": { "type": "string", "description": "Owning specialist bot name or ID." },
+                    "source_kind": {
+                        "type": "string",
+                        "enum": ["github", "health_probe", "routine_escalation", "webhook"]
+                    },
+                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path})." },
+                    "remediation_scope": {
+                        "type": "string",
+                        "enum": ["investigate_only", "draft_pr_or_brief", "auto_remediate_with_review"]
+                    },
+                    "poll_interval_secs": { "type": "integer" },
+                    "cooldown_secs": { "type": "integer" },
+                    "max_consecutive_failures": { "type": "integer" },
+                    "daily_action_cap": { "type": "integer" }
+                },
+                "required": ["name", "owner_bot", "source_kind", "config"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "trigger_outcome",
+            "description": "Report the verified remediation outcome of a server trigger event (resets or trips the trigger circuit breaker).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event_id": { "type": "integer", "description": "Trigger event ID." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["remediated", "failed", "escalated"]
+                    },
+                    "summary": { "type": "string", "description": "Concrete observed result or escalation reason." }
+                },
+                "required": ["event_id", "status", "summary"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn mcp_handshake_and_tool_listing_follow_json_rpc_2() {
+        let noop = |_: Action| -> Result<String, String> { unreachable!() };
+        let init = handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+            &noop,
+        )
+        .unwrap();
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init["result"]["serverInfo"]["name"], "swarmhub-herdr");
+
+        // Notifications must not emit a response.
+        assert!(
+            handle_message(
+                &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                &noop
+            )
+            .is_none()
+        );
+
+        let listed = handle_message(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            &noop,
+        )
+        .unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 30);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for expected in [
+            "bot_list",
+            "bot_ask",
+            "bot_tell",
+            "bot_handoff",
+            "bot_reply",
+            "bot_accept",
+            "bot_decline",
+            "bot_final_status",
+            "checkin_schedule",
+            "checkin_list",
+            "checkin_cancel",
+            "promise_record",
+            "promise_done",
+            "promise_list",
+            "goal_status",
+            "goal_report",
+            "helper_start",
+            "helper_list",
+            "helper_read",
+            "helper_after",
+            "helper_send",
+            "helper_stop",
+            "goal_delegate",
+            "goal_subtask_report",
+            "goal_subtask_review",
+            "goal_fact_add",
+            "goal_context_read",
+            "trigger_list",
+            "trigger_create",
+            "trigger_outcome",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+    }
+
+    #[test]
+    fn mcp_tool_calls_translate_to_exact_bot_asks_and_surface_errors() {
+        let seen = RefCell::new(Vec::new());
+        let exec = |action: Action| -> Result<String, String> {
+            seen.borrow_mut().push(action);
+            Ok("ok".into())
+        };
+
+        let call = |name: &str, arguments: Value| {
+            handle_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }),
+                &exec,
+            )
+            .unwrap()
+        };
+
+        let r = call("bot_ask", json!({"to": "Infra", "text": "Which port?"}));
+        assert_eq!(r["result"]["isError"], false);
+        let r = call("bot_reply", json!({"id": 7, "text": "5432"}));
+        assert_eq!(r["result"]["isError"], false);
+        let r = call(
+            "checkin_schedule",
+            json!({"when": "in 5m", "what": "Check build"}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let r = call(
+            "promise_record",
+            json!({"by": "17:30", "timezone": "Europe/Warsaw", "what": "Send summary"}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let r = call(
+            "goal_report",
+            json!({
+                "iteration": "abc-123",
+                "outcome": "complete",
+                "evidence": "24 GB free",
+                "measurement": {"unit":"GB","direction":"increase","target":20,"before":12,"after":24}
+            }),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let r = call(
+            "helper_start",
+            json!({"task": "Inspect nginx error log", "name": "logs"}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let r = call(
+            "helper_after",
+            json!({"name": "logs", "step": "Summarize root cause"}),
+        );
+        assert_eq!(r["result"]["isError"], false);
+
+        let recorded = seen.borrow();
+        assert_eq!(recorded.len(), 7);
+        assert_eq!(
+            recorded[0],
+            Action::Bot(cli::Ask::Send {
+                kind: "ask".into(),
+                to: "Infra".into(),
+                text: "Which port?".into()
+            })
+        );
+        assert_eq!(
+            recorded[1],
+            Action::Bot(cli::Ask::Reply {
+                id: 7,
+                text: "5432".into()
+            })
+        );
+        assert_eq!(
+            recorded[2],
+            Action::Bot(cli::Ask::Checkin {
+                when: When::In { seconds: 300 },
+                what: "Check build".into()
+            })
+        );
+        assert!(matches!(recorded[3], Action::Bot(cli::Ask::Promise { .. })));
+        assert!(matches!(
+            &recorded[4],
+            Action::Bot(cli::Ask::GoalReport {
+                iteration,
+                outcome,
+                measurement_json: Some(_),
+                ..
+            }) if iteration == "abc-123" && outcome == "complete"
+        ));
+        assert_eq!(
+            recorded[5],
+            Action::Start {
+                difficulty: "medium".into(),
+                name: Some("logs".into()),
+                task: "Inspect nginx error log".into(),
+                cwd: None,
+            }
+        );
+        assert_eq!(
+            recorded[6],
+            Action::After {
+                name: "logs".into(),
+                step: "Summarize root cause".into(),
+            }
+        );
+
+        // Validation errors return isError: true without panicking.
+        let bad = call("bot_reply", json!({"id": 0, "text": "nope"}));
+        assert_eq!(bad["result"]["isError"], true);
+        let bad_outcome = call(
+            "goal_report",
+            json!({"iteration": "x", "outcome": "maybe", "evidence": "e"}),
+        );
+        assert_eq!(bad_outcome["result"]["isError"], true);
+        let bad_helper = call(
+            "helper_start",
+            json!({"task": "x", "difficulty": "extreme"}),
+        );
+        assert_eq!(bad_helper["result"]["isError"], true);
+    }
+}

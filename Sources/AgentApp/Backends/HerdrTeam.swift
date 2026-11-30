@@ -33,6 +33,22 @@ extension HerdrClient {
         var goals: [ServerGoal]? = nil
     }
 
+    struct ServerSubtask: Decodable, Sendable, Equatable, Identifiable {
+        let id: Int
+        let goalId: Int
+        let assigneeName: String
+        let assigneeProvider: String
+        let objective: String
+        let verificationMode: String
+        let mutating: Bool
+        var reviewerName: String? = nil
+        var reviewProvider: String = ""
+        let state: String
+        var reportSummary: String = ""
+        var reviewVerdict: String? = nil
+        var reviewNotes: String = ""
+    }
+
     /// A goal the workspace steps by itself (`bots/goals.rs`), also while no app is open.
     struct ServerGoal: Decodable, Sendable, Equatable {
         let id: Int
@@ -44,13 +60,30 @@ extension HerdrClient {
         let iteration: Int
         let stepLimit: Int
         let detail: String
+        var budgetUsd: Double? = nil
+        var perGoalBudget: Bool? = nil
+        var spentUsd: Double? = nil
+        var planApproval: String? = nil
+        var subtasks: [ServerSubtask]? = nil
     }
 
     private struct GoalAnswer: Decodable { let goal: ServerGoal? }
 
-    func startGoal(_ objective: String, stepLimit: Int?, for bot: UUID) async throws -> ServerGoal? {
+    func startGoal(
+        _ objective: String,
+        stepLimit: Int?,
+        budgetUSD: Double? = nil,
+        perGoalBudget: Bool = false,
+        attachments: [String] = [],
+        for bot: UUID
+    ) async throws -> ServerGoal? {
         var body: [String: Any] = ["objective": objective]
         if let stepLimit { body["step_limit"] = stepLimit }
+        if let budgetUSD {
+            body["budget_usd"] = budgetUSD
+            body["per_goal_budget"] = perGoalBudget
+        }
+        if !attachments.isEmpty { body["attachments"] = attachments }
         let answer: GoalAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())/goal", body)
         return answer.goal
     }
@@ -62,6 +95,11 @@ extension HerdrClient {
 
     func resumeGoal(for bot: UUID) async throws -> ServerGoal? {
         let answer: GoalAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())/goal/resume", [:])
+        return answer.goal
+    }
+
+    func approveGoal(for bot: UUID) async throws -> ServerGoal? {
+        let answer: GoalAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())/goal/approve", [:])
         return answer.goal
     }
 

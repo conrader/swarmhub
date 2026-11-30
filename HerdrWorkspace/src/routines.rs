@@ -1081,13 +1081,32 @@ pub fn publish_result(
             params![result, id, revision],
         )?;
     }
-    if let crate::bots::Who::Bot(bot) = crate::bots::of_launch(&tx, launch)? {
+    let quiet = matches!(outcome, Outcome::Succeeded) && crate::bots::notes::is_quiet(text);
+    if !quiet && let crate::bots::Who::Bot(bot) = crate::bots::of_launch(&tx, launch)? {
         tx.execute(
             "INSERT INTO bot_history(bot,kind,text,at_ms,unread,notify,code,journal)
              SELECT ?1,'said',text,at_ms,1,0,'routine_result',id FROM journal WHERE id=?2
                AND NOT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?3)",
             params![bot.id, result, launch],
         )?;
+    }
+    if !quiet {
+        let routine_name: Option<String> = tx
+            .query_row(
+                "SELECT rt.name FROM routine_runs r JOIN routines rt ON rt.id=r.routine WHERE r.id=?1",
+                [run],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(name) = routine_name {
+            let _ = crate::triggers::on_routine_finding(
+                &tx,
+                &name,
+                matches!(outcome, Outcome::Failed),
+                text,
+                now(),
+            );
+        }
     }
     tx.commit()?;
     Ok(true)

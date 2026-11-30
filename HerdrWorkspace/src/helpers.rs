@@ -538,7 +538,53 @@ fn next_step(name: &str) -> String {
         .ok()
         .and_then(|path| path.to_str().map(crate::agent::shell_quote))
         .unwrap_or_else(|| "swarmhub-herdr".to_owned());
-    format!("If you have a next step when this helper finishes, register it before replying: `{command} helper after {name} \"NEXT STEP\"`. Use that exact executable. Then finish your turn and leave the chat available. For foreground work, use: {command} helper wait {name}")
+    format!("If you have a next step when this helper finishes, register it before replying via MCP `helper_after` or `{command} helper after {name} \"NEXT STEP\"`. Then finish your turn and leave the chat available. For foreground work, use: {command} helper wait {name}")
+}
+
+/// Picks a fallback helper template + model when no `helper-policy.json` exists yet:
+/// prefers the bot's saved helper choice, then the bot's own template/model, then the first
+/// usable installed template and its default model.
+fn resolve_on_demand_tier(
+    db: &rusqlite::Connection,
+    key: &str,
+    preferred: Option<&Tier>,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> Option<Tier> {
+    if let Some(choice) = preferred
+        && fit(templates, catalog, choice).is_ok()
+    {
+        return Some(Tier {
+            template: choice.template.clone(),
+            model: choice.model.clone(),
+        });
+    }
+    let pick_for_template = |template: &core::Template, wanted_model: Option<&str>| -> Option<Tier> {
+        let model = wanted_model
+            .filter(|m| !m.is_empty() && *m != "@provider-default")
+            .map(str::to_owned)
+            .or_else(|| {
+                catalog
+                    .models(template)
+                    .and_then(|(_, models)| models.first().map(|m| m.id.clone()))
+            })
+            .unwrap_or_else(|| "default".to_owned());
+        let candidate = Tier {
+            template: template.name.clone(),
+            model,
+        };
+        fit(templates, catalog, &candidate).ok().map(|_| candidate)
+    };
+    if let Ok(crate::bots::Who::Bot(bot)) = crate::bots::of_launch(db, key)
+        && let Some(template) = crate::bots::desk::bot_template(&bot, templates, catalog)
+    {
+        let model = crate::bots::desk::bot_model(&bot, template, catalog);
+        if let Some(tier) = pick_for_template(template, model.as_deref()) {
+            return Some(tier);
+        }
+    }
+    let default_template = crate::bots::desk::configured_template("", templates, catalog)?;
+    pick_for_template(default_template, None)
 }
 
 async fn start(
@@ -561,8 +607,6 @@ async fn start(
         return Err(NESTED.into());
     }
     let difficulty = Difficulty::parse(difficulty)?;
-    let policy = Policy::load(w.history.file()).map_err(Unusable::for_agent)?;
-    let default = policy.tier(difficulty)?;
     let settings = crate::bot_agent_settings::for_launch(&*stored(w.history.db())?, &key).map_err(|_| STORAGE)?;
     let auto_mode = settings.auto_mode;
     // A helper must honor both the active parent session and the bot's saved settings for new work.
@@ -570,6 +614,24 @@ async fn start(
         "SELECT launch_tool_review FROM journal WHERE launch_key=?1", [&key], |row| row.get(0)
     ).map_err(|_| STORAGE)?;
     let review_every_tool = settings.review_every_tool || parent_review;
+    let templates = w.core.templates().await.map_err(explain)?;
+    let catalog = crate::runtimes::Catalog::load(w.history.file());
+    let policy = match Policy::load(w.history.file()) {
+        Ok(policy) => policy,
+        Err(Unusable::Missing) => {
+            let tier = resolve_on_demand_tier(
+                &*stored(w.history.db())?,
+                &key,
+                settings.choice.as_ref(),
+                &templates,
+                &catalog,
+            )
+            .ok_or_else(|| Unusable::Missing.for_agent().to_owned())?;
+            Policy::on_demand_default(tier)
+        }
+        Err(Unusable::Invalid) => return Err(Unusable::Invalid.for_agent().to_owned()),
+    };
+    let default = policy.tier(difficulty)?;
     let tier = settings.choice.as_ref().unwrap_or(default);
     let task = task.trim().to_owned();
     if task.len() > TASK_LIMIT || core::validate_task(&task).is_err() {
@@ -588,8 +650,6 @@ async fn start(
         .clone()
         .or_else(|| core::agent_cwd().ok().flatten())
         .map_or_else(String::new, |folder| format!(" in {folder}"));
-    let templates = w.core.templates().await.map_err(explain)?;
-    let catalog = crate::runtimes::Catalog::load(w.history.file());
     let (template, target) = fit(&templates, &catalog, tier).map_err(|unfit| {
         let (what, why) = match unfit {
             Unfit::Template => (&tier.template, "Herdr cannot start that template".to_owned()),

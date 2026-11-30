@@ -46,6 +46,8 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/checkins/{checkin}/enabled", post(checkin_enabled))
         .route("/api/bots/{id}/checkins/{checkin}/cancel", post(cancel))
         .route("/api/bots/{id}/goal", get(goal).post(set_goal))
+        .route("/api/bots/{id}/goal/approve", post(approve_goal))
+        .route("/api/bots/{id}/goal/subtasks", get(goal_subtasks))
         .route("/api/bots/{id}/goal/stop", post(stop_goal))
         .route("/api/bots/{id}/goal/resume", post(resume_goal))
         .route("/api/bots/{id}/promises", get(promises))
@@ -330,6 +332,12 @@ struct NewGoal {
     objective: String,
     #[serde(default)]
     step_limit: Option<i64>,
+    #[serde(default)]
+    budget_usd: Option<f64>,
+    #[serde(default)]
+    per_goal_budget: bool,
+    #[serde(default)]
+    attachments: Vec<String>,
 }
 
 async fn goal(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
@@ -342,9 +350,19 @@ async fn goal(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
 /// Sets the bot's goal. The workspace types its steps from here on, also with no app open.
 async fn set_goal(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
     answered((|| {
-        let wanted: NewGoal = body(&bytes, "Send the objective in words, and optionally step_limit.")?;
+        let wanted: NewGoal = body(&bytes, "Send the objective in words, and optionally step_limit, budget_usd, per_goal_budget, and attachments.")?;
         let set = for_bot(&w, &id, |ctx, bot| {
-            goals::start(ctx, bot, &wanted.objective, wanted.step_limit)
+            goals::start_with(
+                ctx,
+                bot,
+                &wanted.objective,
+                goals::StartOptions {
+                    step_limit: wanted.step_limit,
+                    budget_usd: wanted.budget_usd,
+                    per_goal_budget: wanted.per_goal_budget,
+                    attachments: wanted.attachments.clone(),
+                },
+            )
         })?
         .map_err(|why| invalid(&why))?;
         desk::kick();
@@ -370,6 +388,39 @@ async fn resume_goal(State(w): State<Workspace>, Path(id): Path<String>) -> Resp
         };
         desk::kick();
         Ok(Json(json!({"goal":resumed})).into_response())
+    })())
+}
+
+async fn approve_goal(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered((|| {
+        let approved = for_bot(&w, &id, |ctx, bot| super::subtasks::approve_plan(ctx, &bot.id))?;
+        let Some(approved) = approved else {
+            return Err(refusal(
+                StatusCode::CONFLICT,
+                "not_awaiting_approval",
+                "This bot has no multi-bot goal plan awaiting approval.",
+            ));
+        };
+        desk::kick();
+        Ok(Json(json!({"goal":approved})).into_response())
+    })())
+}
+
+async fn goal_subtasks(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered((|| {
+        let payload = for_bot(&w, &id, |ctx, bot| {
+            let Some(goal) = goals::latest(ctx.db, &bot.id)? else {
+                return Ok(json!({"goal_id": null, "subtasks": [], "facts": []}));
+            };
+            let facts = super::subtasks::facts_for_goal(ctx.db, goal.id)?;
+            Ok(json!({
+                "goal_id": goal.id,
+                "plan_approval": goal.plan_approval,
+                "subtasks": goal.subtasks,
+                "facts": facts,
+            }))
+        })?;
+        Ok(Json(payload).into_response())
     })())
 }
 

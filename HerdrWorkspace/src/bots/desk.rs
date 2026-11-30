@@ -31,6 +31,8 @@ const TICK: Duration = Duration::from_secs(2);
 const WATCH: Duration = Duration::from_secs(20);
 /// An agent that has shown a prompt for this long is flagged.
 const BLOCKED_MS: i64 = 60_000;
+/// A Gemini CLI agent that stays working/permission-blocked this long is checked for a cancelled turn or expired auth.
+const GEMINI_RECOVERY_MS: i64 = 25_000;
 const HELPER: &str = "A helper may not write to bots, plan check-ins or record promises. Put what you need into your answer: the agent that started you reads it.";
 const UNKNOWN_BOT: &str = "This agent does not belong to a bot that SwarmHub knows on this server, so nothing was sent or planned. Tell the person what you wanted to do.";
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
@@ -160,6 +162,56 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             }
         }
         Ask::Promises => Ok(plans::promise_text(ctx, &bot)?),
+        Ask::GoalStatus => Ok(goals::status_text(ctx.db, &bot)?),
+        Ask::GoalReport {
+            iteration,
+            outcome,
+            evidence,
+            measurement_json,
+            alternate_action,
+        } => goals::report_direct(
+            ctx,
+            &bot,
+            &iteration,
+            &outcome,
+            &evidence,
+            measurement_json.as_deref(),
+            alternate_action.as_deref(),
+        )?,
+        Ask::GoalDelegate { request } => super::subtasks::delegate(ctx, &bot, *request)?,
+        Ask::GoalSubtaskReport { request } => {
+            super::subtasks::report_subtask(ctx, &bot, *request)?
+        }
+        Ask::GoalSubtaskReview { request } => {
+            super::subtasks::review_subtask(ctx, &bot, *request)?
+        }
+        Ask::GoalFactAdd {
+            goal_id,
+            kind,
+            key,
+            content,
+        } => super::subtasks::add_fact(ctx, &bot, goal_id, &kind, key.as_deref(), &content)?,
+        Ask::GoalContextRead { goal_id } => {
+            super::subtasks::read_context(ctx.db, &bot, goal_id)?
+        }
+        Ask::TriggerList => Ok(crate::triggers::list_text(ctx.db)?),
+        Ask::TriggerCreate { request } => match crate::triggers::create(ctx.db, &request, ctx.now)? {
+            Ok((created, secret)) => {
+                let hook = secret.map_or_else(String::new, |s| {
+                    format!(" Webhook path: /hooks/triggers/{} · secret: {s}", created.id)
+                });
+                Ok(format!(
+                    "Created trigger #{} \"{}\" (source={}, owner={}, scope={}).{hook}",
+                    created.id, created.name, created.source_kind, created.owner_name, created.remediation_scope
+                ))
+            }
+            Err(why) => Err(why),
+        },
+        Ask::TriggerOutcome {
+            event_id,
+            status,
+            summary,
+        } => crate::triggers::record_outcome(ctx, &bot, event_id, &status, &summary)?,
     })
 }
 
@@ -248,6 +300,8 @@ async fn tick(w: &Workspace) {
             plans::raise_due(ctx)?;
             goals::overdue(ctx)?;
             goals::advance(ctx)?;
+            super::subtasks::expire_reviews(ctx)?;
+            super::subtasks::dispatch_ready(ctx)?;
             plans::note_main(ctx)?;
             Ok(())
         });
@@ -863,6 +917,8 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
 struct Seen {
     /// When each agent was first seen at a prompt, by launch key.
     blocked: BTreeMap<String, i64>,
+    /// When each Gemini CLI agent was first seen working or waiting on a permission prompt.
+    gemini_busy: BTreeMap<String, i64>,
     /// How many looks in a row each project server could not be reached.
     unreachable: BTreeMap<String, u32>,
     round: u32,
@@ -876,6 +932,7 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     };
     let at = now();
     let mut flags: Vec<(&str, String, String)> = Vec::new();
+    let mut gemini_probes: Vec<(usize, String, Option<(String, bool)>)> = Vec::new();
     {
         let Ok(db) = w.history.db() else {
             return;
@@ -901,10 +958,22 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             }
         };
         let mut still = BTreeSet::new();
-        for agent in &agents {
+        let mut still_gemini_busy = BTreeSet::new();
+        for (idx, agent) in agents.iter().enumerate() {
             let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else {
                 continue;
             };
+            if crate::gemini_agent::status::known(w.history.file(), key)
+                && let Some(status) = agent.status.as_ref()
+                && (status.state == "working"
+                    || (status.state == "blocked" && status.kind.as_deref() == Some("permission")))
+            {
+                still_gemini_busy.insert(key.to_owned());
+                let since = *seen.gemini_busy.entry(key.to_owned()).or_insert(at);
+                if at - since >= GEMINI_RECOVERY_MS {
+                    gemini_probes.push((idx, key.to_owned(), owner(key)));
+                }
+            }
             if agent
                 .status
                 .as_ref()
@@ -913,24 +982,40 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
                 continue;
             }
             still.insert(key.to_owned());
+            let is_auth = agent
+                .status
+                .as_ref()
+                .and_then(|s| s.kind.as_deref())
+                == Some("auth");
             let since = *seen.blocked.entry(key.to_owned()).or_insert(at);
-            if at - since < BLOCKED_MS {
+            if !is_auth && at - since < BLOCKED_MS {
                 continue;
             }
             if let Some((bot, helper)) = owner(key) {
-                flags.push((
-                    "blocked",
-                    format!("blocked:{key}:{}", agent.turn()),
+                let text = if is_auth {
+                    format!(
+                        "{} {} needs sign-in or re-authentication in its terminal ({}) before it can continue. Tell the person that its CLI credentials expired or need sign-in.",
+                        if helper { "A helper of the bot" } else { "The agent of the bot" },
+                        notes::line(&bot),
+                        agent.address
+                    )
+                } else {
                     format!(
                         "{} {} is waiting at a prompt in its terminal ({}) and cannot go on by itself. Read the prompt, then tell the person what it asks and which answer you recommend. A person has to answer the prompt.",
                         if helper { "A helper of the bot" } else { "The agent of the bot" },
                         notes::line(&bot),
                         agent.address
-                    ),
+                    )
+                };
+                flags.push((
+                    if is_auth { "auth" } else { "blocked" },
+                    format!("{}:{key}:{}", if is_auth { "auth" } else { "blocked" }, agent.turn()),
+                    text,
                 ));
             }
         }
         seen.blocked.retain(|key, _| still.contains(key));
+        seen.gemini_busy.retain(|key, _| still_gemini_busy.contains(key));
 
         // Helpers that have ended since the last look, with no reply after their latest task.
         let cursor: i64 = db
@@ -1002,6 +1087,43 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
                 "UPDATE bot_state SET value=?1 WHERE key='helper_cursor'",
                 [passed.to_string()],
             );
+        }
+    }
+
+    // Recover Gemini CLI sessions stuck working after a cancelled/refused turn, or detect mid-session expired auth.
+    for (idx, key, owned) in gemini_probes {
+        let agent = &agents[idx];
+        let Ok(screen) = w.core.output(agent).await else {
+            continue;
+        };
+        if let Some(reason) = crate::gemini_agent::sign_in::screen_auth_expired(&screen.text) {
+            let journal = w.history.file().to_owned();
+            let k = key.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::gemini_agent::status::report_for_launch(&journal, &k, "blocked", Some("auth"))
+            })
+            .await;
+            if let Some((bot, helper)) = owned {
+                flags.push((
+                    "auth",
+                    format!("auth:{key}:{}", agent.turn()),
+                    format!(
+                        "{} {} stopped because {reason} Open its terminal ({}) to sign in again.",
+                        if helper { "A helper of the bot" } else { "The agent of the bot" },
+                        notes::line(&bot),
+                        agent.address
+                    ),
+                ));
+            }
+            seen.gemini_busy.remove(&key);
+        } else if crate::gemini_agent::sign_in::screen_idle_after_cancel(&screen.text) {
+            let journal = w.history.file().to_owned();
+            let k = key.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::gemini_agent::status::after_stop(&journal, &k)
+            })
+            .await;
+            seen.gemini_busy.remove(&key);
         }
     }
 

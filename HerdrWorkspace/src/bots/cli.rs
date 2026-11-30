@@ -47,7 +47,7 @@ const BLOCKED: &str = "A sandbox stopped this command from reaching the SwarmHub
 const SILENT: &str = "The workspace did not answer in time. Run `swarmhub-herdr bot list` to see what happened before trying again.";
 const TOO_LONG: &str = "That is too long. Use up to 4000 characters of plain text; put longer material in a file and name the file.";
 pub(crate) const NOT_A_BOT: &str = "This terminal is not the agent of one of the person's bots, so it cannot write to bots, plan check-ins or record promises.";
-const PATIENCE: Duration = Duration::from_secs(60);
+pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 const TEXT_BYTES: usize = 32 * 1024;
 
 /// What a command asks the workspace.
@@ -95,6 +95,41 @@ pub(crate) enum Ask {
         note: Option<String>,
     },
     Promises,
+    GoalStatus,
+    GoalReport {
+        iteration: String,
+        outcome: String,
+        evidence: String,
+        measurement_json: Option<String>,
+        alternate_action: Option<String>,
+    },
+    GoalDelegate {
+        request: Box<super::subtasks::DelegateRequest>,
+    },
+    GoalSubtaskReport {
+        request: Box<super::subtasks::SubtaskReportRequest>,
+    },
+    GoalSubtaskReview {
+        request: Box<super::subtasks::SubtaskReviewRequest>,
+    },
+    GoalFactAdd {
+        goal_id: Option<i64>,
+        kind: String,
+        key: Option<String>,
+        content: String,
+    },
+    GoalContextRead {
+        goal_id: Option<i64>,
+    },
+    TriggerList,
+    TriggerCreate {
+        request: Box<crate::triggers::CreateTrigger>,
+    },
+    TriggerOutcome {
+        event_id: i64,
+        status: String,
+        summary: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -206,6 +241,40 @@ fn when(words: &[&str]) -> Result<(When, usize), String> {
         }
         _ => Err(SHAPE.into()),
     }
+}
+
+/// Parses a check-in schedule string for MCP callers (e.g. `"in 30m"`, `"every weekday at 9:00"`, `"ci URL"`).
+pub(super) fn parse_when_str(input: &str) -> Result<When, String> {
+    let words: Vec<&str> = input.split_whitespace().collect();
+    let (parsed, used) = when(&words)?;
+    if used != words.len() {
+        return Err("Give only the schedule expression in `when` (e.g. 'in 30m', 'at 17:30', 'every 2h').".into());
+    }
+    Ok(parsed)
+}
+
+/// Parses a promise deadline string for MCP callers (e.g. `"30m"` or `"17:30"` with optional IANA timezone).
+pub(super) fn parse_by_str(by: &str, timezone: Option<&str>) -> Result<When, String> {
+    const BY: &str = "Say by when: e.g. '30m', '2h', or '17:30'.";
+    let zone = match timezone {
+        Some(zone) => Some(
+            zone.parse::<chrono_tz::Tz>()
+                .map_err(|_| "Use an IANA time zone such as Europe/Warsaw.".to_owned())?,
+        ),
+        None => None,
+    };
+    let joined: String = by.split_whitespace().collect();
+    duration(&joined)
+        .filter(|_| zone.is_none())
+        .map(|seconds| When::In { seconds })
+        .or_else(|| {
+            clock(&joined).map(|(hour, minute)| When::At {
+                hour,
+                minute,
+                timezone: zone,
+            })
+        })
+        .ok_or_else(|| BY.to_owned())
 }
 
 fn id(word: Option<&&str>) -> Result<i64, String> {
@@ -412,7 +481,7 @@ fn parse(
 }
 
 /// The road to the workspace speaks of helpers when it fails (`helpers::cli`). The same failures, said for bots.
-fn worded(error: String) -> String {
+pub(super) fn worded(error: String) -> String {
     let error = error.replacen(crate::helpers::UNREGISTERED, NOT_A_BOT, 1);
     match error.as_str() {
         road::OFFLINE => OFFLINE.into(),

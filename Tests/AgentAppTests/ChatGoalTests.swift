@@ -707,4 +707,36 @@ extension ChatGoalTests {
         #expect(goal.finish(short).outcome == .blocked)
         #expect(goal.state == .waiting && goal.completionObservation == nil)
     }
+
+    @MainActor @Test func serverGoalSpendAndOpenCodeReviewBadgeAreMirrored() throws {
+        let store = goalStore(GoalBackend()), bot = addGoalBot(store, "Lead")
+        var goal = ChatGoal(objective: "Audit latency", destination: store.goalDestination(for: bot), stepLimit: 6)
+        let sub = HerdrClient.ServerSubtask(
+            id: 4, goalId: 12, assigneeName: "PerfBot", assigneeProvider: "claude",
+            objective: "Run load test", verificationMode: "review", mutating: false,
+            reviewerName: "DocsBot", reviewProvider: "opencode", state: "verified",
+            reportSummary: "p95 = 64ms", reviewVerdict: "approve", reviewNotes: "Verified"
+        )
+        let perGoalServer = HerdrClient.ServerGoal(
+            id: 12, bot: bot.id.uuidString.lowercased(), objective: "Audit latency",
+            state: "waiting", pause: nil, iteration: 2, stepLimit: 6, detail: "Ready",
+            budgetUsd: 2.50, perGoalBudget: true, spentUsd: 0.42,
+            planApproval: "required", subtasks: [sub]
+        )
+        goal.apply(perGoalServer)
+        #expect(goal.stepSpending?.chargedUSD == Decimal(string: "0.42"))
+        #expect(goal.spendProgress?.contains("Goal spend:") == true)
+        #expect(goal.subtasks?.first?.statusBadge == "Reviewed by OpenCode ✓")
+
+        var sessionGoal = ChatGoal(objective: "Audit latency", destination: store.goalDestination(for: bot), stepLimit: 6)
+        let sessionServer = HerdrClient.ServerGoal(
+            id: 13, bot: bot.id.uuidString.lowercased(), objective: "Audit latency",
+            state: "running", pause: nil, iteration: 1, stepLimit: 6, detail: "Running",
+            budgetUsd: 5.00, perGoalBudget: false, spentUsd: 1.25,
+            planApproval: nil, subtasks: nil
+        )
+        sessionGoal.apply(sessionServer)
+        #expect(sessionGoal.serverSpentUSD == 1.25)
+        #expect(sessionGoal.spendProgress?.contains("Session spend:") == true)
+    }
 }

@@ -18,9 +18,17 @@ extension AppStore {
                 return send(text: objective, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true)
                     ? nil : "The message could not be submitted."
             }
-            if bot.goal?.state.active != true, budget == nil, attachments.isEmpty,
+            if bot.goal?.state.active != true,
                turns.goalServers.contains(herdrServer(for: bot).id) {
-                return startServerGoal(objective, stepLimit: stepLimit, in: bot)
+                let attachmentRefs = attachments.map(\.name)
+                return startServerGoal(
+                    objective,
+                    stepLimit: stepLimit,
+                    budgetUSD: budget,
+                    perGoalBudget: perGoal,
+                    attachments: attachmentRefs,
+                    in: bot
+                )
             }
             if let current = bot.goal, current.state.active {
                 guard budget == nil else { return "Stop the current goal before changing the spending limit." }
@@ -66,8 +74,17 @@ extension AppStore {
 
     /// The workspace keeps this goal: it types the steps and reads their outcome, so the goal goes on
     /// while SwarmHub is closed or this Mac sleeps. The chat shows what the workspace reports.
-    private func startServerGoal(_ objective: String, stepLimit: Int?, in bot: Bot) -> String? {
+    private func startServerGoal(
+        _ objective: String,
+        stepLimit: Int?,
+        budgetUSD: Double? = nil,
+        perGoalBudget: Bool = false,
+        attachments: [String] = [],
+        in bot: Bot
+    ) -> String? {
         var goal = ChatGoal(objective: objective, destination: goalDestination(for: bot), stepLimit: stepLimit)
+        goal.budgetUSD = budgetUSD
+        if perGoalBudget, budgetUSD != nil { goal.stepSpending = .init() }
         goal.serverGoal = 0
         let previous = bot.goal
         bot.goal = goal
@@ -76,7 +93,14 @@ extension AppStore {
         let id = goal.id, server = herdrServer(for: bot)
         Task {
             do {
-                let started = try await herdrClient(for: server).startGoal(objective, stepLimit: stepLimit, for: bot.id)
+                let started = try await herdrClient(for: server).startGoal(
+                    objective,
+                    stepLimit: stepLimit,
+                    budgetUSD: budgetUSD,
+                    perGoalBudget: perGoalBudget,
+                    attachments: attachments,
+                    for: bot.id
+                )
                 guard bot.goal?.id == id, let started else { return }
                 bot.goal?.apply(started)
             } catch {
@@ -140,6 +164,33 @@ extension AppStore {
         if let id = bot.goal?.id { turns.scheduledGoals.insert(id) }
         save()
         sendQueuedNextMessage()
+    }
+
+    func isApprovingGoal(_ id: UUID?) -> Bool {
+        guard let id else { return false }
+        return turns.approvingGoals.contains(id)
+    }
+
+    func approveGoal(in bot: Bot) {
+        guard let id = bot.goal?.id, bot.goal?.serverGoal != nil,
+              turns.approvingGoals.insert(id).inserted else { return }
+        objectWillChange.send()
+        let server = herdrServer(for: bot), botID = bot.id
+        Task {
+            defer {
+                turns.approvingGoals.remove(id)
+                objectWillChange.send()
+            }
+            do {
+                let client = try herdrClient(for: server)
+                guard let answer = try await client.approveGoal(for: botID), bot.goal?.id == id else { return }
+                bot.goal?.apply(answer)
+                save()
+            } catch {
+                guard bot.goal?.id == id else { return }
+                bot.goal?.detail = "Could not approve plan: \(error.localizedDescription)"
+            }
+        }
     }
 
     func stopGoal(in bot: Bot) {

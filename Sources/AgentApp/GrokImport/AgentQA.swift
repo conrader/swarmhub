@@ -217,8 +217,16 @@ import SwiftUI
                 guard store.submitHelperSteering(in: bot.id) else { throw QAError("Helper guidance was declined.") }
             } else {
                 let text = command["text"] ?? store.drafts.text(for: bot.id)
-                guard store.send(text: text) else { throw QAError(store.errorMessage ?? "Send was declined.") }
-                store.drafts.set("", for: bot.id)
+                if let slash = SlashCommand.parse(text) {
+                    if let notice = store.handleGoalCommand(slash, in: bot) {
+                        store.drafts.set("", for: bot.id)
+                        return ["notice": notice]
+                    }
+                    store.drafts.set("", for: bot.id)
+                } else {
+                    guard store.send(text: text) else { throw QAError(store.errorMessage ?? "Send was declined.") }
+                    store.drafts.set("", for: bot.id)
+                }
             }
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: .seconds(10))

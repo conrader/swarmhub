@@ -66,6 +66,7 @@ struct ChatGoal: Codable, Equatable {
     }
     var stepSpending: StepSpending?
     var lastSpend: SpendReading?
+    var serverSpentUSD: Double?
     var spendProgress: String? {
         guard let budgetUSD else { return nil }
         let ceiling = budgetUSD.formatted(.currency(code: "USD"))
@@ -74,6 +75,9 @@ struct ChatGoal: Codable, Equatable {
             return "Goal spend: \(charged) / \(ceiling)" + (stepSpending.pending == nil ? "" : " · step cost pending")
         }
         if let lastSpend { return "Session spend: \(lastSpend.usd.formatted(.currency(code: "USD").precision(.fractionLength(2...4)))) / \(ceiling)" }
+        if let serverSpentUSD, serverSpentUSD.isFinite, serverSpentUSD > 0 {
+            return "Session spend: \(serverSpentUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...4)))) / \(ceiling)"
+        }
         return "Session budget: \(ceiling) · checked before each step"
     }
 
@@ -347,7 +351,55 @@ struct ChatGoal: Codable, Equatable {
 
     /// The workspace's id for a goal it steps itself, also while SwarmHub is closed. Zero until the
     /// workspace has answered the request that started it. Such a goal never dispatches from this Mac.
+    struct SubtaskSummary: Codable, Equatable, Sendable, Identifiable {
+        let id: Int
+        let assigneeName: String
+        let assigneeProvider: String
+        let objective: String
+        let mutating: Bool
+        let state: String
+        var reviewerName: String? = nil
+        var reviewProvider: String = ""
+        var reviewVerdict: String? = nil
+        var reportSummary: String = ""
+
+        static func displayProvider(_ raw: String) -> String {
+            switch raw.lowercased() {
+            case "claude": return "Claude"
+            case "codex": return "Codex"
+            case "gemini": return "Gemini"
+            case "opencode": return "OpenCode"
+            default: return raw.isEmpty ? "Bot" : raw.capitalized
+            }
+        }
+
+        var providerBadge: String {
+            Self.displayProvider(assigneeProvider)
+        }
+
+        var statusBadge: String {
+            switch state {
+            case "verified":
+                if !reviewProvider.isEmpty {
+                    return "Reviewed by \(Self.displayProvider(reviewProvider)) ✓"
+                }
+                return "Checked ✓"
+            case "checked": return "Checked ✓"
+            case "in_review": return "In Review"
+            case "awaiting_approval": return "Awaiting Approval"
+            case "dispatched": return "Running"
+            case "reported": return "Reported"
+            case "blocked": return "Blocked"
+            case "failed": return "Failed"
+            case "cancelled": return "Cancelled"
+            default: return "Queued"
+            }
+        }
+    }
+
     var serverGoal: Int?
+    var planApproval: String?
+    var subtasks: [SubtaskSummary]?
 
     /// Takes over what the workspace says about its goal.
     mutating func apply(_ server: HerdrClient.ServerGoal) {
@@ -356,6 +408,37 @@ struct ChatGoal: Codable, Equatable {
         state = State(rawValue: server.state) ?? state
         iteration = server.iteration
         stepLimit = server.stepLimit
+        if let budget = server.budgetUsd { budgetUSD = budget }
+        if server.perGoalBudget == true {
+            var spending = stepSpending ?? .init()
+            if let spent = server.spentUsd, spent.isFinite, spent >= 0,
+               let decimal = Decimal(string: String(spent)) {
+                spending.chargedUSD = decimal
+                spending.pending = nil
+            }
+            stepSpending = spending
+        } else if let spent = server.spentUsd, spent.isFinite, spent >= 0 {
+            serverSpentUSD = spent
+        }
+        planApproval = server.planApproval
+        if let list = server.subtasks {
+            subtasks = list.map {
+                SubtaskSummary(
+                    id: $0.id,
+                    assigneeName: $0.assigneeName,
+                    assigneeProvider: $0.assigneeProvider,
+                    objective: $0.objective,
+                    mutating: $0.mutating,
+                    state: $0.state,
+                    reviewerName: $0.reviewerName,
+                    reviewProvider: $0.reviewProvider,
+                    reviewVerdict: $0.reviewVerdict,
+                    reportSummary: $0.reportSummary
+                )
+            }
+        } else {
+            subtasks = nil
+        }
         detail = server.detail
         attempt = nil
     }

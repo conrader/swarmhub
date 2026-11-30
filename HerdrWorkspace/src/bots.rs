@@ -27,10 +27,12 @@ pub(crate) mod completions;
 pub(crate) mod cli;
 pub(crate) mod desk;
 pub(crate) mod goals;
-mod notes;
-mod plans;
+pub(crate) mod mcp;
+pub(crate) mod notes;
+pub(crate) mod plans;
 mod routes;
-mod rules;
+pub(crate) mod rules;
+pub(crate) mod subtasks;
 
 pub(crate) use cli::Ask;
 pub(crate) use desk::{answer, start_serving, stopped_agent};

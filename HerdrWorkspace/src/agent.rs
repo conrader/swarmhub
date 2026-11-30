@@ -111,6 +111,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("helper") => crate::helpers::cli::run(),
         Some("project") => crate::projects::cli::run(),
         Some(family @ ("bot" | "checkin" | "promise")) => crate::bots::cli::run(family),
+        Some("mcp") => crate::bots::mcp::run(),
         Some("--help" | "-h") => {
             println!(
                 "swarmhub-herdr [(run-claude|run-codex) [--workspace-approvals] [AGENT_ARGS...] | capture-reply | publish-file PATH | group-reply TOKEN [--draft | --question | --form] [--file PATH]...]"
@@ -140,6 +141,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", crate::helpers::cli::USAGE);
             println!("{}", crate::projects::cli::USAGE);
             println!("{}", crate::bots::cli::USAGE);
+            println!("MCP server (stdio JSON-RPC 2.0): mcp");
             Ok(())
         }
         _ => Err("Unknown command. Run swarmhub-herdr --help.".into()),
@@ -464,6 +466,12 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     } else if auto_mode {
         command.args(["--permission-mode", "auto"]);
     }
+    if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
+        if !every_tool {
+            allow_claude_swarmhub_mcp(&mut settings);
+        }
+        command.args(["--mcp-config", &claude_mcp_config(executable)]);
+    }
     Err(command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
         .env(claude_control::ENABLED, "1")
@@ -472,6 +480,37 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         .args(args)
         .exec()
         .into())
+}
+
+fn claude_mcp_config(executable: &str) -> String {
+    json!({
+        "mcpServers": {
+            "swarmhub": {
+                "command": executable,
+                "args": ["mcp"]
+            }
+        }
+    })
+    .to_string()
+}
+
+fn allow_claude_swarmhub_mcp(settings: &mut serde_json::Value) {
+    let permissions = settings
+        .as_object_mut()
+        .expect("settings object")
+        .entry("permissions")
+        .or_insert_with(|| json!({}));
+    let allow = permissions
+        .as_object_mut()
+        .expect("permissions object")
+        .entry("allow")
+        .or_insert_with(|| json!([]));
+    if let Some(list) = allow.as_array_mut() {
+        let rule = json!("mcp__swarmhub__*");
+        if !list.contains(&rule) {
+            list.push(rule);
+        }
+    }
 }
 
 fn configure_claude_auto(
@@ -589,5 +628,20 @@ mod auto_tests {
             settings["sandbox"]["filesystem"]["allowWrite"],
             json!([spool.to_str().unwrap()])
         );
+    }
+
+    #[test]
+    fn claude_mcp_config_registers_swarmhub_and_allows_tools() {
+        let cfg: serde_json::Value =
+            serde_json::from_str(&super::claude_mcp_config("/opt/bin/swarmhub-herdr")).unwrap();
+        assert_eq!(
+            cfg["mcpServers"]["swarmhub"],
+            json!({"command": "/opt/bin/swarmhub-herdr", "args": ["mcp"]})
+        );
+        let mut settings = json!({"permissions": {"deny": ["Edit(/x/**)"]}});
+        super::allow_claude_swarmhub_mcp(&mut settings);
+        super::allow_claude_swarmhub_mcp(&mut settings);
+        assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub__*"]));
+        assert_eq!(settings["permissions"]["deny"], json!(["Edit(/x/**)"]));
     }
 }

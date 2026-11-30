@@ -4,6 +4,7 @@ import Foundation
 @MainActor final class TurnBook {
     /// Only goals explicitly started here or reconciled on launch may dispatch.
     var checkingGoalSpend: Set<UUID> = []
+    var approvingGoals: Set<UUID> = []
     var scheduledGoals: Set<UUID> = []
     /// Servers whose workspace keeps goals itself, learned from the feed it sends.
     var goalServers: Set<String> = []
