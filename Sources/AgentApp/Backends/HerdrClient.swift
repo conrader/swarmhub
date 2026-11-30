@@ -175,8 +175,11 @@ struct HerdrClient: Sendable {
         var atMs: Int64?
         var codexModel: String?, codexRerouted: Bool?
         var pageId: Int?, pageRevision: Int?
-        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, answerTo, replyTo, atMs, codexModel, codexRerouted }
-        init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil) { self.id = id; self.kind = kind; self.text = text; self.state = state; self.detail = detail }
+        var memoryProposal: String?
+        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, answerTo, replyTo, atMs, codexModel, codexRerouted }
+        init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil, memoryProposal: String? = nil) {
+            self.id = id; self.kind = kind; self.text = text; self.state = state; self.detail = detail; self.memoryProposal = memoryProposal
+        }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             id = try c.decode(Int.self, forKey: .id); kind = try c.decode(String.self, forKey: .kind)
@@ -188,8 +191,11 @@ struct HerdrClient: Sendable {
             codexRerouted = try c.decodeIfPresent(Bool.self, forKey: .codexRerouted)
             pageId = try c.decodeIfPresent(Int.self, forKey: .pageId)
             pageRevision = try c.decodeIfPresent(Int.self, forKey: .pageRevision)
+            memoryProposal = try? c.decodeIfPresent(String.self, forKey: .memoryProposal)
             state = try? c.decodeIfPresent(String.self, forKey: .state); detail = try? c.decodeIfPresent(String.self, forKey: .detail)
         }
+        /// A memory-suggestion placeholder row inserted by `swarmhub-herdr propose-memory`.
+        var isMemoryProposal: Bool { kind == "reply" && memoryProposal != nil }
         /// A task that was never typed into the agent.
         var wasNotSent: Bool { kind == "task" && state == "not_sent" }
         /// The bridge tried to type the task and saw no turn start.

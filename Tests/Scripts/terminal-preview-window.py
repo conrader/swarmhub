@@ -86,26 +86,12 @@ def run(app, bridge, core):
                     assert ok
                     return size
 
-                wait("last terminal row", lambda: last_row() >= 0, seconds=20)
-                divider = [n for n in walk(window) if attr(n, "AXRole") == "AXSplitter"][-1]
-                narrow, position, frame = text_size(), attr(divider, "AXValue"), last_row()
-                assert ax.AXUIElementSetAttributeValue(divider, "AXValue", position - 96) == 0
-                wait("wider text with fewer wrapped lines", lambda: text_size().width > narrow.width + 20 and text_size().height < narrow.height)
-                wide = text_size()
-                wait("new output on the last row", lambda: last_row() > frame)
-                assert api(route) == geometry
-                assert ax.AXUIElementSetAttributeValue(divider, "AXValue", position) == 0
-                wait("restored width", lambda: abs(text_size().width - narrow.width) < 3)
-                def mode(name):
-                    option = next(n for n in walk(window) if label(n) == name and attr(n, "AXRole") in ("AXButton", "AXRadioButton"))
-                    assert ax.AXUIElementPerformAction(option, "AXPress") == 0
-                mode("Fit terminal")
-                wait("original grid", lambda: any(attr(n, "AXRole") == "AXWebArea" for n in walk(window)))
-                mode("Readable")
-                wait("resumed text preview", lambda: last_row() > frame)
+                wait("fit terminal grid", lambda: any(attr(n, "AXRole") == "AXWebArea" for n in walk(window)), seconds=20)
+                assert any(label(n) == "Open floating terminal window" for n in walk(window))
+                assert not any(label(n) == "Readable" for n in walk(window))
                 assert api(route) == geometry
                 press(window, "Back to Details")
-                print(f"Verified live output at {narrow.width:.0f} and {wide.width:.0f} points. "
+                print(f"Verified fit terminal preview and floating window action. "
                       f"The terminal kept {geometry['cols']} columns and {geometry['rows']} rows.")
         finally:
             if service is not None:

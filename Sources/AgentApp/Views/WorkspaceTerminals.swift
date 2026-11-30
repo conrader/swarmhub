@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// A terminal address can be reused. Native targets always include the launch time, and detached targets
@@ -57,6 +58,7 @@ struct TerminalBrowserRequest: Identifiable, Hashable, Codable {
     let server: HerdrServer
     var target: LiveTerminal?
     var groupID: UUID?
+    var floating = false
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
@@ -93,16 +95,17 @@ struct WorkspaceTerminals: View {
     @State private var terminals: [LiveTerminal] = []
     @State private var problem: String?
     @State private var loaded = false
-    @AppStorage("terminalPreviewFitPanel") private var fitPanel = false
+    @State private var floating: Bool
 
     init(request: TerminalBrowserRequest, docked: Bool = false) {
         self.docked = docked
         self.request = request
         _windowLocation = State(initialValue: request)
+        _floating = State(initialValue: request.floating)
     }
 
     private func navigate(to target: LiveTerminal?, on server: HerdrServer) {
-        let next = TerminalBrowserRequest(id: request.id, server: server, target: target, groupID: request.groupID)
+        let next = TerminalBrowserRequest(id: request.id, server: server, target: target, groupID: request.groupID, floating: floating)
         if docked {
             guard store.inspectorTerminal?.id == request.id else { return }
             store.inspectorTerminal = next
@@ -136,26 +139,35 @@ struct WorkspaceTerminals: View {
                 } else if !docked { Text(server.name).foregroundStyle(.secondary) }
                 if docked {
                     Button {
+                        openWindow(value: TerminalBrowserRequest(server: server, target: selected, groupID: request.groupID, floating: true))
+                    } label: { Image(systemName: "pip.enter") }
+                        .help("Open terminal in a floating window").accessibilityLabel("Open floating terminal window")
+                    Button {
                         openWindow(value: TerminalBrowserRequest(server: server, target: selected, groupID: request.groupID))
                     } label: { Image(systemName: "macwindow.on.rectangle") }
                         .help("Open terminal preview in a window").accessibilityLabel("Open terminal preview in a window")
                     Button { store.inspectorTerminal = nil } label: { Image(systemName: "xmark") }
                         .help("Back to Details").accessibilityLabel("Back to Details")
-                } else { Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
-            }
-            if docked, selected != nil {
-                Picker("Terminal text size", selection: $fitPanel) {
-                    Text("Readable").tag(false)
-                    Text("Fit terminal").tag(true)
-                }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Terminal text size")
+                } else {
+                    Button {
+                        floating.toggle()
+                    } label: {
+                        Image(systemName: floating ? "pin.fill" : "pin")
+                            .foregroundStyle(floating ? Color.accentColor : Color.secondary)
+                    }
+                    .help(floating ? "Stop floating above other windows" : "Float above other windows")
+                    .accessibilityLabel("Float terminal window")
+                    .accessibilityValue(floating ? "On" : "Off")
+                    Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                }
             }
             if let selected {
                 if let child = selected.id.child {
-                    NativeThreadOutput(server: server, runtime: child.runtime, core: child.core, owner: child.owner, thread: child.thread, detail: selected.detail, readable: docked && !fitPanel) {
+                    NativeThreadOutput(server: server, runtime: child.runtime, core: child.core, owner: child.owner, thread: child.thread, detail: selected.detail, readable: false) {
                         if docked { store.inspectorTerminal = nil } else { dismiss() }
                     }.id(selected.id)
                 } else {
-                    TerminalOutput(server: server, target: selected, readable: docked && !fitPanel).id(selected.id)
+                    TerminalOutput(server: server, target: selected).id(selected.id)
                 }
             } else {
                 if let problem { Text(problem).foregroundStyle(.secondary) }
@@ -186,6 +198,11 @@ struct WorkspaceTerminals: View {
             }
             if selected == nil { Spacer(minLength: 0) }
         }.padding(docked ? 10 : 16)
+        .background {
+            if !docked {
+                FloatingWindowLevel(floating: floating)
+            }
+        }
         .frame(minWidth: docked ? 240 : 540, idealWidth: docked ? 330 : 740, minHeight: docked ? 180 : 320)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(docked ? "inspector.terminal" : "workspace.terminals")
@@ -270,11 +287,43 @@ struct WorkspaceTerminals: View {
     }
 }
 
+private struct FloatingWindowLevel: NSViewRepresentable {
+    let floating: Bool
+
+    func makeNSView(context: Context) -> LevelView {
+        let view = LevelView()
+        view.floating = floating
+        return view
+    }
+
+    func updateNSView(_ view: LevelView, context: Context) {
+        view.floating = floating
+        view.apply()
+    }
+
+    final class LevelView: NSView {
+        var floating = false
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            apply()
+        }
+        func apply() {
+            guard let window else { return }
+            let target: NSWindow.Level = floating ? .floating : .normal
+            if window.level != target { window.level = target }
+            if floating {
+                window.collectionBehavior.insert(.fullScreenAuxiliary)
+            } else {
+                window.collectionBehavior.remove(.fullScreenAuxiliary)
+            }
+        }
+    }
+}
+
 private struct TerminalOutput: View {
     @EnvironmentObject private var store: AppStore
     let server: HerdrServer
     let target: LiveTerminal
-    let readable: Bool
     private struct Mirror { let url: URL; let token: String; let ref: HerdrClient.AgentRef; let core: String? }
     @State private var mirror: Mirror?
     @State private var output: String?
@@ -283,12 +332,12 @@ private struct TerminalOutput: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let problem { Text(problem).font(.callout).foregroundStyle(.secondary) }
-            if !readable, let mirror {
+            if let mirror {
                 TerminalMirror(url: mirror.url, token: mirror.token, agent: mirror.ref, core: mirror.core) { problem = $0 }
             } else if let output {
-                TerminalTextGrid(output: output, readable: readable)
+                TerminalTextGrid(output: output, readable: false)
             } else if problem == nil { ProgressView("Connecting…") }
-        }.task(id: readable) {
+        }.task {
             mirror = nil
             problem = nil
             while !Task.isCancelled {
@@ -307,7 +356,7 @@ private struct TerminalOutput: View {
                             problem = "This terminal session has ended."
                             return
                         }
-                        if !readable, roster.terminalPreview == true {
+                        if roster.terminalPreview == true {
                             let url = try await client.connectedBaseURL().appendingPathComponent("terminal-preview")
                             try Task.checkCancellation()
                             mirror = Mirror(url: url, token: client.token, ref: ref, core: roster.core)
