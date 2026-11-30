@@ -37,7 +37,7 @@ If the sample handoff fits how you work, [star SwarmHub on GitHub](https://githu
 | Terminal with an agent CLI | You want direct control of one shell session in a project folder. | Read the CLI output in that session. |
 | Cursor | You want an agent to edit the code that is open in your editor. | Inspect its changes and commands beside your code. |
 | Web chat | You want to discuss a question, a screenshot, or an uploaded file in a browser. | Read the reply against what you put in the conversation. |
-| Grok Bot | You want a hosted bot team in the cloud, tied to xAI's Grok. | Read each bot's replies in the Grok Bot app. |
+| Grok Bot | You want a hosted bot team in the cloud. | Read each bot's replies in the Grok Bot app. |
 | **SwarmHub** | You want named CLI bots (Claude Code, Codex, Gemini CLI, OpenCode) on your Mac or SSH server that keep running and pass work to each other. Open source under MIT, $0 forever, with built-in Grok Bot import. | Open a bot’s chat, expand its tool steps, and answer pending approvals in **Needs Attention**, when supported. |
 
 ## How it works
