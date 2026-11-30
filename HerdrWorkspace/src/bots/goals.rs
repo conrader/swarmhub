@@ -28,6 +28,10 @@ const MAX_ATTACHMENT_CHARS: usize = 512;
 /// A step that was typed and has no reply after this long pauses the goal.
 const STEP_MS: i64 = 3_600_000;
 const SEEN: usize = 32;
+/// Said when a goal stalls on a number its steps did not move: the goal may need another kind of target.
+pub(crate) const FLAT_HINT: &str = "The measured number did not move. If other people move it, days after the work \
+(stars, followers, sign-ups), change the goal to what the bot does: for example \"get listed in 10 places that link \
+to the repo\" instead of \"reach 50 stars\". Or resume it: the bot can mark such a number lagging.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -458,7 +462,9 @@ impl Goal {
             self.state = "stopped".into();
             self.detail = format!("Step limit reached. {}", self.detail).trim().to_owned();
         } else if self.state == "queued" && self.stalls >= 2 {
-            let detail = format!("Two steps produced no new progress. {}", self.detail);
+            let flat = report.measurement.as_ref().is_some_and(|reading| !reading.lagging && !reading.improves(reading.before));
+            let hint = if flat { format!("{FLAT_HINT} ") } else { String::new() };
+            let detail: String = format!("Two steps produced no new progress. {hint}{}", self.detail).chars().take(DETAIL_CHARS).collect();
             self.pause("stalled", detail);
         }
         outcome
@@ -1209,7 +1215,9 @@ mod tests {
         f.at(NOON + 25 * MINUTE, |ctx| resume(ctx, &f.bot.id));
         f.step(NOON + 25 * MINUTE, "progress", "Wrote a blog post", &stars(5, 5, false));
         f.step(NOON + 30 * MINUTE, "progress", "Wrote another post", &stars(5, 5, false));
-        assert_eq!(f.goal().pause.as_deref(), Some("stalled"));
+        let flat = f.goal();
+        assert_eq!(flat.pause.as_deref(), Some("stalled"));
+        assert!(flat.detail.starts_with(&format!("Two steps produced no new progress. {FLAT_HINT}")), "{}", flat.detail);
 
         // A free-space threshold is the bot's own work to move: the mark does not apply.
         let g = Fixture::new();

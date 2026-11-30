@@ -281,6 +281,9 @@ struct ChatGoal: Codable, Equatable {
         bestMeasurement = reading
     }
 
+    /// Said when a goal stalls on a number its steps did not move: the goal may need another kind of target.
+    static let flatHint = "The measured number did not move. If other people move it, days after the work (stars, followers, sign-ups), change the goal to what the bot does: for example \"get listed in 10 places that link to the repo\" instead of \"reach 50 stars\". Or resume it: the bot can mark such a number lagging."
+
     @discardableResult mutating func finish(_ result: Report) -> Report {
         guard state == .running, attempt == result.iteration else { return result }
         var report = assessed(result)
@@ -309,7 +312,8 @@ struct ChatGoal: Codable, Equatable {
         }
         if state == .queued, stopAtStepLimit() { return report }
         if state == .queued, stalls >= 2 {
-            wait("Two steps produced no new progress. " + detail)
+            let flat = result.measurement.map { $0.lagging != true && !$0.improves($0.before) } ?? false
+            wait("Two steps produced no new progress. " + (flat ? Self.flatHint + " " : "") + detail)
         }
         return report
     }

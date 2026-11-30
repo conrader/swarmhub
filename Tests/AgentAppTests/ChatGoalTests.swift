@@ -580,6 +580,8 @@ extension ChatGoalTests {
         #expect(goal.state == .waiting, "the same result again is still a stall")
         goal.resume()
         #expect(goal.finish(stars(.progress, "Wrote a blog post", 5, 5, lagging: nil)).outcome == .noProgress)
+        #expect(goal.finish(stars(.progress, "Wrote another post", 5, 5, lagging: nil)).outcome == .noProgress)
+        #expect(goal.state == .waiting && goal.detail.hasPrefix("Two steps produced no new progress. " + ChatGoal.flatHint))
 
         var disk = ChatGoal(objective: "Get 20 GB free on OVH", destination: goal.destination)
         let flat = ChatGoal.Report(iteration: disk.begin(), outcome: .progress, evidence: "Looked at logs",
