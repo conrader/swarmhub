@@ -10,9 +10,13 @@ def fixtures(root, templates, bridge):
     helper.symlink_to(bridge)
     cli = root / "cli-account"
     cli.write_text("""#!/usr/bin/python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 fixture = Path(os.environ['ACCOUNT_FIXTURE'])
+if sys.argv[1:] == ['login', '--device-auth']:
+    print('https://example.test/' + fixture.stem, flush=True)
+    time.sleep(60)
+    sys.exit(0)
 with fixture.with_suffix('.calls').open('a') as calls:
     calls.write('call\\n')
 value = json.loads(fixture.read_text())
@@ -47,7 +51,7 @@ for line in sys.stdin:
     add("account-error", "claude", {"error":"private diagnostic"})
 
 
-def exercise(root, request):
+def exercise(root, request, until):
     def status(template):
         return request("/api/runtime-account/" + template)
     plus = {"state":"signed_in","billing":"Subscription · Plus"}
@@ -63,3 +67,16 @@ def exercise(root, request):
     ]:
         assert status(template) == expected, template
     print("Account labels matched the selected CLI and launch environment. Concurrent reads shared one probe.")
+
+    def sign_in(template):
+        return request(f"/api/runtime-account/{template}/sign-in", {})["agent"]
+
+    first = sign_in("account-plus")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        second, reopened = pool.map(sign_in, ["account-key", "account-key"])
+    assert second == reopened
+    assert first != second, ("two templates shared one live sign-in", first, second)
+    for template, agent in [("account-plus", first), ("account-key", second)]:
+        assert sign_in(template) == agent
+        path = f"/api/runtime-account/sign-in/{agent['address']}/{agent['created_ms']}"
+        until(lambda: request(path).get("url") == "https://example.test/" + template)

@@ -1729,7 +1729,7 @@ def smoke(hc, bridge, chrome=None):
                     return
                 if selected_focus == "runtime-account":
                     from runtime_account import exercise
-                    exercise(root, request)
+                    exercise(root, request, until)
                     return
                 if selected_focus == "session-usage":
                     def agent(name):

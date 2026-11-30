@@ -1,6 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -585,8 +586,11 @@ impl Core {
         if let Some(open) = list.terminals.into_iter().find(|t| same(t) && t.require_live().is_ok()) {
             return Ok(open);
         }
+        // Core names are unique among live terminals and limited to 32 ASCII characters.
+        let digest = format!("{:x}", Sha256::digest(format!("{program}\0{template}")));
+        let name = format!("sign-in-{digest:.24}");
         let mut params = json!({
-            "name":format!("sign-in-{program}"),"argv":[],"line":line,"wait":false,"no_parent":true,
+            "name":name,"argv":[],"line":line,"wait":false,"no_parent":true,
             "labels":{(LABEL):SIGN_IN_VALUE,(SIGN_IN_LABEL):program,(SIGN_IN_TEMPLATE_LABEL):template},"size":{"cols":200,"rows":40},
             "env":{(crate::vault::KEY_FILE):""}
         });
@@ -596,7 +600,15 @@ impl Core {
         if let Some(cwd) = agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))? {
             params["cwd"] = cwd.into();
         }
-        let terminal: Terminal = self.rpc("terminal.run", params, 30, true).await?;
+        let terminal: Terminal = match self.rpc("terminal.run", params, 30, true).await {
+            Err(Failure::Rejected(kind, _)) if kind == "name_taken" => {
+                // Another request may have started this login between the list and the launch.
+                let open: Terminal = self.rpc("terminal.get", json!({"terminal":name}), 5, false).await?;
+                open.require_live()?;
+                open
+            }
+            result => result?,
+        };
         if same(&terminal) { Ok(terminal) } else { Err(Failure::Uncertain) }
     }
 
