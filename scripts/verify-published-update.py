@@ -71,6 +71,22 @@ def verify(installed_plist, expected_plist, workspace_manifest=None):
         for field in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion"):
             if info.get(field) != expected[field]:
                 raise ValueError(f"The signed archive has an unexpected {field}.")
+        # Every public release must also publish a signed, Apple-notarized, and stapled .dmg installer beside the Sparkle .zip.
+        zip_url = enclosure.attrib["url"]
+        if not zip_url.endswith(".zip"):
+            raise ValueError(f"Expected a .zip Sparkle enclosure URL, got: {zip_url}")
+        dmg_url = zip_url[:-4] + ".dmg"
+        dmg_path = Path(scratch) / "SwarmHub.dmg"
+        with urlopen(dmg_url, timeout=60) as response, dmg_path.open("wb") as out:
+            shutil.copyfileobj(response, out)
+        if dmg_path.stat().st_size < 1024 * 1024:
+            raise ValueError(f"Published DMG is unexpectedly small: {dmg_url}")
+        subprocess.run(["/usr/bin/xcrun", "stapler", "validate", str(dmg_path)], check=True)
+        subprocess.run(
+            ["/usr/sbin/spctl", "--assess", "--type", "open", "--context", "context:primary-signature", str(dmg_path)],
+            check=True,
+        )
+        print(f"Verified notarized DMG installer: {dmg_url}")
     if workspace_manifest:
         verify_workspace(trusted["SUFeedURL"].rsplit("/", 1)[0], trusted["SUPublicEDKey"], workspace_manifest)
     print(f"Public update verified: SwarmHub {version} (build {build})")

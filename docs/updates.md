@@ -125,10 +125,10 @@ Build the release on the Mac that holds the keys. A local Terminal or an SSH ses
 
    On a Mac, `package-workspace.sh` builds both macOS programs from the one Mac, signs each with the Developer ID and the hardened runtime, sends them to Apple to be notarized, and only then writes their fragments. A fragment holds the size and SHA-256 of the signed file, so do not sign a program again afterwards; run the script again instead. Without `SWARMHUB_SIGN_IDENTITY` it signs nothing, and without the notarization settings it skips Apple's check; it says so in either case.
 
-   `release.sh` refuses to start if anything is missing, then builds, signs, notarizes and staples the app, writes the appcast with the release notes, writes and signs the workspace manifest, and checks every signature against the key in `Info.plist`. Without new programs in `dist/workspace` it carries the published workspace manifest over unchanged. A missing manifest (HTTP 404) permits a first app-only release. A network error, unreadable signature or failed signature check stops preparation so a temporary outage cannot remove the workspace update. Apple receives the notarization submission here. GitHub publication happens in step 8.
+   `release.sh` refuses to start if anything is missing, then builds, signs, notarizes and staples the universal app, packages a branded **DMG installer** (`scripts/package-dmg.sh`, signed with Developer ID, Apple-notarized and stapled) for direct user downloads on `swarmhub.org` and GitHub Releases alongside the Sparkle `.zip` archive, writes the appcast with the release notes, writes and signs the workspace manifest, and checks every signature against the key in `Info.plist`. Without new programs in `dist/workspace` it carries the published workspace manifest over unchanged. A missing manifest (HTTP 404) permits a first app-only release. A network error, unreadable signature or failed signature check stops preparation so a temporary outage cannot remove the workspace update. Apple receives the notarization submission here. GitHub publication happens in step 8.
 
    Before it prints the command that publishes, it says which kinds of machine the workspace manifest has a program for, and warns when one of the three is missing: servers of that kind will not be offered the update, and This Mac cannot be set up on a kind of Mac that has no program. It does not publish a macOS program that is signed ad-hoc or not at all, signed by another team than the app, or signed without the hardened runtime.
-8. Push the commit and the tag, then run the `gh release create …` command the script printed. The release must be the **latest** one: the app's feed and the servers' feed are its assets (`appcast.xml`, the app archive, `workspace-manifest.json`, `workspace-manifest.json.sig`, the workspace programs).
+8. Push the commit and the tag, then run the `gh release create …` command the script printed. The release must be the **latest** one: the app's feed and the servers' feed are its assets (the branded `.dmg` installer for direct Mac downloads, the `.zip` archive and `appcast.xml` for Sparkle auto-updates, `workspace-manifest.json`, `workspace-manifest.json.sig`, and the workspace programs).
 
 9. From the release checkout, verify the public feed using the previous installation’s feed URL and trusted key.
 
@@ -137,11 +137,11 @@ Build the release on the Mac that holds the keys. A local Terminal or an SSH ses
      --workspace-manifest dist/workspace-manifest.json
    ```
 
-   The verifier downloads the offered ZIP, checks its size and Sparkle signature, and compares the app identifier, version and build inside it with the release checkout. It checks that the public workspace manifest matches the staged file, verifies its signature and downloads each listed program from its tagged release to check size and SHA-256. For an app-only release that has no workspace manifest, omit the option.
+   The verifier downloads the offered Sparkle ZIP, checks its size and Sparkle signature, and compares the app identifier, version and build inside it with the release checkout. It also downloads the matching `.dmg` installer and verifies its Apple notarization staple and Gatekeeper signature. It checks that the public workspace manifest matches the staged file, verifies its signature and downloads each listed program from its tagged release to check size and SHA-256. For an app-only release that has no workspace manifest, omit the option.
 
 Do not change a file after it is signed.
 
-Release packaging builds one app executable for Apple silicon and Intel, verifies both slices, then signs the bundle. The signed workspace programs remain separate downloads for each server architecture.
+Release packaging builds one universal app executable for Apple silicon and Intel, verifies both slices, signs and notarizes the bundle, and publishes both a branded `.dmg` installer (preferred by `swarmhub.org` for human downloads) and a `.zip` archive (used by Sparkle background updates). The signed workspace programs remain separate downloads for each server architecture.
 
 ### Rehearsing without credentials
 
@@ -166,6 +166,7 @@ Omit the candidate ZIP to build from the checkout. The test checks that the olde
 ## For developers
 
 - `scripts/package-release.sh` writes the release ZIP to `dist/` and removes its temporary app. `SWARMHUB_SIGN_IDENTITY=-` signs ad-hoc and asks the Keychain nothing.
+- `scripts/package-dmg.sh path/to/SwarmHub.app path/to/output.dmg` builds the branded Finder-arranged DMG installer (with Retina background rendered by `scripts/render-dmg-background.swift`), signs with `SWARMHUB_SIGN_IDENTITY`, and notarizes/staples when Apple notary credentials are set.
 - Run `scripts/install-app.sh path/to/SwarmHub-release.zip` to install or replace `/Applications/SwarmHub.app`. Quit SwarmHub before running it. The installer verifies the signature and checks that the app launches before discarding its temporary rollback copy.
 - `scripts/generate-appcast.sh v<version> ZIP` writes `dist/appcast.xml`. `SWARMHUB_UPDATE_KEY_FILE` signs with a key file instead of the Keychain.
 - `scripts/release-signature.swift` checks a signature the way the app and the server do.

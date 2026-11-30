@@ -56,10 +56,16 @@ elif [[ "$PUBLISHED" == "$BUILD" || "$(printf '%s\n%s\n' "$PUBLISHED" "$BUILD" |
   die "CFBundleVersion is $BUILD, and build $PUBLISHED is already published. Raise CFBundleVersion."
 fi
 
-# 2. The app: built for release, signed with the Developer ID, notarized and stapled.
+# 2. The app: built for release, signed with the Developer ID, notarized and stapled (ZIP for Sparkle + branded DMG for users).
 ZIP="$(./scripts/package-release.sh | tail -1)"
 APP_TEAM="$(/usr/bin/unzip -p "$ZIP" 'SwarmHub.app/Contents/Resources/SOURCE.txt' | sed -n 's/^signing_team=//p')"
 [[ -n "$APP_TEAM" && "$APP_TEAM" != adhoc && "$APP_TEAM" != "not set" ]] || die "The packaged app has no Developer ID team."
+DMG="${ZIP%.zip}.dmg"
+DMG_UNPACK="$(mktemp -d "$ROOT_DIR/.build/dmg-unpack.XXXXXX")"
+trap 'rm -rf "$DMG_UNPACK"' EXIT
+/usr/bin/ditto -x -k "$ZIP" "$DMG_UNPACK"
+DMG="$("$ROOT_DIR/scripts/package-dmg.sh" "$DMG_UNPACK/SwarmHub.app" "$DMG" | tail -1)"
+rm -rf "$DMG_UNPACK"
 
 # 3. The appcast: the archive's EdDSA signature and the release notes.
 ./scripts/generate-appcast.sh "$TAG" "$ZIP"
@@ -111,7 +117,7 @@ if [[ -s "$MANIFEST" ]]; then
 fi
 
 # 5. What to upload. `latest` must be this release: the app's feed and the servers' feed are its assets.
-ASSETS=("$ZIP" "$ROOT_DIR/dist/appcast.xml")
+ASSETS=("$DMG" "$ZIP" "$ROOT_DIR/dist/appcast.xml")
 [[ ! -s "$MANIFEST" ]] || ASSETS+=("$MANIFEST" "$MANIFEST.sig" "${PROGRAMS[@]}")
 echo
 echo "Ready: $VERSION (build $BUILD), signed by team $APP_TEAM, notarized, appcast and signatures checked."
