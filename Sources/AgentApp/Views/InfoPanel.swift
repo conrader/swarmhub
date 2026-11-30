@@ -129,7 +129,7 @@ struct InfoPanel: View {
                     Text("No specific description in Grok").font(.caption).foregroundStyle(.secondary)
                     Button("Edit description") { store.editingBot = bot }.buttonStyle(.link)
                 } else if !bot.botDescription.isEmpty {
-                    Text(verbatim: bot.botDescription).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(verbatim: bot.botDescription).font(.caption).foregroundStyle(.secondary).lineLimit(3).help(bot.botDescription)
                 }
             }
         }

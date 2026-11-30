@@ -1,0 +1,413 @@
+//! Authenticated private & public GitHub zero-token watcher.
+//!
+//! Uses server-side credentials (env `SWARMHUB_GITHUB_TOKEN` / `GITHUB_TOKEN`, or `gh auth token`)
+//! and HTTP ETag caching (`If-None-Match` -> 304 Not Modified) so green repos burn zero model
+//! tokens and minimal GitHub API quota. Supports:
+//! - `ci_failure` (Check Runs + legacy Commit Statuses on PRs or branches)
+//! - `pr_review_comments` (new changes-requested reviews or review comments on a PR)
+//! - `merge_conflict` (PR `mergeable == false` / `mergeable_state == "dirty"`)
+//! - `labeled_issues` (open issues matching a required label)
+
+use reqwest::header::{AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::process::Command;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct GitHubConfig {
+    /// `owner/repo` (e.g. `"acme/backend"`).
+    pub repo: String,
+    /// `ci_failure` | `pr_review_comments` | `merge_conflict` | `labeled_issues`.
+    #[serde(default = "default_watch")]
+    pub watch: String,
+    /// Optional pull request number (for PR-scoped watches).
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    /// Optional branch/ref (for branch CI checks when `pr_number` is omitted).
+    #[serde(default)]
+    pub git_ref: Option<String>,
+    /// Optional label filter (for `labeled_issues`, e.g. `"bug"` or `"urgent"`).
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+fn default_watch() -> String {
+    "ci_failure".into()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CheckOutcome {
+    /// Nothing actionable (or HTTP 304 Not Modified): zero model tokens spent.
+    Clean { etag: Option<String> },
+    /// Actionable anomaly detected: wakes owning specialist under standing policy.
+    Triggered {
+        dedupe_key: String,
+        severity: &'static str,
+        summary: String,
+        payload: Value,
+        etag: Option<String>,
+    },
+}
+
+pub(crate) fn validate_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.trim().split_once('/') else {
+        return false;
+    };
+    !name.contains('/')
+        && [owner, name].iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 100
+                && *part != "."
+                && *part != ".."
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+pub(crate) fn validate_config(cfg: &GitHubConfig) -> Result<(), String> {
+    if !validate_repo(&cfg.repo) {
+        return Err("GitHub `repo` must be in `owner/repo` form.".into());
+    }
+    if !matches!(
+        cfg.watch.as_str(),
+        "ci_failure" | "pr_review_comments" | "merge_conflict" | "labeled_issues"
+    ) {
+        return Err(
+            "GitHub `watch` must be 'ci_failure', 'pr_review_comments', 'merge_conflict', or 'labeled_issues'."
+                .into(),
+        );
+    }
+    if matches!(cfg.watch.as_str(), "pr_review_comments" | "merge_conflict")
+        && cfg.pr_number.is_none()
+    {
+        return Err(format!("GitHub watch '{}' requires `pr_number`.", cfg.watch));
+    }
+    Ok(())
+}
+
+/// Resolves a GitHub token for private/public API calls from env or local `gh auth token`.
+pub(crate) fn resolve_token() -> Option<String> {
+    for var in ["SWARMHUB_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(token) = std::env::var(var) {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 3072 && !trimmed.chars().any(char::is_control) {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    let output = Command::new("gh").args(["auth", "token"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!token.is_empty() && token.len() <= 3072 && !token.chars().any(char::is_control))
+        .then_some(token)
+}
+
+async fn get_json(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    etag: Option<&str>,
+) -> Result<(Option<Value>, Option<String>), Option<u16>> {
+    let mut req = client
+        .get(url)
+        .header(USER_AGENT, "SwarmHub-Triggers/1.0")
+        .header("Accept", "application/vnd.github+json");
+    if let Some(token) = token {
+        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(etag) = etag {
+        req = req.header(IF_NONE_MATCH, etag);
+    }
+    let response = req.send().await.map_err(|_| None)?;
+    let new_etag = response
+        .headers()
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if response.status().as_u16() == 304 {
+        return Ok((None, new_etag.or_else(|| etag.map(str::to_owned))));
+    }
+    if !response.status().is_success() {
+        return Err(Some(response.status().as_u16()));
+    }
+    let bytes = response.bytes().await.map_err(|_| None)?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(None);
+    }
+    let parsed = serde_json::from_slice(&bytes).map_err(|_| None)?;
+    Ok((Some(parsed), new_etag))
+}
+
+/// Evaluates a GitHub Check Runs JSON response + optional legacy commit status JSON for failures.
+pub(crate) fn detect_ci_failure(
+    repo: &str,
+    sha: &str,
+    check_runs: Option<&Value>,
+    legacy_status: Option<&Value>,
+) -> Option<(String, String, Value)> {
+    if let Some(runs) = check_runs.and_then(|v| v["check_runs"].as_array())
+        && let Some(failed) = runs.iter().find(|r| {
+            r["status"] == "completed"
+                && matches!(
+                    r["conclusion"].as_str(),
+                    Some("failure" | "timed_out" | "action_required" | "startup_failure")
+                )
+        })
+    {
+        let name = failed["name"].as_str().unwrap_or("check");
+        let id = failed["id"].as_u64().unwrap_or(0);
+        let conclusion = failed["conclusion"].as_str().unwrap_or("failure");
+        let url = failed["html_url"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("https://github.com/{repo}/runs/{id}"));
+        let dedupe = format!("ci:{repo}:{sha}:{name}:{id}");
+        let summary = format!("GitHub CI check `{name}` failed ({conclusion}) on {repo}@{:.8}: {url}", sha);
+        return Some((
+            dedupe,
+            summary,
+            json!({"repo": repo, "sha": sha, "check": name, "conclusion": conclusion, "url": url}),
+        ));
+    }
+    if let Some(statuses) = legacy_status.and_then(|v| v["statuses"].as_array())
+        && let Some(failed) = statuses
+            .iter()
+            .find(|s| matches!(s["state"].as_str(), Some("failure" | "error")))
+    {
+        let context = failed["context"].as_str().unwrap_or("status");
+        let state = failed["state"].as_str().unwrap_or("failure");
+        let target_url = failed["target_url"].as_str().unwrap_or("");
+        let dedupe = format!("status:{repo}:{sha}:{context}");
+        let summary = format!(
+            "GitHub commit status `{context}` reported {state} on {repo}@{:.8}{}",
+            sha,
+            if target_url.is_empty() {
+                String::new()
+            } else {
+                format!(": {target_url}")
+            }
+        );
+        return Some((
+            dedupe,
+            summary,
+            json!({"repo": repo, "sha": sha, "context": context, "state": state, "url": target_url}),
+        ));
+    }
+    None
+}
+
+pub(crate) fn detect_merge_conflict(repo: &str, pr_number: u64, pr: &Value) -> Option<(String, String, Value)> {
+    if pr["state"].as_str() != Some("open") {
+        return None;
+    }
+    let mergeable = pr["mergeable"].as_bool();
+    let mergeable_state = pr["mergeable_state"].as_str().unwrap_or("");
+    if mergeable == Some(false) || mergeable_state == "dirty" {
+        let sha = pr.pointer("/head/sha").and_then(Value::as_str).unwrap_or("head");
+        let title = pr["title"].as_str().unwrap_or("");
+        return Some((
+            format!("conflict:{repo}#{pr_number}:{sha}"),
+            format!("PR #{pr_number} on {repo} ({title}) has merge conflicts (state={mergeable_state})."),
+            json!({"repo": repo, "pr_number": pr_number, "sha": sha, "mergeable_state": mergeable_state}),
+        ));
+    }
+    None
+}
+
+pub(crate) fn detect_review_changes(
+    repo: &str,
+    pr_number: u64,
+    reviews: &Value,
+) -> Option<(String, String, Value)> {
+    let list = reviews.as_array()?;
+    let latest = list
+        .iter()
+        .rev()
+        .find(|r| r["state"].as_str() == Some("CHANGES_REQUESTED"))?;
+    let id = latest["id"].as_u64().unwrap_or(0);
+    let author = latest.pointer("/user/login").and_then(Value::as_str).unwrap_or("reviewer");
+    let body = latest["body"].as_str().unwrap_or("").trim();
+    Some((
+        format!("review:{repo}#{pr_number}:{id}"),
+        format!(
+            "PR #{pr_number} on {repo} received CHANGES_REQUESTED from @{author}: {}",
+            body.chars().take(240).collect::<String>()
+        ),
+        json!({"repo": repo, "pr_number": pr_number, "review_id": id, "author": author, "body": body}),
+    ))
+}
+
+pub(crate) fn detect_labeled_issue(repo: &str, label: &str, issues: &Value) -> Option<(String, String, Value)> {
+    let list = issues.as_array()?;
+    let issue = list.iter().find(|item| item.get("pull_request").is_none())?;
+    let number = issue["number"].as_u64()?;
+    let title = issue["title"].as_str().unwrap_or("");
+    let url = issue["html_url"].as_str().unwrap_or("");
+    Some((
+        format!("issue:{repo}#{number}:{label}"),
+        format!("Open GitHub issue #{number} labeled `{label}` on {repo}: {title} ({url})"),
+        json!({"repo": repo, "issue_number": number, "label": label, "title": title, "url": url}),
+    ))
+}
+
+/// Polls GitHub once with ETag caching and zero LLM calls.
+pub(crate) async fn poll(
+    client: &reqwest::Client,
+    cfg: &GitHubConfig,
+    etag: Option<&str>,
+) -> CheckOutcome {
+    let token = resolve_token();
+    let api = format!("https://api.github.com/repos/{}", cfg.repo);
+    match cfg.watch.as_str() {
+        "labeled_issues" => {
+            let label = cfg.label.as_deref().unwrap_or("bug");
+            let url = format!("{api}/issues?state=open&labels={label}&per_page=10&sort=updated&direction=desc");
+            match get_json(client, &url, token.as_deref(), etag).await {
+                Ok((None, new_etag)) => CheckOutcome::Clean { etag: new_etag },
+                Ok((Some(issues), new_etag)) => match detect_labeled_issue(&cfg.repo, label, &issues) {
+                    Some((dedupe_key, summary, payload)) => CheckOutcome::Triggered {
+                        dedupe_key,
+                        severity: "normal",
+                        summary,
+                        payload,
+                        etag: new_etag,
+                    },
+                    None => CheckOutcome::Clean { etag: new_etag },
+                },
+                Err(_) => CheckOutcome::Clean { etag: etag.map(str::to_owned) },
+            }
+        }
+        "merge_conflict" => {
+            let Some(pr_num) = cfg.pr_number else {
+                return CheckOutcome::Clean { etag: None };
+            };
+            let url = format!("{api}/pulls/{pr_num}");
+            match get_json(client, &url, token.as_deref(), etag).await {
+                Ok((None, new_etag)) => CheckOutcome::Clean { etag: new_etag },
+                Ok((Some(pr), new_etag)) => match detect_merge_conflict(&cfg.repo, pr_num, &pr) {
+                    Some((dedupe_key, summary, payload)) => CheckOutcome::Triggered {
+                        dedupe_key,
+                        severity: "normal",
+                        summary,
+                        payload,
+                        etag: new_etag,
+                    },
+                    None => CheckOutcome::Clean { etag: new_etag },
+                },
+                Err(_) => CheckOutcome::Clean { etag: etag.map(str::to_owned) },
+            }
+        }
+        "pr_review_comments" => {
+            let Some(pr_num) = cfg.pr_number else {
+                return CheckOutcome::Clean { etag: None };
+            };
+            let url = format!("{api}/pulls/{pr_num}/reviews?per_page=20");
+            match get_json(client, &url, token.as_deref(), etag).await {
+                Ok((None, new_etag)) => CheckOutcome::Clean { etag: new_etag },
+                Ok((Some(reviews), new_etag)) => match detect_review_changes(&cfg.repo, pr_num, &reviews) {
+                    Some((dedupe_key, summary, payload)) => CheckOutcome::Triggered {
+                        dedupe_key,
+                        severity: "normal",
+                        summary,
+                        payload,
+                        etag: new_etag,
+                    },
+                    None => CheckOutcome::Clean { etag: new_etag },
+                },
+                Err(_) => CheckOutcome::Clean { etag: etag.map(str::to_owned) },
+            }
+        }
+        _ => {
+            // `ci_failure` for either a PR head SHA or configured branch/ref.
+            let (sha, new_etag) = if let Some(pr_num) = cfg.pr_number {
+                let url = format!("{api}/pulls/{pr_num}");
+                match get_json(client, &url, token.as_deref(), None).await {
+                    Ok((Some(pr), etag_out)) if pr["state"].as_str() == Some("open") => {
+                        let Some(sha) = pr.pointer("/head/sha").and_then(Value::as_str) else {
+                            return CheckOutcome::Clean { etag: etag_out };
+                        };
+                        (sha.to_owned(), etag_out)
+                    }
+                    _ => return CheckOutcome::Clean { etag: etag.map(str::to_owned) },
+                }
+            } else {
+                (
+                    cfg.git_ref.clone().unwrap_or_else(|| "main".into()),
+                    etag.map(str::to_owned),
+                )
+            };
+            let runs_url = format!("{api}/commits/{sha}/check-runs?filter=latest&per_page=50");
+            let status_url = format!("{api}/commits/{sha}/status");
+            let runs = get_json(client, &runs_url, token.as_deref(), etag).await;
+            let (runs_val, runs_etag) = match runs {
+                Ok((None, e)) => return CheckOutcome::Clean { etag: e },
+                Ok((val, e)) => (val, e.or(new_etag)),
+                Err(_) => (None, new_etag),
+            };
+            let legacy = get_json(client, &status_url, token.as_deref(), None)
+                .await
+                .ok()
+                .and_then(|(v, _)| v);
+            match detect_ci_failure(&cfg.repo, &sha, runs_val.as_ref(), legacy.as_ref()) {
+                Some((dedupe_key, summary, payload)) => CheckOutcome::Triggered {
+                    dedupe_key,
+                    severity: "normal",
+                    summary,
+                    payload,
+                    etag: runs_etag,
+                },
+                None => CheckOutcome::Clean { etag: runs_etag },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_check_run_and_legacy_commit_status_failures_and_pr_events() {
+        let checks = json!({
+            "check_runs": [
+                {"id": 1, "name": "lint", "status": "completed", "conclusion": "success"},
+                {"id": 99, "name": "unit-tests", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/acme/api/runs/99"}
+            ]
+        });
+        let (key, summary, _) =
+            detect_ci_failure("acme/api", "0123456789abcdef0123456789abcdef01234567", Some(&checks), None)
+                .unwrap();
+        assert!(key.contains("unit-tests"));
+        assert!(summary.contains("unit-tests") && summary.contains("runs/99"));
+
+        let legacy = json!({
+            "statuses": [
+                {"context": "ci/jenkins", "state": "failure", "target_url": "https://ci.local/42"}
+            ]
+        });
+        let (lkey, lsum, _) =
+            detect_ci_failure("acme/api", "0123456789abcdef0123456789abcdef01234567", None, Some(&legacy))
+                .unwrap();
+        assert!(lkey.contains("ci/jenkins"));
+        assert!(lsum.contains("ci/jenkins"));
+
+        let pr = json!({"state": "open", "title": "Fix cache", "mergeable": false, "mergeable_state": "dirty", "head": {"sha": "abc123"}});
+        let (ckey, csum, _) = detect_merge_conflict("acme/api", 17, &pr).unwrap();
+        assert!(ckey.contains("17") && csum.contains("merge conflicts"));
+
+        let reviews = json!([
+            {"id": 501, "state": "CHANGES_REQUESTED", "user": {"login": "alice"}, "body": "Add timeout test"}
+        ]);
+        let (rkey, rsum, _) = detect_review_changes("acme/api", 17, &reviews).unwrap();
+        assert!(rkey.contains("501") && rsum.contains("@alice"));
+
+        let issues = json!([
+            {"number": 88, "title": "Disk spike", "html_url": "https://github.com/acme/api/issues/88"}
+        ]);
+        let (ikey, isum, _) = detect_labeled_issue("acme/api", "urgent", &issues).unwrap();
+        assert!(ikey.contains("88") && isum.contains("Disk spike"));
+    }
+}

@@ -166,17 +166,30 @@ extension AppStore {
         sendQueuedNextMessage()
     }
 
+    func isApprovingGoal(_ id: UUID?) -> Bool {
+        guard let id else { return false }
+        return turns.approvingGoals.contains(id)
+    }
+
     func approveGoal(in bot: Bot) {
-        guard let id = bot.goal?.id, bot.goal?.serverGoal != nil else { return }
+        guard let id = bot.goal?.id, bot.goal?.serverGoal != nil,
+              turns.approvingGoals.insert(id).inserted else { return }
+        objectWillChange.send()
         let server = herdrServer(for: bot), botID = bot.id
         Task {
+            defer {
+                turns.approvingGoals.remove(id)
+                objectWillChange.send()
+            }
             do {
                 let client = try herdrClient(for: server)
                 guard let answer = try await client.approveGoal(for: botID), bot.goal?.id == id else { return }
                 bot.goal?.apply(answer)
-                objectWillChange.send()
                 save()
-            } catch { return }
+            } catch {
+                guard bot.goal?.id == id else { return }
+                bot.goal?.detail = "Could not approve plan: \(error.localizedDescription)"
+            }
         }
     }
 

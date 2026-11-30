@@ -75,6 +75,7 @@ mod task_files;
 mod terminal;
 mod tool_activity;
 mod transcripts;
+mod triggers;
 mod update;
 mod vault;
 mod warm;
@@ -287,6 +288,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(ci_push::deliver(workspace.history.clone()));
     tokio::spawn(alerts::deliver(workspace.history.clone()));
     bots::start_serving(workspace.clone());
+    triggers::start_serving(workspace.clone());
     warm::start_sweeping(workspace.clone());
     service::keep_core_running();
     workspace.history.watch_changes();
@@ -361,6 +363,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(group_handoffs::routes())
         .merge(helpers::routes())
         .merge(bots::routes())
+        .merge(triggers::routes())
         .merge(person_profile::routes())
         .merge(jobs::routes())
         .merge(machines::routes())
@@ -475,6 +478,7 @@ fn workspace_router(workspace: Workspace) -> Router {
 
 async fn local_browser(State(state): State<Workspace>, request: Request, next: Next) -> Response {
     let local_hook = (request.uri().path().starts_with("/hooks/routines/")
+        || request.uri().path().starts_with("/hooks/triggers/")
         || request.uri().path() == "/hooks/slack")
         && !request.headers().contains_key(header::ORIGIN);
     let api = request.uri().path().starts_with("/api/");

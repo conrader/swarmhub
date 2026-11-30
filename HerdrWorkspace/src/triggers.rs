@@ -1,0 +1,1012 @@
+//! Unified Zero-Token Trigger Engine & Standing Autonomous Remediation.
+//!
+//! Runs lightweight server-side watchers (authenticated private/public GitHub, local server &
+//! service health probes, routine finding escalations, and authenticated external webhooks)
+//! with zero model calls while healthy. On a deduplicated anomaly, wakes the owning specialist
+//! bot under its standing remediation scope (`investigate_only`, `draft_pr_or_brief`, or
+//! `auto_remediate_with_review`), enforces cooldowns, daily action caps, and a hard circuit
+//! breaker (auto-pauses after consecutive failed remediations and escalates urgently).
+
+pub(crate) mod github;
+pub(crate) mod health;
+pub(crate) mod webhooks;
+
+use crate::{
+    Workspace,
+    bots::{
+        self, Ctx, notes, plans,
+        rules::{About, Post, entry, post},
+    },
+    history::now,
+};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post as post_route},
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const POLL_TICK: Duration = Duration::from_secs(10);
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Trigger {
+    pub id: i64,
+    pub name: String,
+    pub owner_bot: String,
+    pub owner_name: String,
+    pub source_kind: String,
+    pub config: Value,
+    pub remediation_scope: String,
+    pub enabled: bool,
+    pub poll_interval_secs: i64,
+    pub cooldown_secs: i64,
+    pub max_consecutive_failures: i64,
+    pub daily_action_cap: i64,
+    pub consecutive_failures: i64,
+    pub circuit_open: bool,
+    pub circuit_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_fired_ms: Option<i64>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    #[serde(skip)]
+    pub etag: Option<String>,
+    #[serde(skip)]
+    pub webhook_secret_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct TriggerEvent {
+    pub id: i64,
+    pub trigger_id: i64,
+    pub dedupe_key: String,
+    pub severity: String,
+    pub summary: String,
+    pub payload: Value,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<i64>,
+    pub outcome_summary: String,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CreateTrigger {
+    pub name: String,
+    pub owner_bot: String,
+    pub source_kind: String,
+    pub config_json: String,
+    #[serde(default)]
+    pub remediation_scope: Option<String>,
+    #[serde(default)]
+    pub poll_interval_secs: Option<i64>,
+    #[serde(default)]
+    pub cooldown_secs: Option<i64>,
+    #[serde(default)]
+    pub max_consecutive_failures: Option<i64>,
+    #[serde(default)]
+    pub daily_action_cap: Option<i64>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+}
+
+const TRIGGER_COLS: &str = "id,name,owner_bot,source_kind,config_json,remediation_scope,enabled,poll_interval_secs,cooldown_secs,max_consecutive_failures,daily_action_cap,consecutive_failures,circuit_open,circuit_reason,etag,last_checked_ms,last_fired_ms,webhook_secret_hash,created_ms,updated_ms";
+
+fn read_trigger(db: &Connection, row: &Row<'_>) -> rusqlite::Result<Trigger> {
+    let owner_bot: String = row.get(2)?;
+    let config_raw: String = row.get(4)?;
+    let enabled: i64 = row.get(6)?;
+    let circuit_open: i64 = row.get(12)?;
+    Ok(Trigger {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        owner_name: bots::name_of(db, &owner_bot),
+        owner_bot,
+        source_kind: row.get(3)?,
+        config: serde_json::from_str(&config_raw).unwrap_or_else(|_| json!({})),
+        remediation_scope: row.get(5)?,
+        enabled: enabled != 0,
+        poll_interval_secs: row.get(7)?,
+        cooldown_secs: row.get(8)?,
+        max_consecutive_failures: row.get(9)?,
+        daily_action_cap: row.get(10)?,
+        consecutive_failures: row.get(11)?,
+        circuit_open: circuit_open != 0,
+        circuit_reason: row.get(13)?,
+        etag: row.get(14)?,
+        last_checked_ms: row.get(15)?,
+        last_fired_ms: row.get(16)?,
+        webhook_secret_hash: row.get(17)?,
+        created_ms: row.get(18)?,
+        updated_ms: row.get(19)?,
+    })
+}
+
+fn read_event(row: &Row<'_>) -> rusqlite::Result<TriggerEvent> {
+    let payload_raw: String = row.get(5)?;
+    Ok(TriggerEvent {
+        id: row.get(0)?,
+        trigger_id: row.get(1)?,
+        dedupe_key: row.get(2)?,
+        severity: row.get(3)?,
+        summary: row.get(4)?,
+        payload: serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({})),
+        state: row.get(6)?,
+        goal_id: row.get(7)?,
+        outcome_summary: row.get(8)?,
+        created_ms: row.get(9)?,
+        updated_ms: row.get(10)?,
+    })
+}
+
+fn resolve_owner_bot(db: &Connection, reference: &str) -> rusqlite::Result<Option<bots::Bot>> {
+    let trimmed = reference.trim();
+    let all = bots::all(db)?;
+    Ok(all
+        .into_iter()
+        .find(|b| b.id.eq_ignore_ascii_case(trimmed) || b.name.eq_ignore_ascii_case(trimmed)))
+}
+
+fn generate_secret() -> String {
+    let mut bytes = [0u8; 24];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn list(db: &Connection) -> rusqlite::Result<Vec<Trigger>> {
+    let mut stmt = db.prepare_cached(&format!("SELECT {TRIGGER_COLS} FROM triggers ORDER BY id"))?;
+    let rows = stmt.query_map([], |row| read_trigger(db, row))?;
+    rows.collect()
+}
+
+pub(crate) fn one(db: &Connection, id: i64) -> rusqlite::Result<Option<Trigger>> {
+    db.query_row(
+        &format!("SELECT {TRIGGER_COLS} FROM triggers WHERE id=?1"),
+        [id],
+        |row| read_trigger(db, row),
+    )
+    .optional()
+}
+
+pub(crate) fn events(db: &Connection, trigger_id: i64, limit: usize) -> rusqlite::Result<Vec<TriggerEvent>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT id,trigger_id,dedupe_key,severity,summary,payload_json,state,goal_id,outcome_summary,created_ms,updated_ms
+         FROM trigger_events WHERE trigger_id=?1 ORDER BY id DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![trigger_id, limit as i64], read_event)?;
+    rows.collect()
+}
+
+/// Registers a new zero-token trigger in SQLite, validating source config & policy guardrails.
+/// Returns `(Trigger, Option<plaintext_webhook_secret>)`.
+pub(crate) fn create(
+    db: &Connection,
+    req: &CreateTrigger,
+    at_ms: i64,
+) -> rusqlite::Result<Result<(Trigger, Option<String>), String>> {
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Ok(Err("Trigger name must be 1 to 120 plain characters.".into()));
+    }
+    let Some(owner) = resolve_owner_bot(db, &req.owner_bot)? else {
+        return Ok(Err(format!("No registered bot named {:?}.", req.owner_bot)));
+    };
+    let kind = req.source_kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "github" | "health_probe" | "routine_escalation" | "webhook") {
+        return Ok(Err(
+            "source_kind must be 'github', 'health_probe', 'routine_escalation', or 'webhook'."
+                .into(),
+        ));
+    }
+    let scope = req
+        .remediation_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("investigate_only")
+        .to_ascii_lowercase();
+    if !matches!(
+        scope.as_str(),
+        "investigate_only" | "draft_pr_or_brief" | "auto_remediate_with_review"
+    ) {
+        return Ok(Err(
+            "remediation_scope must be 'investigate_only', 'draft_pr_or_brief', or 'auto_remediate_with_review'."
+                .into(),
+        ));
+    }
+    let config_val: Value = match serde_json::from_str::<Value>(&req.config_json) {
+        Ok(v) if v.is_object() => v,
+        _ => return Ok(Err("config_json must be a valid JSON object.".into())),
+    };
+    match kind.as_str() {
+        "github" => {
+            let parsed: github::GitHubConfig = match serde_json::from_value(config_val.clone()) {
+                Ok(c) => c,
+                Err(_) => return Ok(Err("Invalid GitHub trigger config (expected {repo, watch, ...}).".into())),
+            };
+            if let Err(why) = github::validate_config(&parsed) {
+                return Ok(Err(why));
+            }
+        }
+        "health_probe" => {
+            let parsed: health::HealthProbeConfig = match serde_json::from_value(config_val.clone()) {
+                Ok(c) => c,
+                Err(_) => return Ok(Err("Invalid health_probe config (expected {probe: 'systemd'|'http'|'disk'|'memory'|'log_spike', ...}).".into())),
+            };
+            if let Err(why) = health::validate_config(&parsed) {
+                return Ok(Err(why));
+            }
+        }
+        _ => {}
+    }
+    let poll_interval = req.poll_interval_secs.unwrap_or(60).clamp(10, 86_400);
+    let cooldown = req.cooldown_secs.unwrap_or(300).clamp(0, 86_400);
+    let max_failures = req.max_consecutive_failures.unwrap_or(2).clamp(1, 10);
+    let daily_cap = req.daily_action_cap.unwrap_or(20).clamp(1, 500);
+    let (plain_secret, stored_secret) = if kind == "webhook" {
+        let secret = req
+            .webhook_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() >= 12)
+            .map(str::to_owned)
+            .unwrap_or_else(generate_secret);
+        // Stored locally for HMAC verification (never returned in GET /api/triggers).
+        (Some(secret.clone()), Some(secret))
+    } else {
+        (None, None)
+    };
+    let id: i64 = db.query_row(
+        "INSERT INTO triggers
+         (name,owner_bot,source_kind,config_json,remediation_scope,enabled,poll_interval_secs,cooldown_secs,max_consecutive_failures,daily_action_cap,next_check_ms,webhook_secret_hash,created_ms,updated_ms)
+         VALUES (?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10,?11,?10,?10) RETURNING id",
+        params![
+            name,
+            owner.id,
+            kind,
+            serde_json::to_string(&config_val).unwrap_or_else(|_| "{}".into()),
+            scope,
+            poll_interval,
+            cooldown,
+            max_failures,
+            daily_cap,
+            at_ms,
+            stored_secret,
+        ],
+        |row| row.get(0),
+    )?;
+    let created = one(db, id)?.expect("trigger was just created");
+    Ok(Ok((created, plain_secret)))
+}
+
+pub(crate) fn list_text(db: &Connection) -> rusqlite::Result<String> {
+    let items = list(db)?;
+    if items.is_empty() {
+        return Ok("No server triggers are registered.".into());
+    }
+    let mut lines = vec![format!("Server triggers ({}):", items.len())];
+    for t in items {
+        let status = if t.circuit_open {
+            format!("CIRCUIT_OPEN ({})", t.circuit_reason)
+        } else if !t.enabled {
+            "paused".into()
+        } else {
+            "active".into()
+        };
+        lines.push(format!(
+            "  #{} [{}] {} · owner={} · source={} · scope={} · failures={}/{}",
+            t.id,
+            status,
+            t.name,
+            t.owner_name,
+            t.source_kind,
+            t.remediation_scope,
+            t.consecutive_failures,
+            t.max_consecutive_failures
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Evaluates deduplication, cooldown, daily cap, and circuit breaker, then wakes the owning
+/// specialist bot under its standing remediation policy. Returns `(event_id, dispatched)`.
+pub(crate) fn fire_event(
+    ctx: &Ctx<'_>,
+    trigger_id: i64,
+    dedupe_key: &str,
+    severity: &str,
+    summary: &str,
+    payload: &Value,
+) -> rusqlite::Result<Option<(i64, bool)>> {
+    let Some(trigger) = one(ctx.db, trigger_id)? else {
+        return Ok(None);
+    };
+    if !trigger.enabled || trigger.circuit_open {
+        return Ok(None);
+    }
+    let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
+    let severity = match severity {
+        "clean" | "normal" | "urgent" => severity,
+        _ => "normal",
+    };
+
+    // Deduplication within cooldown window (zero tokens on flapping alerts!).
+    let cooldown_since = ctx.now - trigger.cooldown_secs * 1_000;
+    let duplicate: bool = ctx.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trigger_events
+         WHERE trigger_id=?1 AND dedupe_key=?2 AND state!='suppressed' AND created_ms>=?3)",
+        params![trigger.id, dedupe_key, cooldown_since],
+        |row| row.get(0),
+    )?;
+    if duplicate {
+        let id: i64 = ctx.db.query_row(
+            "INSERT INTO trigger_events (trigger_id,dedupe_key,severity,summary,payload_json,state,outcome_summary,created_ms,updated_ms)
+             VALUES (?1,?2,?3,?4,?5,'suppressed','Suppressed by cooldown deduplication.',?6,?6) RETURNING id",
+            params![trigger.id, dedupe_key, severity, summary, payload_str, ctx.now],
+            |row| row.get(0),
+        )?;
+        return Ok(Some((id, false)));
+    }
+
+    // Per-trigger daily action cap.
+    let fired_today: i64 = ctx.db.query_row(
+        "SELECT count(*) FROM trigger_events
+         WHERE trigger_id=?1 AND state!='suppressed' AND created_ms>=?2",
+        params![trigger.id, ctx.now - DAY_MS],
+        |row| row.get(0),
+    )?;
+    if fired_today >= trigger.daily_action_cap {
+        let id: i64 = ctx.db.query_row(
+            "INSERT INTO trigger_events (trigger_id,dedupe_key,severity,summary,payload_json,state,outcome_summary,created_ms,updated_ms)
+             VALUES (?1,?2,?3,?4,?5,'suppressed','Daily action cap reached.',?6,?6) RETURNING id",
+            params![trigger.id, dedupe_key, severity, summary, payload_str, ctx.now],
+            |row| row.get(0),
+        )?;
+        return Ok(Some((id, false)));
+    }
+
+    let event_id: i64 = ctx.db.query_row(
+        "INSERT INTO trigger_events (trigger_id,dedupe_key,severity,summary,payload_json,state,created_ms,updated_ms)
+         VALUES (?1,?2,?3,?4,?5,'dispatched',?6,?6) RETURNING id",
+        params![trigger.id, dedupe_key, severity, summary, payload_str, ctx.now],
+        |row| row.get(0),
+    )?;
+    ctx.db.execute(
+        "UPDATE triggers SET last_fired_ms=?2,updated_ms=?2 WHERE id=?1",
+        params![trigger.id, ctx.now],
+    )?;
+
+    let scope_instructions = match trigger.remediation_scope.as_str() {
+        "investigate_only" => "Standing scope: INVESTIGATE ONLY (read-only diagnosis). Identify root cause and report a crisp brief; do not mutate state or restart services.",
+        "draft_pr_or_brief" => "Standing scope: DRAFT PR OR BRIEF. Diagnose, verify locally with tests/checks, and prepare a draft PR or 1-click remediation proposal without deploying/merging.",
+        "auto_remediate_with_review" => "Standing scope: AUTO-REMEDIATE WITH REVIEW. Diagnose, apply fix/operational remediation, verify with real checks (exit 0), route mutating changes through cross-provider review (`goal_delegate` with `mutating: true` or distinct-provider review), confirm post-action recovery, and report.",
+        _ => "Standing scope: investigate only.",
+    };
+    let wake_text = format!(
+        "[Server Trigger #{} \"{}\" · Event #{event_id} ({severity}), from SwarmHub]\n\
+         Summary: {summary}\n\
+         Payload: {}\n\
+         {scope_instructions}\n\
+         (Zero tokens were spent until this event fired. You may pull in peer specialists directly or spawn helpers on demand via `helper_start`. \
+         When finished, call MCP `trigger_outcome` with `event_id: {event_id}`, `status` (`remediated`, `failed`, or `escalated`), and a concise `summary`.)",
+        trigger.id,
+        trigger.name,
+        plans::one_line(&payload_str, 1200),
+    );
+    post(
+        ctx,
+        Post {
+            bot: &trigger.owner_bot,
+            text: &wake_text,
+            cause: "note",
+            ..Post::default()
+        },
+    )?;
+    Ok(Some((event_id, true)))
+}
+
+/// Specialist reports the verified outcome of a trigger event.
+/// - `remediated`: resets consecutive failures to 0 and records quiet/digest completion (`notify = 0`).
+/// - `failed`: increments consecutive failures; trips the hard circuit breaker at `max_consecutive_failures`
+///   and sends an **Urgent Escalation** alert (`notify = 1`).
+/// - `escalated`: keeps trigger evidence and raises an urgent human-decision notice (`notify = 1`).
+pub(crate) fn record_outcome(
+    ctx: &Ctx<'_>,
+    caller: &bots::Bot,
+    event_id: i64,
+    status: &str,
+    summary: &str,
+) -> rusqlite::Result<Result<String, String>> {
+    let Some(event) = ctx
+        .db
+        .query_row(
+            "SELECT id,trigger_id,dedupe_key,severity,summary,payload_json,state,goal_id,outcome_summary,created_ms,updated_ms
+             FROM trigger_events WHERE id=?1",
+            [event_id],
+            read_event,
+        )
+        .optional()?
+    else {
+        return Ok(Err(format!("No trigger event #{event_id} exists.")));
+    };
+    let Some(trigger) = one(ctx.db, event.trigger_id)? else {
+        return Ok(Err("The trigger for this event no longer exists.".into()));
+    };
+    if trigger.owner_bot != caller.id && !caller.main {
+        return Ok(Err(format!(
+            "Only the trigger owner ({}) or main bot may close trigger event #{event_id}.",
+            trigger.owner_name
+        )));
+    }
+    let status = status.trim().to_ascii_lowercase();
+    if !matches!(status.as_str(), "remediated" | "failed" | "escalated") {
+        return Ok(Err("status must be 'remediated', 'failed', or 'escalated'.".into()));
+    }
+    let summary = summary.trim();
+    if summary.is_empty() || summary.chars().count() > 3_000 {
+        return Ok(Err("Provide a non-empty outcome summary (up to 3000 characters).".into()));
+    }
+    ctx.db.execute(
+        "UPDATE trigger_events SET state=?2,outcome_summary=?3,updated_ms=?4 WHERE id=?1",
+        params![event_id, status, summary, ctx.now],
+    )?;
+
+    match status.as_str() {
+        "remediated" => {
+            ctx.db.execute(
+                "UPDATE triggers SET consecutive_failures=0,updated_ms=?2 WHERE id=?1",
+                params![trigger.id, ctx.now],
+            )?;
+            // Completed autonomous work rolls into Digest (notify = 0, no alert spam).
+            entry(
+                ctx,
+                &trigger.owner_bot,
+                "notice",
+                &format!(
+                    "Autonomous remediation succeeded for trigger \"{}\" (event #{event_id}): {}",
+                    trigger.name,
+                    plans::one_line(summary, 300)
+                ),
+                About {
+                    code: Some("trigger_remediated"),
+                    ..About::default()
+                },
+                false,
+                false,
+            )?;
+            Ok(Ok(format!(
+                "Recorded verified remediation for trigger event #{event_id} (logged for Digest; failure counter reset)."
+            )))
+        }
+        "failed" => {
+            let failures = trigger.consecutive_failures + 1;
+            let tripped = failures >= trigger.max_consecutive_failures;
+            let reason = if tripped {
+                format!(
+                    "Tripped after {failures} consecutive failed remediations. Last failure: {}",
+                    plans::one_line(summary, 240)
+                )
+            } else {
+                String::new()
+            };
+            ctx.db.execute(
+                "UPDATE triggers SET consecutive_failures=?2,circuit_open=?3,circuit_reason=?4,updated_ms=?5 WHERE id=?1",
+                params![trigger.id, failures, i64::from(tripped), reason, ctx.now],
+            )?;
+            if tripped {
+                entry(
+                    ctx,
+                    &trigger.owner_bot,
+                    "notice",
+                    &format!(
+                        "URGENT · Circuit breaker tripped for trigger \"{}\" after {failures} failed remediations: {}",
+                        trigger.name,
+                        plans::one_line(summary, 260)
+                    ),
+                    About {
+                        code: Some("trigger_circuit_open"),
+                        ..About::default()
+                    },
+                    true,
+                    true,
+                )?;
+                plans::flag(
+                    ctx,
+                    "trigger_circuit",
+                    &format!("trigger_circuit:{}:{event_id}", trigger.id),
+                    &format!(
+                        "Circuit breaker tripped on trigger \"{}\" (owner: {}) after {failures} consecutive failures. Automatic retries are paused. Last evidence: {}",
+                        trigger.name,
+                        notes::line(&trigger.owner_name),
+                        plans::one_line(summary, 240),
+                    ),
+                )?;
+                return Ok(Ok(format!(
+                    "Recorded failure for event #{event_id}. Circuit breaker TRIPPED ({failures}/{}); trigger paused and urgent escalation sent.",
+                    trigger.max_consecutive_failures
+                )));
+            }
+            Ok(Ok(format!(
+                "Recorded failure {failures}/{} for trigger \"{}\" (event #{event_id}).",
+                trigger.max_consecutive_failures, trigger.name
+            )))
+        }
+        "escalated" => {
+            entry(
+                ctx,
+                &trigger.owner_bot,
+                "notice",
+                &format!(
+                    "Trigger \"{}\" (event #{event_id}) needs your decision: {}",
+                    trigger.name,
+                    plans::one_line(summary, 300)
+                ),
+                About {
+                    code: Some("trigger_escalated"),
+                    ..About::default()
+                },
+                true,
+                true,
+            )?;
+            Ok(Ok(format!(
+                "Escalated trigger event #{event_id} to the person with urgent alert."
+            )))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Resets a tripped circuit breaker and re-enables the trigger.
+pub(crate) fn reset_circuit(db: &Connection, id: i64, at_ms: i64) -> rusqlite::Result<Option<Trigger>> {
+    let changed = db.execute(
+        "UPDATE triggers SET circuit_open=0,consecutive_failures=0,circuit_reason='',enabled=1,next_check_ms=?2,updated_ms=?2 WHERE id=?1",
+        params![id, at_ms],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    one(db, id)
+}
+
+/// Called from `routines::publish_result` when a routine reports a real non-quiet finding or failure.
+pub(crate) fn on_routine_finding(
+    db: &Connection,
+    routine_name: &str,
+    failed: bool,
+    finding_text: &str,
+    at_ms: i64,
+) -> rusqlite::Result<usize> {
+    let candidates: Vec<Trigger> = list(db)?
+        .into_iter()
+        .filter(|t| t.enabled && !t.circuit_open && t.source_kind == "routine_escalation")
+        .filter(|t| {
+            let pattern = t.config["routine_name"].as_str().unwrap_or("*").trim();
+            pattern == "*" || pattern.eq_ignore_ascii_case(routine_name)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let set = bots::Settings::load(db)?;
+    let cmd = bots::command();
+    let ctx = Ctx {
+        db,
+        now: at_ms,
+        zone: set.zone(),
+        set: &set,
+        cmd: &cmd,
+    };
+    let digest = webhooks::secret_digest(finding_text);
+    let dedupe = format!("routine:{routine_name}:{}", &digest[..12]);
+    let severity = if failed { "urgent" } else { "normal" };
+    let summary = format!(
+        "Routine \"{routine_name}\" {}: {}",
+        if failed { "failed" } else { "reported a finding" },
+        plans::one_line(finding_text, 240)
+    );
+    let payload = json!({"routine": routine_name, "failed": failed, "finding": plans::one_line(finding_text, 1000)});
+    let mut fired = 0;
+    for trigger in candidates {
+        if let Some((_, true)) = fire_event(&ctx, trigger.id, &dedupe, severity, &summary, &payload)? {
+            fired += 1;
+        }
+    }
+    Ok(fired)
+}
+
+/// Starts the background zero-token polling daemon for `github` and `health_probe` triggers.
+pub(crate) fn start_serving(w: Workspace) {
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_default();
+        let mut tick = tokio::time::interval(POLL_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            poll_due_once(&w, &client).await;
+        }
+    });
+}
+
+async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
+    let at = now();
+    let due: Vec<Trigger> = {
+        let Ok(db) = w.history.db() else {
+            return;
+        };
+        let mut stmt = match db.prepare_cached(&format!(
+            "SELECT {TRIGGER_COLS} FROM triggers
+             WHERE enabled=1 AND circuit_open=0 AND source_kind IN ('github','health_probe') AND next_check_ms<=?1
+             ORDER BY next_check_ms,id LIMIT 16"
+        )) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let rows = stmt
+            .query_map([at], |row| read_trigger(&db, row))
+            .ok()
+            .map(|r| r.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        rows
+    };
+    let mut woke = false;
+    for trigger in due {
+        let next_ms = now() + trigger.poll_interval_secs * 1_000;
+        match trigger.source_kind.as_str() {
+            "github" => {
+                let Ok(cfg) = serde_json::from_value::<github::GitHubConfig>(trigger.config.clone()) else {
+                    continue;
+                };
+                let outcome = github::poll(client, &cfg, trigger.etag.as_deref()).await;
+                let _ = bots::write(&w.history, |ctx| {
+                    match &outcome {
+                        github::CheckOutcome::Clean { etag } => {
+                            ctx.db.execute(
+                                "UPDATE triggers SET etag=?2,last_checked_ms=?3,next_check_ms=?4 WHERE id=?1",
+                                params![trigger.id, etag, ctx.now, next_ms],
+                            )?;
+                        }
+                        github::CheckOutcome::Triggered {
+                            dedupe_key,
+                            severity,
+                            summary,
+                            payload,
+                            etag,
+                        } => {
+                            ctx.db.execute(
+                                "UPDATE triggers SET etag=?2,last_checked_ms=?3,next_check_ms=?4 WHERE id=?1",
+                                params![trigger.id, etag, ctx.now, next_ms],
+                            )?;
+                            if let Some((_, true)) =
+                                fire_event(ctx, trigger.id, dedupe_key, severity, summary, payload)?
+                            {
+                                woke = true;
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            "health_probe" => {
+                let Ok(cfg) = serde_json::from_value::<health::HealthProbeConfig>(trigger.config.clone()) else {
+                    continue;
+                };
+                let result = health::run_probe(client, &cfg).await;
+                let _ = bots::write(&w.history, |ctx| {
+                    ctx.db.execute(
+                        "UPDATE triggers SET last_checked_ms=?2,next_check_ms=?3 WHERE id=?1",
+                        params![trigger.id, ctx.now, next_ms],
+                    )?;
+                    if let health::ProbeResult::Unhealthy {
+                        dedupe_key,
+                        severity,
+                        summary,
+                        payload,
+                    } = &result
+                        && let Some((_, true)) =
+                            fire_event(ctx, trigger.id, dedupe_key, severity, summary, payload)?
+                    {
+                        woke = true;
+                    }
+                    Ok(())
+                });
+            }
+            _ => {}
+        }
+    }
+    if woke {
+        bots::desk::kick();
+    }
+}
+
+pub(crate) fn routes() -> Router<Workspace> {
+    Router::new()
+        .route("/api/triggers", get(api_list).post(api_create))
+        .route("/api/triggers/{id}/enabled", post_route(api_enabled))
+        .route("/api/triggers/{id}/reset", post_route(api_reset))
+        .route("/api/triggers/{id}/delete", post_route(api_delete))
+        .route("/api/triggers/{id}/events", get(api_events))
+        .route("/hooks/triggers/{id}", post_route(webhook_ingress))
+}
+
+async fn api_list(State(w): State<Workspace>) -> Response {
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match list(&db) {
+        Ok(items) => Json(json!({"triggers": items})).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn api_create(State(w): State<Workspace>, bytes: Bytes) -> Response {
+    let Ok(req) = serde_json::from_slice::<CreateTrigger>(&bytes) else {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": "Invalid trigger JSON payload."})),
+        )
+            .into_response();
+    };
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match create(&db, &req, now()) {
+        Ok(Ok((trigger, secret))) => {
+            let mut body = json!({"trigger": trigger});
+            if let Some(secret) = secret {
+                body["webhook_secret"] = json!(secret);
+                body["webhook_path"] = json!(format!("/hooks/triggers/{}", trigger.id));
+            }
+            (StatusCode::CREATED, Json(body)).into_response()
+        }
+        Ok(Err(why)) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": why}))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ToggleEnabled {
+    enabled: bool,
+}
+
+async fn api_enabled(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Bytes) -> Response {
+    let Ok(req) = serde_json::from_slice::<ToggleEnabled>(&bytes) else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let changed = db
+        .execute(
+            "UPDATE triggers SET enabled=?2,updated_ms=?3 WHERE id=?1",
+            params![id, i64::from(req.enabled), now()],
+        )
+        .unwrap_or(0);
+    if changed == 0 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match one(&db, id) {
+        Ok(Some(t)) => Json(json!({"trigger": t})).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn api_reset(State(w): State<Workspace>, Path(id): Path<i64>) -> Response {
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match reset_circuit(&db, id, now()) {
+        Ok(Some(t)) => Json(json!({"trigger": t})).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn api_delete(State(w): State<Workspace>, Path(id): Path<i64>) -> Response {
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let changed = db.execute("DELETE FROM triggers WHERE id=?1", [id]).unwrap_or(0);
+    if changed == 0 {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(json!({"deleted": id})).into_response()
+}
+
+async fn api_events(State(w): State<Workspace>, Path(id): Path<i64>) -> Response {
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match events(&db, id, 50) {
+        Ok(list) => Json(json!({"events": list})).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn webhook_ingress(
+    State(w): State<Workspace>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    let trigger = {
+        let Ok(db) = w.history.db() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        one(&db, id).ok().flatten()
+    };
+    let Some(trigger) = trigger.filter(|t| t.source_kind == "webhook") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(secret) = trigger.webhook_secret_hash.as_deref() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !webhooks::verify_signature(secret, &headers, &bytes) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Invalid webhook signature."})),
+        )
+            .into_response();
+    }
+    let raw: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let redacted = webhooks::redacted_json(&raw);
+    let (dedupe_key, severity, summary) = webhooks::parse_event(&headers, &redacted);
+    let result = bots::write(&w.history, |ctx| {
+        fire_event(ctx, trigger.id, &dedupe_key, severity, &summary, &redacted)
+    });
+    match result {
+        Ok(Some((event_id, dispatched))) => {
+            if dispatched {
+                bots::desk::kick();
+            }
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({"event_id": event_id, "dispatched": dispatched})),
+            )
+                .into_response()
+        }
+        Ok(None) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"dispatched": false, "reason": "trigger_paused_or_circuit_open"})),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bots::{Settings, testing};
+
+    const T0: i64 = 1_763_400_000_000;
+
+    #[test]
+    fn trigger_deduplication_circuit_breaker_and_reset_work_end_to_end() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let infra = testing::bot(&history, "Infra");
+        let set = Settings::default();
+
+        let (trigger, _) = create(
+            &history.db().unwrap(),
+            &CreateTrigger {
+                name: "Staging API Health".into(),
+                owner_bot: "Infra".into(),
+                source_kind: "health_probe".into(),
+                config_json: r#"{"probe":"systemd","unit":"staging-api.service"}"#.into(),
+                remediation_scope: Some("auto_remediate_with_review".into()),
+                poll_interval_secs: Some(30),
+                cooldown_secs: Some(300),
+                max_consecutive_failures: Some(2),
+                daily_action_cap: Some(10),
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap()
+        .unwrap();
+
+        // First fire dispatches to Infra.
+        let (ev1, dispatched1) = testing::at(&history, T0, &set, |ctx| {
+            fire_event(ctx, trigger.id, "systemd:staging-api:failed", "urgent", "staging-api is failed", &json!({"unit":"staging-api"}))
+        })
+        .unwrap();
+        assert!(dispatched1);
+
+        // Same dedupe key within 300s cooldown is suppressed (0 tokens!).
+        let (_, dispatched_dup) = testing::at(&history, T0 + 60_000, &set, |ctx| {
+            fire_event(ctx, trigger.id, "systemd:staging-api:failed", "urgent", "staging-api is failed", &json!({}))
+        })
+        .unwrap();
+        assert!(!dispatched_dup);
+
+        // Failure #1 increments counter without tripping breaker yet.
+        let msg1 = testing::at(&history, T0 + 70_000, &set, |ctx| {
+            record_outcome(ctx, &infra, ev1, "failed", "Restart failed: port in use")
+        })
+        .unwrap();
+        assert!(msg1.contains("failure 1/2"));
+        assert!(!one(&history.db().unwrap(), trigger.id).unwrap().unwrap().circuit_open);
+
+        // After cooldown passes, second event fires, then fails -> TRIPS circuit breaker!
+        let (ev2, dispatched2) = testing::at(&history, T0 + 400_000, &set, |ctx| {
+            fire_event(ctx, trigger.id, "systemd:staging-api:failed", "urgent", "staging-api still failed", &json!({}))
+        })
+        .unwrap();
+        assert!(dispatched2);
+        let msg2 = testing::at(&history, T0 + 410_000, &set, |ctx| {
+            record_outcome(ctx, &infra, ev2, "failed", "Still crashing on startup")
+        })
+        .unwrap();
+        assert!(msg2.contains("Circuit breaker TRIPPED"));
+        let tripped = one(&history.db().unwrap(), trigger.id).unwrap().unwrap();
+        assert!(tripped.circuit_open);
+
+        // Further events while circuit is open are ignored (0 tokens!).
+        let blocked = testing::at(&history, T0 + 900_000, &set, |ctx| {
+            fire_event(ctx, trigger.id, "new-key", "urgent", "Another crash", &json!({}))
+        });
+        assert!(blocked.is_none());
+
+        // Manual reset clears breaker; subsequent remediated event resets counter & logs cleanly.
+        let restored = reset_circuit(&history.db().unwrap(), trigger.id, T0 + 950_000)
+            .unwrap()
+            .unwrap();
+        assert!(!restored.circuit_open && restored.consecutive_failures == 0);
+        let (ev3, dispatched3) = testing::at(&history, T0 + 960_000, &set, |ctx| {
+            fire_event(ctx, trigger.id, "after-reset", "normal", "Recovered blip", &json!({}))
+        })
+        .unwrap();
+        assert!(dispatched3);
+        let ok = testing::at(&history, T0 + 970_000, &set, |ctx| {
+            record_outcome(ctx, &infra, ev3, "remediated", "Restarted cleanly and healthcheck returned 200")
+        })
+        .unwrap();
+        assert!(ok.contains("Digest"));
+    }
+
+    #[test]
+    fn routine_finding_escalates_to_matching_trigger_automatically() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Security"]);
+        create(
+            &history.db().unwrap(),
+            &CreateTrigger {
+                name: "Nightly Audit Escalation".into(),
+                owner_bot: "Security".into(),
+                source_kind: "routine_escalation".into(),
+                config_json: r#"{"routine_name":"Nightly Dependency Audit"}"#.into(),
+                remediation_scope: Some("draft_pr_or_brief".into()),
+                poll_interval_secs: None,
+                cooldown_secs: Some(60),
+                max_consecutive_failures: Some(2),
+                daily_action_cap: Some(10),
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap()
+        .unwrap();
+        let fired = on_routine_finding(
+            &history.db().unwrap(),
+            "Nightly Dependency Audit",
+            false,
+            "Found CVE-2026-9999 in openssl crate",
+            T0 + 1000,
+        )
+        .unwrap();
+        assert_eq!(fired, 1);
+    }
+}

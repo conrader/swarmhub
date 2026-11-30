@@ -121,6 +121,15 @@ pub(crate) enum Ask {
     GoalContextRead {
         goal_id: Option<i64>,
     },
+    TriggerList,
+    TriggerCreate {
+        request: Box<crate::triggers::CreateTrigger>,
+    },
+    TriggerOutcome {
+        event_id: i64,
+        status: String,
+        summary: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]

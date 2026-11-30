@@ -194,6 +194,24 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
         Ask::GoalContextRead { goal_id } => {
             super::subtasks::read_context(ctx.db, &bot, goal_id)?
         }
+        Ask::TriggerList => Ok(crate::triggers::list_text(ctx.db)?),
+        Ask::TriggerCreate { request } => match crate::triggers::create(ctx.db, &request, ctx.now)? {
+            Ok((created, secret)) => {
+                let hook = secret.map_or_else(String::new, |s| {
+                    format!(" Webhook path: /hooks/triggers/{} · secret: {s}", created.id)
+                });
+                Ok(format!(
+                    "Created trigger #{} \"{}\" (source={}, owner={}, scope={}).{hook}",
+                    created.id, created.name, created.source_kind, created.owner_name, created.remediation_scope
+                ))
+            }
+            Err(why) => Err(why),
+        },
+        Ask::TriggerOutcome {
+            event_id,
+            status,
+            summary,
+        } => crate::triggers::record_outcome(ctx, &bot, event_id, &status, &summary)?,
     })
 }
 

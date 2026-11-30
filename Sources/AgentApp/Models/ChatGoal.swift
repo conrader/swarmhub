@@ -66,6 +66,7 @@ struct ChatGoal: Codable, Equatable {
     }
     var stepSpending: StepSpending?
     var lastSpend: SpendReading?
+    var serverSpentUSD: Double?
     var spendProgress: String? {
         guard let budgetUSD else { return nil }
         let ceiling = budgetUSD.formatted(.currency(code: "USD"))
@@ -74,6 +75,9 @@ struct ChatGoal: Codable, Equatable {
             return "Goal spend: \(charged) / \(ceiling)" + (stepSpending.pending == nil ? "" : " · step cost pending")
         }
         if let lastSpend { return "Session spend: \(lastSpend.usd.formatted(.currency(code: "USD").precision(.fractionLength(2...4)))) / \(ceiling)" }
+        if let serverSpentUSD, serverSpentUSD.isFinite, serverSpentUSD > 0 {
+            return "Session spend: \(serverSpentUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...4)))) / \(ceiling)"
+        }
         return "Session budget: \(ceiling) · checked before each step"
     }
 
@@ -359,22 +363,25 @@ struct ChatGoal: Codable, Equatable {
         var reviewVerdict: String? = nil
         var reportSummary: String = ""
 
-        var providerBadge: String {
-            switch assigneeProvider.lowercased() {
+        static func displayProvider(_ raw: String) -> String {
+            switch raw.lowercased() {
             case "claude": return "Claude"
             case "codex": return "Codex"
             case "gemini": return "Gemini"
             case "opencode": return "OpenCode"
-            default: return assigneeProvider.isEmpty ? "Bot" : assigneeProvider.capitalized
+            default: return raw.isEmpty ? "Bot" : raw.capitalized
             }
+        }
+
+        var providerBadge: String {
+            Self.displayProvider(assigneeProvider)
         }
 
         var statusBadge: String {
             switch state {
             case "verified":
                 if !reviewProvider.isEmpty {
-                    let rev = reviewProvider.prefix(1).uppercased() + reviewProvider.dropFirst()
-                    return "Reviewed by \(rev) ✓"
+                    return "Reviewed by \(Self.displayProvider(reviewProvider)) ✓"
                 }
                 return "Checked ✓"
             case "checked": return "Checked ✓"
@@ -402,6 +409,17 @@ struct ChatGoal: Codable, Equatable {
         iteration = server.iteration
         stepLimit = server.stepLimit
         if let budget = server.budgetUsd { budgetUSD = budget }
+        if server.perGoalBudget == true {
+            var spending = stepSpending ?? .init()
+            if let spent = server.spentUsd, spent.isFinite, spent >= 0,
+               let decimal = Decimal(string: String(spent)) {
+                spending.chargedUSD = decimal
+                spending.pending = nil
+            }
+            stepSpending = spending
+        } else if let spent = server.spentUsd, spent.isFinite, spent >= 0 {
+            serverSpentUSD = spent
+        }
         planApproval = server.planApproval
         if let list = server.subtasks {
             subtasks = list.map {

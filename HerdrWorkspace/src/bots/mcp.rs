@@ -485,6 +485,43 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             };
             cli::Ask::GoalContextRead { goal_id }
         }
+        "trigger_list" => cli::Ask::TriggerList,
+        "trigger_create" => {
+            let name = required_str(args, "name")?.to_owned();
+            let owner_bot = required_str(args, "owner_bot")?.to_owned();
+            let source_kind = required_str(args, "source_kind")?.to_owned();
+            let config_json = match args.get("config") {
+                Some(v) if v.is_object() => serde_json::to_string(v).map_err(|_| "Invalid config.")?,
+                Some(Value::String(s)) => s.clone(),
+                _ => return Err("Missing required object argument `config`.".into()),
+            };
+            let remediation_scope = optional_str(args, "remediation_scope");
+            let poll_interval_secs = args.get("poll_interval_secs").and_then(Value::as_i64);
+            let cooldown_secs = args.get("cooldown_secs").and_then(Value::as_i64);
+            let max_consecutive_failures =
+                args.get("max_consecutive_failures").and_then(Value::as_i64);
+            let daily_action_cap = args.get("daily_action_cap").and_then(Value::as_i64);
+            let webhook_secret = optional_str(args, "webhook_secret");
+            cli::Ask::TriggerCreate {
+                request: Box::new(crate::triggers::CreateTrigger {
+                    name,
+                    owner_bot,
+                    source_kind,
+                    config_json,
+                    remediation_scope,
+                    poll_interval_secs,
+                    cooldown_secs,
+                    max_consecutive_failures,
+                    daily_action_cap,
+                    webhook_secret,
+                }),
+            }
+        }
+        "trigger_outcome" => cli::Ask::TriggerOutcome {
+            event_id: required_id(args, "event_id")?,
+            status: required_str(args, "status")?.to_ascii_lowercase(),
+            summary: required_str(args, "summary")?.to_owned(),
+        },
         other => return Err(format!("Unknown SwarmHub tool `{other}`.")),
     };
     Ok(Action::Bot(ask))
@@ -881,6 +918,58 @@ fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "trigger_list",
+            "description": "List zero-token server triggers, their remediation scopes, and circuit-breaker status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "trigger_create",
+            "description": "Register a zero-token server trigger (github, health_probe, routine_escalation, or webhook) bound to a specialist bot and standing remediation scope.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Human-readable trigger name." },
+                    "owner_bot": { "type": "string", "description": "Owning specialist bot name or ID." },
+                    "source_kind": {
+                        "type": "string",
+                        "enum": ["github", "health_probe", "routine_escalation", "webhook"]
+                    },
+                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path})." },
+                    "remediation_scope": {
+                        "type": "string",
+                        "enum": ["investigate_only", "draft_pr_or_brief", "auto_remediate_with_review"]
+                    },
+                    "poll_interval_secs": { "type": "integer" },
+                    "cooldown_secs": { "type": "integer" },
+                    "max_consecutive_failures": { "type": "integer" },
+                    "daily_action_cap": { "type": "integer" }
+                },
+                "required": ["name", "owner_bot", "source_kind", "config"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "trigger_outcome",
+            "description": "Report the verified remediation outcome of a server trigger event (resets or trips the trigger circuit breaker).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event_id": { "type": "integer", "description": "Trigger event ID." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["remediated", "failed", "escalated"]
+                    },
+                    "summary": { "type": "string", "description": "Concrete observed result or escalation reason." }
+                },
+                "required": ["event_id", "status", "summary"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -922,7 +1011,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 27);
+        assert_eq!(tools.len(), 30);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "bot_list",
@@ -952,6 +1041,9 @@ mod tests {
             "goal_subtask_review",
             "goal_fact_add",
             "goal_context_read",
+            "trigger_list",
+            "trigger_create",
+            "trigger_outcome",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
