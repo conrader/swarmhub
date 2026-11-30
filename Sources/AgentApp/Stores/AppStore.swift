@@ -74,6 +74,8 @@ import UserNotifications
     var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]
     @Published var teamErrors: [String: String] = [:]
     @Published var herdrCodejobReads: [String: HerdrCodejobRead] = [:]
+    /// Each server's AI usage-limit readings, from its workspace feed.
+    @Published var herdrAIQuotas: [String: [AIQuota]] = [:]
     var herdrHelperPoll: Task<Void, Never>?; var herdrHelperFailures: [String: Int] = [:]
     /// The bots whose running turn is on the bridge's event stream, which owns their helper lists during the turn.
     var herdrStreamingParents: Set<HerdrHelperParent> = []
