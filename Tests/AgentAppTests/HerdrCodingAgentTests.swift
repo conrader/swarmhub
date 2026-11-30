@@ -832,6 +832,43 @@ private let detachedRosterFixture = Testing.ConditionTrait.enabled("Requires bri
         #expect(visibleIDs() == ["recent", "expired", shellRecent.id, shellExpired.id])
     }
 
+    @Test func externalCodejobLabelAndProvidersDecodeAndFormatReadableTitles() throws {
+        let owner = UUID()
+        let jobID = String(repeating: "a", count: 64)
+        let data = Data("""
+        [{"host":"ovh","complete":true,"jobs":[
+            {"owner":"\(owner.uuidString)","job":"\(jobID)","state":"working","provider":"codex","label":"github-stars-audit"},
+            {"owner":"\(owner.uuidString)","job":"\(String(repeating: "b", count: 64))","state":"working","provider":"gemini"}
+        ]}]
+        """.utf8)
+        let activity = try JSONDecoder().decode(HerdrClient.CodejobActivity.self, from: data)
+        let hosts = try #require(activity.hosts)
+        #expect(hosts.count == 1)
+        let labeled = hosts[0].jobs[0]
+        #expect(labeled.title == "github-stars-audit")
+        #expect(labeled.providerLabel == "Codex")
+        let terminal = LiveTerminal(host: "ovh", job: labeled, botName: "SwarmHub")
+        #expect(terminal.title == "SwarmHub · github-stars-audit")
+        #expect(terminal.detail == "Codex · ovh")
+
+        let unlabeled = hosts[0].jobs[1]
+        #expect(unlabeled.title == "Gemini working")
+        let fallbackTerminal = LiveTerminal(host: "ovh", job: unlabeled, botName: "SwarmHub")
+        #expect(fallbackTerminal.title == "SwarmHub · Gemini working")
+        #expect(fallbackTerminal.detail == "Gemini · ovh · bbbbbbbb")
+
+        let store = makeStore()
+        let bot = Bot(name: "SwarmHub", backend: .herdr)
+        store.bots = [bot]
+        let server = store.herdrServer(for: bot)
+        let selection = HerdrHelperSelection.externalCodejob(botID: bot.id, host: "ovh", job: labeled, server: server)
+        store.open(bot, helper: selection)
+        #expect(store.selectedBot === bot)
+        #expect(store.openHerdrHelper == selection)
+        #expect(store.openHerdrHelper?.codejob?.job.title == "github-stars-audit")
+        #expect(!store.showsDirectChat(bot))
+    }
+
     private func makeStore() -> AppStore {
         AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     }

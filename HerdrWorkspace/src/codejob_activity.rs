@@ -19,14 +19,22 @@ struct Host {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Scope {
+    #[serde(default)]
     hostname: String,
+    #[serde(default)]
     runner_host: String,
+    #[serde(default)]
     root: String,
     owners: Vec<Owner>,
+    #[serde(default)]
     executables: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_labels: bool,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Owner {
     agent: String,
@@ -107,6 +115,8 @@ struct Job {
     job: String,
     state: State,
     provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -164,8 +174,15 @@ impl Host {
                 crate::fleet_policy::principals::hex(&j.job, 64)
                     && jobs.insert(&j.job)
                     && self.scope.owners.iter().any(|o| o.bot_id == j.owner)
+                    && j.label.as_deref().is_none_or(label)
                     && match (&j.state, &j.provider) {
-                        (State::Working, Some(p)) => self.scope.executables.contains_key(p),
+                        (State::Working, Some(p)) => {
+                            if self.scope.auto {
+                                matches!(p.as_str(), "codex" | "claude" | "gemini" | "opencode")
+                            } else {
+                                self.scope.executables.contains_key(p)
+                            }
+                        }
                         (State::Working, None) => false,
                         (_, provider) => provider.is_none(),
                     }
@@ -196,6 +213,92 @@ fn configured_hosts() -> Option<Vec<Host>> {
     Some(hosts)
 }
 
+fn auto_hosts(history: &crate::history::History, machines: &[Machine]) -> Vec<Host> {
+    let bots = match history.db().ok().and_then(|db| crate::bots::all(&db).ok()) {
+        Some(bots) if !bots.is_empty() => bots,
+        _ => return vec![],
+    };
+    let owners: Vec<Owner> = bots
+        .into_iter()
+        .filter(|b| uuid(&b.id) && !b.name.trim().is_empty())
+        .take(64)
+        .map(|b| Owner {
+            agent: b.name,
+            workdir: "/".to_owned(),
+            bot_id: b.id,
+        })
+        .collect();
+    if owners.is_empty() {
+        return vec![];
+    }
+    let mut hosts = Vec::new();
+    let mut ids = HashSet::new();
+    let mut endpoints = HashSet::new();
+    for m in machines {
+        if hosts.len() >= 8 {
+            break;
+        }
+        if m.temporary
+            || m.via
+            || m.state != "connected"
+            || !label(&m.name)
+            || !crate::core::valid_name(&m.name)
+            || m.target.is_empty()
+            || !ids.insert(m.name.clone())
+            || !endpoints.insert(Some(m.target.clone()))
+        {
+            continue;
+        }
+        hosts.push(Host {
+            id: m.name.clone(),
+            machine: Some(m.name.clone()),
+            target: Some(m.target.clone()),
+            scope: Scope {
+                hostname: String::new(),
+                runner_host: String::new(),
+                root: String::new(),
+                owners: owners.clone(),
+                executables: BTreeMap::new(),
+                auto: true,
+                include_labels: true,
+            },
+        });
+    }
+    let local_root = std::env::var_os("SB_CODEJOB_WORKROOT")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("work")));
+    if hosts.len() < 8
+        && local_root.is_some_and(|p| p.is_dir())
+        && ids.insert("local".to_owned())
+    {
+        hosts.push(Host {
+            id: "local".to_owned(),
+            machine: None,
+            target: None,
+            scope: Scope {
+                hostname: String::new(),
+                runner_host: String::new(),
+                root: String::new(),
+                owners,
+                executables: BTreeMap::new(),
+                auto: true,
+                include_labels: true,
+            },
+        });
+    }
+    hosts
+}
+
+fn resolved_hosts(history: &crate::history::History, machines: &[Machine]) -> Option<Vec<Host>> {
+    let explicit = std::env::var_os("SWARMHUB_CODEJOB_HOSTS").is_some();
+    let hosts = configured_hosts()?;
+    if explicit {
+        Some(hosts)
+    } else {
+        Some(auto_hosts(history, machines))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct LogTail {
     text: Option<String>,
@@ -211,12 +314,12 @@ pub(crate) async fn log_tail(
         return Err(StatusCode::BAD_REQUEST);
     }
     let _slot = SLOTS.try_acquire().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    let host = configured_hosts().ok_or(StatusCode::SERVICE_UNAVAILABLE)?.into_iter()
+    let core = &workspace.core;
+    let machines = core.machines().await.unwrap_or_default();
+    let host = resolved_hosts(&workspace.history, &machines).ok_or(StatusCode::SERVICE_UNAVAILABLE)?.into_iter()
         .find(|h| h.id == host_id && h.scope.owners.iter().any(|o| o.bot_id.eq_ignore_ascii_case(&owner)))
         .ok_or(StatusCode::NOT_FOUND)?;
-    let core = &workspace.core;
     let before = if host.machine.is_some() {
-        let machines = core.machines().await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let m = host.connection(&machines).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         Some((m.session.clone(), m.host.clone(), m.since_ms))
     } else { None };
@@ -239,10 +342,22 @@ pub(crate) async fn log_tail(
 }
 
 /// None is a failed configuration read. An empty array is an explicitly unconfigured bridge.
-pub(crate) async fn snapshot(core: &Core, supports_exec: bool) -> Option<Vec<HostReading>> {
-    let hosts = configured_hosts()?;
-    let machines = if supports_exec && hosts.iter().any(|h| h.machine.is_some()) {
+pub(crate) async fn snapshot(
+    core: &Core,
+    history: &crate::history::History,
+    supports_exec: bool,
+) -> Option<Vec<HostReading>> {
+    let explicit = std::env::var_os("SWARMHUB_CODEJOB_HOSTS").is_some();
+    let configured = configured_hosts()?;
+    let machines = if supports_exec && (!explicit || configured.iter().any(|h| h.machine.is_some())) {
         core.machines().await.unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let hosts = if explicit {
+        configured
+    } else if supports_exec {
+        auto_hosts(history, &machines)
     } else {
         vec![]
     };
@@ -274,6 +389,10 @@ pub(crate) async fn snapshot(core: &Core, supports_exec: bool) -> Option<Vec<Hos
                 result.reading = Reading::default();
             }
         }
+    }
+    if !explicit {
+        // Hide auto-probed hosts that have no active external jobs to keep workspace payloads lean.
+        results.retain(|r| !r.reading.jobs.is_empty());
     }
     Some(results)
 }
@@ -339,5 +458,41 @@ mod tests {
         assert!(h.decode(output(json!([row]))).is_none());
         h.scope.owners[0].agent = "../Swarmhub".into();
         assert!(!h.valid());
+    }
+
+    #[test]
+    fn auto_scope_accepts_known_providers_and_sanitized_labels() {
+        let mut h = host();
+        h.scope.auto = true;
+        h.scope.include_labels = true;
+        h.scope.executables.clear();
+        let owner = h.scope.owners[0].bot_id.clone();
+        for provider in ["codex", "claude", "gemini", "opencode"] {
+            let row = json!({
+                "job": "b".repeat(64),
+                "owner": owner,
+                "state": "working",
+                "provider": provider,
+                "label": "github-stars-audit"
+            });
+            let reading = h.decode(output(json!([row]))).expect("auto reading");
+            assert_eq!(reading.jobs[0].label.as_deref(), Some("github-stars-audit"));
+            assert_eq!(reading.jobs[0].provider.as_deref(), Some(provider));
+        }
+        let bad_provider = json!({
+            "job": "c".repeat(64),
+            "owner": owner,
+            "state": "working",
+            "provider": "bash"
+        });
+        assert!(h.decode(output(json!([bad_provider]))).is_none());
+        let bad_label = json!({
+            "job": "d".repeat(64),
+            "owner": owner,
+            "state": "working",
+            "provider": "codex",
+            "label": "../escape"
+        });
+        assert!(h.decode(output(json!([bad_label]))).is_none());
     }
 }

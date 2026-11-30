@@ -143,6 +143,7 @@ struct HerdrClient: Sendable {
         var helperSessionParents: [AgentRef]? = nil
         var archivedHelperParents: [ArchivedHelperParent]? = nil
         var codexTurnSteer: Bool? = nil
+        var terminalTurnSteer: Bool? = nil
         var launchAttachments: Bool? = nil
         var groupWorkflowFile: Bool? = nil
         func launchTemplate(named name: String?) -> Template? {
@@ -672,7 +673,8 @@ struct HerdrClient: Sendable {
         var steerReference: String?
         var wireReference: String?
         var reservedBytes = 0
-        if runtimeTemplate?.runtime?.harness?.lowercased() == "codex", current.codexTurnSteer == true {
+        let harness = runtimeTemplate?.runtime?.harness?.lowercased()
+        if harness == "codex", current.codexTurnSteer == true {
             let reference = UUID().uuidString
             let marked = "[SwarmHub turn \(reference)]\n" + text
             // Keep the normal turn usable when it occupies the full first-message budget.
@@ -688,6 +690,10 @@ struct HerdrClient: Sendable {
                     text = marked
                 }
             }
+        } else if current.terminalTurnSteer == true,
+                  let harness,
+                  ["claude code", "claude", "antigravity cli", "antigravity", "gemini cli", "gemini"].contains(harness) {
+            steerReference = UUID().uuidString
         }
         if active == nil, !files.isEmpty, current.launchAttachments != true {
             try Self.validateMessage(text, limit: Self.firstMessageBudget(instructions: instructions, hasFiles: true))

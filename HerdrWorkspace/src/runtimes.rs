@@ -353,6 +353,10 @@ impl Catalog {
         matches!(self.runtime(template).harness.as_str(), GEMINI | "Antigravity CLI")
     }
 
+    pub(crate) fn is_codex(&self, template: &Template) -> bool {
+        self.runtime(template).harness == "Codex"
+    }
+
     pub fn model_target(&self, template: &Template) -> Option<ModelTarget> {
         if template.error.is_some() {
             return None;
