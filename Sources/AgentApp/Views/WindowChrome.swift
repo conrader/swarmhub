@@ -153,13 +153,13 @@ struct ShowDetailsItem: View {
 }
 
 extension View {
-    /// Keep the conversation mounted while the inspector opens, closes or changes bots.
+    /// Keep the conversation mounted while the inspector opens, closes, swaps to a terminal, or changes bots.
     func rightColumn<Panel: View>(isPresented: Bool, expandable: Bool = false, @ViewBuilder panel: () -> Panel) -> some View {
         HSplitView {
             self.layoutPriority(1)
             if isPresented {
                 panel().frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ChromeMetrics.infoWidth.ideal,
-                              maxWidth: expandable ? .infinity : ChromeMetrics.infoWidth.max)
+                              maxWidth: max(ChromeMetrics.infoWidth.max, 680))
             }
         }.ignoresSafeArea(.container, edges: .top)
     }

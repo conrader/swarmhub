@@ -60,6 +60,7 @@ struct TerminalTextGrid: View {
 }
 
 struct TerminalMirror: NSViewRepresentable {
+    private static let sharedProcessPool = WKProcessPool()
     let url: URL
     let token: String
     let agent: HerdrClient.AgentRef
@@ -70,8 +71,10 @@ struct TerminalMirror: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.processPool = Self.sharedProcessPool
         config.websiteDataStore = .nonPersistent()
         let view = WKWebView(frame: .zero, configuration: config)
+        view.setValue(false, forKey: "drawsBackground")
         view.navigationDelegate = context.coordinator
         view.load(URLRequest(url: url))
         return view

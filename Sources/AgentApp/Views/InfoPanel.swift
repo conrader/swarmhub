@@ -30,7 +30,7 @@ struct InfoPanel: View {
             }
             Divider()
             panelActions
-        }.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ChromeMetrics.infoWidth.ideal, maxWidth: ChromeMetrics.infoWidth.max)
+        }.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ChromeMetrics.infoWidth.ideal, maxWidth: .infinity)
         .background(AppColor.panel)
     }
 

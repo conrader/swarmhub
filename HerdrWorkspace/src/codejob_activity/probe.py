@@ -11,6 +11,7 @@ import sys
 import uuid
 
 STATUS = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]+\.json")
+STATUS_LOG = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]+\.log")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -232,6 +233,57 @@ def safe_slug(filename):
     return cleaned if cleaned and cleaned[0].isalnum() else None
 
 
+def match_bot_id(agent_name, by_key):
+    key = norm_key(agent_name)
+    bot_id = by_key.get(key)
+    if bot_id is None and key.endswith("caretaker"):
+        bot_id = by_key.get(key[:-9])
+    return bot_id
+
+
+def discover_live_folders(by_key):
+    """Discover custom SB_CODEJOB_WORKROOT agent folders from own live process log FDs on Linux."""
+    found = {}
+    if not sys.platform.startswith("linux"):
+        return found
+    uid = os.geteuid()
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return found
+    for name in pids:
+        if not name.isdigit():
+            continue
+        pdir = "/proc/" + name
+        try:
+            if os.stat(pdir).st_uid != uid:
+                continue
+            fds = os.listdir(pdir + "/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(pdir + "/fd/" + fd)
+            except OSError:
+                continue
+            if not target.startswith("/") or not target.endswith(".log"):
+                continue
+            base = os.path.basename(target)
+            if not STATUS_LOG.fullmatch(base):
+                continue
+            folder = Path(os.path.dirname(target))
+            bot_id = match_bot_id(folder.name, by_key)
+            if not bot_id:
+                continue
+            try:
+                real = Path(os.path.realpath(folder))
+            except OSError:
+                continue
+            if real not in found:
+                found[real] = (folder.name, [{"agent": folder.name, "workdir": "/", "bot_id": bot_id}])
+    return found
+
+
 def snapshot(scope):
     auto = bool(scope.get("auto"))
     include_labels = bool(scope.get("include_labels")) or auto
@@ -256,39 +308,42 @@ def snapshot(scope):
     rows, complete = [], True
     root_raw = scope.get("root") or os.environ.get("SB_CODEJOB_WORKROOT") or "~/work"
     root_path = Path(os.path.realpath(os.path.expanduser(root_raw)))
-    if auto and not root_path.is_dir():
-        return {"text": None} if "preview" in scope else dict(complete=True, jobs=[])
-    bindings = {}
+    targets = {}
     if auto:
         by_key = {}
         for owner in scope["owners"]:
             key = norm_key(owner["agent"])
             if key and key not in by_key:
                 by_key[key] = owner["bot_id"]
-        try:
-            root_fd = private_directory(root_path, allow_group_write=True)
+        if root_path.is_dir():
             try:
-                with os.scandir(root_fd) as root_entries:
-                    for entry in root_entries:
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
-                        key = norm_key(entry.name)
-                        bot_id = by_key.get(key)
-                        if bot_id is None and key.endswith("caretaker"):
-                            bot_id = by_key.get(key[:-9])
-                        if bot_id:
-                            bindings.setdefault(entry.name, []).append(
-                                {"agent": entry.name, "workdir": "/", "bot_id": bot_id}
-                            )
-            finally:
-                os.close(root_fd)
-        except (OSError, ValueError):
-            return {"text": None} if "preview" in scope else dict(complete=False, jobs=[])
+                root_fd = private_directory(root_path, allow_group_write=True)
+                try:
+                    with os.scandir(root_fd) as root_entries:
+                        for entry in root_entries:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            bot_id = match_bot_id(entry.name, by_key)
+                            if bot_id:
+                                targets[root_path / entry.name] = (
+                                    entry.name,
+                                    [{"agent": entry.name, "workdir": "/", "bot_id": bot_id}],
+                                )
+                finally:
+                    os.close(root_fd)
+            except (OSError, ValueError):
+                complete = False
+        for folder, info in discover_live_folders(by_key).items():
+            targets.setdefault(folder, info)
+        if not targets and complete:
+            return {"text": None} if "preview" in scope else dict(complete=True, jobs=[])
     else:
+        bindings = {}
         for owner in scope["owners"]:
             bindings.setdefault(owner["agent"], []).append(owner)
-    for agent, owners in bindings.items():
-        folder = root_path / agent
+        for agent, owners in bindings.items():
+            targets[root_path / agent] = (agent, owners)
+    for folder, (agent, owners) in targets.items():
         try:
             directory = private_directory(folder, allow_group_write=auto)
             try:
