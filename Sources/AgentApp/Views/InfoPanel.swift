@@ -150,7 +150,7 @@ struct InfoPanel: View {
                 HerdrBotProjectsSection(bot: bot, quietWhenEmpty: true)
                 HerdrOverviewSection(bot: bot)
                 Button("Team activity", systemImage: AgentInfoTab.team.symbol) { store.openInfoTab(.team) }
-                HerdrActiveHelpersSection()
+                HerdrActiveHelpersSection(bot: bot)
                 HerdrHelpersSection(bot: bot)
             }
             groups
