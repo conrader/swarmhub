@@ -104,7 +104,7 @@ async fn start(w: Workspace, name: String) -> Result<Json<Started>, ApiError> {
     let Some(probe) = Probe::literal(template, agent) else {
         return Err(ApiError::Core(crate::core::Failure::Input("This AI's template runs through a shell. Sign it in on the server.")));
     };
-    let terminal = w.core.start_sign_in(program, &line(probe.helper, &probe.env, program)).await?;
+    let terminal = w.core.start_sign_in(program, &template.name, &line(probe.helper, &probe.env, program)).await?;
     crate::runtime_account::forget();
     Ok(Json(Started {
         agent: json!({"address":terminal.address,"created_ms":terminal.created_ms}),
