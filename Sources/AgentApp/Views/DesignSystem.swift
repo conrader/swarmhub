@@ -217,10 +217,21 @@ struct FlatBotFace: View {
 }
 
 struct NeutralPrimaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    static func backgroundOpacity(isEnabled: Bool, isPressed: Bool) -> Double {
+        guard isEnabled else { return 0.12 }
+        return isPressed ? 0.72 : 1
+    }
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.system(size: 13, weight: .medium))
-            .foregroundStyle(Color(nsColor: .textBackgroundColor)).padding(.horizontal, 12).padding(.vertical, 6)
-            .background(Color.primary.opacity(configuration.isPressed ? 0.72 : 1), in: RoundedRectangle(cornerRadius: 7))
+            .foregroundStyle(isEnabled ? Color(nsColor: .textBackgroundColor) : Color.secondary)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(
+                Color.primary.opacity(Self.backgroundOpacity(isEnabled: isEnabled, isPressed: configuration.isPressed)),
+                in: RoundedRectangle(cornerRadius: 7)
+            )
     }
 }
 
