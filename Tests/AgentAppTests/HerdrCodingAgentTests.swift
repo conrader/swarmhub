@@ -758,6 +758,7 @@ private let detachedRosterFixture = Testing.ConditionTrait.enabled("Requires bri
         let shell = HerdrClient.Helper(address: "shell", createdMs: 2, name: "Build", state: "finished")
         let snapshot = HerdrClient.Helpers(core: "test", parent: owner, helpers: [shell], codexThreads: [old, parent, child])
         store.herdrHelpers[root] = snapshot
+        store.setAutoHideFinishedHelpers(false)
         func ids(_ store: AppStore) -> [String] {
             store.sessionRows(under: root, for: bot).map(\.selection.helperID)
         }
@@ -779,6 +780,56 @@ private let detachedRosterFixture = Testing.ConditionTrait.enabled("Requires bri
         #expect(ids(reopened) == original.filter { $0 != old.id })
         reopened.restoreSidebarHelpers()
         #expect(ids(reopened) == original)
+    }
+
+    @Test func autoHideFinishedHelpersDefaultsToOnAfterFiveMinutesAndIsConfigurable() throws {
+        let store = makeStore(), bot = Bot(name: "Ops", backend: .herdr)
+        #expect(store.autoHideFinishedHelpers == true)
+        #expect(store.autoHideFinishedHelpersMinutes == 5)
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let twoMinAgo = nowMs - 2 * 60 * 1000
+        let sixMinAgo = nowMs - 6 * 60 * 1000
+        let root = HerdrHelperParent(botID: bot.id)
+        let owner = HerdrClient.AgentRef(address: "ops", createdMs: UInt64(nowMs - 10 * 60 * 1000))
+
+        let recent = HerdrClient.NativeThread(id: "recent", parent: "root", name: "Recent", model: nil,
+                                              createdMs: twoMinAgo - 30_000, completedMs: twoMinAgo,
+                                              state: "answered", task: "", reply: "Done")
+        let expired = HerdrClient.NativeThread(id: "expired", parent: "root", name: "Expired", model: nil,
+                                               createdMs: sixMinAgo - 30_000, completedMs: sixMinAgo,
+                                               state: "answered", task: "", reply: "Done")
+        let shellRecent = HerdrClient.Helper(address: "h-recent", createdMs: UInt64(twoMinAgo), name: "boppy-recent",
+                                             state: "live", answered: true,
+                                             reply: .init(id: 1, text: "Done", atMs: twoMinAgo))
+        let shellExpired = HerdrClient.Helper(address: "h-expired", createdMs: UInt64(sixMinAgo), name: "boppy-revenue",
+                                              state: "live", answered: true,
+                                              reply: .init(id: 2, text: "Done", atMs: sixMinAgo))
+        store.herdrHelpers[root] = HerdrClient.Helpers(
+            core: "test", parent: owner,
+            helpers: [shellRecent, shellExpired],
+            codexThreads: [recent, expired]
+        )
+
+        func visibleIDs() -> [String] {
+            store.sessionRows(under: root, for: bot).map(\.selection.helperID)
+        }
+
+        // Default 5 min: 2-min-old helpers stay visible, 6-min-old helpers auto-hide.
+        #expect(visibleIDs() == ["recent", shellRecent.id])
+
+        // 0 min (Immediately): all finished helpers hide right away.
+        store.setAutoHideFinishedHelpersMinutes(0)
+        #expect(visibleIDs().isEmpty)
+
+        // Raising threshold to 10 min brings back 6-min-old helpers.
+        store.setAutoHideFinishedHelpersMinutes(10)
+        #expect(visibleIDs() == ["recent", "expired", shellRecent.id, shellExpired.id])
+
+        // Disabling auto-hide shows all finished helpers regardless of age.
+        store.setAutoHideFinishedHelpersMinutes(5)
+        store.setAutoHideFinishedHelpers(false)
+        #expect(visibleIDs() == ["recent", "expired", shellRecent.id, shellExpired.id])
     }
 
     private func makeStore() -> AppStore {
