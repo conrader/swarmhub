@@ -5,7 +5,7 @@
 [![MIT license](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/conrader/swarmhub?style=flat-square)](https://github.com/conrader/swarmhub)
 
-**SwarmHub is a native Mac chat app that runs Claude Code, Codex, Gemini CLI, and OpenCode as persistent bots on your Mac or over SSH on your own servers.** You bring the subscriptions or API providers you already use, follow each bot's tool steps as it works, and hand work from one bot to the next.
+**SwarmHub is an open-source Grok Bot alternative for Mac: a native chat app that runs Claude Code, Codex, Gemini CLI, and OpenCode as persistent bots on your Mac or over SSH on your own servers.** You bring the subscriptions or API keys you already use, with no cloud lock-in. Follow each bot's tool steps as it works, hand work from one bot to the next, and move existing Grok Bot chats over with **Bring my Grok bot**.
 
 **$0 · Free forever (MIT)** for SwarmHub. Your AI provider bills separately.
 
@@ -18,13 +18,15 @@
 
 ## Quick start
 
-1. **Download.** Open the [latest release](https://github.com/conrader/swarmhub/releases/latest) and take the `.dmg` from its assets. It is a signed, Apple-notarized build for Apple silicon and Intel Macs on macOS 14 or later. Open it and drag SwarmHub to Applications.
+1. **Download.** Open the [latest release](https://github.com/conrader/swarmhub/releases/latest) and take the `.dmg` from its assets. It is a signed, Apple-notarized build for Apple silicon and Intel Macs on macOS 14 or later. Open it and drag SwarmHub to Applications. Or install it with Homebrew:
+
+   ```sh
+   brew install --cask conrader/swarmhub/swarmhub
+   ```
 2. <a id="try-the-sample"></a>**Try the sample: about 30 seconds, no model quota.** On a fresh install, close the setup window and choose **Look around with sample bots** in the main window. Patch opens with a release-notes request. Choose **Hand off to Scout**, then **Read Patch’s draft** to review the result. Expand **Jarvis** to inspect its **tests** and **rename** sessions. The example is stored locally and uses no model quota.
 3. **Connect your own agents.** Install and sign in to Claude Code, Codex, Gemini CLI (beta), or OpenCode, then follow [Set up your own bots](#set-up-your-own-bots). Bots run on this Mac or on a macOS or Linux server over SSH. Your agent provider handles billing.
 
-<!-- HOMEBREW SLOT. The tap conrader/homebrew-swarmhub is not published yet, so no brew command is offered here.
-     When the cask PR lands and the tap passes its audit, add this line to step 1, beside the DMG:
-     brew install --cask conrader/swarmhub/swarmhub -->
+Already using Grok Bot? Choose **Bring my Grok bot** to import a bot with its instructions and recent chat history; see [Switching from Grok Bot](#switching-from-grok-bot).
 
 If the sample handoff fits how you work, [star SwarmHub on GitHub](https://github.com/conrader/swarmhub). It helps other developers find it.
 
@@ -35,7 +37,8 @@ If the sample handoff fits how you work, [star SwarmHub on GitHub](https://githu
 | Terminal with an agent CLI | You want direct control of one shell session in a project folder. | Read the CLI output in that session. |
 | Cursor | You want an agent to edit the code that is open in your editor. | Inspect its changes and commands beside your code. |
 | Web chat | You want to discuss a question, a screenshot, or an uploaded file in a browser. | Read the reply against what you put in the conversation. |
-| **SwarmHub** | You want named CLI bots on your Mac or SSH server that keep running and pass work to each other. | Open a bot’s chat, expand its tool steps, and answer pending approvals in **Needs Attention**, when supported. |
+| Grok Bot | You want a hosted bot team in the cloud, tied to xAI's Grok. | Read each bot's replies in the Grok Bot app. |
+| **SwarmHub** | You want named CLI bots (Claude Code, Codex, Gemini CLI, OpenCode) on your Mac or SSH server that keep running and pass work to each other. Open source under MIT, $0 forever, with built-in Grok Bot import. | Open a bot’s chat, expand its tool steps, and answer pending approvals in **Needs Attention**, when supported. |
 
 ## How it works
 
