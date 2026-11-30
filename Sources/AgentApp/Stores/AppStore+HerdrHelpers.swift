@@ -510,6 +510,7 @@ extension AppStore {
         // A successful older roster predates detached activity. Malformed data, a failed GET,
         // or an omitted feed from a level-3 bridge still counts as an incomplete observation.
         let unsupported = workspace.map { ($0.bridge?.api ?? 0) < 3 && $0.codejobActivity == nil } ?? false
+        if let quotas = workspace?.aiQuota, herdrAIQuotas[server.id] != quotas { herdrAIQuotas[server.id] = quotas }
         herdrCodejobReads[server.id] = HerdrCodejobRead(server: server, hosts: workspace?.codejobActivity?.hosts,
                                                        observed: observed, unsupported: unsupported)
         let group = herdrBots(on: server).filter { !$0.isReadOnlyArchive }

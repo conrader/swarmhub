@@ -1,4 +1,8 @@
+// The bot MCP tool list in bots/mcp.rs is one large json! literal.
+#![recursion_limit = "256"]
+
 mod activity;
+mod ai_quota;
 mod ai_sign_in;
 mod agent;
 mod alerts;
@@ -796,6 +800,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
                "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"alerts":true,"server_ais":true,
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
+    roster["ai_quota"] = json!(ai_quota::readings(w.history.file()));
     if let Some((session_parents, archived_helper_parents)) = session_parents {
         roster["helper_session_parents"] = json!(session_parents);
         roster["archived_helper_parents"] = json!(archived_helper_parents);

@@ -142,6 +142,8 @@ struct HerdrClient: Sendable {
         var helperResults: Bool? = nil
         var helperSessionParents: [AgentRef]? = nil
         var archivedHelperParents: [ArchivedHelperParent]? = nil
+        /// The AI accounts' usage limits this server's agents reported (`AIQuota`); nil from an older server.
+        var aiQuota: [AIQuota]? = nil
         var codexTurnSteer: Bool? = nil
         var terminalTurnSteer: Bool? = nil
         var launchAttachments: Bool? = nil

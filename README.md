@@ -11,10 +11,7 @@
 
 [Website](https://swarmhub.org) · [Download for Mac](https://github.com/conrader/swarmhub/releases/latest) · [Quick start](#quick-start) · [Features](docs/FEATURES.md) · [Guide](docs/guide.md)
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/chat-main-bot.png">
-  <img src="docs/screenshots/light/chat-main-bot.png" alt="SwarmHub Mac chat showing a team of specialist bots with inline approval cards." width="760">
-</picture>
+<img src="docs/readme/social-preview.png" alt="SwarmHub — Open-source Grok Bot alternative for Mac ($0, MIT): Claude Code, Codex, Gemini CLI, and OpenCode on your Mac or SSH server, with Homebrew install and live chat preview." width="880">
 
 ## Quick start
 
@@ -57,6 +54,11 @@ A message you send while the agent answers goes into the running answer (steer).
 The full picture, with the message flow, the security boundaries and a map of the code, is in [Architecture](docs/architecture.md).
 
 ## What you can do
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark/chat-main-bot.png">
+  <img src="docs/screenshots/light/chat-main-bot.png" alt="SwarmHub Mac chat showing a team of specialist bots with inline approval cards." width="760">
+</picture>
 
 - **Auto mode and per-bot autonomy levels.** Auto mode is on by default: bots work inside their sandboxes and an automatic command reviewer handles routine wider-access requests. Set **Details → Approvals → Autonomy** per bot (or across the whole server) to **Asks first**, **Asks when it matters**, or **Does not ask**.
 - **Server-kept & multi-bot `/goal` loops.** Start `/goal` with optional `--steps`, `--budget` / `--goal-budget`, and file attachments; the server steps the goal even while your Mac sleeps. Lead bots can fan out up to 4 parallel sub-tasks with a shared Goal Scratchpad, cross-provider review gate, and inline **Approve & Run** under **Asks first** autonomy.

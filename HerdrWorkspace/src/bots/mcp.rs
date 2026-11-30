@@ -731,7 +731,8 @@ fn tool_definitions() -> Value {
                             "direction": { "type": "string", "enum": ["increase", "decrease"] },
                             "target": { "type": "number" },
                             "before": { "type": "number" },
-                            "after": { "type": "number" }
+                            "after": { "type": "number" },
+                            "lagging": { "type": "boolean", "description": "True when other people move this number days after the work (stars, followers, sign-ups). A concrete new result then counts as progress while the number is flat." }
                         },
                         "required": ["unit", "direction", "target", "before", "after"]
                     },

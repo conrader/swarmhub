@@ -1,0 +1,70 @@
+import Foundation
+
+/// How much of an AI account's usage limit is used, as its agent program last reported it to a workspace server
+/// (`ai_quota` in the workspace feed). Only programs that report a limit are listed; today that is Codex.
+struct AIQuota: Decodable, Sendable, Equatable {
+    struct Window: Decodable, Sendable, Equatable {
+        let usedPercent: Int
+        var windowMins: Int? = nil
+        /// Unix seconds.
+        var resetsAt: Int64? = nil
+
+        var resetDate: Date? { resetsAt.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
+    }
+
+    let provider: String
+    var plan: String? = nil
+    /// The shorter rolling window and the longer one, as the program names them.
+    var primary: Window? = nil
+    var secondary: Window? = nil
+    let updatedMs: Int64
+
+    static let week = 7 * 24 * 60
+
+    var updated: Date { Date(timeIntervalSince1970: TimeInterval(updatedMs) / 1000) }
+
+    /// The weekly window: the one the program says lasts a week or more, else its longer window when it gives no
+    /// lengths. nil when the account has no weekly limit.
+    var weekly: Window? {
+        let windows = [primary, secondary].compactMap { $0 }
+        if let long = windows.filter({ ($0.windowMins ?? 0) >= Self.week }).max(by: { $0.windowMins! < $1.windowMins! }) { return long }
+        guard let secondary, secondary.windowMins == nil else { return nil }
+        return secondary
+    }
+
+    /// The other window, shown beside the weekly one ("5-hour: 12%").
+    var shortWindow: Window? {
+        guard let weekly else { return primary ?? secondary }
+        return [primary, secondary].compactMap { $0 }.first { $0 != weekly }
+    }
+
+    /// The plan as people say it: "pro" is Pro, "prolite" Pro Lite.
+    var planLabel: String? {
+        guard let plan, !plan.isEmpty else { return nil }
+        let known = ["prolite": "Pro Lite", "promax": "Pro Max", "edu_plus": "Edu Plus", "edu_pro": "Edu Pro", "sci_plus": "Sci Plus"]
+        return known[plan] ?? plan.split(separator: "_").map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
+    }
+
+    /// "5-hour", "Weekly", "30-day": the window's length in words.
+    static func name(of window: Window) -> String {
+        guard let mins = window.windowMins else { return "Limit" }
+        if mins >= week && mins % week == 0 { return mins == week ? "Weekly" : "\(mins / week)-week" }
+        if mins >= 24 * 60 && mins % (24 * 60) == 0 { return "\(mins / (24 * 60))-day" }
+        if mins >= 60 && mins % 60 == 0 { return "\(mins / 60)-hour" }
+        return "\(mins)-minute"
+    }
+
+    /// One reading per provider across every server: the newest, since all of a provider's agents on one account
+    /// report the same limit.
+    static func merged(_ readings: [[AIQuota]]) -> [AIQuota] {
+        var newest: [String: AIQuota] = [:]
+        for reading in readings.joined() where newest[reading.provider].map({ $0.updatedMs < reading.updatedMs }) ?? true {
+            newest[reading.provider] = reading
+        }
+        return newest.values.sorted { $0.provider.localizedStandardCompare($1.provider) == .orderedAscending }
+    }
+
+    enum Level: Equatable { case normal, high, critical }
+
+    static func level(_ percent: Int) -> Level { percent >= 95 ? .critical : percent >= 80 ? .high : .normal }
+}

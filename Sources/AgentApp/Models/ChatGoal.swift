@@ -217,6 +217,7 @@ struct ChatGoal: Codable, Equatable {
         let strategy = """
         Keep the user's objective, named target and constraints in scope. Take the largest useful authorized action now. A helper is optional unless the user requires delegation. If a method fails, do independent work yourself. An approval applies only to its stated action. Never retry or substitute a denied action.
         Check the current state first. If the objective is already met, report complete with evidence even if another actor achieved it. For a numeric target measure the same resource before and after in the same unit. Include measurement in the final JSON: {"unit":"GB","direction":"increase","target":20,"before":2,"after":3}. Use the actual unit and target; direction is increase or decrease. Report no_progress for unchanged results. Requests, handoffs and repeated status checks alone are not progress.
+        If other people move the number days after the work (stars, followers, sign-ups, reviews), add "lagging":true to measurement: a concrete new result then counts as progress while the number is flat. Complete still needs the target reached.
         If only a method is blocked and a different authorized action is available, include alternateAction naming that concrete action. If the objective itself needs a decision, report blocked and ask once.
         """
         if instructions.utf8.count + strategy.utf8.count + 1 <= HerdrClient.messageBytes {
@@ -253,6 +254,8 @@ struct ChatGoal: Codable, Equatable {
                 } else if result.outcome == .complete && !reading.reached {
                     report.outcome = .noProgress
                     report.evidence = "The reported measurement is short of the target. " + result.evidence
+                } else if result.outcome == .progress && reading.lagging == true && freeSpaceThreshold == nil {
+                    // A threshold the objective names is the bot's own work to move, so it never lags.
                 } else if result.outcome == .progress && (!reading.improves(reading.before) || bestMeasurement.map({ !reading.improves($0.after) }) == true) {
                     report.outcome = .noProgress
                 }
@@ -277,6 +280,9 @@ struct ChatGoal: Codable, Equatable {
         guard let reading, accepts(reading), bestMeasurement.map({ reading.improves($0.after) }) ?? true else { return }
         bestMeasurement = reading
     }
+
+    /// Said when a goal stalls on a number its steps did not move: the goal may need another kind of target.
+    static let flatHint = "The measured number did not move. If other people move it, days after the work (stars, followers, sign-ups), change the goal to what the bot does: for example \"get listed in 10 places that link to the repo\" instead of \"reach 50 stars\". Or resume it: the bot can mark such a number lagging."
 
     @discardableResult mutating func finish(_ result: Report) -> Report {
         guard state == .running, attempt == result.iteration else { return result }
@@ -306,7 +312,8 @@ struct ChatGoal: Codable, Equatable {
         }
         if state == .queued, stopAtStepLimit() { return report }
         if state == .queued, stalls >= 2 {
-            wait("Two steps produced no new progress. " + detail)
+            let flat = result.measurement.map { $0.lagging != true && !$0.improves($0.before) } ?? false
+            wait("Two steps produced no new progress. " + (flat ? Self.flatHint + " " : "") + detail)
         }
         return report
     }
