@@ -848,6 +848,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
                "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"job_log":true,"alerts":true,"server_ais":true,
+               "remote_hosts":remote_hosts(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
     roster["ai_quota"] = json!(ai_quota::readings(w.history.file()));

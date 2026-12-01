@@ -33,7 +33,9 @@ The workspace server listens only on its own machine (`127.0.0.1:8787`). The pho
    SWARMHUB_REMOTE_HOSTS=yourserver.your-tailnet.ts.net:8444
    ```
    Requests on that address must carry the access token and no browser `Origin`, so a web page can't use it, and the browser workspace itself stays on loopback. See [Remote native clients](../../HerdrWorkspace/README.md#remote-native-clients).
-3. On the iPhone, turn Tailscale on, open SwarmHub and enter `https://yourserver.your-tailnet.ts.net:8444` and the server's `SWARMHUB_ACCESS_TOKEN`. The token is kept in the iPhone Keychain, on this device only.
+3. On the Mac, open **Settings → Servers → Connect your iPhone → Show QR code**. On the iPhone, turn Tailscale on and scan the code, either in SwarmHub (**Scan the code from your Mac**) or with the Camera app, which opens SwarmHub. The code is `swarmhub://connect?v=1&address=…&token=…`; it holds the access token, so the Mac hides it again after two minutes.
+
+   Without the Mac, enter `https://yourserver.your-tailnet.ts.net:8444` and the server's `SWARMHUB_ACCESS_TOKEN` by hand. Either way the token is kept in the iPhone Keychain, on this device only.
 
 ## Build and test
 
