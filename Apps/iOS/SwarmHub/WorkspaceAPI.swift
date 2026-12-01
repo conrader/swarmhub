@@ -1,0 +1,276 @@
+import Foundation
+
+/// The workspace server's HTTP API, as much of it as the phone uses (`HerdrWorkspace/README.md`, "Bots on the
+/// server"). Every request carries the access token; the server lets a native client in on an address listed in
+/// `SWARMHUB_REMOTE_HOSTS`, such as a `tailscale serve` name.
+struct WorkspaceAPI: Sendable {
+    let base: URL
+    let token: String
+    var session: URLSession = .shared
+
+    enum Failure: LocalizedError, Equatable {
+        case badAddress, unauthorized, forbidden, unreachable(String), http(Int, String), undecodable
+
+        var errorDescription: String? {
+            switch self {
+            case .badAddress: "Enter the server address, for example https://serwerdmt.tail1234.ts.net:8444."
+            case .unauthorized: "The access token was not accepted. Copy it again from the server."
+            case .forbidden: "The server refused this address. Add it to SWARMHUB_REMOTE_HOSTS on the server and restart the workspace."
+            case .unreachable(let why): "The server could not be reached. Check that Tailscale is on. (\(why))"
+            case .http(_, let reason): reason
+            case .undecodable: "The server answered in a way this app does not understand. Update the app or the server."
+            }
+        }
+    }
+
+    /// `https://host:port` from what the person typed; plain `http` only for a loopback address.
+    static func address(_ typed: String) -> URL? {
+        var text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        while text.hasSuffix("/") { text.removeLast() }
+        if !text.contains("://") { text = "https://" + text }
+        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty,
+              url.path.isEmpty || url.path == "/", url.query == nil else { return nil }
+        if scheme == "https" { return url }
+        if scheme == "http", ["127.0.0.1", "localhost"].contains(host.lowercased()) { return url }
+        return nil
+    }
+
+    static let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }()
+
+    func request(_ path: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval = 20) -> URLRequest {
+        var request = URLRequest(url: URL(string: path, relativeTo: base)!.absoluteURL, timeoutInterval: timeout)
+        request.httpMethod = method
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("ios", forHTTPHeaderField: "X-SwarmHub-App")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return request
+    }
+
+    func send<T: Decodable>(_ request: URLRequest, as type: T.Type = T.self) async throws -> T {
+        let (data, response): (Data, URLResponse)
+        do { (data, response) = try await session.data(for: request) }
+        catch { throw Failure.unreachable(error.localizedDescription) }
+        guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
+        switch http.statusCode {
+        case 200..<300:
+            do { return try Self.decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data) }
+            catch { throw Failure.undecodable }
+        case 401: throw Failure.unauthorized
+        case 403: throw Failure.forbidden
+        default:
+            let reason = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error
+            throw Failure.http(http.statusCode, reason ?? "The server answered with status \(http.statusCode).")
+        }
+    }
+
+    func get<T: Decodable>(_ path: String, as type: T.Type = T.self) async throws -> T {
+        try await send(request(path), as: type)
+    }
+
+    func post<T: Decodable>(_ path: String, json: Any, as type: T.Type = T.self) async throws -> T {
+        let body = try JSONSerialization.data(withJSONObject: json, options: [.fragmentsAllowed])
+        return try await send(request(path, method: "POST", body: body), as: type)
+    }
+
+    private struct ErrorBody: Decodable { let error: String }
+    struct Empty: Decodable {}
+
+    static func segment(_ text: String) -> String {
+        text.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? text
+    }
+
+    // MARK: Reading
+
+    func workspace() async throws -> Workspace { try await get("/api/workspace") }
+    func bots() async throws -> Directory { try await get("/api/bots") }
+    func profiles() async throws -> [Profile] { try await get("/api/profiles") }
+
+    func history(_ session: SessionRef, before: Int? = nil) async throws -> HistoryPage {
+        var path = "/api/history/\(Self.segment(session.core))/\(Self.segment(session.address))/\(session.createdMs)"
+        if let before { path += "?before=\(before)" }
+        return try await get(path)
+    }
+
+    func botHistory(bot: String, after: Int? = nil, limit: Int = 200) async throws -> BotHistory {
+        var path = "/api/bots/history?limit=\(limit)"
+        if !bot.isEmpty { path += "&bot=\(Self.segment(bot))" }
+        if let after { path += "&after=\(after)" }
+        return try await get(path)
+    }
+
+    func mission(bot: String) async throws -> MissionPage { try await get("/api/bots/\(Self.segment(bot))/mission?limit=60") }
+    func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
+
+    // MARK: Acting
+
+    func markRead(bot: String, through: Int) async throws {
+        let _: Empty = try await post("/api/bots/\(Self.segment(bot))/read", json: ["through": through])
+    }
+
+    func decide(approval id: String, _ decision: String) async throws {
+        let _: Empty = try await post("/api/approvals/\(Self.segment(id))", json: decision)
+    }
+
+    func message(_ agent: Agent, core: String, text: String) async throws {
+        let _: Empty = try await post("/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/messages",
+                                      json: ["text": text, "expected_core": core])
+    }
+
+    /// Starts an agent; `body` is the JSON of `MobileStore.launchBody`.
+    func launch(_ body: Data) async throws -> Launched { try await send(request("/api/agents", method: "POST", body: body)) }
+
+    func changeMission(bot: String, _ action: String) async throws {
+        let _: Empty = try await post("/api/bots/\(Self.segment(bot))/mission/\(action)", json: [String: String]())
+    }
+}
+
+// MARK: - What the server sends
+
+struct Workspace: Decodable, Sendable {
+    struct Bridge: Decodable, Sendable { let version: String }
+    struct Template: Decodable, Sendable, Equatable {
+        let name: String
+        var error: String? = nil
+        var modelAgent: String? = nil
+        var models: [Model]? = nil
+        struct Model: Decodable, Sendable, Equatable { let id: String }
+    }
+    let core: String
+    var bridge: Bridge? = nil
+    var agents: [Agent] = []
+    var templates: [Template] = []
+    var botMissions: Bool? = nil
+}
+
+struct Agent: Decodable, Sendable, Equatable {
+    struct Status: Decodable, Sendable, Equatable { let state: String }
+    let address: String
+    let name: String
+    let state: String
+    let createdMs: Int64
+    var status: Status? = nil
+    var parent: Parent? = nil
+    struct Parent: Decodable, Sendable, Equatable {}
+}
+
+struct Bot: Decodable, Sendable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let agentName: String
+    let main: Bool
+    let template: String
+    let model: String
+    let instructions: String
+    var projects: [Int] = []
+    var unread: Int = 0
+    var readThrough: Int = 0
+}
+
+struct Directory: Decodable, Sendable {
+    let bots: [Bot]
+    let main: String?
+}
+
+struct SessionRef: Decodable, Sendable, Hashable {
+    let core: String
+    let address: String
+    let createdMs: Int64
+}
+
+/// A saved agent identity on the server; a bot's is the one whose `runtime_name` is the bot's agent name.
+struct Profile: Decodable, Sendable {
+    let id: Int
+    var runtimeName: String? = nil
+    var sessions: [SessionRef] = []
+}
+
+struct HistoryPage: Decodable, Sendable {
+    struct Item: Decodable, Sendable, Equatable, Identifiable {
+        let id: Int
+        let kind: String
+        let state: String
+        let text: String
+        let atMs: Int64
+    }
+    let items: [Item]
+    let before: Int?
+}
+
+struct BotHistory: Decodable, Sendable {
+    struct Entry: Decodable, Sendable, Equatable, Identifiable {
+        let id: Int
+        let kind: String
+        let text: String
+        let atMs: Int64
+        let unread: Bool
+        var code: String? = nil
+        var journal: Int? = nil
+    }
+    let items: [Entry]
+    let more: Bool
+    var missions: [Mission]? = nil
+}
+
+struct Mission: Decodable, Sendable, Equatable, Identifiable {
+    struct Metric: Decodable, Sendable, Equatable, Identifiable {
+        let name: String
+        let unit: String
+        let first: Double
+        let latest: Double
+        var weekAgo: Double? = nil
+        var id: String { name }
+    }
+    let id: Int
+    let bot: String
+    let objective: String
+    let state: String
+    var pause: String? = nil
+    let intervalSeconds: Int
+    let cycle: Int
+    let nextMs: Int64
+    let running: Bool
+    let stalls: Int
+    let detail: String
+    let nextStep: String
+    var metrics: [Metric]? = nil
+}
+
+struct MissionPage: Decodable, Sendable {
+    struct Entry: Decodable, Sendable, Equatable, Identifiable {
+        let id: Int
+        let cycle: Int
+        let kind: String
+        let text: String
+        let atMs: Int64
+    }
+    let mission: Mission?
+    var journal: [Entry]? = nil
+}
+
+struct Approvals: Decodable, Sendable {
+    struct Pending: Decodable, Sendable, Equatable, Identifiable {
+        let id: String
+        let agent: String
+        let tool: String
+        var provider: String? = nil
+        var cwd: String? = nil
+        var arguments: String? = nil
+        var expiresMs: Int64? = nil
+    }
+    let pending: [Pending]
+}
+
+struct Launched: Decodable, Sendable {
+    struct FirstMessage: Decodable, Sendable { let sent: Bool; var reason: String? = nil }
+    let address: String
+    let createdMs: Int64
+    var firstMessage: FirstMessage? = nil
+}

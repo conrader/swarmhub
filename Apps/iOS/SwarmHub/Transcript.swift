@@ -1,0 +1,209 @@
+import Foundation
+
+/// One line of a bot's chat on the phone.
+struct ChatLine: Identifiable, Equatable, Sendable {
+    enum Role: Equatable, Sendable { case person, bot, system }
+    let id: String
+    let role: Role
+    let text: String
+    let atMs: Int64
+    /// What the person answered, when the line is an answer to a question card.
+    var answering: String? = nil
+    /// A question card in a bot's reply: the question and its options.
+    var choices: Choices? = nil
+    /// The line has not reached the agent (yet).
+    var pending: Bool = false
+
+    struct Choices: Equatable, Sendable {
+        let prompt: String
+        let options: [String]
+    }
+}
+
+/// Turns what the server keeps into what a person reads: their own messages without the app's wrapping, the bot's
+/// replies without hidden blocks and report lines, and what the workspace typed by itself as short system lines.
+enum Transcript {
+    static let firstTaskMarker = "\n\nMy first message:\n"
+    static let instructionsLead = "Standing instructions for this whole conversation:\n"
+
+    /// The first task of a new agent, as the Mac app writes it: the bot's standing instructions, then the message.
+    static func firstTask(_ text: String, instructions: String) -> String {
+        let rules = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        return rules.isEmpty ? text : instructionsLead + String(decoding: rules.utf8.prefix(14_000), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) + firstTaskMarker + text
+    }
+
+    /// The answer to a question card, as the Mac app sends it.
+    static func answer(_ option: String, to prompt: String, from bot: String) -> String {
+        "In reply to “\(bot): \(prompt)”\n\(option)"
+    }
+
+    static func lines(from items: [HistoryPage.Item]) -> [ChatLine] {
+        items.compactMap(line)
+    }
+
+    static func line(_ item: HistoryPage.Item) -> ChatLine? {
+        let id = "h\(item.id)"
+        switch item.kind {
+        case "task":
+            return task(item.text, id: id, at: item.atMs, state: item.state)
+        case "reply":
+            let (text, choices) = reply(item.text)
+            guard !text.isEmpty || choices != nil else { return nil }
+            return ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices)
+        default:
+            return nil
+        }
+    }
+
+    static func task(_ raw: String, id: String, at: Int64, state: String) -> ChatLine? {
+        var text = raw
+        if text.hasPrefix(instructionsLead), let range = text.range(of: firstTaskMarker) {
+            text = String(text[range.upperBound...])
+        }
+        // The workspace's standing notes go before the first thing it types to a new agent: show what follows them.
+        if text.hasPrefix("[SwarmHub notes") {
+            let parts = text.components(separatedBy: "\n\n")
+            if let at = parts.indices.dropFirst().last(where: { !parts[$0].hasPrefix("-") && !parts[$0].hasPrefix(" ") }) {
+                text = parts[at...].joined(separator: "\n\n")
+            } else {
+                return ChatLine(id: id, role: .system, text: "SwarmHub notes for this bot", atMs: at)
+            }
+        }
+        // The workspace adds the person's time zone to what is typed; it is not part of what they wrote.
+        text = stripProfile(text)
+        // A task the workspace typed by itself: another bot's message, a check-in, a goal step, a mission cycle.
+        if let lead = workspaceLead(text) {
+            return ChatLine(id: id, role: .system, text: lead, atMs: at)
+        }
+        let pending = ["pending", "not_sent", "start_not_observed", "unconfirmed"].contains(state)
+        if text.hasPrefix("In reply to “"), let end = text.range(of: "”\n") {
+            let quoted = String(text[text.index(text.startIndex, offsetBy: 13)..<end.lowerBound])
+            let answer = String(text[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return ChatLine(id: id, role: .person, text: answer, atMs: at, answering: quoted, pending: pending)
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return ChatLine(id: id, role: .person, text: trimmed, atMs: at, pending: pending)
+    }
+
+    static func stripProfile(_ text: String) -> String {
+        guard let open = text.range(of: "[SwarmHub person profile]"),
+              let close = text.range(of: "[/SwarmHub person profile]", range: open.upperBound..<text.endIndex) else { return text }
+        var out = text
+        out.removeSubrange(open.lowerBound..<close.upperBound)
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// A reply as blocks to show: headings, list items and paragraphs, each with inline markdown.
+    enum Block: Equatable { case heading(String), item(String), text(String), code(String) }
+
+    static func blocks(_ text: String) -> [Block] {
+        var blocks: [Block] = [], paragraph: [String] = [], code: [String]? = nil
+        func flush() { if !paragraph.isEmpty { blocks.append(.text(paragraph.joined(separator: "\n"))); paragraph = [] } }
+        for line in text.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if var open = code {
+                if trimmed.hasPrefix("```") { blocks.append(.code(open.joined(separator: "\n"))); code = nil } else { open.append(line); code = open }
+                continue
+            }
+            if trimmed.hasPrefix("```") { flush(); code = []; continue }
+            if trimmed.isEmpty { flush(); continue }
+            if trimmed.hasPrefix("#") {
+                let heading = trimmed.drop { $0 == "#" }
+                if heading.first == " " { flush(); blocks.append(.heading(heading.trimmingCharacters(in: .whitespaces))); continue }
+            }
+            if let item = listItem(trimmed), !trimmed.first!.isNumber { flush(); blocks.append(.item(item)); continue }
+            paragraph.append(line)
+        }
+        if let open = code { blocks.append(.code(open.joined(separator: "\n"))) }
+        flush()
+        return blocks
+    }
+
+    /// "Mission cycle 4" for `[Mission cycle 4, from SwarmHub] …`; nil for text the person wrote.
+    static func workspaceLead(_ text: String) -> String? {
+        guard text.hasPrefix("["), let close = text.firstIndex(of: "]") else { return nil }
+        let inside = text[text.index(after: text.startIndex)..<close]
+        guard inside.contains("SwarmHub") || inside.hasPrefix("Message from the bot") else { return nil }
+        let label = inside.replacingOccurrences(of: ", from SwarmHub", with: "")
+            .replacingOccurrences(of: ", passed on by SwarmHub", with: "")
+        if label == "From SwarmHub" {
+            let rest = text[text.index(after: close)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            return String(rest.prefix(140))
+        }
+        return String(label.prefix(140))
+    }
+
+    /// A reply without ```swarmhub blocks and a goal or mission report line; a ```choices block becomes a card.
+    static func reply(_ raw: String) -> (String, ChatLine.Choices?) {
+        var kept: [String] = []
+        var choices: ChatLine.Choices?
+        var fence: (language: String, body: [String])?
+        for line in raw.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if var open = fence {
+                if trimmed.hasPrefix("```") && trimmed.allSatisfy({ $0 == "`" }) {
+                    if open.language == "choices", let card = card(open.body) { choices = card }
+                    else if open.language != "swarmhub" && open.language != "choices" {
+                        kept.append("```" + open.language); kept.append(contentsOf: open.body); kept.append("```")
+                    }
+                    fence = nil
+                } else {
+                    open.body.append(line); fence = open
+                }
+                continue
+            }
+            if trimmed.hasPrefix("```") {
+                let language = trimmed.dropFirst(3).split(separator: " ").first.map { String($0).lowercased() } ?? ""
+                fence = (language, [])
+                continue
+            }
+            kept.append(line)
+        }
+        // An unclosed fence is a reply still being written: keep what it holds unless it is hidden.
+        if let open = fence, open.language != "swarmhub", open.language != "choices" { kept.append(contentsOf: open.body) }
+        while let last = kept.last, last.trimmingCharacters(in: .whitespaces).isEmpty { kept.removeLast() }
+        if let last = kept.last, isReportLine(last) { kept.removeLast() }
+        return (kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), choices)
+    }
+
+    static func isReportLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("{"), trimmed.hasSuffix("}"),
+              let object = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8)) as? [String: Any] else { return false }
+        return object["iteration"] != nil || object["cycle"] != nil
+    }
+
+    static func card(_ body: [String]) -> ChatLine.Choices? {
+        var prompt: [String] = [], options: [String] = []
+        for line in body where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let option = listItem(line) { options.append(option) } else { prompt.append(line.trimmingCharacters(in: .whitespaces)) }
+        }
+        return options.count >= 2 ? .init(prompt: prompt.joined(separator: " "), options: options) : nil
+    }
+
+    /// `- x`, `* x`, `+ x`, `1. x` or `1) x` → `x`.
+    static func listItem(_ line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if let first = trimmed.first, "-*+".contains(first), trimmed.dropFirst().first == " " {
+            let rest = trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            return rest.isEmpty ? nil : rest
+        }
+        let digits = trimmed.prefix { $0.isASCII && $0.isNumber }
+        guard !digits.isEmpty, digits.count <= 3 else { return nil }
+        let rest = trimmed.dropFirst(digits.count)
+        guard let mark = rest.first, mark == "." || mark == ")", rest.dropFirst().first == " " else { return nil }
+        let option = rest.dropFirst(2).trimmingCharacters(in: .whitespaces)
+        return option.isEmpty ? nil : option
+    }
+
+    /// A workspace notice or a bot's words to a turn the workspace started, from the bot's history.
+    static func line(_ entry: BotHistory.Entry) -> ChatLine? {
+        switch entry.kind {
+        case "notice":
+            return ChatLine(id: "b\(entry.id)", role: .system, text: entry.text, atMs: entry.atMs)
+        default:
+            return nil
+        }
+    }
+}

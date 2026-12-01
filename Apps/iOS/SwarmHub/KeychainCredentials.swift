@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 struct KeychainCredentials {
-    private let service = "com.konrad.swarmhub.ios.backends"
+    private let service = "com.konrad.swarmhub.ios.workspace"
     func read(_ account: String) throws -> String? {
         var query = base(account)
         query[kSecReturnData] = true; query[kSecMatchLimit] = kSecMatchLimitOne

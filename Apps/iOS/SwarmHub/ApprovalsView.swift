@@ -1,0 +1,58 @@
+import SwiftUI
+
+/// Tool actions an agent is waiting on: allow once, or deny. They expire within a minute on the server.
+struct ApprovalsView: View {
+    @EnvironmentObject private var store: MobileStore
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.approvals) { approval in
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(approval.tool).font(.headline)
+                            Spacer()
+                            Text(approval.agent).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let arguments = ApprovalText.arguments(approval.arguments) {
+                            Text(arguments).font(.system(.footnote, design: .monospaced)).lineLimit(8).textSelection(.enabled)
+                        }
+                        if let cwd = approval.cwd, !cwd.isEmpty {
+                            Text(cwd).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        HStack {
+                            Button("Allow") { Task { await store.decide(approval, "approve") } }.buttonStyle(.borderedProminent)
+                            Button("Deny", role: .destructive) { Task { await store.decide(approval, "deny") } }.buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+            .overlay {
+                if store.approvals.isEmpty {
+                    EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "When an agent asks to run something that needs your yes, it shows here.")
+                }
+            }
+            .refreshable { await store.refresh() }
+            .navigationTitle("Approvals")
+            .task {
+                // A request expires within a minute: look more often while this tab is open.
+                while !Task.isCancelled {
+                    await store.refresh()
+                    try? await Task.sleep(for: .seconds(5))
+                }
+            }
+        }
+    }
+}
+
+enum ApprovalText {
+    /// The tool's arguments as the agent sent them, pretty-printed when they are JSON.
+    static func arguments(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        guard let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) else { return raw }
+        if let dictionary = object as? [String: Any], dictionary.count == 1, let command = dictionary["command"] as? String { return command }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]) else { return raw }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
