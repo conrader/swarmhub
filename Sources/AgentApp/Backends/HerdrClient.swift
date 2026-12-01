@@ -150,6 +150,8 @@ struct HerdrClient: Sendable {
         var aiQuota: [AIQuota]? = nil
         var codexTurnSteer: Bool? = nil
         var terminalTurnSteer: Bool? = nil
+        /// The server takes a steer into an agent's turn in progress that the app did not start (`steerCurrentTurn`).
+        var currentTurnSteer: Bool? = nil
         var launchAttachments: Bool? = nil
         var groupWorkflowFile: Bool? = nil
         func launchTemplate(named name: String?) -> Template? {
@@ -626,6 +628,18 @@ struct HerdrClient: Sendable {
             let receipt: Receipt
             if files.isEmpty { receipt = try await post(path, body) }
             else { receipt = try await postFileTask(path + "/with-files", body, files: files) }
+            guard receipt.delivered else { throw Failure.unconfirmedDelivery }
+        } catch Failure.http(let code, _) where code >= 500 { throw Failure.unconfirmedDelivery }
+    }
+
+    /// Adds `text` to the turn `agent` is working on now, whoever started it: a check-in, a mission cycle, another bot.
+    /// Throws when that turn ended or cannot take it; the caller then keeps the message queued.
+    func steerCurrentTurn(of agent: Agent, core: String, text: String) async throws {
+        struct Receipt: Decodable { let delivered: Bool }
+        try Self.validateMessage(text)
+        let body = ["text": Self.plain(text, bytes: Int.max), "expected_core": core, "reference": "current"]
+        do {
+            let receipt: Receipt = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/steer", body)
             guard receipt.delivered else { throw Failure.unconfirmedDelivery }
         } catch Failure.http(let code, _) where code >= 500 { throw Failure.unconfirmedDelivery }
     }

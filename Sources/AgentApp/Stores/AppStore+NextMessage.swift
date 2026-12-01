@@ -10,7 +10,7 @@ struct QueuedNextMessage {
     var anchorID: UUID
     /// Only the original live reply may take this waiting message as guidance. Relaunch uses the normal queue.
     var startupTarget: StartupSteerTarget?
-    let predecessor: QueuePredecessor
+    var predecessor: QueuePredecessor
     var restored = false
     init(id: UUID = UUID(), conversation: any Conversation, bubble: ChatMessage, kind: NextMessageRecord.Kind = .steer, anchorID: UUID? = nil,
          predecessor: QueuePredecessor = .conversation, restored: Bool = false) {
@@ -191,10 +191,52 @@ extension AppStore {
                       (try? await client.approvals(for: name).isEmpty) == true,
                       herdrServer(for: bot) == server, turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
             } else if let agent {
+                if agent.status?.state == "working", next.bubble.metadata[TurnWaitCopy.busyCore] != nil,
+                   workspace.currentTurnSteer == true, let core = workspace.core {
+                    await steerIntoServerTurn(next, bot: bot, agent: agent, core: core, client: client)
+                    return
+                }
                 guard agent.status?.state == "idle" || agent.status?.state == "done" else { return }
             }
             TurnWaitCopy.clearDestination(of: next.bubble)
         }
+    }
+
+    /// The bot is busy with work the app did not start (a check-in, a mission cycle, another bot). Instead of waiting
+    /// for that work to end, the message joins it, like a steer into an answer the app started. A message with files,
+    /// or one the server turns down, keeps waiting.
+    private func steerIntoServerTurn(_ next: QueuedNextMessage, bot: Bot, agent: HerdrClient.Agent, core: String, client: HerdrClient) async {
+        let user = next.bubble
+        guard next.kind == .turn, user.attachments.isEmpty, tracksPredecessor(of: user, in: bot),
+              turn(in: bot) == nil, !turns.inFlightSteers.contains(user.id),
+              let index = turns.nextMessages.firstIndex(where: { $0.id == next.id }),
+              turns.nextMessages.firstIndex(where: { $0.conversation === bot }) == index,
+              recordNextMessage(next, .submitting) else { return }
+        turns.inFlightSteers.insert(user.id)
+        let outcome: String
+        do {
+            try await client.steerCurrentTurn(of: agent, core: core, text: user.modelText.trimmingCharacters(in: .whitespacesAndNewlines))
+            outcome = "server"
+        } catch HerdrClient.Failure.unconfirmedDelivery {
+            outcome = "uncertain"
+        } catch {
+            turns.inFlightSteers.remove(user.id)
+            recordNextMessage(next, .waiting)
+            return
+        }
+        turns.inFlightSteers.remove(user.id)
+        turns.nextMessages.removeAll { $0.id == next.id }
+        recordNextMessage(next, .removed)
+        endWait(user, in: bot)
+        TurnWaitCopy.clearDestination(of: user)
+        user.metadata[SteerKey.steer] = outcome
+        // The message after it no longer waits for a reply of its own to this one: it joins the same work next.
+        if let follower = turns.nextMessages.firstIndex(where: { $0.conversation === bot }),
+           turns.nextMessages[follower].predecessor == .message(user.id) {
+            turns.nextMessages[follower].predecessor = .independent
+            recordNextMessage(turns.nextMessages[follower], .waiting)
+        }
+        objectWillChange.send(); save()
     }
 
     private func startNextMessage(_ next: QueuedNextMessage) -> Bool {

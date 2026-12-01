@@ -34,6 +34,7 @@ enum SteerCopy {
         case "next": return "Sends as the next message when the answer ends"
         case "sentNext": return "It did not get into that answer, so it was sent as your next message"
         case "delivered": return "Delivered"
+        case "server": return "Sent into the bot's current task"
         default: return "Delivery unconfirmed"
         }
     }

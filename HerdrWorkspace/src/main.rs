@@ -847,7 +847,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"job_log":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"job_log":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
@@ -1476,7 +1476,12 @@ async fn steer_files(State(w): State<Workspace>, Path(target): Path<(String, u64
     steer_turn(w, target, body, files).await
 }
 
+/// A steer `reference` that names no app turn: the agent's turn in progress, whoever started it (a check-in, a mission
+/// cycle, another bot). The person's message then joins that work instead of waiting for it to end.
+pub(crate) const CURRENT_TURN: &str = "current";
+
 fn validate_turn_reference(reference: &str) -> Result<(), Failure> {
+    if reference == CURRENT_TURN { return Ok(()); }
     if reference.len() == 36 && reference.bytes().enumerate().all(|(i, c)| {
         if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() }
     }) {

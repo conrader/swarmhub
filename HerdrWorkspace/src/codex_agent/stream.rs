@@ -550,6 +550,9 @@ async fn connect_with_settings(socket: &Path, experimental: bool) -> Option<Conn
 fn matching_turn<'a>(thread: &'a Value, reference: &str) -> Option<&'a str> {
     if other_conversation(thread) { return None; }
     let turn = thread["turns"].as_array()?.last()?;
+    if reference == crate::CURRENT_TURN {
+        return (turn["status"] == "inProgress").then(|| turn["id"].as_str()).flatten();
+    }
     let marker = format!("[SwarmHub turn {reference}]");
     let first = turn["items"].as_array()?.iter().find(|item| item["type"] == "userMessage")?;
     (turn["status"] == "inProgress" && first["content"].as_array()?.iter().any(|part|
@@ -1238,6 +1241,19 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_current_turn_is_any_turn_in_progress_of_the_main_thread() {
+        let thread = |status: &str| json!({"turns":[{"id":"t1","status":"completed","items":[]},
+            {"id":"t2","status":status,"items":[{"type":"userMessage","content":[{"type":"text","text":"Check-in: release"}]}]}]});
+        assert_eq!(matching_turn(&thread("inProgress"), crate::CURRENT_TURN), Some("t2"));
+        assert_eq!(matching_turn(&thread("completed"), crate::CURRENT_TURN), None);
+        // A marked reference still needs its own marker.
+        assert_eq!(matching_turn(&thread("inProgress"), "0b0c3f1e-1111-4222-8333-944455556666"), None);
+        let mut helper = thread("inProgress");
+        helper["parentThreadId"] = json!("root");
+        assert_eq!(matching_turn(&helper, crate::CURRENT_TURN), None);
+    }
 
     const THREAD: &str = "01a1e5a6-7873-7061-a779-4d9011c1989e";
 

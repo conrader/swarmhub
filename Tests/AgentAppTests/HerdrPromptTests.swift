@@ -9,6 +9,9 @@ private final class PromptBridge: @unchecked Sendable {
     private var screen = "", state = "blocked"
     private var kind = "permission"
     private var childAnswered: Bool?
+    private var currentSteer = false
+    /// Texts the app steered into the agent's turn in progress (`reference: "current"`).
+    let steered = AwaitableLog<String>()
     let agentName: String
     init(agentName: String) { self.agentName = agentName }
 
@@ -17,6 +20,7 @@ private final class PromptBridge: @unchecked Sendable {
     func ready() { lock.withLock { state = "idle" } }
     func helper(answered: Bool) { lock.withLock { state = "idle"; childAnswered = answered } }
     func move() { lock.withLock { state = "working" } }
+    func takesCurrentSteer() { lock.withLock { currentSteer = true } }
 
     func session() -> (address: String, session: URLSession) {
         let (host, session) = MockHTTPProtocol.serve { [self] in answer($0) }
@@ -35,7 +39,15 @@ private final class PromptBridge: @unchecked Sendable {
                     agents.append(["address": "t8", "created_ms": 10, "name": "Helper", "state": "live",
                                    "status": ["state": "done"], "parent": ["address": "t7", "created_ms": 9]])
                 }
-                return (200, ["core": "c", "version": "1", "agents": agents, "end_if_idle": true, "templates": [template]])
+                return (200, ["core": "c", "version": "1", "agents": agents, "end_if_idle": true, "templates": [template],
+                              "current_turn_steer": currentSteer])
+            case "POST /api/agents/t7/9/steer":
+                let body = promptRequestBody(request)
+                guard currentSteer, state == "working", body["reference"] as? String == "current", body["expected_core"] as? String == "c" else {
+                    return (409, ["error": "The intended turn is no longer available."])
+                }
+                steered.append(body["text"] as? String ?? "")
+                return (200, ["delivered": true])
             case "GET /api/agents/t7/9/helpers":
                 workspaceReads.append(childAnswered == true ? "helper answered" : "waiting for helper")
                 return (200, ["core": "c", "parent": ["address": "t7", "created_ms": 9],
@@ -47,6 +59,16 @@ private final class PromptBridge: @unchecked Sendable {
             }
         }
     }
+}
+
+private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
+    var data = request.httpBody ?? Data()
+    if data.isEmpty, let stream = request.httpBodyStream {
+        stream.open(); defer { stream.close() }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable { let read = stream.read(&buffer, maxLength: buffer.count); if read <= 0 { break }; data.append(buffer, count: read) }
+    }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
 }
 
 /// An agent that waits in its terminal is something the person can act on from the chat.
@@ -134,6 +156,35 @@ private final class PromptBridge: @unchecked Sendable {
         again.resumeRestoredNextMessages()
         #expect(!again.anyTurnRunning && !again.hasWaitingTurn(in: again.bots[0]))
         #expect(next.calls.all == expected)
+    }
+
+    /// The bot is busy with work the app did not start (a check-in, a mission cycle). The person's messages join that
+    /// work in order instead of waiting for it to end.
+    @Test func messagesToABotBusyWithServerWorkJoinThatWorkInOrder() async throws {
+        let first = ScriptedTurnBackend(steerless: true)
+        let (store, bot) = steerStore(first, url: temporaryStore())
+        let bridge = PromptBridge(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id))
+        bridge.takesCurrentSteer()
+        let served = bridge.session()
+        store.saveHerdrServer(HerdrServer(id: HerdrServer.defaultID, name: "Studio", kind: .address, address: served.address), token: "t")
+        store.herdrClientSetup = { $0.session = served.session }
+        #expect(store.send(text: "First"))
+        try await first.calls.wait { $0.contains("send:First") }
+        #expect(store.send(text: "Second"))
+        bridge.move()
+        await first.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9)))
+        try await bridge.steered.wait { $0 == ["First"] }
+        // The second message no longer waits for a reply to the first: it tries the bot, finds it busy, and joins too.
+        try await first.calls.wait { $0.contains("send:Second") }
+        await first.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9)))
+        try await bridge.steered.wait { $0 == ["First", "Second"] }
+        try await waitUntil { store.turns.nextMessages.isEmpty && !store.anyTurnRunning }
+        let users = bot.messages.filter { $0.role == .user }
+        #expect(users.map(\.content) == ["First", "Second"])
+        #expect(users.allSatisfy { $0.metadata[SteerKey.steer] == "server" && $0.metadata[TurnWaitCopy.key] == nil })
+        #expect(users.allSatisfy { SteerCopy.caption($0) == "Sent into the bot's current task" })
+        #expect(!bot.messages.contains { $0.role == .system && $0.content == TurnWaitCopy.busy })
+        #expect(first.calls.all == ["send:First", "send:Second"])
     }
 
     @Test func promptReadyAfterQueuedSendIsCancelledDoesNotDispatch() async throws {
