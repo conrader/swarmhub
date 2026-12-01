@@ -112,3 +112,14 @@ import Testing
     let raw = "Phone check\n\n[SwarmHub person profile] The user's time zone is Europe/Warsaw. [/SwarmHub person profile]"
     #expect(Transcript.task(raw, id: "x", at: 1, state: "sent")?.text == "Phone check")
 }
+
+@Test func theMacsPairingCodeReadsAsAnAddressAndToken() throws {
+    let token = String(repeating: "ab", count: 32)
+    let pairing = try #require(Pairing("swarmhub://connect?v=1&address=https://serwerdmt.tail9861ea.ts.net:8444&token=\(token)"))
+    #expect(pairing.address.absoluteString == "https://serwerdmt.tail9861ea.ts.net:8444" && pairing.token == token)
+    #expect(Pairing("swarmhub://connect?v=1&address=https%3A%2F%2Fa.ts.net%3A8444&token=\(token)")?.address.absoluteString == "https://a.ts.net:8444")
+    #expect(Pairing("swarmhub://connect?v=2&address=https://a.ts.net&token=\(token)") == nil, "a newer code format is refused")
+    #expect(Pairing("swarmhub://connect?v=1&address=http://a.ts.net&token=\(token)") == nil, "plain http leaves the phone only for loopback")
+    #expect(Pairing("swarmhub://connect?v=1&address=https://a.ts.net&token=short") == nil)
+    #expect(Pairing("https://example.com/?address=https://a.ts.net&token=\(token)") == nil)
+}

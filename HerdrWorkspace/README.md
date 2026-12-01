@@ -171,7 +171,7 @@ tailscale serve --bg --https=8444 http://127.0.0.1:8787
 SWARMHUB_REMOTE_HOSTS=yourserver.your-tailnet.ts.net:8444   # comma-separated host or host:port
 ```
 
-A request on a listed address is let through only for `/api/` with the access token in `Authorization: Bearer` and no `Origin` header. A browser page can send neither, so this opens nothing to other sites, and the browser workspace stays on loopback. Without the setting nothing changes. Don't use Tailscale Funnel for this: it would put the API on the internet with only the token in front of it.
+A request on a listed address is let through only for `/api/` with the access token in `Authorization: Bearer` and no `Origin` header. A browser page can send neither, so this opens nothing to other sites, and the browser workspace stays on loopback. Without the setting nothing changes. `GET /api/workspace` lists the allowed addresses in `remote_hosts`, so SwarmHub for Mac can show a pairing QR code for the phone (**Settings → Servers → Connect your iPhone**). Don't use Tailscale Funnel for this: it would put the API on the internet with only the token in front of it.
 
 ## Choose an agent and model
 

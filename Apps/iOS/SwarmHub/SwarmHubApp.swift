@@ -6,6 +6,10 @@ struct SwarmHubApp: App {
     var body: some Scene {
         WindowGroup {
             RootView().environmentObject(store)
+                .onOpenURL { url in
+                    // The Camera app hands over the Mac's pairing code as a link.
+                    if let pairing = Pairing(url.absoluteString) { store.pendingPairing = pairing }
+                }
         }
     }
 }
@@ -26,6 +30,17 @@ struct RootView: View {
             } else {
                 SetupView()
             }
+        }
+        .alert("Connect to another server?", isPresented: Binding(get: { store.connected && store.pendingPairing != nil }, set: { if !$0 { store.pendingPairing = nil } })) {
+            Button("Connect") {
+                if let pairing = store.pendingPairing {
+                    store.pendingPairing = nil
+                    Task { _ = await store.connect(address: pairing.address.absoluteString, token: pairing.token) }
+                }
+            }
+            Button("Cancel", role: .cancel) { store.pendingPairing = nil }
+        } message: {
+            Text("This replaces the server this iPhone is connected to with \(store.pendingPairing?.address.host ?? "the one in the code").")
         }
         .task(id: phase) {
             guard phase == .active, store.connected else { return }

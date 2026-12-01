@@ -29,6 +29,8 @@ import SwiftUI
 
     /// Debug builds only: a bot chat to open at launch, for screenshots (`-OpenBot NAME`).
     @Published var openAtLaunch: String?
+    /// A pairing link opened from the Camera app, waiting for the setup screen (or for confirmation to switch).
+    @Published var pendingPairing: Pairing?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults

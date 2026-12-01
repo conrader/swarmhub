@@ -144,6 +144,8 @@ struct HerdrClient: Sendable {
         var archivedHelperParents: [ArchivedHelperParent]? = nil
         /// The server draws a detached worker's log as a terminal (`/job-log`); nil from 0.2.54 and older.
         var jobLog: Bool? = nil
+        /// Addresses a phone may use for this server (`SWARMHUB_REMOTE_HOSTS`), for the pairing QR code.
+        var remoteHosts: [String]? = nil
         /// The AI accounts' usage limits this server's agents reported (`AIQuota`); nil from an older server.
         var aiQuota: [AIQuota]? = nil
         var codexTurnSteer: Bool? = nil

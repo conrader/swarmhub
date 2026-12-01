@@ -7,6 +7,7 @@ struct SetupView: View {
     @State private var token = ""
     @State private var problem: String?
     @State private var checking = false
+    @State private var scanning = false
 
     var body: some View {
         NavigationStack {
@@ -20,13 +21,19 @@ struct SetupView: View {
                     }.padding(.vertical, 6)
                 }
                 Section {
+                    Button { scanning = true } label: { Label("Scan the code from your Mac", systemImage: "qrcode.viewfinder") }
+                        .accessibilityIdentifier("setup.scan")
+                } footer: {
+                    Text("In SwarmHub for Mac: Settings → Servers → Connect your iPhone → Show QR code.")
+                }
+                Section {
                     TextField("https://serwer.tailnet.ts.net:8444", text: $address)
                         .textContentType(.URL).keyboardType(.URL).autocorrectionDisabled().textInputAutocapitalization(.never)
                         .accessibilityIdentifier("setup.address")
                     SecureField("Access token", text: $token)
                         .textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
                         .accessibilityIdentifier("setup.token")
-                } header: { Text("Server") } footer: {
+                } header: { Text("Or enter it yourself") } footer: {
                     Text("The server listens only on its own machine. Reach it through Tailscale: on the server run `tailscale serve --bg --https=8444 http://127.0.0.1:8787`, add that address to SWARMHUB_REMOTE_HOSTS, and keep Tailscale on on this iPhone. The token is SWARMHUB_ACCESS_TOKEN of the server.")
                 }
                 if let problem {
@@ -47,6 +54,25 @@ struct SetupView: View {
                 }
             }
             .navigationTitle("SwarmHub")
+            .sheet(isPresented: $scanning) {
+                QRScannerView { pairing in pair(pairing) }
+            }
+            .onChange(of: store.pendingPairing) { _, pairing in
+                if let pairing { store.pendingPairing = nil; pair(pairing) }
+            }
+            .onAppear {
+                if let pairing = store.pendingPairing { store.pendingPairing = nil; pair(pairing) }
+            }
+        }
+    }
+
+    private func pair(_ pairing: Pairing) {
+        address = pairing.address.absoluteString
+        token = pairing.token
+        checking = true
+        Task {
+            problem = await store.connect(address: address, token: token)
+            checking = false
         }
     }
 }
