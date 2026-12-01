@@ -15,6 +15,7 @@ mod attention;
 mod bot_agent_settings;
 mod bots;
 mod codejob_activity;
+mod codejob_wake;
 mod codex_agent;
 mod core;
 mod desktop;
@@ -293,6 +294,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("SwarmHub agent access to GitHub is unavailable: {error}");
     }
     helpers::start_serving(workspace.clone());
+    codejob_wake::start(workspace.history.clone());
     tokio::spawn(ci_push::deliver(workspace.history.clone()));
     tokio::spawn(alerts::deliver(workspace.history.clone()));
     bots::start_serving(workspace.clone());
