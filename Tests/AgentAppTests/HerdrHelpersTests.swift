@@ -310,6 +310,20 @@ private let listingJSON = """
     #expect(newest.resultPreview == "build succeeded")
 }
 
+@Test func chatDropsAFinishedHelpersAnswerHalfAnHourAfterIt() {
+    let answeredAt = Date(timeIntervalSince1970: 1_796_000_000)
+    let reply = HerdrClient.Helper.Reply(id: 7, text: "build succeeded", atMs: Int64(answeredAt.timeIntervalSince1970 * 1000))
+    let working = HerdrClient.Helper(address: "t1", createdMs: 1, name: "worker", state: "live", answered: false)
+    let ended = HerdrClient.Helper(address: "t2", createdMs: 2, name: "compiler", state: "gone", answered: true, reply: reply)
+    let list = HerdrClient.Helpers(core: "test", parent: .init(address: "p", createdMs: 1), helpers: [working], lastResult: ended)
+    #expect(list.inChat(at: answeredAt.addingTimeInterval(29 * 60)).map(\.name) == ["worker", "compiler"])
+    #expect(list.inChat(at: answeredAt.addingTimeInterval(31 * 60)).map(\.name) == ["worker"])
+    // A helper that is still live stays, however old its answer.
+    let liveDone = HerdrClient.Helper(address: "t3", createdMs: 3, name: "reviewer", state: "live", answered: true, reply: reply)
+    let kept = HerdrClient.Helpers(core: "test", parent: list.parent, helpers: [liveDone], lastResult: liveDone)
+    #expect(kept.inChat(at: answeredAt.addingTimeInterval(3 * 3600)).map(\.name) == ["reviewer"])
+}
+
 @Test @MainActor func promotionCopiesAllHistoryAndKeepsModelAndParentScope() async throws {
     let store = helperStore(), parent = Bot(name: "Parent", backend: .herdr)
     store.bots = [parent, Bot(name: "two", backend: .mock)]

@@ -22,19 +22,16 @@ struct SidebarBotSessions<ParentRow: View>: View {
     var body: some View {
         let expanded = store.sessionsExpanded(for: bot)
         let hasSessions = !groups.isEmpty || !workers.isEmpty
-        let terminal = store.herdrTerminalSession(for: bot)
         let count = groups.reduce(workers.count) { $0 + $1.rows.count }
         let working = expanded ? 0 : groups.reduce(workers.filter { $0.job.isWorking }.count) { $0 + $1.rows.filter(\.isWorking).count }
         let summary = (count == 1 ? "1 session" : "\(count) sessions") + (working > 0 ? ", \(working) working" : "")
         let countWidth: CGFloat = count < 10 ? 17 : (count < 100 ? 23 : 29)
         let disclosureWidth: CGFloat = expanded ? 28 : countWidth + 11
-        let controlsWidth: CGFloat = (terminal == nil ? 0 : 24) + (hasSessions ? disclosureWidth : 0)
+        // The bot's own terminal opens from its chat header; the row keeps only the sessions disclosure.
+        let controlsWidth: CGFloat = hasSessions ? disclosureWidth : 0
         parentRow(controlsWidth)
             .overlay(alignment: .topTrailing) {
                 HStack(spacing: 0) {
-                    if let terminal {
-                        SidebarTerminalButton(bot: bot, target: LiveTerminal(agent: terminal, title: bot.name))
-                    }
                     if hasSessions {
                         Button {
                             store.setSessionsExpanded(!expanded, for: bot)
