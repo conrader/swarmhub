@@ -5,27 +5,33 @@
 [![MIT license](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/conrader/swarmhub?style=flat-square)](https://github.com/conrader/swarmhub)
 
-**SwarmHub is an open-source Grok Bot alternative for Mac: a native chat app that runs Claude Code, Codex, Gemini CLI, and OpenCode as persistent bots on your Mac or over SSH on your own servers.** You bring the subscriptions or API keys you already use, with no cloud lock-in. Follow each bot's tool steps as it works, hand work from one bot to the next, and move existing Grok Bot chats over with **Bring my Grok bot**.
+SwarmHub is an open-source Grok Bot alternative for Mac. Run Claude Code, Codex, Gemini CLI, or OpenCode as persistent bots on your Mac or an SSH server. Follow tool steps in chat, hand work to another bot, or bring over an existing Grok Bot conversation.
 
-**$0 · Free forever (MIT)** for SwarmHub. Your AI provider bills separately.
+**$0 · Free forever (MIT).** Use your existing subscriptions or API keys. Your provider bills separately.
 
-[Website](https://swarmhub.org) · [Download for Mac](https://github.com/conrader/swarmhub/releases/latest) · [Quick start](#quick-start) · [Features](docs/FEATURES.md) · [Guide](docs/guide.md)
+**[Download for Mac](https://github.com/conrader/swarmhub/releases/latest)** · [Quick start](#quick-start) · [Website](https://swarmhub.org) · [Features](docs/FEATURES.md) · [Guide](docs/guide.md)
 
-<img src="docs/readme/social-preview.png" alt="SwarmHub — Open-source Grok Bot alternative for Mac ($0, MIT): Claude Code, Codex, Gemini CLI, and OpenCode on your Mac or SSH server, with Homebrew install and live chat preview." width="880">
+<img src="docs/readme/social-preview.png" alt="Jarvis creates a Legal bot and proposes a Payments bot in SwarmHub. The Homebrew install command appears beside the chat." width="880">
 
 ## Quick start
 
-1. **Download.** Open the [latest release](https://github.com/conrader/swarmhub/releases/latest) and take the `.dmg` from its assets. It is a signed, Apple-notarized build for Apple silicon and Intel Macs on macOS 14 or later. Open it and drag SwarmHub to Applications. Or install it with Homebrew:
+1. **Install on your Mac.** Download the `.dmg` from the [latest release](https://github.com/conrader/swarmhub/releases/latest), open it, and drag SwarmHub to Applications. The signed, Apple-notarized build runs on Apple silicon and Intel Macs with macOS 14 or later. You can also install with Homebrew:
 
    ```sh
    brew install --cask conrader/swarmhub/swarmhub
    ```
-2. <a id="try-the-sample"></a>**Try the sample: about 30 seconds, no model quota.** On a fresh install, close the setup window and choose **Look around with sample bots** in the main window. Patch opens with a release-notes request. Choose **Hand off to Scout**, then **Read Patch’s draft** to review the result. Expand **Jarvis** to inspect its **tests** and **rename** sessions. The example is stored locally and uses no model quota.
-3. **Connect your own agents.** Install and sign in to Claude Code, Codex, Gemini CLI (beta), or OpenCode, then follow [Set up your own bots](#set-up-your-own-bots). Bots run on this Mac or on a macOS or Linux server over SSH. Your agent provider handles billing.
 
-Already using Grok Bot? Choose **Bring my Grok bot** to import a bot with its instructions and recent chat history; see [Switching from Grok Bot](#switching-from-grok-bot).
+2. <a id="try-the-sample"></a>**Try a handoff.** The local sample takes about 30 seconds and uses no model quota.
 
-If the sample handoff fits how you work, [star SwarmHub on GitHub](https://github.com/conrader/swarmhub). It helps other developers find it.
+   - Close the setup window on a fresh install and choose **Look around with sample bots**.
+   - Patch opens with a release-notes request. Choose **Hand off to Scout**, then **Read Patch’s draft**.
+   - Expand **Jarvis** to inspect its **tests** and **rename** sessions.
+
+3. **Connect your own agents.** Install and sign in to Claude Code, Codex, Gemini CLI (beta), or OpenCode on the Mac or the macOS or Linux server where your bots will run. Follow [Set up your own bots](#set-up-your-own-bots).
+
+Coming from Grok Bot? Choose **Bring my Grok bot** to import instructions and recent chat history. See [Switching from Grok Bot](#switching-from-grok-bot).
+
+If the sample fits your workflow, [star SwarmHub on GitHub](https://github.com/conrader/swarmhub) to help other developers find it.
 
 ## Why SwarmHub
 
@@ -140,7 +146,7 @@ Rendered by the app (`AgentApp --render-setup`) with sample content. No real ser
 
 ## Documentation
 
-| | |
+| Document | What it covers |
 | --- | --- |
 | [Agent QA on Mac](docs/agent-qa.md) | Drive a sample workspace, explore UI behavior, and replay findings with screenshots. |
 | [Guide](docs/guide.md) | Setup and everyday use. |
