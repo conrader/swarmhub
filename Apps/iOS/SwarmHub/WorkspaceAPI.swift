@@ -257,6 +257,7 @@ struct MissionPage: Decodable, Sendable {
 
 struct Approvals: Decodable, Sendable {
     struct Pending: Decodable, Sendable, Equatable, Identifiable {
+        /// The server sends a number; it is kept as text for the decision path.
         let id: String
         let agent: String
         let tool: String
@@ -264,6 +265,23 @@ struct Approvals: Decodable, Sendable {
         var cwd: String? = nil
         var arguments: String? = nil
         var expiresMs: Int64? = nil
+
+        enum CodingKeys: String, CodingKey { case id, agent, tool, provider, cwd, arguments, expiresMs }
+
+        init(id: String, agent: String, tool: String, provider: String? = nil, cwd: String? = nil, arguments: String? = nil, expiresMs: Int64? = nil) {
+            self.id = id; self.agent = agent; self.tool = tool; self.provider = provider; self.cwd = cwd; self.arguments = arguments; self.expiresMs = expiresMs
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if let number = try? c.decode(Int64.self, forKey: .id) { id = String(number) } else { id = try c.decode(String.self, forKey: .id) }
+            agent = try c.decode(String.self, forKey: .agent)
+            tool = try c.decode(String.self, forKey: .tool)
+            provider = try c.decodeIfPresent(String.self, forKey: .provider)
+            cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+            arguments = try c.decodeIfPresent(String.self, forKey: .arguments)
+            expiresMs = try c.decodeIfPresent(Int64.self, forKey: .expiresMs)
+        }
     }
     let pending: [Pending]
 }

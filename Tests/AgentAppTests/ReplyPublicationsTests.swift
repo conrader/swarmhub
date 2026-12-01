@@ -120,6 +120,9 @@ private func sessionJSON() -> [[String: Any]] {
     try FileManager.default.removeItem(at: preview)
     #expect(try String(contentsOf: kept, encoding: .utf8) == "<p>v1</p>", "the opened copy outlives the preview's temporary file")
     #expect(kept.lastPathComponent == "chat-umowa-impeccable.html" && kept.deletingLastPathComponent().lastPathComponent == "3928")
+    // Marked as downloaded, so macOS checks it when another app opens it.
+    let quarantine = try kept.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties
+    #expect(quarantine?["LSQuarantineType"] as? String == "LSQuarantineTypeWebDownload" && quarantine?["LSQuarantineAgentName"] as? String == "SwarmHub")
     try Data("<p>v2</p>".utf8).write(to: preview)
     #expect(try String(contentsOf: try PublishedFileOpening.keptCopy(of: preview, journalID: 3928, in: root.appending(path: "opened")), encoding: .utf8) == "<p>v2</p>")
 }

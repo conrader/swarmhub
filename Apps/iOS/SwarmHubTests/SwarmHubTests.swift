@@ -3,7 +3,7 @@ import Testing
 @testable import SwarmHub
 
 @Test func addressesBecomeHttpsUnlessLoopback() {
-    #expect(WorkspaceAPI.address("serwerdmt.tail9861ea.ts.net:8444/")?.absoluteString == "https://serwerdmt.tail9861ea.ts.net:8444")
+    #expect(WorkspaceAPI.address("myserver.example.ts.net:8444/")?.absoluteString == "https://myserver.example.ts.net:8444")
     #expect(WorkspaceAPI.address(" https://a.ts.net ")?.absoluteString == "https://a.ts.net")
     #expect(WorkspaceAPI.address("http://127.0.0.1:8787")?.absoluteString == "http://127.0.0.1:8787")
     #expect(WorkspaceAPI.address("http://a.ts.net") == nil, "plain http leaves the phone only for loopback")
@@ -115,11 +115,25 @@ import Testing
 
 @Test func theMacsPairingCodeReadsAsAnAddressAndToken() throws {
     let token = String(repeating: "ab", count: 32)
-    let pairing = try #require(Pairing("swarmhub://connect?v=1&address=https://serwerdmt.tail9861ea.ts.net:8444&token=\(token)"))
-    #expect(pairing.address.absoluteString == "https://serwerdmt.tail9861ea.ts.net:8444" && pairing.token == token)
+    let pairing = try #require(Pairing("swarmhub://connect?v=1&address=https://myserver.example.ts.net:8444&token=\(token)"))
+    #expect(pairing.address.absoluteString == "https://myserver.example.ts.net:8444" && pairing.token == token)
     #expect(Pairing("swarmhub://connect?v=1&address=https%3A%2F%2Fa.ts.net%3A8444&token=\(token)")?.address.absoluteString == "https://a.ts.net:8444")
     #expect(Pairing("swarmhub://connect?v=2&address=https://a.ts.net&token=\(token)") == nil, "a newer code format is refused")
     #expect(Pairing("swarmhub://connect?v=1&address=http://a.ts.net&token=\(token)") == nil, "plain http leaves the phone only for loopback")
     #expect(Pairing("swarmhub://connect?v=1&address=https://a.ts.net&token=short") == nil)
     #expect(Pairing("https://example.com/?address=https://a.ts.net&token=\(token)") == nil)
+}
+
+@Test func pendingApprovalsDecodeWithTheServersNumericIDs() throws {
+    let page = try WorkspaceAPI.decoder.decode(Approvals.self, from: Data(#"{"pending":[{"id":42,"agent":"dmt-801d2d","tool":"Bash","provider":"claude","cwd":"/root","arguments":"{\"command\":\"ls\"}","expires_ms":5,"can_remember_read":false,"core":"c","address":"t1","created_ms":3}]}"#.utf8))
+    #expect(page.pending.first?.id == "42" && page.pending.first?.tool == "Bash" && page.pending.first?.expiresMs == 5)
+    #expect(try WorkspaceAPI.decoder.decode(Approvals.self, from: Data(#"{"pending":[{"id":"x1","agent":"a","tool":"t"}]}"#.utf8)).pending.first?.id == "x1")
+}
+
+@Test func aBotWhoseTemplateIsGoneIsNotStartedOnAnotherOne() throws {
+    let workspace = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c","agents":[],"templates":[{"name":"swarmhub-codex","model_agent":"Codex","models":[{"id":"gpt-6"}]}]}"#.utf8))
+    let gone = Bot(id: "b", name: "DMT", agentName: "dmt-b", main: false, template: "swarmhub-claude", model: "", instructions: "")
+    #expect(throws: WorkspaceAPI.Failure.self) { try MobileStore.launchBody(for: gone, text: "Hi", workspace: workspace, profiles: []) }
+    let unset = Bot(id: "b", name: "DMT", agentName: "dmt-b", main: false, template: "", model: "", instructions: "")
+    #expect(try MobileStore.launchBody(for: unset, text: "Hi", workspace: workspace, profiles: [])["template"] as? String == "swarmhub-codex")
 }

@@ -10,6 +10,7 @@ import SwiftUI
     @Published var missions: [String: Mission] = [:]
     @Published var approvals: [Approvals.Pending] = []
     @Published var problem: String?
+    @Published var approvalsProblem: String?
     @Published var refreshing = false
     @Published private(set) var serverVersion: String?
     @Published private(set) var chats: [String: Chat] = [:]
@@ -92,10 +93,11 @@ import SwiftUI
             async let directory = api.bots()
             async let pending = api.approvals()
             async let feed = api.botHistory(bot: "", after: nil, limit: 1)
-            let (found, waiting) = try await (directory, pending)
+            let found = try await directory
             bots = Self.ordered(found.bots, main: found.main)
             mainBot = found.main
-            approvals = waiting.pending
+            // Approvals are read on their own: a reading that fails must not stop the bots and missions.
+            do { approvals = try await pending.pending; approvalsProblem = nil } catch { approvalsProblem = error.localizedDescription }
             if let all = (try? await feed)?.missions {
                 missions = Dictionary(all.map { ($0.bot, $0) }, uniquingKeysWith: { $1 })
             }
@@ -238,8 +240,12 @@ import SwiftUI
     /// What starts a bot's agent with the person's message, the way the Mac app starts it.
     nonisolated static func launchBody(for bot: Bot, text: String, workspace: Workspace, profiles: [Profile]) throws -> [String: Any] {
         let usable = workspace.templates.filter { $0.error == nil }
-        guard let template = usable.first(where: { $0.name == bot.template }) ?? usable.first else {
-            throw WorkspaceAPI.Failure.http(409, "The server has no agent program set up to start \(bot.name).")
+        // Like the Mac app: a bot's own template, never another one, so its work stays on its program and account.
+        let chosen = bot.template.isEmpty ? usable.first : usable.first(where: { $0.name == bot.template })
+        guard let template = chosen else {
+            throw WorkspaceAPI.Failure.http(409, bot.template.isEmpty
+                ? "The server has no agent program set up to start \(bot.name)."
+                : "\(bot.name) runs on \(bot.template), which this server can't start right now. Check it in SwarmHub for Mac.")
         }
         let profile = profile(of: bot, in: profiles)
         var body: [String: Any] = [
