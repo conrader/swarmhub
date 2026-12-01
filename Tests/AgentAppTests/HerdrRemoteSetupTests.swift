@@ -123,6 +123,39 @@ import Testing
         }
     }
 
+    /// A workspace already on the server is updated when the signed release is newer, and kept otherwise.
+    @Test func anOlderWorkspaceOnTheServerIsReplacedByTheNewerRelease() throws {
+        #expect(HerdrRemoteSetup.installedVersion(#"{"version":"0.2.53","api":1,"target":"x86_64-linux"}"#) == "0.2.53")
+        #expect(HerdrRemoteSetup.installedVersion("") == nil && HerdrRemoteSetup.installedVersion(#"{"version":"soon"}"#) == nil)
+        #expect(HerdrRemoteSetup.needsUpdate(installed: "0.2.53", latest: "0.2.54") && !HerdrRemoteSetup.needsUpdate(installed: "0.2.54", latest: "0.2.54"))
+        #expect(!HerdrRemoteSetup.needsUpdate(installed: "0.3.0", latest: "0.2.54") && HerdrRemoteSetup.needsUpdate(installed: nil, latest: "0.2.54"))
+        try withRemote { remote in
+            let bin = remote.home.appendingPathComponent(".local/bin")
+            let program = bin.appendingPathComponent("swarmhub-herdr")
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            let old = "#!/bin/sh\n[ \"$1 $2\" = 'version --json' ]\n# old\n", new = "#!/bin/sh\n[ \"$1 $2\" = 'version --json' ]\n# new\n"
+            try Data(old.utf8).write(to: program)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: program.path)
+            func place(_ contents: String, replace: Bool) throws -> Int32 {
+                let candidate = remote.home.appendingPathComponent("candidate")
+                try Data(contents.utf8).write(to: candidate)
+                let input = try FileHandle(forReadingFrom: candidate)
+                defer { try? input.close() }
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = ["-c", HerdrRemoteSetup.placeProgram(byteCount: contents.utf8.count, replace: replace)]
+                process.environment = ["HOME": remote.home.path, "PATH": "/usr/bin:/bin"]
+                process.standardInput = input
+                process.standardError = FileHandle.nullDevice
+                try process.run(); process.waitUntilExit()
+                return process.terminationStatus
+            }
+            #expect(try place(new, replace: false) == 0 && String(contentsOf: program, encoding: .utf8) == old, "a working program is kept unless it is older")
+            #expect(try place(new, replace: true) == 0 && String(contentsOf: program, encoding: .utf8) == new, "an older one gives way")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path).allSatisfy { !$0.hasPrefix(".swarmhub-herdr.") })
+        }
+    }
+
     @Test func setupEnablesLingerAfterStartingTheServiceAndRechecksIt() throws {
         try withRemote { remote in
             let setup = try remote.setup(canEnable: true)

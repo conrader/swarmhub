@@ -10,6 +10,10 @@ private final class PromptBridge: @unchecked Sendable {
     private var kind = "permission"
     private var childAnswered: Bool?
     private var currentSteer = false
+    /// The app ended the agent (after a sign-in), and what the server says about the program's account.
+    private var ended = false
+    private var account: [String: Any] = ["state": "signed_out", "sign_in": true]
+    let ends = AwaitableLog<String>()
     /// Texts the app steered into the agent's turn in progress (`reference: "current"`).
     let steered = AwaitableLog<String>()
     let agentName: String
@@ -25,6 +29,7 @@ private final class PromptBridge: @unchecked Sendable {
     func helper(answered: Bool) { lock.withLock { state = "idle"; childAnswered = answered } }
     func move() { lock.withLock { state = "working" } }
     func takesCurrentSteer() { lock.withLock { currentSteer = true } }
+    func signedIn() { lock.withLock { account = ["state": "signed_in", "sign_in": true] } }
 
     func session() -> (address: String, session: URLSession) {
         let (host, session) = MockHTTPProtocol.serve { [self] in answer($0) }
@@ -38,7 +43,7 @@ private final class PromptBridge: @unchecked Sendable {
                 workspaceReads.append(state)
                 let agent: [String: Any] = ["address": "t7", "created_ms": 9, "name": agentName, "state": "live", "template": "tpl-one", "status": ["state": state, "kind": kind], "first_message": NSNull(), "ready": true]
                 let template: [String: Any] = ["name": "tpl-one", "description": "", "error": NSNull(), "runtime": ["harness": "Agent One", "provider": NSNull(), "model": NSNull()]]
-                var agents = [agent]
+                var agents = ended ? [] : [agent]
                 if childAnswered != nil {
                     agents.append(["address": "t8", "created_ms": 10, "name": "Helper", "state": "live",
                                    "status": ["state": "done"], "parent": ["address": "t7", "created_ms": 9]])
@@ -59,6 +64,10 @@ private final class PromptBridge: @unchecked Sendable {
                                            "answered": childAnswered == true]]])
             case "GET /api/approvals": return (200, ["pending": []])
             case "GET /api/agents/t7/9/output": return (200, ["text": screen])
+            case "POST /api/agents/t7/9/end":
+                ended = true; ends.append("t7")
+                return (200, [String: Any]())
+            case let line where line.hasPrefix("GET /api/runtime-account"): return (200, account)
             default: return (404, ["error": "no route"])
             }
         }
@@ -308,6 +317,34 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         store.finishTurn(.error(failure), assistant: direct, bot: bot, in: bot)
         #expect(store.herdrPrompt(for: bot, in: nil)?.actionTitle == "Sign in here")
         #expect(direct.turnState == .notSent && store.errorMessage == nil)
+    }
+
+    /// A bot's AI is signed out: its message waits, the server signs the AI in (`AISignInSheet`), and once that is done
+    /// the agent that waited at its sign-in is ended and the message goes by itself, once. Not while still signed out.
+    @Test func aMessageHeldForASignInIsSentOnceTheSignInEnds() async throws {
+        let backend = ScriptedTurnBackend(steerless: true), (store, bot) = steerStore(backend)
+        let bridge = PromptBridge(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id))
+        bridge.statusKind("auth")
+        let served = bridge.session()
+        store.saveHerdrServer(.init(id: HerdrServer.defaultID, name: "Studio", kind: .address, address: served.address), token: "t")
+        store.herdrClientSetup = { $0.session = served.session }
+        #expect(store.send(text: "First"))
+        try await backend.calls.wait { $0 == ["send:First"] }
+        let ref = HerdrClient.AgentRef(address: "t7", createdMs: 9)
+        await backend.fail(HerdrClient.Failure.signInRequired(ref, "Agent One"))
+        try await waitUntil { store.isIdle(bot) && store.hasWaitingTurn(in: bot) }
+        #expect(store.herdrPrompt(for: bot, in: nil)?.needsSignIn == true && store.herdrPrompt(for: bot, in: nil)?.agent == ref)
+        #expect(await store.serverSignIn(for: bot) == nil, "the bridge has no sign-in route: the chat falls back to the agent's terminal")
+        // The sign-in ended, but the program still says it is signed out: nothing is ended or sent.
+        #expect(await store.resumeAfterSignIn(for: bot, in: nil, agent: ref) == false)
+        #expect(bridge.ends.all.isEmpty && store.hasWaitingTurn(in: bot) && backend.calls.all == ["send:First"])
+        bridge.signedIn()
+        #expect(await store.resumeAfterSignIn(for: bot, in: nil, agent: ref))
+        #expect(bridge.ends.all == ["t7"] && store.herdrPrompt(for: bot, in: nil) == nil)
+        try await backend.calls.wait(ceiling: .seconds(15)) { $0 == ["send:First", "send:First"] }
+        await backend.emit(.token("One"), .completed); await backend.end()
+        try await waitUntil { !store.anyTurnRunning && !store.hasWaitingTurn(in: bot) }
+        #expect(bot.messages.filter { $0.role == .assistant }.map(\.content) == ["One"] && backend.calls.all == ["send:First", "send:First"])
     }
 
     @Test func aWaitingAgentIsRaisedOnceAsUnreadAndANotification() async throws {

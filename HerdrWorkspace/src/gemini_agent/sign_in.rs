@@ -15,7 +15,7 @@ use std::{
 const MAX_SETTINGS: u64 = 1024 * 1024;
 
 /// Whether Gemini CLI will start without asking how to sign in.
-pub(super) fn chosen() -> bool {
+pub(crate) fn chosen() -> bool {
     decide(
         &|name| env::var(name).ok().filter(|value| !value.is_empty()),
         &settings_files(),

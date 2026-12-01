@@ -88,16 +88,12 @@ struct ReadyMadeServerNote: View {
 
 /// Step 2, Connect: the place chosen, what Test said in plain words, and the fields for that place, each on its own.
 /// This Mac needs nothing typed, so all of its fields are folded away. With nothing running here it offers to set
-/// this Mac up (`SetupLocalOffer`); once it answers, it shows whether each AI can take a message (`SetupAIChecks`).
+/// this Mac up (`SetupLocalOffer`). Its AIs are the next step's (`SetupAIsStep`).
 struct SetupHerdrStep: View {
     @Binding var flow: SetupFlow
     let testing: Bool
     var remoteProgress: String?
     let test: () -> Void
-    /// This Mac only: opens the window of an AI that waits for an answer, and looks at the AIs again.
-    var answer: (HerdrAICheck) -> Void = { _ in }
-    var scan: () -> Void = {}
-    var addAI: (HerdrLocalReport.Program) -> Void = { _ in }
     @State private var showDetails = false
     @State private var showDone = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -124,7 +120,7 @@ struct SetupHerdrStep: View {
         if testing { return 1 }
         if let setup = flow.localSetup { return setup.isWorking ? 5 : 2 }
         if flow.herdrNothingHere != nil { return 2 }
-        if flow.herdrFailure != nil || flow.herdrNoPrograms { return 3 }
+        if flow.herdrFailure != nil { return 3 }
         return flow.herdrReady ? 4 : 0
     }
 
@@ -135,20 +131,6 @@ struct SetupHerdrStep: View {
             HeroHeader(title: header, detail: intro) { SymbolTile(symbol: flow.herdr.kind.mark.symbol, colour: flow.herdr.kind.mark.colour, size: 60) }
             VStack(alignment: .leading, spacing: 18) {
                 result.animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: resultKind)
-                if !testing, flow.herdrServer?.kind == .local, let report = flow.localReport {
-                    if report.canAddAi == true {
-                        ForEach(report.programs.filter { $0.installed && $0.templateWritten == false }) { program in
-                            Button(WizardCopy.addAI(program.name)) { addAI(program) }
-                        }
-                    }
-                    if flow.herdrReady { Button(WizardCopy.scanAIs, action: scan) }
-                }
-                if !flow.missingStarterPrograms.isEmpty {
-                    Text(WizardCopy.missingPrograms(flow.missingStarterPrograms)).foregroundStyle(.secondary)
-                    if flow.herdrOffer?.programs.isEmpty == false {
-                        Button(WizardCopy.chooseAvailable) { flow.starter = nil }
-                    }
-                }
                 if flow.herdr.kind != .local { fields(.main) }
                 QuietFold(title: WizardCopy.details, isOpen: Binding(get: { showDetails || asksForKey }, set: { showDetails = $0 })) { fields(.details) }
             }.frame(maxWidth: AppleMetrics.column)
@@ -176,19 +158,9 @@ struct SetupHerdrStep: View {
                        detail: WizardCopy.serverSetupDetail(port: server.port))
         } else if let failure = flow.herdrFailure {
             StatusCard(kind: .warning, title: WizardCopy.notConnected, detail: failure).transition(.opacity)
-        } else if flow.herdrNoPrograms, let server = flow.herdrServer {
-            // On this Mac the service says which AI programs it looked for, and what to do to get one.
-            if server.kind == .local, let report = flow.localReport, report.programs.contains(where: { $0.installed }) {
-                StatusCard(kind: .info, title: WizardCopy.addInstalledAI)
-            } else if server.kind == .local, let missing = flow.localReport?.missing, !missing.isEmpty {
-                StatusCard(kind: .warning, title: WizardCopy.noAIsTitle, detail: WizardCopy.noAIsDetail).transition(.opacity)
-                SetupAIChecks(checks: [], missing: missing, answer: answer)
-            } else {
-                StatusCard(kind: .warning, title: WizardCopy.notReady, detail: HerdrSetupProblem.noPrograms.line(for: server)).transition(.opacity)
-            }
         } else if flow.herdrReady, let server = flow.herdrServer, let offer = flow.herdrOffer {
-            StatusCard(kind: .good, title: WizardCopy.connected(server.name), detail: WizardCopy.canRun(offer.names, count: Set(offer.programs.map(\.name)).count)).transition(.opacity)
-            if !flow.aiChecks.isEmpty { SetupAIChecks(checks: flow.aiChecks, answer: answer, again: test).transition(.opacity) }
+            StatusCard(kind: .good, title: WizardCopy.connected(server.name),
+                       detail: offer.programs.isEmpty ? WizardCopy.noAIsYet : WizardCopy.canRun(offer.names, count: Set(offer.programs.map(\.name)).count)).transition(.opacity)
             // What setting this Mac up did, in the service's own sentences, for whoever wants to read it.
             if let did = flow.localReport?.did, !did.isEmpty {
                 QuietFold(title: WizardCopy.whatWasDone, isOpen: $showDone) {

@@ -3,11 +3,14 @@ import SwiftUI
 /// Above the message box of a bot whose agent waits at a question in its terminal: who waits and since when, what
 /// its terminal shows, and one button that opens that terminal (`AppStore+HerdrPrompt.swift`). The reply's own line
 /// ("Codex is waiting for you in its terminal") only said that it waits; this says for what, and gets the person
-/// there. The card goes when the agent moves again.
+/// there. The card goes when the agent moves again. A sign-in runs on the server where it can (`AISignInSheet`), and
+/// the message that waited is sent once it is done; an older server shows the agent's own terminal instead.
 struct HerdrPromptCard: View {
     @EnvironmentObject private var store: AppStore; @ObservedObject var bot: Bot
     var group: GroupChat? = nil
     @State private var terminal = false
+    @State private var signIn: HerdrClient.SignInStart?
+    @State private var starting = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -40,10 +43,22 @@ struct HerdrPromptCard: View {
                 }
                 Spacer(minLength: 8)
                 if let agent = prompt.agent {
-                    Button(prompt.actionTitle) { terminal = true }
-                        .buttonStyle(.appleProminent).accessibilityIdentifier("chat.prompt.answer")
+                    Button(prompt.actionTitle) {
+                        guard prompt.needsSignIn else { terminal = true; return }
+                        starting = true
+                        Task {
+                            defer { starting = false }
+                            if let start = await store.serverSignIn(for: bot) { signIn = start } else { terminal = true }
+                        }
+                    }
+                        .buttonStyle(.appleProminent).accessibilityIdentifier("chat.prompt.answer").disabled(starting)
                         .sheet(isPresented: $terminal) {
                             HerdrTerminalSheet(bot: bot, agent: agent, group: group)
+                        }
+                        .sheet(item: $signIn) { start in
+                            AISignInSheet(server: store.herdrServer(for: bot), start: start) {
+                                Task { await store.resumeAfterSignIn(for: bot, in: group, agent: agent) }
+                            }
                         }
                 }
             }

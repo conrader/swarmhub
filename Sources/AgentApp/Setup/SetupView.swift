@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The setup window, its own scene so Settings, the quick switcher and the empty state can all open it. It is a
-/// wizard: where bots run, Connect, the main bot and the optional bots. Back and Cancel on every step; closing the
+/// wizard: where bots run, Connect, the server's AIs, the main bot and the optional bots. Back and Cancel on every step; closing the
 /// window counts as Cancel. Return goes on when the step is complete, Escape closes, and only the last button writes
 /// (`AppStore.commitSetupWizard`): it then closes the window on the main bot's chat, with the keyboard in its composer.
 struct SetupView: View {
@@ -14,11 +14,12 @@ struct SetupView: View {
     @State private var savedHostID: String?
     @AccessibilityFocusState private var progressFocused: Bool
     @State private var loginServer: HerdrServer?
-    @State private var signInCheck: HerdrAICheck?
+    /// A sign-in the server runs for one of its AIs ("Your AIs"), shown in its sheet.
+    @State private var aiSignIn: SetupAISignIn?
+    @State private var aiGeneration = UUID()
     @State private var testing = false
     @State private var remoteProgress: String?
     private var installingRemote: Bool { remoteProgress != nil }
-    @State private var checkGeneration = UUID()
     @State private var localSetupTask: Task<Void, Never>?
     @State private var failure: String?
     @State private var closed = false
@@ -46,7 +47,8 @@ struct SetupView: View {
                     case .welcome:
                         SetupHerdrWelcomeStep(flow: $flow, advance: pickPlace, saved: store.herdrConfigured ? store.herdrServers : [],
                                               savedHostID: $savedHostID)
-                    case .herdr: SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr, answer: answerSetupPrompt, scan: { testHerdr(inventoryOnly: true) }, addAI: addLocalAI)
+                    case .herdr: SetupHerdrStep(flow: $flow, testing: testing, remoteProgress: remoteProgress, test: testHerdr)
+                    case .ais: SetupAIsStep(flow: $flow, install: installAI, add: addAI, signIn: signInAI, again: { readAIs(refreshOffer: true) })
                     case .mainBot: SetupMainBotStep(flow: $flow, submit: leaveMainBot)
                     case .moreBots: SetupMoreBotsStep(flow: $flow)
                     case .projects: if let model = presetProjects ?? projects { SetupProjectsStep(flow: $flow, model: model) }
@@ -63,17 +65,13 @@ struct SetupView: View {
                maxHeight: preset == nil ? .infinity : (presetHeight ?? Self.size.height)).background(AppColor.panel)
         .onAppear { if Self.cameBackUnasked(preset: preset, generation: store.setupGeneration) { closeUnasked() } else { restart() } }
         .onChange(of: store.setupGeneration) { _, _ in unasked = false; restart() }
-        .onChange(of: flow.step, initial: true) { _, step in readProjects(step); progressFocused = true }
-        .sheet(item: $signInCheck) { check in
-            if let server = flow.herdrServer, case .signIn(let agent) = check.state {
-                SetupSignInSheet(check: check, agent: agent, server: server, key: flow.herdrKey) {
-                    guard flow.step == .herdr, flow.herdrServer == server,
-                          flow.aiChecks.contains(check) else { return }
-                    var ready = check
-                    ready.state = .ready
-                    flow.apply(.aiCheck(ready))
-                }
-            }
+        .onChange(of: flow.step, initial: true) { _, step in
+            readProjects(step); progressFocused = true
+            if step == .ais, preset == nil { readAIs() }
+        }
+        // However the sign-in ends, the AIs are read again.
+        .sheet(item: $aiSignIn, onDismiss: { readAIs() }) { target in
+            AISignInSheet(server: target.server, key: target.key, start: target.start) {}
         }
         .sheet(item: $loginServer) { server in
             SSHLoginSheet(server: server) { signedIn in
@@ -131,23 +129,20 @@ struct SetupView: View {
                     } else if let server = flow.sshSetupTarget, !testing {
                         Button(SetupCopy.testAgain, action: testHerdr)
                         Button(WizardCopy.setUpServer) { installRemote(server) }.buttonStyle(.appleProminent)
-                    } else if flow.herdrNoPrograms || !flow.missingStarterPrograms.isEmpty, flow.herdr.kind == .local, flow.localReport != nil, !testing {
-                        if flow.localReport?.canAddAi == true {
-                            Button(WizardCopy.scanAIs) { testHerdr(inventoryOnly: true) }.buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
-                        } else {
-                            Button(WizardCopy.setUp, action: setUpThisMac).buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
-                        }
                     } else if flow.herdrReady, !testing {
-                        Button("Import from Grok Bot", action: startGrokImport)
-                            .keyboardShortcut(store.setupForGrok ? .defaultAction : nil)
-                        if !store.setupForGrok {
-                            Button("Create a bot") { failure = nil; flow.apply(.advance) }
-                                .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
+                        if flow.herdrOffer?.programs.isEmpty == false {
+                            Button("Import from Grok Bot", action: startGrokImport)
+                                .keyboardShortcut(store.setupForGrok ? .defaultAction : nil)
                         }
+                        Button(WizardCopy.next) { failure = nil; flow.apply(.advance) }
+                            .buttonStyle(.appleProminent).keyboardShortcut(store.setupForGrok && flow.herdrOffer?.programs.isEmpty == false ? nil : .defaultAction)
                     } else {
                         Button(testing ? SetupCopy.testing : flow.herdrOutcome != nil ? SetupCopy.testAgain : SetupCopy.test, action: testHerdr).buttonStyle(.appleProminent)
                             .disabled(testing || flow.herdr.problem != nil).keyboardShortcut(.defaultAction)
                     }
+                case .ais:
+                    Button(WizardCopy.next) { failure = nil; flow.apply(.advance) }.buttonStyle(.appleProminent)
+                        .disabled(!flow.aisReady).keyboardShortcut(.defaultAction)
                 case .mainBot:
                     if !flow.isLastWizardStep && flow.herdrOffer != nil {
                         Button("More options") { flow.apply(.advance) }.disabled(!flow.mainBotReady)
@@ -177,7 +172,7 @@ struct SetupView: View {
     private func restart() {
         cancelLocalDownload()
         abandonHerdr()
-        flow = preset ?? SetupFlow(); testing = presetTesting; failure = nil; finished = false; projects = nil
+        flow = preset ?? SetupFlow(); testing = presetTesting; failure = nil; finished = false; projects = nil; aiSignIn = nil
         savedHostID = nil
         if preset == nil, flow.readsSavedServer { testHerdr() }
     }
@@ -218,7 +213,12 @@ struct SetupView: View {
     }
 
     /// Connect's Test, and the reading of a server that was set up before (the window then waits on the main bot).
-    private func testHerdr() { testHerdr(inventoryOnly: false) }
+    private func testHerdr() {
+        guard flow.herdr.problem == nil, !testing, !installingRemote else { return }
+        let typed = flow.herdr, step = flow.step
+        testing = true; failure = nil
+        Task { await checkHerdr(typed, step: step) }
+    }
 
     private func installRemote(_ server: HerdrServer) {
         guard !testing, !installingRemote, flow.sshSetupTarget == server else { return }
@@ -241,15 +241,7 @@ struct SetupView: View {
         }
     }
 
-    private func testHerdr(inventoryOnly: Bool) {
-        guard flow.herdr.problem == nil, !testing, !installingRemote else { return }
-        let typed = flow.herdr, step = flow.step
-        testing = true; failure = nil
-        Task { await checkHerdr(typed, step: step, inventoryOnly: inventoryOnly) }
-    }
-
-    private func checkHerdr(_ typed: HerdrServerDraft, step: SetupFlow.Step, inventoryOnly: Bool = false, installReceipt: HerdrLocalReport? = nil, serverID: String? = nil) async {
-        checkGeneration = UUID()
+    private func checkHerdr(_ typed: HerdrServerDraft, step: SetupFlow.Step, installReceipt: HerdrLocalReport? = nil, serverID: String? = nil) async {
         var draft = typed
         // This Mac's usual port can lead to another server: its own port is found before anything is asked.
         if let port = await store.thisMacPort(for: typed), !closed, !Task.isCancelled, flow.step == step, flow.herdr == typed {
@@ -278,7 +270,6 @@ struct SetupView: View {
             guard !closed, flow.step == step, flow.herdr == draft, flow.herdrServer == server else { testing = false; return }
             testing = false
             flow.apply(.localReport(report))
-            checkAIs(report: report, inventoryOnly: inventoryOnly)
         }
     }
 
@@ -328,46 +319,62 @@ struct SetupView: View {
         }
     }
 
-    private func addLocalAI(_ program: HerdrLocalReport.Program) {
-        guard !testing, let server = flow.herdrServer, server.kind == .local else { return }
-        testing = true; failure = nil
-        let draft = flow.herdr
+    /// "Your AIs": reads each AI of the server again, and with `refreshOffer` first what the server offers (an AI
+    /// installed or added since has a template now). A server that stopped answering goes back to Connect.
+    private func readAIs(refreshOffer: Bool = false) {
+        guard flow.step == .ais, let server = flow.herdrServer else { return }
+        let generation = UUID(), draft = flow.herdr, key = flow.herdrKey
+        aiGeneration = generation
+        Task {
+            if refreshOffer {
+                let outcome = await store.testSetupHerdr(draft, serverID: server.id, discoverModels: draft.kind != .local)
+                guard !closed, aiGeneration == generation, flow.step == .ais, flow.herdr == draft else { return }
+                if case .connected(let again, _, _) = outcome, again == server {
+                    flow.apply(.herdrTest(outcome, bots: flow.herdrBots))
+                } else {
+                    flow.apply(.herdrTest(outcome)); return
+                }
+            }
+            let rows = await store.readServerAIs(on: server, key: key, offer: flow.herdrOffer)
+            guard !closed, aiGeneration == generation, flow.step == .ais, flow.herdrServer == server else { return }
+            flow.apply(.aiRows(rows))
+        }
+    }
+
+    private func installAI(_ row: HerdrAIRow) { changeAI(row) { try await $0.installServerAI(row.id) } }
+    private func addAI(_ row: HerdrAIRow) { changeAI(row) { try await $0.addServerAI(row.id) } }
+
+    /// Installs or adds one AI on the server, then reads them all again. A refusal is said under the step, in the
+    /// server's own sentence, and the row is as it was.
+    private func changeAI(_ row: HerdrAIRow, _ work: @escaping @Sendable (HerdrClient) async throws -> HerdrClient.ServerAIs) {
+        guard flow.step == .ais, let server = flow.herdrServer, let client = try? store.herdrClient(for: server, token: flow.herdrKey) else { return }
+        var working = row; working.state = .working
+        flow.apply(.aiRow(working)); failure = nil
         Task {
             do {
-                let report = try await store.localService.addAI(program.id, port: server.port)
-                guard report.program(template: program.template)?.templateWritten == true else {
-                    throw HerdrLocalFailure(kind: "template", message: "The workspace could not register " + program.name + ".")
-                }
-                store.localAIRevision += 1
-                guard !closed, flow.step == .herdr, flow.herdr == draft else { testing = false; return }
-                await checkHerdr(draft, step: .herdr, inventoryOnly: true)
-                if !closed, flow.step == .herdr, flow.herdr == draft, let offer = flow.herdrOffer, offer.program(program.template) == nil {
-                    failure = "The local server could not load the template for " + program.name + "."
-                }
+                _ = try await work(client)
+                if server.kind == .local { store.localAIRevision += 1 }
+                guard !closed, flow.herdrServer == server else { return }
+                readAIs(refreshOffer: true)
             } catch {
-                testing = false
-                if !closed, flow.step == .herdr, flow.herdr == draft { failure = error.localizedDescription }
+                guard !closed, flow.herdrServer == server else { return }
+                flow.apply(.aiRow(row)); failure = error.localizedDescription
             }
         }
     }
 
-    private func answerSetupPrompt(_ check: HerdrAICheck) {
-        if case .signIn = check.state { signInCheck = check }
-        else { store.answerInTerminal(check) }
-    }
-
-    private func checkAIs(report: HerdrLocalReport?, inventoryOnly: Bool) {
-        guard flow.step == .herdr, let server = flow.herdrServer, server.kind == .local, let offer = flow.herdrOffer, !flow.aiChecking else { return }
-        let generation = UUID()
-        checkGeneration = generation
+    /// Starts the AI's own sign-in on the server and shows it; closing the sheet reads the AIs again.
+    private func signInAI(_ row: HerdrAIRow) {
+        guard flow.step == .ais, let server = flow.herdrServer, let template = row.template,
+              let client = try? store.herdrClient(for: server, token: flow.herdrKey) else { return }
         let key = flow.herdrKey
-        for program in offer.programs where program.template != "swarmhub-opencode" && (flow.starter?.programs.contains(program.starterName) ?? true) {
-            let note = report?.program(template: program.template)?.firstTime
-            flow.apply(.aiCheck(HerdrAICheck(template: program.template, name: program.name, note: note)))
-            Task {
-                let check = await store.checkAI(program, on: server, key: key, report: report, inventoryOnly: inventoryOnly)
-                if !closed, flow.step == .herdr, checkGeneration == generation, flow.herdrServer == server { flow.apply(.aiCheck(check)) }
-            }
+        failure = nil
+        Task {
+            do {
+                let start = try await client.startSignIn(template: template)
+                guard !closed, flow.step == .ais, flow.herdrServer == server else { return }
+                aiSignIn = SetupAISignIn(server: server, key: key, start: start)
+            } catch { if !closed { failure = error.localizedDescription } }
         }
     }
 
@@ -406,4 +413,12 @@ struct SetupView: View {
         NSApp.activate(ignoringOtherApps: true)
         if let window = NSApp.windows.first(where: { $0.title == AppConstants.name }) { window.makeKeyAndOrderFront(nil) } else { openWindow(id: ContentView.windowID) }
     }
+}
+
+/// A sign-in the wizard started on the server it sets up, which may not be saved yet: hence its access key.
+struct SetupAISignIn: Identifiable {
+    let server: HerdrServer
+    let key: String?
+    let start: HerdrClient.SignInStart
+    var id: HerdrClient.AgentRef { start.agent }
 }

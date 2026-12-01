@@ -120,7 +120,7 @@ const PROGRAMS: [Program; 5] = [
         template: "swarmhub-claude",
         wrapper: "run-claude --workspace-approvals --workspace-preview",
         description: "Claude Code with replies saved to SwarmHub",
-        how: "Install Claude Code from claude.com/claude-code, then open Terminal, type claude, and sign in.",
+        how: "Install Claude Code on this computer from claude.com/claude-code, then sign in from SwarmHub.",
         first_time: "SwarmHub prepares Claude Code’s folder trust for each private workspace it creates.",
     },
     Program {
@@ -131,7 +131,7 @@ const PROGRAMS: [Program; 5] = [
         template: "swarmhub-codex",
         wrapper: "run-codex --workspace-approvals",
         description: "Codex with replies saved to SwarmHub",
-        how: "Install Codex from developers.openai.com/codex, then open Terminal, type codex, and sign in.",
+        how: "Install Codex on this computer from developers.openai.com/codex, then sign in from SwarmHub.",
         first_time: "The first time, Codex asks you to review three small commands that SwarmHub adds so the app can show Codex’s steps and save its replies. They only report what Codex does. “Trust all and continue” lets Codex run them.",
     },
     Program {
@@ -142,7 +142,7 @@ const PROGRAMS: [Program; 5] = [
         template: "swarmhub-opencode",
         wrapper: "run-opencode --workspace-approvals --api-first-task mini",
         description: "OpenCode with your configured API provider",
-        how: "Install OpenCode 2.3 or later (npm install -g @opencode/cli), then connect your provider. SwarmHub looks for opencode2 and opencode.",
+        how: "Install OpenCode 2.3 or later on this computer from opencode.ai, then connect your provider in it. SwarmHub looks for opencode2 and opencode.",
         first_time: "Configure and try your provider in OpenCode on this computer first.",
     },
     // In beta, and last: a program earlier in this list is the one chosen by default.
@@ -154,8 +154,8 @@ const PROGRAMS: [Program; 5] = [
         template: "swarmhub-gemini",
         wrapper: "run-gemini",
         description: "Gemini CLI (beta) with replies saved to SwarmHub",
-        how: "Install Gemini CLI with npm install -g @google/gemini-cli, then check it in setup.",
-        first_time: "Choose Sign in here in setup or chat if Gemini asks you to sign in. SwarmHub keeps a small settings file, .gemini/settings.json, in each private workspace it creates, so the app can show Gemini’s steps and save its replies. Gemini CLI mentions these hooks once in its terminal and runs them; they only report what Gemini does.",
+        how: "Install Gemini CLI on this computer from github.com/google-gemini/gemini-cli, then sign in from SwarmHub.",
+        first_time: "Sign in to Gemini from Your AIs in setup, or from the chat when Gemini asks. SwarmHub keeps a small settings file, .gemini/settings.json, in each private workspace it creates, so the app can show Gemini’s steps and save its replies. Gemini CLI mentions these hooks once in its terminal and runs them; they only report what Gemini does.",
     },
     Program {
         id: "antigravity",
@@ -165,8 +165,8 @@ const PROGRAMS: [Program; 5] = [
         template: "swarmhub-antigravity",
         wrapper: "run-antigravity",
         description: "Gemini through Google Antigravity CLI",
-        how: "Install Antigravity CLI from antigravity.google and sign in with agy in Terminal.",
-        first_time: "Sign in to Antigravity CLI on this Mac before starting a chat. Permissions appear in its terminal.",
+        how: "Install Antigravity CLI on this computer from antigravity.google, then sign in from SwarmHub.",
+        first_time: "Sign in to Antigravity CLI from Your AIs in setup before starting a chat. Permissions appear in its terminal.",
     },
 ];
 
@@ -1552,7 +1552,7 @@ fn ai_answer(result: Result<Value, Stop>) -> axum::response::Response {
 
 /// `GET /api/ais`: what `service status` says about the AI programs here. `POST /api/ais/{id}` registers one
 /// that is installed (`service add-ai`). `POST /api/ais/{id}/install` installs one npm carries, then registers
-/// it. Signing in stays with the person, in the program's own terminal.
+/// it. Signing in is `ai_sign_in.rs`: the server runs the program's own login, and the app shows it.
 pub(crate) fn routes() -> axum::Router<crate::Workspace> {
     use axum::routing::{get, post};
     axum::Router::new()

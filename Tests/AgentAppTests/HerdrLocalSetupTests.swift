@@ -101,12 +101,10 @@ private let statusJSON = #"""
     let one = HerdrProgram(template: "starter-one", name: "One", takesModel: false, models: [])
     flow.apply(.herdrTest(.connected(server: mac, key: nil, offer: HerdrOffer(programs: [one]))))
     #expect(flow.localSetup == nil && flow.herdrReady)
-    flow.apply(.aiCheck(HerdrAICheck(template: "starter-one", name: "One")))
-    #expect(flow.aiChecking && !flow.aiNeedsAnswer)
-    flow.apply(.aiCheck(HerdrAICheck(template: "starter-one", name: "One", state: .asks(screen: "Trust?", agent: .init(address: "t1", createdMs: 7)))))
-    #expect(flow.aiChecks.count == 1 && flow.aiNeedsAnswer && !flow.aiChecking && flow.herdrReady, "a question does not hold the wizard")
-    flow.apply(.back)
-    #expect(flow.step == .welcome && flow.aiChecks.isEmpty && flow.localSetup == nil && flow.localReport == nil)
+    flow.apply(.advance); flow.apply(.aiRows([HerdrAIRow(id: "one", name: "One", template: "starter-one", state: .signedIn)]))
+    #expect(flow.step == .ais && flow.aisReady)
+    flow.apply(.back); flow.apply(.back)
+    #expect(flow.step == .welcome && flow.aiRows == nil && flow.localSetup == nil && flow.localReport == nil)
     #expect(HerdrLocalSetup.line(for: HerdrLocalFailure(kind: "core_signature", message: "Not signed by Herdr.")) == "Not signed by Herdr.")
     #expect(HerdrLocalSetup.line(for: WorkspaceRelease.Failure.unsigned) == WorkspaceRelease.Failure.unsigned.localizedDescription)
     #expect(HerdrLocalSetup.line(for: WorkspaceRelease.Failure.unreachable).contains("could not finish downloading"))
@@ -127,60 +125,14 @@ private let statusJSON = #"""
            Yes, I trust this folder
         ════════════════════
         """
-    #expect(HerdrAICheck.question(from: screen) == "Accessing workspace:\n/Users/ada/swarmhub-agents\nQuick safety check: Is this a project you trust?\n❯ No, exit\nYes, I trust this folder")
-    #expect(HerdrAICheck.question(from: "one\ntwo\nthree", lines: 2) == "two\nthree" && HerdrAICheck.question(from: " \n──\n").isEmpty)
-    #expect(HerdrAICheck.agentName(template: "swarmhub-claude") == "setup-swarmhub-claude" && HerdrAICheck.agentName(template: String(repeating: "a", count: 40)).count == 32)
+    #expect(HerdrPrompt.question(from: screen) == "Accessing workspace:\n/Users/ada/swarmhub-agents\nQuick safety check: Is this a project you trust?\n❯ No, exit\nYes, I trust this folder")
+    #expect(HerdrPrompt.question(from: "one\ntwo\nthree", lines: 2) == "two\nthree" && HerdrPrompt.question(from: " \n──\n").isEmpty)
     let script = AppStore.terminalScript(core: "/Users/ada/.local/bin/hc", address: "t7", name: "One", environment: ["HC_SESSION": "check", "PATH": "/bin", "XDG_STATE_HOME": "/tmp/it's"])
     #expect(script.hasPrefix("#!/bin/sh\n") && script.hasSuffix("exec '/Users/ada/.local/bin/hc' attach 't7'\n"))
     #expect(script.contains("export HC_SESSION='check'\n") && script.contains("export XDG_STATE_HOME='/tmp/it'\"'\"'s'\n") && !script.contains("PATH"))
 }
 
-/// A server that starts an agent ahead of its first message: the check starts the AI with no task and reads whether
-/// it gets ready. `ready`: what the server says about the started agent each time it is asked.
-private func checkClient(ready: [Bool], live: Bool = true, status: [String: String]? = nil, screen: String = " Trust this folder?\n") -> (HerdrClient, LockedTrace) {
-    let trace = LockedTrace(), looked = LockedTrace()
-    let served = MockHTTPProtocol.serve { request in
-        let path = request.url?.path ?? "", method = request.httpMethod ?? "GET"
-        trace.add("\(method) \(path)")
-        let template: [String: Any] = ["name": "starter-one", "description": "", "error": NSNull(), "runtime": ["harness": "Program One"]]
-        func agent(_ ready: Bool) -> [String: Any] {
-            ["address": "t1", "name": "setup-starter-one", "state": live ? "live" : "finished", "created_ms": 7, "template": "starter-one", "status": status as Any? ?? NSNull(), "ready": ready, "warm": true]
-        }
-        if method == "POST", path == "/api/agents" { return (201, agent(false)) }
-        if path == "/api/workspace" {
-            let started = trace.read().contains("POST /api/agents")
-            // The first look is the one before the start; each later one moves through `ready`.
-            if started { looked.add("looked") }
-            let index = min(max(looked.read().count - 1, 0), ready.count - 1)
-            return (200, ["core": "core-1", "version": "0.1.21", "templates": [template], "agents": started ? [agent(ready[index])] : []])
-        }
-        if path == "/api/profiles" { return (200, [Any]()) }
-        if path.hasSuffix("/output") { return (200, ["text": screen]) }
-        if path.hasSuffix("/end") { return (200, [String: Any]()) }
-        return (404, ["error": "not found"])
-    }
-    var client = HerdrClient(baseURL: URL(string: "http://\(served.host)")!, token: "t"); client.session = served.session
-    return (client, trace)
-}
-
-@Suite struct HerdrAICheckTests {
-    @MainActor @Test func codexDetectionUsesTheLocalInventoryWithoutStartingASession() async throws {
-        let store = SetupPreview.makeStore()
-        // No workspace is listening here. Even an unavailable inventory must not trigger an interactive check.
-        let server = HerdrServer(id: "test", name: "This Mac", kind: .local, address: HerdrServer.loopback(port: 1))
-        let program = HerdrProgram(template: "swarmhub-codex", name: "Codex", takesModel: true, models: [])
-        let json = statusJSON.replacingOccurrences(of: "starter-one", with: program.template)
-        for installed in [true, false] {
-            let source = json.replacingOccurrences(of: #""id":"one","installed":true"#,
-                                                   with: #""id":"one","installed":"# + String(installed))
-            let report: HerdrLocalReport = try HerdrLocalService.answer(Data(source.utf8))
-            let check = await store.checkAI(program, on: server, key: nil, report: report)
-            #expect(check.state == .installation(found: installed))
-        }
-        let unknown = await store.checkAI(program, on: server, key: nil, report: nil)
-        #expect(unknown.state == .installation(found: nil))
-    }
-
+@Suite struct HerdrLocalDiscoveryTests {
     @Test func localDiscoveryDefersTheProviderModelCommandUntilThePicker() async throws {
         let calls = LockedTrace()
         let served = MockHTTPProtocol.serve { request in
@@ -208,38 +160,6 @@ private func checkClient(ready: [Bool], live: Bool = true, status: [String: Stri
         #expect(flow.herdrOffer?.programs.first?.models.map(\.id) == ["static", "dynamic"])
         #expect(flow.herdrOffer?.programs.first?.deferredModelList == nil)
     }
-
-    @MainActor @Test func scanningARecentlyInstalledAIReadsTheInventoryWithoutLaunchingIt() async throws {
-        let store = SetupPreview.makeStore()
-        let report: HerdrLocalReport = try HerdrLocalService.answer(Data(statusJSON.utf8))
-        let server = HerdrServer(id: "test", name: "This Mac", kind: .local, address: HerdrServer.loopback(port: 1))
-        let program = HerdrProgram(template: "starter-one", name: "One", takesModel: false, models: [])
-        let check = await store.checkAI(program, on: server, key: nil, report: report, inventoryOnly: true)
-        #expect(check.state == .installation(found: true))
-    }
-
-    @Test func setupOffersSignInWithoutCopyingTheOAuthScreenOrEndingTheTerminal() async {
-        let (client, trace) = checkClient(ready: [false], status: ["state": "blocked", "kind": "auth"])
-        let state = await client.firstRunCheck(template: "starter-one")
-        #expect(state == .signIn(.init(address: "t1", createdMs: 7)))
-        #expect(!trace.read().contains("GET /api/agents/t1/7/output"))
-        #expect(!trace.read().contains("POST /api/agents/t1/7/end"))
-    }
-
-    @Test func anAIThatGetsReadyIsEndedAgainAndOneThatAsksIsLeftRunning() async {
-        let (ready, readyTrace) = checkClient(ready: [false, true])
-        let first = await ready.firstRunCheck(template: "starter-one", wait: .seconds(5), every: .milliseconds(10))
-        #expect(first == .ready, "\(first) \(readyTrace.read())")
-        #expect(readyTrace.read().contains("POST /api/agents") && readyTrace.read().contains("POST /api/agents/t1/7/end"), "nothing is left running")
-
-        let (asks, asksTrace) = checkClient(ready: [false])
-        let state = await asks.firstRunCheck(template: "starter-one", wait: .milliseconds(60), every: .milliseconds(10))
-        #expect(state == .asks(screen: "Trust this folder?", agent: .init(address: "t1", createdMs: 7)))
-        #expect(!asksTrace.read().contains("POST /api/agents/t1/7/end"), "its terminal stays, so the person can answer there")
-
-        let (gone, _) = checkClient(ready: [false], live: false)
-        if case .failed = await gone.firstRunCheck(template: "starter-one", wait: .seconds(1), every: .milliseconds(10)) {} else { Issue.record("an AI that ended is not ready") }
-    }
 }
 
 /// The screens of "This Mac" render, each differently, and showing them writes nothing.
@@ -247,9 +167,9 @@ private func checkClient(ready: [Bool], live: Bool = true, status: [String: Stri
     let store = SetupPreview.makeStore(); store.isSetupPreview = false
     let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
     let flows = HeadlessHerdrShots.localFlows(thisMac: store.herdrServers[0])
-    #expect(flows.count == HeadlessHerdrShots.thisMac.count - 1 && flows.allSatisfy { $0.step == .herdr })
+    #expect(flows.count == HeadlessHerdrShots.thisMac.count - 1 && flows.map(\.step) == [.herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .ais, .ais])
     var sizes: [Int] = []
-    for index in [0, 2, 6, 8] {
+    for index in [0, 2, 5, 6, 7] {
         let data = try #require(await HeadlessSetup.png(SetupView(preset: flows[index]), store: store, updater: updater, size: HeadlessSetup.size))
         #expect(data.count > 4_000, "\(HeadlessHerdrShots.thisMac[index]) looks blank"); sizes.append(data.count)
     }

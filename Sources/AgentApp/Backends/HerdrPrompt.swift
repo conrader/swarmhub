@@ -21,7 +21,7 @@ struct HerdrPrompt: Equatable, Sendable {
         needsSignIn ? "Sign in to " + (program ?? "the agent") : "\(program ?? "The agent") is waiting for your answer"
     }
     var actionTitle: String { needsSignIn ? "Sign in here" : "Answer here" }
-    var detailText: String { needsSignIn ? "Open the terminal to finish signing in." : Self.detail }
+    var detailText: String { needsSignIn ? "Sign in, and your message is sent." : Self.detail }
     static let detail = "It asked this in its terminal and does nothing until you answer there."
     static let unread = "Nothing could be read from its terminal. Open it to see what it asks."
     /// The bot's line in the sidebar while it waits and no turn says so itself.
@@ -40,7 +40,7 @@ struct HerdrPrompt: Equatable, Sendable {
             }
     }
 
-    /// The question as the chat shows it (`HerdrAICheck.question`): the lines with words, without the frames.
+    /// Whether what the terminal shows is something the person can answer.
     static func actionable(kind: String?, screen: String) -> Bool {
         if kind?.lowercased() == "auth" { return true }
         let text = question(from: screen).lowercased()
@@ -73,7 +73,15 @@ struct HerdrPrompt: Equatable, Sendable {
         }
     }
 
-    static func question(from screen: String) -> String { HerdrAICheck.question(from: screen, lines: lines) }
+    /// The question as the chat shows it: the lines with words in them, without the frames a terminal program
+    /// draws, the last few when there are many.
+    static func question(from screen: String, lines limit: Int = lines) -> String {
+        let frame = CharacterSet(charactersIn: "─━│┃┌┐└┘├┤┬┴┼╭╮╰╯═║╔╗╚╝▏▕▁▔-_=|+*·•❯›> \t")
+        let lines = screen.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { line in line.unicodeScalars.contains { !frame.contains($0) } }
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "│┃║ ")) }
+        return lines.suffix(limit).joined(separator: "\n")
+    }
 }
 
 /// How the person gets to the terminal of an agent that waits, by where its server is.

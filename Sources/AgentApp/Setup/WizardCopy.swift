@@ -9,6 +9,7 @@ enum WizardCopy {
     static let checkingRemoteRelease = "Checking the signed workspace release…"
     static let verifyingRemoteDownload = "Verifying the downloaded workspace…"
     static let sendingRemote = "Sending the verified workspace over SSH…"
+    static let updatingRemote = "Updating the workspace on the server to the latest release…"
     static let startingRemote = "Starting the workspace on the server…"
     static let checkingRemoteAIs = "Checking which AIs the server can run…"
 
@@ -23,19 +24,14 @@ enum WizardCopy {
     static func settingUpServer(_ host: String) -> String { "Setting up on " + host + "…" }
     static func serverSetupDetail(port: Int) -> String { "Install and start the workspace for this SSH account on port " + String(port) + "." }
 
-    /// The four steps, as the strip at the top of the window names them.
+    /// The five steps, as the strip at the top of the window names them.
     static let addHost = "Add a host"
-    static let steps = ["Where", "Connect", "Main bot", "More bots"]
+    static let steps = ["Where", "Connect", "Your AIs", "Main bot", "More bots"]
     /// The optional step after the bots, on a server that can add project servers.
     static let projectsStep = "Projects"
     /// `name`: the step's own name where it is not one of the four (the projects, which come last wherever they are offered).
     static func stepLabel(_ index: Int, of count: Int = steps.count, name: String? = nil) -> String { "Step \(index + 1) of \(count): \(name ?? steps[min(max(index, 0), steps.count - 1)])" }
     static let next = "Continue"
-    static let chooseAvailable = "Use an available agent instead"
-    static func missingPrograms(_ programs: [String]) -> String {
-        let names = programs.map { ["claude": "Claude Code", "opencode": "OpenCode", "codex": "Codex"][$0] ?? $0 }.joined(separator: " and ")
-        return "Install and sign in to \(names) on this Mac, then check again."
-    }
     static let allowHelpers = "Give this bot instructions for starting helpers"
 
     // 1 Where bots run. The four places keep the titles Settings uses for them (`SetupCopy.herdrLocalTitle` and the rest).
@@ -63,6 +59,8 @@ enum WizardCopy {
     static let copy = "Copy"
     static let copied = "Copied"
     static func canRun(_ names: String, count: Int) -> String { "Your bots can run on \(names)." }
+    /// Connected to a server that has no AI for bots yet: the next step gets one.
+    static let noAIsYet = "Next, add an AI for your bots."
     static func nothingHere(port: Int) -> String { "This Mac is not set up to run bots yet" }
     static let nothingElse = "Or go back and choose a server that is already set up."
 
@@ -93,23 +91,35 @@ enum WizardCopy {
     /// A port another program holds: the fold with the port is where to change it.
     static func portBusy(_ port: Int) -> String { "Another program on this Mac already uses port \(port). Open Connection details below, choose another port (for example \(port + 1)), and try again." }
 
-    // 2 Connect, once this Mac answers: whether each AI can take a message.
+    // 3 Your AIs: each AI the server knows, installed and signed in from here.
     static let aiTitle = "Your AIs"
-    static let aiChecking = "Checking…"
-    static let aiReady = "Ready"
-    static let aiAsks = "Has a question for you"
-    static func aiAsksDetail(_ name: String) -> String { "\(name) asks this once, in its own window, and only you can answer. Your bots on \(name) wait until you have." }
-    static let aiAnswer = "Answer in Terminal"
-    static let scanAIs = "Scan again"
-    static func addAI(_ name: String) -> String { "Add " + name }
-    static let addInstalledAI = "Add an AI to use it with your bots"
+    static func aiIntro(_ server: String) -> String { "Your bots work with these AIs on \(server). Install and sign in to at least one." }
+    static let aiChecking = "Checking your AIs…"
     static let aiAgain = "Check Again"
-    static let aiFailed = "Could not be started"
-    static func aiMissing(_ name: String) -> String { "\(name) is not on this Mac" }
-    static let noAIsTitle = "No AI program was found on this Mac"
-    static let noAIsDetail = "Your bots need at least one. Install one, sign in to it, then scan again."
+    static let aiInstall = "Install"
+    static let aiAdd = "Add"
+    static let aiSignIn = "Sign in"
+    static let aiReadyNote = "You can add or sign in to more AIs later."
+    static let aiNeedOne = "Sign in to one AI to continue."
+    static let noAIsTitle = "This server lists no AIs"
+    static let noAIsDetail = "Update the server in Settings → Software Update, then check again."
+    /// What a row says about its AI.
+    static func aiState(_ state: HerdrAIRow.State) -> String {
+        switch state {
+        case .checking: "Checking…"
+        case .notInstalled(true, _): "Not installed"
+        case .notInstalled(false, let how): how.isEmpty ? "Not installed" : "Not installed. " + how
+        case .notAdded: "Installed. Add it to use it with your bots."
+        case .signedOut(true): "Signed out"
+        case .signedOut(false): "Signed out. Update the server to sign in from here."
+        case .signedIn: "Signed in"
+        case .unknown: "Ready"
+        case .working: "Working…"
+        case .failed(let why): why
+        }
+    }
 
-    // 3 The main bot
+    // 4 The main bot
     static let mainTitle = "Your main bot"
     static let mainIntro = "The bot you talk to first. It can set up other bots for you."
     static func reading(_ server: String) -> String { "Checking \(server)…" }
@@ -140,7 +150,7 @@ enum WizardCopy {
     /// Only a suggestion: the field is editable.
     static let suggestedName = "Jarvis"
 
-    // 4 More bots
+    // 5 More bots
     static let moreTitle = "More bots"
     static func moreIntro(server: String, main: String) -> String {
         "Optional. Add a bot for another AI now, or ask \(main) for more bots later."
@@ -154,7 +164,7 @@ enum WizardCopy {
     static func addBots(_ count: Int) -> String { count == 1 ? "Add 1 bot" : "Add \(count) bots" }
     static let finish = "Finish"
 
-    // 5 Projects on other servers (optional)
+    // 6 Projects on other servers (optional)
     static let projectsTitle = "Where are your projects?"
     static func projectsIntro(server: String, main: String) -> String {
         "Optional. Choose the folders \(main) may use on \(server) or another server."
@@ -175,8 +185,9 @@ enum WizardCopy {
         steps + [stepLabel(0), next, welcomeTitle, welcomeIntro, whereTitle, localDetail, sshDetail, addressDetail, otherWays,
                  localHeader, sshHeader, addressHeader, localIntro, localSetupIntro, sshIntro, addressIntro, details, connected("This Mac"), canRun("One", count: 1), canRun("One and Two", count: 2),
                  nothingHere(port: 8787), nothingElse, setUpTitle, serviceItem, serviceDetail, coreItem, coreDetail, coreThere, folderItem, folderDetail, answersItem, answersDetail, whatWasDone, setUpNote,
-                 setUp, settingUp, fetching, fetchingDetail, installing, installingDetail, setUpFailed, portBusy(8787), portMoved(from: 8787, to: 8788), aiTitle, aiChecking, aiReady, aiAsks, aiAsksDetail("One"),
-                 aiAnswer, aiAgain, aiFailed, aiMissing("One"), noAIsTitle, noAIsDetail, mainTitle, mainIntro, reading("This Mac"), mainChoice, mainNew, mainExisting("Ada", isMain: true),
+                 setUp, settingUp, fetching, fetchingDetail, installing, installingDetail, setUpFailed, portBusy(8787), portMoved(from: 8787, to: 8788), aiTitle, aiIntro("This Mac"), aiChecking,
+                 aiAgain, aiInstall, aiAdd, aiSignIn, aiReadyNote, aiNeedOne, noAIsYet, noAIsTitle, noAIsDetail, aiState(.notInstalled(canInstall: false, how: "Install One.")),
+                 aiState(.notAdded), aiState(.signedOut(canSignIn: false)), aiState(.signedIn), aiState(.unknown(canSignIn: false)), mainTitle, mainIntro, reading("This Mac"), mainChoice, mainNew, mainExisting("Ada", isMain: true),
                  mainExisting("Ada", isMain: false), name, instructions, instructionsPrompt, avatar, avatarHelp, program, model, defaultModel("One"), runsOn("This Mac"),
                  keeps("Ada", server: "This Mac", isMain: true), keeps("Ada", server: "This Mac", isMain: false), nameMissing, nameTaken("Ada"), programMissing, suggestedName,
                  moreTitle, moreIntro(server: "This Mac", main: "Ada"), moreDetail("One", model: "First"), moreDetail("One", model: nil), create("Ada"), createMain, createBots(2),

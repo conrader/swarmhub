@@ -16,12 +16,19 @@ extension AppStore {
         default: throw BackendError.unavailable("Automatic setup is unavailable for this server’s operating system or processor.")
         }
 
-        let installed = try await HerdrTunnel.run(
-            #"if "$HOME/.local/bin/swarmhub-herdr" version --json >/dev/null 2>&1; then printf yes; fi"#, on: server, password: password
+        let answer = try await HerdrTunnel.run(
+            #""$HOME/.local/bin/swarmhub-herdr" version --json 2>/dev/null || :"#, on: server, password: password
         )
-        if installed != "yes" {
+        let installed = HerdrRemoteSetup.installedVersion(answer)
+        // A program already there is kept unless the signed release is newer: then it is replaced before it starts.
+        var release: WorkspaceRelease?
+        if installed == nil {
             progress(WizardCopy.checkingRemoteRelease)
-            let release = try await WorkspaceRelease.latest()
+            release = try await WorkspaceRelease.latest()
+        } else if let latest = try? await WorkspaceRelease.latest(), HerdrRemoteSetup.needsUpdate(installed: installed, latest: latest.manifest.version) {
+            release = latest
+        }
+        if let release {
             let program = try await release.downloadProgram(for: target, verifying: {
                 progress(WizardCopy.verifyingRemoteDownload)
             }) { transfer in
@@ -38,8 +45,8 @@ extension AppStore {
             try program.write(to: file)
             let input = try FileHandle(forReadingFrom: file)
             defer { try? input.close() }
-            progress(WizardCopy.sendingRemote)
-            _ = try await HerdrTunnel.run(HerdrRemoteSetup.placeProgram(byteCount: program.count), on: server,
+            progress(installed == nil ? WizardCopy.sendingRemote : WizardCopy.updatingRemote)
+            _ = try await HerdrTunnel.run(HerdrRemoteSetup.placeProgram(byteCount: program.count, replace: installed != nil), on: server,
                                           password: password, timeout: .seconds(180), standardInput: input)
         }
 
@@ -57,9 +64,23 @@ extension AppStore {
 }
 
 enum HerdrRemoteSetup {
+    /// The version `swarmhub-herdr version --json` printed; nil when nothing usable answered.
+    static func installedVersion(_ answer: String) -> String? {
+        struct Info: Decodable { let version: String }
+        guard let info = try? JSONDecoder().decode(Info.self, from: Data(answer.utf8)), SemanticVersion(info.version) != nil else { return nil }
+        return info.version
+    }
+
+    /// Whether the program on the server is older than the signed release.
+    static func needsUpdate(installed: String?, latest: String) -> Bool {
+        guard let installed = installed.flatMap(SemanticVersion.init), let latest = SemanticVersion(latest) else { return installed == nil }
+        return latest > installed
+    }
+
     /// Execute the verified download on its destination before installing it. A prior release can have the
-    /// right CPU architecture and executable bit but depend on a newer system library.
-    static func placeProgram(byteCount: Int) -> String {
+    /// right CPU architecture and executable bit but depend on a newer system library. `replace`: a working program
+    /// already there is an older release and gives way to this one; otherwise a working program is kept.
+    static func placeProgram(byteCount: Int, replace: Bool = false) -> String {
         #"""
         set -eu
         umask 077
@@ -72,7 +93,7 @@ enum HerdrRemoteSetup {
         test "$(wc -c < "$draft" | tr -d ' ')" = "\#(byteCount)"
         chmod 700 "$draft"
         "$draft" version --json >/dev/null
-        if "$program" version --json >/dev/null 2>&1; then exit 0; fi
+        if [ "\#(replace ? "yes" : "no")" = no ] && "$program" version --json >/dev/null 2>&1; then exit 0; fi
         if [ -L "$program" ]; then
             echo "The workspace path is a symbolic link to an unavailable program. Check $program and retry." >&2
             exit 1

@@ -3,7 +3,7 @@ import Foundation
 import Testing
 @testable import AgentApp
 
-// The setup wizard: where bots run, Connect, the main bot and the optional bots, its one write, and where it opens.
+// The setup wizard: where bots run, Connect, the server's AIs, the main bot and the optional bots, its one write, and where it opens.
 
 private let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
 
@@ -18,17 +18,26 @@ private let programOne = HerdrProgram(template: "one", name: "Program One", take
 private let programTwo = HerdrProgram(template: "two", name: "Program Two", takesModel: true, models: [model("other-model")])
 private let serverOffer = HerdrOffer(programs: [programOne, programTwo], running: ["someone-abc123"])
 
-@Test func thisMacWithNothingRunningAndAServerWithNoProgramStayOnConnect() {
+/// Continue on Connect, then on "Your AIs" with every program the server offers signed in.
+private func throughAIs(_ flow: inout SetupFlow) {
+    flow.apply(.advance)
+    flow.apply(.aiRows(flow.herdrOffer?.programs.map { HerdrAIRow(id: $0.template, name: $0.name, template: $0.template, state: .signedIn) } ?? []))
+    flow.apply(.advance)
+}
+
+@Test func thisMacWithNothingRunningStaysOnConnectAndAServerWithNoProgramGetsOneOnYourAIs() {
     var flow = SetupFlow(); flow.apply(.pickHerdr(.local)); flow.apply(.herdrTest(.nothingHere(port: 8787)))
     #expect(flow.step == .herdr && flow.herdrNothingHere == 8787 && !flow.herdrReady, "a Mac with no Herdr running stays on the screen that says how to start one")
-    flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: HerdrOffer())))
-    #expect(flow.herdrNoPrograms && !flow.herdrReady, "a server with no agent program cannot run a bot")
     flow.apply(.advance); #expect(flow.step == .herdr)
+    flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: HerdrOffer())))
+    #expect(flow.herdrNoPrograms && flow.herdrReady, "a server with no AI yet goes on to the step that installs one")
+    flow.apply(.advance); #expect(flow.step == .ais && flow.aiRows == nil && !flow.aisReady)
+    flow.apply(.aiRows([])); flow.apply(.advance); #expect(flow.step == .ais, "no AI, no main bot")
 }
 
 @Test func aServerWithOneProgramEndsOnTheMainBot() {
     var flow = SetupFlow(); flow.apply(.pickHerdr(.ssh)); flow.herdr.sshDestination = "box.example.com"
-    flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: HerdrOffer(programs: [programTwo])))); flow.apply(.advance)
+    flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: HerdrOffer(programs: [programTwo])))); throughAIs(&flow)
     #expect(flow.step == .mainBot && flow.moreChoices.isEmpty && flow.isLastWizardStep && flow.mainBot.template == "two")
     flow.apply(.advance); #expect(flow.step == .mainBot, "there is no step after it")
 }
@@ -48,8 +57,8 @@ private let serverOffer = HerdrOffer(programs: [programOne, programTwo], running
     // A saved server that cannot be read shows its own Connect screen, with the reason, and Back still leads to Welcome.
     var broken = SetupFlow(saved: boxServer); broken.apply(.herdrTest(.failed("down")))
     #expect(broken.step == .herdr && broken.herdrFailure == "down" && broken.herdr.sshDestination == "deploy@box.example.com")
-    broken.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer))); broken.apply(.advance)
-    #expect(broken.step == .mainBot); broken.apply(.back); broken.apply(.back); #expect(broken.step == .welcome)
+    broken.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: serverOffer))); throughAIs(&broken)
+    #expect(broken.step == .mainBot); broken.apply(.back); #expect(broken.step == .ais); broken.apply(.back); broken.apply(.back); #expect(broken.step == .welcome)
 }
 
 @Test func theMainBotDraftFollowsWhatTheServerOffers() {
@@ -168,12 +177,15 @@ private let serverOffer = HerdrOffer(programs: [programOne, programTwo], running
 @Test func theWizardsWordsArePlain() throws {
     let lower = WizardCopy.all.map { $0.lowercased() }
     for word in ["token", "mock", "keychain", "template"] { #expect(!lower.contains { $0.contains(word) }, "the wizard says \(word)") }
-    #expect(WizardCopy.steps.count == 4 && WizardCopy.stepLabel(2) == "Step 3 of 4: Main bot" && !WizardCopy.all.contains(""))
+    #expect(WizardCopy.steps.count == 5 && WizardCopy.stepLabel(3) == "Step 4 of 5: Main bot" && WizardCopy.stepLabel(2) == "Step 3 of 5: Your AIs" && !WizardCopy.all.contains(""))
+    for word in ["terminal", "shell", "command line"] { #expect(!lower.contains { $0.contains(word) }, "the wizard sends nobody to a \(word)") }
     #expect(WizardCopy.addBots(1) == "Add 1 bot" && WizardCopy.createBots(3) == "Create 3 bots" && WizardCopy.canRun("One", count: 1) == "Your bots can run on One.")
     // The wizard's views take their words from the copy enums, like the rest of the setup window.
     let literal = try NSRegularExpression(pattern: #"(\b(Text|Button|Label|TextField|SecureField|Toggle|Picker|Section|DisclosureGroup|LabeledContent)|\.help)\(\s*""#)
-    let text = try String(contentsOf: repoRoot.appending(path: "Sources/AgentApp/Setup/SetupHerdrSteps.swift"), encoding: .utf8)
-    #expect(literal.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text)) == 0, "SetupHerdrSteps.swift passes a string literal to a control")
+    for file in ["SetupHerdrSteps.swift", "SetupAIsStep.swift"] {
+        let text = try String(contentsOf: repoRoot.appending(path: "Sources/AgentApp/Setup/" + file), encoding: .utf8)
+        #expect(literal.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text)) == 0, "\(file) passes a string literal to a control")
+    }
 }
 
 @Test func remoteSetupIsOfferedOnlyForTheTestedDestination() throws {
@@ -203,7 +215,7 @@ private let serverOffer = HerdrOffer(programs: [programOne, programTwo], running
     flow.apply(.herdrTest(.connected(server: boxServer, key: "k", offer: serverOffer)))
     #expect(flow.step == .herdr && flow.herdrReady && flow.herdrServer == boxServer && flow.herdrKey == "k", "a passed Test stays on Connect and shows its result")
     flow.herdr.sshDestination = "other@box.example.com"; #expect(!flow.herdrReady, "a result only counts for the fields it was tested with")
-    flow.herdr.sshDestination = "box.example.com"; flow.apply(.advance)
+    flow.herdr.sshDestination = "box.example.com"; throughAIs(&flow)
     #expect(flow.step == .mainBot && flow.mainBot.keep == nil && flow.mainBot.name == WizardCopy.suggestedName)
     #expect(flow.mainBot.template == "one" && flow.mainBot.model == HerdrModelChoice.recommended && flow.mainBotReady, "the first program uses its recommendation")
     #expect(flow.moreChoices.map(\.template) == ["two"] && !flow.isLastWizardStep)
@@ -212,7 +224,8 @@ private let serverOffer = HerdrOffer(programs: [programOne, programTwo], running
     flow.mainBot.name = "Ada"; flow.apply(.advance)
     #expect(flow.step == .moreBots && flow.moreBots.isEmpty && flow.moreChosen.isEmpty && flow.isLastWizardStep, "nothing is ticked, so nothing is added unasked")
     flow.moreBots = ["two"]; #expect(flow.moreChosen == [programTwo])
-    flow.apply(.back); #expect(flow.step == .mainBot); flow.apply(.back); #expect(flow.step == .herdr && flow.herdrReady, "back on Connect the result still stands")
+    flow.apply(.back); #expect(flow.step == .mainBot); flow.apply(.back); #expect(flow.step == .ais && flow.aisReady)
+    flow.apply(.back); #expect(flow.step == .herdr && flow.herdrReady, "back on Connect the result still stands")
     flow.apply(.back); #expect(flow.step == .welcome && flow.herdrServer == nil && !flow.canGoBack)
 }
 
@@ -222,9 +235,9 @@ private let serverOffer = HerdrOffer(programs: [programOne, programTwo], running
     let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
     let flows = HeadlessHerdrShots.wizardFlows(server: boxServer, thisMac: store.herdrServers[0])
     #expect(flows.count == HeadlessHerdrShots.wizard.count - 1, "every shot but the chat is a state of the window")
-    #expect(flows.map(\.step) == [.welcome, .welcome, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .mainBot, .mainBot, .mainBot, .mainBot, .mainBot, .moreBots, .moreBots])
+    #expect(flows.map(\.step) == [.welcome, .welcome, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .herdr, .ais, .mainBot, .mainBot, .mainBot, .mainBot, .mainBot, .moreBots, .moreBots])
     var sizes: [Int] = []
-    for index in [0, 4, 13, 18] {
+    for index in [0, 4, 13, 14, 19] {
         let data = try #require(await HeadlessSetup.png(SetupView(preset: flows[index]), store: store, updater: updater, size: HeadlessSetup.size))
         let image = try #require(NSBitmapImageRep(data: data))
         #expect(image.pixelsWide > 0 && data.count > 4_000, "\(HeadlessHerdrShots.wizard[index]) looks blank"); sizes.append(data.count)
@@ -238,19 +251,19 @@ private let serverOffer = HerdrOffer(programs: [programOne, programTwo], running
     let claude = HerdrProgram(template: "cc", name: "Claude", takesModel: true, models: [model("opus"), model("sonnet")])
     let offer = HerdrOffer(programs: [claude, codex])
     var flow = SetupFlow()
-    flow.starter = .both
     flow.apply(.pickHerdr(.local))
     flow.apply(.herdrTest(.connected(server: boxServer, key: nil, offer: offer)))
-    #expect(flow.herdrReady && flow.moreChosen.isEmpty && flow.moreChoices.isEmpty)
-    #expect(flow.mainBot.template == "cx" && flow.mainBot.model == HerdrModelChoice.recommended)
+    #expect(flow.herdrReady && flow.moreChosen.isEmpty)
+    #expect(flow.mainBot.template == "cc" && flow.mainBot.model == HerdrModelChoice.recommended)
+    flow.selectMainProgram(codex)
+    #expect(flow.mainBot.template == "cx" && flow.moreChosen.isEmpty)
     flow.selectMainProgram(claude)
-    #expect(flow.mainBot.template == "cc" && flow.moreChosen.isEmpty)
     #expect(HerdrModelChoice.suggested(program: "Claude Code", offered: claude.models)?.id == "sonnet")
     #expect(HerdrModelChoice.suggested(program: "Codex", offered: codex.models)?.id == "gpt-sol")
     #expect(HerdrModelChoice.suggested(program: "OpenCode", offered: [model("openrouter/qwen/example")]) == nil)
     flow.mainBot.model = "opus"
-    flow.apply(.advance)
-    #expect(flow.mainBot.model == "opus")
+    throughAIs(&flow)
+    #expect(flow.step == .mainBot && flow.mainBot.model == "opus", "a signed-in AI the person chose keeps its model")
 }
 
 

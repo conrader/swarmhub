@@ -290,24 +290,31 @@ private let stepServer = HerdrServer(id: "box1", name: "Box", kind: .ssh, addres
 private let stepOne = HerdrProgram(template: "one", name: "Program One", takesModel: true, models: [.init(id: "first-model", label: "First")])
 private let stepTwo = HerdrProgram(template: "two", name: "Program Two", takesModel: true, models: [.init(id: "other-model", label: nil)])
 
+/// Continue on Connect, then on "Your AIs" with every program the server offers signed in.
+private func passAIs(_ flow: inout SetupFlow) {
+    flow.apply(.advance)
+    flow.apply(.aiRows(flow.herdrOffer?.programs.map { HerdrAIRow(id: $0.template, name: $0.name, template: $0.template, state: .signedIn) } ?? []))
+    flow.apply(.advance)
+}
+
 @Test func theWizardOffersProjectsAsItsLastOptionalStep() {
     var flow = SetupFlow(); flow.apply(.pickHerdr(.ssh)); flow.herdr.sshDestination = "box.example.com"
-    flow.apply(.herdrTest(.connected(server: stepServer, key: "k", offer: HerdrOffer(programs: [stepOne, stepTwo], projectServers: true)))); flow.apply(.advance)
-    #expect(flow.step == .mainBot && flow.offersProjects && !flow.isLastWizardStep && flow.stepCount == 5 && flow.stepIndex == 2)
-    flow.apply(.advance); #expect(flow.step == .moreBots && !flow.isLastWizardStep && flow.stepIndex == 3, "the optional bots are no longer the end")
+    flow.apply(.herdrTest(.connected(server: stepServer, key: "k", offer: HerdrOffer(programs: [stepOne, stepTwo], projectServers: true)))); passAIs(&flow)
+    #expect(flow.step == .mainBot && flow.offersProjects && !flow.isLastWizardStep && flow.stepCount == 6 && flow.stepIndex == 3)
+    flow.apply(.advance); #expect(flow.step == .moreBots && !flow.isLastWizardStep && flow.stepIndex == 4, "the optional bots are no longer the end")
     flow.moreBots = ["two"]; flow.apply(.advance)
-    #expect(flow.step == .projects && flow.isLastWizardStep && flow.stepIndex == 4 && flow.moreChosen == [stepTwo] && flow.mainProjects.isEmpty, "nothing is chosen, so skipping it changes nothing")
+    #expect(flow.step == .projects && flow.isLastWizardStep && flow.stepIndex == 5 && flow.moreChosen == [stepTwo] && flow.mainProjects.isEmpty, "nothing is chosen, so skipping it changes nothing")
     flow.apply(.advance); #expect(flow.step == .projects, "there is no step after it")
     flow.apply(.back); #expect(flow.step == .moreBots); flow.apply(.advance)
     // A server with one agent program goes from the main bot straight to the projects.
     var single = SetupFlow(); single.apply(.pickHerdr(.ssh)); single.herdr.sshDestination = "box.example.com"
-    single.apply(.herdrTest(.connected(server: stepServer, key: nil, offer: HerdrOffer(programs: [stepOne], projectServers: true)))); single.apply(.advance)
-    #expect(single.step == .mainBot && !single.isLastWizardStep && single.stepCount == 4)
-    single.apply(.advance); #expect(single.step == .projects && single.isLastWizardStep && single.stepIndex == 3)
+    single.apply(.herdrTest(.connected(server: stepServer, key: nil, offer: HerdrOffer(programs: [stepOne], projectServers: true)))); passAIs(&single)
+    #expect(single.step == .mainBot && !single.isLastWizardStep && single.stepCount == 5)
+    single.apply(.advance); #expect(single.step == .projects && single.isLastWizardStep && single.stepIndex == 4)
     // A server whose workspace has no project servers keeps the wizard as it was.
     var older = SetupFlow(); older.apply(.pickHerdr(.ssh)); older.herdr.sshDestination = "box.example.com"
-    older.apply(.herdrTest(.connected(server: stepServer, key: nil, offer: HerdrOffer(programs: [stepOne, stepTwo])))); older.apply(.advance); older.apply(.advance)
-    #expect(older.step == .moreBots && older.isLastWizardStep && !older.offersProjects && older.stepCount == 4)
+    older.apply(.herdrTest(.connected(server: stepServer, key: nil, offer: HerdrOffer(programs: [stepOne, stepTwo])))); passAIs(&older); older.apply(.advance)
+    #expect(older.step == .moreBots && older.isLastWizardStep && !older.offersProjects && older.stepCount == 5)
     older.apply(.advance); #expect(older.step == .moreBots)
     #expect(WizardCopy.stepLabel(4, of: 5, name: WizardCopy.projectsStep) == "Step 5 of 5: Projects" && WizardCopy.projectsIntro(server: "Box", main: "Ada").hasPrefix("Optional."))
     #expect(HerdrProjectsCopy.consequence("Ada").contains("run commands and change files") && HerdrProjectsCopy.consequence.contains("run commands and change files"), "said plainly wherever a project is given to a bot")
@@ -335,7 +342,7 @@ private let stepTwo = HerdrProgram(template: "two", name: "Program Two", takesMo
     let states = HeadlessHerdrShots.projectModels()
     #expect(states.count == HeadlessHerdrShots.projects.count)
     var flow = SetupFlow(); flow.apply(.pickHerdr(.ssh)); flow.herdr.sshDestination = "box.example.com"
-    flow.apply(.herdrTest(.connected(server: stepServer, key: nil, offer: HerdrOffer(programs: [stepOne], projectServers: true)))); flow.apply(.advance); flow.apply(.advance)
+    flow.apply(.herdrTest(.connected(server: stepServer, key: nil, offer: HerdrOffer(programs: [stepOne], projectServers: true)))); passAIs(&flow); flow.apply(.advance)
     #expect(flow.step == .projects)
     var sizes: [Int] = []
     for index in 0..<5 {

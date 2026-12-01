@@ -246,7 +246,7 @@ struct HerdrClient: Sendable {
         case signInRequired(AgentRef, String?)
         var errorDescription: String? {
             switch self {
-            case .signInRequired: "Sign in here, then choose Retry to send your message."
+            case .signInRequired: "Sign in here. Your message is sent once you are signed in."
             case .invalidURL: "The server address is not valid. Use http://127.0.0.1:8787, or the port you forwarded."
             case .unauthorized: "The server did not accept the access key. Open Settings → Servers and check the connection."
             case .refusedHost: "The workspace refused the connection address. For an older workspace over SSH, free its matching local port or update the workspace."
@@ -365,10 +365,12 @@ struct HerdrClient: Sendable {
     }
 
     /// The models a template can start on: its named ones, and what the agent program lists when it can.
-    struct RuntimeAccount: Decodable {
-        enum State: String, Decodable { case signedIn = "signed_in", signedOut = "signed_out", unreported }
+    struct RuntimeAccount: Decodable, Equatable, Sendable {
+        enum State: String, Decodable, Sendable { case signedIn = "signed_in", signedOut = "signed_out", unreported }
         let state: State
-        let billing: String?
+        var billing: String? = nil
+        /// The server can sign this program in from the app (`startSignIn`). An older server leaves it out.
+        var signIn: Bool? = nil
     }
 
     func runtimeAccount(template: String?) async throws -> RuntimeAccount {

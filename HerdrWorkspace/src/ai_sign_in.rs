@@ -9,6 +9,9 @@
 //! - Codex: `codex login --device-auth`. Open the link and type the code shown; nothing comes back to paste.
 //! - Claude Code: `claude auth login`. Open the link, approve, paste the code it shows into the terminal.
 //! - Antigravity: `agy` itself, which asks for a sign-in on its screen when it has none.
+//! - Gemini CLI: `gemini` itself, with no browser on the server, which asks how to sign in when it has no way
+//!   chosen (a Google account, an API key or Vertex AI) and prints its sign-in link. Once it reaches its own input
+//!   box the sign-in is done, and the server ends that terminal.
 use crate::{
     ApiError, Workspace,
     core::valid_name,
@@ -29,15 +32,27 @@ fn program(agent: ModelAgent) -> Option<&'static str> {
         ModelAgent::Codex => Some("codex"),
         ModelAgent::Claude => Some("claude"),
         ModelAgent::Antigravity => Some("antigravity"),
-        ModelAgent::OpenCode | ModelAgent::Gemini => None,
+        ModelAgent::Gemini => Some("gemini"),
+        ModelAgent::OpenCode => None,
     }
 }
+
+/// Whether the server can sign in the program `template` starts: a built-in program with a sign-in of its own,
+/// started from a template without a shell. What `POST …/sign-in` needs, for the account status to say so.
+pub(crate) fn can_sign_in(catalog: &Catalog, template: &crate::core::Template) -> bool {
+    match catalog.model_target(template) {
+        Some(ModelTarget::Builtin(agent)) => program(agent).is_some() && Probe::literal(template, agent).is_some(),
+        _ => false,
+    }
+}
+
+const PROGRAMS: &str = "sign-in takes one program: codex, claude, gemini or antigravity.";
 
 /// `swarmhub-herdr sign-in PROGRAM`: becomes the program's own login, in this terminal.
 pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
     let program = std::env::args().nth(2).unwrap_or_default();
     if std::env::args_os().nth(3).is_some() {
-        return Err("sign-in takes one program: codex, claude or antigravity.".into());
+        return Err(PROGRAMS.into());
     }
     let mut command = match program.as_str() {
         "codex" => {
@@ -51,7 +66,13 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
             command
         }
         "antigravity" => crate::antigravity_agent::agy_command(std::env::var_os("HOME").as_deref().map(std::path::Path::new)),
-        _ => return Err("sign-in takes one program: codex, claude or antigravity.".into()),
+        "gemini" => {
+            let mut command = crate::service::agent_command("gemini", "SWARMHUB_GEMINI_BIN");
+            // The browser would open on the server: the link is printed instead, for the app to open.
+            command.env("NO_BROWSER", "true");
+            command
+        }
+        _ => return Err(PROGRAMS.into()),
     };
     Err(command.exec().into())
 }
@@ -99,7 +120,7 @@ async fn start(w: Workspace, name: String) -> Result<Json<Started>, ApiError> {
         Some(ModelTarget::Builtin(agent)) => program(agent).map(|program| (program, agent)),
         _ => None,
     }) else {
-        return Err(ApiError::Core(crate::core::Failure::Input("SwarmHub can sign in Codex, Claude Code and Antigravity. Sign this AI in on the server.")));
+        return Err(ApiError::Core(crate::core::Failure::Input("SwarmHub can sign in Codex, Claude Code, Gemini CLI and Antigravity. This AI signs in through its own settings.")));
     };
     let Some(probe) = Probe::literal(template, agent) else {
         return Err(ApiError::Core(crate::core::Failure::Input("This AI's template runs through a shell. Sign it in on the server.")));
@@ -120,7 +141,19 @@ async fn status(State(w): State<Workspace>, Path((id, created)): Path<(String, u
         return Ok(Json(Status::default()));
     }
     let screen = w.core.sign_in_screen(&terminal).await?;
+    if terminal.signs_in() == Some("gemini") && gemini_done(&screen) {
+        // Gemini CLI stays open at its input box once it has a sign-in: that is the end of this sign-in.
+        let _ = w.core.end(&terminal).await;
+        crate::runtime_account::forget();
+        return Ok(Json(Status::default()));
+    }
     Ok(Json(read(&screen, terminal.signs_in() == Some("codex"))))
+}
+
+/// Gemini CLI waits at its input box, with no sign-in question or sign-in error on its screen.
+fn gemini_done(screen: &str) -> bool {
+    let lower = screen.to_ascii_lowercase();
+    lower.contains("type your message") && crate::gemini_agent::sign_in::screen_auth_expired(screen).is_none()
 }
 
 fn quoted(word: &str) -> String {
@@ -200,5 +233,36 @@ mod tests {
         let short = format!("Open https://example.com/a.\n{}", "y".repeat(60));
         assert_eq!(read(&short, false).url.as_deref(), Some("https://example.com/a"), "a link inside a sentence is not joined");
         assert_eq!(read("Signing in…", true), Status { live: true, ..Status::default() });
+    }
+
+    #[test]
+    fn gemini_is_signed_in_once_it_waits_at_its_input_box() {
+        assert!(gemini_done("Tips for getting started\n> Type your message or @path/to/file\n"));
+        assert!(!gemini_done("How would you like to authenticate for this project?\n1. Login with Google\n"));
+        assert!(!gemini_done("Please visit the following URL to authorize the application:\n\nhttps://accounts.google.com/o/oauth2/v2/auth?x=1\n\nEnter the authorization code:"));
+        assert!(!gemini_done("> Type your message\nAPI key not valid. Please pass a valid API key."));
+    }
+
+    #[test]
+    fn the_account_status_says_which_templates_the_app_can_sign_in() {
+        let catalog = Catalog::default();
+        let template = |name: &str, command: &str| -> crate::core::Template {
+            serde_json::from_value(json!({"name":name,"description":"","error":null,"command":command})).unwrap()
+        };
+        for (name, wrapper) in [("swarmhub-claude", "run-claude"), ("swarmhub-codex", "run-codex"), ("swarmhub-gemini", "run-gemini"), ("swarmhub-antigravity", "run-antigravity")] {
+            assert!(can_sign_in(&catalog, &template(name, &format!("/usr/bin/swarmhub-herdr {wrapper}"))), "{name}");
+        }
+        assert!(!can_sign_in(&catalog, &template("swarmhub-opencode", "/usr/bin/swarmhub-herdr run-opencode")), "OpenCode signs in through its own provider settings");
+        assert!(!can_sign_in(&catalog, &template("mine", "~/bin/swarmhub-herdr run-claude")), "a template that needs a shell is not run without one");
+        assert!(!can_sign_in(&catalog, &template("fixture", "/usr/bin/python3 fixture.py")));
+    }
+
+    #[test]
+    fn every_program_but_opencode_has_a_sign_in() {
+        assert_eq!(program(ModelAgent::Gemini), Some("gemini"));
+        assert_eq!(program(ModelAgent::OpenCode), None);
+        for agent in [ModelAgent::Codex, ModelAgent::Claude, ModelAgent::Antigravity, ModelAgent::Gemini] {
+            assert!(PROGRAMS.contains(program(agent).unwrap()));
+        }
     }
 }
