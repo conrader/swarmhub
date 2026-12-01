@@ -3,6 +3,8 @@ import Foundation
 /// Only a single-line draft beginning with a complete command token is executable.
 enum SlashCommand: Equatable {
     case commands, goalUsage, invalidStepLimit, invalidBudget, start(String, stepLimit: Int? = nil, budgetUSD: Double? = nil, perGoal: Bool = false), status, stop
+    /// Opens the bot's mission window, with what was typed as the direction.
+    case mission(String)
 
     static let stepLimitUsage = "Use /goal --steps N <objective>, with a positive whole number for N."
 
@@ -10,11 +12,13 @@ enum SlashCommand: Equatable {
 
     enum Name: String, CaseIterable {
         case goal = "/goal"
+        case mission = "/mission"
         case commands = "/commands"
 
         var usage: String {
             switch self {
             case .goal: "[--steps N] [--goal-budget USD | --budget USD] <objective> · status · stop"
+            case .mission: "[direction] · the lasting direction this bot works on around the clock"
             case .commands: "List chat commands"
             }
         }
@@ -46,6 +50,7 @@ enum SlashCommand: Equatable {
         let argument = parts.dropFirst().first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
         switch name {
         case .commands: return argument.isEmpty ? .commands : nil
+        case .mission: return .mission(argument)
         case .goal:
             switch argument {
             case "": return .goalUsage

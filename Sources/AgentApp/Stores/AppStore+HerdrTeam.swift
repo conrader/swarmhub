@@ -163,6 +163,7 @@ extension AppStore {
         repeat {
             let page: HerdrClient.TeamPage = try await client.get("/api/bots/history?after=\(cursor)&limit=200")
             if let goals = page.goals { applyServerGoals(goals, server: server) }
+            if let missions = page.missions { applyServerMissions(missions, server: server) }
             var changed = false, held = false, goalCheck = false
             let before = cursor
             for item in page.items {

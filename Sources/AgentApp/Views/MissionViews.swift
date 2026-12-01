@@ -1,0 +1,198 @@
+import SwiftUI
+
+/// The bot's mission above the message box: how it stands, and the way into its window.
+struct MissionStatusView: View {
+    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let mission: HerdrClient.ServerMission
+    @State private var busy = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Mission · \(MissionCopy.status(mission, now: context.date))").font(.caption.weight(.semibold))
+                    Text(mission.objective).lineLimit(1).help(mission.objective)
+                    if let metrics = mission.metrics, !metrics.isEmpty {
+                        Text(metrics.prefix(3).map(MissionCopy.metric).joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    } else if !mission.detail.isEmpty {
+                        Text(mission.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(mission.detail)
+                    }
+                }.accessibilityElement(children: .combine)
+                Spacer(minLength: 8)
+                if mission.isPaused {
+                    Button("Resume") {
+                        busy = true
+                        Task { _ = await store.changeMission(.resume, in: bot); busy = false }
+                    }.disabled(busy).accessibilityLabel("Resume mission")
+                }
+                Button("Details") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
+                    .accessibilityLabel("Mission details").accessibilityIdentifier("chat.mission.details")
+            }
+        }
+        .controlSize(.small).padding(.horizontal, 32).padding(.top, 8).frame(maxWidth: 768)
+        .accessibilityIdentifier("chat.mission")
+    }
+}
+
+/// A bot's mission: its direction, rhythm and daily budget, its numbers, and the journal every cycle reads.
+struct MissionSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let draft: String
+    @State private var objective = ""
+    @State private var rhythm = MissionCopy.defaultRhythm
+    @State private var budget = ""
+    @State private var journal: [HerdrClient.MissionEntry] = []
+    @State private var note = ""
+    @State private var problem: String?
+    @State private var busy = false
+    @State private var loaded = false
+    @State private var confirmsStop = false
+
+    private var mission: HerdrClient.ServerMission? { store.liveMission(for: bot) }
+    private var rhythms: [Int] { (MissionCopy.rhythms + [rhythm]).sorted().reduce(into: []) { if $0.last != $1 { $0.append($1) } } }
+    private var trimmed: String { objective.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var budgetValue: Double?? { MissionCopy.budget(budget) }
+    private var canSave: Bool { !trimmed.isEmpty && trimmed.count <= MissionCopy.objectiveLimit && budgetValue != nil && !busy }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Text("\(bot.name)’s mission").font(.headline)
+                HStack {
+                    Spacer()
+                    Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary).font(.title3) }
+                        .buttonStyle(.plain).accessibilityLabel(SimpleCopy.cancel)
+                }
+            }.padding(.horizontal, 16).padding(.vertical, 12)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
+                    if let mission {
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            Text(MissionCopy.status(mission, now: context.date)).font(.subheadline.weight(.semibold))
+                        }
+                    }
+                    SettingBlock(title: "Direction", detail: MissionCopy.explanation) {
+                        TextEditor(text: $objective).font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 96)
+                            .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .accessibilityLabel("Mission direction").accessibilityIdentifier("mission.objective")
+                        if trimmed.isEmpty { Text(MissionCopy.prompt).font(.caption).foregroundStyle(.secondary) }
+                        if trimmed.count > MissionCopy.objectiveLimit {
+                            Text("Use at most \(MissionCopy.objectiveLimit) characters.").font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    HStack(alignment: .top, spacing: 24) {
+                        SettingBlock(title: "Rhythm", detail: "How often the bot comes back to it.") {
+                            Picker("Rhythm", selection: $rhythm) {
+                                ForEach(rhythms, id: \.self) { Text(MissionCopy.rhythm($0)).tag($0) }
+                            }.labelsHidden().fixedSize()
+                        }
+                        SettingBlock(title: "Daily budget", detail: "In USD, for agents that report their cost. Empty means none.") {
+                            TextField("None", text: $budget).textFieldStyle(.roundedBorder).frame(width: 110)
+                                .accessibilityLabel("Daily budget in US dollars")
+                            if budgetValue == nil { Text("Enter an amount such as 5 or 2.50.").font(.caption).foregroundStyle(.orange) }
+                        }
+                    }
+                    if let metrics = mission?.metrics, !metrics.isEmpty {
+                        SettingBlock(title: "Numbers") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(metrics) { Text(MissionCopy.metric($0)).font(.callout) }
+                            }
+                        }
+                    }
+                    if mission != nil {
+                        SettingBlock(title: "Journal", detail: "What each cycle did and what the bot learned. Every cycle reads it again, so a restarted agent does not forget.") {
+                            HStack {
+                                TextField("Add a fact or decision for the bot to keep", text: $note).textFieldStyle(.roundedBorder)
+                                    .onSubmit(keep)
+                                Button("Keep", action: keep).disabled(note.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+                            }
+                            if journal.isEmpty {
+                                Text(loaded ? "Nothing yet. The first cycle writes here." : "Loading…").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(journal.reversed()) { entry in
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text("\(MissionCopy.kind(entry.kind)) · cycle \(entry.cycle) · \(Date(timeIntervalSince1970: Double(entry.atMs) / 1000).formatted(date: .abbreviated, time: .shortened))")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                            Text(entry.text).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let problem { Text(problem).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                }.padding(.horizontal, 32).padding(.vertical, 24)
+            }
+            Divider()
+            HStack {
+                if let mission {
+                    Button("Stop mission", role: .destructive) { confirmsStop = true }.disabled(busy)
+                    if mission.isPaused {
+                        Button("Resume") { act(.resume) }.disabled(busy)
+                    } else {
+                        Button("Pause") { act(.pause) }.disabled(busy)
+                        Button("Run a cycle now") { act(.run) }.disabled(busy || mission.running)
+                    }
+                }
+                Spacer()
+                Button(SimpleCopy.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(mission == nil ? "Start mission" : SimpleCopy.save, action: save)
+                    .buttonStyle(.appleProminent).keyboardShortcut(.defaultAction).disabled(!canSave)
+                    .accessibilityIdentifier("mission.save")
+            }.controlSize(.large).padding(16)
+        }
+        .frame(width: 600, height: 720).background(AppColor.panel)
+        .confirmationDialog("Stop \(bot.name)’s mission?", isPresented: $confirmsStop) {
+            Button("Stop mission", role: .destructive) { act(.stop, closes: true) }
+        } message: { Text("The bot no longer comes back to it. Its journal and numbers stay on the server.") }
+        .task {
+            if let mission {
+                objective = mission.objective
+                rhythm = mission.intervalSeconds
+                budget = mission.dailyBudgetUsd.map(MissionCopy.number) ?? ""
+            }
+            if !draft.isEmpty { objective = draft }
+            journal = await store.loadMission(in: bot)?.journal ?? []
+            loaded = true
+        }
+    }
+
+    private func save() {
+        guard canSave, let amount = budgetValue else { return }
+        busy = true
+        Task {
+            problem = await store.saveMission(in: bot, objective: trimmed, intervalSeconds: rhythm, budget: amount)
+            busy = false
+            if problem == nil { dismiss() }
+        }
+    }
+
+    private func act(_ action: HerdrClient.MissionAction, closes: Bool = false) {
+        busy = true
+        Task {
+            problem = await store.changeMission(action, in: bot)
+            busy = false
+            if problem == nil, closes { dismiss() }
+        }
+    }
+
+    private func keep() {
+        let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !busy else { return }
+        busy = true
+        Task {
+            problem = await store.noteMission(text, in: bot)
+            if problem == nil {
+                note = ""
+                journal = await store.loadMission(in: bot)?.journal ?? journal
+            }
+            busy = false
+        }
+    }
+}

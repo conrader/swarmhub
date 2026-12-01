@@ -8,6 +8,7 @@ struct BotEditorView: View {
     @State private var programs: [HerdrProgram] = []
     @State private var template = ""
     @State private var model = HerdrModelChoice.recommended
+    @State private var mission = ""
     @State private var avatarTouched = false
     @State private var newAvatarSeed = UUID().uuidString.lowercased()
     @State private var showAdvanced: Bool
@@ -31,6 +32,16 @@ struct BotEditorView: View {
                     SettingBlock(title: SimpleCopy.instructions, detail: SimpleCopy.herdrInstructionsCaption) {
                         TextEditor(text: $fields.persona).font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 110)
                             .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous)).accessibilityLabel(SimpleCopy.instructions)
+                    }
+                    if bot == nil, fields.backend == .herdr, store.herdrServers.first.map({ store.missionServers.contains($0.id) }) == true {
+                        SettingBlock(title: "Mission", detail: "The lasting direction this bot works on around the clock, also while SwarmHub is closed. You can change it later; so can the bot, and you are told.") {
+                            TextEditor(text: $mission).font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 64)
+                                .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .accessibilityLabel("Mission").accessibilityIdentifier("botEditor.mission")
+                            if mission.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Text(MissionCopy.prompt).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     if bot == nil, !programs.isEmpty {
                         Picker("Agent", selection: $template) {
@@ -107,7 +118,7 @@ struct BotEditorView: View {
         if let bot {
             fields.apply(to: bot, store: store, avatarTouched: avatarTouched); store.save()
         } else {
-            store.addBot(name: fields.name, persona: fields.persona, backend: fields.backend, avatarName: nil, avatar: fields.avatar, template: template.isEmpty ? nil : template, model: model)
+            store.addBot(name: fields.name, persona: fields.persona, backend: fields.backend, avatarName: nil, avatar: fields.avatar, template: template.isEmpty ? nil : template, model: model, mission: mission)
         }
         dismiss()
     }

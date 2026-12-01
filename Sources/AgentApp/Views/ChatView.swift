@@ -61,6 +61,12 @@ struct ChatView: View {
                 } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
                     ChatModelButton(bot: bot).id(bot.id)
                 }
+                if store.offersMissions(bot), store.liveMission(for: bot) == nil {
+                    Button("Mission", systemImage: "flag") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
+                        .buttonStyle(.bordered).controlSize(.small).fixedSize()
+                        .help("Give \(bot.name) a lasting direction to work on around the clock")
+                        .accessibilityLabel("Set a mission for \(bot.name)").accessibilityIdentifier("chat.bot.mission")
+                }
                 if let session {
                     ChatTerminalPreviewButton(server: store.herdrServer(for: bot),
                                               target: LiveTerminal(agent: session, title: bot.name))
@@ -74,7 +80,7 @@ struct ChatView: View {
                 // The bot's own colour, as a soft wash behind its name: each chat is recognisably its bot's.
                 .background(LinearGradient(colors: [bot.tint.opacity(0.13), bot.tint.opacity(0.03)], startPoint: .leading, endPoint: .trailing)).background(AppColor.chat)
             Rectangle().fill(AppColor.separator).frame(height: 0.5)
-            let hasStatusPanel = bot.goal != nil || bot.sampleProfile != nil
+            let hasStatusPanel = bot.goal != nil || bot.sampleProfile != nil || store.liveMission(for: bot) != nil
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
@@ -122,6 +128,9 @@ struct ChatView: View {
             if hasStatusPanel { bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty) }
         }.background(AppColor.chat)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }
+            .sheet(item: $store.missionEditor) { request in
+                if let owner = store.bots.first(where: { $0.id == request.bot }) { MissionSheet(bot: owner, draft: request.draft) }
+            }
             .onChange(of: bot.id) { _, _ in terminal = nil }
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
@@ -198,6 +207,9 @@ struct ChatView: View {
                         }, openDetails: { helper in store.open(helper, of: bot) })
                     }
                 }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil || !helpers.isEmpty ? 8 : 0).frame(maxWidth: .infinity)
+                if let mission = store.liveMission(for: bot) {
+                    MissionStatusView(bot: bot, mission: mission)
+                }
                 if let goal = bot.goal, goal.showsStatus {
                     GoalStatusView(bot: bot, goal: goal)
                 }

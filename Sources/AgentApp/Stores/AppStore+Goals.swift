@@ -66,6 +66,7 @@ extension AppStore {
             if turns.saveFailing { return "The goal stopped in this window, but the stop could not be saved." }
         case .invalidBudget: return SlashCommand.budgetUsage
         case .invalidStepLimit: return SlashCommand.stepLimitUsage
+        case .mission(let draft): return openMission(draft, in: conversation)
         case .commands, .goalUsage:
             return "Use /goal [--steps N] [--goal-budget USD | --budget USD] <objective>, /goal status, or /goal stop."
         }

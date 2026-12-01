@@ -1,0 +1,147 @@
+import Foundation
+
+/// The mission window that is open: whose mission, and the direction typed with `/mission`.
+struct MissionEditorRequest: Identifiable, Equatable {
+    let bot: UUID
+    var draft: String = ""
+    var id: UUID { bot }
+}
+
+/// Missions: a standing direction the workspace keeps a bot working on in cycles (`bots/missions.rs`). The
+/// server runs them; the app shows them, lets the person set, change, pause and stop them, and gives a new
+/// bot the mission it was created with.
+extension AppStore {
+    static let pendingMissionsKey = "herdrPendingMissions"
+
+    /// The bot's mission that is active or paused.
+    func liveMission(for bot: Bot) -> HerdrClient.ServerMission? {
+        herdrMissions[bot.id].flatMap { $0.isLive ? $0 : nil }
+    }
+
+    /// A bot of a workspace that keeps missions.
+    func offersMissions(_ bot: Bot) -> Bool {
+        bot.backend == .herdr && !bot.isReadOnlyArchive && !bot.isDemo && bot.sampleProfile == nil
+            && missionServers.contains(herdrServer(for: bot).id)
+    }
+
+    /// Every bot's newest mission came with the feed the app already reads.
+    func applyServerMissions(_ missions: [HerdrClient.ServerMission], server: HerdrServer) {
+        if !missionServers.contains(server.id) { missionServers.insert(server.id) }
+        let here = Set(bots.filter { $0.backend == .herdr && herdrServer(for: $0) == server }.map(\.id))
+        var known = herdrMissions, seen = Set<UUID>()
+        for item in missions {
+            guard let id = UUID(uuidString: item.bot), here.contains(id) else { continue }
+            known[id] = item
+            seen.insert(id)
+        }
+        for id in here.subtracting(seen) { known[id] = nil }
+        if known != herdrMissions { herdrMissions = known }
+        deliverPendingMissions(on: server)
+    }
+
+    /// `/mission` in a bot's chat opens its mission window, with what was typed as the direction.
+    func openMission(_ draft: String, in conversation: any Conversation) -> String? {
+        guard let bot = conversation as? Bot else { return "A mission belongs to one bot. Open that bot’s own chat." }
+        guard bot.backend == .herdr, !bot.isReadOnlyArchive, !bot.isDemo, bot.sampleProfile == nil else {
+            return "Missions need a workspace bot."
+        }
+        guard missionServers.contains(herdrServer(for: bot).id) else {
+            return "This server does not keep missions yet. Update the workspace server, then try again."
+        }
+        missionEditor = MissionEditorRequest(bot: bot.id, draft: draft)
+        return nil
+    }
+
+    // MARK: A new bot's mission
+
+    var pendingMissions: [String: String] {
+        defaults.dictionary(forKey: Self.pendingMissionsKey) as? [String: String] ?? [:]
+    }
+
+    /// A new bot starts with its mission. It is set on the server once the bot is registered there.
+    func plantMission(_ text: String?, for bot: Bot) {
+        let mission = String((text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(MissionCopy.objectiveLimit))
+        guard !mission.isEmpty, bot.backend == .herdr else { return }
+        var pending = pendingMissions
+        pending[bot.id.uuidString.lowercased()] = mission
+        defaults.set(pending, forKey: Self.pendingMissionsKey)
+    }
+
+    private func dropPendingMission(_ id: String) {
+        var pending = pendingMissions
+        pending[id] = nil
+        if pending.isEmpty { defaults.removeObject(forKey: Self.pendingMissionsKey) } else { defaults.set(pending, forKey: Self.pendingMissionsKey) }
+    }
+
+    func deliverPendingMissions(on server: HerdrServer) {
+        for (id, text) in pendingMissions where !missionDeliveries.contains(id) {
+            guard let uuid = UUID(uuidString: id), let bot = bots.first(where: { $0.id == uuid }) else {
+                // The bot is gone, and so is the mission it would have had.
+                dropPendingMission(id)
+                continue
+            }
+            guard bot.backend == .herdr, herdrServer(for: bot) == server else { continue }
+            missionDeliveries.insert(id)
+            Task {
+                defer { missionDeliveries.remove(id) }
+                do {
+                    _ = try await ensureTeam(server)
+                    let client = try herdrClient(for: server)
+                    // A bot that got a mission meanwhile keeps it.
+                    if try await client.mission(for: uuid).mission?.isLive != true,
+                       let set = try await client.setMission(text, intervalSeconds: nil, dailyBudgetUSD: nil, for: uuid) {
+                        herdrMissions[uuid] = set
+                    }
+                    dropPendingMission(id)
+                } catch HerdrClient.Failure.http(422, _) {
+                    // The server will never take this text.
+                    dropPendingMission(id)
+                } catch {}
+            }
+        }
+    }
+
+    // MARK: What the person does
+
+    /// Sets or changes the bot's mission. Returns what went wrong in words, or nil.
+    func saveMission(in bot: Bot, objective: String, intervalSeconds: Int, budget: Double?) async -> String? {
+        let server = herdrServer(for: bot)
+        do {
+            _ = try await ensureTeam(server)
+            let set = try await herdrClient(for: server)
+                .setMission(objective, intervalSeconds: intervalSeconds, dailyBudgetUSD: budget, noBudget: budget == nil, for: bot.id)
+            if let set { herdrMissions[bot.id] = set }
+            return nil
+        } catch { return Self.missionFailure(error) }
+    }
+
+    func changeMission(_ action: HerdrClient.MissionAction, in bot: Bot) async -> String? {
+        do {
+            let changed = try await herdrClient(for: herdrServer(for: bot)).changeMission(action, for: bot.id)
+            if let changed { herdrMissions[bot.id] = changed }
+            return nil
+        } catch { return Self.missionFailure(error) }
+    }
+
+    /// The mission with the end of its journal, newest last.
+    func loadMission(in bot: Bot) async -> HerdrClient.MissionPage? {
+        guard let page = try? await herdrClient(for: herdrServer(for: bot)).mission(for: bot.id) else { return nil }
+        if herdrMissions[bot.id] != page.mission { herdrMissions[bot.id] = page.mission }
+        return page
+    }
+
+    func noteMission(_ text: String, in bot: Bot) async -> String? {
+        do {
+            try await herdrClient(for: herdrServer(for: bot)).noteMission(text, for: bot.id)
+            return nil
+        } catch { return Self.missionFailure(error) }
+    }
+
+    static func missionFailure(_ error: Error) -> String {
+        if case HerdrClient.Failure.http(404, _) = error {
+            return "This server does not keep missions yet. Update the workspace server, then try again."
+        }
+        if case HerdrClient.Failure.http(_, let reason) = error, !reason.isEmpty { return reason }
+        return error.localizedDescription
+    }
+}
