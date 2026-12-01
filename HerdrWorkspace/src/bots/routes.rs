@@ -1,7 +1,7 @@
 //! Bots for the app: the directory it registers its bots in, each bot's history, check-ins and promises, the
 //! settings, and one stream of events for all bots. The README has the contract ("Bots on the server").
 
-use super::{Bot, Registration, Settings, desk, goals, plans, rules};
+use super::{Bot, Registration, Settings, desk, goals, missions, plans, rules};
 use crate::{Workspace, history::StoreError};
 use axum::{
     Json, Router,
@@ -50,6 +50,12 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/goal/subtasks", get(goal_subtasks))
         .route("/api/bots/{id}/goal/stop", post(stop_goal))
         .route("/api/bots/{id}/goal/resume", post(resume_goal))
+        .route("/api/bots/{id}/mission", get(mission).post(set_mission))
+        .route("/api/bots/{id}/mission/pause", post(pause_mission))
+        .route("/api/bots/{id}/mission/resume", post(resume_mission))
+        .route("/api/bots/{id}/mission/run", post(run_mission))
+        .route("/api/bots/{id}/mission/stop", post(stop_mission))
+        .route("/api/bots/{id}/mission/note", post(note_mission))
         .route("/api/bots/{id}/promises", get(promises))
         .route(
             "/api/bots/{id}/promises/{promise}/close",
@@ -137,12 +143,17 @@ async fn fleet_policy(State(w): State<Workspace>) -> Response {
 
 /// Saves a bot and ends what the change ends.
 fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<Bot, String>> {
+    let new = super::one(ctx.db, &wanted.id.to_ascii_lowercase())?.is_none();
     Ok(match super::register(ctx.db, wanted, ctx.now)? {
         Ok((bot, change)) => {
             if change.messaging_off {
                 rules::stop(ctx, &bot, rules::Why::Switch)?;
             }
-            Ok(bot)
+            // A bot is created with its mission: the standing direction it works on from its first hour.
+            match wanted.mission.as_deref().map(str::trim).filter(|mission| new && !mission.is_empty()) {
+                Some(mission) => missions::set(ctx, &bot, mission, &missions::Options::default(), missions::Author::Person)?.map(|_| bot),
+                None => Ok(bot),
+            }
         }
         Err(why) => Err(why),
     })
@@ -150,6 +161,7 @@ fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<
 
 fn forget(ctx: &super::Ctx<'_>, bot: &Bot) -> rusqlite::Result<()> {
     rules::stop(ctx, bot, rules::Why::Removed)?;
+    missions::stop(ctx, &bot.id)?;
     ctx.db.execute(
         "UPDATE bot_checkins SET state='cancelled',next_ms=NULL WHERE bot=?1 AND state='planned'",
         [&bot.id],
@@ -322,7 +334,8 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         // Every bot's newest goal comes with the feed the app already reads, so the app shows a goal the
         // workspace advanced while it was closed without asking again.
         let goals = goals::latest_all(&db).map_err(storage)?;
-        Ok(Json(json!({"items":items,"more":more,"goals":goals})).into_response())
+        let missions = missions::latest_all(&db, crate::history::now()).map_err(storage)?;
+        Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions})).into_response())
     })())
 }
 
@@ -388,6 +401,108 @@ async fn resume_goal(State(w): State<Workspace>, Path(id): Path<String>) -> Resp
         };
         desk::kick();
         Ok(Json(json!({"goal":resumed})).into_response())
+    })())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewMission {
+    objective: String,
+    #[serde(default)]
+    interval_seconds: Option<i64>,
+    #[serde(default)]
+    daily_budget_usd: Option<f64>,
+    /// Take the daily budget away.
+    #[serde(default)]
+    no_budget: bool,
+}
+
+#[derive(Deserialize)]
+struct JournalQuery {
+    limit: Option<i64>,
+}
+
+/// The bot's newest mission with its metrics and the end of its journal.
+async fn mission(State(w): State<Workspace>, Path(id): Path<String>, Query(query): Query<JournalQuery>) -> Response {
+    answered((|| {
+        let limit = query.limit.unwrap_or(100).clamp(1, 500);
+        let found = for_bot(&w, &id, |ctx, bot| {
+            let Some(mission) = missions::latest(ctx.db, &bot.id, ctx.now)? else {
+                return Ok(json!({"mission":null,"journal":[]}));
+            };
+            let journal = missions::journal(ctx.db, mission.id, limit)?;
+            Ok(json!({"mission":mission,"journal":journal}))
+        })?;
+        Ok(Json(found).into_response())
+    })())
+}
+
+/// Sets the bot's mission, or changes the one it has. The workspace types its cycles from here on, around the clock.
+async fn set_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    answered((|| {
+        let wanted: NewMission = body(&bytes, "Send the objective in words, and optionally interval_seconds, daily_budget_usd or no_budget.")?;
+        let set = for_bot(&w, &id, |ctx, bot| {
+            missions::set(
+                ctx,
+                bot,
+                &wanted.objective,
+                &missions::Options {
+                    interval_seconds: wanted.interval_seconds,
+                    daily_budget_usd: wanted.daily_budget_usd,
+                    no_budget: wanted.no_budget,
+                },
+                missions::Author::Person,
+            )
+        })?
+        .map_err(|why| invalid(&why))?;
+        desk::kick();
+        Ok(Json(json!({"mission":set})).into_response())
+    })())
+}
+
+fn changed_mission(
+    w: &Workspace,
+    id: &str,
+    change: impl FnOnce(&super::Ctx<'_>, &str) -> rusqlite::Result<Option<missions::Mission>>,
+    kind: &str,
+    refused: &str,
+) -> Result<Response, Refusal> {
+    let changed = for_bot(w, id, |ctx, bot| change(ctx, &bot.id))?;
+    let Some(changed) = changed else {
+        return Err(refusal(StatusCode::CONFLICT, kind, refused));
+    };
+    desk::kick();
+    Ok(Json(json!({"mission":changed})).into_response())
+}
+
+async fn pause_mission(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered(changed_mission(&w, &id, missions::pause, "not_running", "This bot has no mission that runs."))
+}
+
+async fn resume_mission(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered(changed_mission(&w, &id, missions::resume, "not_paused", "This bot has no paused mission."))
+}
+
+async fn run_mission(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered(changed_mission(&w, &id, missions::run_now, "not_idle", "This bot has no active mission between cycles."))
+}
+
+async fn stop_mission(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered(changed_mission(&w, &id, missions::stop, "no_mission", "This bot has no mission."))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MissionNote {
+    text: String,
+}
+
+/// The person keeps a fact or decision in the mission's journal: every later cycle reads it.
+async fn note_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    answered((|| {
+        let wanted: MissionNote = body(&bytes, "Send the note as text.")?;
+        for_bot(&w, &id, |ctx, bot| missions::note(ctx, bot, &wanted.text))?.map_err(|why| invalid(&why))?;
+        Ok(Json(json!({"kept":true})).into_response())
     })())
 }
 
@@ -793,6 +908,31 @@ mod tests {
     use super::*;
     use crate::bots::{plans::When, testing};
     use rusqlite::params;
+
+    #[test]
+    fn a_new_bot_starts_with_its_mission_and_a_known_bot_keeps_its_own() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let created = |id: &str, mission: Option<&str>| {
+            let wanted = Registration {
+                id: id.into(),
+                name: Some("Growth".into()),
+                template: Some("fixture".into()),
+                mission: mission.map(str::to_owned),
+                ..Registration::default()
+            };
+            crate::bots::attempt(&history, |ctx| save(ctx, &wanted)).unwrap()
+        };
+        let bot = created("growth-id", Some("  Make the app known ")).unwrap();
+        let set = missions::latest(&history.db().unwrap(), &bot.id, 0).unwrap().unwrap();
+        assert_eq!((set.objective.as_str(), set.state.as_str(), set.interval_seconds), ("Make the app known", "active", missions::DEFAULT_INTERVAL));
+        // The app syncs its bots again and again: the mission of a bot the server has is not set from there.
+        created("growth-id", Some("Something else")).unwrap();
+        assert_eq!(missions::latest(&history.db().unwrap(), &bot.id, 0).unwrap().unwrap().objective, "Make the app known");
+        assert!(created("other-id", Some(&"x".repeat(2_001))).unwrap_err().starts_with("Give the mission in plain text"));
+        // Removing the bot ends its mission.
+        crate::bots::write(&history, |ctx| forget(ctx, &bot)).unwrap();
+        assert_eq!(missions::latest(&history.db().unwrap(), &bot.id, 0).unwrap().unwrap().state, "stopped");
+    }
 
     #[test]
     fn saving_the_fallback_zone_rezones_following_routines_without_a_move_note() {

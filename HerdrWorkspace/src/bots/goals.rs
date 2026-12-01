@@ -529,7 +529,7 @@ fn told(ctx: &Ctx<'_>, goal: &Goal, line: &str) -> rusqlite::Result<()> {
 }
 
 /// Reads the latest reported session spend (USD) for a bot's active/newest journal session, if any.
-fn current_session_spend_usd(db: &rusqlite::Connection, bot: &Bot) -> Option<f64> {
+pub(super) fn current_session_spend_usd(db: &rusqlite::Connection, bot: &Bot) -> Option<f64> {
     let usage: Option<String> = db
         .query_row(
             "SELECT session_usage FROM journal WHERE agent=?1 AND session_usage IS NOT NULL ORDER BY id DESC LIMIT 1",

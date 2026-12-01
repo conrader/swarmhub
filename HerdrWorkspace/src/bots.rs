@@ -27,6 +27,7 @@ pub(crate) mod completions;
 pub(crate) mod cli;
 pub(crate) mod desk;
 pub(crate) mod goals;
+pub(crate) mod missions;
 pub(crate) mod mcp;
 pub(crate) mod notes;
 pub(crate) mod plans;
@@ -377,6 +378,9 @@ pub(crate) struct Registration {
     pub takes_messages: Option<bool>,
     pub takes_initiative: Option<bool>,
     pub notifications: Option<bool>,
+    /// The mission a new bot starts with (`missions`). Ignored for a bot the server already has.
+    #[serde(default)]
+    pub mission: Option<String>,
 }
 
 pub(crate) const ID_SHAPE: &str =
@@ -584,6 +588,7 @@ pub(crate) fn launch_note_for(
             w.fleet_authority().configured().is_ok(),
             auto,
             connected_ais,
+            &missions::standing(&db, &bot)?,
         ),
     )))
 }

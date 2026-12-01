@@ -1309,6 +1309,7 @@ mod tests {
             takes_messages: Some(true),
             takes_initiative: Some(true),
             notifications: Some(true),
+            mission: None,
         };
         testing::at(history, T0, &Settings::default(), |ctx| {
             let (bot, _) = crate::bots::register(ctx.db, &reg, T0)?.unwrap();

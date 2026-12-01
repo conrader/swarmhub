@@ -95,6 +95,21 @@ pub(crate) enum Ask {
         note: Option<String>,
     },
     Promises,
+    MissionStatus,
+    MissionBoard,
+    MissionReport {
+        /// The cycle's report as one JSON object (`missions::Report`).
+        report_json: String,
+    },
+    MissionNote {
+        text: String,
+    },
+    MissionSet {
+        objective: String,
+        reason: String,
+        /// Another bot's name: only the chief of staff sets it.
+        bot: Option<String>,
+    },
     GoalStatus,
     GoalReport {
         iteration: String,

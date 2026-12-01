@@ -11,7 +11,7 @@
 //!   something that is still open always goes through, so nothing is left hanging because of a limit.
 //! - A stop ends every exchange the stopped bot is part of, and the bots that waited are told.
 
-use super::{Bot, Ctx, blocks, goals, notes, plans};
+use super::{Bot, Ctx, blocks, goals, missions, notes, plans};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
@@ -196,12 +196,14 @@ pub(crate) struct Post<'a> {
     pub quiet: bool,
     /// The goal this is a step of (`goals`).
     pub goal: Option<i64>,
+    /// The mission this is a cycle of (`missions`).
+    pub mission: Option<i64>,
 }
 
 pub(crate) fn post(ctx: &Ctx<'_>, post: Post<'_>) -> rusqlite::Result<i64> {
     ctx.db.query_row(
-        "INSERT INTO bot_outbox (bot,text,cause,message,work,checkin,promise,quiet,created_ms,give_up_ms,delivery_receipt,goal)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CASE WHEN ?3 IN ('message','outcome') THEN 'unsent' END,?11) RETURNING id",
+        "INSERT INTO bot_outbox (bot,text,cause,message,work,checkin,promise,quiet,created_ms,give_up_ms,delivery_receipt,goal,mission)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CASE WHEN ?3 IN ('message','outcome') THEN 'unsent' END,?11,?12) RETURNING id",
         params![
             post.bot,
             post.text,
@@ -213,7 +215,8 @@ pub(crate) fn post(ctx: &Ctx<'_>, post: Post<'_>) -> rusqlite::Result<i64> {
             post.quiet,
             ctx.now,
             ctx.now + seconds(ctx.set.deliver_seconds),
-            post.goal
+            post.goal,
+            post.mission
         ],
         |row| row.get(0),
     )
@@ -1161,6 +1164,7 @@ struct Typed {
     promise: Option<i64>,
     quiet: bool,
     goal: Option<i64>,
+    mission: Option<i64>,
 }
 
 /// A reply the agent of `bot` saved (journal row `reply`, for the launch `key`). This is where a turn the
@@ -1199,7 +1203,7 @@ pub(crate) fn on_reply(
     for task in &tasks {
         let found = db
             .query_row(
-                "SELECT id,cause,message,checkin,promise,quiet,goal FROM bot_outbox WHERE task=?1",
+                "SELECT id,cause,message,checkin,promise,quiet,goal,mission FROM bot_outbox WHERE task=?1",
                 [task],
                 |row| {
                     Ok(Typed {
@@ -1210,6 +1214,7 @@ pub(crate) fn on_reply(
                         promise: row.get(4)?,
                         quiet: row.get(5)?,
                         goal: row.get(6)?,
+                        mission: row.get(7)?,
                     })
                 },
             )
@@ -1234,6 +1239,11 @@ pub(crate) fn on_reply(
         Some((goal, outbox)) => goals::settle(ctx, bot, goal, outbox, text)?,
         None => None,
     };
+    // A cycle of a mission that was typed into this turn: its report line goes into the mission's journal.
+    let cycle = match typed.iter().rev().find_map(|typed| typed.mission.map(|mission| (mission, typed.outbox))) {
+        Some((mission, outbox)) => missions::settle(ctx, bot, mission, outbox, text)?,
+        None => None,
+    };
     // The person wrote to the bot and got its answer: a goal that waited for their decision goes on.
     if step.is_none() && !tasks.is_empty() && !ours {
         goals::person_answered(ctx, &bot.id)?;
@@ -1242,6 +1252,10 @@ pub(crate) fn on_reply(
         if let Some(line) = step.as_ref().and_then(|step| step.after.as_deref()) {
             let about = About { code: Some("goal"), ..About::default() };
             entry(ctx, &bot.id, "notice", line, about, true, true)?;
+        }
+        if let Some((line, notify)) = cycle.as_ref().and_then(|cycle| cycle.after.as_ref()) {
+            let about = About { code: Some("mission"), ..About::default() };
+            entry(ctx, &bot.id, "notice", line, about, true, *notify)?;
         }
         Ok(())
     };
@@ -1414,9 +1428,22 @@ pub(crate) fn on_reply(
     };
     // What a bot says after a plain ask or tell is in its chat without an alert; the rest is news for the person.
     // A goal step is shown without its report line and without an alert: the goal's end is the news.
-    let notify = step.is_none() && !matches!(code.as_str(), "ask" | "tell" | "notice");
-    let code = if step.is_some() { "goal".to_owned() } else { code };
-    let text = step.as_ref().map_or(text, |step| step.text.as_str());
+    // A mission cycle is shown the same way, unmarked: cycles come around the clock. Its weekly report is news.
+    let notify = match &cycle {
+        Some(cycle) if step.is_none() => cycle.notify,
+        _ => step.is_none() && !matches!(code.as_str(), "ask" | "tell" | "notice"),
+    };
+    let unread = step.is_some() || cycle.as_ref().is_none_or(|cycle| cycle.unread);
+    let code = match (&step, &cycle) {
+        (Some(_), _) => "goal".to_owned(),
+        (None, Some(_)) => "mission".to_owned(),
+        (None, None) => code,
+    };
+    let text = match (&step, &cycle) {
+        (Some(step), _) => step.text.as_str(),
+        (None, Some(cycle)) => cycle.text.as_str(),
+        (None, None) => text,
+    };
     entry(
         ctx,
         &bot.id,
@@ -1429,7 +1456,7 @@ pub(crate) fn on_reply(
             checkin,
             promise: newest.promise,
         },
-        true,
+        unread,
         notify,
     )?;
     goal_news(ctx)
