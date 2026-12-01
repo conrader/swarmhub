@@ -890,6 +890,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if needs_instructions {
         prefix = notes::instructed(&bot.instructions, &prefix);
     }
+    let mut sent_full_notes = unread;
     let mut text = prefix;
     if let Some(id) = item.mission
         && text.len() + item.text.len() > super::missions::REQUEST_BYTES
@@ -897,6 +898,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         if text.len() + super::missions::MIN_REQUEST_BYTES > super::missions::REQUEST_BYTES {
             // A large roster or executable path can crowd out even a short cycle. Keep the person's
             // instructions and the complete operational rules; the MCP tools provide the team context.
+            sent_full_notes = false;
             let messaging = if bot.may_message { "Use MCP to contact teammates." } else { "The person turned off messages to other bots." };
             text = format!("{} \"{}\"]\n{}{}{messaging} Use MCP to read the mission context.\n\n",
                 notes::STANDING_LEAD, notes::line(&bot.name), notes::asking(auto), notes::approvals(auto));
@@ -943,13 +945,13 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let sent = crate::deliver_task_waiting(w.clone(), agent, record, text, wait).await;
     if item.recoverable {
         let settled = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));
-        if sent.is_ok() && unread { let _ = super::noted(&w.history,&bot.id,&key); }
+        if sent.is_ok() && sent_full_notes { let _ = super::noted(&w.history,&bot.id,&key); }
         return if matches!(settled,Ok(true)) { Outcome::Later } else { Outcome::Typed };
     }
     match sent {
         Ok(_) => {
             let _ = super::write(&w.history, |ctx| rules::typed(ctx, item.id));
-            if unread {
+            if sent_full_notes {
                 let _ = super::noted(&w.history, &bot.id, &key);
             }
             Outcome::Typed

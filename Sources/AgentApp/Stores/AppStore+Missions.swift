@@ -58,6 +58,10 @@ extension AppStore {
         let objective: String
         var chief: UUID?
         var reason: String?
+
+        var creationReason: String {
+            reason ?? "The main bot included this mission when it created the bot and gave no separate reason."
+        }
     }
 
     var pendingMissions: [String: PendingMission] {
@@ -102,7 +106,7 @@ extension AppStore {
                     let client = try herdrClient(for: server)
                     // A bot that got a mission meanwhile keeps it.
                     if let chief = pending.chief {
-                        herdrMissions[uuid] = try await client.plantChiefMission(pending.objective, chief: chief, reason: pending.reason ?? "Created this bot to own this work.", for: uuid)
+                        herdrMissions[uuid] = try await client.plantChiefMission(pending.objective, chief: chief, reason: pending.creationReason, for: uuid)
                     } else if try await client.mission(for: uuid).mission?.isLive != true,
                        let set = try await client.setMission(pending.objective, intervalSeconds: nil, dailyBudgetUSD: nil, for: uuid) {
                         herdrMissions[uuid] = set

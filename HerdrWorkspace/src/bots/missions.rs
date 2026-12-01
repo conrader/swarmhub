@@ -841,6 +841,7 @@ pub(crate) fn resume(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Missio
     let Some(mut mission) = live(ctx.db, bot)?.filter(|mission| mission.state == "paused") else {
         return Ok(None);
     };
+    mission.missed = 0;
     if mission.spend_day.as_deref() != Some(&day(ctx.now)) {
         mission.spend_day = Some(day(ctx.now));
         mission.spent_today_usd = 0.0;
@@ -852,7 +853,6 @@ pub(crate) fn resume(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Missio
     }
     mission.state = "active".into();
     mission.pause = None;
-    mission.missed = 0;
     mission.next_ms = ctx.now;
     save(ctx, &mission)?;
     one(ctx.db, mission.id)
@@ -1653,7 +1653,10 @@ mod tests {
         usage(&f, &f.sessions[0].1, "one", 2.0, NOON);
         assert_eq!(f.at(NOON, advance), 0);
         let notices = lines(&f.history, "Growth", "notice").len();
+        f.history.db().unwrap().execute("UPDATE bot_missions SET pause='silent',missed=?1 WHERE bot=?2",
+            params![MISSED_PAUSE, bot.id]).unwrap();
         let held = f.at(NOON, |ctx| resume(ctx, &bot.id)).unwrap();
+        assert_eq!(held.missed, 0);
         assert_eq!(held.pause.as_deref(), Some("budget"));
         assert_eq!(f.at(NOON, advance), 0);
         assert_eq!(lines(&f.history, "Growth", "notice").len(), notices);

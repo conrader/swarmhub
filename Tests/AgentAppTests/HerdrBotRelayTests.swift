@@ -386,7 +386,9 @@ func vacatingASavedMainRoleLeavesItsServerWithoutAMain(deleteOwner: Bool) throws
     let pending = try #require(store.herdrRequests(in: reply, of: manager).first)
     let created = try #require(store.createHerdrBot(pending, manager: manager, byPerson: false))
     let mission = try #require(store.pendingMissions[created.id.uuidString.lowercased()])
-    #expect(mission.chief == manager.id && mission.reason == "Decisions need primary sources")
+    #expect(mission.chief == manager.id && mission.creationReason == "Decisions need primary sources")
     #expect(mission.objective == "Verify claims")
+    let fallback = AppStore.PendingMission(objective: "Verify claims", chief: manager.id)
+    #expect(fallback.creationReason.contains("gave no separate reason"))
     #expect(store.pendingMissions[legacy]?.objective == "Person's direction" && store.pendingMissions[legacy]?.chief == nil)
 }
