@@ -10,6 +10,8 @@ struct SettingsSimplePane: View {
     @AppStorage(AnonymousUsageStats.enabledKey) private var anonymousUsageStats = false
     @AppStorage(UserIdentity.key) private var accountName = ""
     @AppStorage(AppStore.aboutYouKey) private var aboutYou = ""
+    private enum ProfileField { case name, about }
+    @FocusState private var focusedField: ProfileField?
     @ObservedObject private var motion = AvatarMotionSettings.shared
 
     var body: some View {
@@ -117,19 +119,23 @@ struct SettingsSimplePane: View {
                     .frame(width: 56, height: 56).background(Circle().fill(.tint)).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     TextField(SimpleCopy.yourName, text: $accountName, prompt: Text(UserIdentity.fallback()))
-                        .textFieldStyle(.plain).font(.title2.bold()).padding(.vertical, 4).padding(.horizontal, 10).frame(maxWidth: 300)
-                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous)).accessibilityLabel(SimpleCopy.yourName)
-                    Text(SimpleCopy.yourNameCaption).font(.callout).foregroundStyle(.secondary).padding(.leading, 2)
+                        .textFieldStyle(.plain).font(.title2.bold()).padding(.vertical, 6).padding(.horizontal, 10).frame(maxWidth: 300)
+                        .focused($focusedField, equals: .name)
+                        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .editorOutline(focused: focusedField == .name, corner: 9).accessibilityLabel(SimpleCopy.yourName)
+                    Text(SimpleCopy.yourNameCaption).font(.callout).foregroundStyle(AppColor.secondaryText).padding(.leading, 2)
                 }
             }
             SettingBlock(title: AboutYouCopy.title, detail: AboutYouCopy.detail) {
                 TextEditor(text: Binding(get: { aboutYou }, set: { aboutYou = String($0.prefix(HerdrAboutYou.limit)) }))
+                    .focused($focusedField, equals: .about)
                     .font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 96)
+                    .editorOutline(focused: focusedField == .about, corner: 10)
                     .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous)).accessibilityLabel(AboutYouCopy.title)
                     .overlay(alignment: .topLeading) {
-                        if aboutYou.isEmpty { Text(AboutYouCopy.prompt).foregroundStyle(.tertiary).padding(.horizontal, 13).padding(.vertical, 8).allowsHitTesting(false) }
+                        if aboutYou.isEmpty { Text(AboutYouCopy.prompt).foregroundStyle(AppColor.mark).accessibilityHidden(true).padding(.horizontal, 13).padding(.vertical, 8).allowsHitTesting(false) }
                     }
-                Text(AboutYouCopy.count(aboutYou.count)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                Text(AboutYouCopy.count(aboutYou.count)).font(.caption).foregroundStyle(AppColor.secondaryText).monospacedDigit()
             }
         }
     }
@@ -151,7 +157,7 @@ struct SettingsSimplePane: View {
                 HStack(spacing: 10) {
                     ForEach(AppTheme.accentNames, id: \.self) { name in
                         Button { accent = name } label: {
-                            Circle().fill(AppTheme.accentColor(for: name).gradient).frame(width: 22, height: 22)
+                            Circle().fill(AppTheme.accentColor(for: name)).frame(width: 22, height: 22)
                                 .overlay { if accent == name { Image(systemName: "checkmark").font(.system(size: 11, weight: .heavy)).foregroundStyle(AppColor.onAccent) } }
                                 .padding(3).overlay { Circle().strokeBorder(accent == name ? AnyShapeStyle(AppTheme.accentColor(for: name)) : AnyShapeStyle(.clear), lineWidth: 2.5) }
                         }.buttonStyle(.plain).help(name).accessibilityLabel(name).accessibilityAddTraits(accent == name ? .isSelected : [])

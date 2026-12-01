@@ -22,7 +22,7 @@ struct SymbolTile: View {
     var size: CGFloat = 32
 
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.24, style: .continuous).fill(colour.gradient)
+        RoundedRectangle(cornerRadius: size * 0.24, style: .continuous).fill(colour)
             .frame(width: size, height: size)
             .overlay { Image(systemName: symbol).font(.system(size: size * 0.5, weight: .semibold)).foregroundStyle(.white) }
             .accessibilityHidden(true)
@@ -41,7 +41,7 @@ struct HeroHeader<Mark: View>: View {
             Text(title).font(.system(size: 26, weight: .bold)).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             if let detail {
-                Text(detail).font(.body).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                Text(detail).font(.body).foregroundStyle(AppColor.secondaryText).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: AppleMetrics.column)
             }
         }.frame(maxWidth: .infinity)
@@ -101,6 +101,15 @@ private struct AppleCard: ViewModifier {
 }
 
 extension View {
+    func editorOutline(focused: Bool, corner: CGFloat) -> some View {
+        overlay {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .strokeBorder(focused ? Color(nsColor: .keyboardFocusIndicatorColor) : AppColor.outline,
+                              lineWidth: focused ? 3 : 1)
+                .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+
     func appleCard(padding: CGFloat = 14, selected: Bool = false, choice: Bool = false) -> some View { modifier(AppleCard(padding: padding, selected: selected, choice: choice)) }
 }
 
@@ -124,7 +133,7 @@ struct OptionCard: View {
                 SymbolTile(symbol: symbol, colour: colour, size: 36)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.headline).foregroundStyle(.primary)
-                    Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
+                    Text(detail).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading)
                 }
                 Spacer(minLength: 8)
                 if let badge {
@@ -301,7 +310,7 @@ struct SettingBlock<Control: View>: View {
         VStack(alignment: .leading, spacing: AppleMetrics.partSpacing) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true) }
             }
             control()
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -321,7 +330,7 @@ struct SettingSwitch: View {
             if let symbol { SymbolTile(symbol: symbol, colour: colour, size: 28) }
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.headline)
-                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true) }
             }
             Spacer(minLength: 8)
             Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.appleSwitch).accessibilityLabel(title)
@@ -370,7 +379,7 @@ struct StatusCard<Extra: View>: View {
             mark.frame(width: 24, height: 24)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.headline).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(AppColor.secondaryText).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
                 extra()
             }
             Spacer(minLength: 0)
@@ -460,7 +469,7 @@ struct EmptyNote: View {
                 .frame(width: 40, height: 40).background(colour.opacity(0.16), in: Circle()).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.headline)
-                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true) }
             }
             Spacer(minLength: 0)
         }.frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
@@ -474,7 +483,7 @@ struct GroupHeading: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
-            if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            if let detail, !detail.isEmpty { Text(detail).font(.callout).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true) }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }

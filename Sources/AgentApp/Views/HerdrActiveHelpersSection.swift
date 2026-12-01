@@ -53,11 +53,11 @@ struct HerdrActiveHelpersSection: View {
                         HStack(spacing: 8) {
                             Button("Open", systemImage: "arrow.right.circle") {
                                 store.open(row.bot, helper: .externalCodejob(botID: row.bot.id, host: row.id.host, job: row.job, server: server))
-                            }.controlSize(.small)
+                            }.controlSize(.small).accessibilityLabel("Open \(row.job.title), worker of \(row.bot.name)")
                             if row.job.isWorking {
                                 Button("Preview output", systemImage: "terminal") {
                                     store.previewInInspector(TerminalBrowserRequest(server: server, target: target))
-                                }.controlSize(.small)
+                                }.controlSize(.small).accessibilityLabel("Preview output for \(row.job.title), worker of \(row.bot.name)")
                             }
                         }
                         Text(target.detail)
@@ -81,7 +81,7 @@ struct HerdrActiveHelpersSection: View {
                 ForEach(overview.checking) { server in Text("Checking \(server.name)…") }
                 ForEach(overview.unavailable) { server in Text("Couldn’t read all coding activity on \(server.name).") }
             }
-            .font(.caption).foregroundStyle(.secondary)
+            .font(.callout).foregroundStyle(AppColor.secondaryText)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("overview.activeHelpers")
             .sheet(item: $details) { row in

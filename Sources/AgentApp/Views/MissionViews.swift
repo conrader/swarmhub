@@ -12,12 +12,12 @@ struct MissionStatusView: View {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Mission · \(MissionCopy.status(mission, now: context.date))").font(.caption.weight(.semibold))
-                    Text(mission.objective).lineLimit(1).help(mission.objective)
+                    Text(mission.objective).lineLimit(2).help(mission.objective)
                     if let metrics = mission.metrics, !metrics.isEmpty {
                         Text(metrics.prefix(3).map(MissionCopy.metric).joined(separator: " · "))
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
                     } else if !mission.detail.isEmpty {
-                        Text(mission.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(mission.detail)
+                        Text(mission.detail).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1).help(mission.detail)
                     }
                 }.accessibilityElement(children: .combine)
                 Spacer(minLength: 8)
@@ -49,7 +49,9 @@ struct MissionSheet: View {
     @State private var note = ""
     @State private var problem: String?
     @State private var busy = false
-    @State private var loaded = false
+    private enum JournalState { case loading, available, unavailable }
+    @State private var journalState = JournalState.loading
+    @FocusState private var directionFocused: Bool
     @State private var confirmsStop = false
 
     private var mission: HerdrClient.ServerMission? { store.liveMission(for: bot) }
@@ -60,41 +62,48 @@ struct MissionSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                Text("\(bot.name)’s mission").font(.headline)
-                HStack {
-                    Spacer()
-                    Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary).font(.title3) }
-                        .buttonStyle(.plain).accessibilityLabel(SimpleCopy.cancel)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(bot.name)’s mission").font(.title2.weight(.semibold))
+                        .lineLimit(2).help("\(bot.name)’s mission").accessibilityAddTraits(.isHeader)
+                    if let mission {
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            Text(MissionCopy.status(mission, now: context.date))
+                                .font(.subheadline).foregroundStyle(AppColor.secondaryText)
+                        }
+                    }
                 }
-            }.padding(.horizontal, 16).padding(.vertical, 12)
+                Spacer(minLength: 0)
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(AppColor.secondaryText)
+                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel(SimpleCopy.cancel)
+            }.padding(.horizontal, 24).padding(.vertical, 16)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
-                    if let mission {
-                        TimelineView(.periodic(from: .now, by: 30)) { context in
-                            Text(MissionCopy.status(mission, now: context.date)).font(.subheadline.weight(.semibold))
-                        }
-                    }
                     SettingBlock(title: "Direction", detail: MissionCopy.explanation) {
-                        TextEditor(text: $objective).font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 96)
+                        TextEditor(text: $objective).focused($directionFocused).font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 96)
                             .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .accessibilityLabel("Mission direction").accessibilityIdentifier("mission.objective")
-                        if trimmed.isEmpty { Text(MissionCopy.prompt).font(.caption).foregroundStyle(.secondary) }
+                            .editorOutline(focused: directionFocused, corner: 10)
+                            .accessibilityLabel("Mission direction").accessibilityHint(MissionCopy.prompt).accessibilityIdentifier("mission.objective")
+                        if trimmed.isEmpty { Text(MissionCopy.prompt).font(.caption).foregroundStyle(AppColor.secondaryText) }
                         if trimmed.count > MissionCopy.objectiveLimit {
-                            Text("Use at most \(MissionCopy.objectiveLimit) characters.").font(.caption).foregroundStyle(.orange)
+                            Text("Use at most \(MissionCopy.objectiveLimit) characters.").font(.caption).foregroundStyle(AppColor.caution)
                         }
                     }
                     HStack(alignment: .top, spacing: 24) {
-                        SettingBlock(title: "Rhythm", detail: "How often the bot comes back to it.") {
+                        SettingBlock(title: "Rhythm") {
                             Picker("Rhythm", selection: $rhythm) {
                                 ForEach(rhythms, id: \.self) { Text(MissionCopy.rhythm($0)).tag($0) }
                             }.labelsHidden().fixedSize()
+                            Text("How often the bot comes back to it.").font(.callout).foregroundStyle(AppColor.secondaryText)
                         }
-                        SettingBlock(title: "Daily budget", detail: "In USD, for agents that report their cost. Empty means none.") {
+                        SettingBlock(title: "Daily budget") {
                             TextField("None", text: $budget).textFieldStyle(.roundedBorder).frame(width: 110)
                                 .accessibilityLabel("Daily budget in US dollars")
-                            if budgetValue == nil { Text("Enter an amount such as 5 or 2.50.").font(.caption).foregroundStyle(.orange) }
+                            if budgetValue == nil { Text("Enter an amount such as 5 or 2.50.").font(.caption).foregroundStyle(AppColor.caution) }
+                            Text("In USD, for agents that report their cost. Empty means none.").font(.callout).foregroundStyle(AppColor.secondaryText)
                         }
                     }
                     if let metrics = mission?.metrics, !metrics.isEmpty {
@@ -109,16 +118,26 @@ struct MissionSheet: View {
                             HStack {
                                 TextField("Add a fact or decision for the bot to keep", text: $note).textFieldStyle(.roundedBorder)
                                     .onSubmit(keep)
-                                Button("Keep", action: keep).disabled(note.trimmingCharacters(in: .whitespaces).isEmpty || busy)
+                                Button("Keep", action: keep).disabled(note.trimmingCharacters(in: .whitespaces).isEmpty || busy || journalState == .loading)
                             }
-                            if journal.isEmpty {
-                                Text(loaded ? "Nothing yet. The first cycle writes here." : "Loading…").font(.caption).foregroundStyle(.secondary)
-                            } else {
+                            if journalState == .loading {
+                                ProgressView("Loading…").controlSize(.small)
+                            } else if journalState == .unavailable {
+                                HStack {
+                                    Label(journal.isEmpty ? "Couldn’t load the journal." : "Couldn’t refresh the journal. Showing the last loaded entries.", systemImage: "exclamationmark.triangle")
+                                        .foregroundStyle(AppColor.caution)
+                                    Button("Retry") { Task { await readJournal() } }
+                                        .disabled(busy).accessibilityLabel("Retry loading the mission journal")
+                                }.font(.callout)
+                            } else if journal.isEmpty {
+                                Text("Nothing yet. The first cycle writes here.").font(.callout).foregroundStyle(AppColor.secondaryText)
+                            }
+                            if !journal.isEmpty {
                                 VStack(alignment: .leading, spacing: 6) {
                                     ForEach(journal.reversed()) { entry in
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text("\(MissionCopy.kind(entry.kind)) · cycle \(entry.cycle) · \(Date(timeIntervalSince1970: Double(entry.atMs) / 1000).formatted(date: .abbreviated, time: .shortened))")
-                                                .font(.caption).foregroundStyle(.secondary)
+                                                .font(.caption).foregroundStyle(AppColor.secondaryText)
                                             Text(entry.text).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                                         }
                                     }
@@ -126,8 +145,8 @@ struct MissionSheet: View {
                             }
                         }
                     }
-                    if let problem { Text(problem).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
-                }.padding(.horizontal, 32).padding(.vertical, 24)
+                    if let problem { Text(problem).font(.callout).foregroundStyle(AppColor.caution).fixedSize(horizontal: false, vertical: true) }
+                }.padding(24)
             }
             Divider()
             HStack {
@@ -158,8 +177,17 @@ struct MissionSheet: View {
                 budget = mission.dailyBudgetUsd.map(MissionCopy.number) ?? ""
             }
             if !draft.isEmpty { objective = draft }
-            journal = await store.loadMission(in: bot)?.journal ?? []
-            loaded = true
+            await readJournal()
+        }
+    }
+
+    private func readJournal() async {
+        journalState = .loading
+        if let page = await store.loadMission(in: bot) {
+            journal = page.journal ?? []
+            journalState = .available
+        } else {
+            journalState = .unavailable
         }
     }
 
@@ -184,13 +212,13 @@ struct MissionSheet: View {
 
     private func keep() {
         let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !busy else { return }
+        guard !text.isEmpty, !busy, journalState != .loading else { return }
         busy = true
         Task {
             problem = await store.noteMission(text, in: bot)
             if problem == nil {
                 note = ""
-                journal = await store.loadMission(in: bot)?.journal ?? journal
+                await readJournal()
             }
             busy = false
         }

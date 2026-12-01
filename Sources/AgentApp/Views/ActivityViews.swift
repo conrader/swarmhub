@@ -22,6 +22,7 @@ struct ActivityRow: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.activityNow) private var fixedNow
     @ObservedObject var message: ChatMessage
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded: Bool
     /// The burst of steps this row shows (nil = every step), whether it carries the live line while the reply streams,
     /// and a header-only live line after the reply's last text.
@@ -49,7 +50,7 @@ struct ActivityRow: View {
                 if expanded, let activity = message.activity, let shown, ActivityCopy.canUnfold(shown) {
                     Divider()
                     VStack(alignment: .leading, spacing: 5) {
-                        if (range?.lowerBound ?? 0) == 0, activity.total > activity.steps.count { Text("Earlier \(activity.total - activity.steps.count) steps not kept").font(.caption2).foregroundStyle(.tertiary) }
+                        if (range?.lowerBound ?? 0) == 0, activity.total > activity.steps.count { Text("Earlier \(activity.total - activity.steps.count) steps not kept").font(.caption2).foregroundStyle(AppColor.secondaryText) }
                         ForEach(Array(shown.steps.enumerated()), id: \.offset) { _, step in
                             StepLine(step: step, number: activity.number(of: step), running: ActivityCopy.isRunning(step, streaming: message.isStreaming))
                         }
@@ -67,12 +68,12 @@ struct ActivityRow: View {
 
     @ViewBuilder private func header(now: Date) -> some View {
         if ActivityCopy.canUnfold(shown) {
-            Button { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } label: {
+            Button { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { expanded.toggle() } } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: "chevron.right").rotationEffect(.degrees(expanded ? 90 : 0)).font(.system(size: 9, weight: .semibold))
+                    Image(systemName: "chevron.right").accessibilityHidden(true).rotationEffect(.degrees(expanded ? 90 : 0)).font(.system(size: 9, weight: .semibold))
                     status(now: now)
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(AppColor.secondaryText)
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
                 .contentShape(Rectangle())
@@ -118,18 +119,18 @@ private struct StepLine: View {
     var body: some View { line }
     private var line: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text("\(number)").font(.caption2).foregroundStyle(.tertiary).frame(minWidth: 16, alignment: .trailing).monospacedDigit()
+            Text("\(number)").font(.caption2).foregroundStyle(AppColor.secondaryText).frame(minWidth: 16, alignment: .trailing).monospacedDigit()
             if running {
                 ProgressView().controlSize(.mini).frame(width: 12.5, height: 11).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
             } else {
-                Image(systemName: step.failed ? "xmark.circle.fill" : "checkmark.circle").font(.caption2).foregroundStyle(step.failed ? Color.red : Color.secondary)
+                Image(systemName: step.failed ? "xmark.circle.fill" : "checkmark.circle").font(.caption2).foregroundStyle(step.failed ? AppColor.failure : AppColor.good)
             }
             Text(ActivityCopy.label(step.name)).font(.caption).help(step.name)
             if let preview = step.preview {
                 Text(verbatim: preview).font(.caption.monospaced()).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
-            if !running, let end = step.finishedAt { Text(ActivityCopy.duration(end.timeIntervalSince(step.startedAt))).font(.caption2).foregroundStyle(.tertiary).monospacedDigit() }
+            if !running, let end = step.finishedAt { Text(ActivityCopy.duration(end.timeIntervalSince(step.startedAt))).font(.caption2).foregroundStyle(AppColor.secondaryText).monospacedDigit() }
         }
     }
 }

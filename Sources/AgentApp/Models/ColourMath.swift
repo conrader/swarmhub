@@ -117,18 +117,17 @@ enum Palette {
     static let clay: Pair = (0xB84A1E, 0xD97A3E), sage: Pair = (0x55784F, 0x7FA079)
     /// Graphite follows the text colour.
     static let graphite: Pair = (0x111318, 0xF4F4F6)
-    /// The system's own accents, near enough to derive a tint from; the app draws the system's colour itself.
-    static let system: [String: Pair] = ["Blue": blue, "Purple": (0xAF52DE, 0xBF5AF2), "Pink": (0xFF2D55, 0xFF375F), "Orange": (0xFF9500, 0xFF9F0A),
-                                         "Green": (0x34C759, 0x30D158), "Teal": (0x30B0C7, 0x40C8E0)]
+    /// The same pairs drive button fills and bot tints. Light fills carry white labels.
+    static let accents: [String: Pair] = [
+        "Blue": blue, "Clay": clay, "Sage": sage, "Purple": (0x843DB3, 0xBF85EE),
+        "Pink": (0xB22960, 0xFF83AD), "Orange": (0xA04B00, 0xFFAA63),
+        "Green": (0x28733D, 0x67D887), "Teal": (0x006D79, 0x55CDDA)
+    ]
 
     static func rgb(_ pair: Pair, dark: Bool) -> RGB { RGB(dark ? pair.dark : pair.light) }
 
     /// The accent of that name as numbers; anything unknown is Clay, as in `AppTheme.accentColor`.
     static func accent(_ name: String, dark: Bool) -> RGB {
-        switch name {
-        case "Sage": rgb(sage, dark: dark)
-        case "Graphite": rgb(graphite, dark: dark)
-        default: system[name].map { rgb($0, dark: dark) } ?? rgb(clay, dark: dark)
-        }
+        rgb(name == "Graphite" ? graphite : accents[name] ?? clay, dark: dark)
     }
 }

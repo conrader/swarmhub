@@ -61,7 +61,7 @@ struct MessageView: View {
                             Text(author?.name ?? "Removed bot").font(.caption.weight(.semibold))
                                 .foregroundStyle(author?.tintInk ?? .primary).lineLimit(1)
                             Text(message.createdAt, format: timestampFormat)
-                                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                .font(.caption.monospacedDigit()).foregroundStyle(AppColor.secondaryText)
                                 .fixedSize().help(message.createdAt.formatted(date: .complete, time: .standard))
                         }.accessibilityElement(children: .combine)
                         Spacer(minLength: 4)
@@ -99,7 +99,7 @@ struct MessageView: View {
                     ForEach(message.metadata.keys.filter { $0.hasPrefix(HerdrCreationProposal.decisionKey) }.sorted(), id: \.self) { key in
                         let name = String(key.dropFirst(HerdrCreationProposal.decisionKey.count))
                         Label((message.metadata[key] ?? "") + " · " + name, systemImage: "checkmark.circle.fill")
-                            .font(.callout.weight(.medium)).foregroundStyle(.green)
+                            .font(.callout.weight(.medium)).foregroundStyle(AppColor.good)
                             .accessibilityIdentifier("chat.botProposal.result")
                     }
                 }
@@ -148,8 +148,8 @@ struct MessageView: View {
     private var actions: some View {
         HStack(spacing: 4) {
             Button { showingReactions.toggle() } label: { Image(systemName: "face.smiling") }.accessibilityLabel("Add reaction").help("Tapback")
-            Button(action: reply) { Image(systemName: "arrowshape.turn.up.left") }.help("Reply")
-            if message.role == .assistant && message.presentation == .text { Button { copyToPasteboard(SwarmhubBlock.visibleText(message.finalText)) } label: { Image(systemName: "doc.on.doc") }.help("Copy reply") }
+            Button(action: reply) { Image(systemName: "arrowshape.turn.up.left") }.accessibilityLabel("Reply to message").help("Reply")
+            if message.role == .assistant && message.presentation == .text { Button { copyToPasteboard(SwarmhubBlock.visibleText(message.finalText)) } label: { Image(systemName: "doc.on.doc") }.accessibilityLabel("Copy reply").help("Copy reply") }
         }.buttonStyle(MessageActionStyle())
             .popover(isPresented: $showingReactions) {
                 HStack { ForEach(Self.tapbacks, id: \.self) { emoji in Button(emoji) { store.toggleReaction(emoji, on: message); showingReactions = false }.buttonStyle(.plain).padding(4).background(message.reactions.contains(emoji) ? AnyShapeStyle(TintShapeStyle().opacity(0.3)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
