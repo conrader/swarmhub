@@ -102,8 +102,8 @@ struct MissionSheet: View {
                         SettingBlock(title: "Daily budget") {
                             TextField("None", text: $budget).textFieldStyle(.roundedBorder).frame(width: 110)
                                 .accessibilityLabel("Daily budget in US dollars")
-                            Text("In USD, for agents that report their cost. Empty means none.").font(.callout).foregroundStyle(AppColor.secondaryText)
                             if budgetValue == nil { Text("Enter an amount such as 5 or 2.50.").font(.caption).foregroundStyle(AppColor.caution) }
+                            Text("In USD, for agents that report their cost. Empty means none.").font(.callout).foregroundStyle(AppColor.secondaryText)
                         }
                     }
                     if let metrics = mission?.metrics, !metrics.isEmpty {
@@ -124,7 +124,7 @@ struct MissionSheet: View {
                                 ProgressView("Loading…").controlSize(.small)
                             } else if journalState == .unavailable {
                                 HStack {
-                                    Label("Couldn’t load the journal.", systemImage: "exclamationmark.triangle")
+                                    Label(journal.isEmpty ? "Couldn’t load the journal." : "Couldn’t refresh the journal. Showing the last loaded entries.", systemImage: "exclamationmark.triangle")
                                         .foregroundStyle(AppColor.caution)
                                     Button("Retry") { Task { await readJournal() } }
                                         .disabled(busy).accessibilityLabel("Retry loading the mission journal")

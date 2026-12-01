@@ -119,11 +119,11 @@ struct SettingsSimplePane: View {
                     .frame(width: 56, height: 56).background(Circle().fill(.tint)).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     TextField(SimpleCopy.yourName, text: $accountName, prompt: Text(UserIdentity.fallback()))
-                        .textFieldStyle(.plain).font(.title2.bold()).padding(.vertical, 4).padding(.horizontal, 10).frame(maxWidth: 300)
+                        .textFieldStyle(.plain).font(.title2.bold()).padding(.vertical, 6).padding(.horizontal, 10).frame(maxWidth: 300)
                         .focused($focusedField, equals: .name)
                         .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         .editorOutline(focused: focusedField == .name, corner: 9).accessibilityLabel(SimpleCopy.yourName)
-                    Text(SimpleCopy.yourNameCaption).font(.callout).foregroundStyle(.secondary).padding(.leading, 2)
+                    Text(SimpleCopy.yourNameCaption).font(.callout).foregroundStyle(AppColor.secondaryText).padding(.leading, 2)
                 }
             }
             SettingBlock(title: AboutYouCopy.title, detail: AboutYouCopy.detail) {
@@ -133,9 +133,9 @@ struct SettingsSimplePane: View {
                     .editorOutline(focused: focusedField == .about, corner: 10)
                     .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous)).accessibilityLabel(AboutYouCopy.title)
                     .overlay(alignment: .topLeading) {
-                        if aboutYou.isEmpty { Text(AboutYouCopy.prompt).foregroundStyle(AppColor.secondaryText).accessibilityHidden(true).padding(.horizontal, 13).padding(.vertical, 8).allowsHitTesting(false) }
+                        if aboutYou.isEmpty { Text(AboutYouCopy.prompt).foregroundStyle(AppColor.mark).accessibilityHidden(true).padding(.horizontal, 13).padding(.vertical, 8).allowsHitTesting(false) }
                     }
-                Text(AboutYouCopy.count(aboutYou.count)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                Text(AboutYouCopy.count(aboutYou.count)).font(.caption).foregroundStyle(AppColor.secondaryText).monospacedDigit()
             }
         }
     }

@@ -178,7 +178,7 @@ private struct SidebarSessionRow<Glyph: View, Clock: View>: View {
     private var controlsWidth: CGFloat { (target == nil ? 0 : 24) + (toggleBranch == nil ? 0 : 24) }
 
     private var title: some View { Text(verbatim: name).font(.system(size: 12, weight: .semibold)) }
-    private var subtitle: some View { Text(verbatim: detail).font(.system(size: 11)).foregroundStyle(.secondary) }
+    private var subtitle: some View { Text(verbatim: detail).font(.system(size: 11)).foregroundStyle(AppColor.secondaryText) }
     private var duration: some View { clock().font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary) }
 
     var body: some View {
@@ -293,7 +293,7 @@ private struct SidebarNativeThread: View {
         switch thread.state {
         case "working": (icon, color) = ("circle.dotted", .accentColor)
         case "answered": (icon, color) = ("checkmark.circle.fill", AppColor.good)
-        case "error": (icon, color) = ("exclamationmark.circle", .orange)
+        case "error": (icon, color) = ("exclamationmark.circle", AppColor.caution)
         default: (icon, color) = ("stop.circle", .secondary)
         }
         let summary = thread.sidebarSummary.flatMap(HelperAssignment.readable) ?? detail
@@ -382,13 +382,13 @@ struct HerdrCodingAgentCard: View {
                         HStack(spacing: 6) {
                             Text(helper.name).font(.callout.weight(.semibold)).lineLimit(1).help(helper.name)
                             if !helper.runLine.isEmpty {
-                                Text(helper.runLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text(helper.runLine).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
                             }
                         }
                         if let result = helper.resultPreview {
                             Text(result).font(.callout).lineLimit(2).accessibilityLabel("Result from \(helper.name): \(result)")
                         } else {
-                            Text(helper.statusLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text(helper.statusLine).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
                         }
                         if helper.resultPreview == nil, !helper.taskLine.isEmpty {
                             Text(helper.taskLine).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(2).help(helper.taskLine)
@@ -445,12 +445,12 @@ struct HerdrHelperCard: View {
                     HerdrHelperGlyph(helper: helper).font(.system(size: 13, weight: .semibold))
                     Text(helper.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary).lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(helper.statusLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(helper.statusLine).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
                 }
                 if let task = helper.assignment, !task.isEmpty {
                     Text(task).font(.callout).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 }
-                if !helper.runLine.isEmpty { Text(helper.runLine).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading) }
+                if !helper.runLine.isEmpty { Text(helper.runLine).font(.caption).foregroundStyle(AppColor.secondaryText).fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading) }
             }
             .inspectorCard(padding: 10, selected: selected).contentShape(RoundedRectangle(cornerRadius: AppleMetrics.corner, style: .continuous))
         }.buttonStyle(.plain).help("Helper \(helper.name): \(helper.statusLine). \(helper.assignment ?? "")")

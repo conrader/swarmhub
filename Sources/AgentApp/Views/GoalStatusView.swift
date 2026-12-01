@@ -17,13 +17,22 @@ struct GoalStatusView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
+    private func badgeColor(for state: String) -> Color {
+        switch state {
+        case "verified": AppColor.good
+        case "blocked": AppColor.caution
+        case "failed": AppColor.failure
+        default: AppColor.secondaryText
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Goal · \(status)").font(.caption.weight(.semibold))
                     if let meta = metadataLine {
-                        Text(meta).font(.caption).foregroundStyle(.secondary)
+                        Text(meta).font(.caption).foregroundStyle(AppColor.secondaryText)
                             .help(goal.spendProgress == nil ? meta : (bot.sampleProfile != nil ? "Offline sample steps cost $0." : "OpenCode reports an estimate. A step already running may exceed the limit."))
                     }
                     Text(goal.objective)
@@ -36,7 +45,7 @@ struct GoalStatusView: View {
                             .help(goal.detail)
                     }
                     if goal.serverGoal != nil, goal.state.active {
-                        Text("Runs on the server, also while SwarmHub is closed.").font(.caption).foregroundStyle(.secondary)
+                        Text("Runs on the server, also while SwarmHub is closed.").font(.caption).foregroundStyle(AppColor.secondaryText)
                     }
                 }.accessibilityElement(children: .combine)
                 Spacer(minLength: 8)
@@ -65,23 +74,23 @@ struct GoalStatusView: View {
                         let tip = summary.isEmpty ? sub.objective : "\(sub.objective)\nResult: \(summary)"
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 6) {
-                                Text("#\(sub.id)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                                Text("#\(sub.id)").font(.caption2.monospacedDigit()).foregroundStyle(AppColor.secondaryText)
                                 Text(sub.assigneeName).font(.caption.weight(.medium))
                                 Text(sub.providerBadge)
                                     .font(.caption2)
                                     .padding(.horizontal, 5).padding(.vertical, 1)
                                     .background(.quaternary, in: Capsule())
                                 Text(sub.objective)
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .font(.caption).foregroundStyle(AppColor.secondaryText)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
                                 Text(sub.statusBadge)
                                     .font(.caption.weight(.medium)).fixedSize(horizontal: true, vertical: false)
-                                    .foregroundStyle(sub.state == "verified" ? AppColor.good : (sub.state == "blocked" || sub.state == "failed" ? AppColor.caution : AppColor.secondaryText))
+                                    .foregroundStyle(badgeColor(for: sub.state))
                             }
                             if !summary.isEmpty {
                                 Text("↳ \(summary)")
-                                    .font(.caption2).foregroundStyle(.secondary)
+                                    .font(.caption2).foregroundStyle(AppColor.secondaryText)
                                     .lineLimit(1)
                                     .padding(.leading, 22)
                             }
