@@ -403,8 +403,8 @@ mod tests {
     use serde_json::{Value, json};
 
     fn host() -> Host {
-        serde_json::from_value(json!({"id":"dmt", "machine":"dmt", "target":"runner@dmt",
-            "scope":{"hostname":"serwerDMT", "runner_host":"serwerDMT", "root":"/work",
+        serde_json::from_value(json!({"id":"builder", "machine":"builder", "target":"runner@builder",
+            "scope":{"hostname":"build-host", "runner_host":"build-host", "root":"/work",
             "owners":[{"bot_id":"00112233-4455-6677-8899-aabbccddeeff", "agent":"Swarmhub", "workdir":"/project"}],
             "executables":{"codex":"/opt/bin/codex"}}})).unwrap()
     }
@@ -422,24 +422,24 @@ mod tests {
         let h = host();
         let machine = |target, state, via| {
             serde_json::from_value(json!({
-                "name":"dmt","target":target,"state":state,"via":via
+                "name":"builder","target":target,"state":state,"via":via
             }))
             .unwrap()
         };
         assert!(
-            h.connection(&[machine("runner@dmt", "connected", false)])
+            h.connection(&[machine("runner@builder", "connected", false)])
                 .is_some()
         );
         assert!(
-            h.connection(&[machine("other@dmt", "connected", false)])
+            h.connection(&[machine("other@builder", "connected", false)])
                 .is_none()
         );
         assert!(
-            h.connection(&[machine("runner@dmt", "unreachable", false)])
+            h.connection(&[machine("runner@builder", "unreachable", false)])
                 .is_none()
         );
         assert!(
-            h.connection(&[machine("runner@dmt", "connected", true)])
+            h.connection(&[machine("runner@builder", "connected", true)])
                 .is_none()
         );
     }

@@ -13,7 +13,7 @@ struct WorkspaceAPI: Sendable {
 
         var errorDescription: String? {
             switch self {
-            case .badAddress: "Enter the server address, for example https://serwerdmt.tail1234.ts.net:8444."
+            case .badAddress: "Enter the server address, for example https://workstation.tail1234.ts.net:8444."
             case .unauthorized: "The access token was not accepted. Copy it again from the server."
             case .forbidden: "The server refused this address. Add it to SWARMHUB_REMOTE_HOSTS on the server and restart the workspace."
             case .unreachable(let why): "The server could not be reached. Check that Tailscale is on. (\(why))"
