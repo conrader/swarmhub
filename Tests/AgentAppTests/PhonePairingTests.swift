@@ -4,10 +4,10 @@ import Testing
 
 @Test func thePairingCodeCarriesTheAddressAndTokenAsAURL() throws {
     let token = String(repeating: "ab", count: 32)
-    let link = try #require(PhonePairing.link(host: " serwerdmt.tail9861ea.ts.net:8444 ", token: token))
-    #expect(link == "swarmhub://connect?v=1&address=https://serwerdmt.tail9861ea.ts.net:8444&token=\(token)")
+    let link = try #require(PhonePairing.link(host: " myserver.example.ts.net:8444 ", token: token))
+    #expect(link == "swarmhub://connect?v=1&address=https://myserver.example.ts.net:8444&token=\(token)")
     let parts = try #require(URLComponents(string: link))
-    #expect(parts.queryItems?.first { $0.name == "address" }?.value == "https://serwerdmt.tail9861ea.ts.net:8444")
+    #expect(parts.queryItems?.first { $0.name == "address" }?.value == "https://myserver.example.ts.net:8444")
     #expect(PhonePairing.link(host: "", token: token) == nil && PhonePairing.link(host: "a.ts.net", token: "") == nil)
     #expect(PhonePairing.image(link) != nil)
 }

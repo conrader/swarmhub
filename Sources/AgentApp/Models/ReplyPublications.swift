@@ -75,6 +75,19 @@ enum PublishedFileOpening {
         let copy = directory.appending(path: name.isEmpty || name.hasPrefix(".") ? "Published file" : name, directoryHint: .notDirectory)
         if fm.fileExists(atPath: copy.path) { try fm.removeItem(at: copy) }
         try fm.copyItem(at: file, to: copy)
+        try quarantine(copy)
         return copy
+    }
+
+    /// The file came from another machine: mark it the way a browser marks a download, so macOS checks it (and
+    /// warns before running anything in it) when another app opens it.
+    static func quarantine(_ file: URL) throws {
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            "LSQuarantineAgentName": "SwarmHub",
+            "LSQuarantineType": "LSQuarantineTypeWebDownload",
+        ]
+        var target = file
+        try target.setResourceValues(values)
     }
 }

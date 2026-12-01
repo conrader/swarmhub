@@ -57,7 +57,9 @@ struct MissionView: View {
                     }
                     if mission.state != "stopped" {
                         Section {
-                            if mission.state == "paused" {
+                            if mission.state == "paused" && mission.pause == "budget" {
+                                Text("It goes on by itself tomorrow, or when the daily budget is raised on the Mac.").font(.footnote).foregroundStyle(.secondary)
+                            } else if mission.state == "paused" {
                                 Button("Resume") { act("resume") }
                             } else {
                                 Button("Run a cycle now") { act("run") }.disabled(mission.running)

@@ -599,13 +599,13 @@ fn remote_client(headers: &HeaderMap, hosts: &[String]) -> bool {
 #[cfg(test)]
 #[test]
 fn a_remote_client_needs_a_configured_host_and_no_origin() {
-    let hosts = parse_remote_hosts(" serwerdmt.tail9861ea.ts.net:8444 ,, bad host,Other.ts.net");
-    assert_eq!(hosts, ["serwerdmt.tail9861ea.ts.net:8444", "other.ts.net"]);
+    let hosts = parse_remote_hosts(" myserver.example.ts.net:8444 ,, bad host,Other.ts.net");
+    assert_eq!(hosts, ["myserver.example.ts.net:8444", "other.ts.net"]);
     let mut headers = HeaderMap::new();
-    headers.insert(header::HOST, "SERWERDMT.tail9861ea.ts.net:8444".parse().unwrap());
+    headers.insert(header::HOST, "MYSERVER.example.ts.net:8444".parse().unwrap());
     assert!(remote_client(&headers, &hosts));
     assert!(!remote_client(&headers, &[]), "nothing is reachable unless configured");
-    headers.insert(header::HOST, "serwerdmt.tail9861ea.ts.net".parse().unwrap());
+    headers.insert(header::HOST, "myserver.example.ts.net".parse().unwrap());
     assert!(!remote_client(&headers, &hosts), "the port is part of the address");
     headers.insert(header::HOST, "other.ts.net".parse().unwrap());
     assert!(remote_client(&headers, &hosts));

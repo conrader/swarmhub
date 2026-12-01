@@ -7,6 +7,9 @@ struct ApprovalsView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let problem = store.approvalsProblem {
+                    Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
+                }
                 ForEach(store.approvals) { approval in
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -15,7 +18,12 @@ struct ApprovalsView: View {
                             Text(approval.agent).font(.caption).foregroundStyle(.secondary)
                         }
                         if let arguments = ApprovalText.arguments(approval.arguments) {
-                            Text(arguments).font(.system(.footnote, design: .monospaced)).lineLimit(8).textSelection(.enabled)
+                            // The whole command, never cut: what is allowed is exactly what was read.
+                            ScrollView {
+                                Text(arguments).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxHeight: 240).fixedSize(horizontal: false, vertical: arguments.count < 400)
                         }
                         if let cwd = approval.cwd, !cwd.isEmpty {
                             Text(cwd).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -29,7 +37,7 @@ struct ApprovalsView: View {
                 }
             }
             .overlay {
-                if store.approvals.isEmpty {
+                if store.approvals.isEmpty && store.approvalsProblem == nil {
                     EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "When an agent asks to run something that needs your yes, it shows here.")
                 }
             }

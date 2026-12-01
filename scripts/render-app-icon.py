@@ -463,7 +463,7 @@ def main():
         replace_banner_icon(ROOT / relative, drawing("light", p="swarmhub-icon-"))
 
     build_icns()
-    print("Exported the Crew icon: SVG drawings, AppIcon.icon, both Mac iconsets, ThemeIcons, the iOS seed's icon and the four README banners.")
+    print("Exported the Crew icon: SVG drawings, AppIcon.icon, both Mac iconsets, ThemeIcons, the iPhone app's icon and the four README banners.")
 
 
 if __name__ == "__main__":
