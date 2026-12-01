@@ -20,7 +20,7 @@ pub(crate) fn signed(report: Report, key: &Ed25519KeyPair) -> SignedProbe {
 pub(crate) fn enrolled(machine: &str, id: i64, key: &Ed25519KeyPair) -> Enrollment {
     let (power_class, ram_available_bytes, load_milli, heavy_slots, provider_slots) = match machine {
         "ovh" => (PowerClass::SharedProduction, 3 * GIB, 10_000, 2, 2),
-        "dmt" => (PowerClass::SharedProduction, 4 * GIB, 16_000, 2, 2),
+        "builder" => (PowerClass::SharedProduction, 4 * GIB, 16_000, 2, 2),
         "box" => (PowerClass::Headless, 3 * GIB, 10_000, 4, 3),
         "mini-m4" => (PowerClass::Headless, 4 * GIB, 10_000, 1, 1),
         "macbook-m4" => (PowerClass::Portable, 4 * GIB, 10_000, 1, 1),
@@ -167,8 +167,8 @@ fn gapplan_06_unit_ovh_distinguishes_normal_admission_from_hard_floor() {
 }
 
 #[test]
-fn gapplan_06_unit_dmt_load_ram_swap_and_io_holds() {
-    let mut fixture = Case::new("dmt");
+fn gapplan_06_unit_builder_load_ram_swap_and_io_holds() {
+    let mut fixture = Case::new("builder");
     fixture.reason(None);
     fixture.report.load_milli = Some(16_000);
     fixture.reason(Some("load"));

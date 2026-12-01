@@ -12,8 +12,8 @@ Use the updated app and bridge. At deployment, set `SWARMHUB_CODEJOB_HOSTS` in t
   "machine": "dmt",
   "target": "runner@dmt.example",
   "scope": {
-    "hostname": "serwerDMT",
-    "runner_host": "serwerDMT",
+    "hostname": "build-host",
+    "runner_host": "build-host",
     "root": "/home/runner/work",
     "owners": [{
       "agent": "Swarmhub",

@@ -121,14 +121,14 @@ import Testing
     defer { try? FileManager.default.removeItem(at: folder) }
     let store = AppStore(storeURL: storeURL, autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let local = HerdrServer(id: "mac", name: "Mac", kind: .local, address: HerdrServer.loopback(port: 8787))
-    let remote = HerdrServer(id: "dmt", name: "DMT", kind: .ssh, address: HerdrServer.loopback(port: 8788))
+    let remote = HerdrServer(id: "fixture", name: "Fixture", kind: .ssh, address: HerdrServer.loopback(port: 8788))
     store.saveHerdrServers([local, remote])
     let reply = ChatMessage(role: .assistant, content: "[formularz](/private/tmp/form.png) i ![film](file:///tmp/film%20PL.mp4). `[code](/tmp/no.jpg)`")
     let items = MediaExtractor.items(in: [reply])
     #expect(items.map(\.title) == ["formularz", "film"] && items.map(\.kind) == [.image, .video])
     reply.metadata["herdrJournal"] = "mac:3262"
     #expect(store.replyMediaIsOnThisMac(reply, target: nil))
-    reply.metadata["herdrJournal"] = "dmt:3262"
+    reply.metadata["herdrJournal"] = "fixture:3262"
     #expect(!store.replyMediaIsOnThisMac(reply, target: nil))
     #expect(ReplyMediaLink.fileURL(URL(string: "file://remote/tmp/form.png")!) == nil)
     let cache = PublishedMediaCache(directory: folder.appending(path: "cache"))

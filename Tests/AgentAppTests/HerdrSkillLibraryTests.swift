@@ -79,7 +79,7 @@ private let conflictJSON = #"{"push": true, "files": [{"path": "alpha/SKILL.md",
 private let machineJSON = #"""
 {
   "installed": true, "version": "0.30.8", "latest": "0.30.10", "update_available": true,
-  "host": "dmt", "problem": null,
+  "host": "builder", "problem": null,
   "source": {"repo": true, "branch": "main", "upstream": "origin/main", "remote": "github.com/me/skills", "ahead": 0, "behind": 0, "files": [], "file_count": 0, "folder": "/x", "problem": null},
   "targets": [{"name": "claude", "path": "/x", "mode": "merge", "status": "merged", "linked": 3, "skills_enabled": true, "waiting": 0}],
   "waiting": 0,
@@ -166,7 +166,7 @@ private let machineJSON = #"""
     #expect(try decoded(HerdrSourceAnswer.self, #"{"source": \#(sourceJSON), "library": null, "output": "ok", "conflict": null}"#).conflict == nil)
     #expect(try decoded(HerdrSourceAnswer.Conflict.self, #"{"push":false,"files":[{"path":"a","mine":null,"theirs":"x","cut":true}]}"#).files.first?.mine == nil)
     let machine = try decoded(HerdrLibraryMachine.self, machineJSON)
-    #expect(machine.installed && machine.version == "0.30.8" && machine.latest == "0.30.10" && machine.updateAvailable == true && machine.host == "dmt" && machine.source?.isUpToDate == true)
+    #expect(machine.installed && machine.version == "0.30.8" && machine.latest == "0.30.10" && machine.updateAvailable == true && machine.host == "builder" && machine.source?.isUpToDate == true)
     #expect(machine.targets.first?.name == "claude" && machine.waitingCount == 0 && machine.warnings.map(\.message) == ["Git: 4 uncommitted change(s)"])
     #expect(try decoded(HerdrSkillshareUpgraded.self, #"{"version": "0.30.10", "output": "ok"}"#).version == "0.30.10")
     #expect(try decoded(HerdrSkillshareProjects.self, #"{"projects": [{"folder": "/srv/shop", "config": "/srv/shop/.skillshare/config.yaml"}]}"#).projects.map(\.folder) == ["/srv/shop"])
@@ -280,10 +280,10 @@ private func thing(_ kind: HerdrLibraryKind, _ name: String, _ state: HerdrLibra
     // A Markdown file as the page view reads it.
     #expect(HerdrLibraryCopy.page("# Alpha\nDo it.\n\n\n### Deeper\n* one\n* two\n```\n# not a heading\n```\n") == "## Alpha\n\nDo it.\n\n**Deeper**\n\n- one\n- two\n```\n# not a heading\n```")
     // Which of a bot's projects are on the server itself.
-    #expect(HerdrLibraryScope.isServerItself(machineHost: "dmt", machineTarget: "deploy@10.0.0.7", host: "DMT.local") && HerdrLibraryScope.isServerItself(machineHost: nil, machineTarget: "me@localhost:2222", host: nil))
-    #expect(HerdrLibraryScope.isServerItself(machineHost: "x", machineTarget: "[::1]:22", host: "y") && !HerdrLibraryScope.isServerItself(machineHost: "web-1", machineTarget: "deploy@10.0.0.7", host: "dmt") && !HerdrLibraryScope.isServerItself(machineHost: nil, machineTarget: "", host: nil))
-    let local = HerdrLibraryScope.local([.init(name: "shop", folder: "/srv/shop", machineHost: "dmt", machineTarget: "me@127.0.0.1"), .init(name: "docs", folder: "/srv/docs", machineHost: "web-1", machineTarget: "deploy@10.0.0.7"),
-                                         .init(name: "again", folder: "/srv/shop", machineHost: "dmt", machineTarget: "me@127.0.0.1")], host: "dmt")
+    #expect(HerdrLibraryScope.isServerItself(machineHost: "builder", machineTarget: "deploy@10.0.0.7", host: "BUILDER.local") && HerdrLibraryScope.isServerItself(machineHost: nil, machineTarget: "me@localhost:2222", host: nil))
+    #expect(HerdrLibraryScope.isServerItself(machineHost: "x", machineTarget: "[::1]:22", host: "y") && !HerdrLibraryScope.isServerItself(machineHost: "web-1", machineTarget: "deploy@10.0.0.7", host: "builder") && !HerdrLibraryScope.isServerItself(machineHost: nil, machineTarget: "", host: nil))
+    let local = HerdrLibraryScope.local([.init(name: "shop", folder: "/srv/shop", machineHost: "builder", machineTarget: "me@127.0.0.1"), .init(name: "docs", folder: "/srv/docs", machineHost: "web-1", machineTarget: "deploy@10.0.0.7"),
+                                         .init(name: "again", folder: "/srv/shop", machineHost: "builder", machineTarget: "me@127.0.0.1")], host: "builder")
     #expect(local == [.init(name: "shop", folder: "/srv/shop")], "only projects on the server itself, each folder once")
     #expect(HerdrClient.libraryQuery([("id", "skills:a b"), ("file", nil), ("project", "/srv/shop")]) == "?id=skills%3Aa%20b&project=%2Fsrv%2Fshop" && HerdrClient.libraryQuery([("file", nil)]).isEmpty)
     #expect(HerdrClient.libraryReadSeconds > 20 && HerdrClient.libraryChangeSeconds > 60 && HerdrClient.librarySyncSeconds > 120 && HerdrClient.libraryInstallSeconds > 180 && HerdrClient.libraryUpgradeSeconds > 300)

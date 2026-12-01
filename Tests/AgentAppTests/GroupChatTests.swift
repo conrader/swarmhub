@@ -51,8 +51,8 @@ private let members: [GroupRouting.Member] = [.init(id: UUID(), name: "DMT"), .i
     #expect(GroupRouting.mentions(in: "(@Achilles) and @DMT: go", members: members) == [dmt, achilles], "member order, punctuation boundaries")
     #expect(GroupRouting.mentions(in: "@Bob please", members: members).isEmpty, "unknown names are not mentions")
     #expect(GroupRouting.mentions(in: "@DMTx and @Achilles2", members: members).isEmpty, "a name must end at a word boundary")
-    #expect(GroupRouting.mentions(in: "mail konrad@dmt.zone or x@achilles", members: members).isEmpty, "email-like text is not a mention")
-    #expect(GroupRouting.mentions(in: "@dmt.zone is a domain", members: members).isEmpty)
+    #expect(GroupRouting.mentions(in: "mail reader@dmt.example or x@achilles", members: members).isEmpty, "email-like text is not a mention")
+    #expect(GroupRouting.mentions(in: "@dmt.example is a domain", members: members).isEmpty)
     #expect(GroupRouting.recipients(of: "hello all", members: members) == members.map(\.id))
     #expect(GroupRouting.recipients(of: "@Bob hello", members: members) == members.map(\.id), "an unknown mention goes to everyone")
 }

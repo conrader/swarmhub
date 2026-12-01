@@ -15,7 +15,7 @@ enum GroupRouting {
     static func sessionID(group: UUID, bot: UUID) -> String { "group-\(group.uuidString.lowercased())-\(bot.uuidString.lowercased())" }
 
     /// Members addressed with `@Name` (case-insensitive; names may contain spaces). The `@` must start the
-    /// text or follow a non-word character, so `konrad@dmt.zone` is not a mention; the name must end at a
+    /// text or follow a non-word character, so `reader@dmt.example` is not a mention; the name must end at a
     /// word boundary. Unknown names are ignored. Returns ids in member order.
     static func mentions(in text: String, members: [Member]) -> [UUID] {
         let byLength = members.sorted { $0.name.count > $1.name.count }
