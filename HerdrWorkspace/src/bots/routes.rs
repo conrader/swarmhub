@@ -51,6 +51,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/goal/stop", post(stop_goal))
         .route("/api/bots/{id}/goal/resume", post(resume_goal))
         .route("/api/bots/{id}/mission", get(mission).post(set_mission))
+        .route("/api/bots/{id}/mission/plant", post(plant_mission))
         .route("/api/bots/{id}/mission/pause", post(pause_mission))
         .route("/api/bots/{id}/mission/resume", post(resume_mission))
         .route("/api/bots/{id}/mission/run", post(run_mission))
@@ -457,6 +458,24 @@ async fn set_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: 
         .map_err(|why| invalid(&why))?;
         desk::kick();
         Ok(Json(json!({"mission":set})).into_response())
+    })())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChiefMission {
+    chief: String,
+    objective: String,
+    reason: String,
+}
+
+async fn plant_mission(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    answered((|| {
+        let wanted: ChiefMission = body(&bytes, "Send the creating main bot, objective and reason.")?;
+        let mission = for_bot(&w, &id, |ctx, bot| missions::plant(ctx, bot, &wanted.chief, &wanted.objective, &wanted.reason))?
+            .map_err(|why| invalid(&why))?;
+        desk::kick();
+        Ok(Json(json!({"mission":mission})).into_response())
     })())
 }
 

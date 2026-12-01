@@ -187,7 +187,7 @@ extension AppStore {
         setHerdrServer(server.id, for: bot)
         setHerdrTemplate(template?.name ?? herdrTemplate(for: manager) ?? "", for: bot)
         setHerdrModel(model, for: bot)
-        plantMission(request.mission, for: bot)
+        plantMission(request.mission, for: bot, chief: byPerson ? nil : manager.id, reason: byPerson ? nil : request.missionReason)
         dismissHerdrBot(pending, manager: manager)
         notice(AppOnlyLine.created.render(manager.name, bot.name), in: manager)
         return bot

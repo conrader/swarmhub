@@ -20,7 +20,7 @@
 //! Like `goals`, everything here is rows in one transaction; `desk` runs the clock and does the typing.
 
 use super::{
-    Bot, Ctx, goals, notes, plans,
+    Bot, Ctx, notes, plans,
     rules::{About, Post, clean, entry, post},
 };
 use rusqlite::{OptionalExtension, Row, params};
@@ -51,7 +51,9 @@ const JOURNAL_RECENT: i64 = 10;
 const JOURNAL_CHARS: usize = 6_000;
 const BOARD_CHARS: usize = 4_000;
 /// A cycle is typed as one task: Core takes at most 16 KB.
-const REQUEST_CHARS: usize = 15_500;
+pub(super) const REQUEST_BYTES: usize = crate::core::MAX_TASK_BYTES - 1;
+/// Enough for the short cycle that fetches its context via MCP.
+pub(super) const MIN_REQUEST_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -415,12 +417,12 @@ pub(crate) enum Author<'a> {
     /// The bot itself, and why.
     Bot(&'a str),
     /// The chief of staff (its name), and why.
-    Chief(&'a str, &'a str),
+    Chief(&'a Bot, &'a str),
 }
 
 impl Mission {
     /// What is typed into the bot's agent for the cycle with this token.
-    fn request(&self, ctx: &Ctx<'_>, bot: &Bot, token: &str) -> rusqlite::Result<String> {
+    fn request(&self, ctx: &Ctx<'_>, bot: &Bot, token: &str, budget: usize) -> rusqlite::Result<String> {
         let db = ctx.db;
         let mut text = format!(
             "[Mission cycle {}, from SwarmHub] Your standing mission: {}\n\
@@ -487,6 +489,15 @@ impl Mission {
             text.push_str("\nYou planned to start this cycle with: ");
             text.push_str(&self.next_step);
         }
+        if text.len() > budget {
+            // The objective or metrics alone can take thousands of UTF-8 bytes.
+            return Ok(format!(
+                "[Mission cycle {}, from SwarmHub] Read `mission_status` for your direction, journal and numbers{}. Follow your standing rules, do the next authorized action and call `mission_report` with cycle \"{token}\", outcome and did.{}{}",
+                self.cycle, if bot.main { " and `mission_board` for the team" } else { "" },
+                if self.reporting { " Write the weekly report for the person." } else { "" },
+                if self.stalls >= STALL_REVIEW { " Review the stalled approach first." } else { "" }
+            ));
+        }
         let kept: Vec<Entry> = db
             .prepare_cached(
                 "SELECT id,cycle,kind,text,at_ms FROM bot_mission_log
@@ -502,10 +513,12 @@ impl Mission {
             .query_map(params![self.id, JOURNAL_RECENT], read_entry)?
             .collect::<Result<_, _>>()?;
         // The journal and the board share what the fixed part leaves of one task.
-        let room = REQUEST_CHARS.saturating_sub(text.len());
+        let room = budget - text.len();
         let board_room = if bot.main { BOARD_CHARS.min(room / 2) } else { 0 };
         let mut left = JOURNAL_CHARS.min(room - board_room);
         let mut section = |text: &mut String, title: &str, entries: Vec<Entry>| {
+            if left <= title.len() { return; }
+            left -= title.len();
             let mut lines = Vec::new();
             // Newest first while the room lasts, then shown oldest first.
             for entry in entries {
@@ -523,30 +536,12 @@ impl Mission {
         };
         section(&mut text, "\nWhat you learned and decided (keep using it):", kept);
         section(&mut text, "\nRecent cycles:", recent);
-        if bot.main {
-            text.push_str("\nMission board (every other bot's mission):\n");
-            text.push_str(&board(db, Some(&bot.id), board_room.saturating_sub(60))?);
+        let heading = "\nMission board (every other bot's mission):\n";
+        if board_room >= heading.len() + 60 {
+            text.push_str(heading);
+            text.push_str(&board(db, Some(&bot.id), board_room - heading.len() - 60)?);
         }
         Ok(text)
-    }
-
-    /// Counts what the bot's agent spent since the last look into today's spend.
-    fn account(&mut self, ctx: &Ctx<'_>, bot: &Bot) {
-        let today = day(ctx.now);
-        if self.spend_day.as_deref() != Some(today.as_str()) {
-            self.spend_day = Some(today);
-            self.spent_today_usd = 0.0;
-        }
-        if let Some(current) = goals::current_session_spend_usd(ctx.db, bot) {
-            // A new session counts from zero again.
-            let spent = match self.last_spend_usd {
-                Some(last) if current >= last => current - last,
-                Some(_) => current,
-                None => 0.0,
-            };
-            self.spent_today_usd += spent;
-            self.last_spend_usd = Some(current);
-        }
     }
 
     /// A cycle brought no report. After a few in a row the mission pauses: its agent does not work.
@@ -636,6 +631,46 @@ impl Mission {
     }
 }
 
+/// Resize the same queued cycle after the desk has measured the actual first-task prefix.
+pub(super) fn resize_request(ctx: &Ctx<'_>, bot: &Bot, id: i64, outbox: i64, budget: usize) -> rusqlite::Result<Option<String>> {
+    let Some(mission) = one(ctx.db, id)?.filter(|m| m.outbox == Some(outbox)) else { return Ok(None) };
+    mission.attempt.as_deref().map(|token| mission.request(ctx, bot, token, budget)).transpose()
+}
+
+fn settle_legacy_spend(db: &rusqlite::Connection, mission: &Mission, bot: &Bot, today: &str) -> rusqlite::Result<()> {
+    let Some(last) = mission.last_spend_usd else { return Ok(()) };
+    let current = super::goals::current_session_spend_usd(db, bot).unwrap_or(last);
+    let delta = if current >= last { current - last } else { current };
+    db.execute(
+        "UPDATE bot_missions SET last_spend_usd=NULL,
+         spent_today_usd=CASE WHEN spend_day=?2 THEN spent_today_usd+?3 ELSE 0 END,spend_day=?2 WHERE id=?1",
+        params![mission.id, today, delta],
+    )?;
+    Ok(())
+}
+
+/// Called in the same transaction that replaces the provider's cumulative usage snapshot.
+pub(crate) fn record_spend(db: &rusqlite::Connection, launch: &str, session: &str, current: f64, now: i64) -> rusqlite::Result<()> {
+    let super::Who::Bot(bot) = super::of_launch(db, launch)? else { return Ok(()) };
+    let Some(mission) = live(db, &bot.id)? else { return Ok(()) };
+    let today = day(now);
+    settle_legacy_spend(db, &mission, &bot, &today)?;
+    let previous: Option<f64> = db.query_row(
+        "SELECT coalesce(json_extract(session_usage,'$.opencode_cost_usd'),json_extract(session_usage,'$.cost_usd'))
+         FROM journal WHERE usage_thread=?1 AND session_usage IS NOT NULL AND agent=(SELECT agent FROM journal WHERE launch_key=?2)
+         ORDER BY id DESC LIMIT 1", params![session, launch], |row| row.get(0),
+    ).optional()?.flatten();
+    let delta = match previous {
+        Some(last) if current >= last => current - last,
+        _ => current,
+    };
+    db.execute(
+        "UPDATE bot_missions SET spent_today_usd=(CASE WHEN spend_day=?2 THEN spent_today_usd ELSE 0 END)+?3,
+                spend_day=?2,last_spend_usd=NULL WHERE id=?1", params![mission.id, today, delta],
+    )?;
+    Ok(())
+}
+
 fn checked(objective: &str, options: &Options) -> Result<String, String> {
     let objective = objective.trim();
     if objective.is_empty() || objective.chars().count() > OBJECTIVE_CHARS || objective.chars().any(|c| c.is_control() && c != '\n') {
@@ -668,10 +703,15 @@ pub(crate) fn set(
         Err(why) => return Ok(Err(why)),
     };
     let name = notes::line(&bot.name);
+    if !matches!(author, Author::Person) && !bot.takes_initiative
+        || matches!(author, Author::Chief(chief, _) if !chief.takes_initiative)
+    {
+        return Ok(Err("Takes initiative is off. Only the person can set this mission.".into()));
+    }
     let (by, reason) = match &author {
         Author::Person => (None, ""),
         Author::Bot(reason) => (Some(name.clone()), reason.trim()),
-        Author::Chief(chief, reason) => (Some(format!("{} (chief of staff)", notes::line(chief))), reason.trim()),
+        Author::Chief(chief, reason) => (Some(format!("{} (chief of staff)", notes::line(&chief.name))), reason.trim()),
     };
     if by.is_some() && clean(reason, TEXT_CHARS).is_none() {
         return Ok(Err("Say why in `reason`: the person reads it.".into()));
@@ -758,11 +798,29 @@ pub(crate) fn set(
     Ok(Ok(one(ctx.db, id)?.expect("the mission exists")))
 }
 
+/// The app registers the new bot before delivering its main bot's creation decision.
+pub(super) fn plant(ctx: &Ctx<'_>, bot: &Bot, chief_id: &str, objective: &str, reason: &str) -> rusqlite::Result<Result<Mission, String>> {
+    let Some(chief) = super::main_bot(ctx.db)?.filter(|c| c.id == chief_id && c.id != bot.id) else {
+        return Ok(Err("The creator must be this workspace's main bot.".into()));
+    };
+    // A retry or a racing person edit keeps the mission, even if it has since been stopped.
+    if let Some(existing) = latest(ctx.db, &bot.id, ctx.now)? { return Ok(Ok(existing)); }
+    set(ctx, bot, objective, &Options::default(), Author::Chief(&chief, reason))
+}
+
 fn drop_pending(ctx: &Ctx<'_>, mission: i64) -> rusqlite::Result<()> {
     ctx.db.execute(
         "UPDATE bot_outbox SET state='dropped',outcome='stopped' WHERE mission=?1 AND state='pending'",
         [mission],
     )?;
+    Ok(())
+}
+
+/// A queued cycle cannot fire or retry across the person's initiative switch. A typed cycle may finish.
+pub(super) fn hold_untyped(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<()> {
+    db.execute("UPDATE bot_missions SET attempt=NULL,outbox=NULL,tries=0,reporting=0 WHERE bot=?1 AND outbox IN
+        (SELECT id FROM bot_outbox WHERE bot=?1 AND state IN ('pending','failed','dropped'))", [bot])?;
+    db.execute("UPDATE bot_outbox SET state='dropped',outcome='stopped' WHERE bot=?1 AND mission IS NOT NULL AND state='pending'", [bot])?;
     Ok(())
 }
 
@@ -783,9 +841,18 @@ pub(crate) fn resume(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Missio
     let Some(mut mission) = live(ctx.db, bot)?.filter(|mission| mission.state == "paused") else {
         return Ok(None);
     };
+    mission.missed = 0;
+    if mission.spend_day.as_deref() != Some(&day(ctx.now)) {
+        mission.spend_day = Some(day(ctx.now));
+        mission.spent_today_usd = 0.0;
+    }
+    if mission.daily_budget_usd.is_some_and(|budget| mission.spent_today_usd >= budget) {
+        mission.pause = Some("budget".into());
+        save(ctx, &mission)?;
+        return one(ctx.db, mission.id);
+    }
     mission.state = "active".into();
     mission.pause = None;
-    mission.missed = 0;
     mission.next_ms = ctx.now;
     save(ctx, &mission)?;
     one(ctx.db, mission.id)
@@ -820,11 +887,25 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Mission>
 /// Types the cycle of every mission that is due. A bot with something else waiting to be typed gets that
 /// first. Returns how many cycles were put into the outbox.
 pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+    let today = day(ctx.now);
+    let legacy: Vec<Mission> = ctx.db.prepare_cached(&format!(
+        "SELECT {MISSION} FROM bot_missions WHERE state!='stopped' AND last_spend_usd IS NOT NULL"
+    ))?.query_map([], read_mission)?.collect::<Result<_, _>>()?;
+    for mission in legacy {
+        if let Some(bot) = super::one(ctx.db, &mission.bot)? {
+            settle_legacy_spend(ctx.db, &mission, &bot, &today)?;
+        }
+    }
+    ctx.db.execute(
+        "UPDATE bot_missions SET spend_day=?1,spent_today_usd=0 WHERE state!='stopped' AND spend_day IS NOT ?1",
+        [&today],
+    )?;
     let due: Vec<Mission> = ctx
         .db
         .prepare_cached(&format!(
             "SELECT {MISSION} FROM bot_missions
-             WHERE attempt IS NULL AND ((state='active' AND next_ms<=?1) OR (state='paused' AND pause='budget'))
+             WHERE attempt IS NULL AND NOT EXISTS(SELECT 1 FROM bots WHERE id=bot_missions.bot AND NOT takes_initiative AND removed_ms IS NULL)
+             AND ((state='active' AND next_ms<=?1) OR (state='paused' AND pause='budget' AND spent_today_usd < daily_budget_usd))
              ORDER BY next_ms LIMIT 64"
         ))?
         .query_map([ctx.now], read_mission)?
@@ -840,9 +921,6 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         };
         if mission.state == "paused" {
             // Paused for the day's budget: a new day starts with a new one.
-            if mission.spend_day.as_deref() == Some(day(ctx.now).as_str()) {
-                continue;
-            }
             mission.state = "active".into();
             mission.pause = None;
             mission.next_ms = mission.next_ms.min(ctx.now);
@@ -855,7 +933,6 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         if waiting {
             continue;
         }
-        mission.account(ctx, &bot);
         if let Some(budget) = mission.daily_budget_usd
             && mission.spent_today_usd >= budget
         {
@@ -873,7 +950,7 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         let attempt = token();
         mission.cycle += 1;
         mission.reporting = ctx.now >= mission.report_due_ms;
-        let text = mission.request(ctx, &bot, &attempt)?;
+        let text = mission.request(ctx, &bot, &attempt, REQUEST_BYTES)?;
         let outbox = post(
             ctx,
             Post { bot: &mission.bot, text: &text, cause: "note", mission: Some(mission.id), ..Post::default() },
@@ -901,7 +978,7 @@ pub(crate) struct Settled {
 }
 
 /// The bot's agent answered the cycle typed from outbox row `outbox`.
-pub(crate) fn settle(ctx: &Ctx<'_>, bot: &Bot, id: i64, outbox: i64, reply: &str) -> rusqlite::Result<Option<Settled>> {
+pub(crate) fn settle(ctx: &Ctx<'_>, bot: &Bot, id: i64, outbox: i64, reply: &str, person_turn: bool) -> rusqlite::Result<Option<Settled>> {
     let Some(mut mission) = one(ctx.db, id)? else {
         return Ok(None);
     };
@@ -926,7 +1003,10 @@ pub(crate) fn settle(ctx: &Ctx<'_>, bot: &Bot, id: i64, outbox: i64, reply: &str
         return Ok(Some(Settled { text, after: None, unread: weekly, notify: loud }));
     };
     let Some((report, text)) = read.filter(|(report, _)| expected.eq_ignore_ascii_case(report.cycle.trim())) else {
-        if mission.attempt.is_some() {
+        if person_turn && mission.attempt.is_some() {
+            mission.late_attempt = mission.attempt.take();
+            mission.next_ms = ctx.now + mission.interval_seconds * 1_000;
+        } else if mission.attempt.is_some() {
             mission.miss(ctx, "The reply did not say how the cycle went (no report line).")?;
         }
         mission.outbox = None;
@@ -1004,7 +1084,7 @@ pub(crate) fn set_by_bot(
         }
     };
     let set = match &other {
-        Some(other) => set(ctx, other, objective, &Options::default(), Author::Chief(&bot.name, reason))?,
+        Some(other) => set(ctx, other, objective, &Options::default(), Author::Chief(bot, reason))?,
         None => set(ctx, bot, objective, &Options::default(), Author::Bot(reason))?,
     };
     Ok(set.map(|mission| {
@@ -1048,6 +1128,9 @@ pub(crate) fn overdue(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             continue;
         };
         match state.as_str() {
+            "failed" | "dropped" if super::one(ctx.db, &mission.bot)?.is_some_and(|bot| !bot.takes_initiative) => {
+                hold_untyped(ctx.db, &mission.bot)?;
+            }
             "failed" | "dropped" if mission.tries < 2 && mission.state == "active" => {
                 let outbox = post(
                     ctx,
@@ -1487,6 +1570,174 @@ mod tests {
         assert!(typed.contains("more: `mission_board` shows all)") && typed.contains("What you learned and decided"));
         let whole = board(&f.history.db().unwrap(), Some(&jarvis.id), usize::MAX).unwrap();
         assert_eq!(whole.lines().count(), 30);
+    }
+
+    #[test]
+    fn fresh_chief_session_fits_standing_notes_journal_board_and_cycle_token() {
+        let names = ["Chief", "A", "B", "C", "D", "E", "F", "G", "H"];
+        let f = Fixture::new(&names);
+        let chief = f.bot("Chief");
+        for name in names {
+            person(&f, name, &"界".repeat(1_000), Options::default());
+        }
+        f.at(NOON, |ctx| {
+            let mission = live(ctx.db, &chief.id)?.unwrap();
+            for _ in 0..20 { log(ctx, &mission, "note", &"📚".repeat(180))?; }
+            let note = notes::standing(&chief, &super::super::all(ctx.db)?, ctx.cmd, true,
+                crate::bot_agent_settings::Autonomy::Balanced, &[], &standing(ctx.db, &chief)?);
+            assert!(note.contains("Your standing mission") && note.contains("chief of staff"));
+            let prefix = notes::instructed(&"x".repeat(1000), &format!("{note}\n\n"));
+            let token = token();
+            let full = mission.request(ctx, &chief, &token, REQUEST_BYTES)?;
+            assert!(prefix.len() + full.len() >= crate::core::MAX_TASK_BYTES);
+            let request = mission.request(ctx, &chief, &token, REQUEST_BYTES - prefix.len())?;
+            assert!(request.contains(&token) && request.contains("What you learned") && request.contains("Mission board"));
+            let combined = prefix + &request;
+            assert!(combined.len() < crate::core::MAX_TASK_BYTES && crate::core::validate_task(&combined).is_ok());
+            let short = mission.request(ctx, &chief, &token, MIN_REQUEST_BYTES)?;
+            assert!(short.len() <= MIN_REQUEST_BYTES && short.contains(&token) && short.contains("mission_status"));
+            Ok(())
+        });
+    }
+
+    fn usage(f: &Fixture, launch: &str, session: &str, cost: f64, at: i64) {
+        crate::opencode_agent::save_usage(&mut f.history.db().unwrap(), launch, session, cost, 10, at).unwrap();
+    }
+
+    #[test]
+    fn restarted_sessions_charge_their_entire_first_reading() {
+        let f = Fixture::new(&["Growth"]);
+        let launch = &f.sessions[0].1;
+        usage(&f, launch, "first", 2.0, NOON - MINUTE);
+        person(&f, "Growth", "Check sources", Options::default());
+        usage(&f, launch, "first", 3.0, NOON);
+        let restarted = testing::session(&f.history, "Growth", "t8");
+        usage(&f, &restarted, "second", 4.0, NOON + MINUTE);
+        usage(&f, &restarted, "second", 4.0, NOON + MINUTE);
+        assert_eq!(f.mission("Growth").spent_today_usd, 5.0);
+    }
+
+    #[test]
+    fn existing_schema_94_budget_checkpoints_are_adopted_once() {
+        let f = Fixture::new(&["Growth"]);
+        let launch = &f.sessions[0].1;
+        usage(&f, launch, "one", 4.0, NOON);
+        let mission = person(&f, "Growth", "Check sources", Options::default());
+        f.history.db().unwrap().execute("UPDATE bot_missions SET spend_day=?1,spent_today_usd=1,last_spend_usd=2 WHERE id=?2",
+            params![day(NOON), mission.id]).unwrap();
+        usage(&f, launch, "one", 4.5, NOON);
+        f.at(NOON, advance);
+        assert_eq!(f.mission("Growth").spent_today_usd, 3.5);
+    }
+
+    #[test]
+    fn utc_rollover_counts_reports_while_paused_on_the_day_received() {
+        let f = Fixture::new(&["Growth"]);
+        let launch = &f.sessions[0].1;
+        person(&f, "Growth", "Check sources", Options { daily_budget_usd: Some(5.0), ..Options::default() });
+        let midnight = (NOON / BOT_CHANGE_MS + 1) * BOT_CHANGE_MS;
+        usage(&f, launch, "one", 5.0, midnight - 2 * MINUTE);
+        assert_eq!(f.at(midnight - 2 * MINUTE, advance), 0);
+        usage(&f, launch, "one", 9.0, midnight - MINUTE);
+        assert_eq!(f.mission("Growth").spent_today_usd, 9.0);
+        usage(&f, launch, "one", 9.5, midnight);
+        assert_eq!(f.at(midnight, advance), 1);
+        assert_eq!(f.mission("Growth").spent_today_usd, 0.5);
+    }
+
+    #[test]
+    fn resume_preserves_the_daily_cap_until_raised_or_a_new_day() {
+        let f = Fixture::new(&["Growth"]);
+        let bot = f.bot("Growth");
+        person(&f, "Growth", "Check sources", Options { daily_budget_usd: Some(2.0), ..Options::default() });
+        usage(&f, &f.sessions[0].1, "one", 2.0, NOON);
+        assert_eq!(f.at(NOON, advance), 0);
+        let notices = lines(&f.history, "Growth", "notice").len();
+        f.history.db().unwrap().execute("UPDATE bot_missions SET pause='silent',missed=?1 WHERE bot=?2",
+            params![MISSED_PAUSE, bot.id]).unwrap();
+        let held = f.at(NOON, |ctx| resume(ctx, &bot.id)).unwrap();
+        assert_eq!(held.missed, 0);
+        assert_eq!(held.pause.as_deref(), Some("budget"));
+        assert_eq!(f.at(NOON, advance), 0);
+        assert_eq!(lines(&f.history, "Growth", "notice").len(), notices);
+        let active = person(&f, "Growth", "Check sources", Options { daily_budget_usd: Some(3.0), ..Options::default() });
+        assert_eq!(active.state, "active");
+        assert_eq!(f.at(NOON, advance), 1);
+    }
+
+    #[test]
+    fn planting_a_chief_mission_records_the_reason_and_alerts_the_person_once() {
+        let f = Fixture::new(&["Chief", "Growth"]);
+        let chief = f.bot("Chief");
+        let target = f.bot("Growth");
+        f.at(NOON, |ctx| plant(ctx, &target, &chief.id, "Find sources", " ")).unwrap_err();
+        for _ in 0..2 {
+            f.at(NOON, |ctx| plant(ctx, &target, &chief.id, "Find sources", "Claims need evidence")).unwrap();
+        }
+        let mission_id = f.mission("Growth").id;
+        let log = journal(&f.history.db().unwrap(), mission_id, 10).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].kind, "changed");
+        assert!(log[0].text.contains("Chief (chief of staff)") && log[0].text.contains("Claims need evidence"));
+        let notices = lines(&f.history, "Growth", "notice");
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].2 && notices[0].1.contains("Chief (chief of staff)") && notices[0].1.contains("Claims need evidence"));
+    }
+
+    #[test]
+    fn initiative_controls_bot_missions_and_holds_cycles_across_switch_changes() {
+        let f = Fixture::new(&["Chief", "Growth"]);
+        let toggle = |name, on| {
+            let wanted = crate::bots::Registration { id: testing::id_of(name), takes_initiative: Some(on), ..Default::default() };
+            f.at(NOON, |ctx| crate::bots::register(ctx.db, &wanted, ctx.now)).unwrap().0
+        };
+        let chief = toggle("Chief", false);
+        let growth = toggle("Growth", false);
+        assert!(f.at(NOON, |ctx| set_by_bot(ctx, &growth, "Check claims", "Verify", None)).is_err());
+        person(&f, "Growth", "Check claims", Options::default());
+        assert_eq!(f.at(NOON, advance), 0);
+        toggle("Growth", true);
+        assert!(f.at(NOON, |ctx| set_by_bot(ctx, &chief, "Find sources", "Verify", Some("Growth"))).is_err());
+        let chief = toggle("Chief", true);
+        f.at(NOON, |ctx| set_by_bot(ctx, &chief, "Find sources", "Verify", Some("Growth"))).unwrap();
+        assert_eq!(f.at(NOON, advance), 1);
+        toggle("Growth", false);
+        assert!(pending(&f.history).is_empty());
+        assert_eq!(f.at(NOON, overdue), 0);
+        assert_eq!(f.mission("Growth").missed, 0);
+        assert!(f.at(NOON, |ctx| set_by_bot(ctx, &chief, "Publish", "Ready", Some("Growth"))).is_err());
+        toggle("Growth", true);
+        assert_eq!(f.at(NOON, advance), 1);
+    }
+
+    #[test]
+    fn mixed_person_and_cycle_turns_are_unread_and_never_a_false_miss() {
+        for person_last in [false, true] {
+            for reports in [false, true] {
+                let f = Fixture::new(&["Growth"]);
+                person(&f, "Growth", "Check claims", Options::default());
+                assert_eq!(f.at(NOON, advance), 1);
+                let steer = || {
+                    let (id, _) = f.history.start_task("core", &f.sessions[0].2, "What did you find?", None, false, &[]).unwrap();
+                    f.history.finish(id, crate::history::State::Sent, None, None).unwrap();
+                };
+                if !person_last { steer(); }
+                let (_, token) = f.typed("Growth", NOON);
+                if person_last { steer(); }
+                let mut answer = "I found a source.".to_owned();
+                if reports { answer.push_str(&format!(r#"
+{{"cycle":"{token}","outcome":"progress","did":"Verified the source"}}"#)); }
+                f.replies("Growth", NOON + MINUTE, &answer);
+                let entries = rules::entries(&f.history.db().unwrap(), &rules::Lines { kind: Some("said"), after: Some(0), limit: 10, ..Default::default() }).unwrap();
+                assert_eq!(entries.len(), 1);
+                assert!(entries[0].unread && entries[0].notify && entries[0].code.is_none());
+                assert_eq!(entries[0].text, "I found a source.");
+                assert_eq!(f.at(NOON + 2 * HOUR, overdue), 0);
+                let mission = f.mission("Growth");
+                assert_eq!((mission.missed, mission.running), (0, false));
+                assert_eq!(mission.detail == "Verified the source", reports);
+            }
+        }
     }
 
     fn set_(ctx: &Ctx<'_>, bot: &Bot, objective: &str, options: Options) -> rusqlite::Result<Mission> {

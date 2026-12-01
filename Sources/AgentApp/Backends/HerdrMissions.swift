@@ -73,6 +73,13 @@ extension HerdrClient {
         return answer.mission
     }
 
+    func plantChiefMission(_ objective: String, chief: UUID, reason: String, for bot: UUID) async throws -> ServerMission? {
+        let answer: MissionAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())/mission/plant", [
+            "objective": objective, "chief": chief.uuidString.lowercased(), "reason": reason
+        ])
+        return answer.mission
+    }
+
     func changeMission(_ action: MissionAction, for bot: UUID) async throws -> ServerMission? {
         let answer: MissionAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())/mission/\(action.rawValue)", [:])
         return answer.mission
@@ -112,7 +119,7 @@ enum MissionCopy {
     static func status(_ mission: HerdrClient.ServerMission, now: Date) -> String {
         switch (mission.state, mission.pause) {
         case ("stopped", _): return "Stopped"
-        case ("paused", "budget"): return "Paused until tomorrow: today’s budget is used"
+        case ("paused", "budget"): return "Paused until tomorrow (UTC). Raise the daily budget to resume today."
         case ("paused", "silent"): return "Paused: its agent gave no results"
         case ("paused", _): return "Paused"
         default:

@@ -1218,9 +1218,11 @@ pub(crate) fn valid_name(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
+pub(crate) const MAX_TASK_BYTES: usize = 16_384;
+
 pub fn validate_task(value: &str) -> Result<(), Failure> {
     if value.trim().is_empty()
-        || value.len() > 16_384
+        || value.len() > MAX_TASK_BYTES
         || value
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))

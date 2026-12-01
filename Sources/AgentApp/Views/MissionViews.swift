@@ -21,7 +21,7 @@ struct MissionStatusView: View {
                     }
                 }.accessibilityElement(children: .combine)
                 Spacer(minLength: 8)
-                if mission.isPaused {
+                if mission.isPaused && mission.pause != "budget" {
                     Button("Resume") {
                         busy = true
                         Task { _ = await store.changeMission(.resume, in: bot); busy = false }
@@ -134,7 +134,7 @@ struct MissionSheet: View {
                 if let mission {
                     Button("Stop mission", role: .destructive) { confirmsStop = true }.disabled(busy)
                     if mission.isPaused {
-                        Button("Resume") { act(.resume) }.disabled(busy)
+                        if mission.pause != "budget" { Button("Resume") { act(.resume) }.disabled(busy) }
                     } else {
                         Button("Pause") { act(.pause) }.disabled(busy)
                         Button("Run a cycle now") { act(.run) }.disabled(busy || mission.running)
