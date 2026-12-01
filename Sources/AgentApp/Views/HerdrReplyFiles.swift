@@ -252,6 +252,10 @@ struct HerdrResultSheet: View {
             HStack {
                 Text(item.title).font(.headline)
                 Spacer()
+                if let file, PublishedFileOpening.canOpenExternally(filename: item.title) {
+                    Button("Open in Default App") { openExternally(file) }
+                        .help("Opens a copy of \(item.title) in the app macOS uses for this kind of file")
+                }
                 if let file { Button("Save a copy…") { save(file) } }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -271,6 +275,11 @@ struct HerdrResultSheet: View {
             try Task.checkCancellation()
             downloaded = try PublishedLocalFile(data: data, title: item.title)
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+
+    private func openExternally(_ file: URL) {
+        do { ExternalLink.open(try PublishedFileOpening.keptCopy(of: file, journalID: item.id)) }
+        catch { self.error = error.localizedDescription }
     }
 
     private func save(_ file: URL) {

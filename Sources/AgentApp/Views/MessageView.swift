@@ -26,7 +26,16 @@ struct MessageView: View {
         accent == "Blue" ? AnyShapeStyle(AppColor.adaptive(Palette.userBubble)) : AnyShapeStyle(TintShapeStyle().opacity(0.16))
     }
 
-    var body: some View { row }
+    var body: some View {
+        row.task(id: message.id) {
+            // A reply read from the team history links the files its turn published by their paths on the bot's
+            // machine. Fetch those publications once, so the links open them and the images show.
+            guard case .bot(let botID)? = actionTarget, message.publishedResults?.files.isEmpty != false,
+                  HerdrJournalReceipt(message) != nil, !message.isStreaming,
+                  let bot = store.bots.first(where: { $0.id == botID }), !message.localFileLinks.isEmpty else { return }
+            await store.attachJournalPublications(to: message, in: bot)
+        }
+    }
 
     private var row: some View {
         HStack(alignment: .top, spacing: 0) {

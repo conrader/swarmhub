@@ -73,10 +73,9 @@ struct ProseBlock: View {
     var published: HerdrReplyResults?
     var localMedia = false
     @State private var selectedMedia: ReplyMediaLink?
-    private func publishedFile(_ link: ReplyMediaLink) -> HerdrPublishedResult? {
-        let matches = published?.items.filter { $0.kind == .file && $0.title == link.url.lastPathComponent }
-        return matches?.count == 1 ? matches?.first : nil
-    }
+    /// A linked path on a remote bot's machine that this reply did not publish: nothing on this Mac can open it.
+    @State private var serverOnlyFile: String?
+    private func publishedFile(_ link: ReplyMediaLink) -> HerdrPublishedResult? { published?.publication(forLink: link.url) }
     private var blocks: [TranscriptText.Prose] {
         if let rendered { return rendered }
         var projection = TranscriptText()
@@ -89,8 +88,18 @@ struct ProseBlock: View {
         VStack(alignment: .leading, spacing: 9) {
             MarkdownBlockContent(blocks: prose)
                 .previewReplyLinks { url in
+                    guard replyID != nil else { return false }
+                    // A path the reply published opens that publication, whatever its type, not a path on this Mac.
+                    if let local = ReplyMediaLink.localFileURL(url), published?.publication(forLink: local) != nil {
+                        selectedMedia = media.first { $0.url == local } ?? ReplyMediaLink(url: local, title: local.lastPathComponent)
+                        return true
+                    }
                     if let file = ReplyMediaLink.fileURL(url), let link = media.first(where: { $0.url == file }) {
                         selectedMedia = link
+                        return true
+                    }
+                    if !localMedia, let local = ReplyMediaLink.localFileURL(url) {
+                        serverOnlyFile = local.lastPathComponent
                         return true
                     }
                     return false
@@ -116,6 +125,11 @@ struct ProseBlock: View {
                     }
                 }
             }
+        }
+        .alert("\(serverOnlyFile ?? "This file") is on the bot’s machine", isPresented: Binding { serverOnlyFile != nil } set: { if !$0 { serverOnlyFile = nil } }) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("This reply did not publish it to SwarmHub, so this Mac cannot open it. Ask the bot to publish the file.")
         }
         .sheet(item: $selectedMedia) { link in
             if let replyID, let published, let item = publishedFile(link) {
