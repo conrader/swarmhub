@@ -142,11 +142,19 @@ extension HerdrClient {
         }
 
         /// Keep the latest answer visible across its terminal closing and while other helpers work.
-        var inChat: [Helper] {
+        var inChat: [Helper] { inChat(at: Date()) }
+
+        /// How long a finished helper's answer stays on the chat's card after it answered.
+        static let finishedAnswerShownFor: TimeInterval = 30 * 60
+
+        /// Live helpers, plus the latest answer of one that has closed while it is recent. An old answer
+        /// already reached the bot; keeping it would show a coding agent that is long gone.
+        func inChat(at now: Date) -> [Helper] {
             let candidates = helpers + [lastResult].compactMap { $0 }
             let latest = candidates.filter { $0.resultPreview != nil }.max { ($0.reply?.id ?? 0) < ($1.reply?.id ?? 0) }
             let live = helpers.filter(\.isLive)
             guard let latest, !live.contains(where: { $0.id == latest.id }) else { return live }
+            if let at = latest.reply?.atMs, now.timeIntervalSince1970 * 1000 - Double(at) > Self.finishedAnswerShownFor * 1000 { return live }
             return live + [latest]
         }
     }
