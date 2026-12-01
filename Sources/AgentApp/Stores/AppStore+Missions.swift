@@ -54,27 +54,40 @@ extension AppStore {
 
     // MARK: A new bot's mission
 
-    var pendingMissions: [String: String] {
-        defaults.dictionary(forKey: Self.pendingMissionsKey) as? [String: String] ?? [:]
+    struct PendingMission: Codable {
+        let objective: String
+        var chief: UUID?
+        var reason: String?
+    }
+
+    var pendingMissions: [String: PendingMission] {
+        get {
+            if let data = defaults.data(forKey: Self.pendingMissionsKey),
+               let pending = try? PropertyListDecoder().decode([String: PendingMission].self, from: data) {
+                return pending
+            }
+            let legacy = defaults.dictionary(forKey: Self.pendingMissionsKey) as? [String: String] ?? [:]
+            return legacy.mapValues { PendingMission(objective: $0) }
+        }
+        set {
+            if newValue.isEmpty { defaults.removeObject(forKey: Self.pendingMissionsKey) }
+            else if let data = try? PropertyListEncoder().encode(newValue) { defaults.set(data, forKey: Self.pendingMissionsKey) }
+        }
     }
 
     /// A new bot starts with its mission. It is set on the server once the bot is registered there.
-    func plantMission(_ text: String?, for bot: Bot) {
+    func plantMission(_ text: String?, for bot: Bot, chief: UUID? = nil, reason: String? = nil) {
         let mission = String((text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(MissionCopy.objectiveLimit))
         guard !mission.isEmpty, bot.backend == .herdr else { return }
-        var pending = pendingMissions
-        pending[bot.id.uuidString.lowercased()] = mission
-        defaults.set(pending, forKey: Self.pendingMissionsKey)
+        pendingMissions[bot.id.uuidString.lowercased()] = PendingMission(objective: mission, chief: chief, reason: reason)
     }
 
     private func dropPendingMission(_ id: String) {
-        var pending = pendingMissions
-        pending[id] = nil
-        if pending.isEmpty { defaults.removeObject(forKey: Self.pendingMissionsKey) } else { defaults.set(pending, forKey: Self.pendingMissionsKey) }
+        pendingMissions[id] = nil
     }
 
     func deliverPendingMissions(on server: HerdrServer) {
-        for (id, text) in pendingMissions where !missionDeliveries.contains(id) {
+        for (id, pending) in pendingMissions where !missionDeliveries.contains(id) {
             guard let uuid = UUID(uuidString: id), let bot = bots.first(where: { $0.id == uuid }) else {
                 // The bot is gone, and so is the mission it would have had.
                 dropPendingMission(id)
@@ -88,8 +101,10 @@ extension AppStore {
                     _ = try await ensureTeam(server)
                     let client = try herdrClient(for: server)
                     // A bot that got a mission meanwhile keeps it.
-                    if try await client.mission(for: uuid).mission?.isLive != true,
-                       let set = try await client.setMission(text, intervalSeconds: nil, dailyBudgetUSD: nil, for: uuid) {
+                    if let chief = pending.chief {
+                        herdrMissions[uuid] = try await client.plantChiefMission(pending.objective, chief: chief, reason: pending.reason ?? "Created this bot to own this work.", for: uuid)
+                    } else if try await client.mission(for: uuid).mission?.isLive != true,
+                       let set = try await client.setMission(pending.objective, intervalSeconds: nil, dailyBudgetUSD: nil, for: uuid) {
                         herdrMissions[uuid] = set
                     }
                     dropPendingMission(id)

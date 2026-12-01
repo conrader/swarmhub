@@ -413,6 +413,7 @@ fn sync_direct_followups(db: &rusqlite::Connection) -> rusqlite::Result<()> {
 }
 
 struct Waiting {
+    mission: Option<i64>,
     completion: bool,
     helper_followup: bool,
     recoverable: bool,
@@ -437,7 +438,7 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     let waiting: Vec<Waiting> = db
         .prepare_cached(
             "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome'),
-                    EXISTS(SELECT 1 FROM helper_followups f WHERE f.outbox=o.id)
+                    EXISTS(SELECT 1 FROM helper_followups f WHERE f.outbox=o.id),o.mission
              FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
              WHERE (d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
                 OR (d.state!='acknowledged' AND d.retry_ms<=?1)
@@ -452,6 +453,7 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     completion: row.get(3)?,
                     recoverable: row.get(4)?,
                     helper_followup: row.get(5)?,
+                    mission: row.get(6)?,
                 })
             })?
             .collect()
@@ -802,6 +804,10 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         Ok(Ok(None)) => return Outcome::Failed("the bot was removed.".into()),
         _ => return Outcome::Later,
     };
+    if item.mission.is_some() && !bot.takes_initiative {
+        let _ = super::write(&w.history, |ctx| super::missions::hold_untyped(ctx.db, &bot.id));
+        return Outcome::Later;
+    }
     let (Ok(hello), Ok(mut agents)) = (w.core.identify().await, w.core.agents().await) else {
         return Outcome::Later;
     };
@@ -835,7 +841,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let auto = w.history.db().ok()
         .and_then(|db| crate::bot_agent_settings::for_bot(&db, &bot.id).ok())
         .map_or(crate::bot_agent_settings::Autonomy::Careful, |settings| settings.effective_autonomy());
-    let mut text = if unread {
+    let mut prefix = if unread {
         let others = w
             .history
             .db()
@@ -852,7 +858,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             })
             .unwrap_or_default();
         format!(
-            "{}\n\n{}",
+            "{}\n\n",
             notes::standing(
                 &bot,
                 &others,
@@ -862,7 +868,6 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
                 &connected_ais,
                 &w.history.db().ok().and_then(|db| super::missions::standing(&db, &bot).ok()).unwrap_or_default(),
             ),
-            item.text
         )
     // A session from before the standing operational approvals reads them once. A bot that does not ask at
     // all is not given a list of when to ask.
@@ -875,14 +880,35 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             |row| row.get::<_, bool>(0),
         ).unwrap_or(false)
     }) {
-        format!("{}\n\n{}", crate::command_reviewer::OPERATIONAL_APPROVAL.trim(), item.text)
+        format!("{}\n\n", crate::command_reviewer::OPERATIONAL_APPROVAL.trim())
     } else {
-        item.text.clone()
+        String::new()
     };
     // An agent the app started ahead of its first message has read nothing yet: the app sends a bot's
     // instructions with the person's first message. When the workspace is first to write, it sends them.
-    if !bot.instructions.is_empty() && uninstructed(&w.history, &key) {
-        text = notes::instructed(&bot.instructions, &text);
+    let needs_instructions = !bot.instructions.is_empty() && uninstructed(&w.history, &key);
+    if needs_instructions {
+        prefix = notes::instructed(&bot.instructions, &prefix);
+    }
+    let mut text = prefix;
+    if let Some(id) = item.mission
+        && text.len() + item.text.len() > super::missions::REQUEST_BYTES
+    {
+        if text.len() + super::missions::MIN_REQUEST_BYTES > super::missions::REQUEST_BYTES {
+            // A large roster or executable path can crowd out even a short cycle. Keep the person's
+            // instructions and the complete operational rules; the MCP tools provide the team context.
+            let messaging = if bot.may_message { "Use MCP to contact teammates." } else { "The person turned off messages to other bots." };
+            text = format!("{} \"{}\"]\n{}{}{messaging} Use MCP to read the mission context.\n\n",
+                notes::STANDING_LEAD, notes::line(&bot.name), notes::asking(auto), notes::approvals(auto));
+            if needs_instructions { text = notes::instructed(&bot.instructions, &text); }
+        }
+        let budget = super::missions::REQUEST_BYTES - text.len();
+        match super::write(&w.history, |ctx| super::missions::resize_request(ctx, &bot, id, item.id, budget)) {
+            Ok(Some(request)) => text.push_str(&request),
+            _ => return Outcome::Later,
+        }
+    } else {
+        text.push_str(&item.text);
     }
     if crate::core::validate_task(&text).is_err() {
         return Outcome::Failed("it does not fit into one task.".into());

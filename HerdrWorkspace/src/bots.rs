@@ -534,6 +534,7 @@ pub(crate) fn register(
             at
         ],
     )?;
+    if !bot.takes_initiative { missions::hold_untyped(db, &bot.id)?; }
     let change = Change {
         messaging_off: before.as_ref().is_some_and(|b| b.may_message) && !bot.may_message,
     };

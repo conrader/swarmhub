@@ -21,6 +21,7 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
     var documentReadOnly: Bool?
     var sessionCapCents: Int?
     /// The lasting direction the new bot works on in cycles (`bots/missions.rs`); nil creates it without one.
+    var missionReason: String?
     var mission: String?
     /// The main bot wrote `"decision":"decided"`: it created the bot on its own decision. False asks the person.
     var decided = false
@@ -86,6 +87,7 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
         let avatar = object["avatar"] as? [String: Any]
         shape = word(avatar?["shape"])?.lowercased(); colour = word(avatar?["colour"] ?? avatar?["color"])?.lowercased()
         runtime = word(object["runtime"]); model = word(object["model"], limit: 160)
+        missionReason = word(object["mission_reason"], limit: 800)
         mission = word(object["mission"], limit: MissionCopy.objectiveLimit)
         if object["review_reason"] != nil {
             let reason = (object["review_reason"] as? String)?.split(whereSeparator: \.isWhitespace).joined(separator: " ") ?? ""
@@ -136,7 +138,7 @@ struct HerdrBotRequest: Codable, Equatable, Sendable {
         ```
 
         \(decision) For payments, credentials, access grants or production changes, always add "review_reason" explaining the sensitive responsibility, even when the person requested the role. A flagged bot is only proposed until the person chooses Create. Omit this field for routine roles. \
-        Limit the name to \(nameLimit) characters. Address the standing instructions to the new bot. Always add "mission": the lasting direction the bot works on around the clock. Optional avatar shapes: \(shapes.joined(separator: ", ")). Colours: \(colours.joined(separator: ", ")). \
+        Limit the name to \(nameLimit) characters. Address the standing instructions to the new bot. Always add "mission": the lasting direction the bot works on around the clock. For a decided role, add "mission_reason" explaining why this direction is needed. Optional avatar shapes: \(shapes.joined(separator: ", ")). Colours: \(colours.joined(separator: ", ")). \
         For read-only document review, set "document_read_only":true and "runtime":"OpenCode". The workspace limits model tools to reading files. This can be combined with spend_cap_usd.
         Optional "runtime" names an agent program such as Claude, Codex or OpenCode; default is yours. Set "model" only for an explicitly requested model ID; otherwise use Recommended. For a capped OpenCode role include "spend_cap_usd" in USD. Put multiple proposals in one JSON array. The app hides the block. \
         Other bots cannot create bots and ask you instead. Such a request reaches you as a message that starts with \

@@ -24,6 +24,7 @@ const RECENT_MS: i64 = 3 * 86_400_000;
 const WAKE_GRACE_MS: i64 = 20 * 60_000;
 const MAX_STATUS: u64 = 256 * 1024;
 const MAX_TAIL: usize = 2_000;
+const MAX_FIELD_BYTES: usize = 512;
 const SINCE: &str = "codejob_wake_since";
 const SEEN: &str = "codejob_wake:";
 
@@ -116,11 +117,16 @@ fn tail(text: &str, max: usize) -> &str {
     cut.find('\n').filter(|i| *i < 200).map_or(cut, |i| &cut[i + 1..])
 }
 
+/// Status metadata occupies one bounded line per field, leaving room for the end of the log.
+fn field(raw: &str) -> String {
+    let line = clean(raw).split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.len() <= MAX_FIELD_BYTES { return line; }
+    format!("{}…", &line[..line.floor_char_boundary(MAX_FIELD_BYTES - '…'.len_utf8())])
+}
+
 fn message(file: &str, s: &Status) -> String {
-    let slug = s
-        .label
-        .clone()
-        .unwrap_or_else(|| file[17..file.len() - 5].to_owned());
+    let label = field(s.label.as_deref().unwrap_or_default());
+    let slug = if label.is_empty() { &file[17..file.len() - 5] } else { &label };
     let outcome = match s.exit_code {
         Some(0) => "succeeded (exit 0)".to_owned(),
         Some(code) => format!("failed (exit {code})"),
@@ -137,16 +143,16 @@ fn message(file: &str, s: &Status) -> String {
         _ => {}
     }
     if let Some(review) = s.review.as_deref().filter(|r| !matches!(*r, "none" | "")) {
-        text.push_str(&format!(" Review: {}.", clean(review)));
+        text.push_str(&format!(" Review: {}.", field(review)));
     }
     if let Some(workdir) = &s.workdir {
-        text.push_str(&format!("\nWorkdir: {}", clean(workdir)));
+        text.push_str(&format!("\nWorkdir: {}", field(workdir)));
     }
     if let Some(log) = &s.log {
-        text.push_str(&format!("\nLog: {}", clean(log)));
+        text.push_str(&format!("\nLog: {}", field(log)));
     }
     text.push_str(
-        "\nRead its result, carry on with what it was for, and tell Konrad what changed if it matters to him.",
+        "\nRead its result, carry on with what it was for, and tell the person about any changes that matter.",
     );
     if let Some(summary) = s.payload.as_ref().and_then(|p| p.summary_tail.as_deref()) {
         let summary = clean(summary);
@@ -361,6 +367,18 @@ mod tests {
         let posted = outbox(&history);
         assert_eq!(posted.len(), 3);
         assert!(posted[2].2.contains("reviewing succeeded"));
+    }
+
+    #[test]
+    fn wake_cleans_metadata_and_preserves_a_bounded_unicode_tail() {
+        let huge = "🦀".repeat(12_000);
+        let status = serde_json::from_value(json!({"label":"  CI\u{1b}\n check ", "review":huge, "workdir":huge,
+            "log":huge, "exit_code":0, "payload":{"summary_tail":format!("{huge}END")}})).unwrap();
+        let wake = message("20261201T024456Z-ci.json", &status);
+        assert!(wake.contains("CI check succeeded") && wake.contains("tell the person"));
+        assert!(!wake.contains("Konrad") && !wake.contains('\u{1b}'));
+        assert!(wake.ends_with("END") && wake.len() < 11_000);
+        assert!(crate::core::validate_task(&wake).is_ok());
     }
 
     #[test]

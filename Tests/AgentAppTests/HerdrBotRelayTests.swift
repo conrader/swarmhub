@@ -377,3 +377,16 @@ func vacatingASavedMainRoleLeavesItsServerWithoutAMain(deleteOwner: Bool) throws
     let restored = try JSONDecoder().decode(Bot.self, from: JSONEncoder().encode(legal))
     #expect(restored.documentReadOnly && restored.sessionCapCents == 200)
 }
+
+@Test @MainActor func autonomousCreationKeepsTheMissionAuthorAndReasonUntilRegistration() throws {
+    let (store, manager, _) = relayStore()
+    let legacy = UUID().uuidString.lowercased()
+    store.defaults.set([legacy: "Person's direction"], forKey: AppStore.pendingMissionsKey)
+    let reply = ChatMessage(role: .assistant, content: block(#"{"op":"create_bot","decision":"decided","name":"Research","mission":"Verify claims","mission_reason":"Decisions need primary sources"}"#))
+    let pending = try #require(store.herdrRequests(in: reply, of: manager).first)
+    let created = try #require(store.createHerdrBot(pending, manager: manager, byPerson: false))
+    let mission = try #require(store.pendingMissions[created.id.uuidString.lowercased()])
+    #expect(mission.chief == manager.id && mission.reason == "Decisions need primary sources")
+    #expect(mission.objective == "Verify claims")
+    #expect(store.pendingMissions[legacy]?.objective == "Person's direction" && store.pendingMissions[legacy]?.chief == nil)
+}

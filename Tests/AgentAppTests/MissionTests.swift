@@ -39,7 +39,7 @@ private let missionJSON = """
     #expect(MissionCopy.metric(mission.metrics![0]) == "GitHub stars: 15 stars (12 a week ago)")
     mission = try decodedMission(HerdrClient.ServerMission.self, missionJSON.replacingOccurrences(of: #""running":false"#, with: #""running":true"#))
     #expect(MissionCopy.status(mission, now: now) == "Working on cycle 12")
-    for (state, pause, text) in [("paused", "\"person\"", "Paused"), ("paused", "\"budget\"", "Paused until tomorrow: today’s budget is used"),
+    for (state, pause, text) in [("paused", "\"person\"", "Paused"), ("paused", "\"budget\"", "Paused until tomorrow (UTC). Raise the daily budget to resume today."),
                                  ("paused", "\"silent\"", "Paused: its agent gave no results"), ("stopped", "null", "Stopped")] {
         let json = missionJSON.replacingOccurrences(of: #""state":"active","pause":null"#, with: "\"state\":\"\(state)\",\"pause\":\(pause)")
         let changed = try decodedMission(HerdrClient.ServerMission.self, json)

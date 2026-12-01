@@ -1241,7 +1241,7 @@ pub(crate) fn on_reply(
     };
     // A cycle of a mission that was typed into this turn: its report line goes into the mission's journal.
     let cycle = match typed.iter().rev().find_map(|typed| typed.mission.map(|mission| (mission, typed.outbox))) {
-        Some((mission, outbox)) => missions::settle(ctx, bot, mission, outbox, text)?,
+        Some((mission, outbox)) => missions::settle(ctx, bot, mission, outbox, text, !only_ours)?,
         None => None,
     };
     // The person wrote to the bot and got its answer: a goal that waited for their decision goes on.
@@ -1409,6 +1409,12 @@ pub(crate) fn on_reply(
                AND created_ms>(SELECT coalesce(last_fired_ms,0) FROM bot_checkins WHERE id=?1)",
             [checkin],
         )?;
+    }
+    if !only_ours && typed.iter().any(|typed| typed.mission.is_some()) && !visible.is_empty() {
+        // The journal id lets the app match the person's reply even when the cycle was typed last.
+        let prose = cycle.as_ref().map_or(text, |cycle| cycle.text.as_str());
+        entry(ctx, &bot.id, "said", prose, About { journal: Some(reply), ..About::default() }, true, true)?;
+        return goal_news(ctx);
     }
     if !ours || quiet || visible.is_empty() && blocks::blocks(text).is_empty() {
         return goal_news(ctx);

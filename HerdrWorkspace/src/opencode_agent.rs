@@ -231,20 +231,28 @@ pub fn capture_usage() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("Invalid OpenCode session usage.".into());
     }
-    let report = crate::session_usage::SessionUsage {
-        context_tokens: None,
-        window_tokens: None,
-        total_tokens: snapshot.total_tokens,
-        opencode_cost_usd: Some(snapshot.cost),
-    };
-    let db = rusqlite::Connection::open_with_flags(
+    let mut db = rusqlite::Connection::open_with_flags(
         journal, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
     )?;
     db.busy_timeout(std::time::Duration::from_millis(600))?;
-    db.execute(
+    save_usage(&mut db, &launch, &snapshot.session, snapshot.cost, snapshot.total_tokens, history::now())?;
+    Ok(())
+}
+
+pub(crate) fn save_usage(db: &mut rusqlite::Connection, launch: &str, session: &str, cost: f64, tokens: i64, now: i64) -> rusqlite::Result<()> {
+    let report = crate::session_usage::SessionUsage {
+        context_tokens: None,
+        window_tokens: None,
+        total_tokens: tokens,
+        opencode_cost_usd: Some(cost),
+    };
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::bots::missions::record_spend(&tx, launch, session, cost, now)?;
+    tx.execute(
         "UPDATE journal SET usage_thread=?2, session_usage=?3 WHERE launch_key=?1",
-        rusqlite::params![launch, snapshot.session, serde_json::to_string(&report)?],
+        rusqlite::params![launch, session, serde_json::json!(report).to_string()],
     )?;
+    tx.commit()?;
     Ok(())
 }
 

@@ -408,7 +408,7 @@ At the pair limit, an authorized launch of either participant can file a summary
 | --- | --- |
 | `may_message` | The bot's messages to other bots are refused, and it is told to ask the person. Turning it off ends the exchanges the bot is part of, as a stop does. The note for its agent leaves the commands out. |
 | `takes_messages` | Other bots' messages to it are refused, and the sender is told. |
-| `takes_initiative` | Its planned check-ins do not fire and it can plan none. For the main bot: it is told nothing about problems. |
+| `takes_initiative` | Its scheduled check-ins and mission cycles wait, and it cannot plan check-ins or set missions autonomously. The person can still set its mission. For the main bot: it is told nothing about problems. |
 | `notifications` | No history line of the bot has `notify` set. `unread` is not affected. |
 
 **The blocks agents used to write.** Before this, the Mac app taught agents to end a reply with a fenced `swarmhub` block, and passed it on itself. For a registered bot the workspace does that:
@@ -445,7 +445,7 @@ A mission is a standing direction the workspace keeps a bot working on: "make th
 - **No progress does not pause it.** After two cycles without a new result the next one starts with a review of the approach. After five the person is told, and again every five; the mission goes on.
 - **Blocked does not stop it.** The question is put into the bot's history and the next cycle comes at its time.
 - **A missed cycle** (not delivered, no report line, or no reply within two hours) is counted and the next one comes at its time; a report that still arrives counts. Three in a row pause the mission (`pause: "silent"`) and the person is alerted.
-- **The daily budget** counts what the bot's agent spent that day (UTC), for agents that report a cost. When it is used the mission waits (`pause: "budget"`) and goes on by itself the next day.
+- **The daily budget** counts what the bot's agent spent that day (UTC), for agents that report a cost. When it is used the mission waits (`pause: "budget"`) and goes on by itself the next UTC day. Raising or removing the cap lets it resume sooner.
 - **The chief of staff** is the main bot. A blocked question, a stalled mission and a silent one are flagged to it first; the person is alerted only when there is no other main bot. Its own cycles carry a board with every other bot's mission, state, last result and open question (`mission_board`), and its weekly report is the one that alerts the person.
 - **Who sets it.** The person. The bot itself with `mission_set` (`objective`, `reason`), at most once a day; the main bot for another bot with `bot`. The person is alerted to every such change with the reason. A bot registered for the first time with `"mission": "…"` in `POST /api/bots` starts with it.
 - `POST /api/bots/{id}/mission/pause`, `/resume`, `/run` (a cycle now) and `/stop`. `GET /api/bots/{id}/mission?limit=100` answers `{"mission": …, "journal": […]}`, and `GET /api/bots/history` carries every bot's newest mission in `missions`.
