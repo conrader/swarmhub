@@ -162,6 +162,17 @@ Open SwarmHub on a device that can reach a secure workspace address. In the rost
 
 The app icon opens the same Rust workspace and uses the existing access token prompt. The bridge still listens only on loopback: its desktop `localhost` URL won't connect from a phone without separately configured, trusted access from that phone. The web app does not change the existing native Swift app. If the phone cannot reach the workspace server, the service worker can show a connection message. It does not cache conversations, files, API responses, tokens, or drafts, and installation does not add push notifications.
 
+### Remote native clients
+
+A native client on another device, such as [SwarmHub for iPhone](../Apps/iOS/README.md), can reach the API through a private network that forwards to the loopback listener. Put the workspace on your tailnet only, and list the address the client will use:
+
+```sh
+tailscale serve --bg --https=8444 http://127.0.0.1:8787
+SWARMHUB_REMOTE_HOSTS=yourserver.your-tailnet.ts.net:8444   # comma-separated host or host:port
+```
+
+A request on a listed address is let through only for `/api/` with the access token in `Authorization: Bearer` and no `Origin` header. A browser page can send neither, so this opens nothing to other sites, and the browser workspace stays on loopback. Without the setting nothing changes. Don't use Tailscale Funnel for this: it would put the API on the internet with only the token in front of it.
+
 ## Choose an agent and model
 
 **New agent** and **Start new session** list the templates installed in Herdr Core. Search by agent program, template, description, or configured provider or model. A template can set a fixed model or offer choices at launch. The agent program handles sign-in and provider access.

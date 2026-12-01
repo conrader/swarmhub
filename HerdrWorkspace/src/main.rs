@@ -499,6 +499,7 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
         .and_then(|value| value.strip_prefix("Bearer "))
         .is_some_and(|value| token_matches(value, &state.token));
     let forwarded = (authorized && ssh_forward(request.headers(), state.port))
+        || (authorized && remote_client(request.headers(), remote_hosts()))
         || (request.method() == axum::http::Method::GET
             && terminal::forwarded_resource(request.uri().path(), request.headers()));
     if !forwarded
@@ -563,6 +564,53 @@ fn same_origin(headers: &HeaderMap, port: u16) -> bool {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     local_host(headers, port)
         && host.is_some_and(|host| origin == Some(format!("http://{host}").as_str()))
+}
+
+/// Addresses a native client may use to reach this API through a private network that forwards to the
+/// loopback listener, such as `tailscale serve` (which keeps its own name in Host). From
+/// `SWARMHUB_REMOTE_HOSTS`: comma-separated `host` or `host:port`, compared without case.
+fn remote_hosts() -> &'static [String] {
+    static HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HOSTS.get_or_init(|| parse_remote_hosts(&std::env::var("SWARMHUB_REMOTE_HOSTS").unwrap_or_default()))
+}
+
+fn parse_remote_hosts(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| {
+            !host.is_empty()
+                && host.len() <= 253
+                && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        })
+        .collect()
+}
+
+/// A native client on a configured private address. It carries the access token and no Origin: a
+/// browser page on another site cannot send either, so this opens nothing to cross-site requests.
+/// Only the API is reachable this way; the browser UI stays on loopback.
+fn remote_client(headers: &HeaderMap, hosts: &[String]) -> bool {
+    !headers.contains_key(header::ORIGIN)
+        && headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|host| hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host)))
+}
+
+#[cfg(test)]
+#[test]
+fn a_remote_client_needs_a_configured_host_and_no_origin() {
+    let hosts = parse_remote_hosts(" serwerdmt.tail9861ea.ts.net:8444 ,, bad host,Other.ts.net");
+    assert_eq!(hosts, ["serwerdmt.tail9861ea.ts.net:8444", "other.ts.net"]);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, "SERWERDMT.tail9861ea.ts.net:8444".parse().unwrap());
+    assert!(remote_client(&headers, &hosts));
+    assert!(!remote_client(&headers, &[]), "nothing is reachable unless configured");
+    headers.insert(header::HOST, "serwerdmt.tail9861ea.ts.net".parse().unwrap());
+    assert!(!remote_client(&headers, &hosts), "the port is part of the address");
+    headers.insert(header::HOST, "other.ts.net".parse().unwrap());
+    assert!(remote_client(&headers, &hosts));
+    headers.insert(header::ORIGIN, "https://other.ts.net".parse().unwrap());
+    assert!(!remote_client(&headers, &hosts), "a browser page never passes");
 }
 
 /// A token-authenticated desktop client can reach this API through a loopback SSH listener on
