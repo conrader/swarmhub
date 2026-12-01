@@ -59,6 +59,7 @@ extension AppStore {
             return turns.saveFailing ? "The sample goal could not be saved." : nil
         case .invalidBudget: return SlashCommand.budgetUsage
         case .invalidStepLimit: return SlashCommand.stepLimitUsage
+        case .mission: return "Missions need a workspace bot."
         case .commands, .goalUsage:
             return "Use /goal <objective> to follow this sample, /goal status, or /goal stop."
         }

@@ -31,6 +31,8 @@ extension HerdrClient {
         let more: Bool
         /// Every bot's newest goal, from a workspace that keeps goals itself. An older workspace sends none.
         var goals: [ServerGoal]? = nil
+        /// Every bot's newest mission, from a workspace that keeps missions. An older workspace sends none.
+        var missions: [ServerMission]? = nil
     }
 
     struct ServerSubtask: Decodable, Sendable, Equatable, Identifiable {

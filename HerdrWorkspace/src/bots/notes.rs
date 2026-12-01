@@ -93,6 +93,7 @@ pub(crate) fn standing(
     fleet_configured: bool,
     level: Autonomy,
     connected_ais: &[String],
+    mission: &str,
 ) -> String {
     let rules = asking(level);
     let mut note = format!(
@@ -135,6 +136,7 @@ pub(crate) fn standing(
     note.push_str(&format!(
         "- Record commitments to the person via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close with `{cmd} promise done ID`."
     ));
+    note.push_str(mission);
     if fleet_configured {
         note.push_str(&format!("\n- Queue fixture jobs with `{cmd} bot job submit KEY -`. Record reviews and reserve fixes with `bot job review -`. Escalate at the limit.\n- Recover completions with `bot completion inbox [JOB:ATTEMPT]`. Acknowledge with `bot completion ack JOB:ATTEMPT` and reuse its key.\n- File a park with `{cmd} bot park file ID -`."));
     }
@@ -367,7 +369,7 @@ mod tests {
             .iter()
             .map(|name| testing::bot(&history, name))
             .collect();
-        let note = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Balanced, &[]);
+        let note = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Balanced, &[], "");
         assert!(note.starts_with("[SwarmHub notes for the bot \"Infra\"]"));
         for said in [
             "Do what the person asks of you",
@@ -403,7 +405,7 @@ mod tests {
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.
-        let careful = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Careful, &[]);
+        let careful = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Careful, &[], "");
         for said in [
             "you only offer",
             "wait for the person's yes",
@@ -418,7 +420,7 @@ mod tests {
             assert!(asks.contains("tells you not to ask about a kind of action"));
         }
         // The person can turn asking off altogether, and back on. Then no note tells the bot to ask.
-        let full = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Full, &[]);
+        let full = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Full, &[], "");
         for said in [
             "The person chose that you do not ask for permission",
             "Deleting, sending, spending and deploying that the task calls for are yours to decide",
@@ -431,7 +433,7 @@ mod tests {
         let told = autonomy_changed(Autonomy::Full);
         assert!(told.starts_with("[From SwarmHub] The person changed how much you ask") && told.contains("do not ask for permission"));
         assert!(crate::core::validate_task(&note).is_ok());
-        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Balanced, &["Claude".into()]);
+        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Balanced, &["Claude".into()], "");
         assert!(main.contains("You are the main bot") && main.contains("never ask whether you may look") && main.contains("coordinate one owner"));
         assert!(main.contains("Proactively look for ways to improve how work gets done"));
         assert!(!main.contains("Multiple AIs are connected here"));
@@ -442,6 +444,7 @@ mod tests {
             false,
             Autonomy::Balanced,
             &["Claude".into(), "Codex".into()],
+            "",
         );
         assert!(
             main_multi.contains("Multiple AIs are connected here (Claude, Codex)")
@@ -455,6 +458,7 @@ mod tests {
             false,
             Autonomy::Balanced,
             &["Claude".into(), "Codex".into()],
+            "",
         );
         assert!(!non_main_multi.contains("Multiple AIs are connected here") && !non_main_multi.contains("Proactively look for ways to improve"));
         // The switches take the commands away, not only the permission.
@@ -463,7 +467,7 @@ mod tests {
             takes_initiative: false,
             ..all[0].clone()
         };
-        let note = standing(&silent, &all, "swarmhub-herdr", false, Autonomy::Careful, &["Claude".into(), "Codex".into()]);
+        let note = standing(&silent, &all, "swarmhub-herdr", false, Autonomy::Careful, &["Claude".into(), "Codex".into()], "");
         assert!(note.contains("do not write to other bots, ask the person instead"));
         assert!(!note.contains("bot ask") && !note.contains("checkin in"));
         assert!(!note.contains("You are the main bot") && !note.contains("Multiple AIs are connected here"));
@@ -472,7 +476,7 @@ mod tests {
             takes_messages: false,
             ..all[2].clone()
         };
-        let note = standing(&all[1], &[all[0].clone(), all[1].clone(), closed], "x", false, Autonomy::Careful, &[]);
+        let note = standing(&all[1], &[all[0].clone(), all[1].clone(), closed], "x", false, Autonomy::Careful, &[], "");
         assert!(note.contains("\"Jarvis\"") && !note.contains("\"Shop\""));
     }
 

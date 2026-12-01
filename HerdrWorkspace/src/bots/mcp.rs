@@ -353,6 +353,39 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         },
         "promise_list" => cli::Ask::Promises,
         "goal_status" => cli::Ask::GoalStatus,
+        "mission_status" => cli::Ask::MissionStatus,
+        "mission_board" => cli::Ask::MissionBoard,
+        "mission_note" => cli::Ask::MissionNote { text: required_str(args, "text")?.to_owned() },
+        "mission_set" => cli::Ask::MissionSet {
+            objective: required_str(args, "objective")?.to_owned(),
+            reason: required_str(args, "reason")?.to_owned(),
+            bot: optional_str(args, "bot"),
+        },
+        "mission_report" => {
+            let outcome = required_str(args, "outcome")?.to_ascii_lowercase();
+            if !matches!(outcome.as_str(), "progress" | "no_progress" | "blocked") {
+                return Err("Argument `outcome` must be one of: progress, no_progress, blocked.".into());
+            }
+            let mut report = json!({
+                "cycle": required_str(args, "cycle")?,
+                "outcome": outcome,
+                "did": required_str(args, "did")?,
+            });
+            for key in ["next", "learned", "question"] {
+                if let Some(value) = optional_str(args, key) {
+                    report[key] = json!(value);
+                }
+            }
+            match args.get("metrics") {
+                None | Some(Value::Null) => {}
+                Some(value) => {
+                    let readings: Vec<super::missions::Reading> = serde_json::from_value(value.clone())
+                        .map_err(|_| "Argument `metrics` must be a list of {name, value, unit}.")?;
+                    report["metrics"] = json!(readings);
+                }
+            }
+            cli::Ask::MissionReport { report_json: report.to_string() }
+        }
         "goal_report" => {
             let iteration = required_str(args, "iteration")?.to_owned();
             let outcome = required_str(args, "outcome")?.to_ascii_lowercase();
@@ -702,6 +735,66 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "mission_status",
+            "description": "Inspect this bot's standing mission: state, rhythm, next cycle, metrics and the journal every cycle reads.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "mission_board",
+            "description": "Every other bot's mission in one line each: state, last result, stalls and open questions. The chief of staff (main bot) works from it.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "mission_report",
+            "description": "Submit the structured report for the mission cycle that is running (preferred over a trailing JSON line).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cycle": { "type": "string", "description": "Exact cycle token given in the mission cycle prompt." },
+                    "outcome": { "type": "string", "enum": ["progress", "no_progress", "blocked"], "description": "progress needs a concrete new result; blocked means a decision is needed." },
+                    "did": { "type": "string", "description": "What this cycle did and its concrete result." },
+                    "next": { "type": "string", "description": "What the next cycle should start with." },
+                    "learned": { "type": "string", "description": "A fact or decision worth keeping for later cycles." },
+                    "question": { "type": "string", "description": "Only when blocked: the one decision needed." },
+                    "metrics": {
+                        "type": "array",
+                        "description": "The numbers the mission is judged by, under the same names every cycle.",
+                        "items": {
+                            "type": "object",
+                            "properties": { "name": { "type": "string" }, "value": { "type": "number" }, "unit": { "type": "string" } },
+                            "required": ["name", "value"]
+                        }
+                    }
+                },
+                "required": ["cycle", "outcome", "did"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "mission_note",
+            "description": "Keep a durable fact or decision in the mission journal. Later cycles and later sessions read it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string", "description": "Plain text, up to 800 characters." } },
+                "required": ["text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "mission_set",
+            "description": "Set this bot's standing mission, or change it when the person's interest calls for a different direction (at most once a day). The person is told the change and the reason. The chief of staff (main bot) may name another `bot`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "objective": { "type": "string", "description": "The lasting direction, up to 2,000 characters." },
+                    "reason": { "type": "string", "description": "Why, in words the person reads." },
+                    "bot": { "type": "string", "description": "Another bot's name. Only the main bot may set it." }
+                },
+                "required": ["objective", "reason"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "goal_status",
             "description": "Inspect this bot's current or latest server-side goal, including step count, spending budget, and active iteration token.",
             "inputSchema": {
@@ -1012,7 +1105,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 35);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "bot_list",
@@ -1031,6 +1124,11 @@ mod tests {
             "promise_list",
             "goal_status",
             "goal_report",
+            "mission_status",
+            "mission_board",
+            "mission_report",
+            "mission_note",
+            "mission_set",
             "helper_start",
             "helper_list",
             "helper_read",

@@ -39,7 +39,7 @@ struct SlashCommandTests {
 
     @Test func slashMenuSelectionEditsDraftBeforeReturnCanRunACommand() {
         var menu = SlashMenu()
-        #expect(menu.choices(for: "/") == [.goal, .commands])
+        #expect(menu.choices(for: "/") == [.goal, .mission, .commands])
         let movedUp = menu.move(-1, draft: "/")
         #expect(movedUp)
         #expect(menu.selection(for: "/")?.insertion == "/commands ")
@@ -54,6 +54,14 @@ struct SlashCommandTests {
         for draft in ["/goal", "/commands", "/goal ", "/go\n", "look /go", "@a", "/usr/bin"] {
             #expect(menu.selection(for: draft) == nil)
         }
+    }
+
+    @Test func missionCommandOpensTheMissionWindowWithWhatWasTyped() {
+        #expect(SlashCommand.parse("/mission") == .mission(""))
+        #expect(SlashCommand.parse("/mission  Make the app known ") == .mission("Make the app known"))
+        #expect(SlashCommand.parse("/missions") == nil && SlashCommand.parse("/mission a\nb") == nil)
+        #expect(ComposerSubmission(draft: "/mission Sell more", hasAttachments: false) == .goal(.mission("Sell more")))
+        #expect(SlashMenu().choices(for: "/mi") == [.mission])
     }
 
     @Test func composerRoutesNativeControlsBeforeOrdinaryDelivery() {

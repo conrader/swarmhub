@@ -76,6 +76,14 @@ import UserNotifications
     @Published var herdrCodejobReads: [String: HerdrCodejobRead] = [:]
     /// Each server's AI usage-limit readings, from its workspace feed.
     @Published var herdrAIQuotas: [String: [AIQuota]] = [:]
+    /// Each Herdr bot's newest mission, as its workspace last reported it (`AppStore+Missions.swift`).
+    @Published var herdrMissions: [UUID: HerdrClient.ServerMission] = [:]
+    /// Servers that keep missions: their bots show the Mission button.
+    @Published var missionServers: Set<String> = []
+    /// The mission window that is open, and the direction it starts with.
+    @Published var missionEditor: MissionEditorRequest?
+    /// New bots whose mission is being set on their server right now.
+    var missionDeliveries: Set<String> = []
     var herdrHelperPoll: Task<Void, Never>?; var herdrHelperFailures: [String: Int] = [:]
     /// The bots whose running turn is on the bridge's event stream, which owns their helper lists during the turn.
     var herdrStreamingParents: Set<HerdrHelperParent> = []
@@ -310,7 +318,7 @@ import UserNotifications
         persistenceEnabled = true; unreadableStoreSetAside = false
         if errorMessage?.hasPrefix("The saved store could not be decoded.") == true { errorMessage = nil }
     }
-    func addBot(name: String, persona: String, backend: BackendKind, avatarName: BotAvatarName?, avatar: AvatarChoice = .unpicked, template: String? = nil, model: String = HerdrModelChoice.recommended) {
+    func addBot(name: String, persona: String, backend: BackendKind, avatarName: BotAvatarName?, avatar: AvatarChoice = .unpicked, template: String? = nil, model: String = HerdrModelChoice.recommended, mission: String? = nil) {
         guard storeRestoreOffer == nil else { return }
         let bot = Bot(name: name, persona: persona, backend: backend, avatarName: avatarName)
         avatar.apply(to: bot)
@@ -322,6 +330,7 @@ import UserNotifications
                 setHerdrTemplate(herdrTemplate(for: main) ?? "", for: bot)
             }
             setHerdrModel(model, for: bot)
+            plantMission(mission, for: bot)
         }
         bots.insert(bot, at: 0)
         selectedBot = bot

@@ -163,6 +163,13 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
         }
         Ask::Promises => Ok(plans::promise_text(ctx, &bot)?),
         Ask::GoalStatus => Ok(goals::status_text(ctx.db, &bot)?),
+        Ask::MissionStatus => Ok(super::missions::status_text(ctx, &bot)?),
+        Ask::MissionBoard => Ok(super::missions::board(ctx.db, Some(&bot.id), 12_000)?),
+        Ask::MissionReport { report_json } => super::missions::report_direct(ctx, &bot, &report_json)?,
+        Ask::MissionNote { text } => super::missions::note(ctx, &bot, &text)?,
+        Ask::MissionSet { objective, reason, bot: target } => {
+            super::missions::set_by_bot(ctx, &bot, &objective, &reason, target.as_deref())?
+        }
         Ask::GoalReport {
             iteration,
             outcome,
@@ -300,6 +307,8 @@ async fn tick(w: &Workspace) {
             plans::raise_due(ctx)?;
             goals::overdue(ctx)?;
             goals::advance(ctx)?;
+            super::missions::overdue(ctx)?;
+            super::missions::advance(ctx)?;
             super::subtasks::expire_reviews(ctx)?;
             super::subtasks::dispatch_ready(ctx)?;
             plans::note_main(ctx)?;
@@ -851,6 +860,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
                 w.fleet_authority().configured().is_ok(),
                 auto,
                 &connected_ais,
+                &w.history.db().ok().and_then(|db| super::missions::standing(&db, &bot).ok()).unwrap_or_default(),
             ),
             item.text
         )
