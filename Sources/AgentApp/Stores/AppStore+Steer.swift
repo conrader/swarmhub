@@ -193,14 +193,7 @@ extension AppStore {
                     bot.goal?.objective += "\nFollow-up: " + value + files.map { "\nAttached file: " + $0.name }.joined()
                 }
             } catch {
-                let uncertain: Bool
-                switch error {
-                case BackendError.http(let code, _) where code >= 500: uncertain = true
-                case let network as URLError:
-                    uncertain = ![.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(network.code)
-                case is DecodingError, HerdrClient.Failure.unconfirmedDelivery: uncertain = true
-                default: uncertain = false
-                }
+                let uncertain = steerDeliveryIsUncertain(error)
                 state = uncertain ? .uncertain : .removed
                 message.metadata[SteerKey.steer] = uncertain ? "uncertain" : "failed"
                 for key in turns.steers.keys { turns.steers[key]?.bubbles.removeAll { $0 === message } }
@@ -211,6 +204,16 @@ extension AppStore {
         }
         slot?.lastSteerDelivery = delivery
         if slot?.goalAttempt != nil { slot?.guidanceReceipts[message.id] = delivery }
+    }
+
+    func steerDeliveryIsUncertain(_ error: Error) -> Bool {
+        switch error {
+        case BackendError.http(let code, _) where code >= 500: true
+        case let network as URLError:
+            ![.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(network.code)
+        case is DecodingError, HerdrClient.Failure.unconfirmedDelivery: true
+        default: false
+        }
     }
 
     /// The bubble still belongs to a running turn's steer bookkeeping.
