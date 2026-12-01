@@ -32,8 +32,8 @@ while `Renditions/` belongs to an older drawing.
 | `SwarmHub-dark.icns` | The dark iconset as a native icon. |
 | `preview-1024.png` | The largest light image. |
 
-The same script writes the iOS seed's icon (`Apps/iOS-seed/Resources/Assets.xcassets/AppIcon.appiconset/Icon.png`)
-and replaces the icon and the small mark inside the four README banners (`docs/readme/` and `Apps/iOS-seed/assets/`).
+The same script writes the iOS seed's icon (`Apps/iOS/SwarmHub/Assets.xcassets/AppIcon.appiconset/Icon.png`)
+and replaces the icon and the small mark inside the four README banners (`docs/readme/` and `Apps/iOS/assets/`).
 
 ## How the app gets its icon
 

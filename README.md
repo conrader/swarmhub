@@ -161,7 +161,7 @@ Rendered by the app (`AgentApp --render-setup`) with sample content. No real ser
 
 ## Status
 
-- The Mac app is the only native app. There is no iPhone, Windows, Linux or Android app yet (`Apps/iOS-seed` is starting material only). External alerts when SwarmHub is closed use ntfy or Slack webhooks (**Settings → Servers**). The workspace server also serves a [browser workspace](HerdrWorkspace/README.md) to the same agents.
+- The native apps are for Mac and [iPhone](Apps/iOS/README.md); the iPhone app is a companion that reads and continues the Mac's bots over Tailscale. There is no Windows, Linux or Android app yet. External alerts when SwarmHub is closed use ntfy or Slack webhooks (**Settings → Servers**). The workspace server also serves a [browser workspace](HerdrWorkspace/README.md) to the same agents.
 - On this Mac, setup installs Herdr Core and the workspace service; install and sign in to your agent CLI (or install Codex, OpenCode, or Gemini CLI from **Settings → Servers**). Remote SSH servers can be bootstrapped directly from **Settings → Servers → Add a server → Set up on server**, and updated in one click ([Updates](docs/updates.md)). "Get a ready-made server from us" in the setup window is marked "Coming soon".
 - All agents on a server run as one account. The per-bot choices (projects, helpers) are bookkeeping, not isolation: see [Trust and security](docs/architecture.md#trust-and-security).
 - Bots can hand work to teammates, fan out multi-bot `/goal` sub-tasks, spawn on-demand helpers, plan check-ins, or watch GitHub PRs/health/webhooks with zero-token triggers. Open **Details → Team activity** to see who owns the work. [Bot communication](docs/bot-communication.md) · [Approvals](docs/approvals.md)
@@ -177,7 +177,7 @@ Rendered by the app (`AgentApp --render-setup`) with sample content. No real ser
 | `Resources/` | The app's Info.plist, entitlements, icons and avatars. |
 | `Vendor/BotAvatarsKit` | The vendored avatar library. |
 | `docs/` | Guide, architecture, reference, feature list, limits, changelog; the diagrams and screens on this page. |
-| `Apps/iOS-seed` | Starting material for a possible iPhone app. It is not an app and does not build; see its [README](Apps/iOS-seed/README.md). |
+| `Apps/iOS` | SwarmHub for iPhone: bots, chats, missions and approvals over Tailscale; see its [README](Apps/iOS/README.md). |
 
 ## Credits
 

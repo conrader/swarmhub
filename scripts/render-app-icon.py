@@ -14,7 +14,7 @@ olive, with a sage and a clay face behind. This script is the source of the draw
   AppIcon.iconset, AppIcon-dark.iconset the ten Mac sizes; ThemeIcons/ the two 1024 px images the app sets itself
   SwarmHub-dark.icns                    (only made on a Mac: iconutil)
 
-and the app icon of Apps/iOS-seed, and the icon and the small mark inside the four README banners.
+and the app icon of Apps/iOS, and the icon and the small mark inside the four README banners.
 
 16 and 32 px come from their own drawings. 64 px and larger come from Renditions/ inside the usual margin, so the
 icon the app sets while it runs is the picture macOS draws from AppIcon.icon; where Renditions/ is missing or older
@@ -39,8 +39,8 @@ ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "Resources/AppIcon"
 SIZES = [(16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (256, 1), (256, 2), (512, 1), (512, 2)]
 BANNERS = ["docs/readme/hero.svg", "docs/readme/hero-mobile.svg",
-           "Apps/iOS-seed/assets/readme-hero.svg", "Apps/iOS-seed/assets/readme-hero-mobile.svg"]
-IOS_ICON = ROOT / "Apps/iOS-seed/Resources/Assets.xcassets/AppIcon.appiconset/Icon.png"
+           "Apps/iOS/assets/readme-hero.svg", "Apps/iOS/assets/readme-hero-mobile.svg"]
+IOS_ICON = ROOT / "Apps/iOS/SwarmHub/Assets.xcassets/AppIcon.appiconset/Icon.png"
 ICTOOL = "Applications/Icon Composer.app/Contents/Executables/ictool"
 # The macOS release whose look Renditions/ are drawn in (ictool --design-generation).
 DESIGN_GENERATION = "26"

@@ -1,0 +1,57 @@
+# SwarmHub for iPhone
+
+<picture>
+  <source media="(max-width: 600px)" srcset="assets/readme-hero-mobile.svg">
+  <img src="assets/readme-hero.svg" alt="SwarmHub for iPhone" width="1280">
+</picture>
+
+A native SwiftUI app for the same workspace server as SwarmHub for Mac. It shows your bots, lets you read and continue their chats, answer their question cards, see each bot's mission, and allow or deny the tool actions agents are waiting on.
+
+It is a companion to the Mac app, not a replacement: bots are created and configured on the Mac. iOS 18 or later, iPhone and iPad.
+
+## What it does
+
+| Screen | |
+| --- | --- |
+| **Bots** | Every bot on the server: the main bot first, then the ones with unread lines. A bot with a mission shows it under its name. |
+| **Chat** | The bot's newest session: what you wrote and what it answered, with the workspace's own steps (mission cycles, messages passed on from other bots) as short lines between. Earlier pages load on request. A `choices` card in a reply answers with a tap. Sending types the message into the bot's running agent, or starts its agent the way the Mac app does. |
+| **Mission** | The bot's lasting direction, its rhythm, numbers and journal. Pause, resume, or run a cycle now. Missions are set on the Mac. |
+| **Approvals** | Tool actions an agent is waiting on, with their command or arguments. Allow or Deny. They expire on the server within a minute, so the tab refreshes every few seconds. |
+| **Settings** | The server address and version. Disconnect removes the address and token from this iPhone. |
+
+## Connect
+
+The workspace server listens only on its own machine (`127.0.0.1:8787`). The phone reaches it through Tailscale, without making it public:
+
+1. On the server, put the workspace on your tailnet only:
+   ```sh
+   tailscale serve --bg --https=8444 http://127.0.0.1:8787
+   ```
+   Use `tailscale serve`, not Funnel: Funnel would make the workspace reachable from the internet with only the token protecting it.
+2. Allow that address for native clients, in the workspace service's environment, then restart the service:
+   ```sh
+   SWARMHUB_REMOTE_HOSTS=yourserver.your-tailnet.ts.net:8444
+   ```
+   Requests on that address must carry the access token and no browser `Origin`, so a web page can't use it, and the browser workspace itself stays on loopback. See [Remote native clients](../../HerdrWorkspace/README.md#remote-native-clients).
+3. On the iPhone, turn Tailscale on, open SwarmHub and enter `https://yourserver.your-tailnet.ts.net:8444` and the server's `SWARMHUB_ACCESS_TOKEN`. The token is kept in the iPhone Keychain, on this device only.
+
+## Build and test
+
+Open `SwarmHub.xcodeproj` in Xcode 26 or later. The project uses folder-synchronized groups: a file added to `SwarmHub/` or `SwarmHubTests/` is part of the target without editing the project.
+
+```sh
+xcodebuild -project SwarmHub.xcodeproj -scheme SwarmHub -destination 'platform=iOS Simulator,name=iPhone 16' test
+```
+
+`SwarmHubTests/LiveServerTests.swift` also runs against a real server when you pass `TEST_RUNNER_SWARMHUB_IT_ADDRESS`, `TEST_RUNNER_SWARMHUB_IT_TOKEN` and `TEST_RUNNER_SWARMHUB_IT_BOT` (a bot whose agent answers) to `xcodebuild test`. It connects, lists the bots, sends a message and waits for the reply. The workspace demo (`HerdrWorkspace/dev/preview.py`) is a model-free server to run it against.
+
+Debug builds take `-ServerAddress URL -ServerToken HEX [-OpenBot NAME]` as launch arguments, for simulator screenshots without typing. Release builds ignore them.
+
+## Not yet
+
+- No push notifications: the app refreshes while it is open.
+- One session per bot: the newest. Older sessions are on the Mac.
+- No attachments, file previews, helpers, groups, goals or bot settings.
+- An agent started from the phone gets the bot's instructions but not the Mac app's extra notes (card formats and similar). A bot started from the Mac has them.
+
+The `design/` folder holds screen drawings made in October 2026 for an earlier server model. Use them for layout and tone only.

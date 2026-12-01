@@ -136,7 +136,7 @@ A fenced block with info string `swarmhub` is how a bot's agent asks the app for
 ## Other code in this repository
 
 - `HerdrWorkspace/`: the bridge and browser workspace, in Rust. Build and test instructions are in its README; how it updates itself is in [Updates](updates.md).
-- `Apps/iOS-seed`: starting material for a future iPhone app (two SwiftUI source files, the app icon, screen drawings). It is not an app and nothing builds it; its [README](../Apps/iOS-seed/README.md) says what a phone app needs first.
+- `Apps/iOS`: SwarmHub for iPhone, a SwiftUI companion app for bots, chats, missions and approvals; its [README](../Apps/iOS/README.md) says how it connects and builds.
 - `scripts/export-grokbot.py` and the other Grok Bot export tools, with their tests (`scripts/test_*.py`). `bash Tests/Scripts/pysuites.sh <worktree> <log dir>` runs every Python test in `scripts/`.
 
 ## Credits
