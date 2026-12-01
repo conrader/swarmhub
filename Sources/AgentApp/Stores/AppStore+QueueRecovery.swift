@@ -90,7 +90,7 @@ extension AppStore {
                     var changed = anchor.metadata[TurnWaitCopy.key] == "waiting"
                     if changed { endWait(anchor, in: conversation) }
                     // A saved reply owns its Retry or receipt. A submitted queue record alone proves neither outcome.
-                    if !ownsReply, !["delivered", "failed", "uncertain"].contains(anchor.metadata[SteerKey.steer] ?? "") {
+                    if !ownsReply, !["delivered", "server", "failed", "uncertain"].contains(anchor.metadata[SteerKey.steer] ?? "") {
                         anchor.metadata[SteerKey.steer] = "uncertain"
                         changed = true
                     }
