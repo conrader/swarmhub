@@ -30,8 +30,8 @@ private struct RowText: View {
     var headerInset: CGFloat = 0
     private var title: some View {
         HStack(spacing: 5) {
-            Text(name).font(.system(size: SidebarMetrics.nameSize, weight: unread ? .semibold : .medium))
-                .foregroundStyle(.primary).lineLimit(1)
+            Text(name).font(.system(size: SidebarMetrics.nameSize, weight: unread ? .bold : .semibold))
+                .foregroundStyle(.primary).lineLimit(1).help(name)
             if let mainBotLabel { HerdrMainBotStar(label: mainBotLabel) }
         }
     }
@@ -40,8 +40,8 @@ private struct RowText: View {
         VStack(alignment: .leading, spacing: 2) {
             Group {
                 if let program {
-                    let runtime = Text(verbatim: program).font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary).lineLimit(1).help(program)
+                    let runtime = Text(verbatim: program).font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(AppColor.secondaryText).lineLimit(1).help(program)
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 5) {
                             title.fixedSize()
@@ -58,8 +58,8 @@ private struct RowText: View {
                 }
             }.padding(.trailing, headerInset)
             // A blank fragment still takes its line, so every row is the same height.
-            Text(fragment.isEmpty ? " " : fragment).font(.system(size: SidebarMetrics.fragmentSize)).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.tail)
+            Text(fragment.isEmpty ? " " : fragment).font(.system(size: SidebarMetrics.fragmentSize)).foregroundStyle(AppColor.secondaryText)
+                .lineLimit(1).truncationMode(.tail).help(fragment)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -77,7 +77,7 @@ struct RowChrome: ViewModifier {
 }
 
 private struct UnreadDot: View {
-    var body: some View { Circle().fill(.tint).frame(width: 8, height: 8) }
+    var body: some View { Circle().fill(.tint).frame(width: 8, height: 8).accessibilityHidden(true) }
 }
 
 /// A bot in the sidebar: its mark (with a badge when it needs attention), name, latest-message line and context actions.
@@ -113,9 +113,9 @@ struct BotRow: View {
                           probe: "sidebar", hasActiveCodingAgent: coding)
                     .overlay(alignment: .bottomTrailing) {
                         if attention {
-                            Circle().fill(AppColor.clay).frame(width: SidebarMetrics.badge, height: SidebarMetrics.badge)
+                            Circle().fill(AppColor.caution).frame(width: SidebarMetrics.badge, height: SidebarMetrics.badge)
                                 .overlay(Circle().stroke(selected ? AppColor.selection : AppColor.sidebar, lineWidth: 2))
-                                .offset(x: 2, y: 2).accessibilityLabel("Needs attention")
+                                .offset(x: 2, y: 2).accessibilityHidden(true)
                         }
                     }
                 // Re-read the phase during a pause in text, even when no stream event arrives.
@@ -127,7 +127,7 @@ struct BotRow: View {
                 if bot.isUnread { UnreadDot().offset(y: headerInset > 0 ? 9 : 0) }
             }.modifier(RowChrome(selected: selected, hovering: hovering)).onHover { hovering = $0 }
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue(bot.isUnread ? "Unread" : "").contextMenu {
+            .accessibilityValue([bot.isUnread ? "Unread" : nil, attention ? "Needs attention" : nil].compactMap { $0 }.joined(separator: ", ")).contextMenu {
             SidebarChatMenu(chat: .bot(bot), askNewSection: askNewSection) { botToDelete = bot }
         }
     }
@@ -157,11 +157,11 @@ struct GroupRow: View {
                 } else {
                     RowText(name: group.name, fragment: fragment(fixedNow ?? .now), unread: group.isUnread)
                 }
-                if group.isMuted { Image(systemName: "bell.slash").font(.system(size: 10)).foregroundStyle(.tertiary) }
+                if group.isMuted { Image(systemName: "bell.slash").font(.system(size: 10)).foregroundStyle(AppColor.secondaryText).accessibilityHidden(true) }
                 if group.isUnread { UnreadDot() }
             }.modifier(RowChrome(selected: selected, hovering: hovering)).onHover { hovering = $0 }
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue(group.isUnread ? "Unread" : "").contextMenu {
+            .accessibilityValue([group.isUnread ? "Unread" : nil, group.isMuted ? "Muted" : nil].compactMap { $0 }.joined(separator: ", ")).contextMenu {
             SidebarChatMenu(chat: .group(group), askNewSection: askNewSection) { botToDelete = group }
         }
     }

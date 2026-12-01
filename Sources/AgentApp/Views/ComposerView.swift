@@ -142,6 +142,7 @@ struct ComposerView: View {
             if let hint, hint != SteerCopy.hint || canSteer { Text(hint).font(.caption).foregroundStyle(.secondary).padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing) }
         }.padding(8)
             .glassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous), tint: AppColor.raised.opacity(AppGlass.surfaceTint))
+            .editorOutline(focused: focused, corner: 10)
             .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 14).frame(maxWidth: 768)
             .fileImporter(isPresented: $importing, allowedContentTypes: imagePicker ? [.image] : [.item], allowsMultipleSelection: true) { result in
                 guard case .success(let urls) = result else { return }
@@ -167,7 +168,8 @@ struct ComposerView: View {
                 TextEditor(text: $text).focused($focused).font(.body).scrollContentBackground(.hidden)
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
-                            Text(placeholder).font(.body).foregroundStyle(.tertiary).lineLimit(1)
+                            Text(placeholder).font(.body).foregroundStyle(AppColor.secondaryText).lineLimit(1)
+                                .accessibilityHidden(true)
                                 .allowsHitTesting(false).padding(.top, ComposerMetrics.editorInset).padding(.leading, ComposerMetrics.linePadding)
                         }
                     }

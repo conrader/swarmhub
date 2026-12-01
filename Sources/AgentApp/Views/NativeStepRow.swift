@@ -42,9 +42,9 @@ struct NativeStepRow: View {
 
     static func status(_ state: String?) -> (String, Color) {
         switch state?.lowercased() {
-        case "finished", "completed", "success", "succeeded": ("checkmark.circle", AppColor.sage)
+        case "finished", "completed", "success", "succeeded": ("checkmark.circle", AppColor.good)
         case "running", "working", "inprogress", "executing": ("circle.dotted", .accentColor)
-        case "failed", "error", "declined": ("xmark.circle", .red)
+        case "failed", "error", "declined": ("xmark.circle", AppColor.failure)
         case "cancelled", "canceled", "interrupted", "stopped": ("stop.circle", .secondary)
         default: ("circle", .secondary)
         }

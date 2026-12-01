@@ -41,9 +41,12 @@ struct InfoTabBar: View {
                 Button { select(tab) } label: {
                     Text(tab.rawValue).font(.system(size: 12, weight: selected ? .semibold : .medium))
                         .lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 5)
-                        .foregroundStyle(selected ? .primary : .secondary)
+                        .foregroundStyle(selected ? Color.primary : AppColor.secondaryText)
                         .background {
-                            if selected { RoundedRectangle(cornerRadius: 4).fill(AppColor.raised) }
+                            if selected {
+                                let segment = RoundedRectangle(cornerRadius: 4)
+                                segment.fill(AppColor.raised).overlay { segment.strokeBorder(AppColor.outline) }
+                            }
                         }
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain)

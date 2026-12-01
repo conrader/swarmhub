@@ -6,21 +6,8 @@ enum AppTheme {
     static let defaultAccent = "Blue"
     static let accentNames = ["Clay", "Sage", "Blue", "Purple", "Pink", "Orange", "Teal", "Graphite"]
 
-    /// The app-wide tint. Clay and Sage are the icon's own colours, deepened until white text on a button reads
-    /// (4.5:1 in light, 3.4:1 in dark, where the same tint is also text on the dark surface at 4.8:1); Graphite
-    /// follows the primary text colour; anything unknown is Clay.
     static func accentColor(for name: String) -> Color {
-        switch name {
-        case "Sage": AppColor.adaptive(Palette.sage)
-        case "Blue": AppColor.adaptive(Palette.blue)
-        case "Purple": .purple
-        case "Pink": .pink
-        case "Orange": .orange
-        case "Green": .green
-        case "Teal": .teal
-        case "Graphite": .primary
-        default: AppColor.adaptive(Palette.clay)
-        }
+        name == "Graphite" ? .primary : AppColor.adaptive(Palette.accents[name] ?? Palette.clay)
     }
 
     static func colorScheme(for preference: String) -> ColorScheme? {
@@ -64,6 +51,8 @@ enum AppColor {
     static let sand = adaptive(light: 0xC2A45A, dark: 0xD3B872)
 
     // States, as text and symbols on any surface above (4.5:1 or more): something is fine, or needs a look.
+    static let secondaryText = adaptive(light: 0x494D57, dark: 0xB4B7C2)
+    static let failure = adaptive(light: 0xA12A36, dark: 0xFF98A1)
     static let good = adaptive(light: 0x4B7045, dark: 0x9BBB95)
     static let caution = adaptive(light: 0x9A5B0A, dark: 0xE8B25C)
 

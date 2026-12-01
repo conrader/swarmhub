@@ -77,8 +77,8 @@ struct ReadyMadeServerNote: View {
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "shippingbox").font(.system(size: 13)).foregroundStyle(.tertiary).frame(width: 36).accessibilityHidden(true)
-            Text(SetupCopy.herdrReadyMadeTitle).font(.callout).foregroundStyle(.secondary)
-            Text(ManagedHosting.badge).font(.caption2.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 7).padding(.vertical, 2).background(Capsule().fill(Color.primary.opacity(0.07)))
+            Text(SetupCopy.herdrReadyMadeTitle).font(.callout).foregroundStyle(AppColor.secondaryText)
+            Text(ManagedHosting.badge).font(.caption.weight(.medium)).foregroundStyle(AppColor.secondaryText).padding(.horizontal, 7).padding(.vertical, 2).background(Capsule().fill(Color.primary.opacity(0.07)))
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12).frame(maxWidth: .infinity, alignment: .leading)

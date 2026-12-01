@@ -292,7 +292,7 @@ private struct SidebarNativeThread: View {
         let color: Color
         switch thread.state {
         case "working": (icon, color) = ("circle.dotted", .accentColor)
-        case "answered": (icon, color) = ("checkmark.circle.fill", .green)
+        case "answered": (icon, color) = ("checkmark.circle.fill", AppColor.good)
         case "error": (icon, color) = ("exclamationmark.circle", .orange)
         default: (icon, color) = ("stop.circle", .secondary)
         }
@@ -343,12 +343,12 @@ struct HerdrHelperGlyph: View {
     let helper: HerdrClient.Helper
     var body: some View {
         let look: (symbol: String, colour: Color) = {
-            guard helper.isLive else { return helper.answered == true ? ("checkmark.circle.fill", .green) : ("stop.circle", .secondary) }
+            guard helper.isLive else { return helper.answered == true ? ("checkmark.circle.fill", AppColor.good) : ("stop.circle", .secondary) }
             switch helper.status?.state {
             case "working": return ("circle.dotted", .accentColor)
-            case "blocked": return ("exclamationmark.circle.fill", .orange)
-            case "error": return ("xmark.octagon.fill", .red)
-            default: return helper.answered == true ? ("checkmark.circle.fill", .green) : ("circle.dashed", .secondary)
+            case "blocked": return ("exclamationmark.circle.fill", AppColor.caution)
+            case "error": return ("xmark.octagon.fill", AppColor.failure)
+            default: return helper.answered == true ? ("checkmark.circle.fill", AppColor.good) : ("circle.dashed", .secondary)
             }
         }()
         Image(systemName: look.symbol).foregroundStyle(look.colour).accessibilityHidden(true)
@@ -364,7 +364,7 @@ struct HerdrCodingAgentCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Coding agents").font(.caption.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text("Coding agents").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
             if helpers.count > 3 {
                 ScrollView { rows }.frame(height: 144)
             } else {
@@ -380,7 +380,7 @@ struct HerdrCodingAgentCard: View {
                     HerdrHelperGlyph(helper: helper).font(.callout).frame(width: 16)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(helper.name).font(.callout.weight(.semibold)).lineLimit(1)
+                            Text(helper.name).font(.callout.weight(.semibold)).lineLimit(1).help(helper.name)
                             if !helper.runLine.isEmpty {
                                 Text(helper.runLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
@@ -391,7 +391,7 @@ struct HerdrCodingAgentCard: View {
                             Text(helper.statusLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         if helper.resultPreview == nil, !helper.taskLine.isEmpty {
-                            Text(helper.taskLine).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text(helper.taskLine).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(2).help(helper.taskLine)
                         }
                     }
                     Spacer(minLength: 4)
@@ -455,6 +455,7 @@ struct HerdrHelperCard: View {
             .inspectorCard(padding: 10, selected: selected).contentShape(RoundedRectangle(cornerRadius: AppleMetrics.corner, style: .continuous))
         }.buttonStyle(.plain).help("Helper \(helper.name): \(helper.statusLine). \(helper.assignment ?? "")")
             .accessibilityLabel("Helper \(helper.name), \(helper.runLine), \(helper.statusLine)")
+            .accessibilityValue(helper.assignment ?? "")
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

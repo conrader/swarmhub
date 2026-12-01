@@ -76,8 +76,8 @@ struct GoalStatusView: View {
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
                                 Text(sub.statusBadge)
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(sub.state == "verified" ? .green : (sub.state == "blocked" || sub.state == "failed" ? .orange : .secondary))
+                                    .font(.caption.weight(.medium)).fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(sub.state == "verified" ? AppColor.good : (sub.state == "blocked" || sub.state == "failed" ? AppColor.caution : AppColor.secondaryText))
                             }
                             if !summary.isEmpty {
                                 Text("↳ \(summary)")
@@ -86,6 +86,7 @@ struct GoalStatusView: View {
                                     .padding(.leading, 22)
                             }
                         }
+                        .accessibilityElement(children: .combine)
                         .help(tip)
                     }
                 }

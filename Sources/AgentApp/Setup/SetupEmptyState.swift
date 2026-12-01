@@ -8,14 +8,14 @@ struct SetupEmptyState: View {
     var body: some View {
         if FirstRun.hasRealAgents(store.bots) {
             VStack(spacing: 10) {
-                SetupAppMark(size: 64).padding(.bottom, 4)
-                Text(SimpleCopy.chooseTitle).font(.title2.bold())
+                SetupAppMark(size: 64).accessibilityHidden(true).padding(.bottom, 4)
+                Text(SimpleCopy.chooseTitle).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 Text(SimpleCopy.chooseDetail).foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity, maxHeight: .infinity).background(AppColor.chat)
         } else {
             VStack(spacing: 10) {
-                SetupAppMark(size: 84).padding(.bottom, 6)
-                Text(SimpleCopy.emptyTitle).font(.system(size: 26, weight: .bold))
+                SetupAppMark(size: 84).accessibilityHidden(true).padding(.bottom, 6)
+                Text(SimpleCopy.emptyTitle).font(.system(size: 26, weight: .bold)).accessibilityAddTraits(.isHeader)
                 Text(SimpleCopy.herdrEmptyDetail).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 Button(SimpleCopy.emptySetUp) { store.openSetup(openWindow: openWindow) }.buttonStyle(.appleProminent).controlSize(.large).padding(.top, 10)
                 Button("Bring my Grok bot") { store.openSetup(openWindow: openWindow, forGrok: true) }
