@@ -192,7 +192,7 @@ extension AppStore {
                       herdrServer(for: bot) == server, turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
             } else if let agent {
                 if agent.status?.state == "working", next.bubble.metadata[TurnWaitCopy.busyCore] != nil,
-                   workspace.currentTurnSteer == true, let core = workspace.core {
+                   next.bubble.metadata[TurnWaitCopy.steerRefused] == nil, workspace.currentTurnSteer == true, let core = workspace.core {
                     await steerIntoServerTurn(next, bot: bot, agent: agent, core: core, client: client)
                     return
                 }
@@ -213,20 +213,23 @@ extension AppStore {
               turns.nextMessages.firstIndex(where: { $0.conversation === bot }) == index,
               recordNextMessage(next, .submitting) else { return }
         turns.inFlightSteers.insert(user.id)
+        defer { turns.inFlightSteers.remove(user.id) }
         let outcome: String
         do {
             try await client.steerCurrentTurn(of: agent, core: core, text: user.modelText.trimmingCharacters(in: .whitespacesAndNewlines))
             outcome = "server"
-        } catch HerdrClient.Failure.unconfirmedDelivery {
+        } catch where steerDeliveryIsUncertain(error) {
             outcome = "uncertain"
         } catch {
-            turns.inFlightSteers.remove(user.id)
             recordNextMessage(next, .waiting)
+            if case HerdrClient.Failure.http(409, _) = error {
+                // This head holds the bot's queue until the pinned agent is idle.
+                user.metadata[TurnWaitCopy.steerRefused] = "1"
+                save()
+            }
             return
         }
-        turns.inFlightSteers.remove(user.id)
         turns.nextMessages.removeAll { $0.id == next.id }
-        recordNextMessage(next, .removed)
         endWait(user, in: bot)
         TurnWaitCopy.clearDestination(of: user)
         user.metadata[SteerKey.steer] = outcome
@@ -237,6 +240,7 @@ extension AppStore {
             recordNextMessage(turns.nextMessages[follower], .waiting)
         }
         objectWillChange.send(); save()
+        if !turns.saveFailing { recordNextMessage(next, .removed) }
     }
 
     private func startNextMessage(_ next: QueuedNextMessage) -> Bool {
@@ -344,11 +348,12 @@ enum TurnWaitCopy {
     static let promptServer = "waitingAtPromptServer"
     static let busy = "Queued until the bot finishes its current task."
     static let modelSwitch = "waitingForModelSwitch"
+    static let steerRefused = "currentTurnSteerRefused"
     static let busyCore = "waitingForCore"
     static let busyAddress = "waitingForAgent"
     static let busyCreated = "waitingForLaunch"
     static func clearDestination(of bubble: ChatMessage) {
-        for key in [promptServer, busyCore, busyAddress, busyCreated, modelSwitch] { bubble.metadata[key] = nil }
+        for key in [promptServer, busyCore, busyAddress, busyCreated, modelSwitch, steerRefused] { bubble.metadata[key] = nil }
     }
     static let atPrompt = "Queued until the terminal is ready."
     static let afterAnswer = "Queued as the next message after this answer."

@@ -13,7 +13,11 @@ private final class PromptBridge: @unchecked Sendable {
     /// Texts the app steered into the agent's turn in progress (`reference: "current"`).
     let steered = AwaitableLog<String>()
     let agentName: String
-    init(agentName: String) { self.agentName = agentName }
+    private let steerResponse: @Sendable (Int) -> (Int, Any)
+    init(agentName: String, steerResponse: @escaping @Sendable (Int) -> (Int, Any) = { _ in (200, ["delivered": true]) }) {
+        self.agentName = agentName
+        self.steerResponse = steerResponse
+    }
 
     func show(_ text: String) { lock.withLock { screen = text } }
     func statusKind(_ value: String) { lock.withLock { kind = value } }
@@ -47,7 +51,7 @@ private final class PromptBridge: @unchecked Sendable {
                     return (409, ["error": "The intended turn is no longer available."])
                 }
                 steered.append(body["text"] as? String ?? "")
-                return (200, ["delivered": true])
+                return steerResponse(steered.all.count)
             case "GET /api/agents/t7/9/helpers":
                 workspaceReads.append(childAnswered == true ? "helper answered" : "waiting for helper")
                 return (200, ["core": "c", "parent": ["address": "t7", "created_ms": 9],
@@ -185,6 +189,83 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         #expect(users.allSatisfy { SteerCopy.caption($0) == "Sent into the bot's current task" })
         #expect(!bot.messages.contains { $0.role == .system && $0.content == TurnWaitCopy.busy })
         #expect(first.calls.all == ["send:First", "send:Second"])
+    }
+
+    private func queueServerMessage(response: @escaping @Sendable (Int) -> (Int, Any)) async throws
+        -> (AppStore, Bot, ScriptedTurnBackend, PromptBridge) {
+        let backend = ScriptedTurnBackend(steerless: true)
+        let (store, bot) = steerStore(backend)
+        let bridge = PromptBridge(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id), steerResponse: response)
+        let served = bridge.session()
+        store.saveHerdrServer(.init(id: HerdrServer.defaultID, name: "Studio", kind: .address, address: served.address), token: "t")
+        store.herdrClientSetup = { $0.session = served.session }
+        bridge.takesCurrentSteer()
+        bridge.move()
+        try #require(store.send(text: "First"))
+        try await backend.calls.wait { $0 == ["send:First"] }
+        await backend.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9)))
+        try await waitUntil { store.isIdle(bot) && store.hasWaitingTurn(in: bot) }
+        return (store, bot, backend, bridge)
+    }
+
+    enum LostAck: CaseIterable { case timeout, connectionLost, malformedReceipt }
+    @Test(arguments: LostAck.allCases)
+    func lostServerSteerAckIsUncertainAndNeverResent(_ loss: LostAck) async throws {
+        let (store, bot, backend, bridge) = try await queueServerMessage { _ in
+            switch loss {
+            case .timeout: (0, URLError(.timedOut))
+            case .connectionLost: (0, URLError(.networkConnectionLost))
+            case .malformedReceipt: (200, ["delivered": "unknown"])
+            }
+        }
+        let row = try #require(bot.messages.first { $0.role == .user })
+        try await waitUntil(timeout: .seconds(15)) { row.metadata[SteerKey.steer] == "uncertain" }
+        #expect(row.metadata[TurnWaitCopy.key] == nil && !store.hasWaitingTurn(in: bot))
+        store.sendQueuedNextMessage()
+        let reopened = AppStore(storeURL: store.fileURL, autoStart: false, backendFactory: { _ in backend },
+                                keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        reopened.resumeRestoredNextMessages()
+        let savedBot = try #require(reopened.bots.first)
+        #expect(savedBot.messages.first { $0.id == row.id }?.metadata[SteerKey.steer] == "uncertain")
+        #expect(!reopened.hasWaitingTurn(in: savedBot) && !reopened.anyTurnRunning)
+        #expect(bridge.steered.all == ["First"] && backend.calls.all == ["send:First"])
+    }
+
+    @Test func serverSteerConnectFailureRetries() async throws {
+        let (store, bot, _, bridge) = try await queueServerMessage { attempt in
+            if attempt == 1 { return (0, URLError(.cannotConnectToHost)) }
+            return (200, ["delivered": true])
+        }
+        let row = try #require(bot.messages.first { $0.role == .user })
+        try await waitUntil(timeout: .seconds(15)) { row.metadata[SteerKey.steer] == "server" }
+        #expect(bridge.steered.all == ["First", "First"] && !store.hasWaitingTurn(in: bot))
+    }
+
+    @Test func refusedServerSteerWaitsForIdleThenDispatchesOnce() async throws {
+        let (store, bot, backend, bridge) = try await queueServerMessage { _ in (409, ["error": "No steerable session"]) }
+        try await bridge.steered.wait { $0 == ["First"] }
+        let reads = bridge.workspaceReads.all.count
+        try await bridge.workspaceReads.wait(ceiling: .seconds(15)) { $0.count >= reads + 2 }
+        #expect(store.hasWaitingTurn(in: bot) && backend.calls.all == ["send:First"])
+        bridge.ready()
+        try await backend.calls.wait(ceiling: .seconds(15)) { $0 == ["send:First", "send:First"] }
+        await backend.emit(.token("One"), .completed); await backend.end()
+        try await waitUntil { !store.anyTurnRunning }
+        #expect(bridge.steered.all == ["First"] && !store.hasWaitingTurn(in: bot))
+        #expect(bot.messages.filter { $0.role == .assistant }.map(\.content) == ["One"])
+    }
+
+    @Test func serverSteerFailedChatSavePreservesSubmittingClaim() async throws {
+        let (store, bot, _, bridge) = try await queueServerMessage { _ in (200, ["delivered": true]) }
+        let claim = try #require(store.turns.nextMessages.first)
+        // Simulate another writer changing the saved chat while the message waits.
+        var data = try Data(contentsOf: store.fileURL)
+        data.append(0x20)
+        try data.write(to: store.fileURL, options: .atomic)
+        try await waitUntil(timeout: .seconds(15)) { store.turns.saveFailing && !store.hasWaitingTurn(in: bot) }
+        let records = try store.journal().records(NextMessageRecord.self, kind: AppStore.nextMessageKind)
+        #expect(records.first { $0.id == claim.id }?.state == .submitting)
+        #expect(bridge.steered.all == ["First"])
     }
 
     @Test func promptReadyAfterQueuedSendIsCancelledDoesNotDispatch() async throws {
