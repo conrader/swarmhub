@@ -73,6 +73,7 @@ import UserNotifications
     var teamRegistrations: [String: Task<Bool, Error>] = [:]
     var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]
     @Published var sleepChanges: Set<UUID> = []
+    @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]
     @Published var teamErrors: [String: String] = [:]
     @Published var herdrCodejobReads: [String: HerdrCodejobRead] = [:]

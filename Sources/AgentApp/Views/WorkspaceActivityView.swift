@@ -93,6 +93,9 @@ extension AppStore {
             if let prompt = herdrPrompts[bot.id] { return item(.attention, prompt.title) }
             if let goal = bot.goal, goal.state == .waiting { return item(.attention, goal.detail.isEmpty ? goal.objective : goal.detail) }
             if !pendingHerdrBots(for: bot).isEmpty { return item(.attention, "Review a bot request") }
+            if let offer = pendingHerdrSleepRequests(for: bot).first {
+                return item(.attention, offer.request.sleeping ? "Review a sleep suggestion" : "Review a wake suggestion")
+            }
             if !pendingHerdrModels(for: bot).isEmpty { return item(.attention, "Review a model change") }
         case .group(let group):
             conversation = group
@@ -259,6 +262,11 @@ struct WorkspaceActivityView: View {
     var body: some View {
         let pending = remainingInboxes
         let receipts = visibleDecisions
+        // Keep Undo reachable after applying the last pending suggestion removes its activity row.
+        let confirmed = attentionOnly ? store.bots.filter { bot in
+            !bot.isHidden && !items.contains { $0.section == .attention && $0.chat.id == bot.id }
+                && store.herdrSleepRecords(for: bot).contains(where: \.fromInbox)
+        } : []
         let samples = sampleBots
         let cleared = items.isEmpty && servers.allSatisfy { ciFailures(on: $0).isEmpty && completions(on: $0).isEmpty }
         VStack(alignment: .leading, spacing: 0) {
@@ -291,7 +299,7 @@ struct WorkspaceActivityView: View {
                     .font(.callout).foregroundStyle(.secondary).padding(.horizontal).padding(.top, 6)
             }
             Group {
-                if cleared && receipts.isEmpty && samples.isEmpty {
+                if cleared && receipts.isEmpty && samples.isEmpty && confirmed.isEmpty {
                     ContentUnavailableView(attentionOnly ? "No pending items" : "No chat activity", systemImage: AppCommand.activity.icon,
                                            description: Text(attentionOnly ? "Requests, interrupted replies and failed checks appear here." : "Chats with pending work or unread messages appear here."))
                 } else {
@@ -339,6 +347,7 @@ struct WorkspaceActivityView: View {
                                     if row.section == .attention {
                                         if attentionOnly, case .bot(let manager) = row.chat, store.createsHerdrBots(manager) {
                                             HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true)
+                                            HerdrSleepRequestCard(manager: manager, inInbox: true)
                                         }
                                         ForEach(reviews) { review in
                                             let inspecting = selectedReview?.refers(to: review) == true
@@ -370,6 +379,9 @@ struct WorkspaceActivityView: View {
                                         }
                                     }
                                 }
+                            }
+                            ForEach(confirmed) { manager in
+                                HerdrSleepRequestCard(manager: manager, inInbox: true)
                             }
                             if cleared && receipts.isEmpty && !samples.isEmpty {
                                 Text("Recent decisions").font(.headline).accessibilityAddTraits(.isHeader)

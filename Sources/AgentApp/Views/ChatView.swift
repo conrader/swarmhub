@@ -225,6 +225,7 @@ struct ChatView: View {
                         HerdrAboutYouCard(bot: bot)
                         HerdrBotRequestCard(manager: bot, proposals: otherRequests)
                         HerdrModelChangeCard(manager: bot)
+                        HerdrSleepRequestCard(manager: bot)
                     }
                     if bot.backend == .herdr, !helpers.isEmpty {
                         HerdrHelperAgentsCard(helpers: helpers, tint: bot.colours, openTerminal: { helper in

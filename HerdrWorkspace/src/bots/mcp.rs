@@ -579,7 +579,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "bot_list",
-            "description": "List other bots on this SwarmHub server that you can message, along with open asks and hand-offs.",
+            "description": "List peers on this server with their live (sleeping) state, open asks and hand-offs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -1197,6 +1197,26 @@ mod tests {
             "trigger_outcome",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
+        }
+    }
+
+    #[test]
+    fn mcp_bot_list_marks_sleeping_peers() {
+        use crate::bots::{rules, testing, Settings};
+        let (_scratch, history) = testing::journal(&["Manager", "Research"]);
+        let peer = testing::bot(&history, "Research");
+        let mut main = testing::bot(&history, "Manager");
+        main.may_message = false;
+        for sleeping in [true, false] {
+            testing::set_sleeping(&history.db().unwrap(), &peer, sleeping, 1).unwrap();
+            let reply = handle_message(&json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"bot_list"}}), &|action| {
+                assert_eq!(action, Action::Bot(cli::Ask::List));
+                Ok(testing::at(&history, 1, &Settings::default(), |ctx| rules::list_text(ctx, &main)))
+            }).unwrap();
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("Research"));
+            assert_eq!(text.contains("\"Research\" (sleeping)"), sleeping);
         }
     }
 

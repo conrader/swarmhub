@@ -3,7 +3,7 @@ import SwiftUI
 import Testing
 @testable import AgentApp
 
-private func member(_ id: String, sleeping: Bool? = nil) -> [String: Any] {
+func sleepMember(_ id: String, sleeping: Bool? = nil) -> [String: Any] {
     var row: [String: Any] = ["id": id, "name": "Owner", "agent_name": "owner", "template": "", "model": "",
                               "instructions": "", "projects": [Int](), "main": false, "takes_messages": false,
                               "takes_initiative": true, "notifications": true]
@@ -15,13 +15,13 @@ private func member(_ id: String, sleeping: Bool? = nil) -> [String: Any] {
     let decoder = JSONDecoder()
     decoder.keyDecodingStrategy = .convertFromSnakeCase
     for value in [nil, false, true] as [Bool?] {
-        let data = try JSONSerialization.data(withJSONObject: member("owner", sleeping: value))
+        let data = try JSONSerialization.data(withJSONObject: sleepMember("owner", sleeping: value))
         let bot = try decoder.decode(HerdrClient.TeamMember.self, from: data)
         #expect(bot.sleeping == (value ?? false))
     }
 }
 
-@MainActor private func sleepFixture(_ handler: @escaping MockHTTPProtocol.Handler) -> (AppStore, HerdrServer, Bot) {
+@MainActor func sleepFixture(_ handler: @escaping MockHTTPProtocol.Handler) -> (AppStore, HerdrServer, Bot) {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let http = MockHTTPProtocol.serve(handler)
     let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://" + http.host)
@@ -66,7 +66,7 @@ private func member(_ id: String, sleeping: Bool? = nil) -> [String: Any] {
               let data = request.bodyData, (try? JSONSerialization.jsonObject(with: data)) as? [String: Bool] == ["sleeping": false]
         else { return (404, [:]) }
         writes.append(request)
-        return (200, ["bot": member(id, sleeping: false)])
+        return (200, ["bot": sleepMember(id, sleeping: false)])
     }
     store.setHerdrTakesMessages(false, for: bot)
     store.setHerdrKeepsReady(false, for: bot)

@@ -120,7 +120,11 @@ extension AppStore {
            let reply = manager.messages.last(where: { Self.herdrRequestID($0.id, pending.request) == pending.id }) {
             reply.metadata["roleReview." + pending.request.name.lowercased()] = "resolved"
         }
-        let handled = (defaults.stringArray(forKey: Self.herdrHandledRequestsKey) ?? []).filter { $0 != pending.id } + [pending.id]
+        markHerdrRequestHandled(pending.id)
+    }
+
+    func markHerdrRequestHandled(_ id: String) {
+        let handled = (defaults.stringArray(forKey: Self.herdrHandledRequestsKey) ?? []).filter { $0 != id } + [id]
         defaults.set(Array(handled.suffix(Self.herdrHandledRequestsKept)), forKey: Self.herdrHandledRequestsKey)
         objectWillChange.send()
     }

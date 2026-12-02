@@ -265,7 +265,11 @@ extension AppStore {
         if bot.backend == .herdr, !bot.isReadOnlyArchive { backend.aboutYou = HerdrAboutYou.note(aboutYou) }
         if createsHerdrBots(bot) { backend.aboutHow = HerdrAboutYou.how }
         // The main bot is told how to have the app change the bots' models; every other bot, who can.
-        if createsHerdrBots(bot) { backend.modelBrief = HerdrModelRequest.brief; backend.modelHow = HerdrModelRequest.how }
+        if createsHerdrBots(bot) {
+            backend.modelBrief = HerdrModelRequest.brief
+            backend.modelHow = HerdrModelRequest.how
+            if supportsSleep(bot) { backend.sleepBrief = HerdrSleepRequest.brief }
+        }
         else if bot.backend == .herdr, !bot.isReadOnlyArchive { backend.modelHow = HerdrModelRequest.elsewhere(main: herdrMainBot(on: herdrServer(for: bot))?.name) }
         // A turn on the event stream brings the agent's helpers with it (`herdrLive`).
         let botID = bot.id

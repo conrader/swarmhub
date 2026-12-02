@@ -1734,7 +1734,7 @@ pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
         .into_iter()
         .filter(|other| other.id != bot.id)
         .collect();
-    let mut text = if !bot.may_message {
+    let mut text = if !bot.may_message && !bot.main {
         "The person turned off messages to other bots for you. Ask the person instead.".to_owned()
     } else if others.is_empty() {
         "There is no other bot on this server.".to_owned()
@@ -1754,9 +1754,11 @@ pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
                 }
             ));
         }
-        text.push_str(&format!(
-            "\nWrite to one: {cmd} bot ask|tell|handoff NAME \"TEXT\""
-        ));
+        if bot.may_message {
+            text.push_str(&format!("\nWrite to one: {cmd} bot ask|tell|handoff NAME \"TEXT\""));
+        } else {
+            text.push_str("\nThe person turned off messages to other bots for you.");
+        }
         text
     };
     let minutes = |until: Option<i64>| {

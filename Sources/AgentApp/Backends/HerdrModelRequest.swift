@@ -110,14 +110,10 @@ struct HerdrModelRequest: Equatable, Sendable {
     /// What a server's main bot is told with its other notes, and once when it is already running: the block in a few
     /// words, because the notes share a small room (`HerdrClient.notesBytes`). `how` says the rest when it is needed.
     static let brief = """
-        To change which agent program or model bots run on, when the person asks for it, end your reply with a block like:
-
+        For a model change, end with this block. Use "decided" only for an explicit request. "bots" is "all" or a name list.
         ```swarmhub
         {"op":"\(op)","decision":"\(HerdrBotRequest.decidedWord)","bots":"\(allWord)","runtime":"Codex","model":"sol 6.2"}
         ```
-
-        "bots" is "\(allWord)" or a list of names. Use "decided" for an explicit request. SwarmHub matches the choice, \
-        applies it with Undo for the person, and tells you when it cannot.
         """
 
     /// What the main bot reads in front of a message that asks for a model change (`ManagementIntent.changesModel`).
