@@ -105,11 +105,17 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
     let cmd = ctx.cmd;
     Ok(match ask {
         Ask::List => Ok(rules::list_text(ctx, &bot)?),
+        Ask::DeliveryRead { id } => ctx.db.query_row(
+            "SELECT o.text FROM bot_outbox o JOIN journal t ON t.id=o.task
+             JOIN journal l ON l.core_id=t.core_id AND l.address=t.address AND l.created_ms=t.created_ms
+             WHERE l.launch_key=?1 AND o.bot=?2 AND o.id=?3",
+            params![key, bot.id, id], |r| r.get(0),
+        ).optional()?.ok_or_else(|| "No such delivery for this launch.".into()),
         Ask::FinalStatus { .. } | Ask::CompletionInbox { .. } | Ask::CompletionAck { .. } | Ask::Park { .. } | Ask::Job { .. } | Ask::JobReview { .. } => Err(UNKNOWN_BOT.into()),
-        Ask::Send { kind, to, text } => match rules::Kind::parse(&kind) {
+        Ask::Send { kind, to, text, options } => match rules::Kind::parse(&kind) {
             Some(kind) => {
                 let task = rules::newest_task(ctx.db, key, None)?;
-                rules::send(ctx, &bot, task, kind, &to, &text, "command")?
+                rules::send_with_options(ctx, &bot, task, kind, &to, &text, "command", &options)?
                     .map(|sent| sent.text).map_err(rules::SendRefusal::text)
             }
             None => Err("A message is an ask, a tell or a handoff.".to_owned()),
@@ -308,8 +314,8 @@ async fn tick(w: &Workspace) {
     if super::any(&w.history) {
         let _ = read_replies(w);
         let _ = super::write(&w.history, |ctx| {
-            rules::expire(ctx)?;
             rules::give_up(ctx)?;
+            rules::expire(ctx)?;
             plans::fire_due(ctx)?;
             plans::unanswered(ctx)?;
             plans::raise_due(ctx)?;
@@ -425,7 +431,6 @@ struct Waiting {
     completion: bool,
     helper_followup: bool,
     recoverable: bool,
-    checkin: bool,
     id: i64,
     bot: String,
     text: String,
@@ -447,7 +452,7 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     let waiting: Vec<Waiting> = db
         .prepare_cached(
             "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
-                    EXISTS(SELECT 1 FROM helper_followups f WHERE f.outbox=o.id),o.mission,o.cause='checkin'
+                    EXISTS(SELECT 1 FROM helper_followups f WHERE f.outbox=o.id),o.mission
              FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
              WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
                AND ((d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
@@ -464,7 +469,6 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     recoverable: row.get(4)?,
                     helper_followup: row.get(5)?,
                     mission: row.get(6)?,
-                    checkin: row.get(7)?,
                 })
             })?
             .collect()
@@ -816,15 +820,20 @@ fn compact_notes(bot: &Bot, auto: crate::bot_agent_settings::Autonomy, needs_ins
     if needs_instructions { notes::instructed(&bot.instructions, &notes) } else { notes }
 }
 
-fn checkin_task(history: &crate::History, key: &str, mut prefix: String, request: &str,
-               compact: impl FnOnce() -> String) -> Result<(String, bool), crate::StoreError> {
-    prefix.push_str(request);
-    if warm::task_fits(history, key, &prefix)? {
-        return Ok((prefix, true));
-    }
-    let mut text = compact();
-    text.push_str(request);
-    Ok((text, false))
+// Keep the full request inline whenever possible. A tight first-task envelope can instead
+// reference the same durable row, readable only by the launch to which the desk assigns it.
+fn first_outbox_task(history: &crate::History, key: &str, prefix: String, request: &str,
+                     outbox: i64, compact: impl FnOnce() -> String)
+    -> Result<Option<(String, bool)>, crate::StoreError>
+{
+    if crate::core::validate_task(request).is_err() { return Ok(None); }
+    let text = prefix + request;
+    if warm::task_fits(history, key, &text)? { return Ok(Some((text, true))); }
+    let notes = compact();
+    let text = format!("{notes}{request}");
+    if warm::task_fits(history, key, &text)? { return Ok(Some((text, false))); }
+    let reference = format!("{notes}Read the full task with MCP bot_delivery_read (id {outbox}) or `{} bot delivery-read {outbox}` before acting.", super::command());
+    Ok(warm::task_fits(history, key, &reference)?.then_some((reference, false)))
 }
 
 /// Types one waiting message into its bot's agent, starting the agent when none runs.
@@ -921,30 +930,31 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if needs_instructions {
         prefix = notes::instructed(&bot.instructions, &prefix);
     }
+    let mut request = item.text.clone();
     let mut sent_full_notes = unread;
-    let mut text = prefix;
     if let Some(id) = item.mission
-        && text.len() + item.text.len() > super::missions::REQUEST_BYTES
+        && prefix.len() + request.len() > super::missions::REQUEST_BYTES
     {
-        if text.len() + super::missions::MIN_REQUEST_BYTES > super::missions::REQUEST_BYTES {
-            // A large roster or executable path can crowd out even a short cycle. Keep the person's
-            // instructions and the complete operational rules; the MCP tools provide the team context.
+        if prefix.len() + super::missions::MIN_REQUEST_BYTES > super::missions::REQUEST_BYTES {
             sent_full_notes = false;
-            text = compact_notes(&bot, auto, needs_instructions, "mission");
+            prefix = compact_notes(&bot, auto, needs_instructions, "mission");
         }
-        let budget = super::missions::REQUEST_BYTES - text.len();
+        let budget = super::missions::REQUEST_BYTES.saturating_sub(prefix.len());
         match super::write(&w.history, |ctx| super::missions::resize_request(ctx, &bot, id, item.id, budget)) {
-            Ok(Some(request)) => text.push_str(&request),
+            Ok(Some(resized)) => request = resized,
             _ => return Outcome::Later,
         }
-    } else if item.checkin && unread {
-        match checkin_task(&w.history, &key, text, &item.text, || compact_notes(&bot, auto, needs_instructions, "team")) {
-            Ok((task, full)) => { text = task; sent_full_notes = full; }
+    }
+    let text = if unread {
+        match first_outbox_task(&w.history, &key, prefix, &request, item.id,
+                                || compact_notes(&bot, auto, needs_instructions, "team")) {
+            Ok(Some((task, full))) => { sent_full_notes &= full; task }
+            Ok(None) => return Outcome::Failed("it does not fit into one task.".into()),
             Err(_) => return Outcome::Later,
         }
     } else {
-        text.push_str(&item.text);
-    }
+        prefix + &request
+    };
     if crate::core::validate_task(&text).is_err() {
         return Outcome::Failed("it does not fit into one task.".into());
     }
@@ -1400,6 +1410,43 @@ mod tests {
     }
 
     #[test]
+    fn unread_message_and_checkin_fit() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        let key = testing::session(&history, "A", "t1");
+        let mut bot = testing::bot(&history, "A");
+        let auto = crate::bot_agent_settings::Autonomy::Balanced;
+        let body = "data ".repeat(480);
+        let roster = vec![testing::bot(&history, "B"); 200];
+        let full = notes::standing(&bot, &roster, "agent", true, auto, &[], &"context ".repeat(2100));
+        for request in [notes::ask("agent", "B", 2, &body, &Default::default()),
+                        notes::checkin("agent", 1, &body, None, now(), chrono_tz::UTC)] {
+            let (text, all) = first_outbox_task(&history, &key, full.clone(), &request, 1,
+                || compact_notes(&bot, auto, false, "team")).unwrap().unwrap();
+            assert!(!all && text.ends_with(&request));
+            assert!(text.contains(crate::command_reviewer::OPERATIONAL_APPROVAL.trim()));
+            assert!(crate::core::validate_task(&text).is_ok());
+        }
+        // Even the compact prefix can fill the envelope. Keep the person's rules and fetch
+        // the original request by its bound launch. An oversized request is still refused.
+        bot.instructions = "i".repeat(12 * 1024);
+        let request = "task".repeat(1000);
+        let db = crate::history::connection(history.file()).unwrap();
+        let id = db.query_row("INSERT INTO bot_outbox(bot,cause,text,created_ms,give_up_ms,task)
+            SELECT ?1,'message',?2,1,2,id FROM journal WHERE launch_key=?3 RETURNING id",
+            params![bot.id, request, key], |r| r.get::<_, i64>(0)).unwrap();
+        let (text, all) = first_outbox_task(&history, &key, notes::instructed(&bot.instructions, &full),
+            &request, id, || compact_notes(&bot, auto, true, "team")).unwrap().unwrap();
+        assert!(!all && text.contains("bot_delivery_read") && text.contains(&bot.instructions));
+        let other = testing::session(&history, "B", "t2");
+        for (launch, allowed) in [(&key, true), (&other, false)] {
+            let read = testing::at(&history, now(), &Default::default(), |ctx| perform(ctx, launch, Ask::DeliveryRead {id}));
+            assert_eq!(read.ok(), allowed.then(|| request.clone()));
+        }
+        assert!(first_outbox_task(&history, &key, full, &"x".repeat(crate::core::MAX_TASK_BYTES+1),
+            id, String::new).unwrap().is_none());
+    }
+
+    #[test]
     fn scheduled_checkin_fits_first_task_with_long_standing_instructions() {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
         let mut bot = testing::bot(&history, "Jarvis");
@@ -1418,8 +1465,8 @@ mod tests {
             let prefix = if inline { notes::instructed(&bot.instructions, &standing) } else { standing.clone() };
             if !inline { assert!(prefix.len() + request.len() < crate::core::MAX_TASK_BYTES); }
             assert!(!warm::task_fits(&history, &key, &format!("{prefix}{request}")).unwrap());
-            let (task, full) = checkin_task(&history, &key, prefix, &request,
-                || compact_notes(&bot, auto, inline, "team")).unwrap();
+            let (task, full) = first_outbox_task(&history, &key, prefix, &request, 17,
+                || compact_notes(&bot, auto, inline, "team")).unwrap().unwrap();
             assert!(!full && task.ends_with(&request));
             let wire = warm::first_message(&task, instructions, &[]).unwrap();
             assert!(wire.contains(&bot.instructions) && wire.len() < crate::core::MAX_TASK_BYTES);
@@ -1495,6 +1542,7 @@ mod tests {
             })
         };
         let send = |kind: &str| Ask::Send {
+            options: Default::default(),
             kind: kind.into(),
             to: "Infra".into(),
             text: "Hello".into(),

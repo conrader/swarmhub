@@ -283,13 +283,13 @@ fn waiting(history: &History, key: &str) -> Result<Option<Waiting>, StoreError> 
 
 /// Include the same saved instructions, JSON escaping and hints that the first send will apply.
 pub(crate) fn task_fits(history: &History, key: &str, task: &str) -> Result<bool, StoreError> {
-    if task.len() >= core::MAX_TASK_BYTES {
+    if core::validate_task(task).is_err() {
         return Ok(false);
     }
     let Some(waiting) = waiting(history, key)? else { return Ok(true); };
     let hints: Vec<_> = waiting.hints.iter().map(String::as_str).collect();
     Ok(first_message(task, &waiting.instructions, &hints)
-        .is_ok_and(|message| message.len() < core::MAX_TASK_BYTES))
+        .is_ok_and(|message| core::validate_task(&message).is_ok()))
 }
 
 fn mark(history: &History, launch: i64, column: &str) -> Result<(), StoreError> {

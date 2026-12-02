@@ -879,6 +879,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-codex-quota.sql"),
         include_str!("migrate-trigger-sources.sql"),
         include_str!("migrate-bot-sleep.sql"),
+        include_str!("migrate-bot-fyi-events.sql"),
     ]
 }
 
@@ -936,7 +937,16 @@ pub fn publish_reply(
     text: &str,
     event_key: Option<&str>,
 ) -> Result<bool, StoreError> {
-    let db = connection(path)?;
+    publish_reply_on(&connection(path)?, launch_key, source, text, event_key)
+}
+
+pub(crate) fn publish_reply_on(
+    db: &Connection,
+    launch_key: &str,
+    source: &str,
+    text: &str,
+    event_key: Option<&str>,
+) -> Result<bool, StoreError> {
     let changed = db.execute(
         "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, event_key)
          SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', ?2, ?3, ?4, ?5

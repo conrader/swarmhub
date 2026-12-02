@@ -300,17 +300,32 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
     }
     let ask = match name {
         "bot_list" => cli::Ask::List,
+        "bot_delivery_read" => cli::Ask::DeliveryRead { id: required_id(args, "id")? },
         "bot_ask" => cli::Ask::Send {
+            options: Default::default(),
             kind: "ask".into(),
             to: required_str(args, "to")?.to_owned(),
             text: required_str(args, "text")?.to_owned(),
         },
         "bot_tell" => cli::Ask::Send {
+            options: {
+                let flag = |name| args.get(name).map(|v: &Value| v.as_bool()
+                    .ok_or_else(|| format!("Argument `{name}` must be a boolean."))).transpose();
+                let options = cli::TellOptions {
+                    informational: flag("informational")?.unwrap_or(false),
+                    alert: flag("alert")?.unwrap_or(false),
+                    event_id: args.get("event_id").map(|v| v.as_str().map(str::to_owned)
+                        .ok_or("Argument `event_id` must be a string.")).transpose()?,
+                };
+                options.validate()?;
+                options
+            },
             kind: "tell".into(),
             to: required_str(args, "to")?.to_owned(),
             text: required_str(args, "text")?.to_owned(),
         },
         "bot_handoff" => cli::Ask::Send {
+            options: Default::default(),
             kind: "handoff".into(),
             to: required_str(args, "to")?.to_owned(),
             text: required_str(args, "text")?.to_owned(),
@@ -572,6 +587,15 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "bot_delivery_read",
+            "description": "Read the full text of a delivery assigned to this launch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer", "minimum": 1 } },
+                "required": ["id"], "additionalProperties": false
+            }
+        },
+        {
             "name": "bot_ask",
             "description": "Ask another bot a question. Its answer arrives later as a message to you; do not poll. Include all necessary context.",
             "inputSchema": {
@@ -591,7 +615,10 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "to": { "type": "string", "description": "Exact name of the target bot." },
-                    "text": { "type": "string", "description": "Information to share." }
+                    "text": { "type": "string", "description": "Information to share." },
+                    "informational": { "type": "boolean", "default": false, "description": "Suppress wake for allowlisted recipients. Incompatible with alert." },
+                    "alert": { "type": "boolean", "default": false, "description": "Wake the recipient and request a notification." },
+                    "event_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$", "description": "Idempotency key for an informational tell to any recipient. Reuse only with the same text." }
                 },
                 "required": ["to", "text"],
                 "additionalProperties": false
@@ -1075,6 +1102,29 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn tell_schema_and_arguments() {
+        let tools = tool_definitions();
+        let schema = &tools.as_array().unwrap().iter().find(|t| t["name"] == "bot_tell").unwrap()["inputSchema"];
+        assert_eq!(schema["properties"]["informational"]["default"], false);
+        assert_eq!(schema["properties"]["alert"]["default"], false);
+        assert_eq!(schema["properties"]["event_id"]["maxLength"], 128);
+        let mut args = json!({"to":"B", "text":"status", "informational":true, "event_id":"run-2"});
+        assert!(matches!(parse_tool_call("bot_tell", &args), Ok(Action::Bot(cli::Ask::Send { options, .. }))
+            if options.informational && options.event_id.as_deref() == Some("run-2")));
+        args["alert"] = json!(true);
+        assert!(parse_tool_call("bot_tell", &args).is_err());
+        args["alert"] = json!(false);
+        for key in [json!(""), json!("x".repeat(129)), json!("bad\nkey"), json!(42)] {
+            args["event_id"] = key;
+            assert!(parse_tool_call("bot_tell", &args).is_err());
+        }
+        args["event_id"] = json!("x".repeat(128));
+        assert!(parse_tool_call("bot_tell", &args).is_ok());
+        args["informational"] = json!("true");
+        assert!(parse_tool_call("bot_tell", &args).is_err());
+    }
+
+    #[test]
     fn mcp_handshake_and_tool_listing_follow_json_rpc_2() {
         let noop = |_: Action| -> Result<String, String> { unreachable!() };
         let init = handle_message(
@@ -1106,10 +1156,11 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 35);
+        assert_eq!(tools.len(), 36);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "bot_list",
+            "bot_delivery_read",
             "bot_ask",
             "bot_tell",
             "bot_handoff",
@@ -1210,6 +1261,7 @@ mod tests {
         assert_eq!(
             recorded[0],
             Action::Bot(cli::Ask::Send {
+                options: Default::default(),
                 kind: "ask".into(),
                 to: "Infra".into(),
                 text: "Which port?".into()

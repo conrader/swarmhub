@@ -20,6 +20,7 @@ async fn final_status_command_survives_history_refresh_without_a_ninth_delivery(
     let listener = helpers::fixture::listen(w.clone(), spool.clone());
     let command = async |key: &str, ask| helpers::fixture::ask(&spool, key, Action::Bot(ask)).await;
     let send = |kind: &str| Ask::Send {
+        options: Default::default(),
         kind: kind.into(), to: "Reviewer".into(), text: "Another question?".into(),
     };
     for id in [1, 3, 5, 7] {

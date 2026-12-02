@@ -383,7 +383,8 @@ async fn perform(
             return Ok((reply, None));
         }
         Action::Bot(ask) => {
-            let core_id = registered(w, &request.launch).await;
+            let own_delivery = matches!(ask, crate::bots::Ask::DeliveryRead { .. });
+            let core_id = registered_for(w, &request.launch, own_delivery).await;
             let text = crate::bots::answer(w, core_id, &request.launch, ask).await?;
             let reply = Reply {
                 text,
@@ -399,6 +400,10 @@ async fn perform(
 }
 
 async fn registered(w: &Workspace, key: &str) -> Result<String, String> {
+    registered_for(w, key, false).await
+}
+
+async fn registered_for(w: &Workspace, key: &str, own_delivery: bool) -> Result<String, String> {
     if key.len() != 32 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(UNREGISTERED.into());
     }
@@ -413,8 +418,8 @@ async fn registered(w: &Workspace, key: &str) -> Result<String, String> {
         .map_err(|_| STORAGE)?;
     match role {
         None => return Err(UNREGISTERED.into()),
-        Some(true) => return Err("This bot can only read documents and reply.".into()),
-        Some(false) => {}
+        Some(true) if !own_delivery => return Err("This bot can only read documents and reply.".into()),
+        Some(_) => {}
     }
     Ok(core_id)
 }

@@ -272,11 +272,7 @@ fn named(db: &Connection, sender: &Bot, to: &str) -> rusqlite::Result<Result<Bot
         [] => Err(format!(
             "No bot named \"{to}\" can be written to here, so nothing was sent. {roster}"
         )),
-        [one] if one.sleeping => Err(format!("\"{to}\" is sleeping. Wait until the person wakes it before sending a message.")),
-        [one] if one.takes_messages => Ok((*one).clone()),
-        [_] => Err(format!(
-            "\"{to}\" does not take messages from other bots, so nothing was sent. Tell the person if you need it: they can allow it in that bot's settings."
-        )),
+        [one] => Ok((*one).clone()),
         _ => Err(format!(
             "More than one bot here is named \"{to}\", so nothing was sent. Tell the person: they have to rename one."
         )),
@@ -434,8 +430,30 @@ pub(crate) fn send(
     text: &str,
     via: &str,
 ) -> rusqlite::Result<Result<Sent, SendRefusal>> {
+    send_with_options(ctx, sender, task, kind, to, text, via, &Default::default())
+}
+
+pub(crate) fn send_with_options(
+    ctx: &Ctx<'_>,
+    sender: &Bot,
+    task: Option<i64>,
+    kind: Kind,
+    to: &str,
+    text: &str,
+    via: &str,
+    options: &super::cli::TellOptions,
+) -> rusqlite::Result<Result<Sent, SendRefusal>> {
+    if let Err(why) = options.validate() {
+        return Ok(Err(SendRefusal::Other(why)));
+    }
+    if kind != Kind::Tell && (options.informational || options.alert) {
+        return Ok(Err(SendRefusal::Other("Delivery options apply only to tells.".into())));
+    }
     if !sender.may_message {
         return Ok(Err(SendRefusal::Other("The person turned off messages to other bots for you, so nothing was sent. Ask the person instead.".into())));
+    }
+    if options.informational && text.trim().chars().count() > blocks::MESSAGE_CHARS {
+        return Ok(Err(SendRefusal::Other("An informational tell accepts up to 4000 characters.".into())));
     }
     let Some(text) = clean(text, blocks::MESSAGE_CHARS) else {
         return Ok(Err(SendRefusal::Other(
@@ -446,6 +464,35 @@ pub(crate) fn send(
         Ok(receiver) => receiver,
         Err(refusal) => return Ok(Err(SendRefusal::Other(refusal))),
     };
+    // Check before allocating work or charging a new message against either limit.
+    let event = if let Some(key) = &options.event_id {
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let saved: Option<(i64, String)> = ctx.db.query_row(
+            "SELECT message,body_sha256 FROM bot_fyi_events WHERE sender=? AND receiver=? AND event_id=?",
+            params![sender.id, receiver.id, key], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        if let Some((id, original)) = saved {
+            return Ok(if digest == original {
+                Ok(Sent { id, text: format!("Sent tell #{id} to \"{}\". No answer will come.", notes::line(&receiver.name)) })
+            } else {
+                Err(SendRefusal::Other("Event ID conflict: the previous tell had different text.".into()))
+            });
+        }
+        Some((key, digest))
+    } else {
+        None
+    };
+    // A replay of an already committed event sends nothing, even if the recipient has since paused.
+    if receiver.sleeping || !receiver.takes_messages {
+        let name = notes::line(&receiver.name);
+        let reason = if receiver.sleeping {
+            format!("\"{name}\" is sleeping. Wait until the person wakes it before sending a message.")
+        } else {
+            format!("\"{name}\" does not take messages from other bots, so nothing was sent. Tell the person if you need it: they can allow it in that bot's settings.")
+        };
+        return Ok(Err(SendRefusal::Other(reason)));
+    }
     let work = work_for(ctx, sender, task)?;
     let (from, name) = (notes::line(&sender.name), notes::line(&receiver.name));
     if work.state != "open" {
@@ -546,25 +593,38 @@ pub(crate) fn send(
             message: Some(id),
             ..About::default()
         };
-        entry(ctx, bot, "message", &text, about, false, false)?;
+        let notify = options.alert && bot == &receiver.id;
+        entry(ctx, bot, "message", &text, about, notify, notify)?;
     }
-    let from_person = work.origin == "person";
-    let typed = match kind {
-        Kind::Ask => notes::ask(ctx.cmd, &sender.name, id, &text, ctx.set),
-        Kind::Tell => notes::tell(&sender.name, id, &text),
-        Kind::Handoff => notes::handoff(ctx.cmd, &sender.name, id, &text, ctx.set, from_person),
-    };
-    post(
-        ctx,
-        Post {
-            bot: &receiver.id,
-            text: &typed,
-            cause: "message",
-            message: Some(id),
-            work: Some(work.id),
-            ..Post::default()
-        },
-    )?;
+    if let Some((key, digest)) = event {
+        ctx.db.execute(
+            "INSERT INTO bot_fyi_events(sender,receiver,event_id,message,body_sha256,created_ms) VALUES(?,?,?,?,?,?)",
+            params![sender.id, receiver.id, key, id, digest, ctx.now],
+        )?;
+    }
+    let silent = options.informational && ctx.db.query_row(
+        "SELECT value FROM bot_state WHERE key='silent_tell_recipients'", [], |r| r.get::<_, String>(0)
+    ).optional()?.and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+        .is_some_and(|ids| ids.contains(&receiver.id));
+    if !silent {
+        let from_person = work.origin == "person";
+        let typed = match kind {
+            Kind::Ask => notes::ask(ctx.cmd, &sender.name, id, &text, ctx.set),
+            Kind::Tell => notes::tell(&sender.name, id, &text),
+            Kind::Handoff => notes::handoff(ctx.cmd, &sender.name, id, &text, ctx.set, from_person),
+        };
+        post(
+            ctx,
+            Post {
+                bot: &receiver.id,
+                text: &typed,
+                cause: "message",
+                message: Some(id),
+                work: Some(work.id),
+                ..Post::default()
+            },
+        )?;
+    }
     let text = match kind {
         Kind::Ask => format!(
             "Sent ask #{id} to \"{name}\". Its answer comes to you later as a message, also when you are not working: do not wait or poll for it. Finish your reply now and say that you asked."
@@ -663,6 +723,7 @@ fn back(
         |row| row.get(0),
     ).optional()? {
         typed(ctx, outbox)?;
+        ctx.db.execute("UPDATE bot_outbox SET outcome='replied' WHERE id=?", [outbox])?;
     }
     let id: i64 = ctx.db.query_row(
         "INSERT INTO bot_messages (work,kind,sender,receiver,text,about,state,via,sent_ms)
@@ -930,7 +991,8 @@ pub(crate) fn expire(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
 pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
     let result: Option<(Option<String>,i64)> = ctx.db.query_row(
         "SELECT j.state,o.give_up_ms FROM bot_outbox o LEFT JOIN journal j ON j.id=o.task
-         WHERE o.id=? AND o.state='typing' AND o.cause IN ('message','outcome','checkin')",
+         WHERE o.id=? AND o.cause IN ('message','outcome','checkin')
+           AND (o.state='typing' OR (o.state='failed' AND o.delivery_receipt='uncertain' AND j.state='sent'))",
         [id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((state, deadline)) = result else { return Ok(false); };
     match state.as_deref() {
@@ -1036,13 +1098,21 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     // Read it before expiring an attempt or running the check-in's answer timer.
     let settled = ctx.db.prepare_cached(
         "SELECT o.id FROM bot_outbox o JOIN journal j ON j.id=o.task
-         WHERE o.cause='checkin' AND o.state='typing' AND j.state IN ('sent','not_sent')",
+         WHERE o.cause IN ('message','outcome','checkin')
+           AND ((o.state='typing' AND j.state IN ('sent','not_sent'))
+             OR (o.state='failed' AND o.delivery_receipt='uncertain' AND j.state='sent'))
+           AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
     for id in settled { reconcile_delivery(ctx, id)?; }
-    // Outcomes have no recipient acknowledgement command. Close an uncertain
-    // attempt at its deadline without replaying it or claiming it was delivered.
+    // A transport call may still be returning when its cutoff arrives. Arm the associated
+    // answer timer even if reconcile_delivery has not yet observed the ambiguous journal row.
+    ctx.db.execute("UPDATE bot_messages AS m SET deadline_ms=o.give_up_ms FROM bot_outbox AS o
+        WHERE o.cause='message' AND o.state='typing' AND o.delivery_receipt='uncertain'
+          AND o.give_up_ms<=? AND m.id=o.message AND m.state='open' AND m.deadline_ms IS NULL",
+        [ctx.now])?;
+    // Close ambiguous attempts at their cutoff without replaying or claiming delivery.
     let uncertain = ctx.db.execute("UPDATE bot_outbox SET state='failed',detail='The delivery deadline passed without confirmation.'
-        WHERE cause IN ('outcome','checkin') AND state='typing' AND delivery_receipt='uncertain' AND give_up_ms<=?1
+        WHERE cause IN ('message','outcome','checkin') AND state='typing' AND delivery_receipt='uncertain' AND give_up_ms<=?1
           AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)", [ctx.now])?;
     let late: Vec<i64> = ctx
         .db
@@ -1165,6 +1235,8 @@ pub(crate) fn floor(ctx: &Ctx<'_>, key: &str) -> rusqlite::Result<()> {
 
 /// What the workspace typed as the task with this journal row.
 struct Typed {
+    task: i64,
+    uncertain: bool,
     outbox: i64,
     cause: String,
     message: Option<i64>,
@@ -1208,13 +1280,17 @@ pub(crate) fn on_reply(
         .query_map(params![key, previous, reply], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     let mut typed = Vec::new();
+    let mut newest_person_task = false;
     for task in &tasks {
         let found = db
             .query_row(
-                "SELECT id,cause,message,checkin,promise,quiet,goal,mission FROM bot_outbox WHERE task=?1",
+                "SELECT id,cause,message,checkin,promise,quiet,goal,mission,delivery_receipt IS 'uncertain' FROM bot_outbox
+                 WHERE task=?1",
                 [task],
                 |row| {
                     Ok(Typed {
+                        task: *task,
+                        uncertain: row.get(8)?,
                         outbox: row.get(0)?,
                         cause: row.get(1)?,
                         message: row.get(2)?,
@@ -1227,18 +1303,20 @@ pub(crate) fn on_reply(
                 },
             )
             .optional()?;
-        typed.extend(found);
+        newest_person_task = found.is_none();
+        if let Some(item) = found {
+            // A chat reply can be a follow-up to earlier work even when only one peer task
+            // was attempted. Require the exact message response or a settled journal receipt.
+            if item.uncertain && item.checkin.is_none() {
+                let sent: bool = db.query_row("SELECT state='sent' FROM journal WHERE id=?", [task], |r| r.get(0))?;
+                if !sent { continue; }
+            }
+            typed.push(item);
+        }
     }
     // `ours`: the newest thing typed before this reply came from the workspace, so the reply is the bot speaking
     // by itself. `only_ours`: nothing the person wrote is part of the turn at all.
-    let ours = tasks.last().is_some_and(|task| {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM bot_outbox WHERE task=?1)",
-            [task],
-            |row| row.get(0),
-        )
-        .unwrap_or(false)
-    });
+    let ours = typed.last().is_some_and(|item| Some(&item.task) == tasks.last());
     let only_ours = ours && typed.len() == tasks.len();
     let newest = typed.last();
     let visible = blocks::visible(text);
@@ -1253,7 +1331,7 @@ pub(crate) fn on_reply(
         None => None,
     };
     // The person wrote to the bot and got its answer: a goal that waited for their decision goes on.
-    if step.is_none() && !tasks.is_empty() && !ours {
+    if step.is_none() && newest_person_task {
         goals::person_answered(ctx, &bot.id)?;
     }
     let goal_news = |ctx: &Ctx<'_>| -> rusqlite::Result<()> {
@@ -1396,16 +1474,13 @@ pub(crate) fn on_reply(
             },
         )?;
     }
-    for typed in &typed {
-        if typed.checkin.is_some() {
-            db.execute("UPDATE bot_outbox SET state='typed', delivery_receipt='acknowledged',
-                typed_ms=coalesce(typed_ms,?2), outcome='replied', detail=NULL WHERE id=?1",
-                params![typed.outbox, ctx.now])?;
-            continue;
+    for item in &typed {
+        if item.uncertain || item.checkin.is_some() {
+            self::typed(ctx, item.outbox)?;
         }
         db.execute(
-            "UPDATE bot_outbox SET outcome=coalesce(outcome,'replied') WHERE id=?1",
-            [typed.outbox],
+            "UPDATE bot_outbox SET outcome=CASE WHEN ?2 THEN 'replied' ELSE coalesce(outcome,'replied') END WHERE id=?1",
+            params![item.outbox, item.uncertain || item.checkin.is_some()],
         )?;
     }
     let mut quiet = false;
@@ -1822,6 +1897,151 @@ mod tests {
         testing::at(history, now, set, |ctx| {
             close(ctx, &bot, id, closing, "command")
         })
+    }
+
+    #[test]
+    fn pilot_routing_and_idempotency() {
+        use crate::bots::cli::TellOptions;
+        let (_dir, history) = testing::journal(&["A", "B", "C"]);
+        let sender = testing::bot(&history, "A");
+        let set = Settings::default();
+        let db = crate::history::connection(history.file()).unwrap();
+        db.execute("INSERT INTO bot_state VALUES('silent_tell_recipients','[\"b-id\"]')", []).unwrap();
+        let send = |to: &str, body: &str, opts: &TellOptions| {
+            testing::at(&history, T0, &set, |ctx|
+                send_with_options(ctx, &sender, None, Kind::Tell, to, body, "command", opts))
+                .map(|s| s.id).map_err(SendRefusal::text)
+        };
+        let fyi = TellOptions { informational: true, event_id: Some("build:1".into()), ..Default::default() };
+        let id = send("B", "status", &fyi).unwrap();
+        assert_eq!(send("B", " status ", &fyi), Ok(id));
+        assert!(send("B", "different", &fyi).unwrap_err().contains("conflict"));
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_messages WHERE state='sent'"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_fyi_events"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 0);
+        let rows = entries(&db, &Lines {limit: 5, ..Default::default()}).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.code.as_deref(), Some("tell"));
+            assert!(!row.notify && row.kind == "message");
+            assert_eq!(row.direction, Some(if row.bot == sender.id { "out" } else { "in" }));
+            let message = row.message.unwrap();
+            assert_eq!((message.id, message.from.name.as_str(), message.to.name.as_str()), (id, "A", "B"));
+        }
+        db.execute("UPDATE bots SET sleeping=1 WHERE id='b-id'", []).unwrap();
+        assert_eq!(send("B", "status", &fyi), Ok(id));
+        db.execute("UPDATE bots SET sleeping=0 WHERE id='b-id'", []).unwrap();
+        let no_key = TellOptions { informational: true, ..Default::default() };
+        assert_ne!(send("B", "status", &no_key).unwrap(), send("B", "status", &no_key).unwrap());
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 0);
+        let waking = send("C", "status", &fyi).unwrap();
+        assert_eq!(send("C", "status", &fyi), Ok(waking));
+        let alert = TellOptions { alert: true, ..Default::default() };
+        send("B", "decision", &alert).unwrap();
+        send("B", "legacy", &Default::default()).unwrap();
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_history WHERE notify=1 AND bot='b-id'"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 3);
+        for kind in [Kind::Ask, Kind::Handoff] {
+            sent(&history, T0+1, &set, "A", kind, "B", "action").unwrap();
+        }
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 5);
+        db.execute("DELETE FROM bot_state WHERE key='silent_tell_recipients'", []).unwrap();
+        assert_eq!(send("B", "status", &fyi), Ok(id));
+        send("B", "after rollback", &no_key).unwrap();
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 6);
+    }
+
+    #[test]
+    fn pilot_respects_delivery_controls() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        let sender = testing::bot(&history, "A");
+        let set = Settings { messages_per_window: 1, ..Settings::default() };
+        let db = crate::history::connection(history.file()).unwrap();
+        db.execute("INSERT INTO bot_state VALUES('silent_tell_recipients','[\"b-id\"]')", []).unwrap();
+        let fyi = super::super::cli::TellOptions { informational: true, ..Default::default() };
+        let send = || testing::at(&history, T0, &set, |ctx|
+            send_with_options(ctx, &sender, None, Kind::Tell, "B", "news", "command", &fyi)).map_err(SendRefusal::text);
+        db.execute("UPDATE bots SET sleeping=1 WHERE id='b-id'", []).unwrap();
+        assert!(send().unwrap_err().contains("sleeping"));
+        db.execute("UPDATE bots SET sleeping=0,takes_messages=0 WHERE id='b-id'", []).unwrap();
+        assert!(send().unwrap_err().contains("does not take"));
+        db.execute("UPDATE bots SET takes_messages=1 WHERE id='b-id'", []).unwrap();
+        assert!(send().is_ok());
+        assert!(send().unwrap_err().contains("limit"));
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_messages"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 0);
+    }
+
+    #[test]
+    fn historical_uncertain_receipt() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        let db = crate::history::connection(history.file()).unwrap();
+        db.execute_batch("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+            VALUES('fixture','b','task','start_not_observed','delivery',1);
+            INSERT INTO bot_outbox(bot,cause,text,state,outcome,delivery_receipt,created_ms,give_up_ms,task)
+            VALUES('b-id','message','ambiguous','typing','replied','uncertain',1,2,last_insert_rowid()),
+                  ('b-id','message','confirmed','typed','replied','acknowledged',1,2,NULL),
+                  ('b-id','checkin','historical','typing','replied','uncertain',1,2,NULL)").unwrap();
+        db.execute_batch(include_str!("../migrate-bot-fyi-events.sql")).unwrap();
+        testing::at(&history, T0, &Settings::default(), give_up);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='failed' AND outcome IS NULL
+            AND delivery_receipt='uncertain' AND typed_ms IS NULL"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='typed' AND outcome='replied'"), 1);
+    }
+
+    #[test]
+    fn sent_after_cutoff() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        let set = Settings::default();
+        let ask = sent(&history, T0, &set, "A", Kind::Ask, "B", "status").unwrap();
+        let db = crate::history::connection(history.file()).unwrap();
+        let task: i64 = db.query_row("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+            VALUES('fixture','b','task','pending','delivery',?1) RETURNING id", [T0], |r| r.get(0)).unwrap();
+        db.execute("UPDATE bot_outbox SET task=?1,state='typing',delivery_receipt='uncertain',give_up_ms=?2
+            WHERE message=?3", params![task,T0+1,ask]).unwrap();
+        testing::at(&history, T0+1, &set, |ctx| { give_up(ctx)?; expire(ctx) });
+        assert_eq!(state(&history, ask), "expired");
+        db.execute("UPDATE journal SET state='sent' WHERE id=?1", [task]).unwrap();
+        for at in [T0+2,T0+3] { testing::at(&history, at, &set, give_up); }
+        assert_eq!(count(&history, "SELECT typed_ms FROM bot_outbox WHERE cause='message'
+            AND state='typed' AND delivery_receipt='acknowledged' AND detail IS NULL"), T0+2);
+        assert_eq!(state(&history, ask), "expired");
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE cause='outcome'"), 1);
+    }
+
+    #[test]
+    fn uncertain_turn_and_cutoff() {
+        for mixed in [false, true] {
+            let (_dir, history) = testing::journal(&["A", "B"]);
+            let set = Settings::default();
+            let key = testing::session(&history, "B", "t1");
+            replied(&history, "B", &key, "Initial reply", T0, &set);
+            let kind = if mixed { Kind::Tell } else { Kind::Ask };
+            let id = sent(&history, T0, &set, "A", kind, "B", "status").unwrap();
+            let db = crate::history::connection(history.file()).unwrap();
+            let insert = |state: &str| db.query_row(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 SELECT core_id,address,created_ms,agent,'task',?2,'request',?3 FROM journal WHERE launch_key=?1 RETURNING id",
+                params![key, state, T0], |r| r.get::<_, i64>(0)).unwrap();
+            let task = insert("start_not_observed");
+            db.execute("UPDATE bot_outbox SET task=?2,state='typing',give_up_ms=?3 WHERE message=?1",
+                params![id, task, T0+10]).unwrap();
+            let outbox = count(&history, "SELECT id FROM bot_outbox");
+            testing::at(&history, T0+1, &set, |ctx| reconcile_delivery(ctx, outbox));
+            if mixed { insert("sent"); }
+            replied(&history, "B", &key, "Finished", T0+2, &set);
+            assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE outcome IS NULL AND state='typing'"), 1);
+            if mixed {
+                testing::at(&history, T0+10, &set, give_up);
+                assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='failed' AND delivery_receipt='uncertain'
+                    AND typed_ms IS NULL AND outcome IS NULL"), 1);
+            } else {
+                closed(&history, T0+3, &set, "B", id, Closing::Reply("Result")).unwrap();
+                assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='typed' AND delivery_receipt='acknowledged'
+                    AND typed_ms IS NOT NULL AND detail IS NULL AND outcome='replied'"), 1);
+            }
+            assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE cause='message'"), 1);
+        }
     }
 
     #[test]
