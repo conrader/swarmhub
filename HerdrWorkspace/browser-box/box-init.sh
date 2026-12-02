@@ -92,10 +92,12 @@ vnc 5901 -input KMB
 
 # The tool port opens only once Chrome answers on its DevTools port: the bridge counts the box as
 # started when the tool port answers, and a first call before Chrome listens would fail.
+chrome_up=""
 for _ in $(seq 1 300); do
-  (exec 3<>/dev/tcp/127.0.0.1/9222) 2>/dev/null && break
+  (exec 3<>/dev/tcp/127.0.0.1/9222) 2>/dev/null && { chrome_up=1; break; }
   sleep 0.1
 done
+[ -n "$chrome_up" ] || { echo "box-init: Chrome did not open its DevTools port within 30 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 
 socat TCP-LISTEN:5902,bind="$BOX_IP",range="$DOOR_IP"/32,fork,reuseaddr \
   EXEC:"/usr/local/bin/playwright-mcp --cdp-endpoint http\://127.0.0.1\:9222" &  # socat needs ':' escaped
