@@ -142,6 +142,9 @@ struct InfoPanel: View {
 
     private var overview: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let mission = store.liveMission(for: bot) {
+                MissionStatusView(bot: bot, mission: mission)
+            }
             let instructions = bot.outboundPersona.trimmingCharacters(in: .whitespacesAndNewlines)
             if !instructions.isEmpty, instructions != Bot.defaultPersona {
                 BotInstructions(text: instructions)
