@@ -127,4 +127,20 @@ extension AppStore {
         guard let target, let (bot, _) = actionConversation(target), bot.backend == .herdr, !bot.isDemo else { return false }
         return herdrServer(for: bot).kind == .local
     }
+
+    /// Where the files this bot reply links to can be fetched from: the server the reply came from (else the bot's
+    /// current one), asked for that bot's own folder. Nil for a reply that is not a Herdr bot's.
+    func linkedFiles(_ message: ChatMessage, target: ConversationActionTarget?) -> LinkedBotFiles? {
+        guard message.role == .assistant, let target, let (bot, _) = actionConversation(target), bot.backend == .herdr, !bot.isDemo else { return nil }
+        if let receipt = message.metadata["herdrJournal"] ?? message.metadata["herdrTeamEntry"],
+           let key = receipt.split(separator: " ").first, let colon = key.lastIndex(of: ":") {
+            return LinkedBotFiles(serverID: String(key[..<colon]), botID: bot.id)
+        }
+        return LinkedBotFiles(serverID: herdrServer(for: bot).id, botID: bot.id)
+    }
+
+    func linkedBotFile(_ file: LinkedBotFile) async throws -> Data {
+        guard let server = herdrServer(id: file.serverID) else { throw BackendError.unavailable("The server this reply came from is no longer configured.") }
+        return try await herdrClient(for: server).linkedFile(file)
+    }
 }

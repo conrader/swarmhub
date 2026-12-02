@@ -24,7 +24,8 @@ struct MarkdownContent: View {
                 switch block {
                 case .markdown(let text):
                     ProseBlock(text: text, rendered: rendered.prose, replyID: message.id, helperMedia: helperMedia, published: helperMedia?.published ?? message.publishedResults,
-                               localMedia: helperMedia.map { $0.server.kind == .local } ?? store.replyMediaIsOnThisMac(message, target: actionTarget))
+                               localMedia: helperMedia.map { $0.server.kind == .local } ?? store.replyMediaIsOnThisMac(message, target: actionTarget),
+                               linkedFiles: helperMedia == nil ? store.linkedFiles(message, target: actionTarget) : nil)
                 case .code(_, let body):
                     if let run = rendered.run { CodeBlock(code: body, run: run) }
                 case .choices(let prompt, let options):
@@ -72,9 +73,17 @@ struct ProseBlock: View {
     var helperMedia: HelperReplyMedia?
     var published: HerdrReplyResults?
     var localMedia = false
+    /// Where a remote bot's server sends files this reply only linked to (from that bot's own folder).
+    var linkedFiles: LinkedBotFiles? = nil
+    @EnvironmentObject private var store: AppStore
     @State private var selectedMedia: ReplyMediaLink?
-    /// A linked path on a remote bot's machine that this reply did not publish: nothing on this Mac can open it.
-    @State private var serverOnlyFile: String?
+    /// A linked path on a remote bot's machine this Mac cannot open: the name, and the server's reason when it refused.
+    @State private var serverOnlyFile: (name: String, reason: String?)?
+    /// A linked file the bot's server sent, shown in the publication sheet.
+    @State private var linkedFile: LinkedFilePreview?
+    /// The linked file being fetched, shown under the reply until it opens or fails; a click on another link replaces it.
+    @State private var openingLinked: LinkedBotFile?
+    @State private var openingTask: Task<Void, Never>?
     private func publishedFile(_ link: ReplyMediaLink) -> HerdrPublishedResult? { published?.publication(forLink: link.url) }
     private var blocks: [TranscriptText.Prose] {
         if let rendered { return rendered }
@@ -90,19 +99,19 @@ struct ProseBlock: View {
                 .previewReplyLinks { url in
                     guard replyID != nil else { return false }
                     // A path the reply published opens that publication, whatever its type, not a path on this Mac.
-                    if let local = ReplyMediaLink.localFileURL(url), published?.publication(forLink: local) != nil {
+                    switch ReplyLinkAction.resolve(url, published: published, media: media.map(\.url), localMedia: localMedia, linkedFiles: linkedFiles) {
+                    case .publication(let local):
                         selectedMedia = media.first { $0.url == local } ?? ReplyMediaLink(url: local, title: local.lastPathComponent)
-                        return true
+                    case .media(let file):
+                        selectedMedia = media.first { $0.url == file }
+                    case .linked(let file):
+                        openLinked(file)
+                    case .serverOnly(let name):
+                        serverOnlyFile = (name, nil)
+                    case .none:
+                        return false
                     }
-                    if let file = ReplyMediaLink.fileURL(url), let link = media.first(where: { $0.url == file }) {
-                        selectedMedia = link
-                        return true
-                    }
-                    if !localMedia, let local = ReplyMediaLink.localFileURL(url) {
-                        serverOnlyFile = local.lastPathComponent
-                        return true
-                    }
-                    return false
+                    return true
                 }
             if let replyID = mediaID {
                 let previews = media.filter { publishedFile($0) == nil }
@@ -113,6 +122,13 @@ struct ProseBlock: View {
                         ReplyMediaPreview(link: link, messageID: replyID, isLocal: localMedia, inGallery: gallery) { selectedMedia = link }
                     }
                 }
+            }
+            if let openingLinked {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(openingLinked.openingLabel).font(.caption).foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
             }
             let urls = ChatCardParser.bareURLs(in: text)
             if !urls.isEmpty { LinkPillRow(urls: urls) }
@@ -126,10 +142,14 @@ struct ProseBlock: View {
                 }
             }
         }
-        .alert("\(serverOnlyFile ?? "This file") is on the bot’s machine", isPresented: Binding { serverOnlyFile != nil } set: { if !$0 { serverOnlyFile = nil } }) {
+        .alert(serverOnlyFile?.reason == nil ? "\(serverOnlyFile?.name ?? "This file") is on the bot’s machine" : "SwarmHub could not open \(serverOnlyFile?.name ?? "this file")",
+               isPresented: Binding { serverOnlyFile != nil } set: { if !$0 { serverOnlyFile = nil } }) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("This reply did not publish it to SwarmHub, so this Mac cannot open it. Ask the bot to publish the file.")
+            Text(serverOnlyFile?.reason ?? "This reply did not publish it to SwarmHub, so this Mac cannot open it. Ask the bot to publish the file.")
+        }
+        .sheet(item: $linkedFile) { shown in
+            HerdrResultSheet(linked: shown.file, preview: shown.local)
         }
         .sheet(item: $selectedMedia) { link in
             if let replyID, let published, let item = publishedFile(link) {
@@ -139,6 +159,34 @@ struct ProseBlock: View {
                     ReplyMediaPreview(link: link, messageID: replyID, isLocal: localMedia, expanded: true) {}
                 }
             }
+        }
+    }
+}
+
+/// A linked file fetched from the bot's server, ready for the publication sheet.
+private struct LinkedFilePreview: Identifiable {
+    let file: LinkedBotFile
+    let local: PublishedLocalFile
+    var id: String { file.id }
+}
+
+extension ProseBlock {
+    /// Fetches first, so a refusal shows as the alert with the server's reason instead of an empty sheet.
+    fileprivate func openLinked(_ file: LinkedBotFile) {
+        // The same file again: it is already on its way, and the line under the reply says so.
+        guard openingLinked != file else { return }
+        openingTask?.cancel()
+        openingLinked = file
+        openingTask = Task { @MainActor in
+            do {
+                let data = try await store.linkedBotFile(file)
+                try Task.checkCancellation()
+                linkedFile = LinkedFilePreview(file: file, local: try PublishedLocalFile(data: data, title: file.name))
+            } catch {
+                if Task.isCancelled { return }
+                serverOnlyFile = (file.name, error.localizedDescription)
+            }
+            if openingLinked == file { openingLinked = nil; openingTask = nil }
         }
     }
 }

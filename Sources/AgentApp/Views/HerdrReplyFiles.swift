@@ -235,24 +235,45 @@ private struct PublishedResultRow: View {
 }
 
 struct HerdrResultSheet: View {
+    /// A file the reply published, or one it only linked to in its bot's own folder on the server.
+    enum Source {
+        case published(messageID: UUID, serverID: String, item: HerdrPublishedResult)
+        case linked(LinkedBotFile)
+    }
+
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    let messageID: UUID
-    let serverID: String
-    let item: HerdrPublishedResult
+    let source: Source
     let preview: PublishedLocalFile?
     @State private var downloaded: PublishedLocalFile?
     private var file: URL? { (preview ?? downloaded)?.url }
     @State private var error: String?
 
+    init(messageID: UUID, serverID: String, item: HerdrPublishedResult, preview: PublishedLocalFile?) {
+        source = .published(messageID: messageID, serverID: serverID, item: item)
+        self.preview = preview
+    }
+
+    init(linked: LinkedBotFile, preview: PublishedLocalFile?) {
+        source = .linked(linked)
+        self.preview = preview
+    }
+
+    private var title: String {
+        switch source {
+        case .published(_, _, let item): item.title
+        case .linked(let linked): linked.name
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(item.title).font(.headline)
+                Text(title).font(.headline)
                 Spacer()
-                if let file, PublishedFileOpening.canOpenExternally(filename: item.title) {
+                if let file, PublishedFileOpening.canOpenExternally(filename: title) {
                     Button("Open in Default App") { openExternally(file) }
-                        .help("Opens a copy of \(item.title) in the app macOS uses for this kind of file")
+                        .help("Opens a copy of \(title) in the app macOS uses for this kind of file")
                 }
                 if let file { Button("Save a copy…") { save(file) } }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -269,15 +290,23 @@ struct HerdrResultSheet: View {
     private func load() async {
         guard file == nil else { return }
         do {
-            let data = try await store.publishedReplyFile(item, messageID: messageID, serverID: serverID)
+            let data = switch source {
+            case .published(let messageID, let serverID, let item): try await store.publishedReplyFile(item, messageID: messageID, serverID: serverID)
+            case .linked(let linked): try await store.linkedBotFile(linked)
+            }
             try Task.checkCancellation()
-            downloaded = try PublishedLocalFile(data: data, title: item.title)
+            downloaded = try PublishedLocalFile(data: data, title: title)
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
     private func openExternally(_ file: URL) {
-        do { ExternalLink.open(try PublishedFileOpening.keptCopy(of: file, journalID: item.id)) }
-        catch { self.error = error.localizedDescription }
+        do {
+            let folder = switch source {
+            case .published(_, _, let item): String(item.id)
+            case .linked(let linked): linked.keptFolder
+            }
+            ExternalLink.open(try PublishedFileOpening.keptCopy(of: file, folder: folder))
+        } catch { self.error = error.localizedDescription }
     }
 
     private func save(_ file: URL) {

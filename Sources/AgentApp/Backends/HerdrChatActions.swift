@@ -194,6 +194,21 @@ extension HerdrClient {
         return response.data
     }
 
+    /// A file a reply links to in its bot's own folder on the server. The bridge refuses anything else, and says why.
+    func linkedFile(_ file: LinkedBotFile) async throws -> Data {
+        let response = try await raw(request(file.route, method: "GET", body: nil))
+        guard (200..<300).contains(response.status) else { throw Self.linkedFileFailure(status: response.status, body: response.data) }
+        return response.data
+    }
+
+    static let linkedFilesUnsupported = "This bot’s server cannot send files a reply links to yet. Update SwarmHub on that server, or ask the bot to publish the file."
+
+    /// The bridge's own reason; a 404 without one comes from a bridge older than linked files.
+    static func linkedFileFailure(status: Int, body: Data) -> Failure {
+        let explained = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["error"] is String
+        return status == 404 && !explained ? .http(404, linkedFilesUnsupported) : failure(status: status, body: body)
+    }
+
     struct MemoryProposal: Decodable, Sendable, Equatable {
         struct Profile: Decodable, Sendable, Equatable {
             let id: Int
