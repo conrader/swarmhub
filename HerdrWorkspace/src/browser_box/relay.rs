@@ -366,7 +366,11 @@ fn failed(id: &Value, method: &str, text: &str) -> Value {
 }
 
 fn could_not_start(why: String) -> String {
-    if why.starts_with("The browser box could not start") { why } else { format!("The browser box could not start: {why}") }
+    if why.starts_with("The browser box could not start") || why == super::REMOVED {
+        why
+    } else {
+        format!("The browser box could not start: {why}")
+    }
 }
 
 /// The version in the image name (`…:dev` → `dev`), or "1" for a digest or a bare name.

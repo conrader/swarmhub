@@ -545,3 +545,25 @@ async fn an_initialize_whose_params_are_not_an_object_is_replayed_without_a_pani
         assert_eq!(r.asked.lock().unwrap()[n], "2025-03-26");
     }
 }
+
+#[tokio::test]
+async fn a_call_after_the_bot_was_removed_starts_nothing() {
+    let r = rig("relay-removed").await;
+    let gone = Arc::new(StdMutex::new(false));
+    let seen = gone.clone();
+    r.boxes.set_present(Arc::new(move |_: &str| if *seen.lock().unwrap() { Err(crate::browser_box::REMOVED.to_string()) } else { Ok(()) }));
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "one")).await;
+    assert_eq!(c.recv().await["id"], 2);
+    // `/api/bots/{id}/remove`: the removal commits, then the box and its volume go.
+    *gone.lock().unwrap() = true;
+    r.boxes.stop(&r.data(), "relay-removed", true).await;
+    r.kill.send_modify(|n| *n += 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.send(call(3, "browser_navigate", "two")).await;
+    assert_eq!(c.recv().await, tool_error(&json!(3), "This bot was removed."));
+    assert_eq!(r.runs("relay-removed"), 1);
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap();
+    assert_eq!(log.lines().filter(|l| l.starts_with("volume create")).count(), 1, "{log}");
+}

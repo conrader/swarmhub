@@ -106,6 +106,10 @@ const KNOCK_WAIT: Duration = Duration::from_secs(5);
 const REMOVED_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const STILL_THERE: &str = "The browser box could not start: its previous containers are still being removed; try again in a moment.";
 const IDLE: Duration = Duration::from_secs(15 * 60);
+pub(crate) const REMOVED: &str = "This bot was removed.";
+
+/// Whether the bot is still registered: `Err` with the refusal when it was removed (or cannot be checked).
+pub(crate) type Present = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// Never prints the values.
@@ -171,6 +175,8 @@ pub(crate) struct Boxes {
     /// Held for writing while the bridge clears away boxes of an earlier run; starts wait for it,
     /// so that cleanup never removes a box just started.
     startup: Arc<tokio::sync::RwLock<()>>,
+    /// Set by the bridge (`start_serving`): a removed bot's box is never started again.
+    present: std::sync::OnceLock<Present>,
 }
 
 impl Default for Boxes {
@@ -185,6 +191,7 @@ impl Default for Boxes {
             image: IMAGE.to_string(),
             openings: Mutex::default(),
             startup: Arc::default(),
+            present: std::sync::OnceLock::new(),
         }
     }
 }
@@ -328,6 +335,14 @@ impl Boxes {
         Boxes { folders: Some(folders), ..Boxes::default() }
     }
 
+    pub(crate) fn set_present(&self, present: Present) {
+        let _ = self.present.set(present);
+    }
+
+    fn check_present(&self, bot: &str) -> Result<(), String> {
+        self.present.get().map_or(Ok(()), |present| present(bot))
+    }
+
     fn start_lock(&self, bot: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.starts.lock().unwrap().entry(bot.to_string()).or_default().clone()
     }
@@ -380,6 +395,8 @@ impl Boxes {
         if !enabled(data) {
             return Err(OFF.into());
         }
+        // A session opened before the bot was removed may still call: it gets no box back.
+        self.check_present(bot)?;
         if let Some(found) = self.running(bot) {
             return Ok(found);
         }
@@ -404,6 +421,8 @@ impl Boxes {
         if !set.enabled {
             return Err(OFF.into());
         }
+        // Checked again under the bot's lock: the removal's stop holds it while clearing the box away.
+        self.check_present(bot)?;
         let mut runtime = self.runtime().await.ok_or(NO_RUNTIME)?;
         match set.runtime {
             // Boxes start only on the runtime the person turned the box on for.
@@ -740,6 +759,12 @@ pub(crate) fn state(w: &Workspace, bot: &str) -> &'static str {
 /// Opens the agents' browser socket, stops boxes left by an earlier run (starts wait for that), then
 /// stops idle boxes every minute.
 pub(crate) fn start_serving(w: Workspace) {
+    let history = w.history.clone();
+    w.browser_boxes.set_present(Arc::new(move |bot| match history.db().map(|db| crate::bots::one(&db, bot)) {
+        Ok(Ok(Some(_))) => Ok(()),
+        Ok(Ok(None)) => Err(REMOVED.into()),
+        _ => Err("SwarmHub could not read its bot list; try again in a moment.".into()),
+    }));
     // Taken before the socket opens: no start can run until the leftovers are gone.
     let cleanup = w.browser_boxes.cleanup_at_start(data(&w).to_path_buf());
     if let Err(error) = relay::listen(w.clone()) {
@@ -1200,6 +1225,25 @@ mod lifecycle_tests {
         let log = f.log();
         assert!(position(&log, "rm -f swarmhub-browser-ana") < position(&log, "network create"), "{log:#?}");
         assert_eq!(f.boxes.state(&f.data(), "ana"), "running");
+    }
+
+    #[tokio::test]
+    async fn a_removed_bot_never_gets_its_box_back() {
+        let f = fake(true, "").await;
+        let gone = Arc::new(Mutex::new(false));
+        let seen = gone.clone();
+        f.boxes.set_present(Arc::new(move |bot: &str| if bot == "ana" && *seen.lock().unwrap() { Err(REMOVED.to_string()) } else { Ok(()) }));
+        f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        // The removal commits, then its stop runs; a call after that must not start the box again.
+        *gone.lock().unwrap() = true;
+        f.boxes.stop(&f.data(), "ana", true).await;
+        let before = f.log().len();
+        assert_eq!(f.boxes.ensure(&f.data(), "ana").await.unwrap_err(), "This bot was removed.");
+        assert!(f.boxes.connect(&f.data(), "ana", Service::Tool).await.is_err());
+        let after = f.log()[before..].to_vec();
+        assert!(!after.iter().any(|l| l.starts_with("run ") || l.starts_with("volume create") || l.starts_with("network create")), "{after:#?}");
+        // Another bot is not affected.
+        f.boxes.ensure(&f.data(), "bea").await.unwrap();
     }
 
     #[tokio::test]
