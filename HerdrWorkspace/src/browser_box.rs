@@ -3,9 +3,11 @@
 
 pub(crate) mod relay;
 mod routes;
+mod setup;
 pub(crate) mod runtime;
 
 pub(crate) use routes::{known, routes};
+pub(crate) use setup::{disable, enable, status as setup_status};
 
 use crate::Workspace;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -177,6 +179,18 @@ impl Default for Boxes {
     }
 }
 
+/// A local image must exist already (it is built, never pulled); a published one is pulled when `pull`.
+pub(crate) async fn prepare_image(runtime: &Runtime, image: &str, pull: bool) -> Result<(), String> {
+    if image.starts_with("local/") {
+        let inspect = vec!["image".into(), "inspect".into(), image.into()];
+        return runtime.exec(inspect).await.map(|_| ()).map_err(|_| BUILD_FIRST.to_string());
+    }
+    if pull {
+        runtime.exec(runtime.pull(image)).await.map_err(could_not_start)?;
+    }
+    Ok(())
+}
+
 fn could_not_start(why: String) -> String {
     format!("The browser box could not start: {why}")
 }
@@ -295,11 +309,19 @@ impl Boxes {
         Some((record.port, record.secrets.clone()))
     }
 
+    /// Where to look for the container CLI.
+    pub(crate) fn folders(&self) -> Vec<PathBuf> {
+        self.folders.clone().unwrap_or_else(program_folders)
+    }
+
+    pub(crate) fn image(&self) -> &str {
+        &self.image
+    }
+
     async fn runtime(&self) -> Option<Runtime> {
         let mut cached = self.runtime.lock().await;
         if cached.is_none() {
-            let folders = self.folders.clone().unwrap_or_else(program_folders);
-            *cached = runtime::find(&folders).await;
+            *cached = runtime::find(&self.folders()).await;
         }
         cached.clone()
     }
@@ -318,6 +340,10 @@ impl Boxes {
     /// leaves a recorded box (or a cleaned-up failure), never untracked containers.
     pub(crate) async fn ensure(self: &Arc<Self>, data: &Path, bot: &str) -> Result<(u16, Secrets), String> {
         runtime::valid_bot(bot)?;
+        // Turned off from the command line or the settings: a recorded box no longer serves calls.
+        if !enabled(data) {
+            return Err(OFF.into());
+        }
         if let Some(found) = self.running(bot) {
             return Ok(found);
         }
@@ -370,14 +396,8 @@ impl Boxes {
     }
 
     async fn image_ready(&self, runtime: &Runtime) -> Result<(), String> {
-        if self.image.starts_with("local/") {
-            let inspect = vec!["image".into(), "inspect".into(), self.image.clone().into()];
-            return runtime.exec(inspect).await.map(|_| ()).map_err(|_| BUILD_FIRST.to_string());
-        }
-        if !self.pulled.load(Ordering::Acquire) {
-            runtime.exec(runtime.pull(&self.image)).await.map_err(could_not_start)?;
-            self.pulled.store(true, Ordering::Release);
-        }
+        prepare_image(runtime, &self.image, !self.pulled.load(Ordering::Acquire)).await?;
+        self.pulled.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -508,7 +528,9 @@ impl Boxes {
 
     /// Stops every box nobody watches that has not been used for 15 minutes.
     pub(crate) async fn sweep(&self, data: &Path) {
-        let quiet = |r: &Running| r.viewers == 0 && Instant::now().duration_since(r.last_use) > IDLE;
+        // Turned off elsewhere: every record goes, whatever its viewers (the containers were stopped).
+        let off = !enabled(data);
+        let quiet = |r: &Running| off || (r.viewers == 0 && Instant::now().duration_since(r.last_use) > IDLE);
         let candidates: Vec<String> =
             self.running.lock().unwrap().iter().filter(|(_, r)| quiet(r)).map(|(bot, _)| bot.clone()).collect();
         for bot in candidates {
@@ -527,11 +549,11 @@ impl Boxes {
     }
 
     pub(crate) fn state(&self, data: &Path, bot: &str) -> &'static str {
-        if self.running.lock().unwrap().contains_key(bot) {
-            return "running";
-        }
         if !enabled(data) {
             return "off";
+        }
+        if self.running.lock().unwrap().contains_key(bot) {
+            return "running";
         }
         let lock = self.start_lock(bot);
         if lock.try_lock().is_err() { "starting" } else { "stopped" }
@@ -946,6 +968,23 @@ mod lifecycle_tests {
         f.boxes.adopt_or_stop(&f.data()).await;
         let log = f.log();
         assert!(log.contains(&"rm -f swarmhub-browser-ana swarmhub-browser-door-ana".to_string()), "{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_running_box_stops_serving_once_the_server_turns_it_off() {
+        let fake = fake(true, "").await;
+        let data = fake.data();
+        fake.boxes.record_for_test("ab", 1);
+        assert!(fake.boxes.ensure(&data, "ab").await.is_ok());
+        // Disabling keeps the remembered runtime (`setup::disable` does too).
+        save(&data, &Settings { runtime: Some(Kind::Docker), ..Settings::default() }).unwrap();
+        assert_eq!(fake.boxes.ensure(&data, "ab").await.err().unwrap(), OFF);
+        assert_eq!(fake.boxes.state(&data, "ab"), "off");
+        // The sweep forgets the record, whoever was watching, and tolerates containers that are gone.
+        fake.boxes.running.lock().unwrap().get_mut("ab").unwrap().viewers = 1;
+        fake.boxes.sweep(&data).await;
+        assert!(fake.boxes.running("ab").is_none());
+        assert!(fake.log().iter().any(|l| l.starts_with("stop ")));
     }
 
     #[tokio::test]

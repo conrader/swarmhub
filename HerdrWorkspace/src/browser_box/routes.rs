@@ -23,6 +23,42 @@ pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
         .route("/api/browser-boxes/{bot}", get(status).post(ticket))
         .route("/api/browser-boxes/{bot}/stop", post(stop))
+        .route("/api/browser-box", get(server_status).post(server_set))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Turn {
+    enabled: bool,
+    #[serde(default)]
+    allow_rootful: bool,
+}
+
+/// Whether the browser box is on for this server, and what it would run on (`service browser status`).
+async fn server_status(State(w): State<Workspace>) -> Json<serde_json::Value> {
+    Json(super::setup::status(super::data(&w), &w.browser_boxes.folders(), w.browser_boxes.image()).await)
+}
+
+/// Turns the box on (the same refusals as `service browser enable`, as a 409) or off.
+async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Response {
+    let (data, folders, image) = (super::data(&w), w.browser_boxes.folders(), w.browser_boxes.image());
+    let done = if turn.enabled {
+        super::setup::enable(data, &folders, image, turn.allow_rootful, &mut |_| {}).await
+    } else {
+        let done = super::setup::disable(data, &folders, image).await;
+        // Drops the records of boxes the runtime just stopped.
+        w.browser_boxes.sweep(data).await;
+        done
+    };
+    match done {
+        Ok(mut value) => {
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("did");
+            }
+            Json(value).into_response()
+        }
+        Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),
+    }
 }
 
 /// The registered bot with this id (in lowercase, as the bots' routes take it), or 404.

@@ -19,7 +19,6 @@ pub(crate) enum Kind {
 pub(crate) struct Runtime {
     pub kind: Kind,
     pub program: PathBuf,
-    #[allow(dead_code)] // Read by the setup check for rootful runtimes (later task).
     pub rootless: bool,
 }
 

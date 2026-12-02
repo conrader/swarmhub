@@ -280,3 +280,21 @@ async fn a_removed_bot_has_no_box() {
     assert_eq!(r.post(&format!("{path}/stop"), json!({})).await.0, 404);
     assert_eq!(r.upgrade(&ticket).await.err(), Some(404));
 }
+
+#[tokio::test]
+async fn the_server_setting_turns_on_and_off() {
+    let rig = rig("ab", false).await;
+    let (code, status) = rig.get("/api/browser-box").await;
+    assert_eq!((code, status["enabled"].clone(), status["runtime"].clone()), (200, json!(false), json!("docker")));
+    // The fake Docker is not rootless: the flag is needed, and the refusal is a 409 with the sentence.
+    let (code, refused) = rig.post("/api/browser-box", json!({"enabled":true,"allow_rootful":false})).await;
+    assert_eq!(code, 409);
+    assert!(refused["error"].as_str().unwrap().contains("root-equivalent access to this server."));
+    assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "off");
+    let (code, on) = rig.post("/api/browser-box", json!({"enabled":true,"allow_rootful":true})).await;
+    assert_eq!((code, on["enabled"].clone()), (200, json!(true)));
+    assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "stopped");
+    let (code, off) = rig.post("/api/browser-box", json!({"enabled":false})).await;
+    assert_eq!((code, off["enabled"].clone()), (200, json!(false)));
+    assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "off");
+}
