@@ -137,8 +137,8 @@ pub(crate) struct Boxes {
     /// Where to look for the container CLI; `None` reads the agents' PATH.
     folders: Option<Vec<PathBuf>>,
     image: String,
-    /// The tool's `initialize` result and tool list per image, so opening a session needs no box.
-    openings: Mutex<HashMap<String, relay::Opening>>,
+    /// The tool's `initialize` result and tool list per (bot, image), so opening a session needs no box.
+    openings: Mutex<HashMap<(String, String), relay::Opening>>,
 }
 
 impl Default for Boxes {

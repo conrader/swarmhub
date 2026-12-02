@@ -35,6 +35,8 @@ const REPLAY_WAIT: Duration = Duration::from_secs(30);
 
 /// How much of a too-long line is kept to find the id of the request it answers.
 const TOO_LONG_HEAD: usize = 1024;
+/// How much more of a too-long line is read to find its end.
+const TOO_LONG_SCAN: usize = 64 * 1024 * 1024;
 /// Protocol versions answered locally; the second is used when the client asks for another.
 const PROTOCOLS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"];
 
@@ -221,8 +223,8 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
 enum Line {
     Data(Vec<u8>),
     Closed,
-    /// Over `LINE_LIMIT`; holds the line's start, where a reply's id usually is.
-    TooLong(Vec<u8>),
+    /// Over `LINE_LIMIT`; holds the line's first and last KiB, where a reply's id is.
+    TooLong { head: Vec<u8>, tail: Vec<u8> },
 }
 
 /// Reads one line of at most `LINE_LIMIT` bytes, without its newline.
@@ -235,8 +237,32 @@ async fn read_line(read: &mut (impl AsyncBufRead + Unpin), buf: &mut Vec<u8>) ->
             Line::Data(std::mem::take(buf))
         }
         Ok(_) if buf.len() > LINE_LIMIT => {
-            buf.truncate(TOO_LONG_HEAD);
-            Line::TooLong(std::mem::take(buf))
+            let head = buf[..TOO_LONG_HEAD].to_vec();
+            let mut tail = buf[buf.len() - TOO_LONG_HEAD..].to_vec();
+            // The rest of the line is read and thrown away, keeping only its end (the MCP SDK
+            // writes `id` last), up to a bound so a box cannot hold the relay forever.
+            let mut more = 0;
+            while more < TOO_LONG_SCAN {
+                buf.clear();
+                match (&mut *read).take(1024 * 1024).read_until(b'\n', buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        more += n;
+                        let ended = buf.last() == Some(&b'\n');
+                        if ended {
+                            buf.pop();
+                        }
+                        tail.extend_from_slice(buf);
+                        let cut = tail.len().saturating_sub(TOO_LONG_HEAD);
+                        tail.drain(..cut);
+                        if ended {
+                            break;
+                        }
+                    }
+                }
+            }
+            buf.clear();
+            Line::TooLong { head, tail }
         }
         // The last line, cut off by the end of the stream.
         Ok(_) => Line::Data(std::mem::take(buf)),
@@ -255,10 +281,17 @@ async fn read_lines(mut read: impl AsyncBufRead + Unpin, connection: u64, lines:
     }
 }
 
-/// The first `"id":` value in the start of a line too long to parse.
-fn id_in_head(head: &[u8]) -> Option<Value> {
-    let at = head.windows(5).position(|w| w == b"\"id\":")?;
-    serde_json::Deserializer::from_slice(&head[at + 5..]).into_iter::<Value>().next()?.ok()
+/// The id of a line too long to parse: the last `"id":` in its end (where the MCP SDK puts it),
+/// else the first in its start.
+fn id_of_long_line(head: &[u8], tail: &[u8]) -> Option<Value> {
+    let value_at = |bytes: &[u8], at: usize| {
+        serde_json::Deserializer::from_slice(&bytes[at + 5..]).into_iter::<Value>().next()?.ok()
+    };
+    let key = |w: &[u8]| w == b"\"id\":";
+    tail.windows(5)
+        .rposition(key)
+        .and_then(|at| value_at(tail, at))
+        .or_else(|| head.windows(5).position(key).and_then(|at| value_at(head, at)))
 }
 
 /// A reading task that stops with its owner.
@@ -346,10 +379,15 @@ fn image_version(image: &str) -> String {
     }
 }
 
+/// The protocol version answered to this `initialize`: the client's own when supported.
+fn chosen_version(request: &Value) -> &str {
+    let asked = request["params"]["protocolVersion"].as_str().unwrap_or_default();
+    if PROTOCOLS.contains(&asked) { asked } else { PROTOCOLS[1] }
+}
+
 /// The local answer to `initialize`: what the box said once, else a minimal valid result.
 fn initialize_result(cached: Option<Value>, request: &Value, image: &str) -> Value {
-    let asked = request["params"]["protocolVersion"].as_str().unwrap_or_default();
-    let version = if PROTOCOLS.contains(&asked) { asked } else { PROTOCOLS[1] };
+    let version = chosen_version(request);
     let mut result = cached.unwrap_or_else(|| {
         json!({"capabilities":{"tools":{}},"serverInfo":{"name":"browser","version":image_version(image)}})
     });
@@ -358,12 +396,17 @@ fn initialize_result(cached: Option<Value>, request: &Value, image: &str) -> Val
 }
 
 impl Relay {
+    /// Kept per bot and image: what one bot's box said never reaches another bot.
+    fn opening_key(&self) -> (String, String) {
+        (self.bot.clone(), self.boxes.image.clone())
+    }
+
     fn opening(&self) -> Opening {
-        self.boxes.openings.lock().unwrap().get(&self.boxes.image).cloned().unwrap_or_default()
+        self.boxes.openings.lock().unwrap().get(&self.opening_key()).cloned().unwrap_or_default()
     }
 
     fn remember(&self, fill: impl FnOnce(&mut Opening)) {
-        fill(self.boxes.openings.lock().unwrap().entry(self.boxes.image.clone()).or_default());
+        fill(self.boxes.openings.lock().unwrap().entry(self.opening_key()).or_default());
     }
 
     async fn to_client(&mut self, message: &Value) -> bool {
@@ -411,10 +454,10 @@ impl Relay {
                 send_line(&mut self.write, &line).await.is_ok()
             }
             Line::Closed => self.drop_upstream(STOPPED, None).await,
-            Line::TooLong(head) => {
+            Line::TooLong { head, tail } => {
                 // Stdio MCP servers are not restarted, so the agent's session stays: only the
                 // box connection goes, and the next call opens a new one.
-                match id_in_head(&head).map(|id| id.to_string()).filter(|id| self.pending.contains_key(id)) {
+                match id_of_long_line(&head, &tail).map(|id| id.to_string()).filter(|id| self.pending.contains_key(id)) {
                     Some(owner) => self.drop_upstream(STOPPED, Some((owner, TOO_LARGE))).await,
                     None => self.drop_upstream(TOO_LARGE, None).await,
                 }
@@ -530,6 +573,9 @@ impl Relay {
         let lost = || "the browser box did not answer.".to_string();
         let id = Value::String(format!("swarmhub-replay-{connection}"));
         initialize["id"] = id.clone();
+        // The box is asked for the version the client was told.
+        let version = chosen_version(&initialize).to_string();
+        initialize["params"]["protocolVersion"] = json!(version);
         let up = self.upstream.as_mut().ok_or_else(lost)?;
         send(&mut up.write, &initialize).await.map_err(|_| lost())?;
         let answered = timeout(REPLAY_WAIT, async {

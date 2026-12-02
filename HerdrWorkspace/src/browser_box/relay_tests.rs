@@ -21,6 +21,8 @@ struct Rig {
     boxes: Arc<Boxes>,
     socket: PathBuf,
     seen: Arc<StdMutex<Vec<String>>>,
+    /// The protocolVersion of each `initialize` the box got.
+    asked: Arc<StdMutex<Vec<String>>>,
     kill: watch::Sender<u64>,
     release: Arc<Notify>,
 }
@@ -38,9 +40,12 @@ impl Rig {
         self.seen.lock().unwrap().clone()
     }
     async fn open(&self) -> Client {
+        self.open_as("00112233445566778899aabbccddeeff").await
+    }
+    async fn open_as(&self, key: &str) -> Client {
         let stream = UnixStream::connect(&self.socket).await.unwrap();
         let (read, mut write) = stream.into_split();
-        write.write_all(b"{\"launch\":\"00112233445566778899aabbccddeeff\"}\n").await.unwrap();
+        write.write_all(format!("{{\"launch\":\"{key}\"}}\n").as_bytes()).await.unwrap();
         Client { read: BufReader::new(read), write }
     }
     async fn wait_seen(&self, what: &str, count: usize) {
@@ -92,7 +97,7 @@ fn call(id: u64, name: &str, text: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{"text":text}}})
 }
 
-async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>>, mut kill: watch::Receiver<u64>, release: Arc<Notify>) {
+async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>>, asked: Arc<StdMutex<Vec<String>>>, mut kill: watch::Receiver<u64>, release: Arc<Notify>) {
     let (read, write) = stream.into_split();
     let write = Arc::new(tokio::sync::Mutex::new(write));
     let mut read = BufReader::new(read);
@@ -114,6 +119,9 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
         let message: Value = serde_json::from_str(&line).unwrap();
         let method = message["method"].as_str().unwrap_or("reply").to_string();
         seen.lock().unwrap().push(method.clone());
+        if method == "initialize" {
+            asked.lock().unwrap().push(message["params"]["protocolVersion"].as_str().unwrap_or_default().to_string());
+        }
         let Some(id) = message.get("id").cloned() else { continue };
         let reply = match method.as_str() {
             "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}),
@@ -124,6 +132,15 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
             "tools/call" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]}}),
             _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
         };
+        if message["params"]["name"] == "big_last" {
+            // The MCP SDK's order: result first, id last; a nested "id" sits in the line's start.
+            let line = format!(
+                "{{\"result\":{{\"content\":[{{\"type\":\"text\",\"id\":5,\"text\":\"{}\"}}]}},\"jsonrpc\":\"2.0\",\"id\":{id}}}\n",
+                "x".repeat(LINE_LIMIT + 10)
+            );
+            let _ = write.lock().await.write_all(line.as_bytes()).await;
+            continue;
+        }
         let slow = message["params"]["name"] == "slow";
         let (write, release) = (write.clone(), release.clone());
         let answer = async move {
@@ -149,13 +166,14 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     let bin = fake_cli(dir.path(), port, before);
     save(&dir.path().join("data"), &Settings { enabled: true, ..Settings::default() }).unwrap();
     let seen = Arc::new(StdMutex::new(Vec::new()));
+    let asked = Arc::new(StdMutex::new(Vec::new()));
     let (kill, killed) = watch::channel(0u64);
     let release = Arc::new(Notify::new());
     {
-        let (seen, release) = (seen.clone(), release.clone());
+        let (seen, asked, release) = (seen.clone(), asked.clone(), release.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = door.accept().await {
-                tokio::spawn(fake_box(stream, seen.clone(), killed.clone(), release.clone()));
+                tokio::spawn(fake_box(stream, seen.clone(), asked.clone(), killed.clone(), release.clone()));
             }
         });
     }
@@ -164,7 +182,7 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     assert!(boxes.runtime().await.is_some());
     let socket = dir.path().join("browser.sock");
     serve_on(UnixListener::bind(&socket).unwrap(), lookup, boxes.clone(), dir.path().join("data"));
-    Rig { dir, boxes, socket, seen, kill, release }
+    Rig { dir, boxes, socket, seen, asked, kill, release }
 }
 
 async fn rig(bot: &'static str) -> Rig {
@@ -372,7 +390,7 @@ async fn a_call_in_flight_when_the_box_stops_is_answered() {
 async fn opening_a_session_starts_no_box_until_the_first_call() {
     let r = rig("relay-lazy").await;
     let tools = json!({"tools":[{"name":"browser_navigate"}]});
-    r.boxes.openings.lock().unwrap().insert(r.boxes.image.clone(), Opening { initialize: None, tools: Some(tools.clone()) });
+    r.boxes.openings.lock().unwrap().insert(("relay-lazy".to_string(), r.boxes.image.clone()), Opening { initialize: None, tools: Some(tools.clone()) });
     let mut c = r.open().await;
     c.start().await;
     c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
@@ -451,7 +469,59 @@ fn the_version_comes_from_the_image_tag() {
 }
 
 #[test]
-fn the_id_is_found_at_the_start_of_a_long_line() {
-    assert_eq!(id_in_head(br#"{"jsonrpc":"2.0","id":17,"result":{"content":[{"te"#), Some(json!(17)));
-    assert_eq!(id_in_head(br#"{"jsonrpc":"2.0","result":{"conte"#), None);
+fn the_id_of_a_long_line_is_found_at_its_end_first() {
+    let head = br#"{"jsonrpc":"2.0","id":17,"result":{"content":[{"te"#;
+    assert_eq!(id_of_long_line(head, b"xxxx\"}]}}"), Some(json!(17)));
+    let head = br#"{"result":{"content":[{"type":"text","id":5,"text":"xx"#;
+    assert_eq!(id_of_long_line(head, br#"xx","id":3}]},"jsonrpc":"2.0","id":6}"#), Some(json!(6)));
+    assert_eq!(id_of_long_line(br#"{"result":{"conte"#, b"xxx"), None);
+}
+
+#[tokio::test]
+async fn one_bots_kept_opening_never_reaches_another_bot() {
+    let lookup: Lookup = Arc::new(|key| Ok(if key.starts_with('a') { "relay-bot-a" } else { "relay-bot-b" }.to_string()));
+    let r = rig_with(lookup, "").await;
+    let mut a = r.open_as(&"a".repeat(32)).await;
+    a.start().await;
+    a.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    assert_eq!(a.recv().await["result"]["tools"][0]["name"], "fake_tool");
+    assert_eq!(r.runs("relay-bot-a"), 1);
+    // Bot B opens with the plain local answer, and its first list starts its own box.
+    let mut b = r.open_as(&"b".repeat(32)).await;
+    b.start().await;
+    b.send(json!({"jsonrpc":"2.0","id":5,"method":"initialize","params":{}})).await;
+    assert_eq!(b.recv().await["result"]["serverInfo"]["name"], "browser");
+    assert_eq!(r.runs("relay-bot-b"), 0);
+    b.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    assert_eq!(b.recv().await["result"]["tools"][0]["name"], "fake_tool");
+    assert_eq!(r.runs("relay-bot-b"), 1);
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/list").count(), 2);
+}
+
+#[tokio::test]
+async fn a_too_large_answer_with_its_id_last_is_matched_to_its_call() {
+    let r = rig("relay-idlast").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(5, "slow", "never")).await;
+    r.wait_seen("tools/call", 1).await;
+    c.send(call(6, "big_last", "")).await;
+    let (first, second) = (c.recv().await, c.recv().await);
+    let mut answers = [first, second];
+    answers.sort_by_key(|a| a["id"].as_u64());
+    assert_eq!(answers[0], tool_error(&json!(5), STOPPED));
+    assert_eq!(answers[1], tool_error(&json!(6), TOO_LARGE));
+}
+
+#[tokio::test]
+async fn the_replayed_initialize_asks_for_the_version_the_client_was_told() {
+    let r = rig("relay-version").await;
+    let mut c = r.open().await;
+    assert_eq!(c.line().await.as_deref(), Some("{\"ok\":true}"));
+    c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}})).await;
+    assert_eq!(c.recv().await["result"]["protocolVersion"], "2025-03-26");
+    c.send(call(2, "browser_navigate", "x")).await;
+    assert_eq!(c.recv().await["id"], 2);
+    let asked = r.asked.lock().unwrap().clone();
+    assert_eq!(asked, vec!["2025-03-26".to_string()]);
 }
