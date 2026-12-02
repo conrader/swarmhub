@@ -24,17 +24,18 @@ import Vision
 }
 
 @MainActor func withMountedBlock(_ view: some View, fixture: ServerFixture,
-                                        check: @MainActor (NSView) async throws -> Void) async throws {
+                               size: CGSize = CGSize(width: 600, height: 480),
+                               check: @MainActor (NSView) async throws -> Void) async throws {
     _ = NSApplication.shared
-    let content = view.environmentObject(fixture.store).frame(width: 600, alignment: .leading)
+    let content = view.environmentObject(fixture.store).frame(width: size.width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true).background(Color.white).environment(\.colorScheme, .light)
     let host = NSHostingView(rootView: content)
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 480),
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                           styleMask: [.borderless], backing: .buffered, defer: true)
     window.isReleasedWhenClosed = false
     host.sizingOptions = [.intrinsicContentSize]
     window.contentView = host
-    host.frame = NSRect(x: 0, y: 0, width: 600, height: 480)
+    host.frame = NSRect(origin: .zero, size: size)
     // An ordered window receives mouse events even when it is offscreen.
     window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
     window.orderFrontRegardless()

@@ -113,7 +113,7 @@ enum WizardCopy {
         case .signedOut(true): "Signed out"
         case .signedOut(false): "Signed out. Update the server to sign in from here."
         case .signedIn: "Signed in"
-        case .unknown: "Ready"
+        case .unknown: "Sign-in not verified. This server cannot report sign-in."
         case .working: "Working…"
         case .failed(let why): why
         }

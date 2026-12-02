@@ -24,7 +24,7 @@ import UserNotifications
     func previewInInspector(_ request: TerminalBrowserRequest, fallbackBot: Bot? = nil) {
         if !showOnlyAttention, selectedGroup == nil, selectedBot == nil, let fallbackBot { open(fallbackBot) }
         inspectorTerminal = request
-        showInfo = true
+        revealDetails()
     }
     /// A deliberate open or close takes precedence over each window’s initial layout.
     @Published var inspectorVisibilityChoice: Bool?
@@ -32,8 +32,18 @@ import UserNotifications
         get { inspectorVisibilityChoice ?? true }
         set { inspectorVisibilityChoice = newValue }
     }
+    enum CompactPane { case sidebar, details }
+    @Published var compactPane: CompactPane?
+
+    func revealDetails(at width: CGFloat? = nil) {
+        if let width = width ?? NSApp?.keyWindow?.contentView?.bounds.width, ChromeMetrics.usesCompactPanes(at: width) {
+            compactPane = .details
+        } else { showInfo = true }
+    }
+
     func showsInfo(at width: CGFloat) -> Bool {
-        inspectorVisibilityChoice ?? ChromeMetrics.showsInspectorByDefault(at: width)
+        if ChromeMetrics.usesCompactPanes(at: width) { return compactPane == .details }
+        return inspectorVisibilityChoice ?? ChromeMetrics.showsInspectorByDefault(at: width)
     }
 
     @Published var showingNewBot = false; @Published var showingTemplateImport = false; @Published var showingCommandPalette = false
@@ -333,9 +343,10 @@ import UserNotifications
         persistenceEnabled = true; unreadableStoreSetAside = false
         if errorMessage?.hasPrefix("The saved store could not be decoded.") == true { errorMessage = nil }
     }
-    func addBot(name: String, persona: String, backend: BackendKind, avatarName: BotAvatarName?, avatar: AvatarChoice = .unpicked, template: String? = nil, model: String = HerdrModelChoice.recommended, mission: String? = nil) {
+    func addBot(name: String, persona: String, backend: BackendKind, avatarName: BotAvatarName?, avatar: AvatarChoice = .unpicked, template: String? = nil, model: String = HerdrModelChoice.recommended, mission: String? = nil, title: String = "", notificationsEnabled: Bool = true, main: Bool = false) {
         guard storeRestoreOffer == nil else { return }
-        let bot = Bot(name: name, persona: persona, backend: backend, avatarName: avatarName)
+        let bot = Bot(name: name, title: title, persona: persona, backend: backend, avatarName: avatarName)
+        bot.notificationsEnabled = notificationsEnabled
         avatar.apply(to: bot)
         bot.offersReleaseNotesExample = backend == .herdr
         if backend == .herdr {
@@ -348,6 +359,7 @@ import UserNotifications
             plantMission(mission, for: bot)
         }
         bots.insert(bot, at: 0)
+        if main && backend == .herdr { setCanManageBots(bot, true) }
         selectedBot = bot
         rememberSelection(bot: bot)
         save()

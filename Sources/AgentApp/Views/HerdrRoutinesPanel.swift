@@ -7,6 +7,10 @@ struct HerdrRoutinesPanel: View {
     @ObservedObject var bot: Bot
     let server: HerdrServer
     var inInspector = false
+    var sharedListError: String?
+    var sharedCheckinError: String?
+    var refreshAll = 0
+    var reportConnection: (ScheduleSource, String?) -> Void = { _, _ in }
 
     @State private var routines: [HerdrClient.Routine]?
     @State private var sessions: HerdrRoutineSessions?
@@ -63,6 +67,7 @@ struct HerdrRoutinesPanel: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
         }
+        .onChange(of: refreshAll) { reload() }
         .task(id: refresh) { await load() }
         .onDisappear {
             keyRequest = nil
@@ -118,12 +123,12 @@ struct HerdrRoutinesPanel: View {
     }
 
     @ViewBuilder private var routineList: some View {
-        if let listError {
+        if let listError, listError != sharedListError {
             StatusCard(kind: .warning, title: "Routines unavailable", detail: listError, inInspector: inInspector) {
                 Button("Try again", action: reload).disabled(busy)
             }
         }
-        if let checkinError {
+        if let checkinError, checkinError != sharedCheckinError {
             StatusCard(kind: .warning, title: "Check-ins unavailable", detail: checkinError, inInspector: inInspector) {
                 Button("Try again", action: reload).disabled(busy)
             }
@@ -322,7 +327,12 @@ struct HerdrRoutinesPanel: View {
             async let plans: Void = loadCheckins(client)
             _ = await (list, bindings, plans)
         } catch {
-            if !Task.isCancelled { listError = error.localizedDescription; checkinError = error.localizedDescription }
+            if !Task.isCancelled {
+                listError = error.localizedDescription
+                checkinError = error.localizedDescription
+                reportConnection(.routines, listError)
+                reportConnection(.checkins, checkinError)
+            }
         }
     }
 
@@ -335,10 +345,11 @@ struct HerdrRoutinesPanel: View {
                 self.revealedKey = nil
             }
             listError = nil
+            reportConnection(.routines, nil)
         } catch HerdrClient.Failure.http(404, _) {
-            if !Task.isCancelled { listError = "This workspace server doesn’t provide routines. Check the server version and try again." }
+            if !Task.isCancelled { reportConnection(.routines, nil); listError = "This workspace server doesn’t provide routines. Check the server version and try again." }
         } catch {
-            if !Task.isCancelled { listError = error.localizedDescription }
+            if !Task.isCancelled { listError = error.localizedDescription; reportConnection(.routines, ScheduleSections.connection(error)) }
         }
     }
 
@@ -362,11 +373,12 @@ struct HerdrRoutinesPanel: View {
             try Task.checkCancellation()
             checkins = fetched
             checkinError = nil
+            reportConnection(.checkins, nil)
         } catch HerdrClient.Failure.http(404, _) {
             // An older workspace or a bot that has not joined its team yet.
-            if !Task.isCancelled { checkinError = "This server could not list check-ins for this bot." }
+            if !Task.isCancelled { reportConnection(.checkins, nil); checkinError = "This server could not list check-ins for this bot." }
         } catch {
-            if !Task.isCancelled { checkinError = error.localizedDescription }
+            if !Task.isCancelled { checkinError = error.localizedDescription; reportConnection(.checkins, ScheduleSections.connection(error)) }
         }
     }
 

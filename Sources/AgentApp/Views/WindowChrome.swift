@@ -9,6 +9,9 @@ enum ChromeMetrics {
     static let lightsClearance: CGFloat = 81
     /// The chat and group headers' horizontal padding; the show-sidebar item sits after `lightsClearance - headerPadding`.
     static let headerPadding: CGFloat = 20
+    static let minimumWidth: CGFloat = 720
+    static func usesCompactPanes(at width: CGFloat) -> Bool { width < 900 }
+
     /// The chat can share the 980 pt window with both side columns.
     static let chatWidthWithInspector: CGFloat = 350
     /// At the compact preview width, keep both the session tree and the conversation visible.
@@ -94,21 +97,23 @@ extension View {
 
 /// "Hide sidebar" in the sidebar's top row.
 struct HideSidebarButton: View {
+    @Environment(\.compactWorkspace) private var compact
     @EnvironmentObject private var store: AppStore
     var body: some View {
-        Button { store.sidebarHidden = true } label: { Image(systemName: "sidebar.left").font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle()) }
+        Button { if compact { store.compactPane = nil } else { store.sidebarHidden = true } } label: { Image(systemName: "sidebar.left").font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle()) }
             .buttonStyle(.plain).help("Hide sidebar").accessibilityLabel("Hide sidebar").chromeProbe("hide_sidebar")
     }
 }
 
 /// While the sidebar is hidden, "Show sidebar" leads the chat and group headers, clear of the traffic lights.
 struct ShowSidebarItem: View {
+    @Environment(\.compactWorkspace) private var compact
     @EnvironmentObject private var store: AppStore
     var body: some View {
-        if store.sidebarHidden {
+        if compact ? store.compactPane != .sidebar : store.sidebarHidden {
             HStack(spacing: 0) {
                 Color.clear.frame(width: ChromeMetrics.lightsClearance - ChromeMetrics.headerPadding, height: 1)
-                Button { store.sidebarHidden = false } label: { Image(systemName: "sidebar.left").font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle()) }
+                Button { if compact { store.compactPane = .sidebar } else { store.sidebarHidden = false } } label: { Image(systemName: "sidebar.left").font(.system(size: 12, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle()) }
                     .buttonStyle(.plain).help("Show sidebar").accessibilityLabel("Show sidebar").chromeProbe("show_sidebar")
                 ReviewUpdatesButton(compact: true)
             }
@@ -117,9 +122,10 @@ struct ShowSidebarItem: View {
 }
 
 struct CloseDetailsItem: View {
+    @Environment(\.compactWorkspace) private var compact
     @EnvironmentObject private var store: AppStore
     var body: some View {
-        Button(InspectorCopy.close, systemImage: "xmark") { store.showInfo = false }
+        Button(InspectorCopy.close, systemImage: "xmark") { if compact { store.compactPane = nil } else { store.showInfo = false } }
             .labelStyle(.iconOnly).buttonStyle(.bordered).controlSize(.small)
             .help(InspectorCopy.close).accessibilityIdentifier("details.close")
     }
@@ -131,6 +137,7 @@ private struct WorkspaceDetailsVisibilityKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    @Entry var compactWorkspace = false
     @Entry var compactWorkspaceHeight = false
 
     var visibleWorkspaceDetails: Bool? {
@@ -140,11 +147,12 @@ extension EnvironmentValues {
 }
 
 struct ShowDetailsItem: View {
+    @Environment(\.compactWorkspace) private var compact
     @Environment(\.visibleWorkspaceDetails) private var windowVisibility
     @EnvironmentObject private var store: AppStore
     var body: some View {
         let visible = windowVisibility ?? store.showInfo
-        Button("Details", systemImage: "sidebar.right") { store.showInfo = !visible }
+        Button("Details", systemImage: "sidebar.right") { if compact { store.compactPane = visible ? nil : .details } else { store.showInfo = !visible } }
             .buttonStyle(.bordered).controlSize(.small).fixedSize()
             .help(visible ? "Hide details (⇧⌘I)" : "Show details (⇧⌘I)")
             .accessibilityValue(visible ? "Expanded" : "Collapsed")

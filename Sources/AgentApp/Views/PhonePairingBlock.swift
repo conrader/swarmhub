@@ -18,6 +18,11 @@ enum PhonePairing {
         return parts.url?.absoluteString
     }
 
+    static func serveCommand(for server: HerdrServer) -> String {
+        let port = server.kind == .address ? "<server-port>" : String(server.port)
+        return "tailscale serve --bg --https=8444 http://127.0.0.1:\(port)"
+    }
+
     static func image(_ text: String, scale: CGFloat = 10) -> NSImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
@@ -78,7 +83,8 @@ struct PhonePairingBlock: View {
         if hosts.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("This server doesn't allow a phone address yet. On the server, run:").font(.callout)
-                Text("tailscale serve --bg --https=8444 http://127.0.0.1:8787")
+                if server.kind == .address { Text("Replace <server-port> with the workspace service port on the server.").font(.callout) }
+                Text(verbatim: PhonePairing.serveCommand(for: server))
                     .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                 Text("then add SWARMHUB_REMOTE_HOSTS=<server>.<tailnet>.ts.net:8444 to the workspace service and restart it.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

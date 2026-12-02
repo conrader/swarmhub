@@ -59,12 +59,7 @@ struct SettingsSimplePane: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                SettingSwitch(title: SimpleCopy.notifyMaster, detail: Bundle.main.bundleIdentifier == nil ? SimpleCopy.notifyNeedsApp : SimpleCopy.notifyCaption,
-                              symbol: "bell.badge.fill", colour: AppColor.clay, isOn: $notifications)
-                    .onChange(of: notifications) { _, enabled in
-                        guard enabled, Bundle.main.bundleIdentifier != nil else { return }
-                        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-                    }
+                NotificationPreference(enabled: $notifications)
                 SettingBlock(title: "Anonymous usage statistics",
                              detail: "Off by default. When enabled, SwarmHub sends one daily count with app version, macOS version, CPU architecture, and coarse provider buckets—never prompts, bot names, paths, IP addresses, or identifiers.") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -167,6 +162,56 @@ struct SettingsSimplePane: View {
             SettingBlock(title: "Avatar motion", detail: motion.preference.caption) {
                 SegmentedChoice(title: "Avatar motion", options: AvatarMotionPreference.allCases.map { ($0, $0.title) }, selection: $motion.preference).frame(maxWidth: 320)
             }
+        }
+    }
+}
+
+struct NotificationPreference: View {
+    @Binding var enabled: Bool
+    var available = Bundle.main.bundleIdentifier != nil
+    var status: () async -> UNAuthorizationStatus = {
+        await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+    }
+    var request: () async throws -> Bool = {
+        try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+    }
+    @State private var denied = false
+    @State private var problem: String?
+    @State private var requesting = false
+    @State private var revision = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SettingSwitch(title: SimpleCopy.notifyMaster, detail: available ? SimpleCopy.notifyCaption : SimpleCopy.notifyNeedsApp,
+                          symbol: "bell.badge.fill", colour: AppColor.clay, isOn: $enabled)
+                .disabled(requesting || !available)
+                .onChange(of: enabled) { _, on in
+                    guard on, available else { return }
+                    requesting = true
+                    Task {
+                        defer { requesting = false }
+                        do { denied = !(try await request()); problem = nil }
+                        catch { problem = "Couldn’t request notification permission. " + error.localizedDescription }
+                    }
+                }
+            if enabled, denied || problem != nil {
+                Text(problem ?? "macOS is blocking notifications. Allow notifications for SwarmHub in System Settings.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button("Open macOS Notification Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in revision += 1 }
+        .task(id: revision) {
+            guard available else { return }
+            let actual = await status()
+            guard !Task.isCancelled, !requesting else { return }
+            denied = actual == .denied
+            if actual == .authorized || actual == .provisional { problem = nil }
+            if actual == .notDetermined && enabled { problem = "Notification permission has not been granted." }
         }
     }
 }

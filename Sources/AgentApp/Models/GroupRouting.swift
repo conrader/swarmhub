@@ -9,7 +9,7 @@ enum GroupRouting {
     static let contextLimit = 8_000
     static let contextThrough = "groupContextThrough"
 
-    struct Member: Equatable { var id: UUID; var name: String }
+    struct Member: Equatable, Identifiable { var id: UUID; var name: String }
 
     /// `group-<group id>-<bot id>` (lowercased UUIDs); created through the normal session-create path.
     static func sessionID(group: UUID, bot: UUID) -> String { "group-\(group.uuidString.lowercased())-\(bot.uuidString.lowercased())" }
@@ -50,10 +50,11 @@ enum GroupRouting {
     }
 
     static func audience(for text: String, members: [Member]) -> MentionAudience {
-        guard hasMention(in: text) else { return .none }
+        guard text.contains("@") else { return .none }
         guard ambiguousMentions(in: text, members: members).isEmpty else { return .ambiguous }
         let names = mentionable(members)
         let ids = Set(mentions(in: text, members: names))
+        if ids.isEmpty && !hasMention(in: text) { return .none }
         return ids.isEmpty ? .unresolved(members.map(\.id)) : .resolved(names.filter { ids.contains($0.id) }.map(\.name))
     }
 
@@ -69,7 +70,7 @@ enum GroupRouting {
         guard let at = text.lastIndex(of: "@") else { return nil }
         if at > text.startIndex, isWordLike(text[text.index(before: at)]) { return nil }
         let partial = String(text[text.index(after: at)...])
-        guard partial.count <= 40, !partial.contains("\n"), !partial.hasPrefix(" ") else { return nil }
+        guard !partial.contains("\n"), !partial.hasPrefix(" ") else { return nil }
         return partial
     }
 

@@ -41,8 +41,11 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
 
     /// The rows for a server: one per program it lists (`/api/ais`, nil from a server that predates it), then one
     /// per template it offers that none of those programs is. `accounts`: the account reading of each template.
-    static func rows(programs: [HerdrClient.ServerAIs.Program]?, offer: HerdrOffer?, accounts: [String: HerdrClient.RuntimeAccount?]) -> [HerdrAIRow] {
+    static func rows(programs: [HerdrClient.ServerAIs.Program]?, offer: HerdrOffer?, accounts: [String: HerdrClient.RuntimeAccount?], failed: Set<String> = []) -> [HerdrAIRow] {
         func state(template: String) -> State {
+            if failed.contains(template) {
+                return .failed("Sign-in not verified. Check the connection and try again.")
+            }
             guard let account = accounts[template] ?? nil else { return .unknown(canSignIn: false) }
             switch account.state {
             case .signedIn: return .signedIn
@@ -74,15 +77,26 @@ extension AppStore {
     /// Reads what the wizard's "Your AIs" step shows for `server`: its AI programs and, for each one bots can start,
     /// whether it is signed in. A server that cannot say either gets a row per program it offers.
     func readServerAIs(on server: HerdrServer, key: String?, offer: HerdrOffer?) async -> [HerdrAIRow] {
-        guard let client = try? herdrClient(for: server, token: key) else { return HerdrAIRow.rows(programs: nil, offer: offer, accounts: [:]) }
+        guard let client = try? herdrClient(for: server, token: key) else {
+            return HerdrAIRow.rows(programs: nil, offer: offer, accounts: [:], failed: Set(offer?.programs.map(\.template) ?? []))
+        }
         let programs = try? await client.serverAIs().programs
         let templates = Set((programs ?? []).filter(\.installed).compactMap(\.template) + (offer?.programs.map(\.template) ?? []))
-        let accounts = await withTaskGroup(of: (String, HerdrClient.RuntimeAccount?).self) { group in
-            for template in templates { group.addTask { (template, try? await client.runtimeAccount(template: template)) } }
+        let (accounts, failed) = await withTaskGroup(of: (String, HerdrClient.RuntimeAccount?).self) { group in
+            for template in templates {
+                group.addTask {
+                    do { return (template, try await client.runtimeAccount(template: template)) }
+                    catch HerdrClient.Failure.http(404, _) { return (template, .init(state: .unreported)) }
+                    catch { return (template, nil) }
+                }
+            }
             var found: [String: HerdrClient.RuntimeAccount?] = [:]
-            for await (template, account) in group { found[template] = account }
-            return found
+            var failures: Set<String> = []
+            for await (template, account) in group {
+                if let account { found[template] = account } else { failures.insert(template) }
+            }
+            return (found, failures)
         }
-        return HerdrAIRow.rows(programs: programs, offer: offer, accounts: accounts)
+        return HerdrAIRow.rows(programs: programs, offer: offer, accounts: accounts, failed: failed)
     }
 }

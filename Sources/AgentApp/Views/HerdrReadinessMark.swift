@@ -6,10 +6,13 @@ import SwiftUI
 /// there. A bot with no agent shows nothing (`AppStore.herdrReadiness`).
 struct HerdrReadinessMark: View {
     let readiness: HerdrAgentReadiness
+    let reduceMotion: Bool
 
     var body: some View {
         HStack(spacing: 5) {
-            if readiness.isStarting {
+            if readiness.isStarting && reduceMotion {
+                Image(systemName: "clock").accessibilityHidden(true)
+            } else if readiness.isStarting {
                 ProgressView().controlSize(.mini)
             } else if readiness.isBlocked {
                 Image(systemName: "hand.raised.fill").font(.system(size: 10)).foregroundStyle(AppColor.caution).accessibilityHidden(true)

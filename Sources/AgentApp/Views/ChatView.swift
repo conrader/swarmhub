@@ -1,7 +1,10 @@
 import SwiftUI
 
 struct ChatView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.compactWorkspace) private var compact
     @EnvironmentObject private var store: AppStore; @ObservedObject var bot: Bot; @State private var draft: String
+    @State private var headerWidth: CGFloat = .infinity
     private var intake: AttachmentIntake { store.attachmentIntake(for: bot.id) }
     @State private var verifyingAttachmentSupport = false
     @StateObject private var viewport = ChatViewport()
@@ -42,7 +45,7 @@ struct ChatView: View {
                 ShowSidebarItem()
                 BotAvatar(bot: bot, size: 30, motion: .focus, isWorking: answering, probe: "chat_header",
                           hasActiveCodingAgent: coding, mainBotLabel: store.herdrMainBotLabel(bot))
-                Button { store.showInfo = !(windowVisibility ?? store.showInfo) } label: {
+                Button { if compact { store.compactPane = store.compactPane == .details ? nil : .details } else { store.showInfo = !(windowVisibility ?? store.showInfo) } } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(bot.name).font(.system(size: 14, weight: .semibold))
                         if !bot.title.isEmpty, bot.title != Bot.placeholderTitle {
@@ -52,25 +55,50 @@ struct ChatView: View {
                 }.buttonStyle(.plain).accessibilityLabel(bot.name)
                 if bot.backend == .herdr, !answering, let readiness = store.herdrReadiness[bot.id],
                    readiness != .ready || store.herdrPresence(for: bot)?.isActive != true {
-                    HerdrReadinessMark(readiness: readiness).transition(.opacity).id(readiness.word)
+                    HerdrReadinessMark(readiness: readiness, reduceMotion: reduceMotion)
                 }
                 if let members = bot.archivedMembers { Text("Archived group · \(members.joined(separator: ", "))").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
                 Spacer(minLength: 2)
-                if let profile = bot.sampleProfile, let model = bot.sampleModelLabel {
-                    SampleModelPicker(bot: bot, profile: profile, selection: model)
-                } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
-                    ChatModelButton(bot: bot).id(bot.id)
-                }
-                if store.offersMissions(bot) { missionButton }
-                if let session {
-                    ChatTerminalPreviewButton(server: store.herdrServer(for: bot),
-                                              target: LiveTerminal(agent: session, title: bot.name))
-                    Button("Terminal", systemImage: "terminal") { terminal = HerdrTerminalTarget(agent: session) }
-                        .buttonStyle(.bordered).controlSize(.small).fixedSize()
-                        .accessibilityLabel("Open terminal for \(bot.name)").accessibilityIdentifier("chat.bot.terminal")
+                if (compact || headerWidth < 410 || (session != nil && headerWidth < 590)),
+                   bot.sampleProfile != nil || (bot.backend == .herdr && !bot.isReadOnlyArchive) || session != nil {
+                    Menu("Actions") {
+                        if let profile = bot.sampleProfile {
+                            Menu("Model") {
+                                ForEach(profile.models, id: \.self) { model in
+                                    Button(model) { store.selectSampleModel(model, for: bot) }
+                                }
+                            }
+                        } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
+                            Button("Model settings…") { store.openInfoTab(.model) }
+                        }
+                        if store.offersMissions(bot) {
+                            Button("Mission…") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
+                        }
+                        if let session {
+                            Button("Preview terminal in Details") {
+                                store.previewInInspector(.init(server: store.herdrServer(for: bot), target: LiveTerminal(agent: session, title: bot.name)))
+                            }
+                            Button("Open terminal…") { terminal = HerdrTerminalTarget(agent: session) }
+                        }
+                    }.controlSize(.small).fixedSize().accessibilityIdentifier("chat.actions")
+                } else {
+                    if let profile = bot.sampleProfile, let model = bot.sampleModelLabel {
+                        SampleModelPicker(bot: bot, profile: profile, selection: model)
+                    } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
+                        ChatModelButton(bot: bot).id(bot.id)
+                    }
+                    if store.offersMissions(bot) { missionButton }
+                    if let session {
+                        ChatTerminalPreviewButton(server: store.herdrServer(for: bot),
+                                                  target: LiveTerminal(agent: session, title: bot.name))
+                        Button("Terminal", systemImage: "terminal") { terminal = HerdrTerminalTarget(agent: session) }
+                            .buttonStyle(.bordered).controlSize(.small).fixedSize()
+                            .accessibilityLabel("Open terminal for \(bot.name)").accessibilityIdentifier("chat.bot.terminal")
+                    }
                 }
                 ShowDetailsItem()
-            }.animation(.easeInOut(duration: 0.2), value: store.herdrReadiness[bot.id]?.word)
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { headerWidth = $0 }
             .padding(.horizontal, ChromeMetrics.headerPadding).frame(height: 54).windowDragStrip(probe: "chat_header")
                 // The bot's own colour, as a soft wash behind its name: each chat is recognisably its bot's.
                 .background(LinearGradient(colors: [bot.tint.opacity(0.13), bot.tint.opacity(0.03)], startPoint: .leading, endPoint: .trailing)).background(AppColor.chat)
