@@ -26,7 +26,7 @@ struct HerdrAlertAddressBlock: View {
     @State private var working = false
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if supported {
                 SettingBlock(title: "Alerts when SwarmHub is closed",
                              detail: "The server posts a short line here when a bot finishes a goal, needs your answer or misses a check-in. Use an address only you read, such as an ntfy topic or a Slack incoming webhook: the bot's name and the start of its message are sent to it.") {
@@ -41,6 +41,7 @@ struct HerdrAlertAddressBlock: View {
                         }
                     }
                 }
+                .padding(.top, AppleMetrics.groupSpacing)
             }
         }
         .task(id: server.id) {

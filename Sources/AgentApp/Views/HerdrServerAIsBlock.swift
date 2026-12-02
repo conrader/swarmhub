@@ -36,7 +36,7 @@ struct HerdrServerAIsBlock: View {
     @State private var working = false
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if let programs, server.kind != .local {
                 SettingBlock(title: "AIs on \(server.name)",
                              detail: "Bots on this server run on the AIs added here. Sign in to an AI from a bot’s Overview, or from Your AIs in setup.") {
@@ -65,10 +65,11 @@ struct HerdrServerAIsBlock: View {
                         if !note.isEmpty { Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                 }
+                .padding(.top, AppleMetrics.groupSpacing)
             }
         }
         .task(id: server.id) {
-            guard store.launchWorkEnabled, let client = try? store.herdrClient(for: server) else { programs = nil; return }
+            guard server.kind != .local, store.launchWorkEnabled, let client = try? store.herdrClient(for: server) else { programs = nil; return }
             programs = try? await client.serverAIs().programs
         }
     }

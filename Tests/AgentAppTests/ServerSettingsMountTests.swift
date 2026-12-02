@@ -1,0 +1,116 @@
+import AppKit
+import SwiftUI
+import Testing
+import Vision
+@testable import AgentApp
+
+@MainActor private struct ServerFixture {
+    let store: AppStore
+    let server: HerdrServer
+    let host: String
+
+    init(_ handler: @escaping MockHTTPProtocol.Handler) {
+        let mock = MockHTTPProtocol.serve(handler)
+        host = mock.host
+        server = HerdrServer(id: UUID().uuidString, name: "Fixture", kind: .address, address: "http://" + host)
+        store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store.defaults.set(HerdrServerList.json([server]), forKey: HerdrServer.listKey)
+        store.setHerdrToken(UUID().uuidString, for: server)
+        store.herdrClientSetup = { $0.session = mock.session }
+        store.launchWorkEnabled = true
+    }
+
+    var paths: [String] { MockHTTPProtocol.recorded(host).compactMap { $0.url?.path } }
+}
+
+@MainActor private func withMountedBlock(_ view: some View, fixture: ServerFixture,
+                                        check: @MainActor (NSView) async throws -> Void) async throws {
+    _ = NSApplication.shared
+    let content = view.environmentObject(fixture.store).frame(width: 600, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true).background(Color.white).environment(\.colorScheme, .light)
+    let host = NSHostingView(rootView: content)
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 480),
+                          styleMask: [.borderless], backing: .buffered, defer: true)
+    window.isReleasedWhenClosed = false
+    host.sizingOptions = [.intrinsicContentSize]
+    window.contentView = host
+    host.frame = NSRect(x: 0, y: 0, width: 600, height: 480)
+    // An ordered window receives mouse events even when it is offscreen.
+    window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+    window.orderFrontRegardless()
+    defer { window.contentView = nil; window.close() }
+    try await check(host)
+}
+
+// SwiftUI draws these buttons itself. Click the visible label in the offscreen window.
+@MainActor private func click(_ label: String, in host: NSView) throws {
+    let window = try #require(host.window)
+    let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+    host.cacheDisplay(in: host.bounds, to: bitmap)
+    let request = VNRecognizeTextRequest()
+    request.recognitionLanguages = ["en-US"]
+    try VNImageRequestHandler(cgImage: #require(bitmap.cgImage)).perform([request])
+    let bounds = try #require(request.results?.first { $0.topCandidates(1).first?.string == label }?.boundingBox)
+    let y = host.isFlipped ? 1 - bounds.midY : bounds.midY
+    let point = host.convert(CGPoint(x: bounds.midX * host.bounds.width, y: y * host.bounds.height), to: nil)
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let event = try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        window.sendEvent(event)
+    }
+}
+
+@Test @MainActor func phonePairingMountLoadsHostsAndExplainsMissingKeyOnClick() async throws {
+    let fixture = ServerFixture { _ in
+        (200, ["agents": [], "templates": [], "remote_hosts": ["phone.example.test:8444"]] as [String: Any])
+    }
+    try await withMountedBlock(PhonePairingBlock(server: fixture.server), fixture: fixture) { host in
+        try await waitUntil(timeout: .seconds(10)) { fixture.paths == ["/api/workspace"] }
+        let text = try await mountedText(host)
+        #expect(text.contains("Connect your iPhone") && text.contains("Show QR code"))
+
+        fixture.store.setHerdrToken("", for: fixture.server)
+        try click("Show QR code", in: host)
+        let error = try await mountedText(host)
+        #expect(error.contains("Save an access key"))
+    }
+}
+
+@Test @MainActor func phonePairingRetryHidesAnOlderServerWithoutSpacing() async throws {
+    let fixture = ServerFixture { _ in (200, ["agents": [], "templates": []] as [String: Any]) }
+    fixture.store.setHerdrToken("", for: fixture.server)
+    try await withMountedBlock(VStack(spacing: 0) {
+        Color.clear.frame(height: 10)
+        PhonePairingBlock(server: fixture.server)
+    }, fixture: fixture) { host in
+        let text = try await mountedText(host)
+        #expect(text.contains("load phone pairing") && text.contains("Retry"))
+        fixture.store.setHerdrToken(UUID().uuidString, for: fixture.server)
+        try click("Retry", in: host)
+        try await waitUntil(timeout: .seconds(10)) { fixture.paths == ["/api/workspace"] && host.intrinsicContentSize.height == 10 }
+    }
+}
+
+@Test @MainActor func serverCapabilitiesMountAndRenderFromHiddenState() async throws {
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/alerts": (200, ["address": "https://alerts.example.test"])
+        case "/api/workspace": (200, ["templates": [["name": "Fixture model"]], "agents": []] as [String: Any])
+        case "/api/ais": (200, ["programs": [["id": "fixture", "name": "Fixture program", "installed": true, "how": ""]]])
+        default: (404, [:] as [String: String])
+        }
+    }
+    fixture.store.bots = [Bot(name: "First", backend: .herdr), Bot(name: "Second", backend: .herdr)]
+    try await withMountedBlock(VStack(alignment: .leading, spacing: 0) {
+        HerdrAlertAddressBlock(server: fixture.server)
+        HerdrAllBotsModelBlock(server: fixture.server)
+        HerdrServerAIsBlock(server: fixture.server)
+    }, fixture: fixture) { host in
+        try await waitUntil(timeout: .seconds(10)) { Set(fixture.paths) == ["/api/alerts", "/api/workspace", "/api/ais"] }
+        let text = try await mountedText(host)
+        #expect(text.contains("Alerts when SwarmHub is closed"))
+        #expect(text.contains("All bots on Fixture"))
+        #expect(text.contains("Fixture program"))
+    }
+}
