@@ -85,6 +85,8 @@ pub(crate) fn autonomy_changed(level: Autonomy) -> String {
     )
 }
 
+pub(crate) const SLEEP_NOTE: &str = "You are sleeping. Autonomous schedules and peer messages are paused. Answer this direct request only. Wait until woken before promising background follow-ups.";
+
 /// What a bot's agent reads once, with its first task: how to behave towards the person, and the commands.
 pub(crate) fn standing(
     bot: &Bot,
@@ -101,10 +103,14 @@ pub(crate) fn standing(
         line(&bot.name),
         approvals(level)
     );
+    if bot.sleeping {
+        note.push_str(SLEEP_NOTE);
+        return note;
+    }
     if bot.may_message {
         let others: Vec<String> = all
             .iter()
-            .filter(|other| other.id != bot.id && other.takes_messages)
+            .filter(|other| other.id != bot.id && other.takes_messages && !other.sleeping)
             .map(|other| format!("\"{}\"", line(&other.name)))
             .collect();
         let names = if others.is_empty() {

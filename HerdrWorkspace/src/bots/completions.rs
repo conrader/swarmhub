@@ -80,7 +80,8 @@ fn stage(ctx: &Ctx<'_>, completion: &Completion) -> rusqlite::Result<i64> {
 pub(super) fn has_unstaged(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS (SELECT 1 FROM job_completions c
-          WHERE NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.job_id=c.job_id AND d.attempt=c.attempt))",
+          WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=c.owner_bot_id AND sleeping)
+          AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.job_id=c.job_id AND d.attempt=c.attempt))",
         [],
         |row| row.get(0),
     )
@@ -91,7 +92,7 @@ pub(super) fn stage_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
         "SELECT {EVENT} FROM job_completions c
          JOIN job_attempts a USING (job_id,attempt)
          LEFT JOIN job_deliveries d USING (job_id,attempt)
-         WHERE d.outbox IS NULL ORDER BY c.created_ms,c.job_id,c.attempt LIMIT 200"
+         WHERE d.outbox IS NULL AND NOT EXISTS (SELECT 1 FROM bots WHERE id=c.owner_bot_id AND sleeping) ORDER BY c.created_ms,c.job_id,c.attempt LIMIT 200"
     ))?.query_map([], event)?.collect::<rusqlite::Result<Vec<_>>>()?;
     for completion in events {
         stage(ctx, &completion)?;
@@ -132,6 +133,7 @@ fn status(row: &Row<'_>) -> rusqlite::Result<Status> {
 const STATUS: &str = "b.name AS owner_name, COALESCE(d.state,'pending') AS delivery_state,
     CASE WHEN d.state='acknowledged' THEN NULL
          WHEN b.removed_ms IS NOT NULL THEN 'Owner was removed.'
+         WHEN b.sleeping THEN 'Owner is sleeping.'
          WHEN b.takes_messages=0 THEN 'Owner has paused incoming messages.'
          ELSE d.blocker END AS delivery_blocker";
 
@@ -264,7 +266,7 @@ pub(crate) fn defer(ctx: &Ctx<'_>, outbox: i64, blocker: Blocker) -> rusqlite::R
     if !ctx.set.completion_fallback_to_main || !blocker.notifies_main() {
         return Ok(());
     }
-    let Some(main) = super::main_bot(ctx.db)?.filter(|main| main.takes_initiative) else {
+    let Some(main) = super::main_bot(ctx.db)?.filter(|main| main.takes_initiative && !main.sleeping) else {
         return Ok(());
     };
     let raised = ctx.db.query_row(
@@ -342,6 +344,7 @@ pub(crate) fn reserve(
             defer(ctx, outbox, Blocker::Removed)?;
             return Ok(None);
         }
+        Some(bot) if bot.sleeping => return Ok(None),
         Some(bot) if !bot.takes_messages => {
             defer(ctx, outbox, Blocker::Paused)?;
             return Ok(None);

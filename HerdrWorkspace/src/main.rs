@@ -133,7 +133,7 @@ impl Workspace {
         group: Option<group_preview::Binding>,
     ) -> Result<core::Delivery, Failure> {
         let _turn = task_turn(self, &agent.address, agent.created_ms).await;
-        self.send_to_agent_waiting(agent, prompt, group, warm::Wait::Held).await
+        self.send_to_agent_waiting(agent, prompt, group, warm::Wait::Background).await
     }
 
     /// `wait`: who waits if the agent was started ahead of its first task and is not ready yet (`warm`).
@@ -172,7 +172,7 @@ impl Workspace {
             ));
         }
         let prompt = person_profile::prompt(&self.history, current.display_name(), prompt)?;
-        wait.check_outbox(&self.history)?;
+        wait.check_delivery(&self.history, &current)?;
         match group {
             Some(binding) => {
                 opencode_agent::follow_up::send_group(
@@ -847,7 +847,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"job_log":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"job_log":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
@@ -1099,7 +1099,7 @@ async fn launch_agent(
     if let Some(fixture) = &fixture {
         let db = w.history.db()?;
         if !bots::one(&db, &fixture.owner).map_err(StoreError::from)?.is_some_and(|bot| {
-            bot.takes_messages && bot.agent_name == fixture.agent_name
+            !bot.sleeping && bot.takes_messages && bot.agent_name == fixture.agent_name
         }) {
             return Err(ApiError::Conflict("The owner changed before the fixture launch."));
         }
@@ -1113,6 +1113,11 @@ async fn launch_agent(
             &body.name,
         )
         .map_err(StoreError::from)?;
+        if body.warm && let Some(id) = &owner
+            && bots::one(&db, id).map_err(StoreError::from)?.is_some_and(|bot| bot.sleeping)
+        {
+            return Err(ApiError::Conflict("This bot is sleeping until woken."));
+        }
         let settings = match owner.as_deref() {
             Some(id) => bot_agent_settings::for_bot(&db, id).map_err(StoreError::from)?,
             None => bot_agent_settings::Settings::default(),

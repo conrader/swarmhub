@@ -44,6 +44,10 @@ extension AppStore {
     @discardableResult func groupTurn(bot: Bot, group: GroupChat, run: GroupRun, token: UUID, images: [String], trigger: ChatMessage, reusing row: ChatMessage? = nil) async -> TurnOutcome? {
         guard !run.stopped, !Task.isCancelled, group.memberIDs.contains(bot.id), !bot.isReadOnlyArchive,
               groups.contains(where: { $0 === group }), bots.contains(where: { $0 === bot }) else { return nil }
+        if isSleeping(bot) {
+            markSkipped([bot.id], in: group, trigger: trigger, why: "sleeping until woken")
+            return nil
+        }
         // A saved document whose access was removed after the round started is never sent to this member.
         do { try validateArtifactAccess(trigger, botID: bot.id) } catch { group.messages.append(ChatMessage(role: .system, content: "\(bot.name) was skipped: \(error.localizedDescription)")); return nil }
         let activeBackend: any AgentBackend

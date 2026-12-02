@@ -1011,6 +1011,22 @@ mod job_delivery {
     }
 
     #[tokio::test]
+    async fn sleeping_holds_completion_until_wake() {
+        let (_temp, w, core) = new_fixture();
+        let bot = bots::one(&w.history.db().unwrap(), OWNER).unwrap().unwrap();
+        core.agents(vec![session(&w.history, OWNER, "t1", 1, "idle")]);
+        let job = new_job(&mut w.history.db().unwrap(), "sleep", &jobs_fixture::success());
+        bots::testing::set_sleeping(&w.history.db().unwrap(), &bot, true, 1).unwrap();
+        drain(&w).await;
+        assert!(core.writes().is_empty());
+        assert_eq!(core.state.lock().unwrap().launches, 0);
+        bots::testing::set_sleeping(&w.history.db().unwrap(), &bot, false, 2).unwrap();
+        drain(&w).await;
+        assert_eq!(state(&w.history, &job).0, "offered");
+        assert_eq!(core.writes().len(), 1);
+    }
+
+    #[tokio::test]
     async fn prerelease_second_send_is_saved_during_a_busy_terminal_turn() {
         let (_temp, w, core) = new_fixture();
         core.agents(vec![session(&w.history, OWNER, "t1", 1, "idle")]);
@@ -1680,11 +1696,7 @@ mod fleet_authority {
         }
         assert_eq!(schema(&old), 54);
         let park = parks::file(&old, "seed-park", &manifest()).unwrap();
-        bots::register(&old, &bots::Registration {
-            id: jobs_fixture::OWNER.into(),
-            name: Some("Fixture owner".into()),
-            ..Default::default()
-        }, 1).unwrap().unwrap();
+        jobs_fixture::seed_legacy_owner(&old);
         let job = jobs_fixture::submit_fixture(&mut old, "seed-v54");
         assert_eq!(jobs_fixture::dispatch(&mut old, &job), jobs::Dispatch::Recorded);
         let event = jobs::finish(&mut old, &job.id, jobs_fixture::ATTEMPT, &jobs_fixture::success()).unwrap();
@@ -1749,9 +1761,7 @@ fn gapplan_11_int_v57_fresh_and_seeded_v56_reopen_preserve_rows() {
         old.execute_batch(migration).unwrap();
     }
     assert_eq!(schema(&old), 56);
-    crate::bots::register(&old, &crate::bots::Registration {
-        id: jobs_fixture::OWNER.into(), name: Some("Fixture owner".into()), ..Default::default()
-    }, 1).unwrap().unwrap();
+    jobs_fixture::seed_legacy_owner(&old);
     let job = jobs_fixture::submit_fixture(&mut old, "existing-v56-job");
     let park = parks::file(&old, "existing-v56-park", &manifest()).unwrap();
     parks::decide(&mut old, &park, decision(Source::Human), parks::Change::Hold).unwrap();

@@ -80,6 +80,15 @@ struct ChatView: View {
                 // The bot's own colour, as a soft wash behind its name: each chat is recognisably its bot's.
                 .background(LinearGradient(colors: [bot.tint.opacity(0.13), bot.tint.opacity(0.03)], startPoint: .leading, endPoint: .trailing)).background(AppColor.chat)
             Rectangle().fill(AppColor.separator).frame(height: 0.5)
+            if store.isSleeping(bot) {
+                HStack {
+                    Label("Sleeping · Autonomous activity and peer messages are paused. Direct messages still work.", systemImage: "moon.zzz.fill")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Wake") { store.setSleeping(false, for: bot) }
+                        .disabled(store.sleepChanges.contains(bot.id))
+                }.font(.callout).padding(.horizontal).padding(.vertical, 6)
+            }
             let hasStatusPanel = bot.goal != nil || bot.sampleProfile != nil || store.liveMission(for: bot) != nil
             ScrollViewReader { proxy in
                 ScrollView {

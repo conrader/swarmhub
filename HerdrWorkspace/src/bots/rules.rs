@@ -259,7 +259,7 @@ fn named(db: &Connection, sender: &Bot, to: &str) -> rusqlite::Result<Result<Bot
     }
     let open: Vec<String> = others
         .iter()
-        .filter(|bot| bot.takes_messages)
+        .filter(|bot| bot.takes_messages && !bot.sleeping)
         .map(|bot| format!("\"{}\"", notes::line(&bot.name)))
         .collect();
     let roster = if open.is_empty() {
@@ -272,6 +272,7 @@ fn named(db: &Connection, sender: &Bot, to: &str) -> rusqlite::Result<Result<Bot
         [] => Err(format!(
             "No bot named \"{to}\" can be written to here, so nothing was sent. {roster}"
         )),
+        [one] if one.sleeping => Err(format!("\"{to}\" is sleeping. Wait until the person wakes it before sending a message.")),
         [one] if one.takes_messages => Ok((*one).clone()),
         [_] => Err(format!(
             "\"{to}\" does not take messages from other bots, so nothing was sent. Tell the person if you need it: they can allow it in that bot's settings."
@@ -1046,7 +1047,7 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let late: Vec<i64> = ctx
         .db
         .prepare_cached(
-            "SELECT id FROM bot_outbox WHERE state='pending' AND give_up_ms<=?1
+            "SELECT id FROM bot_outbox WHERE state='pending' AND give_up_ms<=?1 AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
                AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id) ORDER BY id",
         )?
         .query_map([ctx.now], |row| row.get(0))?
@@ -1669,7 +1670,9 @@ pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
                 "\n  \"{}\"{}{}",
                 notes::line(&other.name),
                 if other.main { " (the main bot)" } else { "" },
-                if other.takes_messages {
+                if other.sleeping {
+                    " (sleeping)"
+                } else if other.takes_messages {
                     ""
                 } else {
                     " (takes no messages from bots)"
@@ -3017,6 +3020,23 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn sleeping_refuses_all_peer_messages_until_woken() {
+        let (_scratch, history) = testing::journal(&["Sender", "Receiver"]);
+        let receiver = testing::bot(&history, "Receiver");
+        let set = Settings::default();
+        testing::set_sleeping(&history.db().unwrap(), &receiver, true, T0).unwrap();
+        for kind in [Kind::Ask, Kind::Tell, Kind::Handoff] {
+            let why = sent(&history, T0, &set, "Sender", kind, "Receiver", "Check").unwrap_err();
+            assert!(why.contains("sleeping") && why.contains("wakes"));
+        }
+        let count: i64 = history.db().unwrap().query_row("SELECT count(*) FROM bot_outbox", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+        let awake = testing::set_sleeping(&history.db().unwrap(), &receiver, false, T0 + 1).unwrap();
+        assert!(awake.takes_messages && awake.takes_initiative);
+        assert!(sent(&history, T0 + 1, &set, "Sender", Kind::Ask, "Receiver", "Check").is_ok());
     }
 
     #[test]

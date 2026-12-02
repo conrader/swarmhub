@@ -273,7 +273,7 @@ pub(crate) fn sweep(history: &History, root: &Path, at: i64) -> Result<bool, cra
                 "INSERT OR IGNORE INTO bot_state (key,value) VALUES (?1,?2)",
                 params![seen, job.ended_ms],
             )? == 1;
-            if fresh {
+            if fresh && bots::one(ctx.db, &job.bot)?.is_some_and(|bot| !bot.sleeping) {
                 rules::post(
                     ctx,
                     rules::Post {

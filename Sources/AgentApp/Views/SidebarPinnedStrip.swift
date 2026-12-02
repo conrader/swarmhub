@@ -55,6 +55,11 @@ private struct PinnedBotTile: View {
             PinnedTileFrame(name: bot.name, unread: bot.isUnread, selected: selected, hovering: hovering) {
                 BotAvatar(bot: bot, size: SidebarMetrics.pinnedMark, motion: .list, isWorking: store.isAnswering(bot), isHovered: hovering,
                           probe: "sidebar", hasActiveCodingAgent: coding, showsCodingBadge: terminal == nil, mainBotLabel: main)
+                    .overlay(alignment: .topLeading) {
+                        if store.isSleeping(bot) {
+                            Image(systemName: "moon.zzz.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                        }
+                    }
                     .overlay(alignment: .bottomTrailing) {
                         if attention {
                             Circle().fill(AppColor.clay).frame(width: SidebarMetrics.badge, height: SidebarMetrics.badge)
@@ -65,7 +70,7 @@ private struct PinnedBotTile: View {
             }.onHover { hovering = $0 }
         }.buttonStyle(.plain)
             .accessibilityLabel([bot.name, "pinned", main, coding ? "coding agent active" : nil].compactMap { $0 }.joined(separator: ", "))
-            .accessibilityValue(bot.isUnread ? "Unread" : "")
+            .accessibilityValue([store.isSleeping(bot) ? "Sleeping" : nil, bot.isUnread ? "Unread" : nil].compactMap { $0 }.joined(separator: ", "))
             .accessibilityAddTraits(selected ? .isSelected : [])
             .contextMenu { SidebarChatMenu(chat: .bot(bot), askNewSection: askNewSection, requestDelete: requestDelete) }
             .overlay(alignment: .top) {

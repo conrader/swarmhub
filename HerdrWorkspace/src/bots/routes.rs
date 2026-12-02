@@ -336,7 +336,9 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         // workspace advanced while it was closed without asking again.
         let goals = goals::latest_all(&db).map_err(storage)?;
         let missions = missions::latest_all(&db, crate::history::now()).map_err(storage)?;
-        Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions})).into_response())
+        let sleeping: Vec<String> = db.prepare_cached("SELECT id FROM bots WHERE sleeping AND removed_ms IS NULL")
+            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect()).map_err(storage)?;
+        Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping})).into_response())
     })())
 }
 

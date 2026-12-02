@@ -425,7 +425,7 @@ pub(crate) fn rezone(db: &Connection, at: i64, zone: Tz) -> rusqlite::Result<()>
     for routine in routines {
         db.execute(
             "UPDATE routines SET next_at=?2 WHERE id=?1",
-            params![routine.id, routine.schedule.next_in(at, zone)],
+            params![routine.id, routine.next_at.and_then(|due| routine.schedule.advance(due, at, zone))],
         )?;
     }
     Ok(())
@@ -574,6 +574,33 @@ pub enum Control {
     Pause,
     Resume,
     Archive,
+}
+
+impl Routine {
+    fn owner(&self, db: &Connection) -> rusqlite::Result<Option<crate::bots::Bot>> {
+        match &self.owner_bot {
+            Some(id) => crate::bots::one(db, id),
+            None => crate::bots::of_agent(db, &self.agent),
+        }
+    }
+
+    fn sleeping(&self, db: &Connection) -> rusqlite::Result<bool> {
+        Ok(self.owner(db)?.is_some_and(|bot| bot.sleeping))
+    }
+}
+
+/// A wake can occur between scheduler ticks, including just after an overnight shutdown.
+pub(crate) fn skip_sleeping_interval(db: &Connection, bot: &crate::bots::Bot, at: i64) -> rusqlite::Result<()> {
+    let zone = crate::person_profile::effective_timezone(db)?;
+    let mut due = db.prepare(&format!("{WITH_OWNER} WHERE r.state='active' AND r.next_at<=?1"))?;
+    let routines = due.query_map([at], with_owner)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for routine in routines {
+        if routine.owner(db)?.is_some_and(|owner| owner.id == bot.id) {
+            db.execute("UPDATE routines SET next_at=?2,run_due_after_rezone=0 WHERE id=?1",
+                params![routine.id, routine.next_at.and_then(|due| routine.schedule.advance(due, at, zone))])?;
+        }
+    }
+    Ok(())
 }
 
 impl History {
@@ -898,7 +925,8 @@ impl History {
         if !webhook_authorized(&tx, id, auth)? {
             return Ok(HookRun::Unauthorized);
         }
-        let routine = tx.query_row("SELECT * FROM routines WHERE id=?1", [id], from_row)?;
+        let routine = tx.query_row(&format!("{WITH_OWNER} WHERE r.id=?1"), [id], with_owner)?;
+        if routine.sleeping(&tx)? { return Ok(HookRun::Inactive); }
         if let Some(id) = tx
             .query_row(
                 "SELECT id FROM routine_runs WHERE routine=?1 AND event_key=?2",
@@ -1051,12 +1079,12 @@ impl History {
             return Ok(ReviewDecision::Dismissed);
         }
         let Some(routine) = tx
-            .query_row("SELECT * FROM routines WHERE id=?1", [id], from_row)
+            .query_row(&format!("{WITH_OWNER} WHERE r.id=?1"), [id], with_owner)
             .optional()?
         else {
             return Ok(ReviewDecision::Missing);
         };
-        if routine.state != "active" {
+        if routine.state != "active" || routine.sleeping(&tx)? {
             return Ok(ReviewDecision::Inactive);
         }
         if binding != review_binding(&routine) {
@@ -1280,15 +1308,15 @@ pub(crate) fn claim_schedule(db: &mut Connection, at: i64) -> Result<Vec<Dispatc
     let cutoff = schedule_lateness_cutoff(at);
     let due: Vec<(Routine, bool)> = {
         let mut stmt = txn.prepare(
-            "SELECT r.* FROM routines r WHERE r.state='active' AND r.next_at <= ?1
+            &format!("{WITH_OWNER} WHERE r.state='active' AND r.next_at <= ?1
              AND (r.run_due_after_rezone=0 OR r.next_at < ?2 OR NOT EXISTS (
                  SELECT 1 FROM routine_runs run JOIN routines target ON target.id=run.routine
                  WHERE run.state='pending' AND target.core=r.core AND target.address=r.address
                    AND target.created_ms=r.created_ms
-             )) ORDER BY r.next_at, r.id LIMIT 16",
+             )) ORDER BY r.next_at, r.id LIMIT 16"),
         )?;
         stmt.query_map([at, cutoff], |row| {
-            Ok((from_row(row)?, row.get("run_due_after_rezone")?))
+            Ok((with_owner(row)?, row.get("run_due_after_rezone")?))
         })?
         .collect::<Result<_, _>>()?
     };
@@ -1309,6 +1337,7 @@ pub(crate) fn claim_schedule(db: &mut Connection, at: i64) -> Result<Vec<Dispatc
             "UPDATE routines SET next_at=?2,run_due_after_rezone=0 WHERE id=?1",
             params![routine.id, next],
         )?;
+        if routine.sleeping(&txn)? { continue; }
         let (state, detail) = if missed {
             ("skipped", Some("The workspace missed the scheduled time."))
         } else if busy {
@@ -1415,6 +1444,32 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sleeping_skips_schedules_webhooks_and_missed_slots() {
+        use crate::bots::testing;
+        let (_scratch, history) = testing::journal(&["Owner"]);
+        let bot = testing::bot(&history, "Owner");
+        let at = ms("2025-01-01T08:55:00Z");
+        let mut db = history.db().unwrap();
+        let daily = insert_daily(&db, 8, 55, at);
+        db.execute("UPDATE routines SET agent=? WHERE id=?", params![bot.agent_name, daily]).unwrap();
+        let hook = insert_daily(&db, 8, 55, at);
+        db.execute("UPDATE routines SET transferred_owner=?1,next_at=NULL,schedule=?2,webhook_hash=NULL WHERE id=?3",
+            params![bot.id, r#"{"kind":"webhook","filters":[]}"#, hook]).unwrap();
+        testing::set_sleeping(&db, &bot, true, at - 1).unwrap();
+        assert!(claim_schedule(&mut db, at).unwrap().is_empty());
+        drop(db);
+        let (secret, _) = history.rotate_webhook(hook, "").unwrap().unwrap();
+        assert!(matches!(history.claim_webhook(hook, &HookAuth::Bearer(&secret), "first", None).unwrap(), HookRun::Inactive));
+        let wake = at + 86_400_010;
+        let mut db = history.db().unwrap();
+        testing::set_sleeping(&db, &bot, false, wake).unwrap();
+        assert!(claim_schedule(&mut db, wake).unwrap().is_empty());
+        let next: i64 = db.query_row("SELECT next_at FROM routines WHERE id=?", [daily], |r| r.get(0)).unwrap();
+        assert!(next > wake);
+        assert_eq!(claim_schedule(&mut db, next).unwrap().len(), 1);
     }
 
     #[test]

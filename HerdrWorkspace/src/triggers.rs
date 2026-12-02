@@ -441,7 +441,7 @@ pub(crate) fn fire_event(
     let Some(trigger) = one(ctx.db, trigger_id)? else {
         return Ok(None);
     };
-    if !trigger.enabled || trigger.circuit_open {
+    if !trigger.enabled || trigger.circuit_open || bots::one(ctx.db, &trigger.owner_bot)?.is_some_and(|b| b.sleeping) {
         return Ok(None);
     }
     let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
@@ -769,29 +769,23 @@ pub(crate) fn start_serving(w: Workspace) {
     });
 }
 
+fn due_polls(db: &Connection, at: i64) -> rusqlite::Result<Vec<Trigger>> {
+    db.prepare_cached(&format!("SELECT {TRIGGER_COLS} FROM triggers
+        WHERE enabled=1 AND circuit_open=0 AND next_check_ms<=?1
+          AND source_kind IN ('github','health_probe','page_watch','email')
+          AND NOT EXISTS (SELECT 1 FROM bots WHERE id=triggers.owner_bot AND sleeping)
+        ORDER BY next_check_ms,id LIMIT 16"))?
+        .query_map([at], |row| read_trigger(db, row))?.collect()
+}
+
 async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
-    let at = now();
-    let due: Vec<Trigger> = {
-        let Ok(db) = w.history.db() else {
-            return;
-        };
-        let mut stmt = match db.prepare_cached(&format!(
-            "SELECT {TRIGGER_COLS} FROM triggers
-             WHERE enabled=1 AND circuit_open=0 AND source_kind IN ('github','health_probe','page_watch','email') AND next_check_ms<=?1
-             ORDER BY next_check_ms,id LIMIT 16"
-        )) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let rows = stmt
-            .query_map([at], |row| read_trigger(&db, row))
-            .ok()
-            .map(|r| r.filter_map(Result::ok).collect())
-            .unwrap_or_default();
-        rows
-    };
+    let Ok(due) = w.history.db().and_then(|db| Ok(due_polls(&db, now())?)) else { return };
     let mut woke = false;
     for trigger in due {
+        let awake = |db: &Connection| -> rusqlite::Result<bool> {
+            Ok(!bots::one(db, &trigger.owner_bot)?.is_some_and(|bot| bot.sleeping))
+        };
+        if !w.history.db().is_ok_and(|db| awake(&db) == Ok(true)) { continue; }
         let next_ms = now() + trigger.poll_interval_secs * 1_000;
         match trigger.source_kind.as_str() {
             "github" => {
@@ -800,6 +794,7 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                 };
                 let outcome = github::poll(client, &cfg, trigger.etag.as_deref()).await;
                 let _ = bots::write(&w.history, |ctx| {
+                    if !awake(ctx.db)? { return Ok(()); }
                     match &outcome {
                         github::CheckOutcome::Clean { etag } => {
                             ctx.db.execute(
@@ -842,6 +837,7 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                 };
                 let result = health::run_probe(client, &cfg).await;
                 let _ = bots::write(&w.history, |ctx| {
+                    if !awake(ctx.db)? { return Ok(()); }
                     ctx.db.execute(
                         "UPDATE triggers SET last_checked_ms=?2,next_check_ms=?3 WHERE id=?1",
                         params![trigger.id, ctx.now, next_ms],
@@ -879,6 +875,7 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                     Err(error) => page_watch::WatchOutcome::Refused { error },
                 };
                 let _ = bots::write(&w.history, |ctx| {
+                    if !awake(ctx.db)? { return Ok(()); }
                     if let Some((true, _)) = apply_page_watch(ctx, &trigger, next_ms, &outcome)? {
                         woke = true;
                     }
@@ -900,6 +897,7 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                     Err(error) => email::EmailOutcome::Failed { error, sign_in: true },
                 };
                 let _ = bots::write(&w.history, |ctx| {
+                    if !awake(ctx.db)? { return Ok(()); }
                     if apply_email(ctx, &trigger, &cfg, next_ms, &outcome)? > 0 {
                         woke = true;
                     }
@@ -1317,6 +1315,27 @@ mod tests {
         })
         .unwrap();
         assert!(ok.contains("Digest"));
+    }
+
+    #[test]
+    fn sleeping_trigger_owner_skips_webhook_dispatch() {
+        let (_scratch, history) = testing::journal(&["Owner"]);
+        let bot = testing::bot(&history, "Owner");
+        testing::at(&history, T0, &Settings::default(), |ctx| {
+            ctx.db.execute("INSERT INTO triggers (name,owner_bot,source_kind,config_json,created_ms,updated_ms)
+                VALUES ('Fixture',?1,'webhook','{}',1,1)", [&bot.id])?;
+            let id = ctx.db.last_insert_rowid();
+            ctx.db.execute("INSERT INTO triggers (name,owner_bot,source_kind,config_json,created_ms,updated_ms)
+                VALUES ('Poll',?1,'health_probe','{}',1,1)", [&bot.id])?;
+            assert_eq!(due_polls(ctx.db, ctx.now)?.len(), 1);
+            testing::set_sleeping(ctx.db, &bot, true, ctx.now)?;
+            assert!(due_polls(ctx.db, ctx.now)?.is_empty());
+            assert!(fire_event(ctx, id, "sample", "normal", "Event", &json!({}))?.is_none());
+            assert!(events(ctx.db, id, 10)?.is_empty());
+            testing::set_sleeping(ctx.db, &bot, false, ctx.now)?;
+            assert!(fire_event(ctx, id, "sample", "normal", "Event", &json!({}))?.unwrap().1);
+            Ok(())
+        });
     }
 
     #[test]

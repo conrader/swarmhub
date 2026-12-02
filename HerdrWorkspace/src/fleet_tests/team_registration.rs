@@ -137,3 +137,53 @@ async fn team_registration_http_body_boundary() {
         assert_eq!(saved["instructions"], bot["instructions"]);
     }
 }
+
+#[test]
+fn sleeping_migrates_and_survives_reopen() {
+    use crate::{bots, history};
+    use rusqlite::Connection;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("workspace.sqlite3");
+    let db = Connection::open(&path).unwrap();
+    for sql in &history::migrations()[..96] { db.execute_batch(sql).unwrap(); }
+    db.execute("INSERT INTO bots(id,name,agent_name,takes_messages,created_ms,updated_ms)
+                VALUES ('owner','Owner','owner',0,1,1)", []).unwrap();
+    history::migrate(&db, None).unwrap();
+    let bot = bots::one(&db, "owner").unwrap().unwrap();
+    assert!(!bot.sleeping);
+    bots::testing::set_sleeping(&db, &bot, true, 2).unwrap();
+    drop(db);
+    let db = Connection::open(path).unwrap();
+    let partial = bots::Registration { id: bot.id, name: Some("Renamed".into()), ..Default::default() };
+    let saved = bots::register(&db, &partial, 3).unwrap().unwrap().0;
+    assert!(saved.sleeping && !saved.takes_messages && saved.takes_initiative);
+}
+
+#[tokio::test]
+async fn sleeping_accepts_direct_tasks_and_skips_warm_and_queued_wakes() {
+    use super::job_delivery::{AUTH, ORIGIN, FakeCore, TestApi, drain, session, workspace};
+    use crate::{bots, warm};
+    use serde_json::json;
+    let (temp, history) = bots::testing::journal(&["Owner"]);
+    let bot = bots::testing::bot(&history, "Owner");
+    let terminal = session(&history, &bot.id, "t1", 42, "idle");
+    let w = workspace(temp.path(), history);
+    let core = FakeCore::start(&w.core.0);
+    core.agents(vec![terminal]);
+    let api = TestApi::start(temp.path(), &w);
+    bots::write(&w.history, |ctx| {
+        bots::rules::post(ctx, bots::rules::Post { bot: &bot.id, text: "Background", cause: "note", ..Default::default() })?;
+        bots::testing::set_sleeping(ctx.db, &bot, true, ctx.now)
+    }).unwrap();
+    assert!(warm::start(&w.history, "core", &bot.agent_name, None, "{}", "", &[]).unwrap().is_none());
+    drain(&w).await;
+    assert!(core.writes().is_empty());
+    let response = api.client.post(format!("{ORIGIN}/api/agents/t1/42/messages")).bearer_auth(AUTH)
+        .header("Origin", ORIGIN).header("Content-Type","application/json").body(json!({"text":"Direct question"}).to_string()).send().await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK, "{}", response.text().await.unwrap());
+    let writes = core.writes();
+    assert_eq!(writes.len(), 1);
+    let prompt = writes[0].to_string();
+    assert!(prompt.contains("Direct question") && prompt.contains(bots::notes::SLEEP_NOTE));
+    assert!(bots::one(&w.history.db().unwrap(), &bot.id).unwrap().unwrap().sleeping);
+}

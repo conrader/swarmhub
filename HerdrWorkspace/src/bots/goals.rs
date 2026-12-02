@@ -679,6 +679,7 @@ pub(crate) fn resume(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Goal>>
 
 /// The person wrote to the bot and it answered: a goal that waited for the person's decision goes on.
 pub(crate) fn person_answered(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
+    if super::one(ctx.db, bot)?.is_some_and(|b| b.sleeping) { return Ok(()); }
     if let Some(mut goal) = active(ctx.db, bot)?
         .filter(|goal| goal.state == "waiting" && goal.pause.as_deref() == Some("blocked"))
     {
@@ -699,7 +700,7 @@ pub(crate) fn person_answered(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<()> 
 pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let ready: Vec<Goal> = ctx
         .db
-        .prepare_cached(&format!("SELECT {GOAL} FROM bot_goals WHERE state='queued' ORDER BY id LIMIT 64"))?
+        .prepare_cached(&format!("SELECT {GOAL} FROM bot_goals WHERE state='queued' AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_goals.bot AND sleeping) ORDER BY id LIMIT 64"))?
         .query_map([], read_goal)?
         .collect::<Result<_, _>>()?;
     let mut stepped = 0;
@@ -935,7 +936,7 @@ pub(crate) fn settle(ctx: &Ctx<'_>, bot: &Bot, id: i64, outbox: i64, reply: &str
 pub(crate) fn overdue(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let running: Vec<Goal> = ctx
         .db
-        .prepare_cached(&format!("SELECT {GOAL} FROM bot_goals WHERE state='running' ORDER BY id LIMIT 64"))?
+        .prepare_cached(&format!("SELECT {GOAL} FROM bot_goals WHERE state='running' AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_goals.bot AND sleeping) ORDER BY id LIMIT 64"))?
         .query_map([], read_goal)?
         .collect::<Result<_, _>>()?;
     let mut paused = 0;
@@ -1337,6 +1338,18 @@ mod tests {
         f.replies(NOON + 72 * MINUTE, "I looked at the mirrors.");
         let unconfirmed = f.goal();
         assert_eq!((unconfirmed.state.as_str(), unconfirmed.pause.as_deref()), ("waiting", Some("unconfirmed")));
+    }
+
+    #[test]
+    fn sleeping_holds_goal_iterations() {
+        let f = Fixture::new();
+        f.at(NOON, |ctx| start(ctx, &f.bot, "Check sources", Some(3))).unwrap();
+        f.at(NOON, |ctx| testing::set_sleeping(ctx.db, &f.bot, true, ctx.now));
+        assert_eq!(f.at(NOON, advance), 0);
+        assert_eq!(f.goal().iteration, 0);
+        f.at(NOON, |ctx| testing::set_sleeping(ctx.db, &f.bot, false, ctx.now));
+        assert_eq!(f.at(NOON, advance), 1);
+        assert_eq!(f.goal().iteration, 1);
     }
 
     #[test]

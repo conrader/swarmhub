@@ -361,7 +361,7 @@ fn told(ctx: &Ctx<'_>, mission: &Mission, line: &str, notify: bool) -> rusqlite:
 
 /// The main bot, when it is another bot than this one: the chief of staff hears of it first.
 fn chief(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Bot>> {
-    Ok(super::main_bot(ctx.db)?.filter(|main| main.id != bot))
+    Ok(super::main_bot(ctx.db)?.filter(|main| main.id != bot && !main.sleeping))
 }
 
 fn tell_chief(ctx: &Ctx<'_>, bot: &str, key: &str, text: &str) -> rusqlite::Result<bool> {
@@ -703,6 +703,9 @@ pub(crate) fn set(
         Err(why) => return Ok(Err(why)),
     };
     let name = notes::line(&bot.name);
+    if bot.sleeping && !matches!(author, Author::Person) {
+        return Ok(Err("This bot is sleeping until woken.".into()));
+    }
     if !matches!(author, Author::Person) && !bot.takes_initiative
         || matches!(author, Author::Chief(chief, _) if !chief.takes_initiative)
     {
@@ -889,7 +892,8 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Mission>
 pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let today = day(ctx.now);
     let legacy: Vec<Mission> = ctx.db.prepare_cached(&format!(
-        "SELECT {MISSION} FROM bot_missions WHERE state!='stopped' AND last_spend_usd IS NOT NULL"
+        "SELECT {MISSION} FROM bot_missions WHERE state!='stopped' AND last_spend_usd IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND sleeping)"
     ))?.query_map([], read_mission)?.collect::<Result<_, _>>()?;
     for mission in legacy {
         if let Some(bot) = super::one(ctx.db, &mission.bot)? {
@@ -897,14 +901,15 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         }
     }
     ctx.db.execute(
-        "UPDATE bot_missions SET spend_day=?1,spent_today_usd=0 WHERE state!='stopped' AND spend_day IS NOT ?1",
+        "UPDATE bot_missions SET spend_day=?1,spent_today_usd=0 WHERE state!='stopped' AND spend_day IS NOT ?1
+         AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND sleeping)",
         [&today],
     )?;
     let due: Vec<Mission> = ctx
         .db
         .prepare_cached(&format!(
             "SELECT {MISSION} FROM bot_missions
-             WHERE attempt IS NULL AND NOT EXISTS(SELECT 1 FROM bots WHERE id=bot_missions.bot AND NOT takes_initiative AND removed_ms IS NULL)
+             WHERE attempt IS NULL AND NOT EXISTS(SELECT 1 FROM bots WHERE id=bot_missions.bot AND (NOT takes_initiative OR sleeping) AND removed_ms IS NULL)
              AND ((state='active' AND next_ms<=?1) OR (state='paused' AND pause='budget' AND spent_today_usd < daily_budget_usd))
              ORDER BY next_ms LIMIT 64"
         ))?
@@ -1103,7 +1108,7 @@ pub(crate) fn overdue(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let running: Vec<Mission> = ctx
         .db
         .prepare_cached(&format!(
-            "SELECT {MISSION} FROM bot_missions WHERE attempt IS NOT NULL AND state IN ('active','paused') ORDER BY id LIMIT 64"
+            "SELECT {MISSION} FROM bot_missions WHERE attempt IS NOT NULL AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_missions.bot AND sleeping) AND state IN ('active','paused') ORDER BY id LIMIT 64"
         ))?
         .query_map([], read_mission)?
         .collect::<Result<_, _>>()?;
@@ -1682,6 +1687,20 @@ mod tests {
         let notices = lines(&f.history, "Growth", "notice");
         assert_eq!(notices.len(), 1);
         assert!(notices[0].2 && notices[0].1.contains("Chief (chief of staff)") && notices[0].1.contains("Claims need evidence"));
+    }
+
+    #[test]
+    fn sleeping_holds_untyped_mission_cycles() {
+        let f = Fixture::new(&["Owner"]);
+        let bot = f.bot("Owner");
+        let mission = person(&f, "Owner", "Check sources", Options::default());
+        assert_eq!(f.at(NOON, advance), 1);
+        f.at(NOON, |ctx| testing::set_sleeping(ctx.db, &bot, true, ctx.now));
+        assert!(pending(&f.history).is_empty());
+        assert_eq!(f.at(NOON, advance), 0);
+        assert_eq!(f.mission("Owner").id, mission.id);
+        f.at(NOON, |ctx| testing::set_sleeping(ctx.db, &bot, false, ctx.now));
+        assert_eq!(f.at(NOON, advance), 1);
     }
 
     #[test]

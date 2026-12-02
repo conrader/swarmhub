@@ -342,18 +342,21 @@ pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<Str
     }
     let context = (|| -> Result<_, StoreError> {
         let db = history.db()?;
-        if bots::of_agent(&db, agent)?.is_none() {
-            return Ok(None);
-        }
+        let Some(bot) = bots::of_agent(&db, agent)? else { return Ok(None); };
         let profile = profiles(&db, 1)?.pop().unwrap_or_default();
         let zone = profile
             .timezone
             .unwrap_or(bots::Settings::load(&db)?.zone());
-        Ok(Some(context_line(
+        let mut line = context_line(
             &profile,
             zone,
             DateTime::from_timestamp_millis(now()).expect("workspace time"),
-        )))
+        );
+        if bot.sleeping {
+            line.push(' ');
+            line.push_str(bots::notes::SLEEP_NOTE);
+        }
+        Ok(Some(line))
     })()
     .map_err(|_| Failure::Input("Could not read the workspace profile."))?;
     let Some(context) = context else {

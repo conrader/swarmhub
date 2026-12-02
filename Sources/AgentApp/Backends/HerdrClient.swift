@@ -135,6 +135,7 @@ struct HerdrClient: Sendable {
         /// from before it said so sends none.
         var bridge: HerdrBridgeInfo? = nil
         var attachments: Bool? = nil
+        var botSleep: Bool? = nil
         var botWorkspaces: Bool? = nil
         var routineTransfers: Bool? = nil
         var workspaceRoot: String? = nil

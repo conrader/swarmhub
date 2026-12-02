@@ -235,7 +235,7 @@ extension AppStore {
     func dispatchQueuedGoals(checkedGoal: UUID? = nil, spend: ChatGoal.SpendReading? = nil) {
         guard persistenceEnabled, storeRestoreOffer == nil else { return }
         // A goal that paused only for a workspace prompt is scheduled again once the prompt is gone.
-        for bot in bots where bot.goal?.state == .waiting && bot.goal?.resumesWhenClear == true {
+        for bot in bots where !isSleeping(bot) && bot.goal?.state == .waiting && bot.goal?.resumesWhenClear == true {
             guard isIdle(bot), goalDestinationMatches(bot), !herdrWaits(bot).waits, herdrPrompts[bot.id] == nil,
                   let id = bot.goal?.id else { continue }
             bot.goal?.resume()
@@ -244,7 +244,7 @@ extension AppStore {
         }
         guard !turns.scheduledGoals.isEmpty else { return }
         for bot in bots {
-            guard var goal = bot.goal, goal.state == .queued, turns.scheduledGoals.contains(goal.id),
+            guard !isSleeping(bot), var goal = bot.goal, goal.state == .queued, turns.scheduledGoals.contains(goal.id),
                   isIdle(bot), turns.pendingInterrupts[bot.id] == nil, !hasWaitingTurn(in: bot), turnCapacityProblem(for: [bot]) == nil else { continue }
             turns.scheduledGoals.remove(goal.id)
             if goal.stopAtStepLimit() || goal.stopAtGoalSpendingLimit() {
