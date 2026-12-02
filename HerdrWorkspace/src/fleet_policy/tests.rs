@@ -30,21 +30,47 @@ pub(crate) struct Fixture {
     directory: std::path::PathBuf,
 }
 
+/// The caller owns this temporary directory. Its ancestors may be shared by other processes.
+pub(crate) fn private_root(root: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let path = root.canonicalize().unwrap();
+    assert!(path.parent().is_some() && path != Path::new("/tmp").canonicalize().unwrap());
+    let dir = fs::File::open(path).unwrap();
+    let mode = dir.metadata().unwrap().mode();
+    if mode & 0o1000 == 0 && mode & 0o022 != 0 {
+        dir.set_permissions(fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn fixtures_preserve_parent_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o1777)).unwrap();
+    let root = tempfile::tempdir_in(parent.path()).unwrap();
+    let mode = |dir: &Path| fs::metadata(dir).unwrap().permissions().mode() & 0o7777;
+    let fixture = Fixture::new(root.path(), WORKSPACE, true);
+    assert_eq!(mode(parent.path()), 0o1777);
+
+    // Non-root policy import needs a system-owned writable sticky ancestor.
+    let peer = if unsafe { libc::getuid() } == 0 {
+        tempfile::tempdir_in(parent.path()).unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
+    let peer_parent = peer.path().parent().unwrap();
+    let before = mode(peer_parent);
+    fixture.peer(peer.path(), "other-workspace");
+    assert_eq!(mode(peer_parent), before);
+}
+
 impl Fixture {
     pub(crate) fn new(root: &Path, workspace: &str, delegate_enrolled: bool) -> Self {
         use std::{
             io::Write,
-            os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
         };
-        let me = unsafe { libc::getuid() };
-        for ancestor in root.ancestors().take(3) {
-            if ancestor
-                .metadata()
-                .is_ok_and(|meta| meta.uid() == me && meta.mode() & 0o022 != 0)
-            {
-                let _ = fs::set_permissions(ancestor, fs::Permissions::from_mode(0o700));
-            }
-        }
+        private_root(root);
         let directory = root.join(workspace);
         fs::DirBuilder::new()
             .mode(0o700)
@@ -94,17 +120,9 @@ impl Fixture {
     pub(crate) fn peer(&self, root: &Path, workspace: &str) -> Authority {
         use std::{
             io::Write,
-            os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
         };
-        let me = unsafe { libc::getuid() };
-        for ancestor in root.ancestors().take(3) {
-            if ancestor
-                .metadata()
-                .is_ok_and(|meta| meta.uid() == me && meta.mode() & 0o022 != 0)
-            {
-                let _ = fs::set_permissions(ancestor, fs::Permissions::from_mode(0o700));
-            }
-        }
+        private_root(root);
         let directory = root.join(workspace);
         fs::DirBuilder::new()
             .mode(0o700)

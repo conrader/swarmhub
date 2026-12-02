@@ -59,7 +59,8 @@ impl Wait {
                     "SELECT EXISTS(SELECT 1 FROM bot_outbox o JOIN bots b ON b.id=o.bot
                      LEFT JOIN helper_followups f ON f.outbox=o.id
                      WHERE o.id=?1 AND o.task=?2 AND o.state='typing' AND o.give_up_ms>?3
-                       AND b.removed_ms IS NULL AND (b.takes_messages OR f.task IS NOT NULL) AND coalesce(f.cancelled,0)=0
+                       AND b.removed_ms IS NULL AND coalesce(f.cancelled,0)=0
+                       AND CASE WHEN o.cause='checkin' THEN b.takes_initiative ELSE b.takes_messages OR f.task IS NOT NULL END
                        AND (o.cause='outcome' OR NOT EXISTS (
                            SELECT 1 FROM bot_work WHERE id=o.work AND state='stopped')))",
                     params![id, task, now()],
@@ -257,6 +258,17 @@ fn waiting(history: &History, key: &str) -> Result<Option<Waiting>, StoreError> 
         instructions,
         hints: serde_json::from_str(&hints).unwrap_or_default(),
     }))
+}
+
+/// Include the same saved instructions, JSON escaping and hints that the first send will apply.
+pub(crate) fn task_fits(history: &History, key: &str, task: &str) -> Result<bool, StoreError> {
+    if task.len() >= core::MAX_TASK_BYTES {
+        return Ok(false);
+    }
+    let Some(waiting) = waiting(history, key)? else { return Ok(true); };
+    let hints: Vec<_> = waiting.hints.iter().map(String::as_str).collect();
+    Ok(first_message(task, &waiting.instructions, &hints)
+        .is_ok_and(|message| message.len() < core::MAX_TASK_BYTES))
 }
 
 fn mark(history: &History, launch: i64, column: &str) -> Result<(), StoreError> {

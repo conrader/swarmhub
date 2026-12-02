@@ -276,7 +276,15 @@ pub(crate) fn recover_outbox(history: &crate::History) {
                AND o.cause='message' AND o.state='typed' AND o.delivery_receipt='uncertain'",
             [],
         )?;
-        let ids = ctx.db.prepare("SELECT id FROM bot_outbox WHERE state='typing' AND cause IN ('message','outcome')
+        // Older versions treated interrupted check-ins as typed or failed. Re-read the
+        // original attempt before the unanswered timer can post a second copy.
+        ctx.db.execute(
+            "UPDATE bot_outbox SET state='typing' WHERE cause='checkin' AND outcome IS NULL
+             AND delivery_receipt IS NULL AND (state='typed' OR (state='failed' AND task IS NOT NULL))
+             AND NOT (state='typed' AND EXISTS (SELECT 1 FROM journal WHERE id=bot_outbox.task AND state='sent'))",
+            [],
+        )?;
+        let ids = ctx.db.prepare("SELECT id FROM bot_outbox WHERE state='typing' AND cause IN ('message','outcome','checkin')
             AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)")?
             .query_map([], |r| r.get(0))?.collect::<Result<Vec<i64>,_>>()?;
         for id in ids { rules::reconcile_delivery(ctx,id)?; }
@@ -286,7 +294,7 @@ pub(crate) fn recover_outbox(history: &crate::History) {
         let _ = db.execute(
             "UPDATE bot_outbox SET state='typed',typed_ms=coalesce(typed_ms,?1),
                     detail='The workspace restarted while this was being typed.'
-             WHERE state='typing' AND cause NOT IN ('message','outcome') AND NOT EXISTS (
+             WHERE state='typing' AND cause NOT IN ('message','outcome','checkin') AND NOT EXISTS (
                 SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id
              )",
             [now()],
@@ -417,6 +425,7 @@ struct Waiting {
     completion: bool,
     helper_followup: bool,
     recoverable: bool,
+    checkin: bool,
     id: i64,
     bot: String,
     text: String,
@@ -437,8 +446,8 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     }
     let waiting: Vec<Waiting> = db
         .prepare_cached(
-            "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome'),
-                    EXISTS(SELECT 1 FROM helper_followups f WHERE f.outbox=o.id),o.mission
+            "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
+                    EXISTS(SELECT 1 FROM helper_followups f WHERE f.outbox=o.id),o.mission,o.cause='checkin'
              FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
              WHERE (d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
                 OR (d.state!='acknowledged' AND d.retry_ms<=?1)
@@ -454,6 +463,7 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     recoverable: row.get(4)?,
                     helper_followup: row.get(5)?,
                     mission: row.get(6)?,
+                    checkin: row.get(7)?,
                 })
             })?
             .collect()
@@ -797,6 +807,24 @@ fn uninstructed(history: &crate::history::History, key: &str) -> bool {
     })
 }
 
+fn compact_notes(bot: &Bot, auto: crate::bot_agent_settings::Autonomy, needs_instructions: bool, context: &str) -> String {
+    let messaging = if bot.may_message { "Use MCP to contact teammates." } else { "The person turned off messages to other bots." };
+    let notes = format!("{} \"{}\"]\n{}{}{messaging} Use MCP to read the {context} context.\n\n",
+        notes::STANDING_LEAD, notes::line(&bot.name), notes::asking(auto), notes::approvals(auto));
+    if needs_instructions { notes::instructed(&bot.instructions, &notes) } else { notes }
+}
+
+fn checkin_task(history: &crate::History, key: &str, mut prefix: String, request: &str,
+               compact: impl FnOnce() -> String) -> Result<(String, bool), crate::StoreError> {
+    prefix.push_str(request);
+    if warm::task_fits(history, key, &prefix)? {
+        return Ok((prefix, true));
+    }
+    let mut text = compact();
+    text.push_str(request);
+    Ok((text, false))
+}
+
 /// Types one waiting message into its bot's agent, starting the agent when none runs.
 async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let bot = match w.history.db().map(|db| super::one(&db, &item.bot)) {
@@ -899,15 +927,17 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             // A large roster or executable path can crowd out even a short cycle. Keep the person's
             // instructions and the complete operational rules; the MCP tools provide the team context.
             sent_full_notes = false;
-            let messaging = if bot.may_message { "Use MCP to contact teammates." } else { "The person turned off messages to other bots." };
-            text = format!("{} \"{}\"]\n{}{}{messaging} Use MCP to read the mission context.\n\n",
-                notes::STANDING_LEAD, notes::line(&bot.name), notes::asking(auto), notes::approvals(auto));
-            if needs_instructions { text = notes::instructed(&bot.instructions, &text); }
+            text = compact_notes(&bot, auto, needs_instructions, "mission");
         }
         let budget = super::missions::REQUEST_BYTES - text.len();
         match super::write(&w.history, |ctx| super::missions::resize_request(ctx, &bot, id, item.id, budget)) {
             Ok(Some(request)) => text.push_str(&request),
             _ => return Outcome::Later,
+        }
+    } else if item.checkin && unread {
+        match checkin_task(&w.history, &key, text, &item.text, || compact_notes(&bot, auto, needs_instructions, "team")) {
+            Ok((task, full)) => { text = task; sent_full_notes = full; }
+            Err(_) => return Outcome::Later,
         }
     } else {
         text.push_str(&item.text);
@@ -945,7 +975,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let sent = crate::deliver_task_waiting(w.clone(), agent, record, text, wait).await;
     if item.recoverable {
         let settled = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));
-        if sent.is_ok() && sent_full_notes { let _ = super::noted(&w.history,&bot.id,&key); }
+        if sent.as_ref().is_ok_and(|receipt| receipt.started != Some(false)) && sent_full_notes { let _ = super::noted(&w.history,&bot.id,&key); }
         return if matches!(settled,Ok(true)) { Outcome::Later } else { Outcome::Typed };
     }
     match sent {
@@ -1353,6 +1383,34 @@ mod tests {
             .query_row("SELECT count(*) FROM bot_history", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn scheduled_checkin_fits_first_task_with_long_standing_instructions() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let mut bot = testing::bot(&history, "Jarvis");
+        bot.instructions = "é".repeat(3 * 1024);
+        let auto = crate::bot_agent_settings::Autonomy::Balanced;
+        let request = notes::checkin("swarmhub-herdr", 17, &"📚".repeat(1000),
+            Some("every hour"), now(), chrono_tz::UTC);
+        let standing = notes::standing(&bot, &[], "swarmhub-herdr", true, auto, &[],
+            &"Mission context. ".repeat(200));
+        // A pre-existing agent needs the user's instructions inline. A warm launch
+        // applies them later, inside a JSON envelope that the raw task budget cannot see.
+        for inline in [true, false] {
+            let instructions = if inline { "" } else { bot.instructions.as_str() };
+            let (_, key) = warm::start(&history, "core", &bot.agent_name, None, "{}", instructions, &[])
+                .unwrap().unwrap();
+            let prefix = if inline { notes::instructed(&bot.instructions, &standing) } else { standing.clone() };
+            if !inline { assert!(prefix.len() + request.len() < crate::core::MAX_TASK_BYTES); }
+            assert!(!warm::task_fits(&history, &key, &format!("{prefix}{request}")).unwrap());
+            let (task, full) = checkin_task(&history, &key, prefix, &request,
+                || compact_notes(&bot, auto, inline, "team")).unwrap();
+            assert!(!full && task.ends_with(&request));
+            let wire = warm::first_message(&task, instructions, &[]).unwrap();
+            assert!(wire.contains(&bot.instructions) && wire.len() < crate::core::MAX_TASK_BYTES);
+            assert!(crate::core::validate_task(&wire).is_ok());
+        }
     }
 
     #[test]
