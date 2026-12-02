@@ -2674,6 +2674,22 @@ def smoke(hc, bridge, chrome=None):
                     other = request("/api/routines",{**body,"name":"Other Slack channel",
                         "schedule":{**schedule,"filters":[schedule["filters"][0],{"field":"channel","equals":"C456OTHER"}]}},status=201)
                     route = lambda item: f"/api/routines/{item['id']}"
+                    # Chosen weekdays and a day of the month are saved as written and scheduled.
+                    target = {k:agents[0][k] for k in ("address","created_ms")}
+                    weekly = request("/api/routines",{"name":"Mon and Thu","task":"Weekly check","target":target,
+                        "schedule":{"kind":"daily","hour":9,"minute":0,"timezone":"UTC","weekdays":False,"days":[1,4]}},status=201)
+                    assert weekly["schedule"]["days"] == [1,4] and weekly["next_at"]
+                    assert time.gmtime(weekly["next_at"]/1000).tm_wday in (0,3) and time.gmtime(weekly["next_at"]/1000).tm_hour == 9
+                    monthly = request("/api/routines",{"name":"Month end","task":"Monthly check","target":target,
+                        "schedule":{"kind":"daily","hour":7,"minute":30,"timezone":"UTC","weekdays":False,"month_day":31}},status=201)
+                    due = time.gmtime(monthly["next_at"]/1000)
+                    import calendar
+                    assert due.tm_mday == min(31, calendar.monthrange(due.tm_year, due.tm_mon)[1]) and due.tm_hour == 7
+                    for bad in ({"days":[0]},{"days":[1,1]},{"weekdays":True,"days":[1]},{"month_day":32},{"days":[1],"month_day":3}):
+                        request("/api/routines",{"name":"Bad","task":"x","target":target,
+                            "schedule":{"kind":"daily","hour":9,"minute":0,"weekdays":False,**bad}},status=422)
+                    for item in (weekly, monthly):
+                        request(route(item)+"/state","archive")
                     assert request(route(app_routine))["slack_ready"]
                     request(route(app_routine)+"/webhook-key",{},status=404)
 
@@ -2704,7 +2720,9 @@ def smoke(hc, bridge, chrome=None):
                              "text":"<@U123BOT> Please check the docs fixture","user":"U8844"}}
                     counts = {"accepted":0,"duplicates":0,"retry":False}
                     assert slack({**event,"team_id":"T456OTHER"}) == counts
-                    assert slack({**event,"event":{**event["event"],"type":"message"}}) == {"ignored":True}
+                    # A plain message reaches no routine that only listens for mentions.
+                    assert slack({**event,"event_id":"EvFixture105","event":{**event["event"],"type":"message"}}) == counts
+                    assert slack({**event,"event":{**event["event"],"type":"user_typing"}}) == {"ignored":True}
                     assert slack({**event,"event":{**event["event"],"bot_id":"B123"}}) == {"ignored":True}
                     assert slack(event) == {**counts,"accepted":2}
                     assert slack(event) == {**counts,"duplicates":2}
@@ -2714,6 +2732,37 @@ def smoke(hc, bridge, chrome=None):
                         assert "must-not-copy" not in seen and "U8844" not in seen
                         assert len(request(route(item))["runs"]) == 1
                     assert not request(route(other))["runs"]
+                    # Messages and reactions reach only the routines that ask for them.
+                    listeners = [request("/api/agents", {"name":name,"template":"fixture","task":"Start up"},status=201)
+                                 for name in ("slack-messages","slack-reactions")]
+                    def listen(agent, name, extra):
+                        return request("/api/routines",{**body,"name":name,"task":"Look at the Slack event",
+                            "target":{k:agent[k] for k in ("address","created_ms")},
+                            "schedule":{**schedule,"filters":[*schedule["filters"],*extra]}},status=201)
+                    on_message = listen(listeners[0],"Deploy chatter",
+                        [{"field":"event","equals":"message"},{"field":"text","contains":"deploy failed"}])
+                    on_reaction = listen(listeners[1],"Eyes reaction",
+                        [{"field":"event","equals":"reaction"},{"field":"reaction","equals":"eyes"},
+                         {"field":"user","equals":"U8844"}])
+                    request("/api/routines",{**body,"name":"Typing","schedule":{**schedule,
+                        "filters":[*schedule["filters"],{"field":"event","equals":"typing"}]}},status=422)
+                    message = {**event,"event_id":"EvFixture201","event":{"type":"message","channel":"C123DOCS",
+                               "user":"U8844","text":"The Deploy Failed on main"}}
+                    assert slack(message) == {**counts,"accepted":1}
+                    assert slack({**message,"event_id":"EvFixture202","event":{**message["event"],"text":"all quiet"}}) == counts
+                    reaction = {**event,"event_id":"EvFixture203","event":{"type":"reaction_added","user":"U8844",
+                                "reaction":"eyes","item_user":"U1","item":{"type":"message","channel":"C123DOCS","ts":"1.2"}}}
+                    assert slack(reaction) == {**counts,"accepted":1}
+                    assert slack({**reaction,"event_id":"EvFixture204","event":{**reaction["event"],"reaction":"tada"}}) == counts
+                    # Narrowed to one sender: someone else's reaction does not run it.
+                    assert slack({**reaction,"event_id":"EvFixture205","event":{**reaction["event"],"user":"U9999"}}) == counts
+                    for item, agent, words in ((on_message,listeners[0],"The Deploy Failed on main"),(on_reaction,listeners[1],"eyes")):
+                        feed = f"/api/agents/{agent['address']}/{agent['created_ms']}/output"
+                        seen = until(lambda: output if words in (output := request(feed)["text"]) else None)
+                        # The sender a routine may filter on is never handed to the bot.
+                        assert "U8844" not in seen
+                        assert len(request(route(item))["runs"]) == 1
+                    assert len(request(route(app_routine))["runs"]) == 1
                     stop(process)
                     process = None
                     process, base = start_bridge()

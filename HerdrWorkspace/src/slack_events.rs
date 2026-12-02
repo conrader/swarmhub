@@ -17,6 +17,10 @@ use ring::hmac;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+/// Event kinds a Slack routine can ask for in its `event` filter. A routine without one only
+/// runs for `app_mention`.
+pub(crate) const EVENT_KINDS: [&str; 3] = ["app_mention", "message", "reaction"];
+
 #[derive(Clone)]
 pub enum Signing {
     Environment(Arc<hmac::Key>),
@@ -194,10 +198,14 @@ async fn receive(
     let event = input
         .get("event")
         .ok_or(Failure::Input("A Slack event is required."))?;
-    if event.get("type").and_then(Value::as_str) != Some("app_mention")
-        || event.get("bot_id").is_some()
-        || event.get("subtype").is_some()
-    {
+    // Mentions, plain channel messages (no edits, joins or bot posts) and emoji reactions.
+    let kind = match event.get("type").and_then(Value::as_str) {
+        Some("app_mention") => "app_mention",
+        Some("message") => "message",
+        Some("reaction_added") => "reaction",
+        _ => return Ok(ignored()),
+    };
+    if event.get("bot_id").is_some() || event.get("subtype").is_some() {
         return Ok(ignored());
     }
     let team = input
@@ -207,6 +215,7 @@ async fn receive(
         .ok_or(Failure::Input("A Slack workspace ID is required."))?;
     let channel = event
         .get("channel")
+        .or_else(|| event.pointer("/item/channel"))
         .and_then(Value::as_str)
         .filter(|v| valid_slack_id(v, b"CG"))
         .ok_or(Failure::Input("A Slack channel ID is required."))?;
@@ -225,7 +234,23 @@ async fn receive(
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .take(400)
         .collect();
-    let normalized = json!({"event":"app_mention","team_id":team,"channel":channel,"text":text});
+    let user = event
+        .get("user")
+        .and_then(Value::as_str)
+        .filter(|v| valid_slack_id(v, b"UW"))
+        .unwrap_or("");
+    let mut normalized =
+        json!({"event":kind,"team_id":team,"channel":channel,"user":user,"text":text});
+    if kind == "reaction" {
+        let Some(reaction) = event
+            .get("reaction")
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty() && r.len() <= 100 && r.bytes().all(|c| c.is_ascii_graphic()))
+        else {
+            return Ok(ignored());
+        };
+        normalized["reaction"] = json!(reaction);
+    }
     let key = format!("slack:{event_id}");
     let mut accepted = 0;
     let mut duplicates = 0;

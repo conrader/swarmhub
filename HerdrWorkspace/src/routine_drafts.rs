@@ -120,6 +120,8 @@ fn saved_schedule(value: &Value, zone: Option<&str>) -> Option<Schedule> {
                 "1-5" => true,
                 _ => return None,
             },
+            days: Vec::new(),
+            month_day: None,
         }
     } else {
         serde_json::from_value(value.clone()).ok()?

@@ -486,8 +486,12 @@ async fn github(
     let event =
         header("x-github-event").ok_or(Failure::Input("A GitHub event type is required."))?;
     let record = match event {
-        "issues" => "issue",
-        "pull_request" => "pull_request",
+        "issues" | "issue_comment" => "issue",
+        "pull_request"
+        | "pull_request_review"
+        | "pull_request_review_comment"
+        | "pull_request_review_thread" => "pull_request",
+        "check_suite" | "workflow_run" => event,
         _ => {
             return Ok((
                 StatusCode::OK,
@@ -517,6 +521,22 @@ async fn github(
     Ok(hook_result(w, result))
 }
 
+/// A GitHub login (letters, digits, `-`; apps end in `[bot]`), or nothing.
+fn github_login(value: &Value, pointer: &str) -> Option<String> {
+    value.pointer(pointer)?.as_str().filter(|login| {
+        !login.is_empty()
+            && login.len() <= 45
+            && login
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-[]".contains(&c))
+    }).map(str::to_owned)
+}
+
+fn short_text(value: &Value, pointer: &str, limit: usize) -> Option<String> {
+    let text = value.pointer(pointer)?.as_str()?;
+    Some(text.chars().filter(|c| !c.is_control()).take(limit).collect())
+}
+
 fn normalize_github(value: &Value, event: &str, record: &str) -> Option<Value> {
     let action = value.get("action")?.as_str().filter(|v| {
         !v.is_empty() && v.len() <= 40 && v.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
@@ -535,6 +555,28 @@ fn normalize_github(value: &Value, event: &str, record: &str) -> Option<Value> {
     if !repo_part(owner) || !repo_part(repo) {
         return None;
     }
+    let mut normalized = json!({"event":event, "action":action, "repository":{"full_name":repository}});
+    if let Some(login) = github_login(value, "/sender/login") {
+        normalized["sender"] = json!({"login": login});
+    }
+    if matches!(record, "check_suite" | "workflow_run") {
+        // CI results: no issue or PR number; narrow by branch, name or conclusion.
+        let run = value.get(record)?.as_object()?;
+        let conclusion = run
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .filter(|c| c.len() <= 40 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            .unwrap_or("pending");
+        let mut ci = json!({"conclusion": conclusion});
+        if let Some(branch) = short_text(value, &format!("/{record}/head_branch"), 160) {
+            ci["branch"] = json!(branch);
+        }
+        if let Some(name) = short_text(value, &format!("/{record}/name"), 160) {
+            ci["name"] = json!(name);
+        }
+        normalized["ci"] = ci;
+        return Some(normalized);
+    }
     let entry = value.get(record)?.as_object()?;
     let number = entry.get("number")?.as_u64().filter(|n| *n > 0)?;
     let title: String = entry
@@ -544,10 +586,42 @@ fn normalize_github(value: &Value, event: &str, record: &str) -> Option<Value> {
         .filter(|c| !c.is_control())
         .take(160)
         .collect();
-    Some(json!({
-        "event":event, "action":action, "repository":{"full_name":repository},
-        (record):{"number":number,"title":title},
-    }))
+    let mut item = json!({"number":number,"title":title});
+    if record == "pull_request"
+        && let Some(merged) = entry.get("merged").and_then(Value::as_bool)
+    {
+        item["merged"] = json!(merged);
+    }
+    normalized[record] = item;
+    if event == "pull_request_review" {
+        let state = value
+            .pointer("/review/state")?
+            .as_str()
+            .filter(|s| s.len() <= 40 && s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_'))?
+            .to_ascii_lowercase();
+        let mut review = json!({"state": state});
+        if let Some(author) = github_login(value, "/review/user/login") {
+            review["author"] = json!(author);
+        }
+        normalized["review"] = review;
+    }
+    if matches!(event, "issue_comment" | "pull_request_review_comment") {
+        let mut comment = json!({});
+        if let Some(author) = github_login(value, "/comment/user/login") {
+            comment["author"] = json!(author);
+        }
+        if let Some(body) = short_text(value, "/comment/body", 400) {
+            comment["body"] = json!(body);
+        }
+        normalized["comment"] = comment;
+    }
+    if event == "issues"
+        && action == "assigned"
+        && let Some(assignee) = github_login(value, "/assignee/login")
+    {
+        normalized["assignee"] = json!({"login": assignee});
+    }
+    Some(normalized)
 }
 
 fn hook_unauthorized() -> (StatusCode, Json<Value>) {
@@ -777,5 +851,39 @@ async fn deliver(w: &Workspace, item: &Routine, run: i64, event: Option<&str>, p
                 .unwrap_or("Herdr did not confirm delivery.")
                 .to_owned()
         }),
+    }
+}
+
+#[cfg(test)]
+mod github_tests {
+    use super::*;
+
+    #[test]
+    fn github_reviews_comments_and_ci_normalize_for_routine_filters() {
+        let review = json!({"action":"submitted","repository":{"full_name":"acme/api"},"sender":{"login":"ana"},
+            "pull_request":{"number":7,"title":"Fix\nrefunds","merged":false},
+            "review":{"state":"APPROVED","user":{"login":"ana"}}});
+        let out = normalize_github(&review, "pull_request_review", "pull_request").unwrap();
+        assert_eq!(out["review"], json!({"state":"approved","author":"ana"}));
+        assert_eq!(out["pull_request"], json!({"number":7,"title":"Fixrefunds","merged":false}));
+        assert_eq!(out["sender"]["login"], "ana");
+
+        let comment = json!({"action":"created","repository":{"full_name":"acme/api"},
+            "issue":{"number":3,"title":"Crash"},"comment":{"user":{"login":"bo"},"body":"Please look"}});
+        let out = normalize_github(&comment, "issue_comment", "issue").unwrap();
+        assert_eq!(out["comment"], json!({"author":"bo","body":"Please look"}));
+
+        let ci = json!({"action":"completed","repository":{"full_name":"acme/api"},
+            "workflow_run":{"name":"tests","conclusion":"success","head_branch":"main"}});
+        let out = normalize_github(&ci, "workflow_run", "workflow_run").unwrap();
+        assert_eq!(out["ci"], json!({"conclusion":"success","branch":"main","name":"tests"}));
+
+        let assigned = json!({"action":"assigned","repository":{"full_name":"acme/api"},
+            "issue":{"number":9,"title":"Bug"},"assignee":{"login":"cy"}});
+        assert_eq!(normalize_github(&assigned, "issues", "issue").unwrap()["assignee"]["login"], "cy");
+        // A login with unexpected characters is dropped, not passed through.
+        let odd = json!({"action":"opened","repository":{"full_name":"acme/api"},"sender":{"login":"a b"},
+            "issue":{"number":1,"title":"t"}});
+        assert!(normalize_github(&odd, "issues", "issue").unwrap().get("sender").is_none());
     }
 }

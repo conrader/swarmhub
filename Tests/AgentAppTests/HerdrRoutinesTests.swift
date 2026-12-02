@@ -56,13 +56,24 @@ import Testing
              .webhook(source: .github, filters: [.init(field: "action", equals: "opened")], review: true), "GitHub webhook"),
             (#"{"kind":"webhook","source":"slack","filters":[{"field":"team_id","equals":"T123"},{"field":"channel","equals":"C123"}],"review":true}"#,
              .webhook(source: .slack, filters: [.init(field: "team_id", equals: "T123"),
-                                                .init(field: "channel", equals: "C123")], review: true), "Slack mention")
+                                                .init(field: "channel", equals: "C123")], review: true), "Slack mention"),
+            (#"{"kind":"webhook","source":"slack","filters":[{"field":"team_id","equals":"T123"},{"field":"channel","equals":"C123"},{"field":"event","equals":"reaction"},{"field":"text","contains":"deploy"}]}"#,
+             .webhook(source: .slack, filters: [.init(field: "team_id", equals: "T123"), .init(field: "channel", equals: "C123"),
+                                                .init(field: "event", equals: "reaction"), .init(field: "text", contains: "deploy")],
+                      review: false), "Slack reaction"),
+            (#"{"kind":"daily","hour":9,"minute":0,"weekdays":false,"days":[1,4]}"#,
+             .daily(hour: 9, minute: 0, timezone: nil, weekdays: false, days: [1, 4]), "Mon, Thu at 09:00"),
+            (#"{"kind":"daily","hour":7,"minute":30,"weekdays":false,"month_day":31}"#,
+             .daily(hour: 7, minute: 30, timezone: nil, weekdays: false, monthDay: 31), "Monthly on day 31 at 07:30")
         ]
         for (json, expected, summary) in cases {
             let schedule = try decode(Schedule.self, json)
             #expect(schedule == expected)
             #expect(schedule.summary(in: bangkok) == summary)
-            let encoded = try JSONEncoder().encode(schedule)
+            // As the client sends it: snake_case keys (`month_day`).
+            let encoder = JSONEncoder()
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            let encoded = try encoder.encode(schedule)
             #expect(try jsonObject(encoded) == jsonObject(Data(json.utf8)))
         }
     }
@@ -72,9 +83,9 @@ import Testing
             Schedule.webhook(source: nil, filters: filters, review: true).webhookValidationMessage
         }
 
-        let filters = (1...5).map { Schedule.Filter(field: "entry_\($0).build-state", equals: " passed ") }
+        let filters = (1...7).map { Schedule.Filter(field: "entry_\($0).build-state", equals: " passed ") }
         #expect(validation([]) == nil)
-        #expect(validation(Array(filters.prefix(4))) == nil)
+        #expect(validation(Array(filters.prefix(6))) == nil)
         #expect(validation(filters) != nil)
         #expect(validation([filters[0], filters[0]]) != nil)
         for field in ["", "a..b", ".start", "end.", "not ascii-é", "a b", "a.b.c.d.e.f.g.h.i",
@@ -98,7 +109,9 @@ import Testing
         #expect(validation([team, .init(field: "channel", equals: "G9")]) == nil)
         #expect(validation([team]) != nil)
         #expect(validation([channel]) != nil)
-        #expect(validation([.init(field: "team", equals: team.equals), channel]) != nil)
+        #expect(validation([.init(field: "team", equals: team.value), channel]) != nil)
+        #expect(validation([team, channel, .init(field: "event", equals: "message")]) == nil)
+        #expect(validation([team, channel, .init(field: "event", equals: "typing")]) != nil)
         for value in ["T", "t123", "C123", "T12-3", "T12é", "T123 ", "T" + String(repeating: "A", count: 32)] {
             #expect(validation([.init(field: "team_id", equals: value), channel]) != nil)
         }

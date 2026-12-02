@@ -4,33 +4,68 @@ extension HerdrClient {
     enum RoutineSchedule: Codable, Equatable, Sendable {
         enum Source: String, Codable, Sendable { case github, slack }
 
+        /// One rule on a webhook event: the field's text equals a value, or contains it
+        /// (ignoring case). Exactly one of the two is set.
         struct Filter: Codable, Equatable, Sendable {
             let field: String
-            let equals: String
+            let equals: String?
+            let contains: String?
+
+            init(field: String, equals: String) {
+                self.field = field
+                self.equals = equals
+                contains = nil
+            }
+
+            init(field: String, contains: String) {
+                self.field = field
+                equals = nil
+                self.contains = contains
+            }
+
+            /// The text this rule compares against, whichever kind it is.
+            var value: String { equals ?? contains ?? "" }
 
             fileprivate var isValid: Bool {
                 let segments = field.split(separator: ".", omittingEmptySubsequences: false)
+                guard (equals == nil) != (contains == nil) else { return false }
                 return !field.isEmpty && field.utf8.count <= 128 && segments.count <= 8
                     && segments.allSatisfy { segment in
                         !segment.isEmpty && segment.allSatisfy {
                             $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-")
                         }
                     }
-                    && equals.unicodeScalars.count <= 160
-                    && equals.unicodeScalars.contains { !$0.properties.isWhitespace }
-                    && !equals.unicodeScalars.contains { $0.properties.generalCategory == .control }
+                    && value.unicodeScalars.count <= 160
+                    && value.unicodeScalars.contains { !$0.properties.isWhitespace }
+                    && !value.unicodeScalars.contains { $0.properties.generalCategory == .control }
             }
         }
 
-        static let maximumWebhookFilters = 4
+        /// Slack events a routine can ask for in an `event` filter; without one it hears mentions.
+        enum SlackEvent: String, CaseIterable, Sendable {
+            case mention = "app_mention", message, reaction
+
+            var label: String {
+                switch self {
+                case .mention: "Mentions"
+                case .message: "Messages"
+                case .reaction: "Reactions"
+                }
+            }
+        }
+
+        static let maximumWebhookFilters = 6
 
         case interval(minutes: UInt32)
-        case daily(hour: UInt8, minute: UInt8, timezone: String?, weekdays: Bool)
+        /// `days`: ISO weekdays (1 = Monday … 7 = Sunday); `monthDay`: 1–31, the last day of a
+        /// shorter month. At most one of `weekdays`, `days` and `monthDay` is set.
+        case daily(hour: UInt8, minute: UInt8, timezone: String?, weekdays: Bool, days: [UInt8] = [], monthDay: UInt8? = nil)
         case webhook(source: Source?, filters: [Filter], review: Bool)
 
         private enum Kind: String, Codable { case interval, daily, webhook }
         private enum CodingKeys: String, CodingKey {
-            case kind, minutes, hour, minute, timezone, weekdays, source, filters, review
+            // The client converts snake_case both ways, so `monthDay` is `month_day` on the wire.
+            case kind, minutes, hour, minute, timezone, weekdays, days, monthDay, source, filters, review
         }
 
         init(from decoder: Decoder) throws {
@@ -42,7 +77,9 @@ extension HerdrClient {
                 self = .daily(hour: try values.decode(UInt8.self, forKey: .hour),
                               minute: try values.decode(UInt8.self, forKey: .minute),
                               timezone: try values.decodeIfPresent(String.self, forKey: .timezone),
-                              weekdays: try values.decode(Bool.self, forKey: .weekdays))
+                              weekdays: try values.decode(Bool.self, forKey: .weekdays),
+                              days: try values.decodeIfPresent([UInt8].self, forKey: .days) ?? [],
+                              monthDay: try values.decodeIfPresent(UInt8.self, forKey: .monthDay))
             case .webhook:
                 self = .webhook(source: try values.decodeIfPresent(Source.self, forKey: .source),
                                 filters: try values.decodeIfPresent([Filter].self, forKey: .filters) ?? [],
@@ -56,12 +93,14 @@ extension HerdrClient {
             case .interval(let minutes):
                 try values.encode(Kind.interval, forKey: .kind)
                 try values.encode(minutes, forKey: .minutes)
-            case .daily(let hour, let minute, let timezone, let weekdays):
+            case .daily(let hour, let minute, let timezone, let weekdays, let days, let monthDay):
                 try values.encode(Kind.daily, forKey: .kind)
                 try values.encode(hour, forKey: .hour)
                 try values.encode(minute, forKey: .minute)
                 try values.encodeIfPresent(timezone, forKey: .timezone)
                 try values.encode(weekdays, forKey: .weekdays)
+                if !days.isEmpty { try values.encode(days, forKey: .days) }
+                try values.encodeIfPresent(monthDay, forKey: .monthDay)
             case .webhook(let source, let filters, let review):
                 try values.encode(Kind.webhook, forKey: .kind)
                 try values.encodeIfPresent(source, forKey: .source)
@@ -72,13 +111,16 @@ extension HerdrClient {
 
         var webhookValidationMessage: String? {
             guard case .webhook(let source, let filters, _) = self else { return nil }
-            if filters.count > Self.maximumWebhookFilters { return "Use up to four JSON field filters." }
+            if filters.count > Self.maximumWebhookFilters { return "Use up to six JSON field filters." }
             if source == .slack {
-                if !filters.contains(where: { $0.field == "team_id" && Self.validSlackID($0.equals, prefixes: "T") }) {
+                if !filters.contains(where: { $0.field == "team_id" && Self.validSlackID($0.equals ?? "", prefixes: "T") }) {
                     return "Enter a Slack workspace ID starting with T in team_id."
                 }
-                if !filters.contains(where: { $0.field == "channel" && Self.validSlackID($0.equals, prefixes: "CG") }) {
+                if !filters.contains(where: { $0.field == "channel" && Self.validSlackID($0.equals ?? "", prefixes: "CG") }) {
                     return "Enter a Slack channel ID starting with C or G in channel."
+                }
+                if filters.contains(where: { $0.field == "event" && SlackEvent(rawValue: $0.equals ?? "") == nil }) {
+                    return "Choose mentions, messages or reactions for the Slack event."
                 }
             }
             if filters.contains(where: { !$0.isValid }) {
@@ -97,17 +139,33 @@ extension HerdrClient {
             switch self {
             case .interval(let minutes):
                 return minutes == 1 ? "Every minute" : "Every \(minutes) minutes"
-            case .daily(let hour, let minute, let timezone, let weekdays):
+            case .daily(let hour, let minute, let timezone, let weekdays, let days, let monthDay):
                 let time = String(format: "%02d:%02d", Int(hour), Int(minute))
-                let summary = "\(weekdays ? "Weekdays" : "Daily") at \(time)"
+                let when: String
+                if let monthDay {
+                    when = "Monthly on day \(monthDay)"
+                } else if !days.isEmpty {
+                    let names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                    when = days.sorted().compactMap { (1...7).contains($0) ? names[Int($0) - 1] : nil }
+                        .joined(separator: ", ")
+                } else {
+                    when = weekdays ? "Weekdays" : "Daily"
+                }
+                let summary = "\(when) at \(time)"
                 // Keep the actual wall-clock rule if pinned elsewhere. The next occurrence
                 // is shown separately in the display zone, including any day or DST shift.
                 guard let timezone, TimeZone(identifier: timezone) != displayZone else { return summary }
                 return "\(summary) (\(timezone))"
-            case .webhook(let source, _, _):
+            case .webhook(let source, let filters, _):
                 switch source {
                 case .github: return "GitHub webhook"
-                case .slack: return "Slack mention"
+                case .slack:
+                    let event = filters.first { $0.field == "event" }.flatMap { SlackEvent(rawValue: $0.equals ?? "") }
+                    switch event ?? .mention {
+                    case .mention: return "Slack mention"
+                    case .message: return "Slack message"
+                    case .reaction: return "Slack reaction"
+                    }
                 case nil: return "Webhook"
                 }
             }
