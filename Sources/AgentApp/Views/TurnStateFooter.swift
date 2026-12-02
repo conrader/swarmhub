@@ -40,7 +40,7 @@ extension AppStore {
     /// The sidebar badge covers undelivered messages, incomplete replies and unconfirmed stops.
     func needsAttention(_ bot: Bot) -> Bool {
         // An agent that waits for an answer in its terminal needs the person, whatever its last reply says.
-        if herdrPrompts[bot.id] != nil { return true }
+        if herdrPrompts[bot.id] != nil || !pendingHerdrSleepRequests(for: bot).isEmpty { return true }
         return bot.messages.last(where: { $0.role == .assistant })?.needsTurnAttention == true
     }
 }

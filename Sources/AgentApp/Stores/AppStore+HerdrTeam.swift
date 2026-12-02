@@ -24,11 +24,18 @@ extension AppStore {
     }
 
     func setSleeping(_ sleeping: Bool, for bot: Bot) {
-        guard supportsSleep(bot), isSleeping(bot) != sleeping, sleepChanges.insert(bot.id).inserted else { return }
+        _ = startSleepChange(sleeping, for: bot) { error in
+            self.errorMessage = "Could not change the sleep setting for \(bot.name). \(error.localizedDescription)"
+        }
+    }
+
+    /// Reserve the bot synchronously so manual changes and proposal clicks share one write at a time.
+    func startSleepChange(_ sleeping: Bool, for bot: Bot, onError: ((Error) -> Void)? = nil) -> Task<Void, Error>? {
+        guard supportsSleep(bot), isSleeping(bot) != sleeping, sleepChanges.insert(bot.id).inserted else { return nil }
         let server = herdrServer(for: bot)
         let id = bot.id.uuidString.lowercased()
         sleepRevision[server.id, default: 0] += 1
-        Task {
+        return Task {
             defer {
                 sleepRevision[server.id, default: 0] += 1
                 sleepChanges.remove(bot.id)
@@ -44,7 +51,8 @@ extension AppStore {
                 if sleeping { ids.insert(id) } else { ids.remove(id) }
                 applySleepingBots(ids.sorted(), on: server)
             } catch {
-                errorMessage = "Could not change the sleep setting for \(bot.name). \(error.localizedDescription)"
+                onError?(error)
+                throw error
             }
         }
     }

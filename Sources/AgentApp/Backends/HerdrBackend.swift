@@ -65,6 +65,7 @@ struct HerdrBackend: AgentBackend {
     /// set for a server's main bot and delivered like `helperNote`; `modelHow` is the fuller text, or for every other
     /// bot who can do it instead, and is read only in front of a message that asks for such a change.
     var modelBrief: String? = nil, modelHow: String? = nil
+    var sleepBrief: String? = nil
     /// Set for every other bot (`HerdrBotAsk.note`): how to ask the main bot for a bot. Delivered like `creationNote`.
     var askNote: String? = nil
     /// Set for a bot that may start helper agents (`HerdrHelperNote.text`): how to start one and how to choose its
@@ -151,7 +152,7 @@ struct HerdrBackend: AgentBackend {
     /// The app's notes for this bot, each with the phrase that shows an agent has read it.
     var notes: [(marker: String, note: String)] {
         [(Self.operationalMarker, serverID != nil && !client.expectsDocumentReview ? Self.operationalApprovals : nil),
-         (HerdrModelRequest.marker, modelBrief), (Self.choiceMarker, Self.choiceNote), (Self.draftMarker, Self.draftNote),
+         (HerdrModelRequest.marker, modelBrief), (HerdrSleepRequest.marker, sleepBrief), (Self.choiceMarker, Self.choiceNote), (Self.draftMarker, Self.draftNote),
          (HerdrBotRequest.marker, creationNote), (HerdrBotAsk.marker, askNote), (HerdrHelperNote.marker, helperNote), (messageNote == Self.teamNote ? "After fixing a blocker, resume the authorized task" : (client.expectsDocumentReview ? Self.documentReviewNote : HerdrBotMessage.marker), messageNote),
          (HerdrAboutYou.marker, aboutHow), (Self.publishMarker, serverID == nil || client.expectsDocumentReview ? nil : Self.publishNote)].compactMap { marker, note in
             note.flatMap { $0.isEmpty ? nil : (marker, $0) }

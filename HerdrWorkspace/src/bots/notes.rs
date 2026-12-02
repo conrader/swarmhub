@@ -142,6 +142,18 @@ pub(crate) fn standing(
     if fleet_configured {
         note.push_str(&format!("\n- Queue fixture jobs with `{cmd} bot job submit KEY -`. Record reviews and reserve fixes with `bot job review -`. Escalate at the limit.\n- Recover completions with `bot completion inbox [JOB:ATTEMPT]`. Acknowledge with `bot completion ack JOB:ATTEMPT` and reuse its key.\n- File a park with `{cmd} bot park file ID -`."));
     }
+    if bot.main {
+        let sleeping: Vec<_> = all.iter().filter(|peer| peer.id != bot.id && peer.sleeping).collect();
+        if !sleeping.is_empty() {
+            let shown: Vec<_> = sleeping.iter().take(8).map(|peer| format!("\"{}\"", line(&peer.name))).collect();
+            note.push_str(&format!("\n- Sleeping bots right now: {}", shown.join(", ")));
+            if sleeping.len() > shown.len() {
+                note.push_str(&format!(" and {} more", sleeping.len() - shown.len()));
+            }
+            note.push('.');
+        }
+        note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals, warm starts and peer messages. Direct person chats still work. `bot list` / MCP `bot_list` marks sleeping bots live.");
+    }
     if bot.main && bot.takes_initiative {
         note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent waiting at a prompt, a helper that stopped without an answer, a hand-off nobody accepted, a server that cannot be reached, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. Start other work that changes, sends, deletes or spends only with the person's yes. Only one bot asks the person for any decision or `choices` card: never duplicate a peer's choice card, and tell the peer in your bot reply when you put the choice card in your chat.");
         note.push_str("\n- Proactively look for ways to improve how work gets done here (clearer bot/helper splits, check-ins, automation, or fixing recurring friction) and propose concrete improvements briefly; act once the person agrees.");
@@ -480,6 +492,21 @@ mod tests {
         };
         let note = standing(&all[1], &[all[0].clone(), all[1].clone(), closed], "x", false, Autonomy::Careful, &[], "");
         assert!(note.contains("\"Jarvis\"") && !note.contains("\"Shop\""));
+    }
+
+    #[test]
+    fn main_knows_sleeping_peers_and_sleep_effects() {
+        let (_scratch, history) = testing::journal(&["Manager", "Writer", "Research"]);
+        let mut all = super::super::all(&history.db().unwrap()).unwrap();
+        all.iter_mut().find(|peer| peer.name == "Research").unwrap().sleeping = true;
+        for bot in all.iter().filter(|bot| !bot.sleeping) {
+            let note = standing(bot, &all, "swarmhub-herdr", true, Autonomy::Balanced, &[], "");
+            assert!(!note.lines().find(|s| s.contains("Other bots here now")).unwrap().contains("Research"));
+            assert_eq!(note.contains("Sleeping bots right now: \"Research\""), bot.main);
+            assert_eq!(note.contains("Offer to sleep or wake"), bot.main);
+            assert_eq!(note.contains("Direct person chats still work"), bot.main);
+            assert!(crate::core::validate_task(&note).is_ok());
+        }
     }
 
     #[test]

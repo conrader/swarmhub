@@ -66,9 +66,7 @@ extension AppStore {
 
     /// The request is settled (applied, refused or dismissed): it is not offered again.
     func dismissHerdrModel(_ pending: PendingHerdrModel) {
-        let handled = (defaults.stringArray(forKey: Self.herdrHandledRequestsKey) ?? []).filter { $0 != pending.id } + [pending.id]
-        defaults.set(Array(handled.suffix(Self.herdrHandledRequestsKept)), forKey: Self.herdrHandledRequestsKey)
-        objectWillChange.send()
+        markHerdrRequestHandled(pending.id)
     }
 
     // MARK: What a request comes to

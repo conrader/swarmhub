@@ -42,6 +42,8 @@ enum SwarmhubSummary {
         /// The symbol that goes with what the block asked for.
         var symbol: String {
             if summary.hasPrefix("Wrote to") { return "paperplane" }
+            if summary.hasPrefix("Offered to put") { return "moon.zzz" }
+            if summary.hasPrefix("Offered to wake") { return "sun.max" }
             if summary.hasPrefix("Noted") { return "person.text.rectangle" }
             if summary.hasPrefix("Asked to switch") { return "arrow.triangle.2.circlepath" }
             return summary.hasPrefix("Said no") ? "xmark.circle" : "person.crop.circle.badge.plus"
@@ -71,6 +73,7 @@ enum SwarmhubSummary {
         case "decline_bot": return "Said no to a new bot: \(name)"
         case "message_bot": return "Wrote to " + ((object["to"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "another bot")
         case "about_you": return "Noted something about you"
+        case HerdrSleepRequest.op: return HerdrSleepRequest(object)?.summary ?? ""
         case HerdrModelRequest.op: return HerdrModelRequest(object).map { "Asked to switch \($0.all ? "all bots" : $0.who) to \($0.what)" } ?? ""
         default: return ""
         }
