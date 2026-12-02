@@ -1,5 +1,19 @@
 import Foundation
 
+struct ServerKeyDraft {
+    var text = ""
+    var replacement: String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    @MainActor mutating func apply(to server: HerdrServer, store: AppStore) {
+        guard let replacement else { return }
+        store.setHerdrToken(replacement, for: server)
+        text = ""
+    }
+}
+
 /// A bot the app offers for one agent program a server can start: its name, its template and its first model.
 struct HerdrStarter: Equatable, Identifiable, Sendable {
     var id: String { template }

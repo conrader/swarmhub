@@ -4,16 +4,16 @@ import Testing
 import Vision
 @testable import AgentApp
 
-@MainActor private struct ServerFixture {
+@MainActor struct ServerFixture {
     let store: AppStore
     let server: HerdrServer
     let host: String
 
-    init(_ handler: @escaping MockHTTPProtocol.Handler) {
+    init(readOnly: Bool = false, _ handler: @escaping MockHTTPProtocol.Handler) {
         let mock = MockHTTPProtocol.serve(handler)
         host = mock.host
         server = HerdrServer(id: UUID().uuidString, name: "Fixture", kind: .address, address: "http://" + host)
-        store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        store = AppStore(storeURL: temporaryStore(), autoStart: false, readOnly: readOnly, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         store.defaults.set(HerdrServerList.json([server]), forKey: HerdrServer.listKey)
         store.setHerdrToken(UUID().uuidString, for: server)
         store.herdrClientSetup = { $0.session = mock.session }
@@ -23,7 +23,7 @@ import Vision
     var paths: [String] { MockHTTPProtocol.recorded(host).compactMap { $0.url?.path } }
 }
 
-@MainActor private func withMountedBlock(_ view: some View, fixture: ServerFixture,
+@MainActor func withMountedBlock(_ view: some View, fixture: ServerFixture,
                                         check: @MainActor (NSView) async throws -> Void) async throws {
     _ = NSApplication.shared
     let content = view.environmentObject(fixture.store).frame(width: 600, alignment: .leading)

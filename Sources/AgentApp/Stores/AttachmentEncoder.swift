@@ -108,6 +108,18 @@ struct AttachmentEncoder {
 
     func fileURL(for attachment: ChatAttachment) -> URL? { attachment.fileName.map { directory.appending(path: $0) } }
 
+    func retryPayload(_ attachments: [ChatAttachment], workspace: Bool) throws -> (images: [String], files: [HerdrClient.TaskFile]) {
+        if workspace {
+            let files = try attachments.map(taskFile(for:))
+            try HerdrClient.TaskFile.validate(files)
+            return ([], files)
+        }
+        if let movie = attachments.first(where: { $0.kind == .video }) {
+            throw BackendError.unavailable("Sending “\(movie.name)” requires a workspace bot.")
+        }
+        return (try attachments.filter { $0.kind == .image }.map(dataURL(for:)), [])
+    }
+
     func taskFile(for attachment: ChatAttachment) throws -> HerdrClient.TaskFile {
         if let text = attachment.text { return .init(name: attachment.name, mime: "text/plain", data: Data(text.utf8)) }
         guard let url = fileURL(for: attachment), let data = try? Data(contentsOf: url) else { throw AttachmentError.unreadable(attachment.name) }

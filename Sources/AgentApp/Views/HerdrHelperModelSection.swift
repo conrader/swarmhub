@@ -15,6 +15,8 @@ struct HerdrHelperModelSection: View {
     @State private var editingControls = false
     @State private var saving = false
     @State private var reviewerError: String?
+    @State private var scope: AutonomyScope?
+    @State private var autonomyResult = ""
     @State private var autoProblem = ""
     @State private var problem = ""
 
@@ -117,9 +119,18 @@ struct HerdrHelperModelSection: View {
                 .tint(Color(nsColor: .secondaryLabelColor))
                 .accessibilityLabel("Autonomy").accessibilityIdentifier("bot.autonomy")
                 Text(Self.autonomyDetail(saved.effectiveAutonomy, bot: bot.name)).foregroundStyle(.secondary)
-                Button("Use this level for every bot on \(server.name)") { Task { await setAutonomyForAll(saved.effectiveAutonomy) } }
-                    .buttonStyle(.link).disabled(saving)
-                    .accessibilityIdentifier("bot.autonomyAll")
+                Button("Apply this level to multiple bots…") {
+                    scope = store.autonomyScope(level: saved.effectiveAutonomy, on: server)
+                }
+                .buttonStyle(.link).disabled(saving)
+                .accessibilityIdentifier("bot.autonomyAll")
+                .sheet(item: $scope) { preview in
+                    AutonomyConfirmation(scope: preview) { includeHidden in
+                        scope = nil
+                        Task { await setAutonomyForAll(preview, includeHidden: includeHidden) }
+                    }
+                }
+                if !autonomyResult.isEmpty { Text(autonomyResult).textSelection(.enabled) }
             }
             .font(.callout)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -232,18 +243,13 @@ struct HerdrHelperModelSection: View {
         } catch { autoProblem = error.localizedDescription }
     }
 
-    private func setAutonomyForAll(_ level: String) async {
+    private func setAutonomyForAll(_ scope: AutonomyScope, includeHidden: Bool) async {
         guard !saving else { return }
         saving = true
         defer { saving = false }
-        do {
-            let client = try store.herdrClient(for: server)
-            for other in store.bots where other.backend == .herdr && store.herdrServer(for: other) == server {
-                let answer = try await client.setAutonomy(level, for: other.id)
-                if other.id == bot.id { saved = answer }
-            }
-            autoProblem = ""
-        } catch { autoProblem = error.localizedDescription }
+        autonomyResult = await store.applyAutonomy(scope, includeHidden: includeHidden) { id, settings in
+            if id == bot.id { saved = settings }
+        }
     }
 
     private func setAuto(_ enabled: Bool) async {

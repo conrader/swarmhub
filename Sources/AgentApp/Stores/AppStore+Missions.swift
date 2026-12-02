@@ -123,12 +123,24 @@ extension AppStore {
     // MARK: What the person does
 
     /// Sets or changes the bot's mission. Returns what went wrong in words, or nil.
-    func saveMission(in bot: Bot, objective: String, intervalSeconds: Int, budget: Double?) async -> String? {
+    func saveMission(in bot: Bot, form: MissionForm) async -> String? {
         let server = herdrServer(for: bot)
         do {
             _ = try await ensureTeam(server)
-            let set = try await herdrClient(for: server)
-                .setMission(objective, intervalSeconds: intervalSeconds, dailyBudgetUSD: budget, noBudget: budget == nil, for: bot.id)
+            let client = try herdrClient(for: server)
+            let page = try await client.mission(for: bot.id)
+            let latest = page.mission.flatMap { $0.isLive ? $0 : nil }
+            guard !form.conflicts(with: latest) else {
+                return "The mission changed while you were editing. Review your edits before saving again."
+            }
+            var verified = form
+            verified.baseline = latest
+            let direction = verified.objective.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !direction.isEmpty, direction.count <= MissionCopy.objectiveLimit,
+                  let amount = MissionCopy.budget(verified.budget) else { return "Check the mission direction and daily budget." }
+            let set = try await client.setMission(direction, intervalSeconds: verified.editedRhythm,
+                dailyBudgetUSD: verified.editedBudget == nil ? nil : amount,
+                noBudget: verified.editedBudget != nil && amount == nil, for: bot.id)
             if let set { herdrMissions[bot.id] = set }
             return nil
         } catch { return Self.missionFailure(error) }

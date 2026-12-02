@@ -41,7 +41,7 @@ extension AppStore {
     }
 
     /// One member's turn. `reusing` is a `notSent` row Retry sends into.
-    @discardableResult func groupTurn(bot: Bot, group: GroupChat, run: GroupRun, token: UUID, images: [String], trigger: ChatMessage, reusing row: ChatMessage? = nil) async -> TurnOutcome? {
+    @discardableResult func groupTurn(bot: Bot, group: GroupChat, run: GroupRun, token: UUID, images: [String], trigger: ChatMessage, reusing row: ChatMessage? = nil, preparedFiles: [HerdrClient.TaskFile]? = nil) async -> TurnOutcome? {
         guard !run.stopped, !Task.isCancelled, group.memberIDs.contains(bot.id), !bot.isReadOnlyArchive,
               groups.contains(where: { $0 === group }), bots.contains(where: { $0 === bot }) else { return nil }
         if isSleeping(bot) {
@@ -76,7 +76,7 @@ extension AppStore {
             let members = routingMembers(of: group)
             let messages = readableMessages(group.messages, for: bot.id).filter { $0.metadata[TurnWaitCopy.key] != "waiting" }
             let herdr = activeBackend as? HerdrBackend
-            var files = herdr == nil ? [] : try trigger.attachments.map(attachmentEncoder.taskFile(for:))
+            var files = try preparedFiles ?? (herdr == nil ? [] : trigger.attachments.map(attachmentEncoder.taskFile(for:)))
             var workflow = group.workflowPrefix(for: bot, members: self.members(of: group), includeHandoffs: !isReview)
             let author = trigger.authorID.flatMap { id in members.first { $0.id == id }?.name } ?? userName
             let current = "\(author): \(trigger.modelText)"

@@ -140,11 +140,19 @@ extension AppStore {
 
 struct WorkspaceActivityView: View {
     var attentionOnly = false
+    @Environment(\.workspaceCoverage) private var coverage
     @Environment(\.workspaceAttention) private var serverReadings
     @EnvironmentObject private var store: AppStore
     @Environment(\.workspaceApprovals) private var inboxes
     @Environment(\.dismiss) private var dismiss
-    @State private var items: [WorkspaceActivityItem] = []
+    @State private var snapshot: [WorkspaceActivityItem] = []
+    @State private var snapshotInboxes: [String: WorkspaceApprovalInbox]?
+
+    private var items: [WorkspaceActivityItem] {
+        let pending = remainingInboxes
+        return snapshotInboxes == pending ? snapshot : store.workspaceActivity(inboxes: pending, attentionOnly: attentionOnly)
+    }
+
 
     @State private var selectedReview: WorkspaceReview?
     @State private var completed: [WorkspaceReview] = []
@@ -268,7 +276,7 @@ struct WorkspaceActivityView: View {
                 && store.herdrSleepRecords(for: bot).contains(where: \.fromInbox)
         } : []
         let samples = sampleBots
-        let cleared = items.isEmpty && servers.allSatisfy { ciFailures(on: $0).isEmpty && completions(on: $0).isEmpty }
+        let cleared = coverage == .complete && items.isEmpty && servers.allSatisfy { ciFailures(on: $0).isEmpty && completions(on: $0).isEmpty }
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 if attentionOnly && store.sidebarHidden { ShowSidebarItem() }
@@ -290,6 +298,9 @@ struct WorkspaceActivityView: View {
                 Button("Done") { close() }.keyboardShortcut(.cancelAction)
             }.padding()
             Divider()
+            if let detail = coverage.detail {
+                Text(detail).font(.callout).padding(.horizontal).padding(.top, 6)
+            }
             ForEach(inboxes.values.filter(\.unavailable).map(\.server).sorted { $0.id < $1.id }) { server in
                 Label("Can’t check approvals on \(server.name)", systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.secondary).padding(.horizontal).padding(.top, 6)
@@ -358,7 +369,6 @@ struct WorkspaceActivityView: View {
                                                                     inspect: attentionOnly && !inspecting ? { selectedReview = review } : nil,
                                                                     keyboardDecisions: inspecting) {
                                                     completed.append(review)
-                                                    items = store.workspaceActivity(inboxes: remainingInboxes, attentionOnly: attentionOnly)
                                                     if selectedReview?.refers(to: review) == true { selectedReview = nil }
                                                 }.id(review.id).reviewCard(inInbox: attentionOnly, tint: review.bot.colours)
                                             } else {
@@ -414,7 +424,8 @@ struct WorkspaceActivityView: View {
             // Messages and remote helper snapshots can change independently of the store's published lists.
             while !Task.isCancelled {
                 if attentionOnly { store.pruneExpiredInboxDecisions() }
-                items = store.workspaceActivity(inboxes: pending, attentionOnly: attentionOnly)
+                snapshot = store.workspaceActivity(inboxes: pending, attentionOnly: attentionOnly)
+                snapshotInboxes = pending
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
         }

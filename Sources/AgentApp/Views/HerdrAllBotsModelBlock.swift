@@ -64,3 +64,32 @@ struct HerdrAllBotsModelBlock: View {
         } else { note = ""; open = false }
     }
 }
+
+struct AutonomyConfirmation: View {
+    @Environment(\.dismiss) private var dismiss
+    let scope: AutonomyScope
+    let apply: (Bool) -> Void
+    @State private var includeHidden = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(scope.confirmation(includeHidden: includeHidden)).font(.headline)
+            if scope.targets.contains(where: \.hidden) {
+                Toggle("Include hidden bots", isOn: $includeHidden)
+            }
+            ScrollView {
+                VStack(alignment: .leading) {
+                    ForEach(scope.targets) { target in
+                        Text(target.hidden ? "\(target.name) (hidden)" : target.name)
+                            .foregroundStyle(target.hidden && !includeHidden ? .secondary : .primary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Apply") { apply(includeHidden) }.disabled(scope.selected(includeHidden: includeHidden).isEmpty)
+            }
+        }.padding().frame(width: 420, height: 300)
+    }
+}

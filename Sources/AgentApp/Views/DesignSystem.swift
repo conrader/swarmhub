@@ -44,17 +44,17 @@ enum AppColor {
     // The icon's faces, for tiles and marks.
     static let clay = adaptive(light: 0xD98F58, dark: 0xE0A070)
     static let sage = adaptive(light: 0x7FA079, dark: 0x8FAE8A)
-    static let olive = adaptive(light: 0x5C5F4C, dark: 0x8C8F78)
+    static let olive = adaptive(FactChipTone.olive.tint)
     // Three quiet companions, so a screen with several tiles is not all one colour.
-    static let sky = adaptive(light: 0x6F9BC0, dark: 0x86AED0)
+    static let sky = adaptive(FactChipTone.update.tint)
     static let plum = adaptive(light: 0xA283B4, dark: 0xB79AC6)
     static let sand = adaptive(light: 0xC2A45A, dark: 0xD3B872)
 
     // States, as text and symbols on any surface above (4.5:1 or more): something is fine, or needs a look.
     static let secondaryText = adaptive(light: 0x494D57, dark: 0xB4B7C2)
-    static let failure = adaptive(light: 0xA12A36, dark: 0xFF98A1)
-    static let good = adaptive(light: 0x4B7045, dark: 0x9BBB95)
-    static let caution = adaptive(light: 0x9A5B0A, dark: 0xE8B25C)
+    static let failure = adaptive(FactChipTone.failure.tint)
+    static let good = adaptive(FactChipTone.good.tint)
+    static let caution = adaptive(FactChipTone.caution.tint)
 
     static func adaptive(_ pair: Palette.Pair) -> Color { adaptive(light: pair.light, dark: pair.dark) }
 
@@ -68,6 +68,29 @@ enum AppColor {
                 alpha: 1
             )
         })
+    }
+}
+
+/// Composite the chip over its own opaque card surface so the same caption works on every host.
+enum FactChipTone: CaseIterable {
+    case neutral, update, good, caution, olive, failure
+
+    var tint: Palette.Pair {
+        switch self {
+        case .neutral: Palette.graphite
+        case .update: (0x6F9BC0, 0x86AED0)
+        case .good: (0x4B7045, 0x9BBB95)
+        case .caution: (0x9A5B0A, 0xE8B25C)
+        case .olive: (0x5C5F4C, 0x8C8F78)
+        case .failure: (0xA12A36, 0xFF98A1)
+        }
+    }
+
+    func colors(dark: Bool) -> (background: RGB, ink: RGB) {
+        let color = Palette.rgb(tint, dark: dark)
+        let background = RGB(color.over(Palette.rgb(Palette.card, dark: dark), opacity: self == .neutral ? 0.07 : 0.14).hex)
+        // Allow for rounding the resolved ink to an eight-bit sRGB token.
+        return (background, RGB(color.readable(on: background, ratio: 4.55).hex))
     }
 }
 

@@ -37,15 +37,40 @@ struct MissionStatusView: View {
     }
 }
 
+/// An absent edit follows the last server read. An explicitly empty budget is a request to remove it.
+struct MissionForm {
+    var baseline: HerdrClient.ServerMission?
+    var editedObjective: String?
+    var editedRhythm: Int?
+    var editedBudget: String?
+    var objective: String {
+        get { editedObjective ?? baseline?.objective ?? "" }
+        set { editedObjective = newValue }
+    }
+    var rhythm: Int {
+        get { editedRhythm ?? baseline?.intervalSeconds ?? MissionCopy.defaultRhythm }
+        set { editedRhythm = newValue }
+    }
+    var budget: String {
+        get { editedBudget ?? baseline?.dailyBudgetUsd.map(MissionCopy.number) ?? "" }
+        set { editedBudget = newValue }
+    }
+
+    func conflicts(with latest: HerdrClient.ServerMission?) -> Bool {
+        baseline?.id != latest?.id
+            || (editedObjective != nil && baseline?.objective != latest?.objective)
+            || (editedRhythm != nil && baseline?.intervalSeconds != latest?.intervalSeconds)
+            || (editedBudget != nil && baseline?.dailyBudgetUsd != latest?.dailyBudgetUsd)
+    }
+}
+
 /// A bot's mission: its direction, rhythm and daily budget, its numbers, and the journal every cycle reads.
 struct MissionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: AppStore
     let bot: Bot
     let draft: String
-    @State private var objective = ""
-    @State private var rhythm = MissionCopy.defaultRhythm
-    @State private var budget = ""
+    @State private var form = MissionForm()
     @State private var journal: [HerdrClient.MissionEntry] = []
     @State private var note = ""
     @State private var problem: String?
@@ -56,10 +81,10 @@ struct MissionSheet: View {
     @State private var confirmsStop = false
 
     private var mission: HerdrClient.ServerMission? { store.liveMission(for: bot) }
-    private var rhythms: [Int] { (MissionCopy.rhythms + [rhythm]).sorted().reduce(into: []) { if $0.last != $1 { $0.append($1) } } }
-    private var trimmed: String { objective.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var budgetValue: Double?? { MissionCopy.budget(budget) }
-    private var canSave: Bool { !trimmed.isEmpty && trimmed.count <= MissionCopy.objectiveLimit && budgetValue != nil && !busy }
+    private var rhythms: [Int] { (MissionCopy.rhythms + [form.rhythm]).sorted().reduce(into: []) { if $0.last != $1 { $0.append($1) } } }
+    private var trimmed: String { form.objective.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var budgetValue: Double?? { MissionCopy.budget(form.budget) }
+    private var canSave: Bool { !trimmed.isEmpty && trimmed.count <= MissionCopy.objectiveLimit && budgetValue != nil && !busy && journalState == .available }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -84,7 +109,7 @@ struct MissionSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
                     SettingBlock(title: "Direction", detail: MissionCopy.explanation) {
-                        TextEditor(text: $objective).focused($directionFocused).font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 96)
+                        TextEditor(text: $form.objective).focused($directionFocused).font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 96)
                             .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .editorOutline(focused: directionFocused, corner: 10)
                             .accessibilityLabel("Mission direction").accessibilityHint(MissionCopy.prompt).accessibilityIdentifier("mission.objective")
@@ -95,13 +120,13 @@ struct MissionSheet: View {
                     }
                     HStack(alignment: .top, spacing: 24) {
                         SettingBlock(title: "Rhythm") {
-                            Picker("Rhythm", selection: $rhythm) {
+                            Picker("Rhythm", selection: $form.rhythm) {
                                 ForEach(rhythms, id: \.self) { Text(MissionCopy.rhythm($0)).tag($0) }
                             }.labelsHidden().fixedSize()
                             Text("How often the bot comes back to it.").font(.callout).foregroundStyle(AppColor.secondaryText)
                         }
                         SettingBlock(title: "Daily budget") {
-                            TextField("None", text: $budget).textFieldStyle(.roundedBorder).frame(width: 110)
+                            TextField("None", text: $form.budget).textFieldStyle(.roundedBorder).frame(width: 110)
                                 .accessibilityLabel("Daily budget in US dollars")
                             if budgetValue == nil { Text("Enter an amount such as 5 or 2.50.").font(.caption).foregroundStyle(AppColor.caution) }
                             Text("In USD, for agents that report their cost. Empty means none.").font(.callout).foregroundStyle(AppColor.secondaryText)
@@ -146,8 +171,12 @@ struct MissionSheet: View {
                             }
                         }
                     }
+                    if journalState == .unavailable && mission == nil {
+                        Label("Couldn’t load the mission.", systemImage: "exclamationmark.triangle")
+                        Button("Retry") { Task { await readJournal() } }
+                    }
                     if let problem { Text(problem).font(.callout).foregroundStyle(AppColor.caution).fixedSize(horizontal: false, vertical: true) }
-                }.padding(24)
+                }.padding(24).disabled(busy)
             }
             Divider()
             HStack {
@@ -172,12 +201,8 @@ struct MissionSheet: View {
             Button("Stop mission", role: .destructive) { act(.stop, closes: true) }
         } message: { Text("The bot no longer comes back to it. Its journal and numbers stay on the server.") }
         .task {
-            if let mission {
-                objective = mission.objective
-                rhythm = mission.intervalSeconds
-                budget = mission.dailyBudgetUsd.map(MissionCopy.number) ?? ""
-            }
-            if !draft.isEmpty { objective = draft }
+            form.baseline = mission
+            if !draft.isEmpty { form.editedObjective = draft }
             await readJournal()
         }
     }
@@ -185,6 +210,7 @@ struct MissionSheet: View {
     private func readJournal() async {
         journalState = .loading
         if let page = await store.loadMission(in: bot) {
+            form.baseline = page.mission.flatMap { $0.isLive ? $0 : nil }
             journal = page.journal ?? []
             journalState = .available
         } else {
@@ -193,10 +219,12 @@ struct MissionSheet: View {
     }
 
     private func save() {
-        guard canSave, let amount = budgetValue else { return }
+        guard canSave else { return }
         busy = true
         Task {
-            problem = await store.saveMission(in: bot, objective: trimmed, intervalSeconds: rhythm, budget: amount)
+            let result = await store.saveMission(in: bot, form: form)
+            problem = result
+            if result != nil { await readJournal() }
             busy = false
             if problem == nil { dismiss() }
         }
