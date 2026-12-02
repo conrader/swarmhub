@@ -80,23 +80,27 @@ def press_link(window, title):
     wait_for(title, activate)
 
 
+def detail_picker(window):
+    return next((b for b in buttons(window) if label(b) in ("Details section", "More Details sections")), None)
+
+
 def open_detail_section(window, name):
     def button(title):
         return next((b for b in buttons(window) if label(b) == title), None)
-    if not button("Overview"):
+    if not detail_picker(window):
         press(window, "Details")
-        wait_for("Details sections", lambda: button("Overview"))
+        wait_for("Details sections", lambda: detail_picker(window))
     if button(name):
         press(window, name)
         return
-    press(window, "More Details sections")
+    press(window, label(detail_picker(window)))
     application = ax.AXUIElementCreateApplication(ax.AXUIElementGetPid(window, None)[1])
     def item():
         return next((b for w in attribute(application, "AXWindows") or [] for b in buttons(w)
                      if label(b) == name), None)
     wait_for("section " + name, item)
     assert ax.AXUIElementPerformAction(item(), "AXPress") == 0
-    wait_for("selected section " + name, lambda: attribute(button("More Details sections"), "AXValue") == name)
+    wait_for("selected section " + name, lambda: attribute(detail_picker(window), "AXValue") == name)
 
 
 def enter_draft(field, text):
@@ -2198,9 +2202,7 @@ def session_usage_overview(source_app):
                             print("Sidebar buttons", [label(b) for b in buttons(window)], flush=True)
                             raise
                     select_bot("Patch")
-                    if not any(label(b) == "Overview" for b in buttons(window)):
-                        press(window, "Details")
-                    press(window, "Overview")
+                    open_detail_section(window, "Overview")
                     def values():
                         panel = next((e for e in descendants(window) if attribute(e, "AXIdentifier") == "overview.sessionUsage"), None)
                         return [str(attribute(e, "AXValue") or label(e)) for e in descendants(panel)] if panel else []
@@ -2472,9 +2474,7 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
                          {"Denied · Bash", "Allowed once · Read"}.issubset({
                              str(attribute(e, "AXValue") or label(e)) for e in descendants(window)}))
 
-                if not any(label(b) == "Approvals" for b in buttons(window)):
-                    press(window, "Details")
-                press(window, "Approvals")
+                open_detail_section(window, "Approvals")
                 wait_for("bot approvals clear", lambda: any(attribute(e, "AXValue") == "No pending requests"
                                                             for e in descendants(window)))
                 pending.append(dict(pending[1], id=4, can_remember_command=True,
@@ -2759,10 +2759,15 @@ def team_inspector(source_app, appearance):
                 assert not element("local · /code/docs")
                 press(w, "Patch", sidebar=True)
                 wait_for("Patch’s restored projects", lambda: element("web-1 · /srv/shop") and element("local · /code/docs"))
-                primary = [element(title) for title in ("Overview", "Approvals", "Routines")]
-                positions = [ax.AXValueGetValue(attribute(e, "AXPosition"), ax.kAXValueCGPointType, None)[1] for e in primary]
-                assert max(p.y for p in positions) - min(p.y for p in positions) <= 1
-                assert positions[0].x < positions[1].x < positions[2].x
+                picker = detail_picker(w)
+                assert picker
+                if label(picker) == "Details section":
+                    assert attribute(picker, "AXValue") == "Overview"
+                else:
+                    primary = [element(title) for title in ("Overview", "Approvals", "Routines")] + [picker]
+                    positions = [ax.AXValueGetValue(attribute(e, "AXPosition"), ax.kAXValueCGPointType, None)[1] for e in primary]
+                    assert max(p.y for p in positions) - min(p.y for p in positions) <= 1
+                    assert all(a.x < b.x for a, b in zip(positions, positions[1:]))
                 def frame(e):
                     position = ax.AXValueGetValue(attribute(e, "AXPosition"), ax.kAXValueCGPointType, None)[1]
                     size = ax.AXValueGetValue(attribute(e, "AXSize"), ax.kAXValueCGSizeType, None)[1]
@@ -2792,7 +2797,7 @@ def team_inspector(source_app, appearance):
                 press_link(w, "Show fewer skills")
                 wait_for("collapsed skills", lambda: not element("Test runner"))
                 press_link(w, "Manage shared skills")
-                wait_for("Skills section selected", lambda: attribute(element("More Details sections"), "AXValue") == "Skills")
+                wait_for("Skills section selected", lambda: attribute(detail_picker(w), "AXValue") == "Skills")
                 open_detail_section(w, "Approvals")
                 wait_for("Patch approval controls", lambda: element("New sessions: Auto") and element("Command reviewer: Claude Sonnet"))
                 wait_for("Patch’s scoped command", lambda: element("swift test"))
@@ -2831,7 +2836,7 @@ def team_inspector(source_app, appearance):
                     width = ax.AXValueGetValue(attribute(e, "AXSize"), ax.kAXValueCGSizeType, None)[1].width
                     return x + width
 
-                assert right_edge(element("More Details sections")) <= right_edge(w) and right_edge(element("Close")) <= right_edge(w)
+                assert right_edge(detail_picker(w)) <= right_edge(w) and right_edge(element("Close")) <= right_edge(w)
                 wait_for("completed exchange", lambda: element("Recent exchanges"))
                 disclosure = next(e for e in descendants(w) if "Patch → Scout" in label(e))
                 assert ax.AXUIElementPerformAction(disclosure, "AXPress") == 0

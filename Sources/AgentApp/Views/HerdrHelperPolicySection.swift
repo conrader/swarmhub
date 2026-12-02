@@ -154,7 +154,7 @@ struct HerdrHelperPolicySection: View {
                 models[name] = try await store.herdrClient(for: server).models(for: template)
                 modelErrors[name] = nil
             } catch {
-                models[name] = template.models
+                models[name] = template.models?.isEmpty == false ? template.models : nil
                 modelErrors[name] = Self.reason(error)
             }
         }

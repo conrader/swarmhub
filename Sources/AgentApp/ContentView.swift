@@ -48,12 +48,9 @@ struct ContentView: View {
 
     private func workspace(detailsVisible: Bool, compact: Bool) -> some View {
         let sidebarHidden = compact ? store.compactPane != .sidebar : store.sidebarHidden
-        return NavigationSplitView(columnVisibility: Binding(get: { sidebarHidden ? .detailOnly : .all }, set: { visibility in
-            if compact {
-                if visibility == .all { store.compactPane = .sidebar }
-                else if store.compactPane == .sidebar { store.compactPane = nil }
-            } else { store.sidebarHidden = visibility == .detailOnly }
-        })) {
+        // App commands and pane buttons own the preference. A split view can report
+        // a temporary collapse while resizing, even after the window has widened.
+        return NavigationSplitView(columnVisibility: .constant(sidebarHidden ? .detailOnly : .all)) {
             SidebarView(selection: $store.selectedBot, belowWorkflowBar: sampleBot != nil).navigationSplitViewColumnWidth(min: SidebarMetrics.width.min, ideal: SidebarMetrics.width.ideal, max: SidebarMetrics.width.max)
                 .background(SidebarWidthClamp())
                 .disabled(store.storeRestoreOffer != nil)

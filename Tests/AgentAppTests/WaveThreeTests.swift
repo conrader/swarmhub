@@ -32,6 +32,12 @@ import Testing
     }
 }
 
+@MainActor private struct ResizingWorkspace: View {
+    @Observable final class Size { var width: CGFloat = 1120 }
+    let size: Size
+    var body: some View { ContentView().frame(width: size.width, height: 500) }
+}
+
 @Suite(.serialized) @MainActor struct WaveThreeTests {
     private func offline() -> ServerFixture {
         let fixture = ServerFixture { _ in (404, [:]) }
@@ -46,8 +52,12 @@ import Testing
         store.selectedBot = bot
         store.showInfo = true
         #expect(!store.showsInfo(at: 720) && store.showsInfo(at: 980) && store.showsInfo(at: 1120))
-        try await withAccessibleBlock(ContentView().frame(width: 720, height: 500), fixture: fixture, size: .init(width: 720, height: 500)) { host in
+        let size = ResizingWorkspace.Size()
+        try await withAccessibleBlock(ResizingWorkspace(size: size), fixture: fixture, size: .init(width: 1120, height: 500)) { host in
             _ = try await mountedText(host)
+            #expect(element("details.close", in: host) != nil)
+            size.width = 720
+            try await waitUntil(timeout: .seconds(5)) { element("chat.actions", in: host) != nil }
             #expect(element("chat.actions", in: host) != nil)
             #expect(element("Show sidebar", in: host) != nil && element("details.close", in: host) == nil)
             AppCommand.model.performWorkspaceAction(in: store, windowWidth: 720)
@@ -55,6 +65,10 @@ import Testing
             #expect(store.infoTab == .model)
             AppCommand.toggleSidebar.performWorkspaceAction(in: store, windowWidth: 720)
             #expect(store.compactPane == .sidebar && !store.showsInfo(at: 720))
+            size.width = 980
+            try await waitUntil(timeout: .seconds(5)) { element("details.close", in: host) != nil && store.compactPane == nil }
+            #expect(element("Hide sidebar", in: host) != nil)
+            size.width = 1120
             #expect(store.showsInfo(at: 1120) && !store.sidebarHidden)
         }
     }
@@ -359,12 +373,24 @@ extension WaveThreeTests {
             _ = try await mountedText(host)
             let skills = ids("workflow.skill.", host), handoffs = ids("workflow.handoff.", host)
             #expect(skills.count == 3 && handoffs.count == 3)
+            let last = try #require(skills.last)
+            let field = try #require(element(last, in: host))
+            field.setAccessibilityFocused?(true)
+            try await Task.sleep(for: .milliseconds(100))
             try await press("Remove skill First", in: host)
             try await press("Remove handoff rule", in: host)
             #expect(ids("workflow.skill.", host) == Array(skills.dropFirst()))
             #expect(ids("workflow.handoff.", host) == Array(handoffs.dropFirst()))
+            let survivor = try #require(element(last, in: host))
+            survivor.setAccessibilityFocused?(true)
+            try await Task.sleep(for: .milliseconds(100))
+            let editor = try #require(host.window?.firstResponder as? NSTextView)
+            editor.selectAll(nil)
+            editor.insertText("Edited third", replacementRange: editor.selectedRange())
+            host.window?.makeFirstResponder(nil)
             try await press("Save", in: host)
-            #expect(group.workflows[bots[0].id]?.skills == Array(workflow.skills.dropFirst()))
+            #expect(group.workflows[bots[0].id]?.skills.map(\.name) == ["Second", "Edited third"])
+            #expect(group.workflows[bots[0].id]?.skills.last?.instructions == "Use Third")
             #expect(group.workflows[bots[0].id]?.handoffs == Array(workflow.handoffs.dropFirst()))
         }
     }
