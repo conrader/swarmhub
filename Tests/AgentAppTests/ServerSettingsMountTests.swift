@@ -43,7 +43,7 @@ import Vision
 }
 
 // SwiftUI draws these buttons itself. Click the visible label in the offscreen window.
-@MainActor private func click(_ label: String, in host: NSView) throws {
+@MainActor func clickMountedButton(_ label: String, in host: NSView) throws {
     let window = try #require(host.window)
     let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
     host.cacheDisplay(in: host.bounds, to: bitmap)
@@ -74,7 +74,7 @@ import Vision
         #expect(text.contains("Connect your iPhone") && text.contains("Show QR code"))
 
         fixture.store.setHerdrToken("", for: fixture.server)
-        try click("Show QR code", in: host)
+        try clickMountedButton("Show QR code", in: host)
         let error = try await mountedText(host)
         #expect(error.contains("Save an access key"))
     }
@@ -90,7 +90,7 @@ import Vision
         let text = try await mountedText(host)
         #expect(text.contains("load phone pairing") && text.contains("Retry"))
         fixture.store.setHerdrToken(UUID().uuidString, for: fixture.server)
-        try click("Retry", in: host)
+        try clickMountedButton("Retry", in: host)
         try await waitUntil(timeout: .seconds(10)) { fixture.paths == ["/api/workspace"] && host.intrinsicContentSize.height == 10 }
     }
 }

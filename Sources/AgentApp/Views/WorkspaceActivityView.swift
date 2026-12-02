@@ -44,8 +44,15 @@ extension AppStore {
 
     func recordInboxDecision(for bot: Bot, server: HerdrServer, subject: String, outcome: String,
                              reviewer: HerdrClient.Approval.Reviewer? = nil) {
-        let receipt = InboxDecisionReceipt(botID: bot.id, server: server, subject: subject, outcome: outcome, reviewer: reviewer)
-        recentInboxDecisions = [receipt] + recentInboxDecisions.prefix(19)
+        let date = now()
+        let receipt = InboxDecisionReceipt(botID: bot.id, server: server, subject: subject, outcome: outcome,
+                                           reviewer: reviewer, decidedAt: date)
+        recentInboxDecisions = [receipt] + recentInboxDecisions.filter { $0.isRecent(at: date) }.prefix(19)
+        save()
+    }
+
+    func clearRecentInboxDecisions() {
+        recentInboxDecisions.removeAll()
         save()
     }
 
@@ -229,8 +236,9 @@ struct WorkspaceActivityView: View {
 
     private var visibleDecisions: [(InboxDecisionReceipt, Bot)] {
         guard attentionOnly else { return [] }
+        let date = store.now()
         return store.recentInboxDecisions.compactMap { receipt in
-            guard let bot = store.bots.first(where: { $0.id == receipt.botID }), !bot.isHidden,
+            guard receipt.isRecent(at: date), let bot = store.bots.first(where: { $0.id == receipt.botID }), !bot.isHidden,
                   store.herdrServer(for: bot) == receipt.server else { return nil }
             return (receipt, bot)
         }
@@ -373,7 +381,12 @@ struct WorkspaceActivityView: View {
                                 }
                             }
                             if !receipts.isEmpty {
-                                Text("Recent decisions").font(.headline).accessibilityAddTraits(.isHeader).padding(.vertical, 6)
+                                HStack {
+                                    Text("Recent decisions").font(.headline).accessibilityAddTraits(.isHeader)
+                                    Spacer()
+                                    Button("Clear") { store.clearRecentInboxDecisions() }
+                                        .controlSize(.small).accessibilityHint("Clear recent decisions from Needs Attention")
+                                }.padding(.vertical, 6)
                                 ForEach(receipts, id: \.0.id) { receipt, bot in decisionRow(receipt, bot: bot) }
                             }
                         }.padding(.horizontal).padding(.bottom)
@@ -388,6 +401,7 @@ struct WorkspaceActivityView: View {
         .task(id: pending) {
             // Messages and remote helper snapshots can change independently of the store's published lists.
             while !Task.isCancelled {
+                if attentionOnly { store.pruneExpiredInboxDecisions() }
                 items = store.workspaceActivity(inboxes: pending, attentionOnly: attentionOnly)
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
