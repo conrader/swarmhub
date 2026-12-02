@@ -1,0 +1,131 @@
+import test, { mock } from "node:test";
+import assert from "node:assert/strict";
+import net from "node:net";
+import { gate, allowedAddress, startProxy } from "../door.mjs";
+
+const secrets = { view: "a".repeat(64), control: "b".repeat(64), tool: "c".repeat(64) };
+
+function listen(handler) {
+  return new Promise((resolve) => {
+    const server = net.createServer(handler);
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+function readAll(socket) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    socket.on("data", (c) => chunks.push(c));
+    socket.on("close", () => resolve(Buffer.concat(chunks).toString()));
+    socket.on("error", () => {});
+  });
+}
+async function gateRig(extra = {}) {
+  const hits = {};
+  const backends = {};
+  const ports = {};
+  for (const name of ["view", "control", "tool"]) {
+    backends[name] = await listen((s) => {
+      hits[name] = (hits[name] ?? 0) + 1;
+      s.write(`hello-${name}\n`);
+      s.on("error", () => {});
+    });
+    ports[name] = backends[name].address().port;
+  }
+  const front = await listen((s) => gate(s, secrets, { host: "127.0.0.1", ports, ...extra }));
+  const close = () => [front, ...Object.values(backends)].forEach((s) => s.close());
+  return { hits, front, close, port: front.address().port };
+}
+
+test("gate picks the service by secret", async () => {
+  const rig = await gateRig();
+  for (const name of ["view", "control", "tool"]) {
+    const c = net.connect(rig.port, "127.0.0.1");
+    c.write(`SWARMHUB ${secrets[name]}\n`);
+    const got = await new Promise((resolve) => {
+      let buf = "";
+      c.on("data", (d) => {
+        buf += d;
+        if (buf.includes(`hello-${name}\n`)) resolve(buf);
+      });
+    });
+    assert.equal(got, `OK\nhello-${name}\n`);
+    c.destroy();
+  }
+  rig.close();
+});
+
+test("gate closes on a wrong secret without replying", async () => {
+  const rig = await gateRig();
+  const c = net.connect(rig.port, "127.0.0.1");
+  c.write(`SWARMHUB ${"d".repeat(64)}\n`);
+  assert.equal(await readAll(c), "");
+  assert.equal(Object.keys(rig.hits).length, 0);
+  rig.close();
+});
+
+test("gate closes after 5 s of silence", () => {
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    let destroyed = false;
+    const fake = new net.Socket();
+    fake.destroy = () => { destroyed = true; return fake; };
+    gate(fake, secrets, { host: "127.0.0.1" });
+    mock.timers.tick(4999);
+    assert.equal(destroyed, false);
+    mock.timers.tick(2);
+    assert.equal(destroyed, true);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test("gate refuses a first line over 80 bytes", async () => {
+  const rig = await gateRig();
+  const c = net.connect(rig.port, "127.0.0.1");
+  c.write("SWARMHUB " + "a".repeat(100));
+  assert.equal(await readAll(c), "");
+  assert.equal(Object.keys(rig.hits).length, 0);
+  rig.close();
+});
+
+for (const ip of ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.5", "169.254.169.254", "100.100.1.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1"])
+  test(`proxy refuses ${ip}`, () => assert.equal(allowedAddress(ip), false));
+
+test("proxy allows 93.184.216.34 and 2606:2800:220:1::", () => {
+  assert.equal(allowedAddress("93.184.216.34"), true);
+  assert.equal(allowedAddress("2606:2800:220:1::"), true);
+});
+
+function request(port, text) {
+  const c = net.connect(port, "127.0.0.1");
+  c.write(text);
+  return readAll(c);
+}
+
+test("CONNECT to a name resolving to 10.0.0.1 gets 403", async () => {
+  const proxy = await startProxy(0, async () => ["10.0.0.1"]);
+  const reply = await request(proxy.address().port, "CONNECT internal.example:443 HTTP/1.1\r\nHost: internal.example:443\r\n\r\n");
+  assert.match(reply, /^HTTP\/1\.1 403/);
+  proxy.close();
+});
+
+test("CONNECT to port 22 gets 403", async () => {
+  const proxy = await startProxy(0, async () => ["93.184.216.34"]);
+  const reply = await request(proxy.address().port, "CONNECT example.com:22 HTTP/1.1\r\nHost: example.com:22\r\n\r\n");
+  assert.match(reply, /^HTTP\/1\.1 403/);
+  proxy.close();
+});
+
+test("a name with one private address among public ones gets 403", async () => {
+  const proxy = await startProxy(0, async () => ["93.184.216.34", "192.168.0.9"]);
+  const reply = await request(proxy.address().port, "CONNECT mixed.example:443 HTTP/1.1\r\n\r\n");
+  assert.match(reply, /^HTTP\/1\.1 403/);
+  proxy.close();
+});
+
+test("absolute-URI HTTP to a private address gets 403", async () => {
+  const proxy = await startProxy(0, async () => ["10.0.0.1"]);
+  const reply = await request(proxy.address().port, "GET http://internal.example/ HTTP/1.1\r\nHost: internal.example\r\n\r\n");
+  assert.match(reply, /^HTTP\/1\.1 403/);
+  proxy.close();
+});

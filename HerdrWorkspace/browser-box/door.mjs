@@ -1,0 +1,231 @@
+// The door: the only way into and out of a browser box.
+//  - gate (port 7000): one secret line picks the VNC view / VNC control / tool service in the box.
+//  - proxy (port 3128): the box's only route to the internet; refuses private addresses.
+// Node built-ins only.
+import net from "node:net";
+import dns from "node:dns/promises";
+import crypto from "node:crypto";
+import { pathToFileURL } from "node:url";
+
+const MAX_LINE = 80;
+const GATE_TIMEOUT_MS = 5000;
+const DEFAULT_PORTS = { view: 5900, control: 5901, tool: 5902 };
+
+function same(a, b) {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  const padded = Buffer.alloc(Math.max(x.length, y.length, 1));
+  const other = Buffer.alloc(padded.length);
+  x.copy(padded);
+  y.copy(other);
+  return crypto.timingSafeEqual(padded, other) && x.length === y.length;
+}
+
+export function gate(socket, secrets, options = {}) {
+  const host = options.host ?? process.env.SWARMHUB_BOX_HOST ?? "box";
+  const ports = options.ports ?? DEFAULT_PORTS;
+  let buffer = Buffer.alloc(0);
+  let done = false;
+  socket.on("error", () => {});
+  const timer = setTimeout(() => {
+    if (!done) {
+      done = true;
+      socket.destroy();
+    }
+  }, GATE_TIMEOUT_MS);
+  const onData = (chunk) => {
+    if (done) return;
+    buffer = Buffer.concat([buffer, chunk]);
+    const newline = buffer.indexOf(0x0a);
+    if (newline < 0 && buffer.length <= MAX_LINE) return;
+    done = true;
+    clearTimeout(timer);
+    socket.off("data", onData);
+    if (newline < 0 || newline + 1 > MAX_LINE) return socket.destroy();
+    const line = buffer.subarray(0, newline).toString("latin1");
+    const rest = buffer.subarray(newline + 1);
+    const prefix = "SWARMHUB ";
+    if (!line.startsWith(prefix)) return socket.destroy();
+    const given = line.slice(prefix.length);
+    let service = null;
+    for (const name of ["view", "control", "tool"]) {
+      if (same(given, secrets[name] ?? "") && service === null) service = name;
+    }
+    if (service === null) return socket.destroy();
+    socket.pause();
+    const upstream = net.connect(ports[service], host);
+    upstream.on("error", () => socket.destroy());
+    socket.on("close", () => upstream.destroy());
+    upstream.on("close", () => socket.destroy());
+    upstream.on("connect", () => {
+      socket.write("OK\n");
+      if (rest.length) upstream.write(rest);
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+      socket.resume();
+    });
+  };
+  socket.on("data", onData);
+  socket.on("close", () => clearTimeout(timer));
+}
+
+function ipv4Blocked(a, b, c) {
+  return (
+    a === 0 || a === 10 || a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+function expandV6(ip) {
+  let text = ip.split("%")[0].toLowerCase();
+  const tail = text.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (tail) {
+    const [, a, b, c, d] = tail.map(Number);
+    text = text.slice(0, tail.index) + ((a << 8) | b).toString(16) + ":" + ((c << 8) | d).toString(16);
+  }
+  const [head, back] = text.split("::");
+  const h = head ? head.split(":") : [];
+  const t = back === undefined ? [] : back ? back.split(":") : [];
+  const fill = back === undefined ? [] : Array(8 - h.length - t.length).fill("0");
+  return [...h, ...fill, ...t].map((x) => parseInt(x || "0", 16));
+}
+
+export function allowedAddress(ip) {
+  if (typeof ip !== "string") return false;
+  const kind = net.isIP(ip.split("%")[0]);
+  if (kind === 4) {
+    const [a, b, c] = ip.split(".").map(Number);
+    return !ipv4Blocked(a, b, c);
+  }
+  if (kind !== 6) return false;
+  const w = expandV6(ip);
+  if (w.length !== 8 || w.some(Number.isNaN)) return false;
+  const v4 = [w[6] >> 8, w[6] & 255, w[7] >> 8, w[7] & 255];
+  const head5zero = w.slice(0, 5).every((x) => x === 0);
+  // ::, ::1, IPv4-mapped ::ffff:a.b.c.d, IPv4-compatible ::a.b.c.d
+  if (head5zero && (w[5] === 0xffff || w[5] === 0)) return !ipv4Blocked(v4[0], v4[1], v4[2]) && !(w[5] === 0 && w[6] === 0 && w[7] <= 1);
+  // NAT64 64:ff9b::/96 carries an IPv4 address
+  if (w[0] === 0x64 && w[1] === 0xff9b && w.slice(2, 6).every((x) => x === 0)) return !ipv4Blocked(v4[0], v4[1], v4[2]);
+  if ((w[0] & 0xfe00) === 0xfc00) return false; // unique local fc00::/7
+  if ((w[0] & 0xffc0) === 0xfe80) return false; // link local
+  if ((w[0] & 0xffc0) === 0xfec0) return false; // site local
+  if ((w[0] & 0xff00) === 0xff00) return false; // multicast
+  if (w[0] === 0x2002) return !ipv4Blocked(w[1] >> 8, w[1] & 255, w[2] >> 8); // 6to4
+  return true;
+}
+
+const defaultResolve = async (name) => {
+  if (net.isIP(name)) return [name];
+  const all = await dns.lookup(name, { all: true });
+  return all.map((a) => a.address);
+};
+
+function refuse(socket, code = 403, text = "Forbidden") {
+  if (socket.writable) socket.end(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  else socket.destroy();
+}
+
+function parseHostPort(text, defaultPort) {
+  const m = text.match(/^\[([^\]]+)\](?::(\d+))?$/) ?? text.match(/^([^:]+)(?::(\d+))?$/);
+  if (!m) return null;
+  return { host: m[1], port: m[2] ? Number(m[2]) : defaultPort };
+}
+
+async function checked(resolve, host, port) {
+  if (port !== 80 && port !== 443) return null;
+  let addresses;
+  try {
+    addresses = await resolve(host);
+  } catch {
+    return undefined;
+  }
+  if (!addresses?.length || !addresses.every(allowedAddress)) return null;
+  return addresses[0];
+}
+
+export function startProxy(port, resolve = defaultResolve) {
+  const server = net.createServer((client) => {
+    client.on("error", () => {});
+    let buffer = Buffer.alloc(0);
+    const timer = setTimeout(() => client.destroy(), 15000);
+    const onData = async (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const end = buffer.indexOf("\r\n\r\n");
+      if (end < 0) {
+        if (buffer.length > 16384) client.destroy();
+        return;
+      }
+      client.off("data", onData);
+      client.pause();
+      clearTimeout(timer);
+      const head = buffer.subarray(0, end).toString("latin1");
+      const body = buffer.subarray(end + 4);
+      const [requestLine, ...headerLines] = head.split("\r\n");
+      const [method, target, version] = requestLine.split(" ");
+      let host, targetPort, forward = null;
+      if (method === "CONNECT") {
+        const hp = parseHostPort(target ?? "", 443);
+        if (!hp) return refuse(client, 400, "Bad Request");
+        ({ host, port: targetPort } = hp);
+      } else {
+        let url;
+        try {
+          url = new URL(target);
+        } catch {
+          return refuse(client, 400, "Bad Request");
+        }
+        if (url.protocol !== "http:") return refuse(client, 403);
+        host = url.hostname.replace(/^\[|\]$/g, "");
+        targetPort = url.port ? Number(url.port) : 80;
+        const headers = headerLines.filter((l) => !/^(proxy-connection|proxy-authorization|connection):/i.test(l));
+        forward = Buffer.concat([
+          Buffer.from(`${method} ${url.pathname}${url.search} ${version ?? "HTTP/1.1"}\r\n${headers.join("\r\n")}\r\nConnection: close\r\n\r\n`, "latin1"),
+          body,
+        ]);
+      }
+      const address = await checked(resolve, host, targetPort);
+      if (address === undefined) return refuse(client, 502, "Bad Gateway");
+      if (address === null) return refuse(client, 403);
+      const upstream = net.connect(targetPort, address);
+      upstream.on("error", () => refuse(client, 502, "Bad Gateway"));
+      client.on("close", () => upstream.destroy());
+      upstream.on("close", () => client.destroy());
+      upstream.on("connect", () => {
+        if (forward) upstream.write(forward);
+        else {
+          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          if (body.length) upstream.write(body);
+        }
+        client.pipe(upstream);
+        upstream.pipe(client);
+        client.resume();
+      });
+    };
+    client.on("data", onData);
+    client.on("close", () => clearTimeout(timer));
+  });
+  return new Promise((resolveStart, reject) => {
+    server.once("error", reject);
+    server.listen(port, "0.0.0.0", () => resolveStart(server));
+  });
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  const secrets = {
+    view: process.env.SWARMHUB_SECRET_VIEW ?? "",
+    control: process.env.SWARMHUB_SECRET_CONTROL ?? "",
+    tool: process.env.SWARMHUB_SECRET_TOOL ?? "",
+  };
+  if (Object.values(secrets).some((s) => s.length < 32)) {
+    console.error("door: SWARMHUB_SECRET_VIEW/CONTROL/TOOL must be set");
+    process.exit(1);
+  }
+  net.createServer((s) => gate(s, secrets)).listen(7000, "0.0.0.0");
+  await startProxy(3128);
+}
