@@ -1024,7 +1024,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "trigger_create",
-            "description": "Register a zero-token server trigger (github, health_probe, routine_escalation, or webhook) bound to a specialist bot and standing remediation scope.",
+            "description": "Register a zero-token server trigger (github, health_probe, routine_escalation, webhook, page_watch, or email) bound to a specialist bot and standing remediation scope. Use page_watch to react when a web page, JSON endpoint or RSS/Atom feed changes; whatever is there when the watch is created counts as already seen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1032,9 +1032,10 @@ fn tool_definitions() -> Value {
                     "owner_bot": { "type": "string", "description": "Owning specialist bot name or ID." },
                     "source_kind": {
                         "type": "string",
-                        "enum": ["github", "health_probe", "routine_escalation", "webhook"]
+                        "enum": ["github", "health_probe", "routine_escalation", "webhook", "page_watch", "email"]
                     },
-                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path})." },
+                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. email reads an IMAP mailbox read-only over TLS and wakes the owner once per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event." },
+                    "webhook_secret": { "type": "string", "description": "webhook only: the provider's signing secret (12+ characters). Omit to have SwarmHub generate one for senders that let you choose it." },
                     "remediation_scope": {
                         "type": "string",
                         "enum": ["investigate_only", "draft_pr_or_brief", "auto_remediate_with_review"]

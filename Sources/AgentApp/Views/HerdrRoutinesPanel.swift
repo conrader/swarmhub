@@ -247,9 +247,9 @@ struct HerdrRoutinesPanel: View {
             }
             switch source {
             case .slack:
-                Text("Subscribe to app mentions and forward signed Events API requests here.").foregroundStyle(.secondary)
+                Text("Subscribe to app mentions (and to channel messages or reactions for routines that use them), invite the app to the channel, and forward signed Events API requests here.").foregroundStyle(.secondary)
             case .github:
-                Text("Use the key as GitHub’s webhook secret. Send JSON with the original GitHub delivery headers.")
+                Text("Use the key as GitHub’s webhook secret. Send JSON with the original GitHub delivery headers. Issues, pull requests, reviews, comments, review threads, check suites and workflow runs are accepted.")
                     .foregroundStyle(.secondary)
             case nil:
                 Text("Send the key as a Bearer token and include a unique Idempotency-Key for each event.")

@@ -103,6 +103,13 @@ pub enum Schedule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timezone: Option<Tz>,
         weekdays: bool,
+        /// Only on these ISO weekdays (1 = Monday … 7 = Sunday). Empty: every day, or Monday
+        /// to Friday when `weekdays` is set.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        days: Vec<u8>,
+        /// Only on this day of the month (1–31). A month without that day runs on its last day.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        month_day: Option<u8>,
     },
 }
 
@@ -110,11 +117,21 @@ pub enum Schedule {
 #[serde(deny_unknown_fields)]
 pub struct WebhookFilter {
     field: String,
-    equals: String,
+    /// The field's text is exactly this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    equals: Option<String>,
+    /// The field's text contains this, ignoring case (a word or phrase in a message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contains: Option<String>,
 }
 
 impl WebhookFilter {
     fn valid(&self) -> bool {
+        let value_ok = |value: &str| {
+            !value.trim().is_empty()
+                && value.chars().count() <= 160
+                && !value.chars().any(char::is_control)
+        };
         self.field.len() <= 128
             && self.field.split('.').count() <= 8
             && self.field.split('.').all(|part| {
@@ -123,20 +140,38 @@ impl WebhookFilter {
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
             })
-            && !self.equals.trim().is_empty()
-            && self.equals.chars().count() <= 160
-            && !self.equals.chars().any(char::is_control)
+            && match (&self.equals, &self.contains) {
+                (Some(value), None) | (None, Some(value)) => value_ok(value),
+                _ => false,
+            }
     }
 
     fn matches(&self, event: Option<&Value>) -> bool {
-        event
+        let text = event
             .and_then(|root| {
                 self.field
                     .split('.')
                     .try_fold(root, |value, key| value.as_object()?.get(key))
             })
-            .and_then(Value::as_str)
-            .is_some_and(|value| value == self.equals)
+            .and_then(|value| match value {
+                Value::String(text) => Some(text.clone()),
+                // Numbers and true/false compare by their text (`pull_request.number` = `7`).
+                Value::Number(number) => Some(number.to_string()),
+                Value::Bool(flag) => Some(flag.to_string()),
+                _ => None,
+            });
+        let text = text.as_deref();
+        match (&self.equals, &self.contains) {
+            (Some(equals), None) => text.is_some_and(|value| value == equals),
+            (None, Some(needle)) => {
+                text.is_some_and(|value| value.to_lowercase().contains(&needle.to_lowercase()))
+            }
+            _ => false,
+        }
+    }
+
+    fn equals(&self, field: &str) -> Option<&str> {
+        (self.field == field).then_some(self.equals.as_deref()).flatten()
     }
 }
 
@@ -165,16 +200,42 @@ impl Schedule {
             return true;
         };
         filters.iter().any(|rule| {
-            rule.field == "team_id" && crate::slack_events::valid_slack_id(&rule.equals, b"T")
+            rule.equals("team_id")
+                .is_some_and(|team| crate::slack_events::valid_slack_id(team, b"T"))
         }) && filters.iter().any(|rule| {
-            rule.field == "channel" && crate::slack_events::valid_slack_id(&rule.equals, b"CG")
+            rule.equals("channel")
+                .is_some_and(|channel| crate::slack_events::valid_slack_id(channel, b"CG"))
+        }) && filters.iter().all(|rule| {
+            rule.field != "event"
+                || rule
+                    .equals
+                    .as_deref()
+                    .is_some_and(|kind| crate::slack_events::EVENT_KINDS.contains(&kind))
         })
+    }
+
+    /// A Slack routine without an `event` filter only runs for @mentions, as before other Slack
+    /// events reached routines.
+    pub fn slack_event_allowed(&self, event: Option<&Value>) -> bool {
+        let Self::Webhook {
+            source: Some(WebhookSource::Slack),
+            filters,
+            ..
+        } = self
+        else {
+            return true;
+        };
+        filters.iter().any(|rule| rule.field == "event")
+            || event
+                .and_then(|e| e.get("event"))
+                .and_then(Value::as_str)
+                == Some("app_mention")
     }
 
     pub fn valid(&self, at: i64) -> bool {
         match self {
             Self::Webhook { filters, .. } => {
-                filters.len() <= 4
+                filters.len() <= 6
                     && self.valid_slack_scope()
                     && filters.iter().enumerate().all(|(i, rule)| {
                         rule.valid()
@@ -182,6 +243,27 @@ impl Schedule {
                                 .iter()
                                 .any(|previous| previous.field == rule.field)
                     })
+            }
+            Self::Daily {
+                weekdays,
+                days,
+                month_day,
+                ..
+            } => {
+                let days_ok = days.len() <= 7
+                    && days.iter().all(|day| (1..=7).contains(day))
+                    && days
+                        .iter()
+                        .enumerate()
+                        .all(|(i, day)| !days[..i].contains(day));
+                let combined = [*weekdays, !days.is_empty(), month_day.is_some()]
+                    .iter()
+                    .filter(|set| **set)
+                    .count();
+                days_ok
+                    && combined <= 1
+                    && month_day.is_none_or(|day| (1..=31).contains(&day))
+                    && self.next(at).is_some()
             }
             _ => self.next(at).is_some(),
         }
@@ -203,7 +285,19 @@ impl Schedule {
                 minute,
                 timezone,
                 weekdays,
-            } => next_local(after, timezone.unwrap_or(user_zone), hour, minute, weekdays),
+                ref days,
+                month_day,
+            } => next_local_on(
+                after,
+                timezone.unwrap_or(user_zone),
+                hour,
+                minute,
+                &DayRule {
+                    weekdays,
+                    days,
+                    month_day,
+                },
+            ),
         }
     }
 
@@ -246,12 +340,59 @@ pub(crate) fn next_local(
     minute: u8,
     weekdays: bool,
 ) -> Option<i64> {
+    next_local_on(
+        after,
+        zone,
+        hour,
+        minute,
+        &DayRule {
+            weekdays,
+            days: &[],
+            month_day: None,
+        },
+    )
+}
+
+/// Which calendar days a daily schedule runs on.
+pub(crate) struct DayRule<'a> {
+    pub weekdays: bool,
+    /// ISO weekdays, 1 = Monday.
+    pub days: &'a [u8],
+    pub month_day: Option<u8>,
+}
+
+impl DayRule<'_> {
+    fn includes(&self, date: NaiveDate) -> bool {
+        if let Some(wanted) = self.month_day {
+            // The 31st in a 30-day month (or the 29th in February) runs on the last day.
+            let last = (28..=31)
+                .rev()
+                .find(|day| date.with_day(*day).is_some())
+                .unwrap_or(28);
+            return date.day() == u32::from(wanted).min(last);
+        }
+        if !self.days.is_empty() {
+            let day = u8::try_from(date.weekday().number_from_monday()).unwrap_or(0);
+            return self.days.contains(&day);
+        }
+        !self.weekdays || !matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
+    }
+}
+
+pub(crate) fn next_local_on(
+    after: i64,
+    zone: Tz,
+    hour: u8,
+    minute: u8,
+    rule: &DayRule<'_>,
+) -> Option<i64> {
     NaiveTime::from_hms_opt(hour.into(), minute.into(), 0)?;
     let mut date = DateTime::<Utc>::from_timestamp_millis(after)?
         .with_timezone(&zone)
         .date_naive();
-    for _ in 0..8 {
-        if (!weekdays || !matches!(date.weekday(), Weekday::Sat | Weekday::Sun))
+    // A monthly rule can be up to a month and a day away.
+    for _ in 0..33 {
+        if rule.includes(date)
             && let Some(at) = local_on_date(date, zone, hour, minute).filter(|at| *at > after)
         {
             return Some(at);
@@ -798,7 +939,9 @@ impl History {
         if routine.state != "active" {
             return Ok(HookRun::Inactive);
         }
-        if !filters.iter().all(|filter| filter.matches(event.as_ref())) {
+        if !filters.iter().all(|filter| filter.matches(event.as_ref()))
+            || !routine.schedule.slack_event_allowed(event.as_ref())
+        {
             return Ok(HookRun::Ignored);
         }
         if !review && pending(&tx, &routine)? {
@@ -814,7 +957,15 @@ impl History {
         if recent >= 10 {
             return Ok(HookRun::RateLimited);
         }
-        let event = event.map(|event| event.to_string());
+        // A Slack sender can be filtered on, but who said it is not stored or handed to the bot.
+        let event = event.map(|mut event| {
+            if routine.schedule.source() == Some("slack")
+                && let Some(object) = event.as_object_mut()
+            {
+                object.remove("user");
+            }
+            event.to_string()
+        });
         if *review {
             let waiting: i64 = tx.query_row(
                 "SELECT count(*) FROM webhook_reviews WHERE routine=?1 AND dismissed=0",
@@ -1254,6 +1405,8 @@ mod tests {
             minute,
             timezone: None,
             weekdays: false,
+            days: Vec::new(),
+            month_day: None,
         };
         db.query_row(
             "INSERT INTO routines(core,address,created_ms,agent,name,task,schedule,state,next_at)
@@ -1359,7 +1512,7 @@ mod tests {
         let (_scratch, history) = crate::bots::testing::journal(&["Infra", "Other"]);
         let old = crate::bots::testing::session(&history, "Infra", "t1");
         let bot = crate::bots::testing::id_of("Infra");
-        let schedule = Schedule::Daily { hour: 2, minute: 30, timezone: None, weekdays: false };
+        let schedule = Schedule::Daily { hour: 2, minute: 30, timezone: None, weekdays: false, days: Vec::new(), month_day: None };
         let id: i64 = {
             let db = history.db().unwrap();
             db.execute("UPDATE journal SET parent_bot_id=?1 WHERE launch_key=?2", params![bot, old]).unwrap();
@@ -1448,6 +1601,8 @@ mod tests {
             minute: 30,
             timezone: Some(chrono_tz::America::New_York),
             weekdays: false,
+            days: Vec::new(),
+            month_day: None,
         };
         assert_eq!(
             daily(2).next(ms("2026-03-08T06:00:00Z")),
@@ -1466,10 +1621,100 @@ mod tests {
             minute: 0,
             timezone: Some(chrono_tz::Europe::Warsaw),
             weekdays: true,
+            days: Vec::new(),
+            month_day: None,
         };
         assert_eq!(
             schedule.next(ms("2026-03-27T09:00:00Z")),
             Some(ms("2026-03-30T06:00:00Z"))
         );
+    }
+
+    #[test]
+    fn routine_schedules_on_chosen_weekdays_and_days_of_the_month() {
+        use chrono::TimeZone as _;
+        let zone = chrono_tz::Europe::Warsaw;
+        let at = |y, m, d, h| zone.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap().timestamp_millis();
+        // Monday and Thursday at 09:00, asked on Tuesday 2 Dec 2026.
+        let mon_thu = Schedule::Daily {
+            hour: 9, minute: 0, timezone: Some(zone), weekdays: false, days: vec![1, 4], month_day: None,
+        };
+        assert!(mon_thu.valid(at(2026, 12, 2, 10)));
+        assert_eq!(mon_thu.next(at(2026, 12, 1, 10)), Some(at(2026, 12, 3, 9)));
+        assert_eq!(mon_thu.next(at(2026, 12, 3, 9)), Some(at(2026, 12, 7, 9)));
+        // The 31st runs on the last day of shorter months.
+        let month_end = Schedule::Daily {
+            hour: 9, minute: 0, timezone: Some(zone), weekdays: false, days: Vec::new(), month_day: Some(31),
+        };
+        assert_eq!(month_end.next(at(2027, 2, 1, 0)), Some(at(2027, 2, 28, 9)));
+        assert_eq!(month_end.next(at(2027, 2, 28, 9)), Some(at(2027, 3, 31, 9)));
+        let first = Schedule::Daily {
+            hour: 7, minute: 30, timezone: Some(zone), weekdays: false, days: Vec::new(), month_day: Some(1),
+        };
+        assert_eq!(first.next(at(2026, 12, 2, 0)), Some(zone.with_ymd_and_hms(2027, 1, 1, 7, 30, 0).unwrap().timestamp_millis()));
+        // Invalid or conflicting rules are refused.
+        let bad = |days: Vec<u8>, month_day, weekdays| Schedule::Daily {
+            hour: 9, minute: 0, timezone: None, weekdays, days, month_day,
+        };
+        let now = at(2026, 12, 2, 10);
+        assert!(!bad(vec![0], None, false).valid(now));
+        assert!(!bad(vec![8], None, false).valid(now));
+        assert!(!bad(vec![1, 1], None, false).valid(now));
+        assert!(!bad(vec![1], None, true).valid(now));
+        assert!(!bad(Vec::new(), Some(0), false).valid(now));
+        assert!(!bad(Vec::new(), Some(32), false).valid(now));
+        assert!(!bad(vec![1], Some(5), false).valid(now));
+        // Saved schedules without the new fields read and write exactly as before.
+        let old: Schedule = serde_json::from_str(r#"{"kind":"daily","hour":9,"minute":0,"weekdays":true}"#).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"kind":"daily","hour":9,"minute":0,"weekdays":true}"#);
+    }
+
+    #[test]
+    fn routine_filters_contain_phrases_and_compare_numbers() {
+        let contains: WebhookFilter = serde_json::from_str(r#"{"field":"text","contains":"Deploy Failed"}"#).unwrap();
+        assert!(contains.valid());
+        assert!(contains.matches(Some(&serde_json::json!({"text":"the deploy failed again"}))));
+        assert!(!contains.matches(Some(&serde_json::json!({"text":"all good"}))));
+        let number: WebhookFilter = serde_json::from_str(r#"{"field":"pull_request.number","equals":"7"}"#).unwrap();
+        assert!(number.matches(Some(&serde_json::json!({"pull_request":{"number":7}}))));
+        let both: WebhookFilter = serde_json::from_str(r#"{"field":"a","equals":"x","contains":"y"}"#).unwrap();
+        assert!(!both.valid());
+        let neither: WebhookFilter = serde_json::from_str(r#"{"field":"a"}"#).unwrap();
+        assert!(!neither.valid());
+        // Saved equals filters read and write exactly as before.
+        let old: WebhookFilter = serde_json::from_str(r#"{"field":"team_id","equals":"T1"}"#).unwrap();
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"field":"team_id","equals":"T1"}"#);
+    }
+
+    #[test]
+    fn slack_routines_without_an_event_filter_only_hear_mentions() {
+        let rule = |field: &str, equals: &str| WebhookFilter {
+            field: field.into(),
+            equals: Some(equals.into()),
+            contains: None,
+        };
+        let mentions = Schedule::Webhook {
+            source: Some(WebhookSource::Slack),
+            filters: vec![rule("team_id", "T1"), rule("channel", "C1")],
+            review: false,
+        };
+        let message = serde_json::json!({"event":"message","team_id":"T1","channel":"C1","text":"hi"});
+        let mention = serde_json::json!({"event":"app_mention","team_id":"T1","channel":"C1","text":"hi"});
+        assert!(mentions.valid_slack_scope());
+        assert!(!mentions.slack_event_allowed(Some(&message)));
+        assert!(mentions.slack_event_allowed(Some(&mention)));
+        let reactions = Schedule::Webhook {
+            source: Some(WebhookSource::Slack),
+            filters: vec![rule("team_id", "T1"), rule("channel", "C1"), rule("event", "reaction")],
+            review: false,
+        };
+        assert!(reactions.valid_slack_scope());
+        assert!(reactions.slack_event_allowed(Some(&message)), "its own event filter decides");
+        let unknown = Schedule::Webhook {
+            source: Some(WebhookSource::Slack),
+            filters: vec![rule("team_id", "T1"), rule("channel", "C1"), rule("event", "typing")],
+            review: false,
+        };
+        assert!(!unknown.valid_slack_scope());
     }
 }

@@ -108,6 +108,8 @@ struct InfoPanel: View {
             VStack(alignment: .leading, spacing: 12) {
                 HerdrRoutinesPanel(bot: bot, server: server, inInspector: true)
                 Divider()
+                HerdrTriggersPanel(bot: bot, server: server, inInspector: true)
+                Divider()
                 InspectorSharedSkills(server: server)
             }
                 .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
