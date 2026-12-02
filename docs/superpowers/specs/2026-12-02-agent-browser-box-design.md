@@ -22,6 +22,9 @@ drives the browser in the box from outside.
   browser workspace. Taking over pauses the agent's browser tool until the person hands back.
 - A person can **move a Chrome profile into the box**: sign-ins (cookies) and saved passwords, plus bookmarks.
 - Works where the bridge runs: **macOS** (Apple's `container`, or Docker/OrbStack) and **Linux** (Docker or Podman).
+  *As built (plan 1):* Docker-compatible runtimes only (OrbStack, Docker Desktop, Docker Engine). Podman is refused until
+  its network isolation is verified like Docker's (its host bridge gets the internal network's gateway address), and
+  Apple's `container` is refused because it cannot attach a second network or publish a loopback-only port.
 - The existing desktop features keep working on the new screen: one controller at a time, view-only watchers, **Teach a
   task**.
 
