@@ -272,11 +272,7 @@ fn named(db: &Connection, sender: &Bot, to: &str) -> rusqlite::Result<Result<Bot
         [] => Err(format!(
             "No bot named \"{to}\" can be written to here, so nothing was sent. {roster}"
         )),
-        [one] if one.sleeping => Err(format!("\"{to}\" is sleeping. Wait until the person wakes it before sending a message.")),
-        [one] if one.takes_messages => Ok((*one).clone()),
-        [_] => Err(format!(
-            "\"{to}\" does not take messages from other bots, so nothing was sent. Tell the person if you need it: they can allow it in that bot's settings."
-        )),
+        [one] => Ok((*one).clone()),
         _ => Err(format!(
             "More than one bot here is named \"{to}\", so nothing was sent. Tell the person: they have to rename one."
         )),
@@ -487,6 +483,16 @@ pub(crate) fn send_with_options(
     } else {
         None
     };
+    // A replay of an already committed event sends nothing, even if the recipient has since paused.
+    if receiver.sleeping || !receiver.takes_messages {
+        let name = notes::line(&receiver.name);
+        let reason = if receiver.sleeping {
+            format!("\"{name}\" is sleeping. Wait until the person wakes it before sending a message.")
+        } else {
+            format!("\"{name}\" does not take messages from other bots, so nothing was sent. Tell the person if you need it: they can allow it in that bot's settings.")
+        };
+        return Ok(Err(SendRefusal::Other(reason)));
+    }
     let work = work_for(ctx, sender, task)?;
     let (from, name) = (notes::line(&sender.name), notes::line(&receiver.name));
     if work.state != "open" {
@@ -985,7 +991,8 @@ pub(crate) fn expire(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
 pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
     let result: Option<(Option<String>,i64)> = ctx.db.query_row(
         "SELECT j.state,o.give_up_ms FROM bot_outbox o LEFT JOIN journal j ON j.id=o.task
-         WHERE o.id=? AND o.state='typing' AND o.cause IN ('message','outcome','checkin')",
+         WHERE o.id=? AND o.cause IN ('message','outcome','checkin')
+           AND (o.state='typing' OR (o.state='failed' AND o.delivery_receipt='uncertain' AND j.state='sent'))",
         [id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((state, deadline)) = result else { return Ok(false); };
     match state.as_deref() {
@@ -1091,7 +1098,9 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     // Read it before expiring an attempt or running the check-in's answer timer.
     let settled = ctx.db.prepare_cached(
         "SELECT o.id FROM bot_outbox o JOIN journal j ON j.id=o.task
-         WHERE o.cause IN ('message','outcome','checkin') AND o.state='typing' AND j.state IN ('sent','not_sent')
+         WHERE o.cause IN ('message','outcome','checkin')
+           AND ((o.state='typing' AND j.state IN ('sent','not_sent'))
+             OR (o.state='failed' AND o.delivery_receipt='uncertain' AND j.state='sent'))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
     for id in settled { reconcile_delivery(ctx, id)?; }
@@ -1919,6 +1928,9 @@ mod tests {
             let message = row.message.unwrap();
             assert_eq!((message.id, message.from.name.as_str(), message.to.name.as_str()), (id, "A", "B"));
         }
+        db.execute("UPDATE bots SET sleeping=1 WHERE id='b-id'", []).unwrap();
+        assert_eq!(send("B", "status", &fyi), Ok(id));
+        db.execute("UPDATE bots SET sleeping=0 WHERE id='b-id'", []).unwrap();
         let no_key = TellOptions { informational: true, ..Default::default() };
         assert_ne!(send("B", "status", &no_key).unwrap(), send("B", "status", &no_key).unwrap());
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 0);
@@ -1964,14 +1976,37 @@ mod tests {
     fn historical_uncertain_receipt() {
         let (_dir, history) = testing::journal(&["A", "B"]);
         let db = crate::history::connection(history.file()).unwrap();
-        db.execute_batch("INSERT INTO bot_outbox(bot,cause,text,state,outcome,delivery_receipt,created_ms,give_up_ms) VALUES
-            ('b-id','message','ambiguous','typing','replied','uncertain',1,2),
-            ('b-id','message','confirmed','typed','replied','acknowledged',1,2)") .unwrap();
+        db.execute_batch("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+            VALUES('fixture','b','task','start_not_observed','delivery',1);
+            INSERT INTO bot_outbox(bot,cause,text,state,outcome,delivery_receipt,created_ms,give_up_ms,task)
+            VALUES('b-id','message','ambiguous','typing','replied','uncertain',1,2,last_insert_rowid()),
+                  ('b-id','message','confirmed','typed','replied','acknowledged',1,2,NULL),
+                  ('b-id','checkin','historical','typing','replied','uncertain',1,2,NULL)").unwrap();
         db.execute_batch(include_str!("../migrate-bot-fyi-events.sql")).unwrap();
         testing::at(&history, T0, &Settings::default(), give_up);
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='failed' AND outcome IS NULL
             AND delivery_receipt='uncertain' AND typed_ms IS NULL"), 1);
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='typed' AND outcome='replied'"), 1);
+    }
+
+    #[test]
+    fn sent_after_cutoff() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        let set = Settings::default();
+        let ask = sent(&history, T0, &set, "A", Kind::Ask, "B", "status").unwrap();
+        let db = crate::history::connection(history.file()).unwrap();
+        let task: i64 = db.query_row("INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+            VALUES('fixture','b','task','pending','delivery',?1) RETURNING id", [T0], |r| r.get(0)).unwrap();
+        db.execute("UPDATE bot_outbox SET task=?1,state='typing',delivery_receipt='uncertain',give_up_ms=?2
+            WHERE message=?3", params![task,T0+1,ask]).unwrap();
+        testing::at(&history, T0+1, &set, |ctx| { give_up(ctx)?; expire(ctx) });
+        assert_eq!(state(&history, ask), "expired");
+        db.execute("UPDATE journal SET state='sent' WHERE id=?1", [task]).unwrap();
+        for at in [T0+2,T0+3] { testing::at(&history, at, &set, give_up); }
+        assert_eq!(count(&history, "SELECT typed_ms FROM bot_outbox WHERE cause='message'
+            AND state='typed' AND delivery_receipt='acknowledged' AND detail IS NULL"), T0+2);
+        assert_eq!(state(&history, ask), "expired");
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE cause='outcome'"), 1);
     }
 
     #[test]

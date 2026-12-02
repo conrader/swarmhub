@@ -395,12 +395,13 @@ impl Transcript {
         let mut last = None;
         for line in self.lines() {
             let Ok(step) = serde_json::from_slice::<Value>(line) else { continue };
-            let Some(index) = step["step_index"].as_u64() else { continue };
-            if index > end { break; }
+            let index = step["step_index"].as_u64();
+            if index.is_some_and(|i| i > end) { break; }
             if step["type"] == "USER_INPUT" {
                 turn = SessionUsage::default();
                 complete_turn = true;
             }
+            let Some(index) = index else { continue };
             if step["type"] != "PLANNER_RESPONSE" || step["source"] != "MODEL"
                 || step["status"] != "DONE" || last.is_some_and(|n| index <= n) { continue; }
             let count = |field: &str| step[field].as_i64().filter(|n| *n >= 0);
@@ -419,6 +420,7 @@ impl Transcript {
                 usage.model = step["model"].as_str().map(str::to_owned);
             }
             last = Some(index);
+            if index == end { break; }
         }
         // Never label a bounded tail as a complete conversation or attribute it to a different Stop.
         if last != Some(end) { return (None, None); }
@@ -493,7 +495,7 @@ mod tests {
         };
         let transcript = [
             model(1, 10, Some(40), 2),
-            json!({"type":"USER_INPUT","step_index":2}).to_string(),
+            json!({"type":"USER_INPUT"}).to_string(),
             model(3, 5, Some(20), 1), model(3, 5, Some(20), 1),
             "{malformed".into(), json!({"type":"CHECKPOINT","input_tokens":400}).to_string(),
             json!({"type":"PLANNER_RESPONSE","step_index":4}).to_string(), model(5, 6, None, 2),

@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS bot_fyi_events (
 -- ambiguous deliveries in mixed turns. That stamp is not proof of receipt.
 UPDATE bot_outbox SET outcome=NULL
 WHERE state='typing' AND delivery_receipt='uncertain' AND outcome='replied'
-  AND cause IN ('message','outcome','checkin')
+  AND cause='message' AND typed_ms IS NULL
+  AND EXISTS (SELECT 1 FROM journal WHERE id=bot_outbox.task AND state='start_not_observed')
   AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id);
 PRAGMA user_version=98;
 COMMIT;
