@@ -1,7 +1,7 @@
 import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
-import { gate, allowedAddress, startProxy } from "../door.mjs";
+import { gate, allowedAddress, startProxy, parseDenyList } from "../door.mjs";
 
 const secrets = { view: "a".repeat(64), control: "b".repeat(64), tool: "c".repeat(64) };
 
@@ -127,5 +127,43 @@ test("absolute-URI HTTP to a private address gets 403", async () => {
   const proxy = await startProxy(0, async () => ["10.0.0.1"]);
   const reply = await request(proxy.address().port, "GET http://internal.example/ HTTP/1.1\r\nHost: internal.example\r\n\r\n");
   assert.match(reply, /^HTTP\/1\.1 403/);
+  proxy.close();
+});
+
+test("an address on the deny list is refused although it is public", () => {
+  const deny = parseDenyList("203.0.113.9, 2001:db8::5");
+  assert.equal(allowedAddress("93.184.216.34", deny), true);
+  assert.equal(allowedAddress("203.0.113.9", deny), false);
+  assert.equal(allowedAddress("::ffff:203.0.113.9", deny), false);
+  assert.equal(allowedAddress("2001:db8:0:0:0:0:0:5", deny), false);
+});
+
+test("the proxy refuses a host address from the deny list", async () => {
+  const proxy = await startProxy(0, async () => ["93.184.216.34"], { deny: parseDenyList("93.184.216.34") });
+  const reply = await request(proxy.address().port, "CONNECT example.com:443 HTTP/1.1\r\n\r\n");
+  assert.match(reply, /^HTTP\/1\.1 403/);
+  proxy.close();
+});
+
+test("a second request on the same client connection never reaches the first host", async () => {
+  const seen = [];
+  const origin = await listen((s) => {
+    s.on("data", (d) => seen.push(d.toString()));
+    s.on("error", () => {});
+    s.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+    setTimeout(() => s.end(), 50);
+  });
+  const originPort = origin.address().port;
+  const proxy = await startProxy(0, async () => ["127.0.0.1"], { allowed: () => true, ports: new Set([originPort]) });
+  const reply = await request(
+    proxy.address().port,
+    `GET http://first.example:${originPort}/a HTTP/1.1\r\nHost: first.example\r\n\r\n` +
+      `GET http://other.example:${originPort}/secret HTTP/1.1\r\nHost: other.example\r\n\r\n`,
+  );
+  assert.match(reply, /^HTTP\/1\.1 200/);
+  const all = seen.join("");
+  assert.match(all, /GET \/a /);
+  assert.doesNotMatch(all, /other\.example|\/secret/);
+  origin.close();
   proxy.close();
 });

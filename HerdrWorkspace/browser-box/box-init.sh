@@ -35,6 +35,9 @@ CHROME_FLAGS=(
   --no-first-run
   --no-default-browser-check
   --proxy-server=http://door:3128
+  # Chrome skips the proxy for loopback by default; a page could then reach the
+  # tool/VNC/DevTools ports. Send loopback through the door too (it answers 403).
+  --proxy-bypass-list='<-loopback>'
   --window-size=1280,800
   --start-maximized
   --disable-dev-shm-usage
@@ -46,16 +49,28 @@ CHROME_FLAGS=(
 google-chrome-stable "${CHROME_FLAGS[@]}" about:blank &
 pids+=($!)
 
+# Listen only on the box's address on the internal network, never on loopback, so
+# nothing running in Chrome can connect to the VNC and tool ports directly.
+BOX_IP="$(hostname -i | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)"
+[ -n "$BOX_IP" ] || { echo "box-init: no IPv4 address" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+DOOR_IP=""
+for _ in $(seq 1 60); do
+  DOOR_IP="$(getent ahostsv4 door | awk 'NR==1{print $1}')"
+  [ -n "$DOOR_IP" ] && break
+  sleep 0.5
+done
+[ -n "$DOOR_IP" ] || { echo "box-init: cannot resolve door" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+
 vnc() { # port, extra flags...
   local port="$1"; shift
-  x11vnc -display :1 -auth "$XAUTHORITY" -rfbport "$port" -noipv6 -forever -shared \
+  x11vnc -display :1 -auth "$XAUTHORITY" -rfbport "$port" -listen "$BOX_IP" -noipv6 -forever -shared \
     -nopw -novncconnect -noremote -nocmds -nolookup -nosel "$@" &
   pids+=($!)
 }
 vnc 5900 -input "" -viewonly
 vnc 5901 -input KMB
 
-socat TCP-LISTEN:5902,fork,reuseaddr \
+socat TCP-LISTEN:5902,bind="$BOX_IP",range="$DOOR_IP"/32,fork,reuseaddr \
   EXEC:"/usr/local/bin/playwright-mcp --cdp-endpoint http\://127.0.0.1\:9222" &  # socat needs ':' escaped
 pids+=($!)
 

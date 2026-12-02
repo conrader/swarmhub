@@ -96,8 +96,29 @@ function expandV6(ip) {
   return [...h, ...fill, ...t].map((x) => parseInt(x || "0", 16));
 }
 
-export function allowedAddress(ip) {
+// Canonical text of an address (IPv4-mapped IPv6 becomes plain IPv4) for deny-list matching.
+function canon(ip) {
+  const bare = String(ip).trim().split("%")[0];
+  const kind = net.isIP(bare);
+  if (kind === 4) return bare;
+  if (kind !== 6) return null;
+  const w = expandV6(bare);
+  if (w.slice(0, 5).every((x) => x === 0) && w[5] === 0xffff) return `${w[6] >> 8}.${w[6] & 255}.${w[7] >> 8}.${w[7] & 255}`;
+  return w.map((x) => x.toString(16)).join(":");
+}
+
+export function parseDenyList(text) {
+  return new Set(String(text ?? "").split(",").map((x) => canon(x)).filter(Boolean));
+}
+
+// deny: Set from parseDenyList (host addresses the box must not reach), optional.
+export function allowedAddress(ip, deny = null) {
   if (typeof ip !== "string") return false;
+  if (deny && deny.size && deny.has(canon(ip))) return false;
+  return allowedFixed(ip);
+}
+
+function allowedFixed(ip) {
   const kind = net.isIP(ip.split("%")[0]);
   if (kind === 4) {
     const [a, b, c] = ip.split(".").map(Number);
@@ -137,19 +158,24 @@ function parseHostPort(text, defaultPort) {
   return { host: m[1], port: m[2] ? Number(m[2]) : defaultPort };
 }
 
-async function checked(resolve, host, port) {
-  if (port !== 80 && port !== 443) return null;
+async function checked(resolve, host, port, options) {
+  if (!options.ports.has(port)) return null;
   let addresses;
   try {
     addresses = await resolve(host);
   } catch {
     return undefined;
   }
-  if (!addresses?.length || !addresses.every(allowedAddress)) return null;
+  if (!addresses?.length || !addresses.every((a) => options.allowed(a))) return null;
   return addresses[0];
 }
 
-export function startProxy(port, resolve = defaultResolve) {
+export function startProxy(port, resolve = defaultResolve, opts = {}) {
+  const deny = opts.deny ?? parseDenyList(process.env.SWARMHUB_DENY_ADDRESSES);
+  const options = {
+    ports: opts.ports ?? new Set([80, 443]),
+    allowed: opts.allowed ?? ((a) => allowedAddress(a, deny)),
+  };
   const server = net.createServer((client) => {
     client.on("error", () => {});
     let buffer = Buffer.alloc(0);
@@ -168,7 +194,7 @@ export function startProxy(port, resolve = defaultResolve) {
       const body = buffer.subarray(end + 4);
       const [requestLine, ...headerLines] = head.split("\r\n");
       const [method, target, version] = requestLine.split(" ");
-      let host, targetPort, forward = null;
+      let host, targetPort, forward = null, bodyLeft = 0;
       if (method === "CONNECT") {
         const hp = parseHostPort(target ?? "", 443);
         if (!hp) return refuse(client, 400, "Bad Request");
@@ -183,13 +209,20 @@ export function startProxy(port, resolve = defaultResolve) {
         if (url.protocol !== "http:") return refuse(client, 403);
         host = url.hostname.replace(/^\[|\]$/g, "");
         targetPort = url.port ? Number(url.port) : 80;
+        // One request per client connection: forward exactly Content-Length body bytes,
+        // never anything the client sends after that (no kept-alive request to another host).
+        if (headerLines.some((l) => /^transfer-encoding:/i.test(l))) return refuse(client, 501, "Not Implemented");
+        const lengths = headerLines.filter((l) => /^content-length:/i.test(l)).map((l) => l.split(":")[1].trim());
+        if (lengths.some((v) => !/^\d+$/.test(v) || v !== lengths[0])) return refuse(client, 400, "Bad Request");
+        bodyLeft = lengths.length ? Number(lengths[0]) : 0;
         const headers = headerLines.filter((l) => !/^(proxy-connection|proxy-authorization|connection):/i.test(l));
         forward = Buffer.concat([
           Buffer.from(`${method} ${url.pathname}${url.search} ${version ?? "HTTP/1.1"}\r\n${headers.join("\r\n")}\r\nConnection: close\r\n\r\n`, "latin1"),
-          body,
+          body.subarray(0, bodyLeft),
         ]);
+        bodyLeft -= Math.min(bodyLeft, body.length);
       }
-      const address = await checked(resolve, host, targetPort);
+      const address = await checked(resolve, host, targetPort, options);
       if (address === undefined) return refuse(client, 502, "Bad Gateway");
       if (address === null) return refuse(client, 403);
       const upstream = net.connect(targetPort, address);
@@ -202,7 +235,13 @@ export function startProxy(port, resolve = defaultResolve) {
           client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
           if (body.length) upstream.write(body);
         }
-        client.pipe(upstream);
+        if (forward) {
+          client.on("data", (chunk) => {
+            if (bodyLeft <= 0) return;
+            upstream.write(chunk.subarray(0, bodyLeft));
+            bodyLeft -= Math.min(bodyLeft, chunk.length);
+          });
+        } else client.pipe(upstream);
         upstream.pipe(client);
         client.resume();
       });
