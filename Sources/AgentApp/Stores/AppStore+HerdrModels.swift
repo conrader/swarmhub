@@ -42,10 +42,10 @@ struct AutonomyReceipt {
     }
 
     enum Operation {
-        case apply, retry, restore
+        case apply, retry, resume, restore
         func includes(_ outcome: Outcome) -> Bool {
             switch (self, outcome) {
-            case (.apply, .unattempted), (.retry, .failed), (.restore, .changed), (.restore, .restoreFailed): true
+            case (.apply, .unattempted), (.resume, .unattempted), (.retry, .failed), (.restore, .changed), (.restore, .restoreFailed): true
             default: false
             }
         }
@@ -199,7 +199,7 @@ extension AppStore {
                 }
             } catch {
                 receipt.rows[index].outcome = operation == .restore ? .restoreFailed(error.localizedDescription) : .failed(error.localizedDescription)
-                if operation == .apply { break }
+                if operation == .apply || operation == .resume { break }
             }
         }
         return receipt

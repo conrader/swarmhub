@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -226,4 +227,18 @@ private let members: [GroupRouting.Member] = [.init(id: UUID(), name: "DMT"), .i
     #expect(store.send(text: "@Writr again", to: group, sourceMessageID: original.id))
     try await waitUntil { !store.anyTurnRunning }
     #expect(backends[bots[0].id]?.sent.all.count == 3 && backends[bots[1].id]?.sent.all.count == 2)
+}
+
+@Test @MainActor func confirmedGroupSendPreservesLiteralMentionText() async throws {
+    let (store, bots, backends, group) = groupStore(["Writer", "Reader"])
+    let fixture = ServerFixture { _ in (503, [:]) }
+    let text = "Mark it @MainActor"
+    try await withMountedBlock(GroupChatView(group: group, initialDraft: text)
+        .environmentObject(store).frame(width: 580, height: 440), fixture: fixture) { host in
+        let visible = try await mountedText(host)
+        #expect(visible.contains("Send to everyone") && group.messages.isEmpty)
+        try clickMountedButton("Send to everyone", in: host)
+        try await waitUntil { bots.allSatisfy { backends[$0.id]?.sent.all.count == 1 } && !store.anyTurnRunning }
+        #expect(group.messages.first?.content == text)
+    }
 }

@@ -84,12 +84,16 @@ import Testing
         #expect(receipt.rows[3].outcome == .unattempted)
         receipt = await store.updateAutonomy(receipt, operation: .retry) { id, _ in updated.append(id) }
         #expect(updated == [first.id, next.id, rejected.id] && writes.all.count == 4)
+        #expect(receipt.rows[3].outcome == .unattempted)
+        receipt = await store.updateAutonomy(receipt, operation: .resume) { id, _ in updated.append(id) }
+        #expect(updated == [first.id, next.id, rejected.id, fourth.id] && writes.all.count == 5)
+        #expect(receipt.rows.allSatisfy { $0.outcome == .changed })
         levels.append((next.id.uuidString.lowercased(), "careful"))
         receipt = await store.updateAutonomy(receipt, operation: .restore) { _, _ in }
         #expect(receipt.rows[0].outcome == .restored && receipt.rows[2].outcome == .restored)
-        #expect(writes.all.count == 6 && levels.all.last?.1 == "inherit")
+        #expect(writes.all.count == 8 && levels.all.last?.1 == "inherit")
         if case .restoreFailed = receipt.rows[1].outcome {} else { Issue.record("A subsequent manual change must survive Undo") }
-        #expect(receipt.rows[3].outcome == .unattempted)
+        #expect(receipt.rows[3].outcome == .restored)
     }
 
     @Test func stagedMainRoleKeepsPermissionLocked() async throws {

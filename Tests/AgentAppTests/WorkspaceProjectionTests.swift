@@ -148,6 +148,10 @@ import Testing
             try clickMountedButton("Retry", in: host)
             try await waitUntil { archive.loaded[id] == [row] }
             #expect(try await mountedText(host).contains(row.text))
+            var revised = row
+            revised.text = "Updated archive line"
+            _ = try archive.merge([revised], sourceID: "source", for: id)
+            #expect(try await mountedText(host).contains(revised.text))
         }
     }
 }

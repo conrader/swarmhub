@@ -47,7 +47,7 @@ struct GrokHistoryFile: Codable, Sendable { var sourceID: String; var messages: 
     /// The sidebar's newest-line cache; not published, so reading it while a view draws changes nothing.
     private var newestCache: [UUID: ArchivedMessage?] = [:]
 
-    private(set) var revisions: [UUID: Int] = [:]
+    @Published private(set) var revisions: [UUID: Int] = [:]
 
     init(directory: URL) { self.directory = directory }
 

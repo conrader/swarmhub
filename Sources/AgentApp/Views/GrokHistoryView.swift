@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// Read-only "Grok history" archive shown above the live chat. Collapsed by default; the archive file
@@ -13,6 +14,7 @@ struct GrokHistoryView: View {
     let page: GrokHistoryPage?
     let showPage: ((GrokHistoryPage) -> Void)?
     @State private var expanded: Bool
+    @State private var archiveRevision = 0
     @State private var retry = 0
     @State private var loadError: String?
     @State private var finishedLoad: UUID?
@@ -63,7 +65,8 @@ struct GrokHistoryView: View {
         .padding(12).background(AppColor.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(AppColor.separator, lineWidth: 0.5))
         .padding(.horizontal, 24).padding(.bottom, 12)
-        .task(id: "\(archiveID)-\(expanded)-\(count)-\(retry)-\(store.grokHistory.revisions[archiveID] ?? 0)") {
+        .onReceive(store.grokHistory.$revisions.map { $0[archiveID] ?? 0 }.removeDuplicates()) { archiveRevision = $0 }
+        .task(id: "\(archiveID)-\(expanded)-\(count)-\(retry)-\(archiveRevision)") {
             loadError = nil
             finishedLoad = nil
             guard expanded, page == nil else { return }

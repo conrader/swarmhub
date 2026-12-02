@@ -136,6 +136,9 @@ struct HerdrHelperModelSection: View {
                     if receipt.rows.contains(where: { AutonomyReceipt.Operation.retry.includes($0.outcome) }) {
                         Button("Retry failed bots") { Task { await updateAutonomy(receipt, .retry) } }.disabled(saving)
                     }
+                    if receipt.rows.contains(where: { $0.outcome == .unattempted }) {
+                        Button("Continue unattempted bots") { Task { await updateAutonomy(receipt, .resume) } }.disabled(saving)
+                    }
                     if receipt.rows.contains(where: { AutonomyReceipt.Operation.restore.includes($0.outcome) }) {
                         Button("Undo changed bots") { Task { await updateAutonomy(receipt, .restore) } }.disabled(saving)
                     }
