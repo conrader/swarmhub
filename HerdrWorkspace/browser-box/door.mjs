@@ -107,14 +107,50 @@ function canon(ip) {
   return w.map((x) => x.toString(16)).join(":");
 }
 
-export function parseDenyList(text) {
-  return new Set(String(text ?? "").split(",").map((x) => canon(x)).filter(Boolean));
+// The address as bytes (4 for IPv4, 16 for IPv6), after canon; null when it is not an address.
+function bytesOf(ip) {
+  const text = canon(ip);
+  if (text === null) return null;
+  if (net.isIP(text) === 4) return text.split(".").map(Number);
+  const w = expandV6(text);
+  if (w.length !== 8 || w.some(Number.isNaN)) return null;
+  return w.flatMap((x) => [x >> 8, x & 255]);
 }
 
-// deny: Set from parseDenyList (host addresses the box must not reach), optional.
+// Entries "address" or "address/bits" (the host's own addresses and IPv6 prefixes), comma separated.
+// A malformed entry is dropped.
+export function parseDenyList(text) {
+  const entries = [];
+  for (const item of String(text ?? "").split(",")) {
+    const [address, bits, extra] = item.trim().split("/");
+    if (extra !== undefined || !address) continue;
+    const bytes = bytesOf(address);
+    if (!bytes) continue;
+    const most = bytes.length * 8;
+    const length = bits === undefined ? most : /^\d{1,3}$/.test(bits) ? Number(bits) : NaN;
+    if (!(length >= 0 && length <= most)) continue;
+    entries.push({ bytes, bits: length });
+  }
+  return entries;
+}
+
+function inEntry(bytes, entry) {
+  if (bytes.length !== entry.bytes.length) return false;
+  const whole = entry.bits >> 3;
+  for (let i = 0; i < whole; i++) if (bytes[i] !== entry.bytes[i]) return false;
+  const rest = entry.bits & 7;
+  if (rest === 0) return true;
+  const mask = (0xff << (8 - rest)) & 0xff;
+  return (bytes[whole] & mask) === (entry.bytes[whole] & mask);
+}
+
+// deny: the list from parseDenyList (host addresses and prefixes the box must not reach), optional.
 export function allowedAddress(ip, deny = null) {
   if (typeof ip !== "string") return false;
-  if (deny && deny.size && deny.has(canon(ip))) return false;
+  if (deny && deny.length) {
+    const bytes = bytesOf(ip);
+    if (bytes && deny.some((entry) => inEntry(bytes, entry))) return false;
+  }
   return allowedFixed(ip);
 }
 

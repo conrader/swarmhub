@@ -149,6 +149,33 @@ test("an address on the deny list is refused although it is public", () => {
   assert.equal(allowedAddress("2001:db8:0:0:0:0:0:5", deny), false);
 });
 
+test("deny entries may be CIDR prefixes, IPv6 and IPv4", () => {
+  const deny = parseDenyList("2001:db8:1:2::/64,198.51.100.0/24,2001:db8:ffff::7");
+  // Any address in the host's /64, however it is written.
+  assert.equal(allowedAddress("2001:db8:1:2::1", deny), false);
+  assert.equal(allowedAddress("2001:db8:1:2:abcd:ef01:2345:6789", deny), false);
+  assert.equal(allowedAddress("2001:DB8:1:2:0:0:0:99", deny), false);
+  assert.equal(allowedAddress("2001:db8:1:3::1", deny), true);
+  assert.equal(allowedAddress("198.51.100.200", deny), false);
+  assert.equal(allowedAddress("::ffff:198.51.100.7", deny), false);
+  assert.equal(allowedAddress("198.51.101.1", deny), true);
+  // A plain address is still an exact entry.
+  assert.equal(allowedAddress("2001:db8:ffff::7", deny), false);
+  assert.equal(allowedAddress("2001:db8:ffff::8", deny), true);
+  // Odd prefix lengths match on bits, not whole words.
+  const odd = parseDenyList("2001:db8:8000::/33");
+  assert.equal(allowedAddress("2001:db8:8000::1", odd), false);
+  assert.equal(allowedAddress("2001:db8:ffff::1", odd), false);
+  assert.equal(allowedAddress("2001:db8:7fff::1", odd), true);
+});
+
+test("malformed deny entries are ignored, not fatal", () => {
+  const deny = parseDenyList("nonsense,2001:db8::/129,10.0.0.1/33,/64,203.0.113.9/x,,203.0.113.1");
+  assert.equal(allowedAddress("203.0.113.9", deny), true);
+  assert.equal(allowedAddress("203.0.113.1", deny), false);
+  assert.equal(allowedAddress("93.184.216.34", parseDenyList(undefined)), true);
+});
+
 test("the proxy refuses a host address from the deny list", async () => {
   const proxy = await startProxy(0, async () => ["93.184.216.34"], { deny: parseDenyList("93.184.216.34") });
   const reply = await request(proxy.address().port, "CONNECT example.com:443 HTTP/1.1\r\n\r\n");

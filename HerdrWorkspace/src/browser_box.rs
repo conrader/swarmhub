@@ -314,6 +314,25 @@ pub(crate) fn host_addresses() -> Vec<String> {
     found
 }
 
+/// What the door must never connect to: this computer's own addresses, plus the /64 of each global
+/// IPv6 address (the host answers on others in its prefix, and they change with privacy addresses).
+/// Link-local and unique-local addresses are already inside the door's fixed private ranges.
+pub(crate) fn deny_list(addresses: &[String]) -> Vec<String> {
+    let mut deny = addresses.to_vec();
+    for address in addresses {
+        if let Ok(IpAddr::V6(v6)) = address.parse::<IpAddr>()
+            && v6.segments()[0] & 0xe000 == 0x2000
+        {
+            let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+            let entry = format!("{}/64", Ipv6Addr::from(prefix));
+            if !deny.contains(&entry) {
+                deny.push(entry);
+            }
+        }
+    }
+    deny
+}
+
 /// Opens the door's port and passes its gate: `SWARMHUB <secret>\n`, answered `OK\n`.
 async fn knock(port: u16, secret: &str) -> Result<TcpStream, String> {
     let attempt = async {
@@ -494,7 +513,7 @@ impl Boxes {
         let _ = runtime.exec(runtime.remove(bot, false)?[0].clone()).await;
         self.until_removed(runtime, bot).await?;
         let secrets = Secrets::generate()?;
-        let door = runtime.run_door(bot, &self.image, &host_addresses())?;
+        let door = runtime.run_door(bot, &self.image, &deny_list(&host_addresses()))?;
         runtime.exec_with_env(door, Runtime::door_env(&secrets)).await.map_err(could_not_start)?;
         runtime.exec(runtime.connect_door(bot)?).await.map_err(could_not_start)?;
         runtime.exec(runtime.run_box(bot, &self.image)?).await.map_err(could_not_start)?;
@@ -1342,6 +1361,26 @@ mod lifecycle_tests {
         save(&f.data(), &Settings { enabled: false, runtime: Some(Kind::Docker), rootful_ok: false }).unwrap();
         f.boxes.stop(&f.data(), "bea", true).await;
         position(&f.log(), "volume rm swarmhub-browser-bea");
+    }
+
+    #[test]
+    fn the_deny_list_adds_the_64_of_each_global_ipv6_address() {
+        let found = ["192.168.1.5", "2001:db8:1:2:abcd:ef01:2345:6789", "fe80::1", "fd00::5", "2a01:4f8::9", "2001:db8:1:2::77"]
+            .map(String::from);
+        assert_eq!(
+            deny_list(&found),
+            [
+                "192.168.1.5",
+                "2001:db8:1:2:abcd:ef01:2345:6789",
+                "fe80::1",
+                "fd00::5",
+                "2a01:4f8::9",
+                "2001:db8:1:2::77",
+                "2001:db8:1:2::/64",
+                "2a01:4f8::/64",
+            ]
+            .map(String::from)
+        );
     }
 
     #[test]
