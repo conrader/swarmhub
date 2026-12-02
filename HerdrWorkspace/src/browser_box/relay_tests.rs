@@ -301,7 +301,7 @@ async fn an_unknown_launch_is_refused() {
 #[tokio::test]
 async fn a_box_that_cannot_start_answers_the_call_with_why() {
     let lookup: Lookup = Arc::new(|_| Ok("relay-broken".to_string()));
-    let r = rig_with(lookup, "[ \"$1\" = image ] && exit 0\necho 'Cannot connect to the Docker daemon' >&2\nexit 1").await;
+    let r = rig_with(lookup, "[ \"$1\" = image ] && exit 0\n[ \"$1\" = info ] && { echo rootless; exit 0; }\necho 'Cannot connect to the Docker daemon' >&2\nexit 1").await;
     let mut c = r.open().await;
     assert_eq!(c.line().await.as_deref(), Some("{\"ok\":true}"));
     let why = "The browser box could not start: Cannot connect to the Docker daemon";

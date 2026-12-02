@@ -341,7 +341,13 @@ impl Boxes {
     async fn runtime(&self) -> Option<Runtime> {
         let mut cached = self.runtime.lock().await;
         if cached.is_none() {
-            *cached = runtime::find(&self.folders()).await;
+            let found = runtime::find(&self.folders()).await;
+            // A runtime whose probe got no answer is looked at again next time.
+            if found.as_ref().is_some_and(|r| r.known) {
+                *cached = found;
+            } else {
+                return found;
+            }
         }
         cached.clone()
     }
@@ -404,6 +410,12 @@ impl Boxes {
                     eprintln!("SwarmHub could not record the browser box runtime: {error}");
                 }
             }
+        }
+        if !runtime.known {
+            return Err(format!(
+                "Could not check whether {} runs as root (it did not answer); try again in a moment.",
+                setup::name(runtime.kind)
+            ));
         }
         if !runtime.rootless && !set.rootful_ok {
             return Err(format!(
@@ -903,7 +915,7 @@ mod lifecycle_tests {
 
     #[tokio::test]
     async fn a_failing_cli_is_reported_not_hung() {
-        let f = fake(true, "[ \"$1\" = image ] && exit 0\necho 'Cannot connect to the Docker daemon' >&2\nexit 1").await;
+        let f = fake(true, "[ \"$1\" = image ] && exit 0\n[ \"$1\" = info ] && { echo rootless; exit 0; }\necho 'Cannot connect to the Docker daemon' >&2\nexit 1").await;
         // The first run of a freshly written script can take seconds on a busy Mac (the system
         // checks new executables); find the runtime first so the 2 s below time only the start.
         assert!(f.boxes.runtime().await.is_some());
@@ -1049,6 +1061,27 @@ mod lifecycle_tests {
         let why = fake.boxes.ensure(&data, "ab").await.err().unwrap();
         assert!(why.contains("runs as root now; run `swarmhub-herdr service browser enable --allow-rootful` to allow it."), "{why}");
         assert!(fake.log().iter().all(|l| !l.starts_with("run ")));
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_probe_is_not_remembered_and_not_called_root() {
+        let fake = fake(false, "case \"$*\" in *SecurityOptions*) if [ -f \"$(dirname \"$0\")/FLAG\" ]; then echo rootless; else exit 1; fi ;; esac").await;
+        let data = fake.data();
+        save(&data, &Settings { enabled: true, runtime: Some(Kind::Docker), rootful_ok: false }).unwrap();
+        let why = fake.boxes.ensure(&data, "ab").await.err().unwrap();
+        assert_eq!(why, "Could not check whether docker runs as root (it did not answer); try again in a moment.");
+        // The daemon answers now: the same Boxes starts a box without a restart.
+        fs::write(fake.dir.path().join("bin/FLAG"), "").unwrap();
+        assert!(fake.boxes.ensure(&data, "ab").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_rootless_runtime_starts_without_rootful_consent() {
+        let fake = fake(false, "case \"$*\" in *SecurityOptions*) echo rootless ;; esac").await;
+        let data = fake.data();
+        save(&data, &Settings { enabled: true, runtime: Some(Kind::Docker), rootful_ok: false }).unwrap();
+        assert!(fake.boxes.ensure(&data, "ab").await.is_ok());
+        assert!(fake.log().iter().any(|l| l.starts_with("run ")));
     }
 
     #[tokio::test]
