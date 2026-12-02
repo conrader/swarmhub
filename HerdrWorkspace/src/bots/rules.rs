@@ -203,7 +203,7 @@ pub(crate) struct Post<'a> {
 pub(crate) fn post(ctx: &Ctx<'_>, post: Post<'_>) -> rusqlite::Result<i64> {
     ctx.db.query_row(
         "INSERT INTO bot_outbox (bot,text,cause,message,work,checkin,promise,quiet,created_ms,give_up_ms,delivery_receipt,goal,mission)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CASE WHEN ?3 IN ('message','outcome') THEN 'unsent' END,?11,?12) RETURNING id",
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CASE WHEN ?3 IN ('message','outcome','checkin') THEN 'unsent' END,?11,?12) RETURNING id",
         params![
             post.bot,
             post.text,
@@ -929,7 +929,7 @@ pub(crate) fn expire(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
 pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
     let result: Option<(Option<String>,i64)> = ctx.db.query_row(
         "SELECT j.state,o.give_up_ms FROM bot_outbox o LEFT JOIN journal j ON j.id=o.task
-         WHERE o.id=? AND o.state='typing' AND o.cause IN ('message','outcome')",
+         WHERE o.id=? AND o.state='typing' AND o.cause IN ('message','outcome','checkin')",
         [id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((state, deadline)) = result else { return Ok(false); };
     match state.as_deref() {
@@ -954,7 +954,7 @@ pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<boo
 /// The text of an outbox row went into the agent: an ask's or a hand-off's time starts now.
 pub(crate) fn typed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
     ctx.db.execute(
-        "UPDATE bot_outbox SET state='typed',typed_ms=coalesce(typed_ms,?2),delivery_receipt=CASE WHEN cause IN ('message','outcome') THEN 'acknowledged' END WHERE id=?1",
+        "UPDATE bot_outbox SET state='typed',typed_ms=coalesce(typed_ms,?2),detail=NULL,delivery_receipt=CASE WHEN cause IN ('message','outcome','checkin') THEN 'acknowledged' END WHERE id=?1",
         params![outbox, ctx.now],
     )?;
     ctx.db.execute(
@@ -978,7 +978,7 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
     let row: Option<(String, String, Option<i64>, String)> = ctx
         .db
         .query_row(
-            "UPDATE bot_outbox SET state='failed',detail=?2,delivery_receipt=CASE WHEN cause IN ('message','outcome') THEN CASE WHEN give_up_ms<=?3 THEN 'expired' ELSE 'unsent' END END WHERE id=?1 AND state IN ('pending','typing')
+            "UPDATE bot_outbox SET state='failed',detail=?2,delivery_receipt=CASE WHEN cause IN ('message','outcome','checkin') THEN CASE WHEN give_up_ms<=?3 THEN 'expired' ELSE 'unsent' END END WHERE id=?1 AND state IN ('pending','typing')
                AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)
              RETURNING bot,cause,message,text",
             params![outbox, why, ctx.now],
@@ -1031,10 +1031,17 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
 
 /// Gives up what has waited too long to be typed.
 pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+    // The journal can settle after the transport returns or the workspace restarts.
+    // Read it before expiring an attempt or running the check-in's answer timer.
+    let settled = ctx.db.prepare_cached(
+        "SELECT o.id FROM bot_outbox o JOIN journal j ON j.id=o.task
+         WHERE o.cause='checkin' AND o.state='typing' AND j.state IN ('sent','not_sent')",
+    )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+    for id in settled { reconcile_delivery(ctx, id)?; }
     // Outcomes have no recipient acknowledgement command. Close an uncertain
     // attempt at its deadline without replaying it or claiming it was delivered.
     let uncertain = ctx.db.execute("UPDATE bot_outbox SET state='failed',detail='The delivery deadline passed without confirmation.'
-        WHERE cause='outcome' AND state='typing' AND delivery_receipt='uncertain' AND give_up_ms<=?1
+        WHERE cause IN ('outcome','checkin') AND state='typing' AND delivery_receipt='uncertain' AND give_up_ms<=?1
           AND NOT EXISTS(SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)", [ctx.now])?;
     let late: Vec<i64> = ctx
         .db
@@ -1389,6 +1396,12 @@ pub(crate) fn on_reply(
         )?;
     }
     for typed in &typed {
+        if typed.checkin.is_some() {
+            db.execute("UPDATE bot_outbox SET state='typed', delivery_receipt='acknowledged',
+                typed_ms=coalesce(typed_ms,?2), outcome='replied', detail=NULL WHERE id=?1",
+                params![typed.outbox, ctx.now])?;
+            continue;
+        }
         db.execute(
             "UPDATE bot_outbox SET outcome=coalesce(outcome,'replied') WHERE id=?1",
             [typed.outbox],

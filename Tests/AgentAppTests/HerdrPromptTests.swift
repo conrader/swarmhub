@@ -191,7 +191,7 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         #expect(first.calls.all == ["send:First", "send:Second"])
     }
 
-    private func queueServerMessage(response: @escaping @Sendable (Int) -> (Int, Any)) async throws
+    private func queueServerMessage(withFollower: Bool = false, response: @escaping @Sendable (Int) -> (Int, Any)) async throws
         -> (AppStore, Bot, ScriptedTurnBackend, PromptBridge) {
         let backend = ScriptedTurnBackend(steerless: true)
         let (store, bot) = steerStore(backend)
@@ -203,6 +203,7 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         bridge.move()
         try #require(store.send(text: "First"))
         try await backend.calls.wait { $0 == ["send:First"] }
+        if withFollower { try #require(store.send(text: "Second")) }
         await backend.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9)))
         try await waitUntil { store.isIdle(bot) && store.hasWaitingTurn(in: bot) }
         return (store, bot, backend, bridge)
@@ -228,6 +229,25 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         let savedBot = try #require(reopened.bots.first)
         #expect(savedBot.messages.first { $0.id == row.id }?.metadata[SteerKey.steer] == "uncertain")
         #expect(!reopened.hasWaitingTurn(in: savedBot) && !reopened.anyTurnRunning)
+        #expect(bridge.steered.all == ["First"] && backend.calls.all == ["send:First"])
+    }
+
+    @Test func lostServerSteerAckReturnsFollowerAcrossReopen() async throws {
+        let (store, bot, backend, bridge) = try await queueServerMessage(withFollower: true) { _ in
+            (0, URLError(.networkConnectionLost))
+        }
+        let first = try #require(bot.messages.first { $0.content == "First" })
+        let second = try #require(bot.messages.first { $0.content == "Second" })
+        #expect(store.turns.nextMessages.first { $0.bubble === second }?.predecessor == .message(first.id))
+        try await waitUntil(timeout: .seconds(15)) { first.metadata[SteerKey.steer] == "uncertain" }
+        let reopened = AppStore(storeURL: store.fileURL, autoStart: false, backendFactory: { _ in backend },
+                                keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        reopened.resumeRestoredNextMessages()
+        let saved = try #require(reopened.bots.first)
+        #expect(saved.messages.first { $0.id == first.id }?.metadata[SteerKey.steer] == "uncertain")
+        #expect(saved.messages.first { $0.id == second.id }?.metadata[SteerKey.steer] == "failed")
+        #expect(saved.messages.filter { $0.content == TurnWaitCopy.predecessorNotConfirmed }.count == 1)
+        #expect(!reopened.anyTurnRunning && !reopened.hasWaitingTurn(in: saved))
         #expect(bridge.steered.all == ["First"] && backend.calls.all == ["send:First"])
     }
 

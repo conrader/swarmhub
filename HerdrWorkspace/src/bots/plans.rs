@@ -517,13 +517,13 @@ pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
 /// try ends the same way it leaves a line for the person (always for a one-off, and for a recurring one the
 /// first time in a row) and a flag for the main bot, which can look at the agent's terminal.
 pub(crate) fn unanswered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
-    let late: Vec<(i64, String, i64, String, Option<String>, String, bool)> = ctx
+    let late: Vec<(i64, String, i64, String, Option<String>, String, bool, bool)> = ctx
         .db
         .prepare_cached(
-            "SELECT o.id,o.bot,o.checkin,o.state,o.detail,o.text,o.quiet FROM bot_outbox o
+            "SELECT o.id,o.bot,o.checkin,o.state,o.detail,o.text,o.quiet,o.delivery_receipt IS 'uncertain' FROM bot_outbox o
              WHERE o.cause='checkin' AND o.outcome IS NULL
                AND (o.state IN ('failed','dropped')
-                    OR (o.state IN ('typed','typing') AND coalesce(o.typed_ms,o.created_ms)<=?1))
+                    OR (o.state='typed' AND coalesce(o.typed_ms,o.created_ms)<=?1))
              ORDER BY o.id",
         )?
         .query_map([ctx.now - seconds(ctx.set.checkin_answer_seconds)], |row| {
@@ -535,12 +535,13 @@ pub(crate) fn unanswered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
                 row.get(4)?,
                 row.get(5)?,
                 row.get(6)?,
+                row.get(7)?,
             ))
         })?
         .collect::<Result<_, _>>()?;
-    for (outbox, bot, id, state, detail, text, quiet) in &late {
-        let typed = matches!(state.as_str(), "typed" | "typing");
-        let outcome = if typed { "no_answer" } else { "not_delivered" };
+    for (outbox, bot, id, state, detail, text, quiet, uncertain) in &late {
+        let typed = state == "typed";
+        let outcome = if *uncertain { "unconfirmed" } else if typed { "no_answer" } else { "not_delivered" };
         ctx.db.execute(
             "UPDATE bot_outbox SET outcome=?2 WHERE id=?1",
             params![outbox, outcome],
@@ -563,7 +564,7 @@ pub(crate) fn unanswered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             params![id, fired.unwrap_or(0)],
             |row| row.get(0),
         )?;
-        if tries < 2 && super::one(ctx.db, bot)?.is_some_and(|bot| bot.takes_initiative) {
+        if !uncertain && tries < 2 && super::one(ctx.db, bot)?.is_some_and(|bot| bot.takes_initiative) {
             post(
                 ctx,
                 Post {
@@ -594,11 +595,14 @@ pub(crate) fn unanswered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             ),
         )?;
         let recurring = serde_json::from_str::<Schedule>(&schedule).is_ok_and(|s| s.recurring());
-        if recurring && matches!(before.as_deref(), Some("no_answer" | "not_delivered")) {
+        if recurring && matches!(before.as_deref(), Some("no_answer" | "not_delivered" | "unconfirmed")) {
             continue;
         }
         let at = notes::clock(fired.unwrap_or(ctx.now), ctx.zone);
-        let line = if typed {
+        let line = if *uncertain {
+            format!("Delivery of the check-in \"{}\" to {name} at {at} was unconfirmed. It may have arrived.",
+                one_line(&what, 160))
+        } else if typed {
             format!(
                 "The check-in \"{}\" fired at {at}, but {name}'s agent gave no answer within {}{again}.",
                 one_line(&what, 160),
@@ -1651,6 +1655,42 @@ mod tests {
         history.db().unwrap().execute("UPDATE bots SET takes_initiative=1 WHERE id=?", [&owner]).unwrap();
         assert_eq!(testing::at(&history, later + 60 * MINUTE, &set, fire_due), 1);
         assert_eq!(testing::at(&history, later + 60 * MINUTE, &set, fire_due), 0);
+    }
+
+    #[test]
+    fn uncertain_checkin_reconciles_without_replaying_the_occurrence() {
+        // Include failure and interrupted-restart rows saved by older workspaces.
+        for previous in ["typing", "failed", "typed"] {
+            let (_scratch, history) = testing::journal(&["Jarvis"]);
+            let set = utc();
+            let key = testing::session(&history, "Jarvis", "t7");
+            let due = crate::history::now();
+            let plan = planned(&history, due - MINUTE, &set, "Jarvis", When::In { seconds: 60 }, "Check backup").unwrap();
+            assert_eq!(testing::at(&history, due, &set, fire_due), 1);
+            let db = crate::history::connection(history.file()).unwrap();
+            let task: i64 = db.query_row(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 SELECT core_id,address,created_ms,agent,'task','unconfirmed','Check backup',?2
+                 FROM journal WHERE launch_key=?1 RETURNING id", params![key, due], |row| row.get(0)).unwrap();
+            let cutoff = due + 60 * MINUTE;
+            db.execute("UPDATE bot_outbox SET task=?1,state=?2,give_up_ms=?3,delivery_receipt=NULL",
+                params![task, previous, cutoff]).unwrap();
+            super::super::desk::recover_outbox(&history);
+            for at in [due + 30 * MINUTE, cutoff, cutoff + MINUTE] {
+                testing::at(&history, at, &set, |ctx| { rules::give_up(ctx)?; unanswered(ctx) });
+                assert_eq!(db.query_row("SELECT count(*) FROM bot_outbox", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            }
+            assert_eq!(checkins(&db, None, true).unwrap()[0].last_outcome.as_deref(), Some("unconfirmed"));
+            // A late reply settles the very same task even after the delivery deadline.
+            crate::history::publish_reply(history.file(), &key, "Agent", "Backup verified", None).unwrap();
+            let reply = db.query_row("SELECT max(id) FROM journal WHERE reply_for=?1", [&key], |r| r.get(0)).unwrap();
+            let bot = testing::bot(&history, "Jarvis");
+            testing::at(&history, cutoff + 2 * MINUTE, &set, |ctx| rules::on_reply(ctx, &bot, &key, reply, "Backup verified"));
+            let receipt: String = db.query_row("SELECT delivery_receipt FROM bot_outbox WHERE checkin=? AND task=?",
+                params![plan.id, task], |r| r.get(0)).unwrap();
+            assert_eq!(receipt, "acknowledged");
+            assert!(outbox(&history).is_empty());
+        }
     }
 
     #[test]

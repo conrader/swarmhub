@@ -28,6 +28,7 @@ impl Worker {
 
     fn on(scratch: &Path, machine: &str, id: &str, attempt: i64, rules: Vec<crate::fleet_policy::Rule>) -> Self {
         use std::os::unix::fs::DirBuilderExt;
+        crate::fleet_policy::tests::private_root(scratch);
         let root = scratch.join("worker");
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let inputs = Inputs::new(&root, machine, rules);

@@ -233,8 +233,8 @@ extension AppStore {
         endWait(user, in: bot)
         TurnWaitCopy.clearDestination(of: user)
         user.metadata[SteerKey.steer] = outcome
-        // The message after it no longer waits for a reply of its own to this one: it joins the same work next.
-        if let follower = turns.nextMessages.firstIndex(where: { $0.conversation === bot }),
+        // Only a confirmed steer lets the next message join the same server work.
+        if outcome == "server", let follower = turns.nextMessages.firstIndex(where: { $0.conversation === bot }),
            turns.nextMessages[follower].predecessor == .message(user.id) {
             turns.nextMessages[follower].predecessor = .independent
             recordNextMessage(turns.nextMessages[follower], .waiting)
