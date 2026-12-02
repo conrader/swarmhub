@@ -28,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
     sync::Semaphore,
     time::timeout,
@@ -40,7 +40,7 @@ const TICKET_AGE: Duration = Duration::from_secs(20);
 const LIMIT: usize = 64 * 1024;
 static TICKETS: Mutex<Vec<Grant>> = Mutex::new(Vec::new());
 static VIEWERS: Semaphore = Semaphore::const_new(12);
-static CONTROLLERS: LazyLock<Mutex<HashSet<PathBuf>>> =
+static CONTROLLERS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[derive(Deserialize)]
@@ -50,16 +50,46 @@ struct Request {
     control: bool,
 }
 
+/// A screen a person can watch: a per-launch desktop socket or a bot's browser box.
+pub(crate) enum Screen {
+    Launch(PathBuf),
+    Box { bot: String },
+}
+
+impl Screen {
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Screen::Launch(path) => format!("launch:{}", path.display()),
+            Screen::Box { bot } => format!("box:{bot}"),
+        }
+    }
+}
+
+/// What a ticket was issued for.
+pub(crate) enum Target {
+    Agent {
+        core: String,
+        id: String,
+        created: u64,
+    },
+    Box {
+        bot: String,
+    },
+}
+
 struct Grant {
     ticket: String,
     until: Instant,
-    core: String,
-    id: String,
-    created: u64,
+    screen: Target,
     control: bool,
 }
 
-struct Control(PathBuf);
+/// True while a person holds control of the screen with this key.
+pub(crate) fn controlled(key: &str) -> bool {
+    CONTROLLERS.lock().is_ok_and(|held| held.contains(key))
+}
+
+struct Control(String);
 impl Drop for Control {
     fn drop(&mut self) {
         if let Ok(mut held) = CONTROLLERS.lock() {
@@ -159,6 +189,18 @@ async fn ticket(
     Json(request): Json<Request>,
 ) -> Result<impl IntoResponse, ApiError> {
     resolve(&w, &request.core, &id, created, request.control).await?;
+    let path = issue(
+        Target::Agent {
+            core: request.core,
+            id,
+            created,
+        },
+        request.control,
+    )?;
+    Ok(Json(json!({"path":path})))
+}
+
+pub(crate) fn issue(target: Target, control: bool) -> Result<String, ApiError> {
     let mut random = [0u8; 32];
     SystemRandom::new()
         .fill(&mut random)
@@ -173,12 +215,10 @@ async fn ticket(
     active.push(Grant {
         ticket: ticket.clone(),
         until: now + TICKET_AGE,
-        core: request.core,
-        id,
-        created,
-        control: request.control,
+        screen: target,
+        control,
     });
-    Ok(Json(json!({"path":format!("/desktop/session/{ticket}")})))
+    Ok(format!("/desktop/session/{ticket}"))
 }
 
 fn consume_ticket(value: &str) -> Option<Grant> {
@@ -206,9 +246,13 @@ async fn upgrade(
     let Ok(viewer) = VIEWERS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
+    let Target::Agent { core, id, created } = &grant.screen else {
+        // Browser boxes are wired in with the box connector.
+        return StatusCode::CONFLICT.into_response();
+    };
     let Ok(Ok(path)) = timeout(
         Duration::from_secs(5),
-        resolve(&w, &grant.core, &grant.id, grant.created, grant.control),
+        resolve(&w, core, id, *created, grant.control),
     )
     .await
     else {
@@ -218,10 +262,11 @@ async fn upgrade(
         let Ok(mut held) = CONTROLLERS.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        if !held.insert(path.clone()) {
+        let key = Screen::Launch(path.clone()).key();
+        if !held.insert(key.clone()) {
             return StatusCode::CONFLICT.into_response();
         }
-        Some(Control(path.clone()))
+        Some(Control(key))
     } else {
         None
     };
@@ -237,8 +282,11 @@ async fn upgrade(
         })
 }
 
-async fn transport(socket: WebSocket, stream: UnixStream) {
-    let (mut from_vnc, mut to_vnc) = stream.into_split();
+async fn transport<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    socket: WebSocket,
+    stream: S,
+) {
+    let (mut from_vnc, mut to_vnc) = tokio::io::split(stream);
     let (mut to_browser, mut from_browser) = socket.split();
     let export = async {
         let mut data = vec![0; LIMIT];
@@ -264,4 +312,69 @@ async fn transport(socket: WebSocket, stream: UnixStream) {
         Ok::<(), io::Error>(())
     };
     tokio::select! { _ = export => {}, _ = import => {} }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+    use tokio_tungstenite::tungstenite::Message as Wire;
+
+    #[tokio::test]
+    async fn transport_relays_a_tcp_stream() {
+        let (mine, theirs) = duplex(4096);
+        let theirs = std::sync::Arc::new(Mutex::new(Some(theirs)));
+        let app: Router = Router::new().route(
+            "/",
+            get(move |ws: WebSocketUpgrade| {
+                let stream = theirs.lock().unwrap().take().unwrap();
+                async move { ws.on_upgrade(move |socket| transport(socket, stream)) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut client, _) = tokio_tungstenite::client_async("ws://localhost/", tcp)
+            .await
+            .unwrap();
+        let (mut vnc_read, mut vnc_write) = tokio::io::split(mine);
+
+        vnc_write.write_all(b"RFB 003.008\n").await.unwrap();
+        let Some(Ok(Wire::Binary(data))) = client.next().await else {
+            panic!("expected a binary message");
+        };
+        assert_eq!(&data[..], b"RFB 003.008\n");
+
+        client
+            .send(Wire::Binary(b"hello".to_vec().into()))
+            .await
+            .unwrap();
+        let mut got = [0u8; 5];
+        vnc_read.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+    }
+
+    #[test]
+    fn controller_keys_are_per_screen() {
+        let ana = Screen::Box { bot: "ana".into() }.key();
+        assert_eq!(ana, "box:ana");
+        assert_eq!(Screen::Launch(PathBuf::from("/a/b")).key(), "launch:/a/b");
+        CONTROLLERS.lock().unwrap().insert(ana.clone());
+        let held = Control(ana);
+        assert!(controlled("box:ana"));
+        assert!(!controlled("box:bo"));
+        drop(held);
+        assert!(!controlled("box:ana"));
+    }
+
+    #[test]
+    fn a_box_ticket_is_consumed_once() {
+        let path = issue(Target::Box { bot: "ana".into() }, true).unwrap();
+        let ticket = path.strip_prefix("/desktop/session/").unwrap();
+        let grant = consume_ticket(ticket).unwrap();
+        assert!(grant.control);
+        assert!(matches!(grant.screen, Target::Box { ref bot } if bot == "ana"));
+        assert!(consume_ticket(ticket).is_none());
+    }
 }
