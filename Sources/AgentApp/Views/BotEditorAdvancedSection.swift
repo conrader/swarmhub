@@ -24,21 +24,24 @@ struct BotEditorAdvancedSection: View {
                                   symbol: "star.fill", colour: AppColor.clay, isOn: $fields.canManage)
                 }.disabled(bot.isReadOnlyArchive || bot.isDemo)
                 Divider()
-                GroupHeading(title: "Saved immediately", detail: "These permissions and project changes stay in effect when you close this window.")
+                GroupHeading(title: "Permissions", detail: "Changes take effect when you save.")
                 VStack(alignment: .leading, spacing: 14) {
-                    if store.createsHerdrBots(bot) {
-                        // Saved at once, like the agent's other switches.
+                    if fields.canManage, store.createsHerdrBots(bot) {
                         SettingSwitch(title: "Ask me before creating bots", detail: "Off: \(bot.name) may create a bot it is sure you want, and shows it to you to keep or remove.", symbol: "hand.raised.fill", colour: AppColor.sky,
-                                      isOn: Binding(get: { store.herdrAsksFirst(bot) }, set: { if store.createsHerdrBots(bot) { store.setHerdrAsksFirst($0, for: bot) } }))
+                                      isOn: $fields.permissions.asksFirst)
                     }
                 }.disabled(bot.isReadOnlyArchive || bot.isDemo)
-                HerdrMessagingSection(bot: bot)
-                // Saved at once, like the agent's other switches; on for every Herdr bot until it is turned off here.
+                HerdrMessagingSection(bot: bot, fields: $fields)
                 SettingSwitch(title: "Can use helpers",
                               detail: "\(bot.name) may hand parts of its work to helpers. They show under it in the sidebar while they run. What helpers run on is set in \(SettingsLayout.path(.servers, HerdrSettingsSection.Part.helpers.rawValue)).",
-                              symbol: "person.2.fill", colour: AppColor.sage, isOn: Binding(get: { store.startsHerdrHelpers(bot) }, set: { store.setStartsHerdrHelpers($0, for: bot) }))
-                // Saved at once too: which projects on other servers this bot may use.
-                HerdrBotProjectsSection(bot: bot)
+                              symbol: "person.2.fill", colour: AppColor.sage, isOn: $fields.permissions.helpers)
+                HerdrBotProjectsSection(bot: bot, staged: $fields.permissions.projects)
+            } else if bot == nil, fields.backend == .herdr {
+                let server = store.herdrServers[0]
+                let main = store.herdrMainBot(on: server)
+                SettingSwitch(title: "Main bot", detail: Self.mainBotCaption(bot: fields.name.isEmpty ? "This bot" : fields.name,
+                                  isMain: fields.canManage, main: main?.name, server: server.name),
+                              symbol: "star.fill", colour: AppColor.clay, isOn: $fields.canManage)
             }
         }.onAppear { hadDescription = !fields.details.isEmpty }
     }

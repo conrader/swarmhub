@@ -347,9 +347,10 @@ struct HerdrBotProjectsSection: View {
     var preset: HerdrProjectsModel? = nil
     /// Details shows nothing while the server has no project; the bot's settings say where to add one.
     var quietWhenEmpty = false
+    var staged: Binding<[HerdrBotProject]>?
 
     var body: some View {
-        HerdrBotProjectsBody(model: preset ?? store.herdrProjectsModel(for: store.herdrServer(for: bot)), bot: bot, quietWhenEmpty: quietWhenEmpty)
+        HerdrBotProjectsBody(model: preset ?? store.herdrProjectsModel(for: store.herdrServer(for: bot)), bot: bot, quietWhenEmpty: quietWhenEmpty, staged: staged)
     }
 }
 
@@ -358,11 +359,12 @@ private struct HerdrBotProjectsBody: View {
     @ObservedObject var model: HerdrProjectsModel
     @ObservedObject var bot: Bot
     let quietWhenEmpty: Bool
+    let staged: Binding<[HerdrBotProject]>?
     @State private var note = ""
     @State private var editing = false
 
     var body: some View {
-        let chosen = store.herdrProjects(for: bot), server = store.herdrServer(for: bot)
+        let chosen = staged?.wrappedValue ?? store.herdrProjects(for: bot), server = store.herdrServer(for: bot)
         VStack(alignment: .leading, spacing: 0) {
             if model.projects.isEmpty && chosen.isEmpty {
                 if !quietWhenEmpty {
@@ -400,7 +402,7 @@ private struct HerdrBotProjectsBody: View {
                     }
                 }
             } else {
-                SettingBlock(title: HerdrProjectsCopy.botTitle, detail: HerdrProjectsCopy.consequence(bot.name) + " Changes take effect immediately.") {
+                SettingBlock(title: HerdrProjectsCopy.botTitle, detail: HerdrProjectsCopy.consequence(bot.name) + (staged == nil ? " Changes take effect immediately." : " Save to apply project changes.")) {
                     choices(chosen)
                 }
             }
@@ -408,7 +410,7 @@ private struct HerdrBotProjectsBody: View {
         // Only the real app reads on its own; a preview or test store shows what it was given.
         .task(id: server) {
             guard !quietWhenEmpty, store.launchWorkEnabled else { return }
-            await store.refreshProjectAssignments(on: server, using: model)
+            if staged != nil { await model.load() } else { await store.refreshProjectAssignments(on: server, using: model) }
         }
     }
 
@@ -428,8 +430,9 @@ private struct HerdrBotProjectsBody: View {
     }
 
     private func set(_ project: HerdrProject, _ on: Bool) {
-        var list = store.herdrProjects(for: bot).filter { $0.id != project.id }
+        var list = (staged?.wrappedValue ?? store.herdrProjects(for: bot)).filter { $0.id != project.id }
         if on { list.append(HerdrBotProject(project)) }
+        if let staged { staged.wrappedValue = list; return }
         store.setHerdrProjects(list, for: bot)
         Task { note = await store.applyHerdrProjects(for: bot) }
     }

@@ -46,8 +46,11 @@ struct ContentView: View {
         }
     }
 
-    private func workspace(detailsVisible: Bool) -> some View {
-        NavigationSplitView(columnVisibility: Binding(get: { store.sidebarHidden ? .detailOnly : .all }, set: { store.sidebarHidden = $0 == .detailOnly })) {
+    private func workspace(detailsVisible: Bool, compact: Bool) -> some View {
+        let sidebarHidden = compact ? store.compactPane != .sidebar : store.sidebarHidden
+        // App commands and pane buttons own the preference. A split view can report
+        // a temporary collapse while resizing, even after the window has widened.
+        return NavigationSplitView(columnVisibility: .constant(sidebarHidden ? .detailOnly : .all)) {
             SidebarView(selection: $store.selectedBot, belowWorkflowBar: sampleBot != nil).navigationSplitViewColumnWidth(min: SidebarMetrics.width.min, ideal: SidebarMetrics.width.ideal, max: SidebarMetrics.width.max)
                 .background(SidebarWidthClamp())
                 .disabled(store.storeRestoreOffer != nil)
@@ -83,7 +86,7 @@ struct ContentView: View {
                 } else {
                     SetupEmptyState()
                         .overlay(alignment: .topLeading) {
-                            if store.sidebarHidden {
+                            if sidebarHidden {
                                 HStack {
                                     ShowSidebarItem()
                                     Spacer()
@@ -118,11 +121,17 @@ struct ContentView: View {
             }
             GeometryReader { geometry in
                 let visible = store.showsInfo(at: geometry.size.width)
-                workspace(detailsVisible: visible)
+                let compact = ChromeMetrics.usesCompactPanes(at: geometry.size.width)
+                workspace(detailsVisible: visible, compact: compact)
+                    .environment(\.compactWorkspace, compact)
+                    .onChange(of: compact) { store.compactPane = nil }
+                    .onReceive(NotificationCenter.default.publisher(for: .toggleSidebar)) { _ in
+                        if windowActivity == .key { AppCommand.toggleSidebar.performWorkspaceAction(in: store, windowWidth: geometry.size.width) }
+                    }
                     .environment(\.visibleWorkspaceDetails, visible)
                     .environment(\.compactWorkspaceHeight, geometry.size.height < 580)
                     .onReceive(NotificationCenter.default.publisher(for: .toggleInfo)) { _ in
-                        if windowActivity == .key { store.showInfo = !visible }
+                        if windowActivity == .key { AppCommand.toggleInfo.performWorkspaceAction(in: store, windowWidth: geometry.size.width) }
                     }
             }
         }
@@ -151,7 +160,6 @@ struct ContentView: View {
             if let owner = store.bots.first(where: { $0.id == request.bot }) { MissionSheet(bot: owner, draft: request.draft) }
         }
         .sheet(item: $store.editingBot) { BotEditorView(bot: $0) }
-        .onReceive(NotificationCenter.default.publisher(for: .toggleSidebar)) { _ in store.sidebarHidden.toggle() }
         .onReceive(NotificationCenter.default.publisher(for: .newBot)) { _ in store.showingNewBot = true }
         .onReceive(NotificationCenter.default.publisher(for: .commandPalette)) { _ in store.showingCommandPalette = true }
         .sheet(isPresented: $store.showingCommandPalette, onDismiss: {

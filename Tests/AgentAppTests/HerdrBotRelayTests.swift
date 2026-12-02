@@ -146,10 +146,10 @@ func removingAServerLeavesOneBotWithTheStarAndCreationActions(rehomedFirst: Bool
 
     var fields = BotEditorFields(bot: boppy, store: store)
     #expect(!fields.canManage)
-    fields.apply(to: boppy, store: store, avatarTouched: false)
+    try fields.apply(to: boppy, store: store, avatarTouched: false)
     #expect(!boppy.canManageBots && store.herdrMainBot(on: local) === jarvis)
     fields.canManage = true
-    fields.apply(to: boppy, store: store, avatarTouched: false)
+    try fields.apply(to: boppy, store: store, avatarTouched: false)
     #expect(store.herdrMainBotLabel(jarvis) == nil && store.herdrMainBotLabel(boppy) == "Main bot of This Mac")
     #expect(try store.herdrBackend(for: boppy).creationNote == AppStore.herdrCreationNoteAsking)
     #expect(store.herdrModel(for: boppy) == "own-model")
@@ -196,7 +196,7 @@ func vacatingASavedMainRoleLeavesItsServerWithoutAMain(deleteOwner: Bool) throws
     } else {
         var fields = BotEditorFields(bot: owner, store: store)
         fields.canManage = false
-        fields.apply(to: owner, store: store, avatarTouched: false)
+        try fields.apply(to: owner, store: store, avatarTouched: false)
     }
     let stale = try #require(store.bots.first { $0.id == boppy.id })
     #expect(store.herdrMainBot(on: local) == nil && store.herdrMainBotLabel(stale) == nil)

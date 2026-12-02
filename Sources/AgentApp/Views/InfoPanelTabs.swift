@@ -26,7 +26,7 @@ extension AppStore {
     func visibleInfoTab(for bot: Bot) -> AgentInfoTab { infoTabs(for: bot).contains(infoTab) ? infoTab : .overview }
 
     /// Opens the panel on `tab`.
-    func openInfoTab(_ tab: AgentInfoTab) { inspectorTerminal = nil; infoTab = tab; showInfo = true }
+    func openInfoTab(_ tab: AgentInfoTab, at width: CGFloat? = nil) { inspectorTerminal = nil; infoTab = tab; revealDetails(at: width) }
 }
 
 struct InfoTabBar: View {
@@ -35,12 +35,22 @@ struct InfoTabBar: View {
     let select: (AgentInfoTab) -> Void
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 3) {
+                primaryTabs
+                MoreInfoSections(tabs: Array(tabs.dropFirst(3)), selection: selection, select: select)
+            }.fixedSize()
+            MoreInfoSections(tabs: tabs, selection: selection, select: select)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6)
+    }
+
+    private var primaryTabs: some View {
         HStack(spacing: 2) {
             ForEach(tabs.prefix(3), id: \.self) { tab in
                 let selected = selection == tab
                 Button { select(tab) } label: {
                     Text(tab.rawValue).font(.system(size: 12, weight: selected ? .semibold : .medium))
-                        .lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 5)
+                        .lineLimit(1).padding(.horizontal, 5).padding(.vertical, 5)
                         .foregroundStyle(selected ? Color.primary : AppColor.secondaryText)
                         .background {
                             if selected {
@@ -55,7 +65,7 @@ struct InfoTabBar: View {
         }
         .padding(2).background(AppColor.selection, in: RoundedRectangle(cornerRadius: 6))
         .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(AppColor.separator) }
-        .padding(.horizontal, 11).padding(.vertical, 6)
+
     }
 }
 
@@ -75,7 +85,8 @@ struct MoreInfoSections: View {
             }
             .controlSize(.small).fixedSize()
             .help("Model, team, skills and media")
-            .accessibilityLabel("More Details sections")
+            .accessibilityLabel(tabs.contains(.overview) ? "Details section" : "More Details sections")
+            .accessibilityAddTraits(tabs.contains(selection) ? .isSelected : [])
             .accessibilityValue(tabs.contains(selection) ? selection.rawValue : "")
             .popover(isPresented: $open, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 2) {

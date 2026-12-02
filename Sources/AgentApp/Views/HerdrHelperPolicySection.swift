@@ -17,6 +17,8 @@ struct HerdrHelperPolicySection: View {
     let named: Bool
     @State private var phase: Phase; @State private var draft: HerdrHelperPolicyDraft; @State private var saved: HerdrHelperPolicyDraft
     @State private var templates: [HerdrClient.Template]; @State private var models: [String: [HerdrClient.Template.Model]]
+    @State private var modelErrors: [String: String] = [:]
+    @State private var loadingModels: Set<String> = []
     @State private var problem: String; @State private var note = ""; @State private var saving = false
 
     /// `preset` (renders and tests) shows a read without making one.
@@ -59,8 +61,16 @@ struct HerdrHelperPolicySection: View {
                     let offered = models[tier.template] ?? []
                     let extra = !tier.model.isEmpty && !offered.contains(where: { $0.id == tier.model }) ? [NamedChoice(id: tier.model, name: tier.model)] : []
                     let choices = offered.map { NamedChoice(id: $0.id, name: $0.label ?? $0.id) } + extra
-                    if choices.isEmpty { Text("Checking its models…").font(.callout).foregroundStyle(.secondary) }
-                    else {
+                    if loadingModels.contains(tier.template) {
+                        ProgressView("Checking its models…").controlSize(.small)
+                    } else if let why = modelErrors[tier.template] {
+                        modelRecovery("Couldn’t load models. " + why, for: tier.template)
+                    } else if models[tier.template] == nil {
+                        modelRecovery("Models haven’t been loaded.", for: tier.template)
+                    } else if offered.isEmpty {
+                        modelRecovery("No models listed for this program.", for: tier.template)
+                    }
+                    if !choices.isEmpty {
                         Text(tier.model.isEmpty ? "Choose a model" : "Model").font(.subheadline.weight(.medium)).foregroundStyle(.secondary).padding(.top, 4)
                         TileGallery(items: choices, minimum: 150, isSelected: { $0.id == tier.model }, name: { "Model for \(difficulty) tasks: \($0.name)" }, select: { draft.tiers[difficulty]?.model = $0.id; note = "" }) { NameTile(name: $0.name) }
                     }
@@ -124,10 +134,29 @@ struct HerdrHelperPolicySection: View {
         draft = HerdrHelperPolicyDraft(settings); saved = draft; problem = settings.problem ?? ""
     }
 
-    private func loadModels(for names: Set<String>) async {
-        guard let client = try? store.herdrClient(for: server) else { return }
-        for template in templates where names.contains(template.name) && models[template.name] == nil {
-            models[template.name] = (try? await client.models(for: template)) ?? template.models ?? []
+    private func modelRecovery(_ message: String, for name: String) -> some View {
+        VStack(alignment: .leading) {
+            Text(message).font(.callout).foregroundStyle(.secondary)
+            Button("Retry") { Task { await loadModels(for: [name], retry: true) } }
+                .accessibilityLabel("Retry models for " + name)
+        }
+    }
+
+    private func loadModels(for names: Set<String>, retry: Bool = false) async {
+        for name in names where !name.isEmpty && (retry || models[name] == nil) {
+            guard loadingModels.insert(name).inserted else { continue }
+            defer { loadingModels.remove(name) }
+            guard let template = templates.first(where: { $0.name == name }) else {
+                modelErrors[name] = "This program is unavailable. Choose another program."
+                continue
+            }
+            do {
+                models[name] = try await store.herdrClient(for: server).models(for: template)
+                modelErrors[name] = nil
+            } catch {
+                models[name] = template.models?.isEmpty == false ? template.models : nil
+                modelErrors[name] = Self.reason(error)
+            }
         }
     }
 

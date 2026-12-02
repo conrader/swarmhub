@@ -17,7 +17,7 @@ struct TemplateImportView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(plan == nil ? "Import Grok Bot template" : "Review template import").font(.title2.bold())
-                    Text(plan == nil ? "Use a share link that returns export JSON, or choose an exported JSON file." : "Nothing is created until you confirm. Imported routines start disabled.").font(.caption).foregroundStyle(.secondary)
+                    Text(plan.map(Self.summary) ?? "Choose a template link or JSON file to import a bot profile. Routines are skipped.").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(); Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary).font(.title3) }.buttonStyle(.plain)
             }.padding(20)
@@ -44,6 +44,15 @@ struct TemplateImportView: View {
             do { try prepare(Data(contentsOf: url, options: .mappedIfSafe)) }
             catch { show(error) }
         }
+    }
+
+    static func summary(_ plan: TemplateImportPlan) -> String {
+        let skipped = plan.report.filter { $0.category == "Routine" && $0.status == .skipped }.count
+        let fields = plan.report.filter { ["Bot", "Instructions"].contains($0.category) && $0.status == .mapped }
+            .map { $0.name == "Persona" ? "instructions" : $0.name.lowercased() }
+        let profile = fields.isEmpty ? "The bot uses default profile settings." : "Imports " + fields.formatted() + "."
+        guard skipped > 0 else { return profile }
+        return profile + (skipped == 1 ? " One routine is skipped." : " \(skipped) routines are skipped.")
     }
 
     private var sourcePicker: some View {

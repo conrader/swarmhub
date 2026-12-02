@@ -58,7 +58,6 @@ struct InfoPanel: View {
                     }
                 }.controlSize(.small).help("Show terminal in Details").accessibilityLabel("Show terminal in Details")
             }
-            MoreInfoSections(tabs: Array(store.infoTabs(for: bot).dropFirst(3)), selection: store.visibleInfoTab(for: bot)) { store.infoTab = $0 }
             Spacer(minLength: 4)
             Button { store.editingBot = bot } label: { Image(systemName: "gearshape").frame(width: 24, height: 24).contentShape(Rectangle()) }.buttonStyle(.plain).help(SimpleCopy.agentSettings).accessibilityLabel(SimpleCopy.agentSettings)
         }.padding(.horizontal, 12).frame(height: 34)
@@ -106,9 +105,7 @@ struct InfoPanel: View {
         case .routines:
             let server = store.herdrServer(for: bot)
             VStack(alignment: .leading, spacing: 12) {
-                HerdrRoutinesPanel(bot: bot, server: server, inInspector: true)
-                Divider()
-                HerdrTriggersPanel(bot: bot, server: server, inInspector: true)
+                ScheduleSections(bot: bot, server: server).id(server.id + bot.id.uuidString)
                 Divider()
                 InspectorSharedSkills(server: server)
             }

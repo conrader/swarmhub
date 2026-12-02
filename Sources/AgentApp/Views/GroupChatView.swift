@@ -2,6 +2,7 @@ import SwiftUI
 
 /// A group's shared thread: the user's messages and each member's replies under its own avatar.
 struct GroupChatView: View {
+    @Environment(\.compactWorkspace) private var compact
     @Environment(\.workspaceApprovals) private var approvalInboxes
     @EnvironmentObject private var store: AppStore; @ObservedObject var group: GroupChat
     @State private var draft: String; private var intake: AttachmentIntake { store.attachmentIntake(for: group.id) }
@@ -31,7 +32,7 @@ struct GroupChatView: View {
             HStack(spacing: 11) {
                 ShowSidebarItem()
                 GroupAvatarStack(group: group, members: members, size: 28, halo: AppColor.chat, probe: "group_header:\(group.id)")
-                Button { store.showInfo = !(windowVisibility ?? store.showInfo) } label: { Text(group.name).font(.system(size: 14, weight: .semibold)).lineLimit(1) }.buttonStyle(.plain)
+                Button { if compact { store.compactPane = store.compactPane == .details ? nil : .details } else { store.showInfo = !(windowVisibility ?? store.showInfo) } } label: { Text(group.name).font(.system(size: 14, weight: .semibold)).lineLimit(1) }.buttonStyle(.plain)
                 Text(members.isEmpty ? "No bots yet" : ([store.userName] + members.map(\.name)).joined(separator: ", ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
                 if let bot = members.first(where: { $0.backend == .herdr }) {
@@ -79,20 +80,7 @@ struct GroupChatView: View {
                         HStack { Image(systemName: "arrowshape.turn.up.left"); Text("Replying to \(authorName(reply)): \(store.displayLine(reply))").lineLimit(1); Spacer(); Button { store.replyTo = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain) }
                             .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768)
                     }
-                    ForEach(members) { bot in
-                        if !store.approvals(for: bot, in: group, inboxes: approvalInboxes).isEmpty {
-                            if viewport.hasLater {
-                                HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), group: group).padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768)
-                            }
-                        } else if store.herdrPrompt(for: bot, in: group) != nil {
-                            HerdrPromptCard(bot: bot, group: group).padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768)
-                        } else if let current = store.runningTurns.values.first(where: { $0.conversation === group && $0.botID == bot.id }),
-                                  current.assistant?.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:))?.needsPerson == true {
-                            Button("View terminal") {
-                                Task { await store.viewHerdrTerminal(for: bot, sessionID: store.turnSessionID(in: group, bot: bot)) }
-                            }.buttonStyle(.link).font(.caption)
-                        }
-                    }
+                    reviewTray(members)
                     ChatQueueSummary(queue: queue).id(group.id)
                     if let guidance = store.helperSteeringDrafts[group.id] {
                         HelperSteeringComposer(draft: guidance, chatID: group.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
@@ -103,7 +91,7 @@ struct GroupChatView: View {
                                      send: { send() }, stop: { store.stop(group) }, attach: { intake.attach($0, store: store) },
                                      pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                                      reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
-                                     mentionNames: GroupRouting.mentionable(store.routingMembers(of: group)).map(\.name), wantsFocus: store.composerFocus == group.id, tookFocus: { store.composerFocus = nil }, recipient: group.name,
+                                     mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)), wantsFocus: store.composerFocus == group.id, tookFocus: { store.composerFocus = nil }, recipient: group.name,
                                      goalCommand: { store.handleGoalCommand($0, in: group) })
                         }
                     }
@@ -123,6 +111,44 @@ struct GroupChatView: View {
                 intake.attach(files, store: store); return true
             }
             .onChange(of: draft) { _, value in store.drafts.set(value, for: group.id) }
+    }
+
+    @ViewBuilder private func reviewTray(_ members: [Bot]) -> some View {
+        let pending = members.filter { bot in
+            let approvals = store.approvals(for: bot, in: group, inboxes: approvalInboxes)
+            if !approvals.isEmpty { return viewport.hasLater }
+            return store.herdrPrompt(for: bot, in: group) != nil || needsTerminal(bot)
+        }
+        if !pending.isEmpty {
+            VStack(spacing: 2) {
+                if pending.count > 1 { Text("\(pending.count) members need review").font(.caption) }
+                ViewThatFits(in: .vertical) {
+                    reviewCards(pending).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { reviewCards(pending) }.accessibilityLabel("Group reviews")
+                }.frame(maxHeight: 160)
+            }.fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func needsTerminal(_ bot: Bot) -> Bool {
+        let current = store.runningTurns.values.first { $0.conversation === group && $0.botID == bot.id }
+        return current?.assistant?.metadata[TurnKey.agent].flatMap(HerdrTurnStatus.init(code:))?.needsPerson == true
+    }
+
+    private func reviewCards(_ pending: [Bot]) -> some View {
+        VStack(spacing: 8) {
+            ForEach(pending) { bot in
+                if !store.approvals(for: bot, in: group, inboxes: approvalInboxes).isEmpty {
+                    HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), group: group)
+                } else if store.herdrPrompt(for: bot, in: group) != nil {
+                    HerdrPromptCard(bot: bot, group: group)
+                } else {
+                    Button("View terminal") {
+                        Task { await store.viewHerdrTerminal(for: bot, sessionID: store.turnSessionID(in: group, bot: bot)) }
+                    }.buttonStyle(.link).font(.caption)
+                }
+            }
+        }.padding(.horizontal, 28).padding(.top, 8).frame(maxWidth: 768)
     }
 
     private func authorName(_ message: ChatMessage) -> String {

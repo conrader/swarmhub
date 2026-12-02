@@ -64,13 +64,13 @@ private struct PinnedBotTile: View {
                         if attention {
                             Circle().fill(AppColor.clay).frame(width: SidebarMetrics.badge, height: SidebarMetrics.badge)
                                 .overlay(Circle().stroke(selected ? AppColor.selection : AppColor.sidebar, lineWidth: 2))
-                                .offset(x: 2, y: 2).accessibilityLabel("Needs attention")
+                                .offset(x: 2, y: 2).accessibilityHidden(true)
                         }
                     }
             }.onHover { hovering = $0 }
         }.buttonStyle(.plain)
             .accessibilityLabel([bot.name, "pinned", main, coding ? "coding agent active" : nil].compactMap { $0 }.joined(separator: ", "))
-            .accessibilityValue([store.isSleeping(bot) ? "Sleeping" : nil, bot.isUnread ? "Unread" : nil].compactMap { $0 }.joined(separator: ", "))
+            .accessibilityValue([store.isSleeping(bot) ? "Sleeping" : nil, attention ? "Needs attention" : nil, bot.isUnread ? "Unread" : nil].compactMap { $0 }.joined(separator: ", "))
             .accessibilityAddTraits(selected ? .isSelected : [])
             .contextMenu { SidebarChatMenu(chat: .bot(bot), askNewSection: askNewSection, requestDelete: requestDelete) }
             .overlay(alignment: .top) {

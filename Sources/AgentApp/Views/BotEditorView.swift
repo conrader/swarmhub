@@ -5,6 +5,9 @@ import SwiftUI
 struct BotEditorView: View {
     @Environment(\.dismiss) private var dismiss; @EnvironmentObject private var store: AppStore; let bot: Bot?
     @State private var fields = BotEditorFields()
+    @State private var saving = false
+    @State private var receipt: [BotSaveOperation: String] = [:]
+    @State private var remaining: [BotSaveOperation] = []
     @State private var programs: [HerdrProgram] = []
     @State private var template = ""
     @State private var model = HerdrModelChoice.recommended
@@ -15,7 +18,7 @@ struct BotEditorView: View {
     init(bot: Bot?, startExpanded: Bool = false) { self.bot = bot; _showAdvanced = State(initialValue: startExpanded) }
     @State private var pickingAvatar = false
     @FocusState private var nameFocused: Bool
-    private var closeTitle: String { bot?.backend == .herdr ? "Discard unsaved edits" : SimpleCopy.cancel }
+    private var closeTitle: String { receipt.isEmpty ? SimpleCopy.cancel : "Close" }
     private var seed: String { bot?.avatarSeed ?? newAvatarSeed }
 
     /// Made the way a contact is: a large avatar with the name typed directly under it, then what the agent should
@@ -60,15 +63,22 @@ struct BotEditorView: View {
                     SettingSwitch(title: SimpleCopy.notifyAgent, symbol: "bell.badge.fill", colour: AppColor.clay, isOn: $fields.notifications)
                     QuietFold(title: SimpleCopy.editorAdvanced, isOpen: $showAdvanced) { BotEditorAdvancedSection(bot: bot, fields: $fields) }
                     if !showAdvanced { Text(SimpleCopy.herdrEditorAdvancedCaption).font(.caption).foregroundStyle(.secondary).padding(.top, -18).padding(.leading, 16) }
-                }.padding(.horizontal, 32).padding(.vertical, 24)
+                }.disabled(saving || !receipt.isEmpty).padding(.horizontal, 32).padding(.vertical, 24)
             }
             Divider()
+            if !receipt.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(BotSaveOperation.allCases, id: \.self) { operation in
+                        if let status = receipt[operation] { Text(operation.rawValue + " · " + status) }
+                    }
+                }.font(.callout).padding(.horizontal)
+            }
             HStack {
                 Spacer()
                 Button(closeTitle) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(SimpleCopy.save) { save() }.buttonStyle(.appleProminent).keyboardShortcut(.defaultAction).disabled(fields.name.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button(remaining.isEmpty ? SimpleCopy.save : "Retry failed changes") { save() }.buttonStyle(.appleProminent).keyboardShortcut(.defaultAction).disabled(fields.name.trimmingCharacters(in: .whitespaces).isEmpty)
             }.controlSize(.large).padding(16)
-        }.frame(width: 560, height: 720).background(AppColor.panel).onAppear {
+        }.disabled(saving).interactiveDismissDisabled(saving).frame(width: 560, height: 720).background(AppColor.panel).onAppear {
             fields = bot.map { BotEditorFields(bot: $0, store: store) } ?? .newAgent(avatarSeed: newAvatarSeed)
             if bot == nil { nameFocused = true }
         }
@@ -117,12 +127,33 @@ struct BotEditorView: View {
     }
 
     private func save() {
-        if let bot {
-            fields.apply(to: bot, store: store, avatarTouched: avatarTouched); store.save()
-        } else {
-            store.addBot(name: fields.name, persona: fields.persona, backend: fields.backend, avatarName: nil, avatar: fields.avatar, template: template.isEmpty ? nil : template, model: model, mission: mission)
+        guard !saving else { return }
+        guard let bot else {
+            store.addBot(name: fields.name, persona: fields.persona, backend: fields.backend, avatarName: nil, avatar: fields.avatar,
+                         template: template.isEmpty ? nil : template, model: model, mission: mission, title: fields.title,
+                         notificationsEnabled: fields.notifications, main: fields.canManage)
+            dismiss()
+            return
         }
-        dismiss()
+        let operations = receipt.isEmpty ? fields.operations : remaining
+        saving = true
+        Task {
+            remaining = []
+            for operation in operations {
+                if remaining.contains(.profile) {
+                    remaining.append(operation)
+                    receipt[operation] = "Waiting for the local save"
+                    continue
+                }
+                do { receipt[operation] = try await fields.save(operation, bot: bot, store: store, avatarTouched: avatarTouched) }
+                catch {
+                    remaining.append(operation)
+                    receipt[operation] = error.localizedDescription
+                }
+            }
+            saving = false
+            if remaining.isEmpty { dismiss() }
+        }
     }
 }
 
@@ -132,8 +163,21 @@ struct BotEditorFields {
     var name = "", title = "", details = "", persona = "You are a thoughtful, capable assistant."
     var backend = BackendKind.herdr
     var avatar = AvatarChoice.unpicked
-    var hidden = false, notifications = true
-    /// The bot is its server's main bot.
+    var notifications = true
+    struct Permissions {
+        var asksFirst = false, helpers = true, messages = true, initiative = true, sleeping = false
+        var projects: [HerdrBotProject] = []
+    }
+    var permissions = Permissions()
+    private var original = Permissions()
+    private var server: HerdrServer?
+    var operations: [BotSaveOperation] {
+        var changed: [BotSaveOperation] = [.profile]
+        if permissions.projects != original.projects { changed.append(.projects) }
+        if permissions.sleeping != original.sleeping { changed.append(.sleep) }
+        return changed
+    }
+
     var canManage = false
     private var originalCanManage = false
 
@@ -147,17 +191,78 @@ struct BotEditorFields {
     }
     @MainActor init(bot: Bot, store: AppStore) {
         name = bot.name; title = bot.title; details = bot.botDescription; persona = bot.persona; backend = bot.backend
-        avatar = AvatarChoice(bot: bot); hidden = bot.isHidden; notifications = bot.notificationsEnabled
+        avatar = AvatarChoice(bot: bot); notifications = bot.notificationsEnabled
         canManage = store.createsHerdrBots(bot)
         originalCanManage = canManage
+        server = store.herdrServer(for: bot)
+        permissions = Permissions(asksFirst: store.herdrAsksFirst(bot), helpers: store.startsHerdrHelpers(bot),
+                                  messages: store.herdrTakesMessages(bot), initiative: store.takesInitiative(bot),
+                                  sleeping: store.isSleeping(bot), projects: store.herdrProjects(for: bot))
+        original = permissions
     }
 
-    @MainActor func apply(to bot: Bot, store: AppStore, avatarTouched: Bool) {
+    @MainActor func save(_ operation: BotSaveOperation, bot: Bot, store: AppStore, avatarTouched: Bool) async throws -> String {
+        guard store.bots.contains(where: { $0 === bot }), server == store.herdrServer(for: bot) else {
+            throw BackendError.unavailable("The bot or server changed. Reopen its settings.")
+        }
+        switch operation {
+        case .profile:
+            try apply(to: bot, store: store, avatarTouched: avatarTouched)
+            return "Saved on this Mac"
+        case .sleep:
+            guard store.supportsSleep(bot), !store.sleepChanges.contains(bot.id) else {
+                throw BackendError.unavailable("Sleep is unavailable or another change is in progress.")
+            }
+            if store.isSleeping(bot) != permissions.sleeping {
+                guard let change = store.startSleepChange(permissions.sleeping, for: bot) else {
+                    throw BackendError.unavailable("Couldn’t start the sleep change.")
+                }
+                try await change.value
+            }
+            return "Confirmed by server"
+        case .projects:
+            let current = store.herdrProjects(for: bot)
+            guard current == original.projects || current == permissions.projects else {
+                throw BackendError.unavailable("The grants changed. Reopen settings to review them.")
+            }
+            store.setHerdrProjects(permissions.projects, for: bot)
+            do { return try await store.applyPendingProjects(for: bot) }
+            catch { throw BackendError.unavailable(HerdrProjectsCopy.botNotApplied(HerdrProjectsCopy.reason(error))) }
+        }
+    }
+
+    @MainActor func apply(to bot: Bot, store: AppStore, avatarTouched: Bool) throws {
+        guard store.persistenceEnabled else { throw BackendError.unavailable("Local storage is read-only.") }
+        let profile = (bot.name, bot.title, bot.botDescription, bot.persona, bot.notificationsEnabled)
+        let priorAvatar = (bot.avatarName, bot.avatarMark, bot.avatarMarkMigrated)
+        let manages = canManage && bot.backend == .herdr
+        let roleChanged = originalCanManage != manages
+        let priorRoles = roleChanged ? store.bots.map { ($0, $0.canManageBots) } : []
         bot.name = name; bot.title = title; bot.botDescription = details; bot.persona = persona
         if avatarTouched { avatar.apply(to: bot) }
-        if bot.isHidden != hidden { store.setHidden(bot, hidden) }
         bot.notificationsEnabled = notifications
-        let manages = canManage && bot.backend == .herdr
-        if originalCanManage != manages { store.setCanManageBots(bot, manages) }
+        if roleChanged { store.updateMainRole(of: bot, enabled: manages) }
+        do {
+            try store.writeStore()
+        } catch {
+            (bot.name, bot.title, bot.botDescription, bot.persona, bot.notificationsEnabled) = profile
+            if avatarTouched { (bot.avatarName, bot.avatarMark, bot.avatarMarkMigrated) = priorAvatar }
+            for (other, prior) in priorRoles where other.canManageBots != prior { other.canManageBots = prior }
+            throw error
+        }
+        // Defaults can become effective as soon as they are written. Apply them only after the file commits.
+        if originalCanManage && canManage && store.createsHerdrBots(bot), original.asksFirst != permissions.asksFirst {
+            store.setHerdrAsksFirst(permissions.asksFirst, for: bot)
+        }
+        if original.helpers != permissions.helpers { store.setStartsHerdrHelpers(permissions.helpers, for: bot) }
+        if original.messages != permissions.messages { store.setHerdrTakesMessages(permissions.messages, for: bot) }
+        if original.initiative != permissions.initiative { store.setInitiative(permissions.initiative, for: bot) }
+        store.objectWillChange.send()
     }
+}
+
+enum BotSaveOperation: String, CaseIterable {
+    case profile = "Profile and permissions"
+    case projects = "Project grants"
+    case sleep = "Sleep setting"
 }

@@ -106,7 +106,7 @@ import Testing
         fields.canManage = true
         try await withMountedBlock(BotEditorAdvancedSection(bot: bot, fields: .constant(fields)), fixture: fixture) { host in
             let text = try await mountedText(host)
-            #expect(text.contains("Main bot") && text.contains("Saved immediately"))
+            #expect(text.contains("Main bot") && text.contains("Changes take effect when you save."))
             #expect(!text.contains("Ask me before creating bots"))
         }
         #expect(!store.createsHerdrBots(bot) && !store.herdrAsksFirst(bot))

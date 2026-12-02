@@ -5,7 +5,14 @@ struct TeamWorkflowEditor: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var group: GroupChat
     let bot: Bot
-    @State private var draft: TeamWorkflow<UUID>
+    struct Row<Value>: Identifiable {
+        let id = UUID()
+        var value: Value
+    }
+
+    @State private var skills: [Row<TeamSkill>]
+    @State private var handoffs: [Row<TeamHandoff<UUID>>]
+    private var draft: TeamWorkflow<UUID> { .init(skills: skills.map(\.value), handoffs: handoffs.map(\.value)) }
     private let original: TeamWorkflow<UUID>
     @State private var choosingSkill = false
     @State private var error: String?
@@ -14,7 +21,8 @@ struct TeamWorkflowEditor: View {
         self.group = group
         self.bot = bot
         original = group.workflows[bot.id] ?? .init()
-        _draft = State(initialValue: original)
+        _skills = State(initialValue: original.skills.map { Row(value: $0) })
+        _handoffs = State(initialValue: original.handoffs.map { Row(value: $0) })
     }
 
     var body: some View {
@@ -23,7 +31,7 @@ struct TeamWorkflowEditor: View {
             Text(bot.name + " in " + group.name).foregroundStyle(.secondary)
             if choosingSkill {
                 WorkspaceSkillPicker(server: store.herdrServer(for: bot)) { skill in
-                    draft.skills.append(skill)
+                    skills.append(Row(value: skill))
                     choosingSkill = false
                 }
                 Spacer()
@@ -38,17 +46,18 @@ struct TeamWorkflowEditor: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Skills").font(.headline)
-                ForEach(draft.skills.indices, id: \.self) { index in
+                ForEach($skills) { $row in
                     VStack(alignment: .leading) {
                         HStack {
-                            TextField("Skill name", text: $draft.skills[index].name)
-                            Button("Remove") { draft.skills.remove(at: index) }.accessibilityLabel("Remove skill " + draft.skills[index].name)
+                            TextField("Skill name", text: $row.value.name)
+                                .accessibilityIdentifier("workflow.skill." + row.id.uuidString)
+                            Button("Remove") { skills.removeAll { $0.id == row.id } }.accessibilityLabel("Remove skill " + row.value.name)
                         }
-                        TextField("Instructions for this skill", text: $draft.skills[index].instructions, axis: .vertical).lineLimit(2...8)
+                        TextField("Instructions for this skill", text: $row.value.instructions, axis: .vertical).lineLimit(2...8)
                     }
                 }
                 HStack {
-                    Button("Add skill") { draft.skills.append(.init(name: "", instructions: "")) }
+                    Button("Add skill") { skills.append(Row(value: .init(name: "", instructions: ""))) }
                     if bot.backend == .herdr {
                         Button("From workspace…") { choosingSkill = true }
                     }
@@ -56,20 +65,21 @@ struct TeamWorkflowEditor: View {
                 Divider().padding(.vertical, 4)
                 Text("Handoff rules").font(.headline)
                 let peers = store.members(of: group).filter { $0.id != bot.id }
-                ForEach(draft.handoffs.indices, id: \.self) { index in
+                ForEach($handoffs) { $row in
                     VStack(alignment: .leading) {
                         HStack {
-                            Picker("Hand off to", selection: $draft.handoffs[index].recipient) {
+                            Picker("Hand off to", selection: $row.value.recipient) {
                                 ForEach(peers) { Text($0.name).tag($0.id) }
                             }
-                            Button("Remove") { draft.handoffs.remove(at: index) }.accessibilityLabel("Remove handoff rule")
+                            Button("Remove") { handoffs.removeAll { $0.id == row.id } }.accessibilityLabel("Remove handoff rule")
                         }
-                        TextField("When should this member take over?", text: $draft.handoffs[index].condition, axis: .vertical)
+                        TextField("When should this member take over?", text: $row.value.condition, axis: .vertical)
                             .lineLimit(1...5)
+                            .accessibilityIdentifier("workflow.handoff." + row.id.uuidString)
                     }
                 }
                 Button("Add handoff rule") {
-                    if let peer = peers.first { draft.handoffs.append(.init(recipient: peer.id, condition: "")) }
+                    if let peer = peers.first { handoffs.append(Row(value: .init(recipient: peer.id, condition: ""))) }
                 }.disabled(peers.isEmpty)
             }.textFieldStyle(.roundedBorder).padding(3)
         }

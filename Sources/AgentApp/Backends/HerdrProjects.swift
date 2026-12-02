@@ -339,7 +339,7 @@ enum HerdrProjectsCopy {
     static let botTitle = "Projects"
     static let botNone = "None yet. Add one in Settings → Servers → Projects."
     static func botChanged(running: Bool) -> String { running ? "Done. It hears about the change with your next message." : "Done. It applies when the bot next starts." }
-    static func botNotApplied(_ reason: String) -> String { "Saved, but the bot is still on its old list until it starts fresh: \(reason)" }
+    static func botNotApplied(_ reason: String) -> String { "Saved locally. The running agent’s project list could not be confirmed. \(reason)" }
 
     /// A refusal's own sentence; a workspace without the routes says it is older.
     static func reason(_ error: Error) -> String { error.localizedDescription }

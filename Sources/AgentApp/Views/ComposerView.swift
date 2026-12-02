@@ -13,8 +13,9 @@ struct ComposerView: View {
     /// P19: files still being read ("Reading PDF…" chips; Send waits for them) and chip removal.
     var reading: [AttachmentIntake.Reading] = []; var cancelReading: (UUID) -> Void = { _ in }
     var removeAttachment: ((ChatAttachment) -> Void)? = nil
-    /// Group chats: member names offered when the user types `@` (Return or Tab picks the first).
-    var mentionNames: [String] = []
+    /// Group chats: members offered when the user types `@`.
+    var mentionMembers: [GroupRouting.Member] = []
+    @State var mentionMenu = MentionMenu()
     /// P22: the manager bot's chat offers the Manage bots menu (each item fills this composer with a plain request).
     var manageActions: [ManageBotsAction] = []; var manage: (ManageBotsAction) -> Void = { _ in }
     /// Request keyboard focus for the editor when the destination opens or its sidebar row is selected again.
@@ -35,17 +36,27 @@ struct ComposerView: View {
     private var placeholder: String {
         if isStreaming && canSteer { return SteerCopy.placeholder }
         if isStreaming && awaitingSteer { return "Add a follow-up…" }
-        if isStreaming && mentionNames.isEmpty { return "Queue the next message…" }
+        if isStreaming && mentionMembers.isEmpty { return "Queue the next message…" }
         return "Message " + (recipient ?? AppConstants.name) + "…"
     }
     private var followUpHelp: String {
-        if !mentionNames.isEmpty { return "Send follow-up to the selected group members" }
+        if !mentionMembers.isEmpty { return "Send follow-up to the selected group members" }
         if awaitingSteer { return "Send follow-up when the bot starts" }
         return canSteer ? "Send into the current answer" : "Queue as the next message"
     }
-    private var suggestions: [String] {
-        guard !mentionNames.isEmpty, let partial = GroupRouting.typedMention(in: text) else { return [] }
-        return Array(GroupRouting.suggestions(for: partial, names: mentionNames).prefix(6))
+    private var suggestions: [GroupRouting.Member] {
+        guard !mentionMembers.isEmpty, mentionMenu.dismissed != text,
+              let partial = GroupRouting.typedMention(in: text) else { return [] }
+        return Array(mentionMembers.lazy.filter {
+            $0.name.lowercased().hasPrefix(partial.lowercased()) && $0.name.caseInsensitiveCompare(partial) != .orderedSame
+        }.prefix(6))
+    }
+    private var selectedMember: GroupRouting.Member? {
+        suggestions.first { $0.id == mentionMenu.active } ?? suggestions.first
+    }
+    private func complete(_ member: GroupRouting.Member) {
+        text = GroupRouting.complete(text, with: member.name)
+        focused = true
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -69,10 +80,12 @@ struct ComposerView: View {
                 }.font(.callout).accessibilityElement(children: .contain).accessibilityLabel("Chat commands")
             } else if !suggestions.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(suggestions, id: \.self) { name in
-                        Button { text = GroupRouting.complete(text, with: name) } label: { Text("@" + name).font(.system(size: 12, weight: .medium)).padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 24, alignment: .leading).contentShape(Rectangle()) }
-                            .buttonStyle(.plain).foregroundStyle(name == suggestions.first ? AnyShapeStyle(AppColor.onAccent) : AnyShapeStyle(.primary))
-                            .background(name == suggestions.first ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
+                    ForEach(suggestions) { member in
+                        let selected = member.id == selectedMember?.id
+                        Button { complete(member) } label: { Text("@" + member.name).lineLimit(1).truncationMode(.middle).font(.system(size: 12, weight: .medium)).padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 24, alignment: .leading).contentShape(Rectangle()) }
+                            .accessibilityLabel("@" + member.name).accessibilityAddTraits(selected ? .isSelected : [])
+                            .buttonStyle(.plain).foregroundStyle(selected ? AnyShapeStyle(AppColor.onAccent) : AnyShapeStyle(.primary))
+                            .background(selected ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
                     }
                 }.padding(4).background(AppColor.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).stroke(AppColor.separator, lineWidth: 0.5)).frame(maxWidth: 260)
             }
@@ -150,7 +163,9 @@ struct ComposerView: View {
                 attach(urls); scoped.forEach { $0.stopAccessingSecurityScopedResource() }
             }
             .onAppear(perform: installEditorMonitor).onDisappear { removeEditorMonitor() }
+            .onChange(of: mentionMembers) { removeEditorMonitor(); installEditorMonitor() }
             .onChange(of: text) { _, draft in
+                mentionMenu.reset()
                 slashMenu.reset()
                 if draft != noticeDraft { commandNotice = nil }
             }
@@ -187,13 +202,13 @@ struct ComposerView: View {
                     .accessibilityLabel("Message")
                     .accessibilityHint(slashMenu.selection(for: text).map { "Selected " + $0.rawValue + ". Use the arrows to choose, then Tab or Return to insert." } ?? "Type / to list chat commands.")
                     .onKeyPress(.return, phases: .down) { press in
-                        if press.modifiers.contains(.shift) { return .ignored }
-                        if let first = suggestions.first { text = GroupRouting.complete(text, with: first); return .handled }
+                        if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true || press.modifiers.contains(.shift) { return .ignored }
+                        if let member = selectedMember { complete(member); return .handled }
                         if reading.isEmpty { submit() }; return .handled
                     }
-                    .onKeyPress(.tab) {
-                        guard let first = suggestions.first else { return .ignored }
-                        text = GroupRouting.complete(text, with: first)
+                    .onKeyPress(.tab, phases: .down) { press in
+                        guard press.modifiers.isEmpty, (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true, let member = selectedMember else { return .ignored }
+                        complete(member)
                         return .handled
                     }
             }
@@ -244,6 +259,17 @@ struct ComposerView: View {
                     if !event.isARepeat { insert(choice) }
                 case 53: slashMenu.dismiss(text)
                 default: return event
+                }
+                return nil
+            }
+            if modifiers.isEmpty, let member = selectedMember {
+                switch mentionMenu.handle(key: event.keyCode, choices: suggestions, selected: member, draft: text) {
+                case .highlight(let next):
+                    NSAccessibility.post(element: editor, notification: .announcementRequested,
+                                         userInfo: [.announcement: next.name, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+                case .insert(let selection): if !event.isARepeat { complete(selection) }
+                case .dismiss: break
+                case .unhandled: return event
                 }
                 return nil
             }
@@ -314,5 +340,30 @@ private struct ReadingChip: View {
             Button(action: cancel) { Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundStyle(.secondary) }.buttonStyle(.plain).help("Stop reading")
         }.padding(.horizontal, 10).padding(.vertical, 7)
             .background(AppColor.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).stroke(AppColor.separator, lineWidth: 0.5))
+    }
+}
+
+
+@Observable final class MentionMenu {
+    enum Action: Equatable {
+        case highlight(GroupRouting.Member), insert(GroupRouting.Member), dismiss, unhandled
+    }
+    private(set) var active: UUID?
+    private(set) var dismissed: String?
+
+    func reset() { active = nil; dismissed = nil }
+
+    func handle(key: UInt16, choices: [GroupRouting.Member], selected: GroupRouting.Member, draft: String) -> Action {
+        switch key {
+        case 125, 126:
+            guard let index = choices.firstIndex(of: selected) else { return .unhandled }
+            let step = key == 125 ? 1 : choices.count - 1
+            let next = choices[(index + step) % choices.count]
+            active = next.id
+            return .highlight(next)
+        case 36, 76, 48: return .insert(selected)
+        case 53: dismissed = draft; return .dismiss
+        default: return .unhandled
+        }
     }
 }

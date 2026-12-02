@@ -7,6 +7,9 @@ struct HerdrTriggersPanel: View {
     @ObservedObject var bot: Bot
     let server: HerdrServer
     var inInspector = false
+    var sharedError: String?
+    var refreshAll = 0
+    var reportConnection: (ScheduleSource, String?) -> Void = { _, _ in }
 
     @State private var triggers: [HerdrClient.Trigger]?
     @State private var listError: String?
@@ -34,8 +37,10 @@ struct HerdrTriggersPanel: View {
                 StatusCard(kind: .warning, title: "Trigger action failed", detail: actionError, inInspector: inInspector) {}
             }
             if let listError {
-                StatusCard(kind: .warning, title: "Couldn’t load triggers", detail: listError, inInspector: inInspector) {
-                    Button("Try again") { refresh += 1 }.disabled(busy)
+                if listError != sharedError {
+                    StatusCard(kind: .warning, title: "Couldn’t load triggers", detail: listError, inInspector: inInspector) {
+                        Button("Try again") { refresh += 1 }.disabled(busy)
+                    }
                 }
             } else if triggers == nil {
                 ProgressView().controlSize(.small)
@@ -48,6 +53,7 @@ struct HerdrTriggersPanel: View {
                 }
             }
         }
+        .onChange(of: refreshAll) { refresh += 1 }
         .task(id: refresh) { await load() }
         .sheet(isPresented: $creating) {
             HerdrTriggerEditor(botName: bot.name) { new, secret in
@@ -204,10 +210,24 @@ struct HerdrTriggersPanel: View {
         loading = true
         defer { loading = false }
         do {
-            triggers = try await client().triggers()
+            let client: HerdrClient
+            do { client = try self.client() }
+            catch {
+                if !Task.isCancelled {
+                    listError = error.localizedDescription
+                    reportConnection(.triggers, listError)
+                }
+                return
+            }
+            let fetched = try await client.triggers()
+            try Task.checkCancellation()
+            triggers = fetched
+            reportConnection(.triggers, nil)
             listError = nil
             for id in expanded { await loadEvents(id) }
         } catch {
+            guard !Task.isCancelled else { return }
+            reportConnection(.triggers, ScheduleSections.connection(error))
             listError = error.localizedDescription
         }
     }

@@ -163,20 +163,25 @@ enum AppCommand: String, CaseIterable, Identifiable {
     @MainActor func performWorkspaceAction(in store: AppStore, windowWidth: CGFloat? = nil) {
         guard isEnabled(in: store) else { return }
         if let infoTab {
-            store.openInfoTab(infoTab)
+            store.openInfoTab(infoTab, at: windowWidth)
             return
         }
+        let compact = windowWidth.map(ChromeMetrics.usesCompactPanes) == true
         switch self {
         case .newAgent: store.showingNewBot = true
         case .newGroup: store.showingNewGroup = true
         case .importTemplate: store.showingTemplateImport = true
         case .quickSwitcher: store.showingCommandPalette = true
         case .activity: store.showOnlyAttention = false; store.showingActivity = true
-        case .toggleSidebar: store.sidebarHidden.toggle()
+        case .toggleSidebar:
+            if compact { store.compactPane = store.compactPane == .sidebar ? nil : .sidebar }
+            else { store.sidebarHidden.toggle() }
         case .toggleInfo:
             let visible = windowWidth.map { store.showsInfo(at: $0) } ?? store.showInfo
-            store.showInfo = !visible
-        case .hiddenChats: store.sidebarHidden = false; store.showingHiddenBots.toggle()
+            if compact { store.compactPane = visible ? nil : .details } else { store.showInfo = !visible }
+        case .hiddenChats:
+            if compact { store.compactPane = .sidebar } else { store.sidebarHidden = false }
+            store.showingHiddenBots.toggle()
         case .previousChat: store.moveChatSelection(by: -1)
         case .nextChat: store.moveChatSelection(by: 1)
         case .agentSettings: store.editingBot = store.selectedBot

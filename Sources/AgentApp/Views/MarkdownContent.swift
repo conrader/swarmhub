@@ -336,14 +336,37 @@ private struct MarkdownTableCellLayout: Layout {
     }
 }
 
-private struct CodeBlock: View {
+struct CodeBlock: View {
+    @State private var confirmation = 0
     let code: String
     let run: TranscriptText.Run
+    var copy: (String) -> Bool = { value in
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.setString(value, forType: .string)
+    }
     var body: some View {
         ScrollView(.horizontal) { TranscriptRunView(run: run, style: .code).font(.system(.callout, design: .monospaced)).padding(12).frame(maxWidth: .infinity, alignment: .leading) }
             .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-            .overlay(alignment: .topTrailing) { Button { copyToPasteboard(code) } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.plain).font(.caption).foregroundStyle(.tertiary).padding(9).help("Copy") }
+            .overlay(alignment: .topTrailing) {
+                Button {
+                    if copy(code) {
+                        confirmation += 1
+                        if let target = NSApp.keyWindow {
+                            NSAccessibility.post(element: target, notification: .announcementRequested,
+                                                 userInfo: [.announcement: "Copied code", .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+                        }
+                    }
+                } label: {
+                    Label(confirmation == 0 ? "Copy" : "Copied", systemImage: confirmation == 0 ? "doc.on.doc" : "checkmark")
+                        .frame(width: 64)
+                }.buttonStyle(.plain).font(.caption).padding(6).background(AppColor.raised, in: Capsule())
+                    .accessibilityLabel(confirmation == 0 ? "Copy code" : "Copied code")
+                    .task(id: confirmation) {
+                        guard confirmation != 0 else { return }
+                        do { try await Task.sleep(for: .seconds(1.5)); confirmation = 0 } catch { }
+                    }
+            }
     }
 }
 

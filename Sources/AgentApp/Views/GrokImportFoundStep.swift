@@ -7,7 +7,6 @@ struct GrokFoundStep: View {
     @ObservedObject var coordinator: GrokImportCoordinator
     let useExportFolder: () -> Void
     @State private var editingDescription: GrokFoundItem?
-    @State private var descriptionDraft = ""
     @State private var showingPromises = false
 
     var body: some View {
@@ -20,17 +19,11 @@ struct GrokFoundStep: View {
             }.padding(20)
         }
         .sheet(item: $editingDescription) { item in
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Description for \(item.name)").font(.headline)
-                TextField("What does this bot do?", text: $descriptionDraft, axis: .vertical).lineLimit(3...6)
-                HStack {
-                    Button("Cancel") { editingDescription = nil }.keyboardShortcut(.cancelAction)
-                    Button("Use description") {
-                        coordinator.destinationPlan?.descriptions[item.id] = descriptionDraft
-                        editingDescription = nil
-                    }.keyboardShortcut(.defaultAction).disabled(descriptionDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }.padding(20).frame(minWidth: 380)
+            GrokDescriptionEditor(name: item.name, initial: coordinator.destinationPlan?.descriptions[item.id] ?? item.description,
+                                  cancel: { editingDescription = nil }) { description in
+                coordinator.destinationPlan?.descriptions[item.id] = description
+                editingDescription = nil
+            }
         }
     }
 
@@ -74,10 +67,10 @@ struct GrokFoundStep: View {
         let edited = coordinator.destinationPlan?.descriptions[item.id]
         let description = edited ?? (coordinator.refreshIdentity ? nil : existing?.botDescription) ?? item.description
         if !description.isEmpty { Text(description).font(.caption).lineLimit(2) }
-        if item.needsDescriptionEdit, edited == nil, PreparedGrokBundle.meaningful(existing?.botDescription).isEmpty {
+        if item.needsDescriptionEdit, PreparedGrokBundle.meaningful(existing?.botDescription).isEmpty {
             HStack(spacing: 6) {
                 Label("No description in Grok", systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(.secondary)
-                Button("Edit description") { descriptionDraft = item.description; editingDescription = item }.buttonStyle(.link).font(.caption)
+                Button("Edit description") { editingDescription = item }.buttonStyle(.link).font(.caption)
             }
         }
         if let plan = coordinator.destinationPlan, existing == nil, plan.offer.programs.count > 1 {
@@ -187,4 +180,31 @@ struct GrokGuaranteeBox: View {
         "History is saved in \(AppConstants.name)'s data folder on this Mac, with secret-like text replaced by [REDACTED].",
         "It uses Grok Bot's own private interface, and can stop working when Grok changes it.",
     ]
+}
+
+
+struct GrokDescriptionEditor: View {
+    let name: String
+    @State private var draft: String
+    let cancel: () -> Void
+    let save: (String) -> Void
+
+    init(name: String, initial: String, cancel: @escaping () -> Void, save: @escaping (String) -> Void) {
+        self.name = name
+        _draft = State(initialValue: initial)
+        self.cancel = cancel
+        self.save = save
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Description for \(name)").font(.headline)
+            TextField("What does this bot do?", text: $draft, axis: .vertical).lineLimit(3...6)
+            HStack {
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Button("Use description") { save(draft) }.keyboardShortcut(.defaultAction)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(20).frame(minWidth: 380)
+    }
 }

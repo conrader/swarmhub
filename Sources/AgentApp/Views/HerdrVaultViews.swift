@@ -118,7 +118,7 @@ private struct VaultWindowReader: NSViewRepresentable {
 }
 
 @MainActor
-private struct HerdrVaultRequestSheet: View {
+struct HerdrVaultRequestSheet: View {
     @EnvironmentObject private var store: AppStore
     @FocusState private var focused: Bool
     @State private var value = ""
@@ -147,7 +147,7 @@ private struct HerdrVaultRequestSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { decide(.cancel) }.keyboardShortcut(.cancelAction)
-                Button(request.needsValue ? "Save and allow" : allowRepeated ? "Allow repeated use" : "Allow once") {
+                Button(Self.approvalLabel(needsValue: request.needsValue, repeated: allowRepeated)) {
                     let secret = request.needsValue ? value : nil
                     decide(allowRepeated ? .allowRepeated(secret) : .save(secret))
                 }
@@ -162,6 +162,11 @@ private struct HerdrVaultRequestSheet: View {
         .interactiveDismissDisabled()
         .onAppear { focused = request.needsValue }
         .onDisappear { value = "" }
+    }
+
+    static func approvalLabel(needsValue: Bool, repeated: Bool) -> String {
+        if needsValue { return repeated ? "Save and allow repeated use" : "Save and allow once" }
+        return repeated ? "Allow repeated use" : "Allow once"
     }
 
     private func decide(_ decision: HerdrVault.Decision) {

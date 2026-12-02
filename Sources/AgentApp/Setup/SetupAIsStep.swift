@@ -62,7 +62,7 @@ struct SetupAIRowView: View {
         switch row.state {
         case .checking, .working: ProgressView().controlSize(.small)
         case .signedIn: symbol("checkmark.circle.fill", AppColor.good)
-        case .unknown: symbol("checkmark.circle", AppColor.good)
+        case .unknown: symbol("questionmark.circle", .secondary)
         case .signedOut: symbol("key", AppColor.caution)
         case .failed: symbol("exclamationmark.triangle.fill", AppColor.caution)
         case .notInstalled, .notAdded: symbol("minus.circle", .secondary)
