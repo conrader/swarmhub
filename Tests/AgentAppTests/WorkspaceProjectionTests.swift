@@ -149,8 +149,9 @@ import Testing
             try await waitUntil { archive.loaded[id] == [row] }
             #expect(try await mountedText(host).contains(row.text))
             var revised = row
-            revised.text = "Updated archive line"
+            revised.text = "Recovered archive line with a revision"
             _ = try archive.merge([revised], sourceID: "source", for: id)
+            #expect(archive.loaded[id] == [revised])
             #expect(try await mountedText(host).contains(revised.text))
         }
     }
