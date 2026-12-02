@@ -35,6 +35,7 @@ fn main() {
     }
     table.push_str("]\n");
     fs::write(output.join("pdf-assets.rs"), table).expect("write PDF.js asset table");
+    pin_browser_image(&manifest);
     write_export_helper(
         &manifest.join("../scripts"),
         &output.join("swarmhub-grok-export.pyz"),
@@ -92,4 +93,23 @@ fn write_export_helper(scripts: &std::path::Path, output: &std::path::Path) {
     u32le(&mut entries, &[directory.len() as u32, directory_start]);
     u16le(&mut entries, &[0]);
     fs::write(output, entries).expect("write Grok Bot export helper ZIP");
+}
+
+// The browser box image is pinned by digest. A debug build may use the local dev tag,
+// but a release build refuses anything that is not `name@sha256:...`, so a release can
+// never pull a moving tag. Publishing the image (browser-box/publish.sh) writes the pin.
+fn pin_browser_image(manifest: &std::path::Path) {
+    let file = manifest.join("browser-box/IMAGE");
+    println!("cargo:rerun-if-changed={}", file.display());
+    println!("cargo:rerun-if-env-changed=PROFILE");
+    let image = fs::read_to_string(&file).expect("browser-box/IMAGE");
+    let image = image.trim();
+    assert!(!image.is_empty(), "browser-box/IMAGE is empty");
+    if env::var("PROFILE").map_or(true, |profile| profile != "debug") {
+        assert!(
+            image.contains("@sha256:"),
+            "release build needs browser-box/IMAGE pinned by digest (name@sha256:...), found {image:?}; publish the image first"
+        );
+    }
+    println!("cargo:rustc-env=SWARMHUB_BROWSER_IMAGE={image}");
 }

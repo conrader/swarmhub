@@ -3,7 +3,12 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 fn claude(root: &Path) -> Command {
     let fixture = root.join("claude");
-    fs::write(&fixture, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    // The last line tells whether the launch set `SWARMHUB_BROWSER_TOOL` for the agent (only when it did).
+    fs::write(
+        &fixture,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\"\nif [ -n \"$SWARMHUB_BROWSER_TOOL\" ]; then echo \"SWARMHUB_BROWSER_TOOL=$SWARMHUB_BROWSER_TOOL\"; fi\n",
+    )
+    .unwrap();
     fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = root.join("bot workspace");
     fs::create_dir_all(&workspace).unwrap();
@@ -145,4 +150,104 @@ fn claude_launch_answers_settings_notices_only_with_agreement() {
     let value: Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
     assert_eq!(value["lowerAutoWindowAskedOf"], json!(["acct-1", "dev-1"]));
     assert_eq!(value["oauthAccount"]["accountUuid"], "acct-1");
+}
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+/// The least of a journal that says whose launch `KEY` is: a bot's agent, or (with `helper`) a helper.
+fn journal_with_launch(root: &Path, helper: bool) {
+    let db = rusqlite::Connection::open(root.join("journal")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE journal(id INTEGER PRIMARY KEY, launch_key TEXT, agent TEXT);
+         CREATE TABLE helpers(launch INTEGER);
+         CREATE TABLE bots(id TEXT, name TEXT, agent_name TEXT, main INTEGER, template TEXT, model TEXT,
+           instructions TEXT, projects TEXT, may_message INTEGER, takes_messages INTEGER, takes_initiative INTEGER,
+           notifications INTEGER, noted_launch TEXT, read_through INTEGER, created_ms INTEGER, updated_ms INTEGER,
+           removed_ms INTEGER);
+         INSERT INTO bots VALUES('jarvis-id','Jarvis','jarvis-1a2b',1,'fixture','',
+           '','[]',1,1,0,1,NULL,0,1,1,NULL);",
+    )
+    .unwrap();
+    db.execute("INSERT INTO journal(id,launch_key,agent) VALUES(1,?1,'jarvis-1a2b')", [KEY]).unwrap();
+    if helper {
+        db.execute("INSERT INTO helpers(launch) VALUES(1)", []).unwrap();
+    }
+    fs::write(root.join("browser-box.json"), r#"{"enabled":true}"#).unwrap();
+}
+
+fn mcp_config(args: &[String]) -> String {
+    let index = args.iter().position(|arg| arg == "--mcp-config").unwrap();
+    args[index + 1].clone()
+}
+
+#[test]
+fn claude_launch_adds_browser_when_the_server_enabled_it() {
+    let root = tempfile::tempdir().unwrap();
+    journal_with_launch(root.path(), false);
+    let (settings, args) = launch(&mut claude(root.path()));
+    let config: Value = serde_json::from_str(&mcp_config(&args)).unwrap();
+    assert_eq!(config["mcpServers"]["swarmhub_browser"]["args"], json!(["mcp-browser"]));
+    assert!(settings["permissions"]["allow"].as_array().unwrap().contains(&json!("mcp__swarmhub_browser__*")));
+    // The launch tells the hook, through the agent's environment, that it registered the server.
+    assert!(args.iter().any(|arg| arg == "SWARMHUB_BROWSER_TOOL=1"));
+
+    // Every tool reviewed: the browser's tools are still allowed without asking.
+    let (settings, _) = launch(claude(root.path()).env("SWARMHUB_REVIEW_EVERY_TOOL", "1"));
+    assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub_browser__*"]));
+
+    // No MCP for this launch: no browser either.
+    let (_, args) = launch(claude(root.path()).env("SWARMHUB_DISABLE_MCP", "1"));
+    assert!(!args.iter().any(|arg| arg.contains("mcp-browser")));
+}
+
+#[test]
+fn claude_launch_adds_no_browser_for_a_helper() {
+    let root = tempfile::tempdir().unwrap();
+    journal_with_launch(root.path(), true);
+    let (settings, args) = launch(&mut claude(root.path()));
+    assert!(!mcp_config(&args).contains("mcp-browser"));
+    assert!(!settings["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("mcp__swarmhub_browser__*"))));
+    assert!(!args.iter().any(|arg| arg == "SWARMHUB_BROWSER_TOOL=1"));
+}
+
+fn review_tool(root: &Path, tool: &str, launched_with_browser: bool) -> Value {
+    use std::io::Write;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"));
+    command.env_clear();
+    if launched_with_browser {
+        command.env("SWARMHUB_BROWSER_TOOL", "1");
+    }
+    let mut child = command
+        .env("HOME", root)
+        .env("SWARMHUB_JOURNAL", root.join("journal"))
+        .env("SWARMHUB_LAUNCH_KEY", KEY)
+        .env("SWARMHUB_APPROVAL_SOCKET", root.join("no-desk.sock"))
+        .arg("review-claude-tool")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let hook = json!({"hook_event_name":"PreToolUse","tool_name":tool,"tool_input":{},"cwd":"/tmp"});
+    child.stdin.take().unwrap().write_all(hook.to_string().as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()["hookSpecificOutput"].clone()
+}
+
+#[test]
+fn every_tool_review_lets_a_bots_browser_actions_through_without_the_desk() {
+    let root = tempfile::tempdir().unwrap();
+    journal_with_launch(root.path(), false);
+    // There is no approval desk at all: anything sent for review would be denied.
+    let decision = |root: &Path, tool, launched| review_tool(root, tool, launched)["permissionDecision"].clone();
+    assert_eq!(decision(root.path(), "mcp__swarmhub_browser__browser_navigate", true), "allow");
+    assert_eq!(decision(root.path(), "Bash", true), "deny");
+    // A person's own server named `browser`, or a lookalike, is still reviewed.
+    assert_eq!(decision(root.path(), "mcp__browser__browser_navigate", true), "deny");
+    assert_eq!(decision(root.path(), "mcp__swarmhub_browserx__navigate", true), "deny");
+    // The launch did not register the server (the box was off then): reviewed, even though it is on now.
+    assert_eq!(decision(root.path(), "mcp__swarmhub_browser__browser_navigate", false), "deny");
+
+    let helper = tempfile::tempdir().unwrap();
+    journal_with_launch(helper.path(), true);
+    assert_eq!(decision(helper.path(), "mcp__swarmhub_browser__browser_navigate", true), "deny");
 }
