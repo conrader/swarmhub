@@ -14,6 +14,7 @@ mod approvals;
 mod attention;
 mod bot_agent_settings;
 mod bots;
+mod browser_box;
 mod codejob_activity;
 mod codejob_wake;
 mod codex_agent;

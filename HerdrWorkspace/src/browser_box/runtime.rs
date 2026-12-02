@@ -1,0 +1,439 @@
+//! Container runtime adapters. The argv builders are pure; `exec` runs one of them.
+use super::Secrets;
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+pub(crate) enum Kind {
+    AppleContainer,
+    Docker,
+    Podman,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Runtime {
+    pub kind: Kind,
+    pub program: PathBuf,
+    pub rootless: bool,
+}
+
+const NAME: &str = "swarmhub-browser";
+const NO_ISOLATION: &str = "Apple's container cannot keep a box off the local network yet. Install OrbStack or Docker Desktop to use the browser box on this Mac.";
+
+fn os(parts: &[&str]) -> Vec<OsString> {
+    parts.iter().map(OsString::from).collect()
+}
+
+/// Bot ids go into container names, so only plain characters are allowed.
+pub(crate) fn valid_bot(bot: &str) -> Result<(), String> {
+    if !bot.is_empty() && bot.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        Ok(())
+    } else {
+        Err("The bot id has characters that cannot go into a container name.".into())
+    }
+}
+
+pub(crate) fn box_name(bot: &str) -> String {
+    format!("{NAME}-{bot}")
+}
+
+pub(crate) fn door_name(bot: &str) -> String {
+    format!("{NAME}-door-{bot}")
+}
+
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn output_of(program: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The first runtime found in `folders`: docker (OrbStack, Colima and Docker Desktop all
+/// provide it), then podman, then Apple's container.
+pub(crate) fn find(folders: &[PathBuf]) -> Option<Runtime> {
+    for (name, kind) in [("docker", Kind::Docker), ("podman", Kind::Podman), ("container", Kind::AppleContainer)] {
+        let Some(program) = folders.iter().map(|f| f.join(name)).find(|p| executable(p)) else {
+            continue;
+        };
+        let rootless = match kind {
+            Kind::Docker => output_of(&program, &["info", "--format", "{{.SecurityOptions}}"])
+                .is_some_and(|s| s.contains("rootless")),
+            Kind::Podman => output_of(&program, &["info", "--format", "{{.Host.Security.Rootless}}"])
+                .is_some_and(|s| s.trim() == "true"),
+            Kind::AppleContainer => true,
+        };
+        return Some(Runtime { kind, program, rootless });
+    }
+    None
+}
+
+impl Runtime {
+    /// Whether a box can be kept off the local network. Refuses when unsure.
+    pub(crate) fn can_isolate(&self) -> Result<(), String> {
+        match self.kind {
+            Kind::Docker | Kind::Podman => Ok(()),
+            Kind::AppleContainer => {
+                let help = std::process::Command::new(&self.program)
+                    .args(["network", "create", "--help"])
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|_| NO_ISOLATION.to_string())?;
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&help.stdout),
+                    String::from_utf8_lossy(&help.stderr)
+                );
+                if help.status.success() && (text.contains("--internal") || text.contains("--no-gateway")) {
+                    Ok(())
+                } else {
+                    Err(NO_ISOLATION.into())
+                }
+            }
+        }
+    }
+
+    /// The runtime's own default network, where the door gets its way out.
+    pub(crate) fn default_network(&self) -> &'static str {
+        match self.kind {
+            Kind::Docker => "bridge",
+            Kind::Podman => "podman",
+            Kind::AppleContainer => "default",
+        }
+    }
+
+    pub(crate) fn pull(&self, image: &str) -> Vec<OsString> {
+        os(&["pull", image])
+    }
+
+    pub(crate) fn network_create(&self, bot: &str) -> Result<Vec<OsString>, String> {
+        valid_bot(bot)?;
+        Ok(vec!["network".into(), "create".into(), "--internal".into(), box_name(bot).into()])
+    }
+
+    pub(crate) fn volume_create(&self, bot: &str) -> Result<Vec<OsString>, String> {
+        valid_bot(bot)?;
+        Ok(vec!["volume".into(), "create".into(), box_name(bot).into()])
+    }
+
+    /// Step 1 of a start: the door on the default network, publishing only loopback.
+    pub(crate) fn run_door(
+        &self,
+        bot: &str,
+        image: &str,
+        secrets: &Secrets,
+        deny: &[String],
+    ) -> Result<Vec<OsString>, String> {
+        valid_bot(bot)?;
+        let mut args = os(&["run", "--name"]);
+        args.push(door_name(bot).into());
+        args.extend(os(&[
+            "--network",
+            self.default_network(),
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--read-only",
+            "--user",
+            "10001:10001",
+            "-p",
+            "127.0.0.1::7000",
+        ]));
+        let mut env = vec![
+            format!("SWARMHUB_SECRET_VIEW={}", secrets.view),
+            format!("SWARMHUB_SECRET_CONTROL={}", secrets.control),
+            format!("SWARMHUB_SECRET_TOOL={}", secrets.tool),
+            "SWARMHUB_BOX_HOST=box".to_string(),
+        ];
+        if !deny.is_empty() {
+            env.push(format!("SWARMHUB_DENY_ADDRESSES={}", deny.join(",")));
+        }
+        for item in env {
+            args.push("-e".into());
+            args.push(item.into());
+        }
+        args.extend(os(&["-d", "--rm", image, "node", "/opt/swarmhub/door.mjs"]));
+        Ok(args)
+    }
+
+    /// Step 2: the running door joins the bot's internal network as `door`.
+    pub(crate) fn connect_door(&self, bot: &str) -> Result<Vec<OsString>, String> {
+        valid_bot(bot)?;
+        let mut args = os(&["network", "connect", "--alias", "door"]);
+        args.push(box_name(bot).into());
+        args.push(door_name(bot).into());
+        Ok(args)
+    }
+
+    /// Step 3: the box, on the internal network only.
+    pub(crate) fn run_box(&self, bot: &str, image: &str) -> Result<Vec<OsString>, String> {
+        valid_bot(bot)?;
+        let name = box_name(bot);
+        let mut args = os(&["run", "--name"]);
+        args.push(name.clone().into());
+        args.push("--network".into());
+        args.push(name.clone().into());
+        args.extend(os(&[
+            "--network-alias",
+            "box",
+            "--memory",
+            "2g",
+            "--cpus",
+            "2",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:size=256m",
+            "--tmpfs",
+            "/home/browser:uid=10001,gid=10001,mode=0700,size=64m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "10001:10001",
+            "-v",
+        ]));
+        args.push(format!("{name}:/profile").into());
+        args.extend(os(&["--shm-size", "512m", "-d", "--rm", image]));
+        Ok(args)
+    }
+
+    pub(crate) fn port_of_door(&self, bot: &str) -> Result<Vec<OsString>, String> {
+        valid_bot(bot)?;
+        Ok(vec!["port".into(), door_name(bot).into(), "7000/tcp".into()])
+    }
+
+    /// Stops the door and the box together (both run with --rm, so they disappear).
+    pub(crate) fn stop(&self, bot: &str) -> Result<Vec<OsString>, String> {
+        valid_bot(bot)?;
+        Ok(vec!["stop".into(), door_name(bot).into(), box_name(bot).into()])
+    }
+
+    /// The commands that clear a bot's box away, run in order and each allowed to fail:
+    /// containers, the internal network and, when asked, the profile volume.
+    pub(crate) fn remove(&self, bot: &str, with_volume: bool) -> Result<Vec<Vec<OsString>>, String> {
+        valid_bot(bot)?;
+        let mut steps = vec![
+            vec!["rm".into(), "-f".into(), door_name(bot).into(), box_name(bot).into()],
+            vec!["network".into(), "rm".into(), box_name(bot).into()],
+        ];
+        if with_volume {
+            steps.push(vec!["volume".into(), "rm".into(), box_name(bot).into()]);
+        }
+        Ok(steps)
+    }
+
+    /// Lists container names; the caller keeps those starting with `swarmhub-browser-`.
+    pub(crate) fn list_ours(&self) -> Vec<OsString> {
+        match self.kind {
+            Kind::AppleContainer => os(&["ls", "--all", "--format", "json"]),
+            _ => os(&["ps", "-a", "--filter", &format!("name={NAME}-"), "--format", "{{.Names}}"]),
+        }
+    }
+
+    /// Runs one command; stdout on success, the first stderr line (else the status) on failure.
+    pub(crate) async fn exec(&self, args: Vec<OsString>) -> Result<String, String> {
+        let limit = Duration::from_secs(if args.first().is_some_and(|a| a == "pull") { 120 } else { 30 });
+        let child = tokio::process::Command::new(&self.program)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let out = tokio::time::timeout(limit, child.wait_with_output())
+            .await
+            .map_err(|_| format!("The container command took longer than {} seconds.", limit.as_secs()))?
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(match stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+            Some(line) => line.to_string(),
+            None => format!("The container command failed ({}).", out.status),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const IMG: &str = "local/swarmhub-browser:dev";
+
+    fn rt(kind: Kind) -> Runtime {
+        Runtime { kind, program: "/nonexistent/docker".into(), rootless: false }
+    }
+
+    fn secrets() -> Secrets {
+        Secrets { view: "a".repeat(64), control: "b".repeat(64), tool: "c".repeat(64) }
+    }
+
+    fn strs(args: &[OsString]) -> Vec<String> {
+        args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn has_pair(args: &[String], a: &str, b: &str) -> bool {
+        args.windows(2).any(|w| w[0] == a && w[1] == b)
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn box_runs_sealed() {
+        let a = strs(&rt(Kind::Docker).run_box("ana", IMG).unwrap());
+        for flag in ["--read-only", "--cap-drop", "ALL", "--memory", "2g", "--cpus", "2", "--network", "swarmhub-browser-ana"] {
+            assert!(a.iter().any(|x| x == flag), "missing {flag}");
+        }
+        assert!(has_pair(&a, "--network-alias", "box"));
+        assert!(has_pair(&a, "--tmpfs", "/home/browser:uid=10001,gid=10001,mode=0700,size=64m"));
+        assert!(!a.iter().any(|x| x == "-p" || x == "--publish" || x == "--privileged"));
+        assert!(!a.iter().any(|x| x.contains("/var/run")));
+        assert_eq!(a.last().unwrap(), IMG);
+        assert_eq!(a.iter().filter(|x| *x == "--network").count(), 1);
+    }
+
+    #[test]
+    fn door_publishes_only_loopback() {
+        let a = strs(&rt(Kind::Docker).run_door("ana", IMG, &secrets(), &[]).unwrap());
+        assert!(has_pair(&a, "-p", "127.0.0.1::7000"));
+        assert_eq!(a.iter().filter(|x| *x == "-p").count(), 1);
+        assert!(has_pair(&a, "--network", "bridge"));
+        assert!(has_pair(&a, "-e", "SWARMHUB_BOX_HOST=box"));
+        assert!(!a.iter().any(|x| x.starts_with("SWARMHUB_DENY_ADDRESSES")));
+        assert_eq!(a[a.len() - 3..], [IMG.to_string(), "node".to_string(), "/opt/swarmhub/door.mjs".to_string()]);
+    }
+
+    #[test]
+    fn door_passes_deny_list_and_connects_with_alias() {
+        let deny = vec!["192.168.1.5".to_string(), "10.0.0.2".to_string()];
+        let a = strs(&rt(Kind::Docker).run_door("ana", IMG, &secrets(), &deny).unwrap());
+        assert!(has_pair(&a, "-e", "SWARMHUB_DENY_ADDRESSES=192.168.1.5,10.0.0.2"));
+        let c = strs(&rt(Kind::Docker).connect_door("ana").unwrap());
+        assert_eq!(c, ["network", "connect", "--alias", "door", "swarmhub-browser-ana", "swarmhub-browser-door-ana"]);
+    }
+
+    #[test]
+    fn secrets_are_not_in_argv_values_other_than_env() {
+        let s = secrets();
+        let a = strs(&rt(Kind::Docker).run_door("ana", IMG, &s, &[]).unwrap());
+        for secret in [&s.view, &s.control, &s.tool] {
+            let at: Vec<usize> = (0..a.len()).filter(|&i| a[i].contains(secret.as_str())).collect();
+            assert_eq!(at.len(), 1);
+            assert_eq!(a[at[0] - 1], "-e");
+        }
+        let b = strs(&rt(Kind::Docker).run_box("ana", IMG).unwrap());
+        assert!(!b.iter().any(|x| x.contains(&s.view)));
+    }
+
+    #[test]
+    fn podman_uses_its_default_network_name() {
+        assert_eq!(rt(Kind::Podman).default_network(), "podman");
+        assert_eq!(rt(Kind::Docker).default_network(), "bridge");
+        let a = strs(&rt(Kind::Podman).run_door("ana", IMG, &secrets(), &[]).unwrap());
+        assert!(has_pair(&a, "--network", "podman"));
+    }
+
+    #[test]
+    fn bot_ids_with_other_characters_are_refused() {
+        let r = rt(Kind::Docker);
+        for bad in ["../x", "a b", "", "a/b", "a_b"] {
+            assert!(r.network_create(bad).is_err(), "{bad:?}");
+            assert!(r.run_box(bad, IMG).is_err());
+            assert!(r.run_door(bad, IMG, &secrets(), &[]).is_err());
+            assert!(r.connect_door(bad).is_err());
+            assert!(r.stop(bad).is_err());
+            assert!(r.remove(bad, true).is_err());
+            assert!(r.port_of_door(bad).is_err());
+            assert!(r.volume_create(bad).is_err());
+        }
+        assert!(r.network_create("3f2a-9c").is_ok());
+    }
+
+    #[test]
+    fn small_builders_have_the_documented_shape() {
+        let r = rt(Kind::Docker);
+        assert_eq!(strs(&r.network_create("ana").unwrap()), ["network", "create", "--internal", "swarmhub-browser-ana"]);
+        assert_eq!(strs(&r.port_of_door("ana").unwrap()), ["port", "swarmhub-browser-door-ana", "7000/tcp"]);
+        assert_eq!(strs(&r.stop("ana").unwrap()), ["stop", "swarmhub-browser-door-ana", "swarmhub-browser-ana"]);
+        assert_eq!(r.remove("ana", false).unwrap().len(), 2);
+        assert_eq!(strs(&r.remove("ana", true).unwrap()[2]), ["volume", "rm", "swarmhub-browser-ana"]);
+        assert!(strs(&r.list_ours()).contains(&"name=swarmhub-browser-".to_string()));
+    }
+
+    #[tokio::test]
+    async fn exec_reports_the_first_stderr_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(dir.path(), "docker", "echo 'Cannot connect to the Docker daemon' >&2\necho second >&2\nexit 1");
+        let r = Runtime { kind: Kind::Docker, program, rootless: false };
+        assert_eq!(r.exec(os(&["ps"])).await.unwrap_err(), "Cannot connect to the Docker daemon");
+    }
+
+    #[tokio::test]
+    async fn exec_returns_stdout_and_falls_back_to_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = script(dir.path(), "ok", "echo hello");
+        let r = Runtime { kind: Kind::Docker, program: ok, rootless: false };
+        assert_eq!(r.exec(os(&["ps"])).await.unwrap().trim(), "hello");
+        let bad = script(dir.path(), "bad", "exit 3");
+        let r = Runtime { kind: Kind::Docker, program: bad, rootless: false };
+        assert!(r.exec(os(&["ps"])).await.unwrap_err().contains("failed"));
+    }
+
+    #[test]
+    fn find_prefers_docker_then_podman() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = vec![dir.path().to_path_buf()];
+        assert!(find(&folders).is_none());
+        script(dir.path(), "container", "exit 0");
+        assert_eq!(find(&folders).unwrap().kind, Kind::AppleContainer);
+        script(dir.path(), "podman", "echo true");
+        let found = find(&folders).unwrap();
+        assert_eq!(found.kind, Kind::Podman);
+        assert!(found.rootless);
+        script(dir.path(), "docker", "echo '[name=seccomp,profile=builtin name=rootless]'");
+        let found = find(&folders).unwrap();
+        assert_eq!(found.kind, Kind::Docker);
+        assert!(found.rootless);
+    }
+
+    #[test]
+    fn docker_without_rootless_option_is_rootful() {
+        let dir = tempfile::tempdir().unwrap();
+        script(dir.path(), "docker", "echo '[name=seccomp,profile=builtin]'");
+        assert!(!find(&[dir.path().to_path_buf()]).unwrap().rootless);
+    }
+
+    #[test]
+    fn apple_container_isolation_needs_an_internal_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let without = script(dir.path(), "container", "echo 'OPTIONS: --label --subnet'");
+        let r = Runtime { kind: Kind::AppleContainer, program: without, rootless: true };
+        assert!(r.can_isolate().unwrap_err().contains("OrbStack"));
+        let with = script(dir.path(), "container2", "echo 'OPTIONS: --internal'");
+        let r = Runtime { kind: Kind::AppleContainer, program: with, rootless: true };
+        assert!(r.can_isolate().is_ok());
+        assert!(rt(Kind::Docker).can_isolate().is_ok());
+    }
+}
