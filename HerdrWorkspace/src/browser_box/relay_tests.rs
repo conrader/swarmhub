@@ -567,3 +567,115 @@ async fn a_call_after_the_bot_was_removed_starts_nothing() {
     let log = fs::read_to_string(r.dir.path().join("log")).unwrap();
     assert_eq!(log.lines().filter(|l| l.starts_with("volume create")).count(), 1, "{log}");
 }
+
+/// One side of a hand-made bridge connection for the client tests.
+struct FakeBridge {
+    read: std::io::BufReader<std::os::unix::net::UnixStream>,
+    write: std::os::unix::net::UnixStream,
+}
+
+impl FakeBridge {
+    fn accept(listener: &std::os::unix::net::UnixListener) -> FakeBridge {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut bridge = FakeBridge { read: std::io::BufReader::new(stream.try_clone().unwrap()), write: stream };
+        assert_eq!(bridge.recv()["launch"], "00112233445566778899aabbccddeeff");
+        bridge.send(json!({"ok":true}));
+        bridge
+    }
+    fn recv(&mut self) -> Value {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut self.read, &mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not JSON: {line:?}"))
+    }
+    /// Whether the client closed its side.
+    fn recv_end(&mut self) -> bool {
+        let mut line = String::new();
+        matches!(std::io::BufRead::read_line(&mut self.read, &mut line), Ok(0))
+    }
+    fn send(&mut self, message: Value) {
+        std::io::Write::write_all(&mut self.write, &[serde_json::to_vec(&message).unwrap(), b"\n".to_vec()].concat()).unwrap();
+    }
+}
+
+#[test]
+fn the_client_survives_a_bridge_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (mut agent_in, client_in) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (client_out, agent_out) = std::os::unix::net::UnixStream::pair().unwrap();
+    agent_out.set_read_timeout(Some(WAIT)).unwrap();
+    let mut agent_out = std::io::BufReader::new(agent_out);
+    let mut to_client = move |message: Value| {
+        std::io::Write::write_all(&mut agent_in, &[serde_json::to_vec(&message).unwrap(), b"\n".to_vec()].concat()).unwrap();
+    };
+    let mut from_client = || {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut agent_out, &mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap_or_else(|_| panic!("not JSON: {line:?}"))
+    };
+    let path = socket.clone();
+    let client = std::thread::spawn(move || run_client(&path, "00112233445566778899aabbccddeeff", client_in, client_out));
+
+    let mut bridge = FakeBridge::accept(&first);
+    to_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
+    assert_eq!(bridge.recv()["method"], "initialize");
+    bridge.send(json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}));
+    assert_eq!(from_client()["id"], 1);
+    to_client(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    assert_eq!(bridge.recv()["method"], "notifications/initialized");
+    to_client(call(2, "browser_navigate", "lost"));
+    assert_eq!(bridge.recv()["id"], 2);
+
+    // The bridge restarts mid-call: its socket closes and goes away for a moment.
+    drop(bridge);
+    drop(first);
+    fs::remove_file(&socket).unwrap();
+    assert_eq!(from_client(), tool_error(&json!(2), "The bridge restarted during this call; try again."));
+    // Sent while no bridge is there: it waits for the next one.
+    to_client(call(3, "browser_navigate", "again"));
+    std::thread::sleep(Duration::from_millis(300));
+    let second = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let mut bridge = FakeBridge::accept(&second);
+    let replayed = bridge.recv();
+    assert_eq!(replayed["method"], "initialize");
+    assert_eq!(replayed["params"]["protocolVersion"], "2025-06-18");
+    assert_ne!(replayed["id"], 1);
+    bridge.send(json!({"jsonrpc":"2.0","id":replayed["id"],"result":{"protocolVersion":"2025-06-18"}}));
+    assert_eq!(bridge.recv()["method"], "notifications/initialized");
+    let next = bridge.recv();
+    assert_eq!((next["id"].clone(), next["params"]["arguments"]["text"].clone()), (json!(3), json!("again")));
+    bridge.send(json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"again"}]}}));
+    // The replayed initialize's answer never reaches the agent: the next line is the call's.
+    assert_eq!(from_client()["id"], 3);
+    to_client(call(4, "browser_navigate", "more"));
+    assert_eq!(bridge.recv()["id"], 4);
+    bridge.send(json!({"jsonrpc":"2.0","id":4,"result":{}}));
+    assert_eq!(from_client()["id"], 4);
+
+    // The agent closes: the session ends normally.
+    drop(to_client);
+    assert!(bridge.recv_end());
+    drop(bridge);
+    assert_eq!(client.join().unwrap(), Ok(()));
+}
+
+#[test]
+fn the_client_gives_up_when_the_restarted_bridge_refuses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (_agent_in, client_in) = std::os::unix::net::UnixStream::pair().unwrap();
+    let path = socket.clone();
+    let client = std::thread::spawn(move || run_client(&path, "00112233445566778899aabbccddeeff", client_in, std::io::sink()));
+    drop(FakeBridge::accept(&first));
+    drop(first);
+    fs::remove_file(&socket).unwrap();
+    let second = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (stream, _) = second.accept().unwrap();
+    let mut hello = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(stream.try_clone().unwrap()), &mut hello).unwrap();
+    std::io::Write::write_all(&mut &stream, b"{\"refused\":\"This session does not belong to a SwarmHub bot.\"}\n").unwrap();
+    assert_eq!(client.join().unwrap(), Err("This session does not belong to a SwarmHub bot.".to_string()));
+}

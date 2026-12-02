@@ -68,38 +68,182 @@ pub(crate) fn client() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_client(socket: &Path, key: &str, mut input: impl io::Read + Send + 'static, mut output: impl io::Write) -> Result<(), String> {
-    let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| NO_WORKSPACE.to_string())?;
-    let mut hello = serde_json::to_vec(&json!({ "launch": key })).map_err(|_| NO_ANSWER.to_string())?;
+/// How long the client keeps trying to reach a bridge that went away (a restart), and how often.
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+const RETRY_MOST: Duration = Duration::from_secs(5);
+const RETRY_FOR: Duration = Duration::from_secs(120);
+const RESTARTED: &str = "The bridge restarted during this call; try again.";
+
+/// What the client's two threads share: the bridge connection of the moment, the session's
+/// opening (replayed to a new bridge), and the requests the bridge has not answered yet.
+#[derive(Default)]
+struct ClientState {
+    upstream: Option<std::os::unix::net::UnixStream>,
+    /// Lines the agent sent while no bridge was connected; they go to the next one.
+    waiting: Vec<Vec<u8>>,
+    initialize: Option<Value>,
+    initialized: Option<Value>,
+    /// Requests sent to the current bridge, by their id as JSON text.
+    pending: HashMap<String, (Value, String)>,
+    input_done: bool,
+}
+
+enum Opened {
+    Refused(String),
+    Unreachable(String),
+}
+
+/// Connects to `browser.sock` and passes the hello; the reader is positioned after the `ok` line.
+fn open_bridge(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), Opened> {
+    let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+    let mut hello = serde_json::to_vec(&json!({ "launch": key })).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
     hello.push(b'\n');
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    (&stream).write_all(&hello).map_err(|_| NO_WORKSPACE.to_string())?;
-    let mut reader = io::BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    (&stream).write_all(&hello).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+    let mut reader = io::BufReader::new(stream.try_clone().map_err(|e| Opened::Unreachable(e.to_string()))?);
     let mut first = Vec::new();
-    (&mut reader).take(4096).read_until(b'\n', &mut first).map_err(|_| NO_ANSWER.to_string())?;
-    let first: Value = serde_json::from_slice(&first).map_err(|_| NO_ANSWER.to_string())?;
+    (&mut reader).take(4096).read_until(b'\n', &mut first).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
+    let first: Value = serde_json::from_slice(&first).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
     if let Some(refused) = first["refused"].as_str() {
-        return Err(refused.to_string());
+        return Err(Opened::Refused(refused.to_string()));
     }
     if first["ok"] != true {
-        return Err(NO_ANSWER.into());
+        return Err(Opened::Unreachable(NO_ANSWER.into()));
     }
     let _ = stream.set_read_timeout(None);
-    let mut upstream = stream;
-    std::thread::spawn(move || {
-        let _ = io::copy(&mut input, &mut upstream);
-        let _ = upstream.shutdown(std::net::Shutdown::Write);
-    });
+    Ok((stream, reader))
+}
+
+fn line_of(message: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(message).unwrap_or_default();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// Pipes the agent's lines to the bridge and the bridge's lines back. When the bridge goes away
+/// (a restart), the requests it owed are answered with an error and the client connects again,
+/// replaying the session's `initialize` (its answer is not passed on) and `initialized`.
+fn run_client(socket: &Path, key: &str, input: impl io::Read + Send + 'static, mut output: impl io::Write) -> Result<(), String> {
+    let (stream, mut reader) = open_bridge(socket, key).map_err(|(Opened::Refused(why) | Opened::Unreachable(why))| why)?;
+    let state = Arc::new(std::sync::Mutex::new(ClientState { upstream: Some(stream), ..ClientState::default() }));
+    let feeding = state.clone();
+    std::thread::spawn(move || feed(input, &feeding));
+    let mut replays: u64 = 0;
+    let mut replay_id: Option<Value> = None;
     loop {
-        let chunk = match reader.fill_buf() {
-            Ok([]) | Err(_) => return Ok(()),
-            Ok(chunk) => chunk,
-        };
-        let n = chunk.len();
-        if output.write_all(chunk).and_then(|()| output.flush()).is_err() {
-            return Ok(());
+        let mut line = Vec::new();
+        let read = reader.read_until(b'\n', &mut line);
+        if matches!(read, Ok(n) if n > 0) {
+            let message: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+            if message.get("method").is_none()
+                && let Some(id) = message.get("id")
+            {
+                if replay_id.as_ref() == Some(id) {
+                    replay_id = None;
+                    continue; // The answer to the replayed initialize: the agent already has one.
+                }
+                state.lock().unwrap().pending.remove(&id.to_string());
+            }
+            if output.write_all(&line).and_then(|()| output.flush()).is_err() {
+                return Ok(());
+            }
+            continue;
         }
-        reader.consume(n);
+        // The bridge went away. Without more input from the agent, the session is simply over.
+        let owed: Vec<(Value, String)> = {
+            let mut s = state.lock().unwrap();
+            if s.input_done {
+                return Ok(());
+            }
+            s.upstream = None;
+            s.waiting.clear();
+            s.pending.drain().map(|(_, request)| request).collect()
+        };
+        for (id, method) in owed {
+            if output.write_all(&line_of(&failed(&id, &method, RESTARTED))).and_then(|()| output.flush()).is_err() {
+                return Ok(());
+            }
+        }
+        let (stream, next) = reconnect(socket, key)?;
+        reader = next;
+        let mut s = state.lock().unwrap();
+        let mut stream = stream;
+        let mut opening = Vec::new();
+        if let Some(mut initialize) = s.initialize.clone() {
+            replays += 1;
+            let id = Value::String(format!("swarmhub-client-replay-{replays}"));
+            initialize["id"] = id.clone();
+            replay_id = Some(id);
+            opening.extend(line_of(&initialize));
+        }
+        if let Some(initialized) = &s.initialized {
+            opening.extend(line_of(initialized));
+        }
+        // What the agent sent meanwhile follows the opening.
+        for waiting in s.waiting.drain(..) {
+            opening.extend(waiting);
+        }
+        if stream.write_all(&opening).is_err() {
+            continue; // Gone again: the next read sees it.
+        }
+        if s.input_done {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        s.upstream = Some(stream);
+    }
+}
+
+/// Tries to reach the bridge again, with growing pauses, for up to `RETRY_FOR`.
+fn reconnect(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), String> {
+    let deadline = std::time::Instant::now() + RETRY_FOR;
+    let mut pause = RETRY_FIRST;
+    loop {
+        std::thread::sleep(pause);
+        match open_bridge(socket, key) {
+            Ok(opened) => return Ok(opened),
+            Err(Opened::Refused(why)) => return Err(why),
+            Err(Opened::Unreachable(why)) if std::time::Instant::now() >= deadline => return Err(why),
+            Err(Opened::Unreachable(_)) => pause = (pause * 2).min(RETRY_MOST),
+        }
+    }
+}
+
+/// The agent's side: each line is noted (opening, requests) and sent to the bridge of the moment,
+/// or kept for the next one while there is none. Only this thread writes to a published bridge
+/// connection; the reconnecting thread writes the opening and kept lines before publishing it.
+fn feed(input: impl io::Read, state: &std::sync::Mutex<ClientState>) {
+    let mut input = io::BufReader::new(input);
+    loop {
+        let mut line = Vec::new();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let message: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+        let mut s = state.lock().unwrap();
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            match method {
+                "initialize" => s.initialize = Some(message.clone()),
+                "notifications/initialized" => s.initialized = Some(message.clone()),
+                _ => {}
+            }
+            if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
+                s.pending.insert(id.to_string(), (id.clone(), method.to_string()));
+            }
+        }
+        // Written outside the lock: a bridge slow to read must not stop answers from being noted.
+        let Some(mut up) = s.upstream.as_ref().and_then(|up| up.try_clone().ok()) else {
+            s.waiting.push(line);
+            continue;
+        };
+        drop(s);
+        // A failed write is a bridge that went away: the request is answered when that is noticed.
+        let _ = up.write_all(&line);
+    }
+    let mut s = state.lock().unwrap();
+    s.input_done = true;
+    if let Some(up) = &s.upstream {
+        let _ = up.shutdown(std::net::Shutdown::Write);
     }
 }
 
