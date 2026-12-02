@@ -44,7 +44,7 @@ import Testing
         defer { window.orderOut(nil); window.contentView = nil }
 
         func visible(_ string: String) -> TranscriptTextView? {
-            descendants(host, of: TranscriptTextView.self).first { $0.string == string && !$0.visibleRect.isEmpty }
+            descendants(host, of: TranscriptTextView.self).first { $0.string == string && !$0.visibleRect.intersection($0.bounds).isEmpty }
         }
         func copy() throws -> String? {
             let change = NSPasteboard.general.changeCount

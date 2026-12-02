@@ -206,7 +206,9 @@ import SwiftUI
         var nearest: TranscriptTextView?
         var best = (CGFloat.infinity, CGFloat.infinity)
         for view in views.allObjects where view.window === window && !view.isHiddenOrHasHiddenAncestor {
-            let visible = view.visibleRect
+            // Views don't clip to their bounds (macOS 14+), so `visibleRect` is the whole
+            // clipped viewport for every run. Only the run's own on-screen part counts.
+            let visible = view.visibleRect.intersection(view.bounds)
             guard !visible.isEmpty else { continue }
             let rect = view.convert(visible, to: nil)
             let dy = max(0, max(rect.minY - pointer.y, pointer.y - rect.maxY))
