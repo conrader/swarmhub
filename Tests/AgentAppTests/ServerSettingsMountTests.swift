@@ -65,7 +65,10 @@ import Vision
     let fixture = ServerFixture { _ in
         (200, ["agents": [], "templates": [], "remote_hosts": ["phone.example.test:8444"]] as [String: Any])
     }
-    try await withMountedBlock(PhonePairingBlock(server: fixture.server), fixture: fixture) { host in
+    try await withMountedBlock(VStack(alignment: .leading, spacing: 0) {
+        Text("Connection")
+        PhonePairingBlock(server: fixture.server)
+    }, fixture: fixture) { host in
         try await waitUntil(timeout: .seconds(10)) { fixture.paths == ["/api/workspace"] }
         let text = try await mountedText(host)
         #expect(text.contains("Connect your iPhone") && text.contains("Show QR code"))
