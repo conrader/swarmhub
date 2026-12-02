@@ -13,7 +13,7 @@ import SwiftUI
     /// The wizard, step by step.
     static let wizard = ["herdr-w1-where", "herdr-w1-where-ssh", "herdr-w2-this-mac-testing", "herdr-w2-this-mac-nothing", "herdr-w2-this-mac-connected", "herdr-w2-ssh",
                          "herdr-w2-ssh-refused", "herdr-w2-ssh-no-service", "herdr-w2-address", "herdr-w2-address-wrong-key", "herdr-w2-address-unreachable",
-                         "herdr-w2-no-core", "herdr-w2-no-programs", "herdr-w3-main-bot", "herdr-w3-main-bot-reading", "herdr-w3-main-bot-keep", "herdr-w3-main-bot-name-taken",
+                         "herdr-w2-no-core", "herdr-w2-no-programs", "herdr-w3-ais", "herdr-w3-main-bot", "herdr-w3-main-bot-reading", "herdr-w3-main-bot-keep", "herdr-w3-main-bot-name-taken",
                          "herdr-w3-main-bot-one-program", "herdr-w4-more-bots", "herdr-w4-more-bots-ticked", "herdr-w5-chat"]
     static let other = ["herdr-settings-servers", "herdr-settings-simple", "herdr-editor-advanced", "herdr-editor-second-bot", "herdr-bot-request",
                         "herdr-helpers-sidebar", "herdr-helpers-details", "herdr-helper-view", "herdr-helper-settings", "herdr-main-chat", "herdr-asker-chat", "herdr-editor-not-main", "herdr-model-tab", "herdr-model-overview", "herdr-model-no-list", "herdr-model-header",
@@ -34,10 +34,10 @@ import SwiftUI
     /// needs a hand (a server from before updates, an update that was undone, a project server whose Herdr is old).
     static let updates = ["herdr-updates-current", "herdr-updates-available", "herdr-updates-working", "herdr-updates-attention"]
     /// Connect on this Mac, from nothing to ready: the offer to set it up (with Herdr Core to install, and already
-    /// there), the download, the setup, a port another program holds, the AIs being checked, one AI with a question
-    /// for the person, both ready, no AI program on this Mac; and Settings after the service was removed.
-    static let thisMac = ["herdr-mac-offer", "herdr-mac-offer-core-there", "herdr-mac-fetching", "herdr-mac-installing", "herdr-mac-port-busy", "herdr-mac-ai-checking",
-                          "herdr-mac-ai-asks", "herdr-mac-ai-ready", "herdr-mac-no-ai", "herdr-mac-removed"]
+    /// there), the download, the setup, a port another program holds, connected with no AI yet, its AIs being read,
+    /// its AIs with one to install and one to sign in; and Settings after the service was removed.
+    static let thisMac = ["herdr-mac-offer", "herdr-mac-offer-core-there", "herdr-mac-fetching", "herdr-mac-installing", "herdr-mac-port-busy", "herdr-mac-no-ai",
+                          "herdr-mac-ai-checking", "herdr-mac-ais", "herdr-mac-removed"]
     static let inspector = ["herdr-model-tab-narrow", "herdr-routines-details", "herdr-media-details"]
     static let names = inspector + wizard + other + skills + projects + statuses + updates + thisMac + HeadlessSkillLibraryShots.names
 
@@ -46,9 +46,9 @@ import SwiftUI
         let folder = "/Users/you/swarmhub-agents"
         return HerdrLocalReport(version: "0.8.0", target: "aarch64-macos", canInstall: true, program: "/Users/you/.local/bin/swarmhub-herdr", port: HerdrServer.defaultPort,
             service: .init(installed: true, loaded: true, answers: true, pid: 4242, label: "service"), core: .init(installed: true, path: "/Users/you/.local/bin/hc", version: "0.1.21", running: true),
-            programs: [.init(id: "one", name: "Claude", installed: found, template: "starter-one", how: "Install Claude Code from claude.com/claude-code, then open Terminal, type claude, and sign in.",
+            programs: [.init(id: "one", name: "Claude", installed: found, template: "starter-one", how: "Install curl and bash on this computer, then choose Install in SwarmHub.",
                              firstTime: "The first time, Claude Code asks whether it may work in your bots’ folder (\(folder)). “Yes, I trust this folder” lets it read, change and run files there."),
-                       .init(id: "two", name: "Codex", installed: found, template: "starter-two", how: "Install Codex from developers.openai.com/codex, then open Terminal, type codex, and sign in.",
+                       .init(id: "two", name: "Codex", installed: found, template: "starter-two", how: "Install Codex on this computer from developers.openai.com/codex, then sign in from SwarmHub.",
                              firstTime: "The first time, Codex asks you to review three small commands that SwarmHub adds so the app can show Codex’s steps and save its replies. They only report what Codex does. “Trust all and continue” lets Codex run them.")],
             agentsFolder: folder)
     }
@@ -60,30 +60,25 @@ import SwiftUI
         func setup(_ phase: HerdrLocalSetup) -> SetupFlow { var flow = nothing; flow.apply(.localSetup(phase)); return flow }
         let report = localReport(found: true)
         var connected = local; connected.apply(.herdrTest(.connected(server: thisMac, key: nil, offer: offer))); connected.apply(.localReport(report))
-        func checks(_ first: HerdrAICheck.State, _ second: HerdrAICheck.State) -> SetupFlow {
-            var flow = connected
-            for (program, state) in zip(offer.programs, [first, second]) {
-                flow.apply(.aiCheck(HerdrAICheck(template: program.template, name: program.name, state: state, note: report.program(template: program.template)?.firstTime)))
-            }
-            return flow
-        }
-        let question = HerdrAICheck.question(from: """
-            ──────────────────────────────────────────────
-             Accessing workspace:
-
-             /Users/you/swarmhub-agents
-
-             Quick safety check: Is this a project you created or one you trust?
-
-             ❯ No, exit
-               Yes, I trust this folder
-
-             Enter to confirm · Esc to cancel
-            """)
         var none = local; none.apply(.herdrTest(.connected(server: thisMac, key: nil, offer: HerdrOffer()))); none.apply(.localReport(localReport(found: false)))
+        var reading = connected; reading.apply(.advance)
+        var rows = reading; rows.apply(.aiRows(aiRows(signedIn: false)))
         return [setup(.offer(hasCore: false)), setup(.offer(hasCore: true)), setup(.working(.checkingRelease)), setup(.working(.installing)),
-                setup(.failed(WizardCopy.portBusy(HerdrServer.defaultPort))), checks(.checking, .checking),
-                checks(.asks(screen: question, agent: .init(address: "t1", createdMs: 1)), .ready), checks(.ready, .ready), none]
+                setup(.failed(WizardCopy.portBusy(HerdrServer.defaultPort))), none, reading, rows]
+    }
+
+    /// "Your AIs" for `offer`: Claude signed in (or signed out), Codex signed out, Gemini CLI to install and
+    /// OpenCode that the server cannot install. Made up.
+    static func aiRows(signedIn: Bool = true) -> [HerdrAIRow] {
+        [HerdrAIRow(id: "claude", name: "Claude Code", template: "starter-one", state: signedIn ? .signedIn : .signedOut(canSignIn: true)),
+         HerdrAIRow(id: "codex", name: "Codex", template: "starter-two", state: .signedOut(canSignIn: true)),
+         HerdrAIRow(id: "gemini", name: "Gemini CLI", state: .notInstalled(canInstall: true, how: "")),
+         HerdrAIRow(id: "opencode", name: "OpenCode", state: .notInstalled(canInstall: false, how: "Install OpenCode 2.3 or later on this computer from opencode.ai, then connect your provider in it."))]
+    }
+
+    /// Continue on Connect and on "Your AIs", with the AIs of `aiRows` read.
+    static func throughAIs(_ flow: SetupFlow) -> SetupFlow {
+        var flow = flow; flow.apply(.advance); flow.apply(.aiRows(aiRows())); flow.apply(.advance); return flow
     }
 
     /// The states of Software Update in the order of `updates`, for a first and a second server. All made up.
@@ -176,14 +171,16 @@ import SwiftUI
         var noCore = address; noCore.apply(.herdrTest(.failed(HerdrSetupProblem.noCore.line(for: typed))))
         var noPrograms = address; noPrograms.apply(.herdrTest(.connected(server: typed, key: "synthetic", offer: HerdrOffer())))
         var connected = ssh; connected.apply(.herdrTest(.connected(server: server, key: nil, offer: offer)))
-        var mainBot = connected; mainBot.apply(.advance)
+        var ais = connected; ais.apply(.advance); ais.apply(.aiRows(aiRows()))
+        let mainBot = throughAIs(connected)
         let existing = [HerdrSetupBot(id: UUID(), name: "Jarvis", isMain: true, template: "starter-one"), HerdrSetupBot(id: UUID(), name: "Research", isMain: false, template: "starter-one")]
-        var keep = ssh; keep.apply(.herdrTest(.connected(server: server, key: nil, offer: offer), bots: existing)); keep.apply(.advance)
+        var keep = ssh; keep.apply(.herdrTest(.connected(server: server, key: nil, offer: offer), bots: existing)); keep = throughAIs(keep)
         var taken = keep; taken.mainBot.keep = nil; taken.mainBot.name = "Research"
         var oneProgram = ssh; oneProgram.apply(.herdrTest(.connected(server: server, key: nil, offer: HerdrOffer(programs: [offer.programs[1]])))); oneProgram.apply(.advance)
+        oneProgram.apply(.aiRows([HerdrAIRow(id: "codex", name: "Codex", template: "starter-two", state: .signedIn)])); oneProgram.apply(.advance)
         var more = mainBot; more.mainBot.instructions = "You run my projects and keep me posted."; more.apply(.advance)
         var ticked = more; ticked.moreBots = ["starter-two"]
-        return [SetupFlow(), whereSSH, local, nothing, localConnected, ssh, refused, noService, address, wrongKey, unreachable, noCore, noPrograms,
+        return [SetupFlow(), whereSSH, local, nothing, localConnected, ssh, refused, noService, address, wrongKey, unreachable, noCore, noPrograms, ais,
                 mainBot, SetupFlow(saved: server), keep, taken, oneProgram, more, ticked]
     }
 
@@ -194,29 +191,28 @@ import SwiftUI
         for (name, flow) in zip(wizard, wizardFlows(server: server, thisMac: store.herdrServers[0])) {
             write(name, await png(AnyView(SetupView(preset: flow, presetTesting: name.hasSuffix("-testing"))), store, HeadlessSetup.size))
         }
-        // Connect on this Mac, from nothing to ready. A screen with a question on it is taller than the window.
+        // Connect on this Mac, from nothing to ready.
         for (name, flow) in zip(thisMac, localFlows(thisMac: store.herdrServers[0])) {
-            let tall = name == "herdr-mac-ai-asks" ? NSSize(width: HeadlessSetup.size.width, height: 860) : HeadlessSetup.size
-            write(name, await png(AnyView(SetupView(preset: flow, presetHeight: tall.height)), store, tall))
+            write(name, await png(AnyView(SetupView(preset: flow)), store, HeadlessSetup.size))
         }
         do {
             let removed = HerdrLocalRemoval(did: ["Stopped the SwarmHub service.", "Removed the background service, so it no longer starts at login.", "Removed the access key.", "Removed the SwarmHub service program."],
                                             kept: ["Your conversations, in /Users/you/.local/state/swarmhub-herdr.", "Your bots' files, in /Users/you/swarmhub-agents.", "Herdr Core, which other apps may use."])
             let size = NSSize(width: 570, height: 420)
             let view = LocalServiceRemoval(shown: .constant(true), preset: removed).padding(.horizontal, 28).padding(.vertical, 22).frame(width: size.width, height: size.height, alignment: .topLeading).background(AppColor.panel)
-            write(thisMac[9], await png(AnyView(view), store, size))
+            write(thisMac[thisMac.count - 1], await png(AnyView(view), store, size))
         }
         // The chat the wizard ends in: the app has asked the new main bot to say hello, and the reply row says that it is starting.
         do {
             let landing = SetupPreview.makeStore(backendFactory: { _ in MockBackend() }); landing.isSetupPreview = false
-            var flow = wizardFlows(server: server, thisMac: landing.herdrServers[0])[19]; flow.mainBot.instructions = ""
+            var flow = wizardFlows(server: server, thisMac: landing.herdrServers[0])[20]; flow.mainBot.instructions = ""
             let size = NSSize(width: 860, height: 420)
             if let main = try? landing.commitSetupWizard(server: flow.herdrServer, key: nil, main: flow.mainBot, more: flow.moreChosen, offer: flow.herdrOffer) {
                 landing.defaults.set(AppStore.introStarted, forKey: AppStore.herdrIntroKey(main.id))
                 let hello = ChatMessage(role: .assistant, content: "", createdAt: .now - 6, isStreaming: true, metadata: [TurnKey.agent: HerdrTurnStatus.starting(program: "Claude").code], turnState: .incomplete)
                 main.messages = [ChatMessage(role: .user, content: HerdrIntro.note(name: main.name), createdAt: .now - 6, metadata: [HerdrIntro.Key.kind: HerdrIntro.first]), hello]
-                write(wizard[20], await png(AnyView(ChatView(bot: main).frame(width: size.width, height: size.height)), landing, size))
-            } else { write(wizard[20], nil) }
+                write(wizard[21], await png(AnyView(ChatView(bot: main).frame(width: size.width, height: size.height)), landing, size))
+            } else { write(wizard[21], nil) }
         }
 
         store.saveHerdrServer(store.herdrServers[0], token: nil); store.saveHerdrServer(server, token: nil)

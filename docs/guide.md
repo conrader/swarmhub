@@ -21,9 +21,9 @@ A bot in the app is one agent on a Herdr server: an agent program such as Claude
 
 Bots work on a computer that runs two programs: Herdr Core, which keeps each bot's AI program running, and the SwarmHub service (the bridge), which the app talks to. That computer is this Mac or a server.
 
-**This Mac.** You install nothing by hand. Choose **This Mac** in the setup window and press **Set Up This Mac**; [This Mac](#this-mac) says what that does. You need at least one AI program on the Mac that you have signed in to, such as Claude Code or Codex.
+**This Mac.** You install nothing by hand. Choose **This Mac** in the setup window and press **Set Up This Mac**; [This Mac](#this-mac) says what that does. The next step, **Your AIs**, installs and signs in an AI such as Claude Code or Codex.
 
-**A server.** In the setup wizard or Settings → Servers → Add a server, enter the SSH destination and test the connection. If the workspace is missing, choose **Set up on server**. The app installs the workspace for that SSH account and checks the connection again. During a bot move, the same installer is called **Set up over SSH**. For manual setup, follow [Run locally](../HerdrWorkspace/README.md#run-locally) there: `swarmhub-herdr service run` starts an installed service, starts Herdr Core when it is not running, and keeps the access key in `~/.config/swarmhub-herdr/token`, which is where the app looks for it. Herdr Core needs at least one agent template, for example for Claude Code or Codex. An AI program asks a person a question the first time it works in a new folder; `swarmhub-herdr service prepare` on the server answers those for the bots' folder ([what it does](#what-setting-up-this-mac-does), under the switch), or open each program once in that folder and answer yourself.
+**A server.** In the setup wizard or Settings → Servers → Add a server, enter the SSH destination and test the connection. If the workspace is missing, choose **Set up on server**. The app installs the workspace for that SSH account and checks the connection again. During a bot move, the same installer is called **Set up over SSH**. For manual setup, follow [Run locally](../HerdrWorkspace/README.md#run-locally) there: `swarmhub-herdr service run` starts an installed service, starts Herdr Core when it is not running, and keeps the access key in `~/.config/swarmhub-herdr/token`, which is where the app looks for it. The setup window's **Your AIs** step then installs and signs in the server's AIs. An AI program asks a person a question the first time it works in a new folder; `swarmhub-herdr service prepare` on the server answers those for the bots' folder ([what it does](#what-setting-up-this-mac-does), under the switch), or open each program once in that folder and answer yourself.
 
 **Signing in over SSH.** When the server offers password login, enter your SSH username and password in SwarmHub’s **Sign In** window. You can retry there if the password is rejected. SwarmHub remembers the password until you quit. For key-based login, use a key the server already accepts. If needed, select its private key on the Mac under **Connection details → SSH key file**. Signing in with a password does not generate or install an SSH key.
 
@@ -50,9 +50,10 @@ The screens in this guide are rendered by the app with sample content.
 
 1. **Where.** Choose **This Mac** or **A server**, which the app reaches with your SSH login. **Advanced** holds a third way, **A server by address**, for a server whose port you already forwarded to this Mac. "Get a ready-made server from us" is marked "Coming soon" and cannot be chosen.
 2. **Connect.** This Mac needs nothing typed and is checked as soon as you press **Continue**; when it is not set up yet, the window says what it will install and the button reads **Set Up This Mac** ([This Mac](#this-mac)). For a server, enter the host or SSH alias you use in Terminal, such as `studio` or `deploy@studio`, then press **Connect**. The app tries your Mac’s SSH settings first. If the server accepts passwords and your key doesn’t sign you in, SwarmHub asks for your username and password. It remembers a successful password for this app session. After quitting, you can sign in again from **Settings → Servers → Check connection**. If you need to choose a key file, open **Connection details**. Unlock a passphrase-protected key with `ssh-add` first. For a server by address, give the address and the access key. **Connection details** holds what few people type: the access key (the app finds it by itself on this Mac and over SSH), the port, and a name for the server. When the check fails, the window says what is wrong and the button reads **Try again**.
-3. **Main bot.** Choose **More options** to continue through the optional steps, or create the bot here to go straight to chat. Create the server's main bot: an avatar, a name, an **AI** and a **Model**. Or choose a bot that is already on that server. Instructions are added later, in the bot's settings.
-4. **More bots.** Local first-run setup starts with one main bot. When adding a server separately, this optional step lets you select additional bots explicitly.
-5. **Projects.** Optional, and only on a server that can add project servers. If your projects are on another server, add it here and name a first project; see [Projects on other servers](#projects-on-other-servers). To skip it, press the last button.
+3. **Your AIs.** One row per AI the server knows: Claude Code, Codex, Gemini CLI, OpenCode and Antigravity CLI. **Install** puts an AI on the server: Claude Code with Anthropic's own installer, into `~/.local/bin` (the server needs curl and bash), and Codex, Gemini CLI and OpenCode with npm (the server needs Node.js). **Sign in** runs the AI's own sign-in on the server and shows it here: open the sign-in page on any device, sign in, and copy the code back when the AI asks for one. A check mark means it is signed in. **Continue** opens once one AI is ready, and the main bot starts on a signed-in one. OpenCode shows **Ready**: its provider is set up in OpenCode itself.
+4. **Main bot.** Choose **More options** to continue through the optional steps, or create the bot here to go straight to chat. Create the server's main bot: an avatar, a name, an **AI** and a **Model**. Or choose a bot that is already on that server. Instructions are added later, in the bot's settings.
+5. **More bots.** Local first-run setup starts with one main bot. When adding a server separately, this optional step lets you select additional bots explicitly.
+6. **Projects.** Optional, and only on a server that can add project servers. If your projects are on another server, add it here and name a first project; see [Projects on other servers](#projects-on-other-servers). To skip it, press the last button.
 
 The window ends in the main bot's chat.
 
@@ -69,13 +70,13 @@ More detail on the ways to connect: [Use the Mac app](../HerdrWorkspace/README.m
 | Access | Recommended for a new bot |
 | --- | --- |
 | Codex | Sol when offered, then Terra, then the first listed model. |
-| Claude Code | Sonnet when offered, then the first listed model. Sign in to Claude Code with the account whose plan you want to use. |
+| Claude Code | Sonnet when offered, then the first listed model. Sign in to Claude Code, from **Your AIs**, with the account whose plan you want to use. |
 | Both | Start with a single main bot. Choose Codex or Claude Code for it and for each additional bot you need. |
 | API provider | OpenCode’s configured default. Pick an explicit provider/model entry to use another model, such as DeepSeek or Qwen. |
-| Personal Google account (including Google AI Pro or Ultra) | Antigravity CLI. Sign in with `agy` on the machine that runs the bot. |
+| Personal Google account (including Google AI Pro or Ultra) | Antigravity CLI. Sign in from **Your AIs**, or from a bot's Overview. |
 | Gemini CLI (beta) | Auto uses the CLI’s model choice. Use this client with an account or API configuration supported by Google for Gemini CLI. |
 
-If you installed Antigravity CLI after setting up SwarmHub, open **Settings → AIs on this Mac**, choose **Scan again**, then **Add AI** beside Antigravity CLI. Choose the new runtime in the bot’s Model panel. Google moved personal Gemini CLI sign-in to Antigravity. [Google’s account and migration guide](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals)
+If you installed Antigravity CLI after setting up SwarmHub, open the setup window again and choose **Add** beside it in **Your AIs**, or use **Settings → Servers**. Choose the new runtime in the bot’s Model panel. Google moved personal Gemini CLI sign-in to Antigravity. [Google’s account and migration guide](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals)
 
 **Gemini (beta)** is the standalone Gemini CLI. It is listed last and is never chosen for you while another AI is installed. Where you choose it, the app says what it cannot do yet: its reply arrives all at once, it asks for permission in its terminal (**Open terminal**) and not in the chat, and a model change applies the next time it starts. If you refuse a step there, press **Stop** in the chat before the next message. More in [Run Gemini CLI (beta)](../HerdrWorkspace/README.md#run-gemini-cli-beta).
 
@@ -124,16 +125,16 @@ Choose **This Mac** in the setup window and your bots work on the Mac you are si
 - Claude Code asks whether it may work in a new folder. With the switch on, SwarmHub tells Claude Code to trust the bots' folder, and only that folder: one entry in Claude Code's own settings file, `projects["<your home>/swarmhub-agents"].hasTrustDialogAccepted` in `~/.claude.json`, which is the entry Claude Code's documentation names for doing this by hand. Everything else in that file stays exactly as it was, and a copy of the file as it was is kept beside it (`~/.claude.json.before-swarmhub`). In a folder it trusts, Claude Code also uses settings files it finds there.
 - Codex asks to review the three commands SwarmHub gives it to show its steps and save its replies. With the switch on, the service tells Codex at each start that exactly those three commands are trusted. Nothing is written into Codex's settings.
 
-Gemini CLI (beta) needs neither answer. Its hooks are a small settings file SwarmHub keeps in each bot's own folder, and that folder is trusted only for the session SwarmHub starts, whatever the switch says. When Gemini asks for an authorization code, choose **Sign in here** in setup or in the chat. This opens that Gemini session inside SwarmHub. Finish the provider’s sign-in there. If your first message was held, choose **Retry** in chat.
+Gemini CLI (beta) needs neither answer. Its hooks are a small settings file SwarmHub keeps in each bot's own folder, and that folder is trusted only for the session SwarmHub starts, whatever the switch says. To sign in to Gemini, choose **Sign in** in **Your AIs**, or **Sign in here** when a chat asks. Gemini CLI asks how to sign in; choose one, open the sign-in page, and paste the code it shows back into Gemini. The sheet closes once Gemini is ready, and a message that waited is sent.
 
 Nothing else is answered for you: an AI's questions about running a command or changing a file stay yours, and no permission or sandbox setting is changed. If a program's settings are not in a form SwarmHub knows, it changes nothing and the program may ask you to review its settings when it starts.
 
-When the Mac is ready, **Your AIs** shows **Installed** when the local service finds Codex. The scan does not start a Codex session. SwarmHub starts Codex bots with the optional startup update check disabled. For Claude Code, the wizard checks whether it can take a task and offers **Answer in Terminal** for first-run questions. OpenCode’s API-backed template starts when you send its first task.
+When the Mac is ready, **Your AIs** shows each AI and whether it is signed in, without starting a bot. SwarmHub starts Codex bots with the optional startup update check disabled. A question an AI asks the first time it starts shows above the chat's message box, with **Answer here**. OpenCode’s API-backed template starts when you send its first task.
 
 ### What you need
 
 - macOS 14 or later, and an internet connection for the setup.
-- At least one AI program that you have opened once in Terminal and signed in to. Without one the window says so and how to get one.
+- At least one AI program. **Your AIs** installs one where it can and signs you in to it.
 - Port 8787 free on the Mac, or another port chosen under **Connection details**.
 
 ### Updating it
@@ -329,8 +330,8 @@ How this works, what is trusted, and the one-time install by hand on a server wh
 
 - **"SwarmHub installs what your bots need to run here."** Nothing answers on this Mac yet. Read what will be installed and press **Set Up This Mac** ([This Mac](#this-mac)).
 - **"This Mac could not be set up."** The line under it says why: no internet connection, a release that was not signed with the SwarmHub release key (it is not used), or "Another program on this Mac already uses port 8787" (open **Connection details**, choose another port, try again).
-- **"No AI program was found on this Mac."** Install Claude Code or Codex, open it once in Terminal and sign in, then press **Try again**.
-- **An AI "has a question for you".** The AI program is asking something in its own window that SwarmHub did not or could not answer for you. Press **Answer in Terminal**, answer it there, close the window, and press **Check Again**.
+- **"Sign in to one AI to continue."** In **Your AIs**, press **Install** or **Sign in** beside an AI, then **Continue**.
+- **A chat says "Sign in to …".** The bot's AI is signed out. Press **Sign in here** and finish the sign-in in the sheet. Your message is sent when it is done.
 - **The access key is refused.** The key in the app is not the one the bridge runs with. Empty the access key field so the app reads the key again, or paste the current one. The field is under **Connection details** in the setup window and under **Advanced** in **Settings → Servers → Connection**.
 - **The bridge answers without Herdr Core.** Start Herdr Core on that machine.
 - **The server has no AI to start.** Add an agent template to Herdr Core.

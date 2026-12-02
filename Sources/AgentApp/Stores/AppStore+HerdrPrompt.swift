@@ -47,6 +47,42 @@ extension AppStore {
         if old?.agent != agent { raiseHerdrPrompt(prompt, for: bot, in: group) }
     }
 
+    /// Whether the server of `bot` can run the sign-in of its agent program itself (`ai_sign_in.rs`), so the chat
+    /// shows that sign-in (`AISignInSheet`) instead of the agent's own terminal. An older server cannot.
+    func serverSignIn(for bot: Bot) async -> HerdrClient.SignInStart? {
+        let template = herdrTemplate(for: bot)
+        guard let client = try? herdrClient(for: herdrServer(for: bot)),
+              (try? await client.runtimeAccount(template: template))?.signIn == true else { return nil }
+        return try? await client.startSignIn(template: template)
+    }
+
+    /// The server-run sign-in for `bot`'s agent program ended. Unless the program still says it is signed out, the
+    /// agent that waited at its sign-in (`agent`) is ended, so the next one starts signed in, and the message that
+    /// waited is sent: the queued one of a bot's chat, or the reply row of a group (or a chat) that was not sent.
+    /// Returns whether it went on.
+    @discardableResult func resumeAfterSignIn(for bot: Bot, in group: GroupChat?, agent: HerdrClient.AgentRef) async -> Bool {
+        guard bots.contains(bot), let client = try? herdrClient(for: herdrServer(for: bot)) else { return false }
+        if (try? await client.runtimeAccount(template: herdrTemplate(for: bot)))?.state == .signedOut { return false }
+        if let workspace = try? await client.workspace(), let live = workspace.agents.first(where: { $0.ref == agent && $0.isLive }),
+           live.status?.state == "blocked" { try? await client.end(agent) }
+        guard bots.contains(bot) else { return false }
+        if let group {
+            herdrPromptBook.groupSignIns[group.id]?[bot.id] = nil
+            objectWillChange.send()
+        } else if herdrPrompts[bot.id]?.agent == agent || herdrPrompts[bot.id] == nil {
+            herdrPrompts[bot.id] = nil
+            if herdrReadiness[bot.id]?.isBlocked == true { herdrReadiness[bot.id] = nil }
+        }
+        let conversation: any Conversation = group ?? bot
+        if group == nil, hasWaitingTurn(in: bot) { sendQueuedNextMessage(); return true }
+        if let row = conversation.messages.last(where: { $0.role == .assistant && ($0.authorID == nil || $0.authorID == bot.id) }),
+           row.turnState == .notSent, row.metadata[TurnKey.why] == "sign-in required", canRetry(row) {
+            retry(row)
+            return true
+        }
+        return false
+    }
+
     /// The agent program's name when `bot`'s agent waits at a prompt; nil when it does not.
     func herdrWaits(_ bot: Bot, in group: GroupChat? = nil) -> (program: String?, waits: Bool) {
         if let wait = herdrPromptBook.turnWaits[herdrPromptID(for: bot, in: group)], wait.botID == bot.id {

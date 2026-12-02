@@ -122,7 +122,7 @@ impl Left {
     fn sentence(&self, file: &Path) -> String {
         match self {
             Self::Missing => format!(
-                "Claude Code has not been started on this computer yet ({} is not there), so there was nothing to tell it. Open Terminal, type claude, and sign in.",
+                "Claude Code has not been started on this computer yet ({} is not there), so there was nothing to tell it. Sign in to Claude Code from Your AIs in setup.",
                 file.display()
             ),
             Self::Unrecognised(what) => format!(

@@ -106,6 +106,12 @@ impl Account {
         }
     }
 
+    /// Gemini CLI says nothing about its account without a model call: a way to sign in that it will start
+    /// with, without asking, counts as signed in (`gemini_agent::sign_in::chosen`).
+    fn gemini(chosen: bool) -> Self {
+        if chosen { Self::signed_in(None) } else { Self::signed_out() }
+    }
+
     fn signed_out() -> Self {
         Self {
             state: SignIn::SignedOut,
@@ -121,18 +127,19 @@ impl Account {
     }
 }
 
-pub(crate) async fn cli(codex: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// `swarmhub-herdr codex-account|claude-account|gemini-account`, in the template's environment.
+pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os().nth(2).is_some() {
         return Err("Account status takes no arguments.".into());
     }
-    let account = if codex {
-        crate::codex_agent::account().unwrap_or_default()
-    } else {
-        tokio::time::timeout(Duration::from_secs(6), claude_status())
+    let account = match command {
+        "codex-account" => crate::codex_agent::account().unwrap_or_default(),
+        "gemini-account" => Account::gemini(crate::gemini_agent::sign_in::chosen()),
+        _ => tokio::time::timeout(Duration::from_secs(6), claude_status())
             .await
             .ok()
             .flatten()
-            .unwrap_or_default()
+            .unwrap_or_default(),
     };
     println!("{}", serde_json::to_string(&account)?);
     Ok(())
@@ -173,15 +180,31 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/runtime-account/{template}", get(selected_runtime))
 }
 
-async fn default_runtime(State(w): State<Workspace>) -> Result<Json<Account>, ApiError> {
+/// The account, and whether `POST /api/runtime-account[/{template}]/sign-in` can sign this program in from the app
+/// (`sign_in`, left out when it cannot; an app that predates it ignores it).
+#[derive(Serialize, PartialEq, Debug)]
+pub(crate) struct Reply {
+    #[serde(flatten)]
+    account: Account,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sign_in: bool,
+}
+
+impl From<Account> for Reply {
+    fn from(account: Account) -> Self {
+        Self { account, sign_in: false }
+    }
+}
+
+async fn default_runtime(State(w): State<Workspace>) -> Result<Json<Reply>, ApiError> {
     lookup(w, None).await
 }
 async fn selected_runtime(
     State(w): State<Workspace>,
     Path(name): Path<String>,
-) -> Result<Json<Account>, ApiError> {
+) -> Result<Json<Reply>, ApiError> {
     if !valid_name(&name) {
-        return Ok(Json(Account::default()));
+        return Ok(Json(Account::default().into()));
     }
     lookup(w, Some(name)).await
 }
@@ -189,7 +212,7 @@ async fn selected_runtime(
 type Cache = HashMap<(String, [u8; 32]), (Instant, Arc<OnceCell<Account>>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
-async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Account>, ApiError> {
+async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Reply>, ApiError> {
     let catalog = Catalog::load(w.history.file());
     let templates = w.core.templates().await?;
     let template = crate::bots::desk::configured_template(
@@ -198,25 +221,24 @@ async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Account>, Api
         &catalog,
     );
     let Some(template) = template else {
-        return Ok(Json(Account::default()));
+        return Ok(Json(Account::default().into()));
     };
-    let Some(ModelTarget::Builtin(agent @ (ModelAgent::Claude | ModelAgent::Codex))) =
-        catalog.model_target(template)
-    else {
-        return Ok(Json(Account::default()));
+    let sign_in = crate::ai_sign_in::can_sign_in(&catalog, template);
+    let reply = |account: Account| Ok(Json(Reply { account, sign_in }));
+    let Some(ModelTarget::Builtin(agent)) = catalog.model_target(template) else {
+        return reply(Account::default());
+    };
+    let Some(command) = account_command(agent) else {
+        return reply(Account::default());
     };
     let Some(probe) = Probe::literal(template, agent) else {
-        return Ok(Json(Account::default()));
+        return reply(Account::default());
     };
     let hello = w.core.identify().await?;
     if !hello.supports("machine.exec") {
-        return Ok(Json(Account::default()));
+        return reply(Account::default());
     }
     let cell = cell(&hello.core.id, template);
-    let command = match agent {
-        ModelAgent::Claude => "claude-account",
-        _ => "codex-account",
-    };
     let account = cell
         .get_or_init(|| async {
             let Some(out) = w
@@ -237,7 +259,17 @@ async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Account>, Api
                 .unwrap_or_default()
         })
         .await;
-    Ok(Json(account.clone()))
+    reply(account.clone())
+}
+
+/// The helper command that reads a program's account, for the programs that can say.
+fn account_command(agent: ModelAgent) -> Option<&'static str> {
+    match agent {
+        ModelAgent::Claude => Some("claude-account"),
+        ModelAgent::Codex => Some("codex-account"),
+        ModelAgent::Gemini => Some("gemini-account"),
+        ModelAgent::OpenCode | ModelAgent::Antigravity => None,
+    }
 }
 
 /// Forgets every account reading, so the next check asks the programs again (after a sign-in).
@@ -254,4 +286,28 @@ fn cell(core: &str, template: &Template) -> Arc<OnceCell<Account>> {
         .or_insert_with(|| (now + Duration::from_secs(30), Arc::default()))
         .1
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_reply_says_whether_the_app_can_sign_the_program_in() {
+        let reply = Reply { account: Account::signed_out(), sign_in: true };
+        assert_eq!(serde_json::to_value(&reply).unwrap(), json!({"state":"signed_out","sign_in":true}));
+        // An app that predates `sign_in` reads the same account; a program the server cannot sign in leaves it out.
+        let reply = Reply::from(Account::signed_in(Some(Billing::Max)));
+        assert_eq!(serde_json::to_value(&reply).unwrap(), json!({"state":"signed_in","billing":"Subscription · Max"}));
+    }
+
+    #[test]
+    fn gemini_counts_a_chosen_way_to_sign_in_and_opencode_reports_nothing() {
+        assert_eq!(Account::gemini(true), Account::signed_in(None));
+        assert_eq!(Account::gemini(false), Account::signed_out());
+        assert_eq!(account_command(ModelAgent::Gemini), Some("gemini-account"));
+        assert_eq!(account_command(ModelAgent::OpenCode), None);
+        assert_eq!(account_command(ModelAgent::Claude), Some("claude-account"));
+    }
 }

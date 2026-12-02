@@ -54,15 +54,16 @@ for line in sys.stdin:
 def exercise(root, request, until):
     def status(template):
         return request("/api/runtime-account/" + template)
-    plus = {"state":"signed_in","billing":"Subscription · Plus"}
+    # `sign_in`: the server can sign these programs in from the app; a template it cannot leaves it out.
+    plus = {"state":"signed_in","billing":"Subscription · Plus","sign_in":True}
     with ThreadPoolExecutor(max_workers=5) as pool:
         assert list(pool.map(status, ["account-plus"] * 5)) == [plus] * 5
     assert (root / "account-plus.calls").read_text().splitlines() == ["call"]
     for template, expected in [
-        ("account-key", {"state":"signed_in", "billing":"API key"}),
-        ("account-max", {"state":"signed_in", "billing":"Subscription · Max"}),
-        ("account-logout", {"state":"signed_out"}), ("account-absent", {"state":"signed_out"}),
-        ("account-external", {"state":"unreported"}), ("account-error", {"state":"unreported"}),
+        ("account-key", {"state":"signed_in", "billing":"API key", "sign_in":True}),
+        ("account-max", {"state":"signed_in", "billing":"Subscription · Max", "sign_in":True}),
+        ("account-logout", {"state":"signed_out", "sign_in":True}), ("account-absent", {"state":"signed_out", "sign_in":True}),
+        ("account-external", {"state":"unreported", "sign_in":True}), ("account-error", {"state":"unreported", "sign_in":True}),
         ("fixture", {"state":"unreported"}), ("missing-template", {"state":"unreported"}),
     ]:
         assert status(template) == expected, template

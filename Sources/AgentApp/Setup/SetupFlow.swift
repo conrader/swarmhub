@@ -46,57 +46,27 @@ struct HerdrMainBotDraft: Equatable {
     }
 }
 
-enum StarterAgents: String, CaseIterable {
-    case codex = "Codex"
-    case claude = "Claude Code"
-    case both = "Both"
-    case api = "API provider"
-
-    var detail: String {
-        switch self {
-        case .codex: "Codex recommends Sol or Terra when available."
-        case .claude: "For Sonnet, sign in to Claude Code with your Claude subscription."
-        case .both: "Choose Codex or Claude Code per bot. Start with one bot and add others as you need them."
-        case .api: "Connect OpenRouter or another provider in OpenCode. Choose its default model or one it lists, such as DeepSeek or Qwen."
-        }
-    }
-
-    var programs: [String] {
-        switch self {
-        case .codex: ["codex"]
-        case .claude: ["claude"]
-        case .both: ["codex", "claude"]
-        case .api: ["opencode"]
-        }
-    }
-}
-
-/// The setup window's steps as a pure state machine: a wizard of four steps: where bots run (`welcome`), Connect
-/// (`herdr`), the main bot (`mainBot`) and the optional bots (`moreBots`). No step writes anything: the last button
+/// The setup window's steps as a pure state machine: where bots run (`welcome`), Connect (`herdr`), the server's AIs
+/// (`ais`: install, add and sign in each), the main bot (`mainBot`) and the optional bots (`moreBots`). No step writes anything: the last button
 /// creates everything at once (`AppStore.commitSetupWizard`) and the window closes on the main bot's chat, so closing
 /// it earlier leaves nothing behind. A server that was set up before starts at the main bot.
 struct SetupFlow: Equatable {
-    enum Step: String, CaseIterable, Equatable { case welcome, herdr, mainBot, moreBots, projects }
+    enum Step: String, CaseIterable, Equatable { case welcome, herdr, ais, mainBot, moreBots, projects }
     enum Action: Equatable {
         /// Where it runs was chosen on Welcome; Connect's Test finished (`bots`: the bots already on that server);
         /// Continue was pressed on Connect or on the main bot.
         case pickHerdr(HerdrServer.Kind), herdrTest(HerdrSetupOutcome, bots: [HerdrSetupBot] = []), advance
         case back
-        /// This Mac is being set up, or no longer (`nil`); what the service on this Mac says about it; and how the
-        /// check of one of its AIs stands.
-        case localSetup(HerdrLocalSetup?), localReport(HerdrLocalReport?), aiCheck(HerdrAICheck)
+        /// This Mac is being set up, or no longer (`nil`); what the service on this Mac says about it.
+        case localSetup(HerdrLocalSetup?), localReport(HerdrLocalReport?)
+        /// What "Your AIs" read from the server (`nil`: it reads again), or one row of it changing.
+        case aiRows([HerdrAIRow]?), aiRow(HerdrAIRow)
     }
 
     private(set) var step: Step = .welcome
     private(set) var history: [Step] = []
     /// Where bots run, as selected on Welcome (This Mac unless the person picks another).
     var place = HerdrServer.Kind.local
-    var starter: StarterAgents?
-
-    var missingStarterPrograms: [String] {
-        guard let offer = herdrOffer, let starter else { return [] }
-        return starter.programs.filter { name in !offer.programs.contains { $0.starterName == name } }
-    }
 
     mutating func loadedModels(_ models: [HerdrClient.Template.Model], for template: HerdrClient.Template) {
         guard case .connected(let server, let key, var offer) = herdrOutcome,
@@ -125,11 +95,8 @@ struct SetupFlow: Equatable {
     var localAnswers = true
     /// This Mac only: what its service says is installed, and which AI programs it did not find.
     private(set) var localReport: HerdrLocalReport?
-    /// This Mac only: whether each AI can take a message, or waits for an answer first.
-    private(set) var aiChecks: [HerdrAICheck] = []
-    /// An AI waits for the person's answer in its terminal.
-    var aiNeedsAnswer: Bool { aiChecks.contains { switch $0.state { case .asks, .signIn: true; default: false } } }
-    var aiChecking: Bool { aiChecks.contains { $0.state == .checking } }
+    /// "Your AIs": each AI the server knows and how it stands; nil while it is read.
+    private(set) var aiRows: [HerdrAIRow]?
     var mainBot = HerdrMainBotDraft()
     /// Templates ticked on "More bots"; none to begin with, so nothing is added unasked.
     var moreBots: Set<String> = []
@@ -171,10 +138,17 @@ struct SetupFlow: Equatable {
     }
     /// The port nothing answered on, when this Mac has no Herdr running.
     var herdrNothingHere: Int? { if case .nothingHere(let port) = herdrOutcome { port } else { nil } }
-    /// Test passed for the fields as they are now and the server has an agent program: Connect can be left.
-    var herdrReady: Bool { herdrServer != nil && herdrTested == herdr && herdrOffer?.programs.isEmpty == false && missingStarterPrograms.isEmpty }
+    /// Test passed for the fields as they are now: Connect can be left. "Your AIs" gets the server its AIs.
+    var herdrReady: Bool { herdrServer != nil && herdrTested == herdr }
     /// Test reached Herdr Core, but it has no agent program to start: a bot there could not answer.
     var herdrNoPrograms: Bool { herdrServer != nil && herdrOffer?.programs.isEmpty == true }
+    /// The rows a bot can run on now, signed in first.
+    var usableAIs: [HerdrAIRow] {
+        let usable = (aiRows ?? []).filter { $0.usable && herdrOffer?.program($0.template ?? "") != nil }
+        return usable.filter { $0.state == .signedIn } + usable.filter { $0.state != .signedIn }
+    }
+    /// "Your AIs" can be left: at least one AI is installed and signed in (or added where nothing can tell).
+    var aisReady: Bool { !usableAIs.isEmpty }
     /// The wizard is still waiting for what a saved server offers.
     var readsSavedServer: Bool { step == .mainBot && herdrOutcome == nil }
 
@@ -195,7 +169,7 @@ struct SetupFlow: Equatable {
 
     /// "More bots": one per agent program of the server that has no bot yet and is not the main bot's own.
     var moreChoices: [HerdrProgram] {
-        guard starter == nil, let offer = herdrOffer else { return [] }
+        guard let offer = herdrOffer else { return [] }
         let first = offer.programs.first?.template
         let main = keptMainBot.flatMap { $0.needsFirstConnection ? mainBot.template : ($0.template ?? first) } ?? mainBot.template
         let names = herdrBots.map { $0.name.lowercased() } + [mainBotName.lowercased()]
@@ -213,14 +187,15 @@ struct SetupFlow: Equatable {
         return step == .moreBots || (step == .mainBot && moreChoices.isEmpty)
     }
     /// How many steps the wizard has on this server, for the dots under its content.
-    var stepCount: Int { 3 + (herdrOffer != nil && moreChoices.isEmpty ? 0 : 1) + (offersProjects ? 1 : 0) }
+    var stepCount: Int { 4 + (herdrOffer != nil && moreChoices.isEmpty ? 0 : 1) + (offersProjects ? 1 : 0) }
     /// Which of them is showing.
     var stepIndex: Int {
         switch step {
         case .welcome: 0
         case .herdr: 1
-        case .mainBot: 2
-        case .moreBots: 3
+        case .ais: 2
+        case .mainBot: 3
+        case .moreBots: 4
         case .projects: stepCount - 1
         }
     }
@@ -229,25 +204,26 @@ struct SetupFlow: Equatable {
         switch action {
         case .pickHerdr(let kind):
             place = kind; herdr = HerdrServerDraft(kind: kind); herdrOutcome = nil; herdrTested = nil
-            localSetup = nil; localReport = nil; aiChecks = []; localMovedFrom = nil
+            localSetup = nil; localReport = nil; aiRows = nil; localMovedFrom = nil
             go(.herdr)
         case .herdrTest(let outcome, let bots):
             herdrOutcome = outcome; herdrTested = herdr; herdrBots = bots
-            // A new answer from the server starts the checks of its AIs afresh.
-            aiChecks = []
             if case .nothingHere = outcome {} else { localSetup = nil }
-            guard let offer = herdrOffer, !offer.programs.isEmpty else {
+            guard let offer = herdrOffer, !offer.programs.isEmpty || step == .herdr || step == .ais else {
                 // A saved server that cannot be used shows its own Connect screen, with the reason.
-                if step == .mainBot || step == .moreBots || step == .projects { history = [.welcome]; step = .herdr }
+                if step != .welcome { history = [.welcome]; step = .herdr }
                 return
             }
-            let needsStarter = mainBot.template.isEmpty || offer.program(mainBot.template) == nil
             mainBot.begin(offer: offer, bots: bots); moreBots = []; mainProjects = []
-            if needsStarter, let requested = starter?.programs.first, let program = offer.programs.first(where: { $0.starterName == requested }) {
-                selectMainProgram(program)
-            }
         case .advance:
-            if step == .herdr, herdrReady { go(.mainBot) }
+            if step == .herdr, herdrReady { go(.ais) }
+            else if step == .ais, aisReady {
+                // The main bot starts on an AI that is signed in, unless the one chosen already is.
+                let current = usableAIs.first { $0.template == mainBot.template }
+                if let first = usableAIs.first, current == nil || (first.state == .signedIn && current?.state != .signedIn),
+                   let program = herdrOffer?.program(first.template ?? "") { selectMainProgram(program) }
+                go(.mainBot)
+            }
             else if step == .mainBot, mainBotReady, !moreChoices.isEmpty { moreBots.formIntersection(moreChoices.map(\.template)); go(.moreBots) }
             else if step == .mainBot, mainBotReady, offersProjects { go(.projects) }
             else if step == .moreBots, offersProjects { go(.projects) }
@@ -255,7 +231,7 @@ struct SetupFlow: Equatable {
             guard canGoBack, let previous = history.popLast() else { return }
             step = previous
             // Back to where bots run undoes Connect's Test.
-            if previous == .welcome { herdrOutcome = nil; herdrTested = nil; localSetup = nil; localReport = nil; aiChecks = [] }
+            if previous == .welcome { herdrOutcome = nil; herdrTested = nil; localSetup = nil; localReport = nil; aiRows = nil }
         case .localSetup(let phase): localSetup = phase
         case .localReport(var report):
             if report?.port == localReport?.port {
@@ -263,8 +239,9 @@ struct SetupFlow: Equatable {
                 if report?.firstTime == nil { report?.firstTime = localReport?.firstTime }
             }
             localReport = report
-        case .aiCheck(let check):
-            if let index = aiChecks.firstIndex(where: { $0.id == check.id }) { aiChecks[index] = check } else { aiChecks.append(check) }
+        case .aiRows(let rows): aiRows = rows
+        case .aiRow(let row):
+            if let index = aiRows?.firstIndex(where: { $0.id == row.id }) { aiRows?[index] = row }
         }
     }
 

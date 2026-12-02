@@ -2,8 +2,8 @@ import AppKit
 import Foundation
 
 /// "This Mac" as a place bots run: the app gets the SwarmHub service from the signed release, checks it, and has it
-/// set this Mac up (`HerdrLocalService`); and it finds out, before the first message does, whether an AI still has a
-/// question for the person. Nothing here answers such a question or changes an AI program's settings.
+/// set this Mac up (`HerdrLocalService`). Its AIs are installed and signed in on the wizard's "Your AIs" step, as on
+/// any server (`SetupAIs.swift`).
 extension AppStore {
     /// The service program on this Mac. A check names scratch folders and a job name of its own through the app's
     /// environment, which the program inherits.
@@ -58,19 +58,6 @@ extension AppStore {
         return service.isPlaced ? try? await service.status(port: port) : nil
     }
 
-    /// Codex detection reads the executable inventory. Starting its terminal here can open an updater.
-    func checkAI(_ program: HerdrProgram, on server: HerdrServer, key: String?, report: HerdrLocalReport?, inventoryOnly: Bool = false) async -> HerdrAICheck {
-        let entry = report?.program(template: program.template)
-        var check = HerdrAICheck(template: program.template, name: program.name, note: entry?.firstTime)
-        if inventoryOnly || entry?.installed == false || program.template == "swarmhub-codex" || program.starterName == "codex" {
-            check.state = .installation(found: entry?.installed)
-            return check
-        }
-        do { check.state = try await herdrClient(for: server, token: key).firstRunCheck(template: program.template) }
-        catch { check.state = .failed(error.localizedDescription) }
-        return check
-    }
-
     /// The lines of a file that opens `agent`'s terminal on this Mac: Herdr Core's own viewer, in Terminal. The
     /// person answers there; closing the window leaves the AI running.
     nonisolated static func terminalScript(core: String, address: String, name: String, environment: [String: String]) -> String {
@@ -80,16 +67,6 @@ extension AppStore {
         }
         return (["#!/bin/sh", "# Opens \(name)'s own window so you can answer its question. Close the window when you are done."] + carried
                 + ["exec \(quoted(core)) attach \(quoted(address))"]).joined(separator: "\n") + "\n"
-    }
-
-    /// Opens the terminal of an AI that waits for an answer. Returns false when Terminal could not be opened.
-    @discardableResult func answerInTerminal(_ check: HerdrAICheck) -> Bool {
-        let agent: HerdrClient.AgentRef
-        switch check.state {
-        case .asks(_, let ref), .unready(let ref), .signIn(let ref): agent = ref
-        default: return false
-        }
-        return openInTerminal(script: Self.terminalScript(core: localService.corePath, address: agent.address, name: check.name, environment: ProcessInfo.processInfo.environment), name: check.name)
     }
 
     /// Writes `script` as a file only this account can read and run, and opens it in Terminal.

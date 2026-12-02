@@ -7,6 +7,8 @@ extension HerdrClient {
             let id: String
             let name: String
             let installed: Bool
+            /// The template bots start it from (`swarmhub-claude`); an older server leaves it out.
+            var template: String? = nil
             /// The server has a template for it, so a bot can run on it.
             var templateWritten: Bool? = nil
             /// The server can install it by itself (npm carries it and npm is there).
@@ -37,7 +39,7 @@ struct HerdrServerAIsBlock: View {
         Group {
             if let programs, server.kind != .local {
                 SettingBlock(title: "AIs on \(server.name)",
-                             detail: "Bots on this server run on the AIs added here. Signing in to an AI is done once, in its terminal on the server.") {
+                             detail: "Bots on this server run on the AIs added here. Sign in to an AI from a bot’s Overview, or from Your AIs in setup.") {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(programs) { program in
                             HStack {
@@ -79,7 +81,7 @@ struct HerdrServerAIsBlock: View {
             let client = try store.herdrClient(for: server)
             let answer = install ? try await client.installServerAI(program.id) : try await client.addServerAI(program.id)
             programs = answer.programs
-            note = program.name + (install ? " was installed and added. Sign in to it once in its terminal on the server." : " was added.")
+            note = program.name + (install ? " was installed and added. Sign in to it from a bot’s Overview." : " was added.")
         } catch { note = error.localizedDescription }
     }
 }
