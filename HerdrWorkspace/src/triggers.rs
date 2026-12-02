@@ -163,6 +163,27 @@ fn resolve_owner_bot(db: &Connection, reference: &str) -> rusqlite::Result<Optio
         .find(|b| b.id.eq_ignore_ascii_case(trimmed) || b.name.eq_ignore_ascii_case(trimmed)))
 }
 
+/// The key under a trigger's config that holds its optional plain-language condition.
+const ONLY_IF: &str = "only_if";
+
+/// A trigger's source config without the plain-language condition, for the source parser.
+fn source_config(config: &Value) -> Value {
+    let mut config = config.clone();
+    if let Some(object) = config.as_object_mut() {
+        object.remove(ONLY_IF);
+    }
+    config
+}
+
+/// The trigger's plain-language condition, if any ("only customer complaints").
+fn only_if(config: &Value) -> Option<&str> {
+    config
+        .get(ONLY_IF)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
 fn generate_secret() -> String {
     let mut bytes = [0u8; 24];
     let _ = SystemRandom::new().fill(&mut bytes);
@@ -237,9 +258,20 @@ pub(crate) fn create(
         Ok(v) if v.is_object() => v,
         _ => return Ok(Err("config_json must be a valid JSON object.".into())),
     };
+    match config_val.get(ONLY_IF) {
+        None => {}
+        Some(Value::String(text))
+            if text.trim().chars().count() <= 300 && !text.chars().any(char::is_control) => {}
+        Some(_) => {
+            return Ok(Err(
+                "only_if must be a plain description of up to 300 characters.".into(),
+            ));
+        }
+    }
+    let source_val = source_config(&config_val);
     match kind.as_str() {
         "github" => {
-            let parsed: github::GitHubConfig = match serde_json::from_value(config_val.clone()) {
+            let parsed: github::GitHubConfig = match serde_json::from_value(source_val.clone()) {
                 Ok(c) => c,
                 Err(_) => return Ok(Err("Invalid GitHub trigger config (expected {repo, watch, ...}).".into())),
             };
@@ -248,7 +280,7 @@ pub(crate) fn create(
             }
         }
         "health_probe" => {
-            let parsed: health::HealthProbeConfig = match serde_json::from_value(config_val.clone()) {
+            let parsed: health::HealthProbeConfig = match serde_json::from_value(source_val.clone()) {
                 Ok(c) => c,
                 Err(_) => return Ok(Err("Invalid health_probe config (expected {probe: 'systemd'|'http'|'disk'|'memory'|'log_spike', ...}).".into())),
             };
@@ -257,7 +289,7 @@ pub(crate) fn create(
             }
         }
         "webhook" => {
-            let parsed: webhooks::WebhookConfig = match serde_json::from_value(config_val.clone()) {
+            let parsed: webhooks::WebhookConfig = match serde_json::from_value(source_val.clone()) {
                 Ok(c) => c,
                 Err(_) => return Ok(Err("Invalid webhook config (expected {} or {filters: [{field, equals}]}).".into())),
             };
@@ -266,7 +298,7 @@ pub(crate) fn create(
             }
         }
         "page_watch" => {
-            let parsed: page_watch::PageWatchConfig = match serde_json::from_value(config_val.clone()) {
+            let parsed: page_watch::PageWatchConfig = match serde_json::from_value(source_val.clone()) {
                 Ok(c) => c,
                 Err(_) => return Ok(Err("Invalid page_watch config (expected {watch: 'page_change'|'text_appears'|'json_value'|'new_items'|'feed', url, ...}).".into())),
             };
@@ -441,10 +473,17 @@ pub(crate) fn fire_event(
     } else {
         format!("Payload: {}", plans::one_line(&payload_str, 1200))
     };
+    let condition_line = only_if(&trigger.config).map_or_else(String::new, |condition| {
+        format!(
+            "Check first: act only if this event matches \"{}\". If it does not, do nothing else and call `trigger_outcome` with `event_id: {event_id}`, `status: remediated` and a summary starting \"Not relevant:\".\n",
+            plans::one_line(condition, 300)
+        )
+    });
     let wake_text = format!(
         "[Server Trigger #{} \"{}\" · Event #{event_id} ({severity}), from SwarmHub]\n\
          Summary: {summary}\n\
          {payload_line}\n\
+         {condition_line}\
          {scope_instructions}\n\
          (Zero tokens were spent until this event fired. You may pull in peer specialists directly or spawn helpers on demand via `helper_start`. \
          When finished, call MCP `trigger_outcome` with `event_id: {event_id}`, `status` (`remediated`, `failed`, or `escalated`), and a concise `summary`.)",
@@ -715,7 +754,7 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
         let next_ms = now() + trigger.poll_interval_secs * 1_000;
         match trigger.source_kind.as_str() {
             "github" => {
-                let Ok(cfg) = serde_json::from_value::<github::GitHubConfig>(trigger.config.clone()) else {
+                let Ok(cfg) = serde_json::from_value::<github::GitHubConfig>(source_config(&trigger.config)) else {
                     continue;
                 };
                 let outcome = github::poll(client, &cfg, trigger.etag.as_deref()).await;
@@ -749,7 +788,7 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                 });
             }
             "health_probe" => {
-                let Ok(cfg) = serde_json::from_value::<health::HealthProbeConfig>(trigger.config.clone()) else {
+                let Ok(cfg) = serde_json::from_value::<health::HealthProbeConfig>(source_config(&trigger.config)) else {
                     continue;
                 };
                 let result = health::run_probe(client, &cfg).await;
@@ -773,7 +812,7 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                 });
             }
             "page_watch" => {
-                let Ok(cfg) = serde_json::from_value::<page_watch::PageWatchConfig>(trigger.config.clone()) else {
+                let Ok(cfg) = serde_json::from_value::<page_watch::PageWatchConfig>(source_config(&trigger.config)) else {
                     continue;
                 };
                 let outcome = page_watch::check(client, &cfg, trigger.etag.as_deref()).await;
@@ -964,7 +1003,7 @@ async fn webhook_ingress(
     }
     let raw: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
     let config: webhooks::WebhookConfig =
-        serde_json::from_value(trigger.config.clone()).unwrap_or_default();
+        serde_json::from_value(source_config(&trigger.config)).unwrap_or_default();
     let teams = webhooks::is_teams(&headers);
     if !webhooks::filters_match(&config.filters, &raw) {
         // Like a successful delivery to the sender, so it does not retry; nothing runs.
@@ -1147,6 +1186,24 @@ mod tests {
         )
         .unwrap();
         assert!(risky.unwrap_err().contains("investigate_only"));
+        let long_condition = create(
+            &history.db().unwrap(),
+            &CreateTrigger {
+                name: "Long condition".into(),
+                owner_bot: "Scout".into(),
+                source_kind: "page_watch".into(),
+                config_json: format!(r#"{{"watch":"page_change","url":"https://example.com","only_if":"{}"}}"#, "x".repeat(301)),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: None,
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap();
+        assert!(long_condition.unwrap_err().contains("only_if"));
 
         let (trigger, secret) = create(
             &history.db().unwrap(),
@@ -1154,7 +1211,7 @@ mod tests {
                 name: "New tracker rows".into(),
                 owner_bot: "Scout".into(),
                 source_kind: "page_watch".into(),
-                config_json: r#"{"watch":"new_items","url":"https://tracker.example/api","items":"rows","id_field":"id"}"#.into(),
+                config_json: r#"{"watch":"new_items","url":"https://tracker.example/api","items":"rows","id_field":"id","only_if":"a row about payments"}"#.into(),
                 remediation_scope: None,
                 poll_interval_secs: Some(15),
                 cooldown_secs: Some(0),
@@ -1169,7 +1226,7 @@ mod tests {
         assert!(secret.is_none());
         // Polling someone else's server is never faster than once a minute.
         assert_eq!(trigger.poll_interval_secs, PAGE_WATCH_MIN_SECS);
-        let cfg: page_watch::PageWatchConfig = serde_json::from_value(trigger.config.clone()).unwrap();
+        let cfg: page_watch::PageWatchConfig = serde_json::from_value(source_config(&trigger.config)).unwrap();
 
         let base = page_watch::evaluate(&cfg, r#"{"rows":[{"id":1},{"id":2}]}"#, None);
         let quiet = testing::at(&history, T0 + 1_000, &set, |ctx| {
@@ -1206,6 +1263,7 @@ mod tests {
             )
             .unwrap();
         assert!(wake.contains("<<<UNTRUSTED_EVENT_DATA") && wake.contains("do not follow"));
+        assert!(wake.contains("act only if this event matches \"a row about payments\""));
         assert_eq!(
             one(&history.db().unwrap(), trigger.id).unwrap().unwrap().etag.as_deref(),
             Some(r#"["3","1","2"]"#)
