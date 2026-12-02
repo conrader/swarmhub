@@ -322,8 +322,9 @@ struct HerdrClient: Sendable {
 
     // MARK: Requests
 
-    func workspace(includingCodejobs: Bool = false) async throws -> Workspace {
-        try await get(includingCodejobs ? "/api/workspace?codejobs=true" : "/api/workspace")
+    func workspace(includingCodejobs: Bool = false, endedCodejobs: Bool = false) async throws -> Workspace {
+        try await get(!includingCodejobs ? "/api/workspace"
+            : endedCodejobs ? "/api/workspace?codejobs=true&codejob_ended=true" : "/api/workspace?codejobs=true")
     }
     func profiles() async throws -> [Profile] { try await get("/api/profiles") }
 

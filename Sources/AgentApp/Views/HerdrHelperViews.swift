@@ -111,8 +111,9 @@ struct SidebarBotSessions<ParentRow: View>: View {
                         helpText: row.job.title + " · " + subtitle,
                         open: { store.open(bot, helper: selection) },
                         glyph: {
-                            Image(systemName: row.job.isWorking ? "terminal" : "clock")
-                                .foregroundStyle(row.job.isWorking ? Color.accentColor : Color.secondary)
+                            Image(systemName: row.job.isWorking ? "terminal"
+                                  : row.job.state == .ended ? (row.job.failed ? "xmark.circle" : "checkmark.circle") : "clock")
+                                .foregroundStyle(row.job.isWorking ? Color.accentColor : row.job.failed ? Color.red : Color.secondary)
                         },
                         clock: { EmptyView() }
                     )

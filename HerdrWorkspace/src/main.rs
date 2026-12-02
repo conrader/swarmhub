@@ -300,6 +300,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     helpers::start_serving(workspace.clone());
     browser_box::start_serving(workspace.clone());
     codejob_wake::start(workspace.history.clone());
+    codejob_activity::start_wakes(workspace.core.clone(), workspace.history.clone());
     tokio::spawn(ci_push::deliver(workspace.history.clone()));
     tokio::spawn(alerts::deliver(workspace.history.clone()));
     bots::start_serving(workspace.clone());
@@ -821,6 +822,9 @@ impl<'a> AgentView<'a> {
 struct WorkspaceQuery {
     #[serde(default)]
     codejobs: bool,
+    /// The app reads codejobs that ended in the last 15 minutes (older apps cannot decode them).
+    #[serde(default)]
+    codejob_ended: bool,
 }
 
 async fn workspace_state(State(w): State<Workspace>, Query(query): Query<WorkspaceQuery>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -869,7 +873,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
     if let Some((session_parents, archived_helper_parents)) = session_parents {
         roster["helper_session_parents"] = json!(session_parents);
         roster["archived_helper_parents"] = json!(archived_helper_parents);
-        roster["codejob_activity"] = json!(codejob_activity::snapshot(&w.core, &w.history, hello.supports("machine.exec")).await);
+        roster["codejob_activity"] = json!(codejob_activity::snapshot(&w.core, &w.history, hello.supports("machine.exec"), query.codejob_ended).await);
     }
     Ok(Json(roster))
 }
