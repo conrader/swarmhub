@@ -282,6 +282,28 @@ async fn a_removed_bot_has_no_box() {
 }
 
 #[tokio::test]
+async fn removing_a_bot_removes_its_box_network_and_volume() {
+    let r = rig("box-gone", true).await;
+    r.ticket(false).await; // starts the box
+    let log = r._cli.path().join("log");
+    assert!(std::fs::read_to_string(&log).unwrap().contains(&format!("run --name swarmhub-browser-{} ", r.bot)));
+    let (status, body) = r.post(&format!("/api/bots/{}/remove", r.bot), json!({})).await;
+    assert_eq!((status, body["removed"].as_str()), (200, Some(r.bot.as_str())));
+    let volume = format!("volume rm swarmhub-browser-{}", r.bot);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !std::fs::read_to_string(&log).unwrap().contains(&volume) {
+        assert!(tokio::time::Instant::now() < deadline, "no volume removal in the CLI log");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lines: Vec<String> = std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+    let at = |start: String| lines.iter().position(|l| *l == start).unwrap_or_else(|| panic!("no {start:?} in {lines:#?}"));
+    let containers = at(format!("rm -f swarmhub-browser-door-{0} swarmhub-browser-{0}", r.bot));
+    let network = at(format!("network rm swarmhub-browser-{}", r.bot));
+    assert!(containers < network && network < at(volume));
+    assert_eq!(r.w.browser_boxes.state(r.w.history.file().parent().unwrap(), &r.bot), "stopped");
+}
+
+#[tokio::test]
 async fn the_server_setting_turns_on_and_off() {
     let rig = rig("ab", false).await;
     let (code, status) = rig.get("/api/browser-box").await;

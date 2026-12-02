@@ -266,9 +266,13 @@ fn for_bot<T>(
 
 async fn remove(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     answered((|| {
-        for_bot(&w, &id, forget)?;
+        let bot = for_bot(&w, &id, |ctx, bot| forget(ctx, bot).map(|()| bot.id.clone()))?;
+        // The removal has committed: the bot's browser box, network and profile go with it.
+        let removed = w.clone();
+        let gone = bot.clone();
+        tokio::spawn(async move { crate::browser_box::stop(&removed, &gone, true).await });
         desk::kick();
-        Ok(Json(json!({"removed":id.to_ascii_lowercase()})).into_response())
+        Ok(Json(json!({"removed":bot})).into_response())
     })())
 }
 
