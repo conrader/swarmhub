@@ -185,7 +185,8 @@ impl Default for Boxes {
     }
 }
 
-/// A local image must exist already (it is built, never pulled); a published one is pulled when `pull`.
+/// A local image must exist already (it is built, never pulled); a published one is pulled when `pull`
+/// and it is not here yet.
 pub(crate) async fn prepare_image(
     runtime: &Runtime,
     image: &str,
@@ -193,11 +194,12 @@ pub(crate) async fn prepare_image(
     every: Duration,
     mut say: Option<&mut (dyn FnMut(&str) + Send)>,
 ) -> Result<(), String> {
+    let inspect = vec!["image".into(), "inspect".into(), image.into()];
     if image.starts_with("local/") {
-        let inspect = vec!["image".into(), "inspect".into(), image.into()];
         return runtime.exec(inspect).await.map(|_| ()).map_err(|_| BUILD_FIRST.to_string());
     }
-    if pull {
+    // An image already here (pinned by digest, so it is the right one) needs no trip to the registry.
+    if pull && runtime.exec(inspect).await.is_err() {
         // The pull may take minutes on a slow link: say so every so often while it runs.
         let pulling = runtime.exec(runtime.pull(image));
         tokio::pin!(pulling);
@@ -934,14 +936,25 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn a_published_image_is_pulled_once_per_process() {
+    async fn a_published_image_already_here_is_not_pulled() {
         let f = fake(true, "").await;
         let boxes = Arc::new(Boxes { image: "ghcr.io/x/swarmhub-browser@sha256:abc".into(), ..Boxes::with_folders(vec![f.dir.path().join("bin")]) });
         boxes.ensure(&f.data(), "ana").await.unwrap();
         boxes.ensure(&f.data(), "bea").await.unwrap();
-        let pulls = f.log().iter().filter(|l| l.starts_with("pull ")).count();
-        assert_eq!(pulls, 1);
-        assert!(!f.log().iter().any(|l| l.starts_with("image ")));
+        let log = f.log();
+        assert_eq!(log.iter().filter(|l| *l == "image inspect ghcr.io/x/swarmhub-browser@sha256:abc").count(), 1, "{log:#?}");
+        assert!(!log.iter().any(|l| l.starts_with("pull ")), "{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_missing_published_image_is_pulled_once_per_process() {
+        let f = fake(true, "[ \"$1\" = image ] && exit 1").await;
+        let boxes = Arc::new(Boxes { image: "ghcr.io/x/swarmhub-browser@sha256:abc".into(), ..Boxes::with_folders(vec![f.dir.path().join("bin")]) });
+        boxes.ensure(&f.data(), "ana").await.unwrap();
+        boxes.ensure(&f.data(), "bea").await.unwrap();
+        let log = f.log();
+        assert_eq!(log.iter().filter(|l| l.starts_with("pull ")).count(), 1);
+        assert!(position(&log, "image inspect ghcr.io/") < position(&log, "pull ghcr.io/"));
     }
 
     #[tokio::test]
@@ -1216,7 +1229,7 @@ mod lifecycle_tests {
 
     #[tokio::test]
     async fn a_long_pull_says_it_is_still_going() {
-        let fake = fake(true, "case \"$1\" in pull) sleep 1 ;; esac").await;
+        let fake = fake(true, "case \"$1\" in pull) sleep 1 ;; image) exit 1 ;; esac").await;
         let runtime = fake.boxes.runtime().await.unwrap();
         let mut lines = Vec::new();
         let mut say = |l: &str| lines.push(l.to_string());
