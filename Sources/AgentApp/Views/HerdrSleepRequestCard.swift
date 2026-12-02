@@ -5,11 +5,12 @@ struct HerdrSleepRequestCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var manager: Bot
     var inInbox = false
+    var proposals: [AppStore.PendingHerdrSleep]?
     @State private var working: Set<String> = []
     @State private var errors: [String: String] = [:]
 
     var body: some View {
-        let pending = store.pendingHerdrSleepRequests(for: manager)
+        let pending = proposals ?? store.pendingHerdrSleepRequests(for: manager)
         let records = store.herdrSleepRecords(for: manager).filter { !inInbox || $0.fromInbox }
         Group {
             if !pending.isEmpty || !records.isEmpty {
@@ -25,7 +26,7 @@ struct HerdrSleepRequestCard: View {
                                 if let error = errors[offer.id] { errorText(error) }
                             }
                             Spacer()
-                            Button("Not now") { store.dismissHerdrSleep(offer, inInbox: inInbox) }
+                            Button("Dismiss") { store.dismissHerdrSleep(offer, inInbox: inInbox) }
                                 .accessibilityHint("Dismiss the suggestion for \(offer.names)")
                             Button(sleeping ? "Put to sleep" : "Wake up") {
                                 run(offer.id) {

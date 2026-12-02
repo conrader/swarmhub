@@ -1,7 +1,16 @@
 import SwiftUI
 
+private struct InspectorVisibleKey: EnvironmentKey { static let defaultValue = true }
+extension EnvironmentValues {
+    var inspectorVisible: Bool {
+        get { self[InspectorVisibleKey.self] }
+        set { self[InspectorVisibleKey.self] = newValue }
+    }
+}
+
 /// The bridge owns this work, including while the app is closed.
 struct HerdrTeamActivity: View {
+    @Environment(\.inspectorVisible) private var visible
     @Environment(\.timeZone) private var timeZone
     @EnvironmentObject private var store: AppStore
     @ObservedObject var bot: Bot
@@ -11,11 +20,18 @@ struct HerdrTeamActivity: View {
     @State private var promises: [Promise] = []
     @State private var error = ""
     @State private var loaded = false
+    @State private var displayedTarget: PollTarget?
     @State private var busy = false
 
     private struct Promise: Decodable, Identifiable { let id: Int, what: String, dueMs: Int64, state: String }
     private struct Exchanges: Decodable { let exchanges: [HerdrClient.TeamPage.Exchange] }
     private struct Promises: Decodable { let promises: [Promise] }
+
+    private struct PollTarget: Equatable {
+        let bot: UUID
+        let server: HerdrServer
+        let visible: Bool
+    }
 
     private var path: String { "/api/bots/\(bot.id.uuidString.lowercased())" }
 
@@ -54,8 +70,13 @@ struct HerdrTeamActivity: View {
                 }
             }
         }.font(.callout).disabled(busy)
-        .task(id: "\(bot.id)-\(store.herdrServer(for: bot).id)") {
-            loaded = false; error = ""; plans = []; exchanges = []; recent = []; promises = []
+        .task(id: PollTarget(bot: bot.id, server: store.herdrServer(for: bot), visible: visible)) {
+            guard visible else { return }
+            let target = PollTarget(bot: bot.id, server: store.herdrServer(for: bot), visible: true)
+            if displayedTarget != target {
+                loaded = false; error = ""; plans = []; exchanges = []; recent = []; promises = []
+                displayedTarget = target
+            }
             while !Task.isCancelled {
                 await load()
                 try? await Task.sleep(for: .seconds(10))

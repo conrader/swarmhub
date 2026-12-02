@@ -23,10 +23,10 @@ import SwiftUI
     init(copyText: @escaping (String) -> Void = copyToPasteboard) { self.copyText = copyText }
 
     /// Every body pass: the rows that can be picked (top to bottom) and how each is copied. Never redraws.
-    func show(rows: [ChatMessage], conversation: UUID? = nil, body: ((ChatMessage) -> String)? = nil, describe: @escaping (ChatMessage) -> CopiedMessage) {
+    func show(rows: [ChatMessage], order: [UUID]? = nil, conversation: UUID? = nil, body: ((ChatMessage) -> String)? = nil, describe: @escaping (ChatMessage) -> CopiedMessage) {
         self.rows = rows; self.describe = describe
         if let conversation, let body {
-            characters.show(conversation, rows: rows.map(\.id)) { body(rows[$0]) }
+            characters.show(conversation, rows: order ?? rows.map(\.id)) { body(rows[$0]) }
         }
     }
 

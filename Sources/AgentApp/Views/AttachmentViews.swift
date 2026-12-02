@@ -2,16 +2,6 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Decoded attachment images, so a streaming transcript does not reread files on every token.
-@MainActor enum ThumbnailCache {
-    private static let cache = NSCache<NSURL, NSImage>()
-    static func image(at url: URL) -> NSImage? {
-        if let cached = cache.object(forKey: url as NSURL) { return cached }
-        guard let image = NSImage(contentsOf: url) else { return nil }
-        cache.setObject(image, forKey: url as NSURL); return image
-    }
-}
-
 /// Thumbnails in a sent bubble; click to preview.
 struct AttachmentThumbnails: View {
     let attachments: [ChatAttachment]
@@ -52,14 +42,10 @@ struct AttachmentTile: View {
         .sheet(isPresented: $previewing) { ImagePreviewSheet(title: attachment.name) { preview } }
     }
     @ViewBuilder private var tile: some View {
-        if attachment.kind == .image, let url = store.attachmentURL(attachment), let image = ThumbnailCache.image(at: url) {
-            let aspect = image.size.width / max(1, image.size.height)
-            let width = min(image.size.width, imageBounds.width, imageBounds.height * aspect)
-            Image(nsImage: image).resizable().scaledToFit()
-                .frame(idealWidth: width, maxWidth: width)
+        if attachment.kind == .image, let url = store.attachmentURL(attachment) {
+            PreparedImage(source: .file(url), bounds: imageBounds)
                 .padding(2)
                 .background(AppColor.card, in: RoundedRectangle(cornerRadius: 4))
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(AppColor.separator, lineWidth: 0.5))
         } else {
             HStack(spacing: 7) {
                 Image(systemName: AttachmentPreview.symbol(for: attachment)).foregroundStyle(.secondary)
@@ -74,8 +60,8 @@ struct AttachmentTile: View {
         }
     }
     @ViewBuilder private var preview: some View {
-        if attachment.kind == .image, let url = store.attachmentURL(attachment), let image = ThumbnailCache.image(at: url) {
-            Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 1000, maxHeight: 760)
+        if attachment.kind == .image, let url = store.attachmentURL(attachment) {
+            PreparedImage(source: .file(url), bounds: CGSize(width: 1000, height: 760), fullResolution: true)
         } else if attachment.kind == .video, let url = store.attachmentURL(attachment) {
             ChatVideo(url: url).frame(width: 640, height: 360)
         } else {

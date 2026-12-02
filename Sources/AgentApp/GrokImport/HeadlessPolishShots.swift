@@ -168,7 +168,7 @@ private struct ControlsGallery: View {
                 Toggle("Small", isOn: $on).toggleStyle(.appleSwitch).controlSize(.small)
             }
             HStack(spacing: 12) {
-                Button("Not now") {}
+                Button("Dismiss") {}
                 Button("Create") {}.buttonStyle(.appleProminent)
                 Button("Continue") {}.buttonStyle(.appleProminent).controlSize(.large)
                 Button("Check") {}.buttonStyle(.appleProminent).controlSize(.small)

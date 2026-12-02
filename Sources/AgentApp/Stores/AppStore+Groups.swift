@@ -102,7 +102,10 @@ extension AppStore {
     // MARK: Sending
 
     func groupRecipients(of text: String, in group: GroupChat) -> [Bot] {
-        let ids = GroupRouting.recipients(of: text, members: routingMembers(of: group))
+        let members = routingMembers(of: group)
+        let mentions = GroupRouting.mentions(in: text, members: GroupRouting.mentionable(members))
+        let reply = draftReplyIDs[group.id].flatMap { id in group.messages.first { $0.id == id } }
+        let ids = !mentions.isEmpty ? mentions : reply?.authorID.map { [$0] } ?? GroupRouting.recipients(of: text, members: members)
         return ids.compactMap { id in bots.first { $0.id == id } }
     }
 
@@ -128,6 +131,10 @@ extension AppStore {
         }
         let targeted = recipientIDs ?? (!mentioned.isEmpty ? mentioned : source?.authorID.map { [$0] })
         let busy = !isIdle(group)
+        if !busy, targeted == nil, source == nil, GroupRouting.hasMention(in: text) {
+            errorMessage = GroupRouting.unresolvedWarning
+            return false
+        }
         if busy, !message.isDraftSend {
             let active = runningTurns.values.filter { $0.conversation === group }
             let ids = targeted ?? (active.count == 1 ? active.compactMap(\.botID) : [])

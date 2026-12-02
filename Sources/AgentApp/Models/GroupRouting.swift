@@ -35,6 +35,16 @@ enum GroupRouting {
         return members.map(\.id).filter(found.contains)
     }
 
+    static func hasMention(in text: String) -> Bool {
+        text.indices.contains { at in
+            guard text[at] == "@", at == text.startIndex || !isWordLike(text[text.index(before: at)]) else { return false }
+            let next = text.index(after: at)
+            return next < text.endIndex && (text[next].isLetter || text[next].isNumber || text[next] == "_")
+        }
+    }
+
+    static let unresolvedWarning = "No group member matches this mention. Choose a member from the @ list or remove the mention to send to everyone."
+
     /// Mentioned members, or every member when nobody (known) is mentioned. P38: names two members share are
     /// matched as `Name#id` (`mentionName`).
     static func recipients(of text: String, members: [Member]) -> [UUID] {

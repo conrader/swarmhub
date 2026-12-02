@@ -198,11 +198,9 @@ private struct PublishedResultRow: View {
                 if let file {
                     switch kind {
                     case .image:
-                        if let image = ThumbnailCache.image(at: file.url) {
-                            Button { showing = true } label: {
-                                Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: 420, maxHeight: 300)
-                            }.buttonStyle(.plain).accessibilityLabel(item.title)
-                        } else { Text("Image preview unavailable.").font(.caption) }
+                        Button { showing = true } label: {
+                            PreparedImage(source: .file(file.url), bounds: CGSize(width: 420, height: 300))
+                        }.buttonStyle(.plain).accessibilityLabel(item.title)
                     case .video:
                         ChatVideo(url: file.url).frame(maxWidth: 420).frame(height: 208).accessibilityLabel(item.title)
                     }

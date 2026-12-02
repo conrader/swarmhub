@@ -152,12 +152,12 @@ private func fence(_ fields: String) -> String {
     for sleeping in [true, false] {
         main.messages.append(ChatMessage(role: .assistant, content: fence("\"bot\":\"Research\",\"sleeping\":\(sleeping)")))
         let before = try await mountedText(host)
-        #expect(before.contains("Research") && before.contains("Not now"))
+        #expect(before.contains("Research") && before.contains("Dismiss"))
         #expect(calls.all == (sleeping ? [] : [true]))
         try clickMountedButton(sleeping ? "Put to sleep" : "Wake up", in: host)
         try await waitUntil { !store.herdrSleepRecords(for: main).isEmpty }
         let after = try await mountedText(host)
-        #expect(after.contains("Undo") && after.contains("Done") && !after.contains("Not now"))
+        #expect(after.contains("Undo") && after.contains("Done") && !after.contains("Dismiss"))
         #expect(store.isSleeping(peer) == sleeping)
         try clickMountedButton("Done", in: host)
         try await waitUntil { store.herdrSleepRecords(for: main).isEmpty }

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// One entry of the Media tab: an attachment, an image or a link found in a bot's transcripts.
@@ -59,5 +60,69 @@ enum MediaExtractor {
                 MediaItem(id: "\(message.id.uuidString)-\(index)", kind: item.0, title: item.1, url: item.2, attachment: item.3, messageID: message.id, date: message.createdAt)
             }
         }
+    }
+}
+
+/// Only rebind rows when transcript membership changes. A content edit marks its own
+/// entry dirty, even if it is in an older page or shares an ID with a replaced row.
+final class ChatMediaIndex: ObservableObject {
+    private struct Entry {
+        let message: ChatMessage
+        let observation: AnyCancellable
+        var position: Int
+        var items: [MediaItem]
+    }
+    private var revision: Int?
+    private var entries: [UUID: Entry] = [:]
+    private var dirty = Set<UUID>()
+    private var ordered: [MediaItem] = []
+    private(set) var extracted = 0
+
+    func items(in bot: Bot) -> [MediaItem] {
+        let membershipChanged = revision != bot.historyRevision
+        var changed = Set<UUID>()
+        if membershipChanged {
+            revision = bot.historyRevision
+            var next: [UUID: Entry] = [:]
+            for (position, message) in bot.messages.enumerated() {
+                let id = message.id
+                if var entry = entries[id], entry.message === message {
+                    entry.position = position
+                    next[id] = entry
+                } else {
+                    let token = message.mediaDidChange.sink { [weak self] in
+                        guard let self, self.dirty.insert(id).inserted else { return }
+                        self.objectWillChange.send()
+                    }
+                    next[id] = Entry(message: message, observation: token, position: position, items: [])
+                    dirty.insert(id)
+                }
+            }
+            entries = next
+        }
+        for id in dirty {
+            guard let entry = entries[id] else { continue }
+            let items = MediaExtractor.items(in: [entry.message])
+            extracted += 1
+            if items != entry.items { entries[id]?.items = items; changed.insert(id) }
+        }
+        dirty.removeAll(keepingCapacity: true)
+        func precedes(_ a: Entry, _ b: Entry) -> Bool {
+            let lhs = a.message.createdAt, rhs = b.message.createdAt
+            return lhs == rhs ? a.position > b.position : lhs > rhs
+        }
+        if membershipChanged {
+            ordered = entries.values.filter { !$0.items.isEmpty }.sorted(by: precedes).flatMap { $0.items.reversed() }
+        } else if !changed.isEmpty {
+            ordered.removeAll { changed.contains($0.messageID) }
+            for id in changed {
+                guard let entry = entries[id], !entry.items.isEmpty else { continue }
+                let index = ordered.firstIndex { item in
+                    entries[item.messageID].map { precedes(entry, $0) } ?? false
+                } ?? ordered.endIndex
+                ordered.insert(contentsOf: entry.items.reversed(), at: index)
+            }
+        }
+        return ordered
     }
 }

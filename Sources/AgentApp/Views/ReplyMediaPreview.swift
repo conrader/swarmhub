@@ -19,12 +19,12 @@ struct ReplyMediaPreview: View {
                 if ChatMediaKind(filename: link.url.lastPathComponent) == .video {
                     ChatVideo(url: file).frame(maxWidth: expanded ? 900 : 420).frame(height: expanded ? 440 : 208)
                         .accessibilityLabel(link.title)
-                } else if let image = ThumbnailCache.image(at: file) {
-                    let picture = Image(nsImage: image).resizable().scaledToFit()
-                        .frame(maxWidth: expanded ? 1000 : inGallery ? 190 : 420, maxHeight: expanded ? 760 : inGallery ? 165 : 300, alignment: .leading)
+                } else {
+                    let bounds = CGSize(width: expanded ? 1000 : inGallery ? 190 : 420, height: expanded ? 760 : inGallery ? 165 : 300)
+                    let picture = PreparedImage(source: .file(file), bounds: bounds, fullResolution: expanded)
                     if expanded { picture }
                     else { Button(action: open) { picture }.buttonStyle(.plain).accessibilityLabel("Preview " + link.title) }
-                } else { Text("Image preview unavailable.") }
+                }
             } else if let error {
                 Label(link.url.lastPathComponent + " · " + error, systemImage: "paperclip").font(.caption).foregroundStyle(.secondary)
             } else { ProgressView("Loading preview…").controlSize(.small) }

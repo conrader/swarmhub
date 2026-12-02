@@ -1,0 +1,113 @@
+import Combine
+import Foundation
+
+struct WorkspaceAttentionSnapshot {
+    let activity: [WorkspaceActivityItem]
+    let attention: [WorkspaceActivityItem]
+    let count: Int
+
+    let samples: [Bot]
+    let restoreManagers: [Bot]
+
+    @MainActor init(_ rows: [WorkspaceActivityItem], store: AppStore) {
+        activity = rows
+        attention = rows.filter { $0.section == .attention }
+        count = attention.reduce(0) { $0 + $1.actionCount }
+        samples = SampleReview.allCases.flatMap { review in store.bots.filter { !$0.isHidden && $0.sampleReview == review } }
+        let pendingIDs = Set(attention.map(\.id))
+        restoreManagers = store.bots.filter { bot in
+            !bot.isHidden && !pendingIDs.contains(bot.id) && store.herdrSleepRecords(for: bot).contains(where: \.fromInbox)
+        }
+    }
+}
+
+@MainActor final class WorkspaceAttentionCache {
+    private unowned let store: AppStore
+    private var cached: WorkspaceAttentionSnapshot?
+    private var inputs: [String: WorkspaceApprovalInbox] = [:]
+    private var storeChanges: AnyCancellable?
+    private var observations: [AnyCancellable] = []
+    private var notify: Task<Void, Never>?
+    private(set) var builds = 0
+
+    init(store: AppStore) {
+        self.store = store
+        storeChanges = store.objectWillChange.sink { [weak self] in self?.cached = nil }
+    }
+
+    /// Nested models publish independently. Watch the inputs to activity, excluding
+    /// token and tool-progress notifications from the conversation's general publisher.
+    private func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {
+        observations.append(publisher.dropFirst().sink { [weak self] _ in
+            self?.invalidate()
+        })
+    }
+
+    private func invalidate() {
+        cached = nil
+        guard notify == nil else { return }
+        notify = Task { [weak self] in
+            guard let self else { return }
+            self.notify = nil
+            self.store.objectWillChange.send()
+        }
+    }
+
+    private func observeMessages(_ rows: [ChatMessage]) {
+        guard let last = rows.last(where: { $0.role == .assistant }) else { return }
+        observe(last.$turnState)
+        observe(last.$metadata)
+        observe(last.$isStreaming)
+        observe(last.$checkingSavedReply)
+        observations.append(last.$content.dropFirst().sink { [weak self, weak last] _ in
+            if last?.isStreaming == false { self?.invalidate() }
+        })
+    }
+
+    func snapshot(_ inboxes: [String: WorkspaceApprovalInbox]) -> WorkspaceAttentionSnapshot {
+        if let cached, inboxes == inputs { return cached }
+        observations.removeAll(keepingCapacity: true)
+        for bot in store.bots {
+            observe(bot.$isHidden)
+            observe(bot.$name)
+            observe(bot.$canManageBots)
+            observe(bot.$backend)
+            guard !bot.isHidden else { continue }
+            observe(bot.$messages)
+            observe(bot.$goal)
+            observe(bot.$sampleDecision)
+            observe(bot.$sampleWalkthrough)
+            observe(bot.$manualUnread)
+            observe(bot.$unreadCount)
+            observeMessages(bot.messages)
+        }
+        for group in store.groups {
+            observe(group.$isHidden)
+            guard !group.isHidden else { continue }
+            observe(group.$name)
+            observe(group.$memberIDs)
+            observe(group.$messages)
+            observe(group.$manualUnread)
+            observe(group.$unreadCount)
+            observeMessages(group.messages)
+        }
+        inputs = inboxes
+        let result = WorkspaceAttentionSnapshot(store.workspaceActivity(inboxes: inboxes), store: store)
+        cached = result
+        builds += 1
+        return result
+    }
+}
+
+extension AppStore {
+    func pendingCI(on server: HerdrServer, readings: [String: WorkspaceAttentionReading]) -> [HerdrClient.CIFailure] {
+        guard let reading = readings[server.id], reading.server == server else { return [] }
+        return reading.failures.filter { reviewedCI[server]?.contains($0.id) != true }
+    }
+
+    func reconcileCI(_ reading: WorkspaceAttentionReading) {
+        guard !reading.unavailable, let reviewed = reviewedCI[reading.server] else { return }
+        let remaining = reviewed.intersection(reading.failures.map(\.id))
+        if remaining != reviewed { reviewedCI[reading.server] = remaining.isEmpty ? nil : remaining }
+    }
+}

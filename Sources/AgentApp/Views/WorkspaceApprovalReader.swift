@@ -173,17 +173,20 @@ struct WorkspaceApprovalReader: ViewModifier {
 
     private func refreshAttention(_ target: Target) async {
         while !Task.isCancelled {
-            checkingAttention.insert(target.id)
+            if attention[target.id]?.server != target.server { checkingAttention.insert(target.id) }
             let reading: WorkspaceAttentionReading
             do {
                 let client = try store.herdrClient(for: target.server)
                 let result: HerdrClient.AttentionInbox = try await client.get("/api/attention")
                 reading = WorkspaceAttentionReading(server: target.server, failures: result.ciFailures ?? [], completions: result.completions ?? [])
             } catch {
-                reading = WorkspaceAttentionReading(server: target.server, unavailable: true)
+                var previous = attention[target.id].flatMap { $0.server == target.server ? $0 : nil } ?? WorkspaceAttentionReading(server: target.server)
+                previous.unavailable = true
+                reading = previous
             }
             guard !Task.isCancelled else { return }
             checkingAttention.remove(target.id)
+            store.reconcileCI(reading)
             if attention[target.id] != reading { attention[target.id] = reading }
             do { try await Task.sleep(for: .seconds(target.frequent ? 4 : 12)) } catch { return }
         }
@@ -191,7 +194,7 @@ struct WorkspaceApprovalReader: ViewModifier {
 
     private func refresh(_ target: Target) async {
         while !Task.isCancelled {
-            checkingApprovals.insert(target.id)
+            if inboxes[target.id]?.server != target.server || readNames[target.id] != target.names { checkingApprovals.insert(target.id) }
             let inbox: WorkspaceApprovalInbox
             do {
                 let client = try store.herdrClient(for: target.server)
@@ -203,6 +206,12 @@ struct WorkspaceApprovalReader: ViewModifier {
             guard !Task.isCancelled else { return }
             checkingApprovals.remove(target.id)
             readNames[target.id] = target.names
+            if !inbox.unavailable {
+                let stale = store.completedWorkspaceReviews.filter { review in
+                    review.server == inbox.server && !inbox.requests.values.contains { rows in rows.contains { review.refers(to: $0, on: inbox.server) } }
+                }
+                if !stale.isEmpty { store.completedWorkspaceReviews.removeAll { stale.contains($0) } }
+            }
             if inboxes[target.id] != inbox { inboxes[target.id] = inbox }
             let busy = target.frequent || !inbox.requests.isEmpty
             do { try await Task.sleep(for: .seconds(busy ? 2 : 8)) } catch { return }

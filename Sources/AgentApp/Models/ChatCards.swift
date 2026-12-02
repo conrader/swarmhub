@@ -31,7 +31,7 @@ struct PageDraft: Codable, Equatable {
     }
 }
 
-struct DraftCard: Hashable, Encodable {
+struct DraftCard: Hashable, Codable {
     var to: String?
     var subject: String?
     var body: String

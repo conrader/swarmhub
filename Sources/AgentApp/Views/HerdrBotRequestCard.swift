@@ -77,8 +77,8 @@ struct HerdrBotRequestCard: View {
                             Spacer()
                             if creating.contains(item.id) { ProgressView().controlSize(.small) }
                             else {
-                                Button("Not now") { store.refuseHerdrBot(item, manager: manager) }
-                                    .accessibilityLabel(inInbox ? "Dismiss proposal for " + item.request.name : "Not now")
+                                Button("Dismiss") { store.refuseHerdrBot(item, manager: manager) }
+                                    .accessibilityLabel(inInbox ? "Dismiss proposal for " + item.request.name : "Dismiss")
                                 if !item.taken {
                                     Button(item.request.reviewReason == nil ? "Create" : "Create with Claude") { create(item) }.buttonStyle(.appleProminent)
                                         .disabled(item.request.sessionCapCents == 0 || ((item.request.sessionCapCents != nil || item.request.documentReadOnly == true) && item.request.reviewReason != nil))

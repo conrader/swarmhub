@@ -210,3 +210,20 @@ private let members: [GroupRouting.Member] = [.init(id: UUID(), name: "DMT"), .i
     store.open(bots[0])
     #expect(store.replyTo?.id == source.id)
 }
+
+@Test @MainActor func unresolvedMentionKeepsTheGroupIdle() async throws {
+    let (store, bots, backends, group) = groupStore(["Writer", "Reader"])
+    #expect(!store.send(text: "@Writr check this", to: group))
+    #expect(store.errorMessage == GroupRouting.unresolvedWarning)
+    #expect(group.messages.isEmpty && !store.anyTurnRunning)
+    #expect(!GroupRouting.hasMention(in: "Send to reader@example.test today"))
+    for prose in ["Hello everyone", "Use reader@example.test"] {
+        #expect(store.send(text: prose, to: group))
+        try await waitUntil { !store.anyTurnRunning }
+    }
+    #expect(backends.values.allSatisfy { $0.sent.all.count == 2 })
+    let original = try #require(group.messages.first { $0.authorID == bots[0].id })
+    #expect(store.send(text: "@Writr again", to: group, sourceMessageID: original.id))
+    try await waitUntil { !store.anyTurnRunning }
+    #expect(backends[bots[0].id]?.sent.all.count == 3 && backends[bots[1].id]?.sent.all.count == 2)
+}

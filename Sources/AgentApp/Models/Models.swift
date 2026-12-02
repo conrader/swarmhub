@@ -64,16 +64,37 @@ struct RunSummary: Codable, Equatable, Sendable {
 }
 
 final class ChatMessage: ObservableObject, Identifiable, Codable {
-    let id: UUID; let role: MessageRole; @Published var content: String; let createdAt: Date
+    let id: UUID; let role: MessageRole; @Published var content: String {
+        didSet {
+            renderedReply = nil
+            mediaDidChange.send()
+            if role != .user, attachments.isEmpty,
+               SilentReply.isSilent(oldValue) != isSilent || metadata[TurnWaitCopy.key] == "line" {
+                structureDidChange.send()
+            }
+        }
+    }
+    let mediaDidChange = PassthroughSubject<Void, Never>()
+    let structureDidChange = PassthroughSubject<Void, Never>()
+    var renderedReply: RenderedReply?
+    let createdAt: Date
     /// First output after a delivered steer when this row reused an empty placeholder.
     var continuedAt: Date?
     private(set) var historyPlacement: Date?
     var transcriptDate: Date { continuedAt ?? historyPlacement ?? createdAt }
-    @Published var isStreaming: Bool; var presentation: MessagePresentation
+    @Published var isStreaming: Bool; var presentation: MessagePresentation { didSet { mediaDidChange.send() } }
     @Published var metadata: [String: String] {
-        didSet { historyPlacement = TranscriptHistory.placement(in: metadata) }
+        didSet {
+            historyPlacement = TranscriptHistory.placement(in: metadata)
+            if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key] { structureDidChange.send() }
+        }
     }
-    @Published var reactions: [String]; var replyToID: UUID?; var attachments: [ChatAttachment]
+    @Published var reactions: [String]; var replyToID: UUID?; var attachments: [ChatAttachment] {
+        didSet {
+            mediaDidChange.send()
+            if oldValue.isEmpty != attachments.isEmpty { structureDidChange.send() }
+        }
+    }
     /// Group chats: the bot that wrote an assistant message (nil = the user, or a one-bot chat).
     var authorID: UUID?
     /// P16: the state of the turn whose reply this row holds (nil = written before P16); encoded only when set.
@@ -82,9 +103,9 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     @Published var checkingSavedReply = false
     var commandReview: HerdrClient.Approval.Reviewer?
     var deliveryReceipt: HerdrDeliveryReceipt?
-    @Published var publishedResults: HerdrReplyResults?
+    @Published var publishedResults: HerdrReplyResults? { didSet { mediaDidChange.send() } }
     /// P27: the tools this reply ran (bounded); encoded only when set. `lastTextAt` (memory only): when text last arrived.
-    @Published var activity: ToolActivity?; @Published var lastTextAt: Date?
+    @Published var activity: ToolActivity? { didSet { renderedReply = nil } }; @Published var lastTextAt: Date?
     init(id: UUID = UUID(), role: MessageRole, content: String, createdAt: Date = .now, isStreaming: Bool = false, presentation: MessagePresentation = .text, metadata: [String: String] = [:], reactions: [String] = [], replyToID: UUID? = nil, attachments: [ChatAttachment] = [], authorID: UUID? = nil, turnState: TurnState? = nil) {
         self.id = id; self.role = role; self.content = content; self.createdAt = createdAt; self.isStreaming = isStreaming
         self.presentation = presentation; self.metadata = metadata; self.reactions = reactions; self.replyToID = replyToID; self.attachments = attachments; self.authorID = authorID
@@ -165,7 +186,10 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     @Published var goal: ChatGoal?
     var offersReleaseNotesExample = false
     var showsReleaseNotesExample: Bool { (isDemo || offersReleaseNotesExample) && messages.isEmpty && grokSourceID == nil && !isReadOnlyArchive }
-    let createdAt: Date; @Published var messages: [ChatMessage]
+    let createdAt: Date; @Published var messages: [ChatMessage] { didSet { historyRevision &+= 1 } }
+    private(set) var historyRevision = 0
+    let transcriptCache = ChatTranscriptCache()
+    let mediaIndex = ChatMediaIndex()
     init(id: UUID = UUID(), name: String, title: String = "", description: String = "", persona: String = Bot.defaultPersona, backend: BackendKind = .mock, avatarName: BotAvatarName? = nil, unreadCount: Int = 0, isHidden: Bool = false, notificationsEnabled: Bool = true, messages: [ChatMessage] = [], sessionID: String? = nil, isDemo: Bool = false) {
         self.id = id; self.name = name; self.title = title; botDescription = description; self.persona = persona; self.backend = backend
         self.avatarName = avatarName ?? .faceCoral; self.unreadCount = unreadCount; self.isHidden = isHidden; self.notificationsEnabled = notificationsEnabled

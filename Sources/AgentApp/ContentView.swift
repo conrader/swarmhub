@@ -33,6 +33,7 @@ struct ContentView: View {
         let showingTerminal = store.inspectorTerminal != nil
         ZStack {
             details()
+                .environment(\.inspectorVisible, !showingTerminal)
                 .opacity(showingTerminal ? 0 : 1)
                 .allowsHitTesting(!showingTerminal)
                 .accessibilityHidden(showingTerminal)

@@ -16,7 +16,6 @@ struct HerdrHelperModelSection: View {
     @State private var saving = false
     @State private var reviewerError: String?
     @State private var scope: AutonomyScope?
-    @State private var autonomyResult = ""
     @State private var autoProblem = ""
     @State private var problem = ""
 
@@ -127,11 +126,22 @@ struct HerdrHelperModelSection: View {
                 .sheet(item: $scope) { preview in
                     AutonomyConfirmation(scope: preview) { includeHidden in
                         scope = nil
-                        Task { await setAutonomyForAll(preview, includeHidden: includeHidden) }
+                        Task { await updateAutonomy(AutonomyReceipt(preview, includeHidden: includeHidden), .apply) }
                     }
                 }
-                if !autonomyResult.isEmpty { Text(autonomyResult).textSelection(.enabled) }
+                if let receipt = store.autonomyReceipts[server] {
+                    ForEach(receipt.rows) { row in
+                        Text("\(row.target.name) · \(row.outcome.label)").textSelection(.enabled)
+                    }
+                    if receipt.rows.contains(where: { AutonomyReceipt.Operation.retry.includes($0.outcome) }) {
+                        Button("Retry failed bots") { Task { await updateAutonomy(receipt, .retry) } }.disabled(saving)
+                    }
+                    if receipt.rows.contains(where: { AutonomyReceipt.Operation.restore.includes($0.outcome) }) {
+                        Button("Undo changed bots") { Task { await updateAutonomy(receipt, .restore) } }.disabled(saving)
+                    }
+                }
             }
+            .disabled(store.changingAutonomy.contains(server))
             .font(.callout)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
@@ -243,11 +253,11 @@ struct HerdrHelperModelSection: View {
         } catch { autoProblem = error.localizedDescription }
     }
 
-    private func setAutonomyForAll(_ scope: AutonomyScope, includeHidden: Bool) async {
+    private func updateAutonomy(_ receipt: AutonomyReceipt, _ operation: AutonomyReceipt.Operation) async {
         guard !saving else { return }
         saving = true
         defer { saving = false }
-        autonomyResult = await store.applyAutonomy(scope, includeHidden: includeHidden) { id, settings in
+        _ = await store.updateAutonomy(receipt, operation: operation) { id, settings in
             if id == bot.id { saved = settings }
         }
     }

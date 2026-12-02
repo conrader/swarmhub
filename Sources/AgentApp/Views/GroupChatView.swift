@@ -21,12 +21,12 @@ struct GroupChatView: View {
     }
 
     var body: some View {
-        let queue = ChatQueuePresentation(group.messages)
+        let queue = group.transcriptCache.projection(group.messages, revision: group.historyRevision)
         let members = store.members(of: group), shown = queue.transcript
-        let _ = viewport.show(group.id, order: shown.map(\.id), model: store.chatScroll)
+        let _ = viewport.show(group.id, order: queue.order, model: store.chatScroll)
         let commands = members.map { store.approvals(for: $0, in: group, inboxes: approvalInboxes) }
         let appStore = store, groupName = group.name
-        let _ = selection.show(rows: shown, conversation: group.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: groupName) }
+        let _ = selection.show(rows: shown, order: queue.order, conversation: group.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: groupName) }
         VStack(spacing: 0) {
             HStack(spacing: 11) {
                 ShowSidebarItem()
@@ -97,6 +97,13 @@ struct GroupChatView: View {
                     if let guidance = store.helperSteeringDrafts[group.id] {
                         HelperSteeringComposer(draft: guidance, chatID: group.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                     } else {
+                        if store.isIdle(group), store.replyTo == nil, GroupRouting.hasMention(in: draft) {
+                            let names = GroupRouting.mentionable(store.routingMembers(of: group))
+                            let ids = GroupRouting.mentions(in: draft, members: names)
+                            let ambiguous = GroupRouting.ambiguousMentions(in: draft, members: store.routingMembers(of: group))
+                            Text(!ambiguous.isEmpty ? "Choose a member from the @ list to include their #id." : ids.isEmpty ? GroupRouting.unresolvedWarning : "Sending to " + names.filter { ids.contains($0.id) }.map(\.name).joined(separator: ", "))
+                                .font(.callout).padding(.horizontal)
+                        }
                         AttachmentComposer(intake: intake) { attachments in
                          ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: group), canSteer: store.canSteer(in: group), hint: store.steerHint,
                                      send: send, stop: { store.stop(group) }, attach: { intake.attach($0, store: store) },
@@ -131,6 +138,11 @@ struct GroupChatView: View {
         let value = draft, items = intake.items
         guard !verifyingAttachmentSupport, !intake.isReading,
               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else { return }
+        if store.isIdle(group), store.replyTo == nil, GroupRouting.hasMention(in: value),
+           GroupRouting.mentions(in: value, members: GroupRouting.mentionable(store.routingMembers(of: group))).isEmpty {
+            // The inline correction keeps both the text and any attachments in the composer.
+            return
+        }
         if items.isEmpty || !store.isIdle(group) { submit(value, items: items); return }
         verifyingAttachmentSupport = true
         Task {

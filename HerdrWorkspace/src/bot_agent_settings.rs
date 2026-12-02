@@ -31,6 +31,7 @@ pub(crate) struct Settings {
     pub auto_changed_ms: Option<i64>,
     /// How much the bot asks before acting, as the person set it; `None` follows Auto mode.
     pub autonomy: Option<Autonomy>,
+    pub guarded_autonomy: bool,
 }
 
 /// How much a bot asks the person before it acts. The person can turn it up or down for each bot.
@@ -84,6 +85,7 @@ impl Default for Settings {
             reviewer_bots: None,
             auto_changed_ms: None,
             autonomy: None,
+            guarded_autonomy: true,
         }
     }
 }
@@ -92,6 +94,7 @@ impl Default for Settings {
 #[serde(untagged)]
 enum Edit {
     Autonomy(AutonomyEdit),
+    GuardedAutonomy(GuardedAutonomyEdit),
     Model(ModelEdit),
     Auto(AutoEdit),
     SessionCap(SessionCapEdit),
@@ -104,6 +107,21 @@ enum Edit {
 #[serde(deny_unknown_fields)]
 struct AutonomyEdit {
     autonomy: Autonomy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuardedAutonomyEdit {
+    expected_autonomy: Option<Autonomy>,
+    // A named operation keeps older bridges from treating this as an unconditional write.
+    change_autonomy: AutonomyChange,
+}
+#[derive(Deserialize)]
+enum AutonomyChange {
+    #[serde(rename = "inherit")]
+    Inherit,
+    #[serde(rename = "set")]
+    Set(Autonomy),
 }
 
 #[derive(Deserialize)]
@@ -163,6 +181,7 @@ pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
                 let template: Option<String> = r.get(0)?;
                 let model: Option<String> = r.get(1)?;
                 Ok(Settings {
+                    guarded_autonomy: true,
                     autonomy: Autonomy::stored(r.get::<_, Option<String>>(9)?.as_deref()),
                     review_every_tool: r.get(6)?,
                     session_cap_cents: r.get(7)?,
@@ -237,7 +256,7 @@ async fn save(
     Json(body): Json<Edit>,
 ) -> Result<Json<Settings>, ApiError> {
     let existing: &[String] = match &body {
-        Edit::SessionCap(_) | Edit::DocumentReview(_) | Edit::Autonomy(_) => &[],
+        Edit::SessionCap(_) | Edit::DocumentReview(_) | Edit::Autonomy(_) | Edit::GuardedAutonomy(_) => &[],
         Edit::Model(e) => &e.existing_agents,
         Edit::Auto(e) => &e.existing_agents,
         Edit::ToolReview(e) => &e.existing_agents,
@@ -277,6 +296,18 @@ async fn save(
             return Err(ApiError::Conflict("Turn off review for every tool before enabling Auto mode."));
         }
         match &body {
+            Edit::GuardedAutonomy(edit) => {
+                let current = for_bot(&tx, &bot).map_err(StoreError::from)?;
+                if current.autonomy != edit.expected_autonomy {
+                    return Err(ApiError::Conflict("Autonomy changed since this action was prepared."));
+                }
+                let level = match edit.change_autonomy {
+                    AutonomyChange::Inherit => None,
+                    AutonomyChange::Set(level) => Some(level.name()),
+                };
+                tx.execute("INSERT INTO bot_agent_settings(bot,autonomy,auto_mode) VALUES(?1,?2,1)
+                    ON CONFLICT(bot) DO UPDATE SET autonomy=excluded.autonomy", params![bot, level])
+            }
             Edit::Autonomy(edit) => tx.execute(
                 "INSERT INTO bot_agent_settings(bot,autonomy,auto_mode) VALUES(?1,?2,1)
                  ON CONFLICT(bot) DO UPDATE SET autonomy=excluded.autonomy",
@@ -344,8 +375,8 @@ async fn save(
         end_session_stuck_without_auto(&w, &bot).await;
     }
     // A running session keeps the rules it read when it started: the bot is told the new ones now.
-    if let Edit::Autonomy(edit) = &body {
-        bots::autonomy_changed(&w, &bot, edit.autonomy)?;
+    if matches!(&body, Edit::Autonomy(_) | Edit::GuardedAutonomy(_)) {
+        bots::autonomy_changed(&w, &bot, result.effective_autonomy())?;
     }
     choices(&w, &bot, result).await
 }

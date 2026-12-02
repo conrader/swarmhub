@@ -43,6 +43,7 @@ struct SidebarView: View {
     }
 
     var body: some View {
+        let archives = store.bots.filter { $0.grokHistoryCount > 0 }.map(\.id) + store.groups.filter { $0.grokHistoryCount > 0 }.map(\.id)
         VStack(spacing: 0) {
             if !belowWorkflowBar {
                 HStack(spacing: 8) {
@@ -61,6 +62,14 @@ struct SidebarView: View {
                     }
                 } else { search }
                 SidebarAttentionButton()
+                    .task(id: archives) {
+                        var changed = false
+                        for id in archives {
+                            guard !Task.isCancelled else { return }
+                            if await store.grokHistory.prepareNewest(for: id) { changed = true }
+                        }
+                        if changed { store.objectWillChange.send() }
+                    }
             }.padding(.horizontal, SidebarMetrics.listInset).padding(.vertical, 4)
             ReviewUpdatesButton()
             let layout = store.sidebarLayout
@@ -229,23 +238,8 @@ struct SidebarAttentionButton: View {
     @Environment(\.workspaceCoverage) private var coverage
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 2)) { _ in
-            button
-        }
-    }
-
-    private var button: some View {
-        let failures = store.herdrServers.reduce(0) { count, server in
-            count + (readings[server.id].flatMap { $0.server == server ? $0.failures.count : nil } ?? 0)
-        }
-        let sampleRequests = store.bots.filter { !$0.isHidden && $0.pendingSampleReview != nil }.count
-        let chatCount = store.workspaceActivity(inboxes: inboxes, attentionOnly: true).reduce(0) { count, row in
-            if case .bot(let bot) = row.chat, bot.pendingSampleReview != nil { return count }
-            var requests = store.workspaceReviews(in: row.chat, inboxes: inboxes).count
-            if case .bot(let bot) = row.chat { requests += store.pendingHerdrBots(for: bot).count }
-            return count + max(1, requests)
-        }
-        let count = chatCount + failures + sampleRequests
+        let failures = store.herdrServers.reduce(0) { $0 + store.pendingCI(on: $1, readings: readings).count }
+        let count = store.attentionCache.snapshot(inboxes).count + failures
         return Button {
             store.showOnlyAttention = true
         } label: {
