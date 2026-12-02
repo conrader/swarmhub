@@ -884,6 +884,29 @@ private let detachedRosterFixture = Testing.ConditionTrait.enabled("Requires bri
         #expect(visedScoped.codejobs.map(\.job.title) == ["xreview-claude"])
     }
 
+    @Test func externalCodejobRowNamesItsRecordedModelBeforeTheProgram() throws {
+        let owner = UUID()
+        let data = Data("""
+        [{"host":"local","complete":true,"jobs":[
+            {"owner":"\(owner.uuidString)","job":"\(String(repeating: "a", count: 64))","state":"working","provider":"codex","label":"cap644","model":"gpt-6.2-astra-fixture"},
+            {"owner":"\(owner.uuidString)","job":"\(String(repeating: "b", count: 64))","state":"working","provider":"codex","label":"cap645"},
+            {"owner":"\(owner.uuidString)","job":"\(String(repeating: "c", count: 64))","state":"working","provider":"codex","model":"gpt-6.9-unlisted-fixture"}
+        ]}]
+        """.utf8)
+        let jobs = try #require(try JSONDecoder().decode(HerdrClient.CodejobActivity.self, from: data).hosts?.first?.jobs)
+        #expect(jobs.count == 3)
+        // Before any server listed the model, the row names it by its id.
+        #expect(LiveTerminal(host: "local", job: jobs[0], botName: "SwarmHub").detail == "gpt-6.2-astra-fixture · Codex · local")
+        HerdrModelNames.remember([.init(id: "gpt-6.2-astra-fixture", label: "GPT-6.2 Astra")])
+        let named = LiveTerminal(host: "local", job: jobs[0], botName: "SwarmHub")
+        #expect(named.detail == "GPT-6.2 Astra · Codex · local")
+        #expect(named.title == "SwarmHub · cap644")
+        // An older server or runner sends no model: the row reads as before.
+        #expect(jobs[1].model == nil && jobs[1].modelLabel == nil)
+        #expect(LiveTerminal(host: "local", job: jobs[1], botName: "SwarmHub").detail == "Codex · local")
+        #expect(LiveTerminal(host: "local", job: jobs[2], botName: "SwarmHub").detail == "gpt-6.9-unlisted-fixture · Codex · local · cccccccc")
+    }
+
     private func makeStore() -> AppStore {
         AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     }

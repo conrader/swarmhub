@@ -106,7 +106,8 @@ sys.exit(runner['main'](sys.argv[2:]))
                           "supervisor_starttime": start_token(os.getpid()), "started": "2026-11-25T06:00:00+00:00",
                           "boot_id": None if sys.platform == "darwin" else Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                           "workdir": str(work), "log": str(status.with_suffix(".log")), "cmd": cmd,
-                          "primary_tool": None, "ended": None, "exit_code": None})
+                          "primary_tool": None, "ended": None, "exit_code": None,
+                          "model": "gpt-6.2-astra", "model_source": "config.toml", "reviewer_model": None})
         wait((work / "waiting").exists)
         yield status, gate
     finally:
@@ -310,6 +311,8 @@ def main():
                 assert first["complete"] and waiting["state"] in ("wrapper", "queued") and waiting["provider"] is None
                 if sys.platform.startswith("linux"):
                     assert waiting["state"] == "queued", waiting["state"]
+                # The runner's recorded model id passes through; an older runner records none.
+                assert waiting.get("model") == rec.get("model"), waiting
                 if args.runner:
                     assert os.getsid(rec["pid"]) == rec["pid"] == os.getpgid(rec["pid"])
                 gate.close()
@@ -340,6 +343,9 @@ def main():
                     assert local_read()["codejob_activity"] == [item]
                 save(status, dict(rec, pid_starttime=None))
                 assert snapshot()["jobs"] == [dict(waiting, state="unknown", provider=None)]
+                for unsafe in ("gpt 6", "-x", "a" * 81, 7):
+                    save(status, dict(rec, model=unsafe))
+                    assert "model" not in snapshot()["jobs"][0]
                 save(status, dict(rec, workdir=str(work / "shared")))
                 ambiguous = snapshot()
                 assert not ambiguous["complete"] and not ambiguous["jobs"]

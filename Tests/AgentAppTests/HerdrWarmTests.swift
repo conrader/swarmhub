@@ -378,6 +378,58 @@ private final class WarmBridge: @unchecked Sendable {
     #expect(store.sidebarProgram(for: bot) == "Neon")
 }
 
+@Test func sidebarNamesAModelThatHasNoShortNameByItsShortLabelOrId() {
+    #expect(HerdrProgramName.sidebarModel(id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)") == "Neon")
+    #expect(HerdrProgramName.sidebarModel(id: "gpt-6.2-astra", label: nil) == "Astra")
+    #expect(HerdrProgramName.sidebarModel(id: "gpt-7", label: nil) == "gpt-7")
+    #expect(HerdrProgramName.sidebarModel(id: "gpt-5-2026", label: "GPT-5") == "GPT-5")
+    #expect(HerdrProgramName.sidebarModel(id: "gemini-high", label: "Gemini (High)") == "Gemini (High)")
+    #expect(HerdrProgramName.sidebarModel(id: "gemini-2026-11-01-experimental-x9", label: nil) == nil)
+}
+
+@MainActor @Test func sidebarNamesTheModelABotStartsOnWhenItsAgentPickedItsOwn() {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Gem", backend: .herdr)
+    store.bots = [bot]
+    let agent = HerdrClient.Agent(address: "t1", name: "gem", state: "live", createdMs: 44, template: "swarmhub-gemini", status: nil)
+    let template = HerdrClient.Template(name: "swarmhub-gemini", description: nil, error: nil,
+                                        runtime: .init(harness: "Gemini CLI", provider: nil, model: nil, displayName: "Gemini"), modelAgent: "Gemini CLI")
+    // Started without a model: the session records none.
+    let profile = HerdrClient.Profile(id: 1, runtimeName: "gem", sessions: [.init(address: "t1", createdMs: 44, runtime: .init(harness: "Gemini CLI", provider: nil, model: nil, displayName: "Gemini"))])
+    store.herdrAgentPresence[bot.id] = .init(server: store.herdrServer(for: bot), agent: agent, program: "Gemini")
+    let unlisted = HerdrAgentReading(templates: [template], ownTemplate: nil, sharedTemplate: nil, ownModel: nil, offered: [], agent: agent, profiles: [profile])
+    #expect(unlisted.running == .unstated && unlisted.model == nil)
+    store.herdrAgentReadings[bot.id] = unlisted
+    // No model is known by name: the program, as before.
+    #expect(store.sidebarProgram(for: bot) == "Gemini")
+    let offered: [HerdrClient.Template.Model] = [.init(id: "pro", label: "Pro"), .init(id: "flash", label: "Flash")]
+    store.herdrAgentReadings[bot.id] = HerdrAgentReading(templates: [template], ownTemplate: nil, sharedTemplate: nil, ownModel: "flash", offered: offered, agent: agent, profiles: [profile])
+    #expect(store.herdrAgentReadings[bot.id]?.running == .unstated)
+    #expect(store.sidebarProgram(for: bot) == "Flash")
+}
+
+@MainActor @Test func sidebarNamesTheBotsOwnModelBeforeItsAgentWasRead() {
+    let defaults = isolatedDefaults()
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+    let bot = Bot(name: "Neo", backend: .herdr)
+    store.bots = [bot]
+    let agent = HerdrClient.Agent(address: "t1", name: "neo", state: "live", createdMs: 44, template: "swarmhub-antigravity", status: nil)
+    store.herdrAgentPresence[bot.id] = .init(server: store.herdrServer(for: bot), agent: agent, program: "Gemini")
+    #expect(store.sidebarProgram(for: bot) == "Gemini")
+    store.setHerdrModel("gemini-4-neon-high", for: bot)
+    // A model without the bot's own template may belong to another program.
+    #expect(store.sidebarProgram(for: bot) == "Gemini")
+    defaults.set("swarmhub-antigravity", forKey: HerdrBackend.botTemplateKey(bot.id))
+    #expect(store.sidebarProgram(for: bot) == "Neon")
+    // The live agent runs another template than the bot's own: its model is not known here.
+    let other = HerdrClient.Agent(address: "t1", name: "neo", state: "live", createdMs: 45, template: "swarmhub-codex", status: nil)
+    store.herdrAgentPresence[bot.id] = .init(server: store.herdrServer(for: bot), agent: other, program: "Codex")
+    #expect(store.sidebarProgram(for: bot) == "Codex")
+    store.setHerdrModel(HerdrModelChoice.recommended, for: bot)
+    store.herdrAgentPresence[bot.id] = nil
+    #expect(store.sidebarProgram(for: bot) != "@recommended")
+}
+
 @MainActor @Test func sidebarUsesTheRecordedLaunchIfItsTemplateHasSinceChangedAI() {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let bot = Bot(name: "Patch", backend: .herdr)

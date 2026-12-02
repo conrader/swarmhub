@@ -68,17 +68,29 @@ extension AppStore {
 
     /// A bot with an open session may already have a different AI configured for its next launch.
     /// The short name of the model the bot's agent runs on ("Opus", "Neon", "Flash"), else the agent program's name.
+    /// A bot whose agent was started without a model (`.unstated`) names the model it is set to start on: the
+    /// server does not say which one the program picked, and that is the model its next direct turn uses. A bot
+    /// the app has not read yet names the model of its own choice, the one the app starts it on.
     func sidebarProgram(for bot: Bot) -> String? {
         let program = sidebarProgramName(for: bot)
-        guard bot.sampleModelLabel == nil, let reading = herdrAgentReadings[bot.id] else { return program }
+        guard bot.sampleModelLabel == nil else { return program }
+        guard let reading = herdrAgentReadings[bot.id] else { return sidebarOwnModel(for: bot) ?? program }
         // A model recorded for another session than the live one is not what runs now.
         if let session = herdrPresence(for: bot)?.session, reading.session != session { return program }
         let model: String? = switch reading.running {
-        case .model(let id, _): id
-        case .none: reading.model?.id
-        case .unstated, .unknown: nil
+        case .model(let id, let label): HerdrProgramName.sidebarModel(id: id, label: label)
+        case .none, .unstated: reading.model.flatMap { HerdrProgramName.sidebarModel(id: $0.id, label: $0.label) }
+        case .unknown: nil
         }
-        return model.flatMap(HerdrProgramName.shortModel) ?? program
+        return model ?? program
+    }
+
+    /// The bot's own model choice, when the agent it shows (if any) runs on the bot's own template.
+    private func sidebarOwnModel(for bot: Bot) -> String? {
+        let id = herdrModel(for: bot)
+        guard !id.isEmpty, !id.hasPrefix("@"), defaults.string(forKey: HerdrBackend.botTemplateKey(bot.id))?.isEmpty == false else { return nil }
+        if let presence = herdrPresence(for: bot), presence.session != nil, presence.template != herdrTemplate(for: bot) { return nil }
+        return HerdrProgramName.sidebarModel(id: id, label: nil)
     }
 
     private func sidebarProgramName(for bot: Bot) -> String? {

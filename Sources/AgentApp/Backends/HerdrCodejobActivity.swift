@@ -16,6 +16,8 @@ extension HerdrClient {
             let state: State
             let provider: Provider?
             var label: String? = nil
+            /// The model id the runner recorded for the job ("gpt-6.2-astra"); nil from an older server or runner.
+            var model: String? = nil
 
             var isWorking: Bool { state == .working && provider != nil }
             var providerLabel: String? {
@@ -26,6 +28,11 @@ extension HerdrClient {
                 case .opencode: "OpenCode"
                 case nil: nil
                 }
+            }
+            /// The job's model by the label a server listed for its id, else by the id, as helpers read (`runLine`).
+            var modelLabel: String? {
+                guard let model, !model.isEmpty else { return nil }
+                return HerdrModelNames.label(model) ?? model
             }
             var title: String {
                 if let label, !label.isEmpty { return label }
