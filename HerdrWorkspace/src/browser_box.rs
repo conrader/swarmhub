@@ -7,7 +7,7 @@ mod setup;
 pub(crate) mod runtime;
 
 pub(crate) use routes::{known, routes};
-pub(crate) use setup::{disable, enable, status as setup_status};
+pub(crate) use setup::{disable, enable, status as setup_status, stop_all};
 
 use crate::Workspace;
 use ring::rand::{SecureRandom, SystemRandom};

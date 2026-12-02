@@ -1407,6 +1407,8 @@ async fn remove(places: &Places, asked: &Asked) -> Result<Value, Stop> {
     if was_loaded {
         did.push("Stopped the SwarmHub service.".into());
     }
+    // With the bridge gone nothing would stop its browser boxes: they stop now.
+    did.extend(browser_boxes_on_remove(&places.data, &search_folders(&places.home)).await);
     // What the agent programs were told to trust on SwarmHub's word is taken back.
     did.extend(crate::first_time::undo(&places.data));
     if fs::remove_file(&job).is_ok() {
@@ -1440,6 +1442,15 @@ async fn remove(places: &Places, asked: &Asked) -> Result<Value, Stop> {
             "Herdr Core, which other apps may use.",
         ],
     }))
+}
+
+/// The line `service remove` says about browser boxes, if there were any to stop.
+async fn browser_boxes_on_remove(data: &Path, folders: &[PathBuf]) -> Option<String> {
+    match crate::browser_box::stop_all(data, folders).await {
+        Ok(0) => None,
+        Ok(count) => Some(format!("Stopped {count} browser box containers; bots keep their browser profiles.")),
+        Err(why) => Some(why),
+    }
 }
 
 fn print(json: bool, result: Result<Value, Stop>) -> Result<(), Failed> {
@@ -2100,6 +2111,24 @@ mod tests {
         assert!(log.contains("stop swarmhub-browser-door-ab swarmhub-browser-ab"), "{log}");
         assert!(!log.contains("volume rm") && !log.contains("volume"), "{log}");
         assert!(!crate::browser_box::enabled(&root.path().join("state")));
+    }
+
+    #[tokio::test]
+    async fn service_remove_stops_browser_boxes_and_keeps_their_volumes() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(
+            root.path(), "docker",
+            "*SecurityOptions*) echo rootless ;;\n\"ps -a\"*) printf 'swarmhub-browser-door-ab\\nswarmhub-browser-ab\\n' ;;",
+        );
+        // A server that never had a box: no container command at all.
+        assert_eq!(browser_boxes_on_remove(&places(root.path()).data, &folders).await, None);
+        assert_eq!(log_of(root.path()), "");
+        browser_run(root.path(), &folders, PUBLISHED, &["enable"]).await.unwrap();
+        let said = browser_boxes_on_remove(&places(root.path()).data, &folders).await;
+        assert_eq!(said.as_deref(), Some("Stopped 2 browser box containers; bots keep their browser profiles."));
+        let log = log_of(root.path());
+        assert!(log.contains("stop swarmhub-browser-door-ab swarmhub-browser-ab"), "{log}");
+        assert!(!log.contains("volume rm"), "{log}");
     }
 
     #[test]

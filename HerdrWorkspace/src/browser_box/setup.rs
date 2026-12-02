@@ -95,16 +95,36 @@ pub(crate) async fn disable(data: &Path, folders: &[PathBuf], image: &str) -> Re
         save(data, &set).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
     }
     if let Some(found) = runtime::find(folders).await {
-        let listed = found.exec(found.list_ours()).await.map_err(|why| format!("Browser boxes may still be running: {why}"))?;
-        let names = our_names(&listed);
-        if !names.is_empty() {
-            let mut args: Vec<std::ffi::OsString> = vec!["stop".into()];
-            args.extend(names.into_iter().map(Into::into));
-            found.exec(args).await.map_err(|why| format!("Browser boxes may still be running: {why}"))?;
-        }
+        stop_every(&found).await?;
     }
     let mut value = status(data, folders, image).await;
     value["did"] = json!([STOPPED]);
     Ok(value)
 }
 
+
+/// Stops every browser box container the runtime lists (volumes stay); how many there were.
+async fn stop_every(found: &runtime::Runtime) -> Result<usize, String> {
+    let listed = found.exec(found.list_ours()).await.map_err(|why| format!("Browser boxes may still be running: {why}"))?;
+    let names = our_names(&listed);
+    let count = names.len();
+    if count > 0 {
+        let mut args: Vec<std::ffi::OsString> = vec!["stop".into()];
+        args.extend(names.into_iter().map(Into::into));
+        found.exec(args).await.map_err(|why| format!("Browser boxes may still be running: {why}"))?;
+    }
+    Ok(count)
+}
+
+/// `service remove`: the bridge that tracked the boxes is gone, so none may keep running. The
+/// setting and the volumes stay. A server that never had a box calls no container command.
+pub(crate) async fn stop_all(data: &Path, folders: &[PathBuf]) -> Result<usize, String> {
+    let set = settings(data);
+    if !set.enabled && set.runtime.is_none() {
+        return Ok(0);
+    }
+    match runtime::find_kind(folders, set.runtime).await {
+        Some(found) => stop_every(&found).await,
+        None => Ok(0),
+    }
+}
