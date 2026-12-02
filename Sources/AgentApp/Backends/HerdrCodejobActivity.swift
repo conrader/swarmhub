@@ -23,7 +23,7 @@ extension HerdrClient {
             var minutes: Double? = nil
 
             var isWorking: Bool { state == .working && provider != nil }
-            var failed: Bool { state == .ended && exitCode != 0 }
+            var failed: Bool { state == .ended && exitCode.map { $0 != 0 } == true }
             var providerLabel: String? {
                 switch provider {
                 case .codex: "Codex"

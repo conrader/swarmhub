@@ -123,13 +123,89 @@ def test_probe(root):
     assert {j["label"] for j in labelled["jobs"]} == {"deploy-fix", "with-summary"}
     preview = probe(dict(scope, preview={"job": job["job"], "owner": OWNER}))
     assert preview == {"text": None}, preview
+    assert 100 <= finish["age"] <= 140 and "ended_capped" not in reading, finish
+
+    # The ended time goes out as canonical UTC RFC 3339, whatever ISO form the record used.
+    local_time = (datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=1)))
+                  - datetime.timedelta(minutes=3)).isoformat(timespec="microseconds")
+    odd = status("20261202T010004Z-odd-time", ended=local_time, exit_code=0, wake="x")
+    # Rows that cannot be strict UTF-8 or whose workdir is not canonical are skipped alone.
+    status("20261202T010005Z-surrogate", ended=iso(1), exit_code=0, workdir=str(work) + "/\udc80x")
+    status("20261202T010006Z-dotted", ended=iso(1), exit_code=0, workdir=str(work) + "/../project")
+    reading = probe(scope)
+    assert reading["complete"], reading
+    jobs = {job["finish"]["slug"]: job for job in reading["jobs"]}
+    assert set(jobs) == {"deploy-fix", "with-summary", "odd-time"}, sorted(jobs)
+    ended = jobs["odd-time"]["finish"]["ended"]
+    assert ended.endswith("+00:00") and "." not in ended, ended
+    assert datetime.datetime.fromisoformat(ended) == datetime.datetime.fromisoformat(local_time).replace(microsecond=0)
+    for path in (odd,):
+        path.unlink()
+
+    # A wake read may ask for a longer window (bounded to 24 h).
+    wide = probe(dict(scope, ended_window=3600))
+    assert {j["finish"]["slug"] for j in wide["jobs"]} == {"deploy-fix", "with-summary", "old-run"}
+    assert {j["finish"]["slug"] for j in probe(dict(scope, ended_window=10 ** 9))["jobs"]} >= {"old-run"}
     print("PASS probe reports jobs ended within 15 minutes with exit code, minutes and redacted tail")
+
+
+def test_many_ended(root):
+    """Oldest first, at most 64 rows, tails for the first 16 with a fair share each, and a flag."""
+    records = root / "records"
+    work = root / "project"
+    work.mkdir()
+    folder = records / "Swarmhub"
+    folder.mkdir(mode=0o700, parents=True)
+    scope = dict(hostname=socket.gethostname(), runner_host="fixture", root=str(records), auto=True,
+                 owners=[dict(agent="Swarmhub", workdir="/", bot_id=OWNER)], ended_window=7200)
+    for n in range(70):
+        path = folder / ("20261202T01%04dZ-job-%02d.json" % (n, n))
+        private(path, json.dumps({"tool": "sb-codejob", "host": "fixture", "agent": "Swarmhub",
+                                  "workdir": str(work), "log": str(path.with_suffix(".log")),
+                                  "ended": iso(100 - n), "exit_code": 0, "wake": "HTTP 200"}))
+        private(path.with_suffix(".log"), ("\u00e9" * 400 + "\n") * 20)
+    reading = probe(scope)
+    assert reading["complete"] and reading.get("ended_capped") is True, reading.keys()
+    ended = sorted(reading["jobs"], key=lambda j: -j["finish"]["age"])
+    assert len(ended) == 64 and ended[0]["finish"]["slug"] == "job-00" and ended[-1]["finish"]["slug"] == "job-63"
+    tails = [j["finish"]["tail"] for j in ended]
+    assert all(t for t in tails[:16]) and not any(tails[16:]), [bool(t) for t in tails]
+    assert sum(len(json.dumps(t)) for t in tails[:16]) <= 24 * 1024
+    assert len(json.dumps(reading)) < 96 * 1024
+    print("PASS 70 ended jobs: oldest 64 first, 16 fair tails, capped flag, bounded output")
+
+
+def test_stale_files_and_caps(root):
+    records = root / "records"
+    folder = records / "Swarmhub"
+    folder.mkdir(mode=0o700, parents=True)
+    scope = dict(hostname=socket.gethostname(), runner_host="fixture", root=str(records), auto=True,
+                 owners=[dict(agent="Swarmhub", workdir="/", bot_id=OWNER)])
+    # A months-old status file untouched for months is not even opened (it is not valid JSON here).
+    stale = folder / "20260101T000000Z-stale.json"
+    private(stale, "{not json")
+    os.utime(stale, (1767225600, 1767225600))
+    assert probe(scope) == {"complete": True, "jobs": []}
+    # The same file touched recently (its job may still run or just ended) is read.
+    os.utime(stale)
+    assert probe(scope)["complete"] is False
+    stale.unlink()
+    # A folder over the entry cap makes the host incomplete instead of silently blank.
+    for n in range(6):
+        private(folder / ("20261202T0100%02dZ-x.log" % n), "")
+    module = probe_module()
+    module["MAX_ENTRIES"] = 5
+    assert module["snapshot"](scope)["complete"] is False
+    module["MAX_ENTRIES"] = 50
+    assert module["snapshot"](scope)["complete"] is True
+    print("PASS stale status files are skipped unread; entry caps mark the host incomplete")
 
 
 def main():
     test_redaction()
-    with tempfile.TemporaryDirectory() as temp:
-        test_probe(Path(temp).resolve())
+    for test in (test_probe, test_many_ended, test_stale_files_and_caps):
+        with tempfile.TemporaryDirectory() as temp:
+            test(Path(temp).resolve())
 
 
 if __name__ == "__main__":

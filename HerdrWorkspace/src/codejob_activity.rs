@@ -32,6 +32,9 @@ struct Scope {
     auto: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     include_labels: bool,
+    /// Seconds of ended jobs a wake read asks for (the probe bounds it to 15 minutes..a day).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_window: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -159,6 +162,9 @@ impl Job {
 struct Reading {
     complete: bool,
     jobs: Vec<Job>,
+    /// The probe left out newer ended jobs (wake reads only).
+    #[serde(default, skip_serializing)]
+    ended_capped: bool,
 }
 
 impl Reading {
@@ -175,10 +181,12 @@ impl Reading {
     }
 
     /// Older apps cannot decode an ended job, so only an app that asks receives them.
+    /// The sidebar shows jobs that ended in the last 15 minutes, whatever window was read.
     fn for_app(mut self, include_ended: bool) -> Self {
-        if !include_ended {
-            self.jobs.retain(|j| !matches!(j.state, State::Ended));
-        }
+        self.jobs.retain(|j| {
+            !matches!(j.state, State::Ended)
+                || include_ended && j.finish.as_ref().is_some_and(|f| f.age() <= 900)
+        });
         self
     }
 }
@@ -203,11 +211,19 @@ impl Host {
         .then_some(m)
     }
 
-    async fn read(&self, core: &Core, machines: &[Machine]) -> Option<Reading> {
+    fn scope_json(&self, ended_window: Option<u64>) -> Option<String> {
+        let mut scope = serde_json::to_value(&self.scope).ok()?;
+        if let Some(window) = ended_window {
+            scope["ended_window"] = window.into();
+        }
+        serde_json::to_string(&scope).ok()
+    }
+
+    async fn read(&self, core: &Core, machines: &[Machine], ended_window: Option<u64>) -> Option<Reading> {
         if self.machine.is_some() {
             self.connection(machines)?;
         }
-        let scope = serde_json::to_string(&self.scope).ok()?;
+        let scope = self.scope_json(ended_window)?;
         let ran = core
             .codejob_activity(self.machine.as_deref(), &scope)
             .await
@@ -224,7 +240,9 @@ impl Host {
         {
             return None;
         }
-        let reading: Reading = serde_json::from_slice(&STANDARD.decode(ran.stdout).ok()?).ok()?;
+        let mut reading: Reading = serde_json::from_slice(&STANDARD.decode(ran.stdout).ok()?).ok()?;
+        // A bad ended row is dropped alone: it never blanks the host's running jobs.
+        reading.jobs.retain(|j| !matches!(j.state, State::Ended) || j.ended_fields_fit());
         let mut jobs = HashSet::new();
         (reading.jobs.len() <= 256
             && reading.jobs.iter().all(|j| {
@@ -320,6 +338,7 @@ fn auto_hosts(history: &crate::history::History, machines: &[Machine]) -> Vec<Ho
                 executables: BTreeMap::new(),
                 auto: true,
                 include_labels: true,
+                ended_window: None,
             },
         });
     }
@@ -342,6 +361,7 @@ fn auto_hosts(history: &crate::history::History, machines: &[Machine]) -> Vec<Ho
                 executables: BTreeMap::new(),
                 auto: true,
                 include_labels: true,
+                ended_window: None,
             },
         });
     }
@@ -401,9 +421,15 @@ pub(crate) async fn log_tail(
 }
 
 /// Each host's reading, None when it failed or its connection changed while the probe ran.
-async fn read_hosts(core: &Core, hosts: &[Host], machines: &[Machine], supports_exec: bool) -> Vec<Option<Reading>> {
-    let mut results = join_all(hosts.iter().map(|host| async {
-        if supports_exec { host.read(core, machines).await } else { None }
+async fn read_hosts(
+    core: &Core,
+    hosts: &[Host],
+    machines: &[Machine],
+    supports_exec: bool,
+    windows: &[Option<u64>],
+) -> Vec<Option<Reading>> {
+    let mut results = join_all(hosts.iter().enumerate().map(|(i, host)| async move {
+        if supports_exec { host.read(core, machines, windows.get(i).copied().flatten()).await } else { None }
     }))
     .await;
     // Core machine names can be rebound during a read. Discard observations if
@@ -440,22 +466,37 @@ pub(crate) fn start_wakes(core: Core, history: crate::history::History) {
                 continue;
             }
             let machines = core.machines().await.unwrap_or_default();
-            let Some(hosts) = resolved_hosts(&history, &machines) else { continue };
+            // Host resolution and the per-host windows read the database: off the async workers.
+            let planned = {
+                let (history, machines) = (history.clone(), machines.clone());
+                tokio::task::spawn_blocking(move || {
+                    let hosts = resolved_hosts(&history, &machines)?;
+                    let at = crate::history::now();
+                    let windows = hosts
+                        .iter()
+                        .map(|h| crate::codejob_wake::wake_window(&history, &h.id, at).ok().flatten())
+                        .collect::<Vec<_>>();
+                    Some((hosts, windows))
+                })
+                .await
+            };
+            let Ok(Some((hosts, windows))) = planned else { continue };
             if hosts.is_empty() {
                 continue;
             }
-            let readings = read_hosts(&core, &hosts, &machines, true).await;
-            let read: Vec<(String, Reading)> = hosts
+            let readings = read_hosts(&core, &hosts, &machines, true, &windows).await;
+            let read: Vec<(String, bool, Reading)> = hosts
                 .into_iter()
                 .zip(readings)
-                .filter_map(|(host, reading)| Some((host.id, reading?)))
+                .filter_map(|(host, reading)| Some((host.id, host.machine.is_none(), reading?)))
                 .collect();
             let history = history.clone();
             let woke = tokio::task::spawn_blocking(move || {
                 let mut posted = false;
-                for (host, reading) in &read {
-                    let ended: Vec<_> = reading.ended().collect();
-                    posted |= crate::codejob_wake::remote(&history, host, &ended, crate::history::now())?;
+                for (host, local, reading) in &read {
+                    let jobs: Vec<_> = reading.ended().collect();
+                    let read = crate::codejob_wake::HostRead { host, local: *local, capped: reading.ended_capped, jobs: &jobs };
+                    posted |= crate::codejob_wake::remote(&history, &read, crate::history::now())?;
                 }
                 Ok::<_, crate::history::StoreError>(posted)
             })
@@ -490,7 +531,7 @@ pub(crate) async fn snapshot(
     } else {
         vec![]
     };
-    let readings = read_hosts(core, &hosts, &machines, supports_exec).await;
+    let readings = read_hosts(core, &hosts, &machines, supports_exec, &[]).await;
     let mut results: Vec<HostReading> = hosts
         .iter()
         .zip(readings)
@@ -631,7 +672,7 @@ mod tests {
 
     fn ended_row(h: &Host) -> Value {
         json!({"job":"f".repeat(64),"owner":h.scope.owners[0].bot_id,"state":"ended","provider":null,
-            "exit_code":1,"minutes":2.5,"finish":{"ended":"2026-12-02T10:00:00+00:00","slug":"ovh-build",
+            "exit_code":1,"minutes":2.5,"finish":{"ended":"2026-12-02T10:00:00+00:00","age":120,"slug":"ovh-build",
             "woke":true,"log":"/work/Swarmhub/20261202T095700Z-ovh-build.log","workdir":"/project","tail":"boom"}})
     }
 
@@ -649,20 +690,41 @@ mod tests {
         let reading = h.decode(output(json!([ended_row(&h)]))).unwrap();
         assert!(reading.for_app(false).jobs.is_empty());
 
+        // A bad ended row is dropped alone; the running jobs beside it still show.
+        let running = json!({"job":"a".repeat(64),"owner":h.scope.owners[0].bot_id,"state":"working","provider":"codex"});
         let mut bad = ended_row(&h);
         bad["provider"] = "codex".into();
-        assert!(h.decode(output(json!([bad]))).is_none());
-        let mut bad = ended_row(&h);
-        bad["finish"]["workdir"] = "relative".into();
-        assert!(h.decode(output(json!([bad]))).is_none());
-        let mut bad = ended_row(&h);
-        bad.as_object_mut().unwrap().remove("finish");
-        assert!(h.decode(output(json!([bad]))).is_none());
+        let mut relative = ended_row(&h);
+        relative["finish"]["workdir"] = "relative".into();
+        let mut bare = ended_row(&h);
+        bare.as_object_mut().unwrap().remove("finish");
+        let mut loose_time = ended_row(&h);
+        loose_time["finish"]["ended"] = "2026-12-02 10:00:00".into();
+        for bad in [bad, relative, bare, loose_time] {
+            let reading = h.decode(output(json!([running.clone(), bad.clone()]))).expect("reading kept");
+            assert_eq!(reading.jobs.len(), 1, "{bad}");
+            assert_eq!(reading.ended().count(), 0);
+        }
+        // The sidebar shows 15 minutes even when a wake read asked for more.
+        let mut old = ended_row(&h);
+        old["finish"]["age"] = 901.into();
+        let reading = h.decode(output(json!([old]))).unwrap();
+        assert_eq!(reading.ended().count(), 1);
+        assert!(reading.for_app(true).jobs.is_empty());
+        // A wake read sends its window in the scope; the sidebar read does not.
+        assert!(!h.scope_json(None).unwrap().contains("ended_window"));
+        assert!(h.scope_json(Some(3_600)).unwrap().contains("\"ended_window\":3600"));
         // Running jobs carry no ended fields.
         let mut bad = json!({"job":"a".repeat(64),"owner":h.scope.owners[0].bot_id,"state":"working","provider":"codex","exit_code":0});
         assert!(h.decode(output(json!([bad.clone()]))).is_none());
         bad.as_object_mut().unwrap().remove("exit_code");
         bad["finish"] = ended_row(&h)["finish"].clone();
         assert!(h.decode(output(json!([bad]))).is_none());
+        // A capped reading says so to the wake loop, never to the app.
+        let ran = serde_json::from_value(json!({"code":0,"timed_out":false,"truncated":false,"ms":1,"stderr":"",
+            "stdout":STANDARD.encode(json!({"jobs":[ended_row(&h)],"complete":true,"ended_capped":true}).to_string())})).unwrap();
+        let reading = h.decode(ran).expect("capped reading");
+        assert!(reading.ended_capped);
+        assert!(!serde_json::to_string(&reading.for_app(true)).unwrap().contains("capped"));
     }
 }

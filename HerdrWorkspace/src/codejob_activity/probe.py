@@ -1,4 +1,5 @@
 """Fixed read-only machine.exec probe. Its only argument is operator-supplied scope."""
+import calendar
 import datetime
 import hashlib
 import json
@@ -20,9 +21,17 @@ STATUS_LOG = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]+\.log")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,79}")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 # Jobs that ended this recently are reported once more, so the bridge can wake their bot.
-ENDED_WINDOW = 15 * 60
-MAX_ENDED = 16
-TAIL_LINES, TAIL_CHARS, TAIL_BUDGET = 15, 1500, 16 * 1024
+# A wake read may ask for a longer window (scope "ended_window", seconds), up to a day.
+ENDED_WINDOW, MAX_WINDOW = 15 * 60, 86400
+# Oldest first; at most MAX_ENDED rows and ENDED_BYTES of JSON, tails for the first TAILED.
+# The bridge takes at most 96 KiB of JSON (128 KiB of base64); running rows come first.
+MAX_ENDED, TAILED, OUTPUT_BYTES = 64, 16, 88 * 1024
+TAIL_LINES, TAIL_CHARS, TAIL_BUDGET = 15, 1500, 24 * 1024
+# A status file that started this long ago and was not written within the window is not
+# opened: its job ended long ago (a still-running job's file is rewritten when it ends).
+STALE = 30 * 86400
+# Directory entries scanned and records opened per folder before the host reads incomplete.
+MAX_ENTRIES, MAX_RECORDS = 262144, 16384
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b.")
 # sb-codejob's secretscan is not loaded: this fixed probe never executes host code. Instead
 # drop any line that might hold a secret: key/token assignments, long encoded runs, PEM blocks.
@@ -65,6 +74,10 @@ def record(directory, name):
         if len(data) > 256 * 1024:
             raise ValueError()
         return json.loads(data)
+
+
+class Capped(Exception):
+    """A folder exceeded a scan bound: the reading is incomplete, not silently short."""
 
 
 class Gone(Exception):
@@ -263,24 +276,45 @@ def ended_at(value):
     return at.timestamp()
 
 
-def finished(directory, entry_name, rec, folder):
-    """The bridge's wake details for an ended job. Bounded: paths of at most 1024 characters."""
-    payload = rec.get("payload")
-    summary = payload.get("summary_tail") if isinstance(payload, dict) else None
-    if isinstance(summary, str) and payload.get("tail_redacted") is True:
-        tail = tail_of(summary[-65536:])
-    else:
-        try:
-            tail = tail_of(log_tail(directory, entry_name[:-5] + ".log"))
-        except (OSError, ValueError):
-            tail = None
-    detail = dict(ended=rec["ended"], slug=safe_slug(entry_name) or "job", woke=rec.get("wake") is not None,
-                  log=str(folder / (entry_name[:-5] + ".log")), workdir=rec["workdir"], tail=tail or None)
+def finished(entry_name, rec, folder, ended, age):
+    """The bridge's wake details for an ended job, without its tail (read later for a few)."""
+    detail = dict(ended=datetime.datetime.fromtimestamp(ended, datetime.timezone.utc).isoformat(timespec="seconds"),
+                  age=max(0, int(round(age))), slug=safe_slug(entry_name) or "job", woke=rec.get("wake") is not None,
+                  log=str(folder / (entry_name[:-5] + ".log")), workdir=rec["workdir"], tail=None)
     for key in ("review", "wake_reason"):
         value = rec.get(key)
         if isinstance(value, str) and LABEL.fullmatch(value):
             detail[key] = value
     return detail
+
+
+def ended_tail(folder, entry_name, rec, auto):
+    """sb-codejob's own redacted tail when the record has one, else the log's, redacted here."""
+    payload = rec.get("payload")
+    summary = payload.get("summary_tail") if isinstance(payload, dict) else None
+    if isinstance(summary, str) and payload.get("tail_redacted") is True:
+        return tail_of(summary[-65536:])
+    directory = private_directory(folder, allow_group_write=auto)
+    try:
+        return tail_of(log_tail(directory, entry_name[:-5] + ".log"))
+    finally:
+        os.close(directory)
+
+
+def fit(tail, share):
+    """The end of tail whose JSON encoding takes at most share bytes, cut at a line when it can."""
+    while tail and len(json.dumps(tail)) > share:
+        cut = tail.find("\n")
+        tail = tail[cut + 1:] if 0 <= cut < len(tail) - 1 else tail[max(1, len(tail) // 8):]
+    return tail or None
+
+
+def stale(entry, now, window):
+    try:
+        started = calendar.timegm(time.strptime(entry.name[:15], "%Y%m%dT%H%M%S"))
+    except ValueError:
+        return False
+    return now - started > max(STALE, window) and now - entry.stat(follow_symlinks=False).st_mtime > window
 
 
 def norm_key(name):
@@ -406,17 +440,21 @@ def snapshot(scope):
         for agent, owners in bindings.items():
             targets[root_path / agent] = (agent, owners)
     ended_rows, now = [], time.time()
+    window = scope.get("ended_window")
+    window = min(max(window, ENDED_WINDOW), MAX_WINDOW) if type(window) is int else ENDED_WINDOW
 
-    def report_ended(name, rec, folder, owners, directory):
+    def report_ended(name, rec, folder, owners):
         # A finished record that does not fit is skipped, never a reason to call the host incomplete.
         try:
-            age = now - ended_at(rec["ended"])
-            if not -300 <= age <= ENDED_WINDOW:
+            ended = ended_at(rec["ended"])
+            age = now - ended
+            if not -300 <= age <= window:
                 return
             workdir = rec["workdir"]
             if (rec["host"] != runner_host or rec["agent"] != agent_of[folder] or
                     rec["log"] != str(folder / (name[:-5] + ".log")) or not isinstance(workdir, str) or
-                    len(workdir) > 1024 or len(str(folder)) > 1000 or not Path(workdir).is_absolute()):
+                    len(workdir) > 1024 or len(str(folder)) > 1000 or not Path(workdir).is_absolute() or
+                    os.path.realpath(workdir) != workdir):
                 return
             here = [o for o in owners if Path(o["workdir"]) in (Path(workdir), *Path(workdir).parents)]
             if len(here) != 1:
@@ -428,8 +466,11 @@ def snapshot(scope):
                         minutes=float(minutes) if type(minutes) in (int, float) and 0 <= minutes <= 1e6 else None)
             if include_labels and safe_slug(name):
                 item["label"] = safe_slug(name)
-            item["finish"] = finished(directory, name, rec, folder)
-            ended_rows.append((age, item))
+            item["finish"] = finished(name, rec, folder, ended, age)
+            # The wire is strict UTF-8: a path with undecodable bytes (lone surrogates) stays here.
+            json.dumps(item, ensure_ascii=False).encode("utf-8")
+            if len(ended_rows) < 4096:
+                ended_rows.append((age, item, folder, name, rec))
         except (OSError, KeyError, ValueError, TypeError, OverflowError):
             return
 
@@ -437,15 +478,24 @@ def snapshot(scope):
     for folder, (agent, owners) in targets.items():
         try:
             directory = private_directory(folder, allow_group_write=auto)
+            opened = 0
             try:
                 with os.scandir(directory) as entries:
                     for i, entry in enumerate(entries):
-                        if i >= 16384:
-                            raise ValueError()
+                        if i >= MAX_ENTRIES:
+                            raise Capped()
                         if not STATUS.fullmatch(entry.name):
                             continue
                         if auto and not entry.is_file(follow_symlinks=False):
                             continue
+                        try:
+                            if stale(entry, now, window):
+                                continue
+                        except OSError:
+                            pass
+                        opened += 1
+                        if opened > MAX_RECORDS:
+                            raise Capped()
                         try:
                             rec = record(directory, entry.name)
                             if not isinstance(rec, dict):
@@ -454,7 +504,7 @@ def snapshot(scope):
                                 continue
                             if rec["ended"] is not None or rec["exit_code"] is not None:
                                 if "preview" not in scope:
-                                    report_ended(entry.name, rec, folder, owners, directory)
+                                    report_ended(entry.name, rec, folder, owners)
                                 continue
                             if (rec["host"] != runner_host or rec["agent"] != agent or
                                     rec["log"] != str(folder / (entry.name[:-5] + ".log"))):
@@ -496,6 +546,8 @@ def snapshot(scope):
                             complete = False
             finally:
                 os.close(directory)
+        except Capped:
+            complete = False
         except (OSError, ValueError):
             if not auto:
                 complete = False
@@ -503,19 +555,26 @@ def snapshot(scope):
         return {"text": None}
     if len(rows) > 256:
         raise ValueError()
-    # The newest ended jobs fit beside the running ones; tails share one bounded budget.
-    budget = TAIL_BUDGET
-    for _, item in sorted(ended_rows, key=lambda pair: pair[0])[:max(0, min(MAX_ENDED, 256 - len(rows)))]:
-        if any(item["job"] == row["job"] for row in rows):
-            continue
-        tail = item["finish"]["tail"]
-        cost = len(json.dumps(tail))
-        if cost > budget:
-            item["finish"]["tail"] = None
-        else:
-            budget -= cost
+    # Oldest first, so a wake read that cannot take them all resumes from the newest it got.
+    # Tails go to the first TAILED, each in a fair share of one budget.
+    running = {row["job"] for row in rows}
+    candidates = sorted((c for c in ended_rows if c[1]["job"] not in running), key=lambda c: -c[0])
+    room, size, taken = max(0, min(MAX_ENDED, 256 - len(rows))), len(json.dumps(rows)), 0
+    for n, (_, item, folder, name, rec) in enumerate(candidates[:room]):
+        if n < TAILED:
+            try:
+                item["finish"]["tail"] = fit(ended_tail(folder, name, rec, auto), TAIL_BUDGET // TAILED)
+            except (OSError, ValueError):
+                pass
+        size += len(json.dumps(item))
+        if size > OUTPUT_BYTES:
+            break
         rows.append(item)
-    return dict(complete=complete, jobs=sorted(rows, key=lambda row: row["job"]))
+        taken += 1
+    reading = dict(complete=complete, jobs=sorted(rows, key=lambda row: row["job"]))
+    if taken < len(candidates):
+        reading["ended_capped"] = True
+    return reading
 
 
 if __name__ == "__main__":
