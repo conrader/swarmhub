@@ -147,9 +147,26 @@ const defaultResolve = async (name) => {
   return all.map((a) => a.address);
 };
 
+// The page Chrome shows for a refused plain-HTTP request. A refusal with a body is rendered as an
+// ordinary page; an empty one makes Chrome commit its own chrome-error page, and a navigation to a
+// policy-blocked chrome:// page while that error page is still committing crashes Chrome 158.
+export const REFUSAL_PAGE =
+  "<!doctype html><meta charset=utf-8><title>Blocked by SwarmHub</title>" +
+  "<h1>SwarmHub's browser box does not open this address.</h1>" +
+  "<p>The box reaches only public websites on ports 80 and 443.</p>\n";
+// The same for a request the door could not pass on (an unknown name, a site that did not answer).
+export const FAILURE_PAGE =
+  "<!doctype html><meta charset=utf-8><title>Not reached</title>" +
+  "<h1>SwarmHub's browser box could not reach this address.</h1>\n";
+
 function refuse(socket, code = 403, text = "Forbidden") {
-  if (socket.writable) socket.end(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-  else socket.destroy();
+  if (!socket.writable) return socket.destroy();
+  const body = Buffer.from(code === 403 ? REFUSAL_PAGE : FAILURE_PAGE);
+  socket.end(Buffer.concat([
+    Buffer.from(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\n` +
+      `Cache-Control: no-store\r\nContent-Length: ${body.length}\r\n\r\n`),
+    body,
+  ]));
 }
 
 function parseHostPort(text, defaultPort) {

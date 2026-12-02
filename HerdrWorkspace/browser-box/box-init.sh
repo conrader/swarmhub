@@ -24,9 +24,6 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 
-# A restarted box has a new hostname; Chrome would treat the old profile lock as foreign.
-rm -f /profile/SingletonLock /profile/SingletonCookie /profile/SingletonSocket
-
 CHROME_FLAGS=(
   --user-data-dir=/profile
   --password-store=basic
@@ -46,7 +43,30 @@ CHROME_FLAGS=(
   # The container itself is the isolation boundary.
   --no-sandbox
 )
-google-chrome-stable "${CHROME_FLAGS[@]}" about:blank &
+# Chrome is started again whenever it exits, so a crash costs the agent one call, not the box:
+# Xvfb, VNC and the tool port stay up and Playwright reconnects to the new Chrome. (Chrome 158
+# crashes, for one, on a policy-blocked chrome:// page opened while an error page is still
+# committing.) Five exits in a row, each within 10 s of its start, end the box instead.
+run_chrome() {
+  local quick=0 started child=""
+  trap '[ -n "$child" ] && kill "$child" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
+  while :; do
+    # A restarted box has a new hostname; Chrome would treat the old profile lock as foreign.
+    rm -f /profile/SingletonLock /profile/SingletonCookie /profile/SingletonSocket
+    started=$SECONDS
+    google-chrome-stable "${CHROME_FLAGS[@]}" about:blank &
+    child=$!
+    wait "$child"
+    echo "box-init: Chrome exited ($?), starting it again" >&2
+    if (( SECONDS - started < 10 )); then quick=$((quick + 1)); else quick=0; fi
+    if (( quick >= 5 )); then
+      echo "box-init: Chrome keeps exiting at start" >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+}
+run_chrome &
 pids+=($!)
 
 # Listen only on the box's address on the internal network, never on loopback, so

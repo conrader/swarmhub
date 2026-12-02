@@ -1,7 +1,7 @@
 import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
-import { gate, allowedAddress, startProxy, parseDenyList } from "../door.mjs";
+import { gate, allowedAddress, startProxy, parseDenyList, REFUSAL_PAGE } from "../door.mjs";
 
 const secrets = { view: "a".repeat(64), control: "b".repeat(64), tool: "c".repeat(64) };
 
@@ -127,6 +127,17 @@ test("absolute-URI HTTP to a private address gets 403", async () => {
   const proxy = await startProxy(0, async () => ["10.0.0.1"]);
   const reply = await request(proxy.address().port, "GET http://internal.example/ HTTP/1.1\r\nHost: internal.example\r\n\r\n");
   assert.match(reply, /^HTTP\/1\.1 403/);
+  proxy.close();
+});
+
+test("a refusal carries a page, so Chrome renders it instead of committing its own error page", async () => {
+  const proxy = await startProxy(0, async () => ["10.0.0.1"]);
+  const reply = await request(proxy.address().port, "GET http://internal.example/ HTTP/1.1\r\nHost: internal.example\r\n\r\n");
+  const [head, body] = reply.split("\r\n\r\n");
+  assert.match(head, /^HTTP\/1\.1 403/);
+  assert.match(head, /\r\nContent-Type: text\/html; charset=utf-8/);
+  assert.match(head, new RegExp(`\\r\\nContent-Length: ${Buffer.byteLength(REFUSAL_PAGE)}(\\r|$)`));
+  assert.equal(body, REFUSAL_PAGE);
   proxy.close();
 });
 
