@@ -679,7 +679,6 @@ pub(crate) fn resume(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Goal>>
 
 /// The person wrote to the bot and it answered: a goal that waited for the person's decision goes on.
 pub(crate) fn person_answered(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
-    if super::one(ctx.db, bot)?.is_some_and(|b| b.sleeping) { return Ok(()); }
     if let Some(mut goal) = active(ctx.db, bot)?
         .filter(|goal| goal.state == "waiting" && goal.pause.as_deref() == Some("blocked"))
     {

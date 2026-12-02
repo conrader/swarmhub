@@ -103,10 +103,6 @@ pub(crate) fn standing(
         line(&bot.name),
         approvals(level)
     );
-    if bot.sleeping {
-        note.push_str(SLEEP_NOTE);
-        return note;
-    }
     if bot.may_message {
         let others: Vec<String> = all
             .iter()

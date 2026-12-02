@@ -159,6 +159,24 @@ fn sleeping_migrates_and_survives_reopen() {
     assert!(saved.sleeping && !saved.takes_messages && saved.takes_initiative);
 }
 
+#[test]
+fn sleeping_cold_launch_keeps_standing_instructions_after_wake() {
+    use crate::{bots, person_profile};
+    let (temp, history) = bots::testing::journal(&["Owner"]);
+    let bot = bots::testing::bot(&history, "Owner");
+    let w = super::job_delivery::workspace(temp.path(), history);
+    let note = || bots::launch_note(&w, &bot.agent_name).unwrap().unwrap().1;
+    let prompt = || person_profile::prompt(&w.history, &bot.agent_name, "Direct question".into()).unwrap();
+    let standing = note();
+    bots::testing::set_sleeping(&w.history.db().unwrap(), &bot, true, 1).unwrap();
+    assert_eq!(note(), standing);
+    assert!(!standing.contains(bots::notes::SLEEP_NOTE));
+    assert!(prompt().contains(bots::notes::SLEEP_NOTE));
+    bots::testing::set_sleeping(&w.history.db().unwrap(), &bot, false, 2).unwrap();
+    assert_eq!(note(), standing);
+    assert!(!prompt().contains(bots::notes::SLEEP_NOTE));
+}
+
 #[tokio::test]
 async fn sleeping_accepts_direct_tasks_and_skips_warm_and_queued_wakes() {
     use super::job_delivery::{AUTH, ORIGIN, FakeCore, TestApi, drain, session, workspace};

@@ -640,7 +640,8 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
         return;
     }
     let bot = match w.history.db().map(|db| super::one(&db, &item.bot)) {
-        Ok(Ok(Some(bot))) if bot.takes_messages && !bot.sleeping => bot,
+        Ok(Ok(Some(bot))) if bot.sleeping => return,
+        Ok(Ok(Some(bot))) if bot.takes_messages => bot,
         Ok(Ok(Some(_))) => return defer(Blocker::Paused),
         Ok(Ok(None)) => return defer(Blocker::Removed),
         _ => return,
@@ -972,7 +973,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let wait = if item.recoverable {
         warm::Wait::Outbox { id: item.id, task: record }
     } else {
-        warm::Wait::Background
+        warm::Wait::Background { queued: true }
     };
     let sent = crate::deliver_task_waiting(w.clone(), agent, record, text, wait).await;
     if item.recoverable {
@@ -987,6 +988,17 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
                 let _ = super::noted(&w.history, &bot.id, &key);
             }
             Outcome::Typed
+        }
+        Err(crate::core::Failure::Input(warm::SLEEPING)) => {
+            let _ = super::write(&w.history, |ctx| {
+                ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL
+                    WHERE id=?1 AND task=?2 AND state='typing'", params![item.id, record])?;
+                if item.mission.is_some() && super::one(ctx.db, &bot.id)?.is_some_and(|b| b.sleeping) {
+                    super::missions::hold_untyped(ctx.db, &bot.id)?;
+                }
+                Ok(())
+            });
+            Outcome::Later
         }
         Err(error) => Outcome::Failed(crate::helpers::explain(error)),
     }

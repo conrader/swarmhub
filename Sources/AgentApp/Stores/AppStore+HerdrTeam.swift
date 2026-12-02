@@ -16,9 +16,11 @@ extension AppStore {
     /// The history feed carries the complete sleep state, including changes made on another device.
     func applySleepingBots(_ ids: [String]?, on server: HerdrServer) {
         let key = sleepKey(server)
-        guard defaults.stringArray(forKey: key) != ids else { return }
+        let previous = defaults.stringArray(forKey: key)
+        guard previous != ids else { return }
         objectWillChange.send()
         defaults.set(ids, forKey: key)
+        if let ids, let previous, !Set(previous).isSubset(of: ids) { sendQueuedNextMessage() }
     }
 
     func setSleeping(_ sleeping: Bool, for bot: Bot) {

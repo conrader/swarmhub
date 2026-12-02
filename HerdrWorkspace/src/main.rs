@@ -133,7 +133,7 @@ impl Workspace {
         group: Option<group_preview::Binding>,
     ) -> Result<core::Delivery, Failure> {
         let _turn = task_turn(self, &agent.address, agent.created_ms).await;
-        self.send_to_agent_waiting(agent, prompt, group, warm::Wait::Background).await
+        self.send_to_agent_waiting(agent, prompt, group, warm::Wait::Background { queued: false }).await
     }
 
     /// `wait`: who waits if the agent was started ahead of its first task and is not ready yet (`warm`).

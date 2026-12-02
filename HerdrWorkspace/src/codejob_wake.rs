@@ -273,7 +273,7 @@ pub(crate) fn sweep(history: &History, root: &Path, at: i64) -> Result<bool, cra
                 "INSERT OR IGNORE INTO bot_state (key,value) VALUES (?1,?2)",
                 params![seen, job.ended_ms],
             )? == 1;
-            if fresh && bots::one(ctx.db, &job.bot)?.is_some_and(|bot| !bot.sleeping) {
+            if fresh {
                 rules::post(
                     ctx,
                     rules::Post {
@@ -367,6 +367,29 @@ mod tests {
         let posted = outbox(&history);
         assert_eq!(posted.len(), 3);
         assert!(posted[2].2.contains("reviewing succeeded"));
+    }
+
+    #[test]
+    fn sleeping_preserves_finished_codejob_until_wake() {
+        let (scratch, history) = testing::journal(&["Owner"]);
+        let owner = testing::bot(&history, "Owner");
+        let root = scratch.path().join("work");
+        let at = crate::history::now();
+        assert!(!sweep(&history, &root, at - 1).unwrap());
+        testing::set_sleeping(&history.db().unwrap(), &owner, true, at).unwrap();
+        job(&root.join(&owner.name), "20261201T024456Z-result.json",
+            json!({"tool":"sb-codejob","ended":iso(at),"exit_code":0,"wake":"done"}));
+        assert!(sweep(&history, &root, at + 1).unwrap());
+        assert!(!sweep(&history, &root, at + 2).unwrap());
+        let wake = at + 7 * 86_400_000;
+        testing::at(&history, wake, &bots::Settings::default(), |ctx| {
+            assert_eq!(rules::give_up(ctx)?, 0);
+            testing::set_sleeping(ctx.db, &owner, false, ctx.now)?;
+            let ready: i64 = ctx.db.query_row("SELECT count(*) FROM bot_outbox WHERE bot=?1
+                AND cause='outcome' AND state='pending' AND give_up_ms>?2", params![owner.id, wake], |r| r.get(0))?;
+            assert_eq!(ready, 1);
+            Ok(())
+        });
     }
 
     #[test]
