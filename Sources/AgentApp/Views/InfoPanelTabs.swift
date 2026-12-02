@@ -41,7 +41,7 @@ struct InfoTabBar: View {
                 MoreInfoSections(tabs: Array(tabs.dropFirst(3)), selection: selection, select: select)
             }.fixedSize()
             MoreInfoSections(tabs: tabs, selection: selection, select: select)
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8)
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6)
     }
 
     private var primaryTabs: some View {

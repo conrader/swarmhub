@@ -199,7 +199,7 @@ struct NotificationPreference: View {
                     .font(.callout).foregroundStyle(.secondary)
                 Button("Open macOS Notification Settings") {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
-                        NSWorkspace.shared.open(url)
+                        ExternalLink.open(url)
                     }
                 }
             }

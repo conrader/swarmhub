@@ -39,7 +39,9 @@ enum GroupRouting {
         text.indices.contains { at in
             guard text[at] == "@", at == text.startIndex || !isWordLike(text[text.index(before: at)]) else { return false }
             let next = text.index(after: at)
-            return next < text.endIndex && (text[next].isLetter || text[next].isNumber || text[next] == "_")
+            guard next < text.endIndex else { return false }
+            let first = text[next]
+            return first.isLetter || first.isNumber || first == "_" || first.unicodeScalars.contains { $0.properties.isEmoji }
         }
     }
 
@@ -50,11 +52,10 @@ enum GroupRouting {
     }
 
     static func audience(for text: String, members: [Member]) -> MentionAudience {
-        guard text.contains("@") else { return .none }
+        guard hasMention(in: text) else { return .none }
         guard ambiguousMentions(in: text, members: members).isEmpty else { return .ambiguous }
         let names = mentionable(members)
         let ids = Set(mentions(in: text, members: names))
-        if ids.isEmpty && !hasMention(in: text) { return .none }
         return ids.isEmpty ? .unresolved(members.map(\.id)) : .resolved(names.filter { ids.contains($0.id) }.map(\.name))
     }
 

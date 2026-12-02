@@ -14,11 +14,11 @@ import Testing
     try await withMountedBlock(view.defaultAppStorage(fixture.store.defaults), fixture: fixture, size: size, check: check)
 }
 
-@MainActor private func element(_ name: String, in root: AnyObject) -> AnyObject? {
-    if root.accessibilityIdentifier?() == name || root.accessibilityLabel?() == name ||
-        root.accessibilityTitle?() == name { return root }
+@MainActor private func element(_ name: String, role: NSAccessibility.Role? = nil, in root: AnyObject) -> AnyObject? {
+    let named = root.accessibilityIdentifier?() == name || root.accessibilityLabel?() == name || root.accessibilityTitle?() == name
+    if named, role == nil || root.accessibilityRole?() == role { return root }
     for child in root.accessibilityChildren?() ?? [] {
-        if let match = element(name, in: child as AnyObject) { return match }
+        if let match = element(name, role: role, in: child as AnyObject) { return match }
     }
     return nil
 }
@@ -96,9 +96,17 @@ import Testing
         try await withAccessibleBlock(BotEditorView(bot: nil, startExpanded: true), fixture: fixture, size: .init(width: 560, height: 720)) { host in
             _ = try await mountedText(host)
             let name = try #require(element(SimpleCopy.name, in: host))
-            let role = try #require(element("Role", in: host))
+            let role = try #require(element("Role", role: .textField, in: host))
             name.setAccessibilityValue?("Worker")
-            role.setAccessibilityValue?("Reviewer")
+            role.setAccessibilityFocused?(true)
+            try await Task.sleep(for: .milliseconds(100))
+            if let editor = host.window?.firstResponder as? NSTextView {
+                editor.selectAll(nil)
+                editor.insertText("Reviewer", replacementRange: editor.selectedRange())
+            } else {
+                role.setAccessibilityValue?("Reviewer")
+            }
+            host.window?.makeFirstResponder(nil)
             try await press(SimpleCopy.notifyAgent, in: host)
             try await press("Main bot", in: host)
             try await press("Save", in: host)
@@ -107,7 +115,9 @@ import Testing
         let reopened = AppStore(storeURL: store.fileURL, autoStart: false, keyStore: store.keyStore, defaults: store.defaults)
         let bot = try #require(reopened.bots.first { $0.name == "Worker" })
         let fields = BotEditorFields(bot: bot, store: reopened)
-        #expect(fields.title == "Reviewer" && fields.canManage && !fields.notifications)
+        #expect(fields.title == "Reviewer")
+        #expect(fields.canManage)
+        #expect(!fields.notifications)
     }
 
     @Test func stagedEditorCancelAndPartialSave() async throws {
@@ -157,6 +167,10 @@ import Testing
             let copy = try await mountedText(host)
             #expect(copy.contains("Sign-in not verified") && !copy.contains("Ready") && row.usable)
         }
+        let offer = HerdrOffer(programs: [.init(template: "fixture", name: "Fixture", takesModel: false, models: [])])
+        let unavailable = HerdrAIRow.rows(programs: nil, offer: offer, accounts: [:], failed: ["fixture"])
+        let failed = try #require(unavailable.first)
+        #expect(!failed.usable && WizardCopy.aiState(failed.state).contains("try again"))
         let manifest = try GrokTemplateParser.parse(Data(#"{"name":"Sample","routines":[{"name":"One","prompt":"First task"},{"name":"Two","prompt":"Second task"}]}"#.utf8))
         #expect(TemplateImportView.summary(TemplateImportMapper.makePlan(from: manifest)).contains("2 routines are skipped"))
     }
@@ -297,13 +311,16 @@ extension WaveThreeTests {
         let names = [prefix + "一" + String(repeating: "語", count: 16),
                      prefix + "二" + String(repeating: "ก", count: 16) + "🧑🏽‍💻"]
         let members = names.map { GroupRouting.Member(id: UUID(), name: $0) }
+        let roster = members + (2..<999).map { GroupRouting.Member(id: UUID(), name: prefix + String($0)) }
         let draft = "@" + prefix
         let menu = MentionMenu()
         let composer = ComposerView(text: .constant(draft), attachments: .constant([]), isStreaming: false,
-                                    send: {}, stop: {}, mentionMembers: members, mentionMenu: menu)
+                                    send: {}, stop: {}, mentionMembers: roster, mentionMenu: menu)
         try await withAccessibleBlock(composer, fixture: offline()) { host in
             _ = try await mountedText(host)
             #expect(element("@" + names[1], in: host) != nil)
+            #expect(element("@" + roster[5].name, in: host) != nil)
+            #expect(element("@" + roster[6].name, in: host) == nil)
             #expect(menu.handle(key: 125, choices: members, selected: members[0], draft: draft) == .highlight(members[1]))
             let selected = try #require(members.first { $0.id == menu.active })
             for key: UInt16 in [48, 36] {
@@ -317,7 +334,7 @@ extension WaveThreeTests {
             #expect(menu.handle(key: 53, choices: members, selected: members[0], draft: draft) == .dismiss)
             try await waitUntil(timeout: .seconds(3)) { element("@" + names[0], in: host) == nil }
         }
-        for name in ["ภาษาไทย", "Żółw", "👩🏽‍💻助手"] {
+        for name in ["ภาษาไทย", "Żółw", "👩🏽‍💻助手", "اللغة"] {
             let member = GroupRouting.Member(id: UUID(), name: name)
             #expect(GroupRouting.audience(for: "@" + name, members: [member]) == .resolved([name]))
         }

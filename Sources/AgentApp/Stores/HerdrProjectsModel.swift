@@ -231,29 +231,43 @@ extension AppStore {
     /// Gives the bot's running agent the list as it is now. Returns what to say: that the running agent has it (it
     /// is told with the next message), that the next agent starts with it, or why the running agent still has the old one.
     @discardableResult func applyHerdrProjects(for bot: Bot) async -> String {
+        guard herdrProjectsChanged(bot) else { return "" }
         do { return try await applyPendingProjects(for: bot) }
         catch { return HerdrProjectsCopy.botNotApplied(HerdrProjectsCopy.reason(error)) }
     }
 
     func applyPendingProjects(for bot: Bot) async throws -> String {
-        guard herdrProjectsChanged(bot) else { return "" }
-        // An agent that was started ahead of time and has not been written to starts again with this list, which
-        // the server then tells it with its first message like any other.
-        if launchWorkEnabled { await herdrChoiceChanged(for: bot) }
+        let wanted = herdrProjects(for: bot), server = herdrServer(for: bot)
+        func checkSelection() throws {
+            guard herdrServer(for: bot) == server, herdrProjects(for: bot) == wanted else {
+                throw BackendError.unavailable("The server or project selection changed. Review the current grants.")
+            }
+        }
+        // A later edit must finish after any earlier request already on its way to the agent.
+        while let previous = applyingProjects[bot.id] { _ = await previous.result }
+        try checkSelection()
         guard herdrProjectsChanged(bot) else { return HerdrProjectsCopy.botChanged(running: true) }
-        let wanted = herdrProjects(for: bot)
-        let backend = try herdrBackend(for: bot)
-        guard let agent = backend.client.liveAgent(named: backend.agentName, in: try await backend.client.workspace()) else {
-            // Nothing runs: the launch carries the list.
-            return HerdrProjectsCopy.botChanged(running: false)
+        let task = Task {
+            defer { applyingProjects[bot.id] = nil }
+            if launchWorkEnabled { await herdrChoiceChanged(for: bot) }
+            try checkSelection()
+            guard herdrProjectsChanged(bot) else { return HerdrProjectsCopy.botChanged(running: true) }
+            let backend = try herdrBackend(for: bot)
+            let workspace = try await backend.client.workspace()
+            try checkSelection()
+            guard let agent = backend.client.liveAgent(named: backend.agentName, in: workspace) else {
+                return HerdrProjectsCopy.botChanged(running: false)
+            }
+            let applied = try await backend.client.setAgentProjects(wanted.map(\.id), for: agent)
+            try checkSelection()
+            guard Set(applied.projects.map(\.id)) == Set(wanted.map(\.id)) else {
+                throw BackendError.unavailable("The workspace did not confirm the requested project list.")
+            }
+            defaults.removeObject(forKey: Self.herdrProjectsChangedKey(bot.id))
+            return HerdrProjectsCopy.botChanged(running: true)
         }
-        let applied = try await backend.client.setAgentProjects(wanted.map(\.id), for: agent)
-        guard Set(applied.projects.map(\.id)) == Set(wanted.map(\.id)) else {
-            throw BackendError.unavailable("The workspace did not confirm the requested project list.")
-        }
-        // Only when the list did not change again meanwhile.
-        if herdrProjects(for: bot) == wanted { defaults.removeObject(forKey: Self.herdrProjectsChangedKey(bot.id)) }
-        return HerdrProjectsCopy.botChanged(running: true)
+        applyingProjects[bot.id] = task
+        return try await task.value
     }
 
     /// The server's list was read: a bot's chosen projects take their names from it, and one that is gone leaves the list.
