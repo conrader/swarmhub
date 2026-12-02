@@ -2047,10 +2047,20 @@ mod tests {
         assert!(!crate::browser_box::enabled(&root.path().join("state")));
         assert!(!log_of(root.path()).contains("pull"));
         // With the flag it goes through and remembers the answer.
+        let status = browser_run(root.path(), &folders, PUBLISHED, &["status"]).await.unwrap();
+        assert_eq!(status["rootless"], false);
         let on = browser_run(root.path(), &folders, PUBLISHED, &["enable", "--allow-rootful"]).await.unwrap();
         assert_eq!(on["enabled"], true);
         assert_eq!(on["rootless"], false);
         assert!(crate::browser_box::settings(&root.path().join("state")).rootful_ok);
+    }
+
+    #[tokio::test]
+    async fn status_does_not_claim_rootful_when_the_daemon_is_down() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(root.path(), "docker", "*SecurityOptions*) echo 'Cannot connect' >&2; exit 1 ;;");
+        let status = browser_run(root.path(), &folders, PUBLISHED, &["status"]).await.unwrap();
+        assert!(status["runtime"] == "docker" && status["rootless"].is_null());
     }
 
     #[tokio::test]

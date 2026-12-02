@@ -75,7 +75,7 @@ async fn rig(name: &str, enabled: bool) -> Rig {
     let bin = fake_cli(cli.path(), door_port, "");
     let data = history.file().parent().unwrap().to_path_buf();
     if enabled {
-        save(&data, &Settings { enabled: true, ..Settings::default() }).unwrap();
+        save(&data, &Settings { enabled: true, rootful_ok: true, ..Settings::default() }).unwrap();
     }
     let boxes = Arc::new(Boxes::with_folders(vec![bin]));
     // The first run of a freshly written script can be slow on a busy Mac; find it up front.
@@ -176,7 +176,7 @@ async fn status_says_off_until_enabled() {
         r.post(&path, json!({"control":false})).await,
         (409, json!({"error":"The browser box is off on this server."}))
     );
-    save(r.w.history.file().parent().unwrap(), &Settings { enabled: true, ..Settings::default() }).unwrap();
+    save(r.w.history.file().parent().unwrap(), &Settings { enabled: true, rootful_ok: true, ..Settings::default() }).unwrap();
     assert_eq!(r.get(&path).await, (200, json!({"state":"stopped","runtime":null})));
     // Opening the desktop is a first use: it starts the box.
     r.ticket(false).await;

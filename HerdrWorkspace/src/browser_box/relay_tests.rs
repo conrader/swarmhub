@@ -164,7 +164,7 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = door.local_addr().unwrap().port();
     let bin = fake_cli(dir.path(), port, before);
-    save(&dir.path().join("data"), &Settings { enabled: true, ..Settings::default() }).unwrap();
+    save(&dir.path().join("data"), &Settings { enabled: true, rootful_ok: true, ..Settings::default() }).unwrap();
     let seen = Arc::new(StdMutex::new(Vec::new()));
     let asked = Arc::new(StdMutex::new(Vec::new()));
     let (kill, killed) = watch::channel(0u64);

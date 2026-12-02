@@ -97,6 +97,8 @@ pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
 const OFF: &str = "The browser box is off on this server.";
 const NO_RUNTIME: &str = "The browser box needs Docker, OrbStack or Podman on this server.";
 const BUILD_FIRST: &str = "Build the image first: docker build -t local/swarmhub-browser:dev HerdrWorkspace/browser-box";
+/// How often a long image pull says it is still going.
+pub(crate) const PULL_NOTE: Duration = Duration::from_secs(30);
 const GATE_WAIT: Duration = Duration::from_secs(30);
 const KNOCK_WAIT: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(15 * 60);
@@ -180,13 +182,31 @@ impl Default for Boxes {
 }
 
 /// A local image must exist already (it is built, never pulled); a published one is pulled when `pull`.
-pub(crate) async fn prepare_image(runtime: &Runtime, image: &str, pull: bool) -> Result<(), String> {
+pub(crate) async fn prepare_image(
+    runtime: &Runtime,
+    image: &str,
+    pull: bool,
+    every: Duration,
+    mut say: Option<&mut (dyn FnMut(&str) + Send)>,
+) -> Result<(), String> {
     if image.starts_with("local/") {
         let inspect = vec!["image".into(), "inspect".into(), image.into()];
         return runtime.exec(inspect).await.map(|_| ()).map_err(|_| BUILD_FIRST.to_string());
     }
     if pull {
-        runtime.exec(runtime.pull(image)).await.map_err(could_not_start)?;
+        // The pull may take minutes on a slow link: say so every so often while it runs.
+        let pulling = runtime.exec(runtime.pull(image));
+        tokio::pin!(pulling);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        let result = loop {
+            tokio::select! {
+                done = &mut pulling => break done,
+                _ = tick.tick() => if let Some(say) = say.as_deref_mut() {
+                    say("Still pulling the browser image...");
+                },
+            }
+        };
+        result.map_err(could_not_start)?;
     }
     Ok(())
 }
@@ -366,12 +386,30 @@ impl Boxes {
         if !set.enabled {
             return Err(OFF.into());
         }
-        let runtime = self.runtime().await.ok_or(NO_RUNTIME)?;
-        if set.runtime != Some(runtime.kind) {
-            set.runtime = Some(runtime.kind);
-            if let Err(error) = save(data, &set) {
-                eprintln!("SwarmHub could not record the browser box runtime: {error}");
+        let mut runtime = self.runtime().await.ok_or(NO_RUNTIME)?;
+        match set.runtime {
+            // Boxes start only on the runtime the person turned the box on for.
+            Some(kind) if kind != runtime.kind => {
+                runtime = runtime::find_kind(&self.folders(), Some(kind)).await.ok_or_else(|| {
+                    format!(
+                        "The browser box was turned on for {}, which is no longer on this server. Run `swarmhub-herdr service browser enable` again.",
+                        setup::name(kind)
+                    )
+                })?;
             }
+            Some(_) => {}
+            None => {
+                set.runtime = Some(runtime.kind);
+                if let Err(error) = save(data, &set) {
+                    eprintln!("SwarmHub could not record the browser box runtime: {error}");
+                }
+            }
+        }
+        if !runtime.rootless && !set.rootful_ok {
+            return Err(format!(
+                "The browser box's {} runs as root now; run `swarmhub-herdr service browser enable --allow-rootful` to allow it.",
+                setup::name(runtime.kind)
+            ));
         }
         runtime.can_isolate().await?;
         self.image_ready(&runtime).await?;
@@ -396,7 +434,7 @@ impl Boxes {
     }
 
     async fn image_ready(&self, runtime: &Runtime) -> Result<(), String> {
-        prepare_image(runtime, &self.image, !self.pulled.load(Ordering::Acquire)).await?;
+        prepare_image(runtime, &self.image, !self.pulled.load(Ordering::Acquire), PULL_NOTE, None).await?;
         self.pulled.store(true, Ordering::Release);
         Ok(())
     }
@@ -724,7 +762,7 @@ mod lifecycle_tests {
         });
         let bin = fake_cli(dir.path(), port, before);
         if enabled {
-            save(&dir.path().join("data"), &Settings { enabled: true, ..Settings::default() }).unwrap();
+            save(&dir.path().join("data"), &Settings { enabled: true, rootful_ok: true, ..Settings::default() }).unwrap();
         }
         let boxes = Arc::new(Boxes::with_folders(vec![bin]));
         Fake { dir, boxes, knocks }
@@ -985,6 +1023,42 @@ mod lifecycle_tests {
         fake.boxes.sweep(&data).await;
         assert!(fake.boxes.running("ab").is_none());
         assert!(fake.log().iter().any(|l| l.starts_with("stop ")));
+    }
+
+    #[tokio::test]
+    async fn boxes_start_only_on_the_runtime_that_was_turned_on() {
+        // Turned on for Podman, but only docker is on this server now.
+        let fake = fake(false, "").await;
+        let data = fake.data();
+        save(&data, &Settings { enabled: true, runtime: Some(Kind::Podman), rootful_ok: false }).unwrap();
+        let why = fake.boxes.ensure(&data, "ab").await.err().unwrap();
+        assert_eq!(
+            why,
+            "The browser box was turned on for podman, which is no longer on this server. Run `swarmhub-herdr service browser enable` again."
+        );
+        assert_eq!(settings(&data).runtime, Some(Kind::Podman), "the saved runtime is not rewritten");
+        assert!(fake.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rootful_runtime_needs_the_persons_consent() {
+        let fake = fake(false, "").await;
+        let data = fake.data();
+        // The fake docker is rootful (its `info` names no rootless option).
+        save(&data, &Settings { enabled: true, runtime: Some(Kind::Docker), rootful_ok: false }).unwrap();
+        let why = fake.boxes.ensure(&data, "ab").await.err().unwrap();
+        assert!(why.contains("runs as root now; run `swarmhub-herdr service browser enable --allow-rootful` to allow it."), "{why}");
+        assert!(fake.log().iter().all(|l| !l.starts_with("run ")));
+    }
+
+    #[tokio::test]
+    async fn a_long_pull_says_it_is_still_going() {
+        let fake = fake(true, "case \"$1\" in pull) sleep 1 ;; esac").await;
+        let runtime = fake.boxes.runtime().await.unwrap();
+        let mut lines = Vec::new();
+        let mut say = |l: &str| lines.push(l.to_string());
+        prepare_image(&runtime, "registry.example/x@sha256:abc", true, Duration::from_millis(200), Some(&mut say)).await.unwrap();
+        assert!(lines.len() >= 2 && lines[0].starts_with("Still pulling"), "{lines:?}");
     }
 
     #[tokio::test]

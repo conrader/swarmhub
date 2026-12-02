@@ -2,7 +2,7 @@
 //! `/api/browser-box`. Both run these; the command line runs without the bridge, so it works on the
 //! container runtime directly.
 
-use super::{our_names, prepare_image, runtime, runtime::Kind, save, settings};
+use super::{PULL_NOTE, our_names, prepare_image, runtime, runtime::Kind, save, settings};
 use serde_json::{Value, json};
 use std::{fs, path::{Path, PathBuf}};
 
@@ -12,7 +12,7 @@ pub(crate) const ROOTFUL: &str =
 const ALREADY_ROOT: &str = "SwarmHub's account here is already root, so this adds nothing beyond what it can already do.";
 pub(crate) const STOPPED: &str = "Browser boxes stopped. Bots keep their browser profiles; `enable` brings them back.";
 
-fn name(kind: Kind) -> &'static str {
+pub(super) fn name(kind: Kind) -> &'static str {
     match kind {
         Kind::AppleContainer => "apple-container",
         Kind::Docker => "docker",
@@ -50,7 +50,7 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
         Err(why) => json!(why),
     };
     json!({
-        "enabled": set.enabled, "runtime": name(found.kind), "rootless": found.rootless,
+        "enabled": set.enabled, "runtime": name(found.kind), "rootless": found.known.then_some(found.rootless),
         "isolates": isolates, "image": image, "install": null,
     })
 }
@@ -65,7 +65,7 @@ pub(crate) async fn enable(
 ) -> Result<Value, String> {
     let Some(found) = runtime::find(folders).await else { return Err(install_hint().into()) };
     found.can_isolate().await?;
-    if !found.rootless && !allow_rootful {
+    if !(found.known && found.rootless) && !allow_rootful {
         return Err(rootful_refusal());
     }
     say(&format!("Using {}.", name(found.kind)));
@@ -74,13 +74,13 @@ pub(crate) async fn enable(
     } else {
         say(&format!("Pulling the image {image} (this can take a few minutes)."));
     }
-    prepare_image(&found, image, true).await?;
+    prepare_image(&found, image, true, PULL_NOTE, Some(say)).await?;
     say("The image is ready.");
     fs::create_dir_all(data).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
     let mut set = settings(data);
     set.enabled = true;
     set.runtime = Some(found.kind);
-    set.rootful_ok = !found.rootless;
+    set.rootful_ok = !(found.known && found.rootless);
     save(data, &set).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
     say("The browser box is on.");
     Ok(status(data, folders, image).await)

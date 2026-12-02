@@ -20,6 +20,8 @@ pub(crate) struct Runtime {
     pub kind: Kind,
     pub program: PathBuf,
     pub rootless: bool,
+    /// False when the probe got no answer (a daemon that is down): `rootless` is then false only to be safe.
+    pub known: bool,
 }
 
 const NAME: &str = "swarmhub-browser";
@@ -74,20 +76,28 @@ async fn output_of(program: &Path, args: &[&str]) -> Option<String> {
 /// The first runtime found in `folders`: docker (OrbStack, Colima and Docker Desktop all
 /// provide it), then podman, then Apple's container.
 pub(crate) async fn find(folders: &[PathBuf]) -> Option<Runtime> {
+    find_kind(folders, None).await
+}
+
+/// Like `find`, but only the runtime of this kind when given.
+pub(crate) async fn find_kind(folders: &[PathBuf], only: Option<Kind>) -> Option<Runtime> {
     for (name, kind) in [("docker", Kind::Docker), ("podman", Kind::Podman), ("container", Kind::AppleContainer)] {
+        if only.is_some_and(|only| only != kind) {
+            continue;
+        }
         let Some(program) = folders.iter().map(|f| f.join(name)).find(|p| executable(p)) else {
             continue;
         };
-        let rootless = match kind {
+        let probe = match kind {
             Kind::Docker => output_of(&program, &["info", "--format", "{{.SecurityOptions}}"])
                 .await
-                .is_some_and(|s| s.contains("rootless")),
+                .map(|s| s.contains("rootless")),
             Kind::Podman => output_of(&program, &["info", "--format", "{{.Host.Security.Rootless}}"])
                 .await
-                .is_some_and(|s| s.trim() == "true"),
-            Kind::AppleContainer => true,
+                .map(|s| s.trim() == "true"),
+            Kind::AppleContainer => Some(true),
         };
-        return Some(Runtime { kind, program, rootless });
+        return Some(Runtime { kind, program, rootless: probe.unwrap_or(false), known: probe.is_some() });
     }
     None
 }
@@ -282,7 +292,7 @@ impl Runtime {
         args: Vec<OsString>,
         env: Vec<(OsString, OsString)>,
     ) -> Result<String, String> {
-        let limit = Duration::from_secs(if args.first().is_some_and(|a| a == "pull") { 120 } else { 30 });
+        let limit = Duration::from_secs(if args.first().is_some_and(|a| a == "pull") { 15 * 60 } else { 30 });
         let child = tokio::process::Command::new(&self.program)
             .args(&args)
             .envs(env)
@@ -315,7 +325,7 @@ mod tests {
     const IMG: &str = "local/swarmhub-browser:dev";
 
     fn rt(kind: Kind) -> Runtime {
-        Runtime { kind, program: "/nonexistent/docker".into(), rootless: false }
+        Runtime { kind, program: "/nonexistent/docker".into(), rootless: false, known: true }
     }
 
     fn secrets() -> Secrets {
@@ -390,7 +400,7 @@ mod tests {
     async fn secrets_reach_the_cli_through_its_environment() {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "docker", "echo \"$SWARMHUB_SECRET_VIEW $SWARMHUB_SECRET_CONTROL $SWARMHUB_SECRET_TOOL\"");
-        let r = Runtime { kind: Kind::Docker, program, rootless: false };
+        let r = Runtime { kind: Kind::Docker, program, rootless: false, known: true };
         let s = secrets();
         let out = r.exec_with_env(os(&["run"]), Runtime::door_env(&s)).await.unwrap();
         assert_eq!(out.trim(), format!("{} {} {}", s.view, s.control, s.tool));
@@ -444,7 +454,7 @@ mod tests {
     async fn exec_reports_the_first_stderr_line() {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "docker", "echo 'Cannot connect to the Docker daemon' >&2\necho second >&2\nexit 1");
-        let r = Runtime { kind: Kind::Docker, program, rootless: false };
+        let r = Runtime { kind: Kind::Docker, program, rootless: false, known: true };
         assert_eq!(r.exec(os(&["ps"])).await.unwrap_err(), "Cannot connect to the Docker daemon");
     }
 
@@ -452,10 +462,10 @@ mod tests {
     async fn exec_returns_stdout_and_falls_back_to_status() {
         let dir = tempfile::tempdir().unwrap();
         let ok = script(dir.path(), "ok", "echo hello");
-        let r = Runtime { kind: Kind::Docker, program: ok, rootless: false };
+        let r = Runtime { kind: Kind::Docker, program: ok, rootless: false, known: true };
         assert_eq!(r.exec(os(&["ps"])).await.unwrap().trim(), "hello");
         let bad = script(dir.path(), "bad", "exit 3");
-        let r = Runtime { kind: Kind::Docker, program: bad, rootless: false };
+        let r = Runtime { kind: Kind::Docker, program: bad, rootless: false, known: true };
         assert!(r.exec(os(&["ps"])).await.unwrap_err().contains("failed"));
     }
 
@@ -487,10 +497,10 @@ mod tests {
     async fn apple_container_isolation_needs_an_internal_option() {
         let dir = tempfile::tempdir().unwrap();
         let without = script(dir.path(), "container", "echo 'OPTIONS: --label --subnet'");
-        let r = Runtime { kind: Kind::AppleContainer, program: without, rootless: true };
+        let r = Runtime { kind: Kind::AppleContainer, program: without, rootless: true, known: true };
         assert!(r.can_isolate().await.unwrap_err().contains("OrbStack"));
         let with = script(dir.path(), "container2", "echo 'OPTIONS: --internal'");
-        let r = Runtime { kind: Kind::AppleContainer, program: with, rootless: true };
+        let r = Runtime { kind: Kind::AppleContainer, program: with, rootless: true, known: true };
         assert!(r.can_isolate().await.is_ok());
         assert!(rt(Kind::Docker).can_isolate().await.is_ok());
     }
@@ -500,7 +510,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (backend, ok) in [("netavark", true), ("cni", false)] {
             let program = script(dir.path(), "podman", &format!("echo {backend}"));
-            let r = Runtime { kind: Kind::Podman, program, rootless: true };
+            let r = Runtime { kind: Kind::Podman, program, rootless: true, known: true };
             assert_eq!(r.can_isolate().await.is_ok(), ok, "{backend}");
         }
     }
