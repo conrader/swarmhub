@@ -175,6 +175,48 @@ def test_many_ended(root):
     print("PASS 70 ended jobs: oldest 64 first, 16 fair tails, capped flag, bounded output")
 
 
+def test_tails_go_to_new_jobs(root):
+    """A wake read names how far back its last read reached: only jobs after that get tails."""
+    records = root / "records"
+    work = root / "project"
+    work.mkdir()
+    folder = records / "Swarmhub"
+    folder.mkdir(mode=0o700, parents=True)
+    scope = dict(hostname=socket.gethostname(), runner_host="fixture", root=str(records), auto=True,
+                 owners=[dict(agent="Swarmhub", workdir="/", bot_id=OWNER)], ended_window=3600)
+
+    def write(n, **extra):
+        path = folder / ("20261202T0100%02dZ-job-%02d.json" % (n, n))
+        rec = {"tool": "sb-codejob", "host": "fixture", "agent": "Swarmhub", "workdir": str(work),
+               "log": str(path.with_suffix(".log")), "ended": iso(40 - n), "exit_code": 0, "wake": "HTTP 200"}
+        rec.update(extra)
+        private(path, json.dumps(rec))
+        private(path.with_suffix(".log"), "output of job %d\n" % n)
+
+    for n in range(20):
+        write(n)
+    # Jobs 0..15 ended before the last read (24 minutes ago) and were already told.
+    reading = probe(dict(scope, tail_within=24 * 60 + 30))
+    tailed = sorted(j["finish"]["slug"] for j in reading["jobs"] if j["finish"]["tail"])
+    assert tailed == ["job-%02d" % n for n in range(16, 20)], tailed
+    # A job still waiting for its wake to be recorded keeps its tail, whenever it ended.
+    write(3, wake=None)
+    os.utime(folder / "20261202T010003Z-job-03.json")
+    reading = probe(dict(scope, tail_within=24 * 60 + 30))
+    tailed = sorted(j["finish"]["slug"] for j in reading["jobs"] if j["finish"]["tail"])
+    assert tailed == ["job-03"] + ["job-%02d" % n for n in range(16, 20)], tailed
+    # Without a mark (the sidebar's read, or a first read) the oldest get tails as before.
+    assert sum(1 for j in probe(scope)["jobs"] if j["finish"]["tail"]) == 16
+
+    # Over the candidate cap the OLDEST are kept, and the reading says it was capped.
+    module = probe_module()
+    module["MAX_CANDIDATES"] = 5
+    reading = module["snapshot"](dict(scope))
+    assert reading.get("ended_capped") is True
+    assert sorted(j["finish"]["slug"] for j in reading["jobs"]) == ["job-%02d" % n for n in range(5)]
+    print("PASS tails go to jobs after the last read (and unwoken ones); the oldest candidates are kept")
+
+
 def test_stale_files_and_caps(root):
     records = root / "records"
     folder = records / "Swarmhub"
@@ -203,7 +245,7 @@ def test_stale_files_and_caps(root):
 
 def main():
     test_redaction()
-    for test in (test_probe, test_many_ended, test_stale_files_and_caps):
+    for test in (test_probe, test_many_ended, test_tails_go_to_new_jobs, test_stale_files_and_caps):
         with tempfile.TemporaryDirectory() as temp:
             test(Path(temp).resolve())
 

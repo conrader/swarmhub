@@ -35,6 +35,9 @@ struct Scope {
     /// Seconds of ended jobs a wake read asks for (the probe bounds it to 15 minutes..a day).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_window: Option<u64>,
+    /// Seconds back to the wake read's last read: only jobs since then (or not yet woken) get tails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tail_within: Option<u64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -211,19 +214,20 @@ impl Host {
         .then_some(m)
     }
 
-    fn scope_json(&self, ended_window: Option<u64>) -> Option<String> {
+    fn scope_json(&self, wake: Option<crate::codejob_wake::WakeScope>) -> Option<String> {
         let mut scope = serde_json::to_value(&self.scope).ok()?;
-        if let Some(window) = ended_window {
-            scope["ended_window"] = window.into();
+        if let Some(wake) = wake {
+            scope["ended_window"] = wake.window.into();
+            scope["tail_within"] = wake.tail_within.into();
         }
         serde_json::to_string(&scope).ok()
     }
 
-    async fn read(&self, core: &Core, machines: &[Machine], ended_window: Option<u64>) -> Option<Reading> {
+    async fn read(&self, core: &Core, machines: &[Machine], wake: Option<crate::codejob_wake::WakeScope>) -> Option<Reading> {
         if self.machine.is_some() {
             self.connection(machines)?;
         }
-        let scope = self.scope_json(ended_window)?;
+        let scope = self.scope_json(wake)?;
         let ran = core
             .codejob_activity(self.machine.as_deref(), &scope)
             .await
@@ -339,6 +343,7 @@ fn auto_hosts(history: &crate::history::History, machines: &[Machine]) -> Vec<Ho
                 auto: true,
                 include_labels: true,
                 ended_window: None,
+                tail_within: None,
             },
         });
     }
@@ -362,6 +367,7 @@ fn auto_hosts(history: &crate::history::History, machines: &[Machine]) -> Vec<Ho
                 auto: true,
                 include_labels: true,
                 ended_window: None,
+                tail_within: None,
             },
         });
     }
@@ -426,7 +432,7 @@ async fn read_hosts(
     hosts: &[Host],
     machines: &[Machine],
     supports_exec: bool,
-    windows: &[Option<u64>],
+    windows: &[Option<crate::codejob_wake::WakeScope>],
 ) -> Vec<Option<Reading>> {
     let mut results = join_all(hosts.iter().enumerate().map(|(i, host)| async move {
         if supports_exec { host.read(core, machines, windows.get(i).copied().flatten()).await } else { None }
@@ -713,7 +719,9 @@ mod tests {
         assert!(reading.for_app(true).jobs.is_empty());
         // A wake read sends its window in the scope; the sidebar read does not.
         assert!(!h.scope_json(None).unwrap().contains("ended_window"));
-        assert!(h.scope_json(Some(3_600)).unwrap().contains("\"ended_window\":3600"));
+        let wake = crate::codejob_wake::WakeScope { window: 3_600, tail_within: 1_200 };
+        let scope = h.scope_json(Some(wake)).unwrap();
+        assert!(scope.contains("\"ended_window\":3600") && scope.contains("\"tail_within\":1200"), "{scope}");
         // Running jobs carry no ended fields.
         let mut bad = json!({"job":"a".repeat(64),"owner":h.scope.owners[0].bot_id,"state":"working","provider":"codex","exit_code":0});
         assert!(h.decode(output(json!([bad.clone()]))).is_none());

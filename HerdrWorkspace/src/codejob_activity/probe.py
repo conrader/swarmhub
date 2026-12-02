@@ -2,6 +2,7 @@
 import calendar
 import datetime
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,8 @@ TAIL_LINES, TAIL_CHARS, TAIL_BUDGET = 15, 1500, 24 * 1024
 STALE = 30 * 86400
 # Directory entries scanned and records opened per folder before the host reads incomplete.
 MAX_ENTRIES, MAX_RECORDS = 262144, 16384
+# Ended jobs considered before sorting; over this the oldest are kept and the reading is capped.
+MAX_CANDIDATES = 4096
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b.")
 # sb-codejob's secretscan is not loaded: this fixed probe never executes host code. Instead
 # drop any line that might hold a secret: key/token assignments, long encoded runs, PEM blocks.
@@ -442,6 +445,10 @@ def snapshot(scope):
     ended_rows, now = [], time.time()
     window = scope.get("ended_window")
     window = min(max(window, ENDED_WINDOW), MAX_WINDOW) if type(window) is int else ENDED_WINDOW
+    # A wake read's last read reached back this many seconds: older woken jobs were already told.
+    tail_within = scope.get("tail_within")
+    tail_within = tail_within if type(tail_within) is int and tail_within >= 0 else None
+    dropped = []
 
     def report_ended(name, rec, folder, owners):
         # A finished record that does not fit is skipped, never a reason to call the host incomplete.
@@ -469,8 +476,12 @@ def snapshot(scope):
             item["finish"] = finished(name, rec, folder, ended, age)
             # The wire is strict UTF-8: a path with undecodable bytes (lone surrogates) stays here.
             json.dumps(item, ensure_ascii=False).encode("utf-8")
-            if len(ended_rows) < 4096:
-                ended_rows.append((age, item, folder, name, rec))
+            # A bounded min-heap on age keeps the oldest candidates, whatever the scan order.
+            entry = (age, len(dropped) + len(ended_rows), item, folder, name, rec)
+            if len(ended_rows) < MAX_CANDIDATES:
+                heapq.heappush(ended_rows, entry)
+            else:
+                dropped.append(heapq.heappushpop(ended_rows, entry)[1])
         except (OSError, KeyError, ValueError, TypeError, OverflowError):
             return
 
@@ -558,10 +569,12 @@ def snapshot(scope):
     # Oldest first, so a wake read that cannot take them all resumes from the newest it got.
     # Tails go to the first TAILED, each in a fair share of one budget.
     running = {row["job"] for row in rows}
-    candidates = sorted((c for c in ended_rows if c[1]["job"] not in running), key=lambda c: -c[0])
-    room, size, taken = max(0, min(MAX_ENDED, 256 - len(rows))), len(json.dumps(rows)), 0
-    for n, (_, item, folder, name, rec) in enumerate(candidates[:room]):
-        if n < TAILED:
+    candidates = sorted((c for c in ended_rows if c[2]["job"] not in running), key=lambda c: -c[0])
+    room, size, taken, tails = max(0, min(MAX_ENDED, 256 - len(rows))), len(json.dumps(rows)), 0, 0
+    for age, _, item, folder, name, rec in candidates[:room]:
+        # Tails go to jobs whose wake is still to come: after the last read, or not yet woken.
+        if tails < TAILED and (tail_within is None or age <= tail_within or not item["finish"]["woke"]):
+            tails += 1
             try:
                 item["finish"]["tail"] = fit(ended_tail(folder, name, rec, auto), TAIL_BUDGET // TAILED)
             except (OSError, ValueError):
@@ -572,7 +585,7 @@ def snapshot(scope):
         rows.append(item)
         taken += 1
     reading = dict(complete=complete, jobs=sorted(rows, key=lambda row: row["job"]))
-    if taken < len(candidates):
+    if taken < len(candidates) or dropped:
         reading["ended_capped"] = True
     return reading
 

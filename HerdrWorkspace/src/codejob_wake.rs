@@ -400,12 +400,29 @@ fn state_ms(db: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<i64
         .optional()
 }
 
-/// The `ended_window` (seconds) a wake read of `host` asks the probe for: back to its last good
-/// read plus a margin, between the probe's 15 minutes and a day. None before the first read.
-pub(crate) fn wake_window(history: &History, host: &str, at: i64) -> Result<Option<u64>, crate::history::StoreError> {
+/// What a wake read of a host asks the probe for, in seconds before now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WakeScope {
+    /// `ended_window`: back to the last good read plus a margin, between 15 minutes and a day.
+    pub window: u64,
+    /// `tail_within`: jobs that ended since the last read (plus slack for clock skew) get tails;
+    /// older ones were already told.
+    pub tail_within: u64,
+}
+
+const TAIL_SLACK_S: i64 = 30;
+
+/// None before the host's first read: the probe keeps its defaults.
+pub(crate) fn wake_window(history: &History, host: &str, at: i64) -> Result<Option<WakeScope>, crate::history::StoreError> {
     let db = history.db()?;
     let read = state_ms(&db, &format!("{HOST_READ}{host}"))?;
-    Ok(read.map(|read| ((at - read) / 1000 + WINDOW_MARGIN_S).clamp(MIN_WINDOW_S, MAX_WINDOW_S) as u64))
+    Ok(read.map(|read| {
+        let since = ((at - read) / 1000).max(0);
+        WakeScope {
+            window: (since + WINDOW_MARGIN_S).clamp(MIN_WINDOW_S, MAX_WINDOW_S) as u64,
+            tail_within: (since + TAIL_SLACK_S).min(MAX_WINDOW_S) as u64,
+        }
+    }))
 }
 
 /// Posts each job ended on a probed host to its bot once, under the same keys as the local
@@ -426,10 +443,11 @@ pub(crate) fn remote(history: &History, read: &HostRead, at: i64) -> Result<bool
         return Ok(false);
     };
     // Up to when this read covered the host: all of it, or (capped) up to the newest job it sent.
+    // A capped read that sent no ended rows covered nothing new: the mark stays.
     let covered = if read.capped {
-        read.jobs.iter().map(|j| at - j.finish.age as i64 * 1000).max().unwrap_or(at).min(at)
+        read.jobs.iter().map(|j| at - j.finish.age as i64 * 1000).max().map(|c| c.min(at))
     } else {
-        at
+        Some(at)
     };
     let mut found = Vec::new();
     for job in read.jobs {
@@ -479,9 +497,11 @@ pub(crate) fn remote(history: &History, read: &HostRead, at: i64) -> Result<bool
     }
     found.sort_by_key(|e| e.ended_ms);
     let posted = post(history, found, at)?;
-    bots::write(history, |ctx| {
-        ctx.db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![read_mark, covered])
-    })?;
+    if let Some(covered) = covered {
+        bots::write(history, |ctx| {
+            ctx.db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![read_mark, covered])
+        })?;
+    }
     Ok(posted)
 }
 
@@ -765,10 +785,12 @@ mod tests {
         // Before any read the probe keeps its default 15 minutes.
         assert_eq!(wake_window(&history, "ovh", T0).unwrap(), None);
         assert!(!wake(&history, "ovh", &[], T0));
-        assert_eq!(wake_window(&history, "ovh", T0 + 60_000).unwrap(), Some(900));
+        let w = |at| wake_window(&history, "ovh", at).unwrap().map(|w| (w.window, w.tail_within));
+        // Tails go to jobs that ended since the last read (plus a little slack for clock skew).
+        assert_eq!(w(T0 + 60_000), Some((900, 90)));
         // Down for two hours: the next read asks for those two hours (plus a margin), at most a day.
-        assert_eq!(wake_window(&history, "ovh", T0 + 7_200_000).unwrap(), Some(7_320));
-        assert_eq!(wake_window(&history, "ovh", T0 + 9 * 86_400_000).unwrap(), Some(86_400));
+        assert_eq!(w(T0 + 7_200_000), Some((7_320, 7_230)));
+        assert_eq!(w(T0 + 9 * 86_400_000).map(|w| w.0), Some(86_400));
         // A job that ended (by the host's clock) an hour into the outage still wakes its bot,
         // whatever the ended timestamp says about a skewed clock.
         let at = T0 + 7_200_000;
@@ -783,7 +805,13 @@ mod tests {
         let b = "b".repeat(64);
         let read = HostRead { host: "ovh", local: false, capped: true, jobs: &[remote_job(&b, &swarm, &newest)] };
         assert!(remote(&history, &read, at).unwrap());
-        assert_eq!(wake_window(&history, "ovh", at).unwrap(), Some(1_920));
+        assert_eq!(wake_window(&history, "ovh", at).unwrap().map(|w| w.window), Some(1_920));
+
+        // A capped read that sent no ended rows (no room) keeps the backlog's mark.
+        let later = at + 600_000;
+        let read = HostRead { host: "ovh", local: false, capped: true, jobs: &[] };
+        assert!(!remote(&history, &read, later).unwrap());
+        assert_eq!(wake_window(&history, "ovh", later).unwrap().map(|w| w.window), Some(2_520));
     }
 
     #[test]
