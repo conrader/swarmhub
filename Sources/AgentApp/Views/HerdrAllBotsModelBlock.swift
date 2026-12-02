@@ -41,6 +41,7 @@ struct HerdrAllBotsModelBlock: View {
             }
         }
         .task(id: server.id) {
+            guard store.launchWorkEnabled else { return }
             templates = (try? await store.herdrTemplates(on: server)) ?? []
             if !templates.contains(where: { $0.name == template }) { template = templates.first?.name ?? "" }
         }

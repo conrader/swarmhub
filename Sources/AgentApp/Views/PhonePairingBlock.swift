@@ -59,6 +59,7 @@ struct PhonePairingBlock: View {
             host = ""
             shown = false
             problem = nil
+            guard store.launchWorkEnabled else { return }
             do {
                 let workspace = try await store.herdrClient(for: server).workspace()
                 try Task.checkCancellation()
