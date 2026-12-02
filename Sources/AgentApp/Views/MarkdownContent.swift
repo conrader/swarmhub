@@ -483,46 +483,53 @@ struct DraftCardSendControl: Equatable {
     }
 }
 
-private struct DraftCardView: View {
+struct DraftCardView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject var message: ChatMessage
     let target: ConversationActionTarget?
     let index: Int
     let draft: DraftCard
     let shownContent: String
-    @State private var current: DraftCard
+    let copy: (String) -> Void
+    @State private var edits: DraftCard
+    private var current: DraftCard {
+        DraftCard.receipt(for: message, index: index, in: target.flatMap(store.actionConversation)?.1) ?? edits
+    }
     @State private var isEditing = false
 
-    init(message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard, shownContent: String) {
+    init(message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard, shownContent: String, copy: @escaping (String) -> Void = copyToPasteboard) {
+        self.copy = copy
         self.message = message
         self.target = target
         self.index = index
         self.draft = draft
         self.shownContent = shownContent
-        _current = State(initialValue: draft)
+        _edits = State(initialValue: draft)
     }
 
-    private var title: String {
+    private func title(_ current: DraftCard) -> String {
         if current.isEmail { return "Review email" }
         if let channel = current.channel { return "Review \(channel)" }
         return "Review message"
     }
-    private var channelDetail: String? {
+    private func channelDetail(_ current: DraftCard) -> String? {
         guard let channel = current.channel, current.isEmail, channel.caseInsensitiveCompare("Email") != .orderedSame else { return nil }
         return channel
     }
 
     var body: some View {
         let sendControl = DraftCardSendControl.resolve(store: store, message: message, target: target, index: index)
+        let current = self.current
+        let channelDetail = channelDetail(current)
         let editing = isEditing && sendControl.canEdit
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Label(title, systemImage: current.isEmail ? "envelope" : "bubble.left.and.text.bubble.right")
+                Label(title(current), systemImage: current.isEmail ? "envelope" : "bubble.left.and.text.bubble.right")
                     .font(.callout.weight(.semibold))
                 Spacer()
                 if sendControl.canEdit {
                     if current != draft {
-                        Button("Reset") { current = draft }.buttonStyle(.link)
+                        Button("Reset") { edits = draft }.buttonStyle(.link)
                     }
                     Button(isEditing ? "Done editing" : "Edit") { isEditing.toggle() }
                 }
@@ -544,7 +551,7 @@ private struct DraftCardView: View {
             }
             Divider()
             if editing {
-                TextEditor(text: $current.body)
+                TextEditor(text: $edits.body)
                     .accessibilityLabel("Body")
                     .font(.callout)
                     .scrollContentBackground(.hidden)
@@ -561,7 +568,7 @@ private struct DraftCardView: View {
                     Text(status).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Copy") { copyToPasteboard(draftText) }
+                Button("Copy") { copy(current.copyText) }
                 Button(sendControl.buttonTitle, action: send)
                     .buttonStyle(NeutralPrimaryButtonStyle())
                     .disabled(!sendControl.canSend)
@@ -572,13 +579,8 @@ private struct DraftCardView: View {
     private func field(_ keyPath: WritableKeyPath<DraftCard, String?>) -> Binding<String> {
         Binding(
             get: { current[keyPath: keyPath] ?? "" },
-            set: { current[keyPath: keyPath] = $0.isEmpty && draft[keyPath: keyPath] == nil ? nil : $0 }
+            set: { edits[keyPath: keyPath] = $0.isEmpty && draft[keyPath: keyPath] == nil ? nil : $0 }
         )
-    }
-
-    private var draftText: String {
-        let headers = [current.channel.map { "Channel: \($0)" }, current.to.map { "To: \($0)" }, current.subject.map { "Subject: \($0)" }]
-        return (headers.compactMap { $0 } + [current.body]).joined(separator: "\n")
     }
 
     private func send() {
@@ -594,17 +596,18 @@ private struct InlineImage: View {
     let alt: String; let url: String; @State private var previewing = false
     var body: some View {
         Button { previewing = true } label: { RemoteOrDataImage(url: url, maxWidth: 360, maxHeight: 280) }.buttonStyle(.plain).help(alt.isEmpty ? "Image" : alt)
-            .sheet(isPresented: $previewing) { ImagePreviewSheet(title: alt.isEmpty ? "Image" : alt) { RemoteOrDataImage(url: url, maxWidth: 1000, maxHeight: 760) } }
+            .sheet(isPresented: $previewing) { ImagePreviewSheet(title: alt.isEmpty ? "Image" : alt) { RemoteOrDataImage(url: url, maxWidth: 1000, maxHeight: 760, fullResolution: true) } }
     }
 }
 
 /// http(s) images load asynchronously; `data:image/...` URLs are decoded locally.
 struct RemoteOrDataImage: View {
     let url: String; let maxWidth: CGFloat; let maxHeight: CGFloat
+    var fullResolution = false
     var body: some View {
         Group {
             if url.lowercased().hasPrefix("data:") {
-                if let image = Self.decode(url) { Image(nsImage: image).resizable().scaledToFit() } else { placeholder }
+                PreparedImage(source: .embedded(url), bounds: CGSize(width: maxWidth, height: maxHeight), fullResolution: fullResolution)
             } else {
                 AsyncImage(url: URL(string: url)) { phase in
                     if let image = phase.image { image.resizable().scaledToFit() } else { placeholder }
@@ -613,10 +616,7 @@ struct RemoteOrDataImage: View {
         }.frame(maxWidth: maxWidth, maxHeight: maxHeight).clipShape(RoundedRectangle(cornerRadius: 10))
     }
     private var placeholder: some View { RoundedRectangle(cornerRadius: 10).fill(AppColor.raised).frame(width: 220, height: 140).overlay(Image(systemName: "photo").foregroundStyle(.secondary)) }
-    static func decode(_ dataURL: String) -> NSImage? {
-        guard let comma = dataURL.firstIndex(of: ","), let data = Data(base64Encoded: String(dataURL[dataURL.index(after: comma)...])) else { return nil }
-        return NSImage(data: data)
-    }
+
 }
 
 func copyToPasteboard(_ value: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(value, forType: .string) }

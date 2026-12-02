@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// Read-only "Grok history" archive shown above the live chat. Collapsed by default; the archive file
@@ -13,6 +14,10 @@ struct GrokHistoryView: View {
     let page: GrokHistoryPage?
     let showPage: ((GrokHistoryPage) -> Void)?
     @State private var expanded: Bool
+    @State private var archiveRevision = 0
+    @State private var retry = 0
+    @State private var loadError: String?
+    @State private var finishedLoad: UUID?
     @State private var query = ""
 
     init(bot: Bot, expanded: Bool = false, page: GrokHistoryPage? = nil, showPage: ((GrokHistoryPage) -> Void)? = nil) { self.init(archiveID: bot.id, count: bot.grokHistoryCount, ownerName: bot.name, expanded: expanded, handoffBotID: bot.id, page: page, showPage: showPage) }
@@ -42,7 +47,12 @@ struct GrokHistoryView: View {
             if expanded {
                 HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Search Grok history", text: $query).textFieldStyle(.plain) }
                     .font(.system(size: 12)).padding(7).background(AppColor.raised, in: RoundedRectangle(cornerRadius: 7))
-                if rows.isEmpty { Text(query.isEmpty ? "No imported messages." : "No matches.").font(.caption).foregroundStyle(.secondary) }
+                if page == nil && finishedLoad != archiveID {
+                    if let loadError {
+                        Text(loadError).font(.caption)
+                        Button("Retry") { retry += 1 }
+                    } else { ProgressView("Loading history…").controlSize(.small) }
+                } else if rows.isEmpty { Text(query.isEmpty ? "No imported messages." : "No matches.").font(.caption).foregroundStyle(.secondary) }
                 if let context {
                     if let earlier = context.earlier { Button("Earlier imported messages") { showPage?(earlier) } }
                     VStack(alignment: .leading, spacing: 6) { archivedRows(rows) }
@@ -55,12 +65,25 @@ struct GrokHistoryView: View {
         .padding(12).background(AppColor.panel.opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(AppColor.separator, lineWidth: 0.5))
         .padding(.horizontal, 24).padding(.bottom, 12)
+        .onReceive(store.grokHistory.$revisions.map { $0[archiveID] ?? 0 }.removeDuplicates()) { archiveRevision = $0 }
+        .task(id: "\(archiveID)-\(expanded)-\(count)-\(retry)-\(archiveRevision)") {
+            loadError = nil
+            finishedLoad = nil
+            guard expanded, page == nil else { return }
+            do {
+                _ = try await store.grokHistory.loadArchive(archiveID, expectedCount: count)
+                try Task.checkCancellation()
+                finishedLoad = archiveID
+            } catch {
+                if !Task.isCancelled { loadError = "Couldn’t load the imported history. Check that the archive is available, then retry." }
+            }
+        }
         .task(id: archiveID) { UISmokeProbe.historyHeaders[archiveID] = count }
     }
     private func archiveRows(matching term: String) -> [ArchivedMessage] {
         guard expanded else { return [] }
         if term.isEmpty, let page { return Array(page.rows) }
-        let messages = page?.messages ?? store.grokHistory.messages(for: archiveID)
+        let messages = page?.messages ?? store.grokHistory.loaded[archiveID] ?? []
         return term.isEmpty ? messages : messages.filter { $0.matches(term) }
     }
 

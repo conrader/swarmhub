@@ -23,9 +23,9 @@ struct ChatView: View {
     }
 
     var body: some View {
-        let queue = ChatQueuePresentation(bot.messages)
+        let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
-        let _ = viewport.show(bot.id, order: shown.map(\.id), model: store.chatScroll)
+        let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
         let page = shown[viewport.range]
         let pageIDs = Set(page.map(\.id))
@@ -33,7 +33,7 @@ struct ChatView: View {
         let inlineRequests = Dictionary(grouping: requests, by: \.messageID)
         let otherRequests = requests.filter { $0.messageID.map(pageIDs.contains) != true }
         let appStore = store, botName = bot.name
-        let _ = selection.show(rows: shown, conversation: bot.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: botName) }
+        let _ = selection.show(rows: shown, order: queue.order, conversation: bot.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: botName) }
         let coding = store.hasActiveCodingAgent(bot)
         let answering = store.isAnswering(bot)
         let session = store.herdrTerminalSession(for: bot)
@@ -205,7 +205,7 @@ struct ChatView: View {
             } else {
                 let helpers = store.herdrHelpers[bot.id]?.inChat ?? []
                 // What needs the person waits here, above the message box: an agent that asks something in its
-                // terminal; and what the main bot asks: new bots (Create or Not now), additions to "About you"
+                // terminal; and what the main bot asks: new bots (Create or Dismiss), additions to "About you"
                 // (Remember or Don't save), and, once, the offer to get to know them.
                 VStack(spacing: 8) {
                     if bot.backend == .herdr {

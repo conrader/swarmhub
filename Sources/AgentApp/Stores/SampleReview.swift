@@ -12,7 +12,7 @@ enum SampleReview: String, CaseIterable {
             case .allowInProject: "Always allow in /srv/shop"
             case .decline: "Decline"
             case .createBot: "Create bot"
-            case .dismiss: "Not now"
+            case .dismiss: "Dismiss"
             }
         }
 

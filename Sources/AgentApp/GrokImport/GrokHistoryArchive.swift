@@ -47,6 +47,8 @@ struct GrokHistoryFile: Codable, Sendable { var sourceID: String; var messages: 
     /// The sidebar's newest-line cache; not published, so reading it while a view draws changes nothing.
     private var newestCache: [UUID: ArchivedMessage?] = [:]
 
+    @Published private(set) var revisions: [UUID: Int] = [:]
+
     init(directory: URL) { self.directory = directory }
 
     func fileURL(for botID: UUID) -> URL { directory.appending(path: "\(botID.uuidString.lowercased()).json") }
@@ -58,25 +60,52 @@ struct GrokHistoryFile: Codable, Sendable { var sourceID: String; var messages: 
     func newestVisible(for botID: UUID) -> ArchivedMessage? {
         if let messages = loaded[botID] { return Self.newestVisible(in: messages) }
         if let cached = newestCache[botID] { return cached }
-        let newest = Self.newestVisible(in: read(botID)?.messages ?? [])
-        newestCache[botID] = .some(newest)
-        return newest
+        return nil
     }
+
+    func prepareNewest(for id: UUID) async -> Bool {
+        guard loaded[id] == nil, newestCache[id] == nil else { return false }
+        let url = fileURL(for: id), revision = revisions[id]
+        let newest = await Task.detached {
+            Self.linesOnDisk(url).map(Self.newestVisible(in:))
+        }.value
+        guard !Task.isCancelled, revisions[id] == revision, let newest else { return false }
+        newestCache[id] = .some(newest)
+        return true
+    }
+
     nonisolated static func newestVisible(in messages: [ArchivedMessage]) -> ArchivedMessage? {
         messages.last { !$0.hidden && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     func messages(for botID: UUID) -> [ArchivedMessage] {
         if let cached = loaded[botID] { return cached }
-        let messages = read(botID)?.messages ?? []
+        guard let messages = read(botID)?.messages else { return [] }
         loaded[botID] = messages
         return messages
+    }
+
+    func loadArchive(_ id: UUID, expectedCount: Int) async throws -> [ArchivedMessage] {
+        if let rows = loaded[id], !rows.isEmpty || expectedCount == 0 { return rows }
+        let revision = revisions[id], url = fileURL(for: id)
+        let rows = await Task.detached(priority: .userInitiated) { Self.linesOnDisk(url) }.value
+        try Task.checkCancellation()
+        if revision != revisions[id] {
+            if let current = loaded[id] { return current }
+            throw CancellationError()
+        }
+        guard let rows, !rows.isEmpty || expectedCount == 0 else {
+            throw GrokHistoryError.archiveUnavailable(url.lastPathComponent)
+        }
+        loaded[id] = rows
+        return rows
     }
 
     /// Merges by entry id (or seq when an id is missing); an existing line is replaced by the newer copy.
     /// Returns the merged count. An existing file that cannot be read is set aside, never overwritten.
     @discardableResult func merge(_ incoming: [ArchivedMessage], sourceID: String, for botID: UUID) throws -> Int {
         let merged = try Self.mergeOnDisk(incoming, sourceID: sourceID, url: fileURL(for: botID), directory: directory)
+        revisions[botID, default: 0] += 1
         loaded[botID] = merged; newestCache[botID] = nil
         return merged.count
     }
@@ -89,6 +118,7 @@ struct GrokHistoryFile: Codable, Sendable { var sourceID: String; var messages: 
             try Self.mergeOnDisk(incoming, sourceID: sourceID, url: url, directory: directory,
                                  settledFetchedSequences: settledFetchedSequences)
         }.value
+        revisions[botID, default: 0] += 1
         loaded[botID] = merged; newestCache[botID] = nil
         return merged.count
     }
@@ -106,6 +136,7 @@ struct GrokHistoryFile: Codable, Sendable { var sourceID: String; var messages: 
         try? FileManager.default.removeItem(at: fileURL(for: botID))
         try? FileManager.default.removeItem(at: handoffURL(for: botID))
         try? FileManager.default.removeItem(at: handoffStateURL(for: botID))
+        revisions[botID, default: 0] += 1
         loaded[botID] = nil; newestCache[botID] = nil
     }
 

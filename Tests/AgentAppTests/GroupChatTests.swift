@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -209,4 +210,35 @@ private let members: [GroupRouting.Member] = [.init(id: UUID(), name: "DMT"), .i
     #expect(store.replyTo == nil)
     store.open(bots[0])
     #expect(store.replyTo?.id == source.id)
+}
+
+@Test @MainActor func unresolvedMentionKeepsTheGroupIdle() async throws {
+    let (store, bots, backends, group) = groupStore(["Writer", "Reader"])
+    #expect(!store.send(text: "@Writr check this", to: group))
+    #expect(store.errorMessage == GroupRouting.unresolvedWarning)
+    #expect(group.messages.isEmpty && !store.anyTurnRunning)
+    #expect(!GroupRouting.hasMention(in: "Send to reader@example.test today"))
+    for prose in ["Hello everyone", "Use reader@example.test"] {
+        #expect(store.send(text: prose, to: group))
+        try await waitUntil { !store.anyTurnRunning }
+    }
+    #expect(backends.values.allSatisfy { $0.sent.all.count == 2 })
+    let original = try #require(group.messages.first { $0.authorID == bots[0].id })
+    #expect(store.send(text: "@Writr again", to: group, sourceMessageID: original.id))
+    try await waitUntil { !store.anyTurnRunning }
+    #expect(backends[bots[0].id]?.sent.all.count == 3 && backends[bots[1].id]?.sent.all.count == 2)
+}
+
+@Test @MainActor func confirmedGroupSendPreservesLiteralMentionText() async throws {
+    let (store, bots, backends, group) = groupStore(["Writer", "Reader"])
+    let fixture = ServerFixture { _ in (503, [:]) }
+    let text = "Mark it @MainActor"
+    try await withMountedBlock(GroupChatView(group: group, initialDraft: text)
+        .environmentObject(store).frame(width: 580, height: 440), fixture: fixture) { host in
+        let visible = try await mountedText(host)
+        #expect(visible.contains("Send to everyone") && group.messages.isEmpty)
+        try clickMountedButton("Send to everyone", in: host)
+        try await waitUntil { bots.allSatisfy { backends[$0.id]?.sent.all.count == 1 } && !store.anyTurnRunning }
+        #expect(group.messages.first?.content == text)
+    }
 }

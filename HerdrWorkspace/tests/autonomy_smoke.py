@@ -196,6 +196,9 @@ def smoke(hc, bridge):
             settings = f"/api/bot-agent-settings/{bot}"
             fresh = request(settings)
             assert fresh["auto_mode"] is True and fresh["autonomy"] is None, fresh
+            assert fresh["guarded_autonomy"] is True
+            request(settings, {"expected_autonomy": "full", "change_autonomy": "inherit"}, status=409)
+            assert request(settings)["autonomy"] is None
             request(settings, {"autonomy": "reckless"}, status=422)
             assert request(settings, {"autonomy": "full"})["autonomy"] == "full"
             until(lambda: "The person changed how much you ask" in seen.read_text(), what="the autonomy notice")
@@ -207,6 +210,10 @@ def smoke(hc, bridge):
             until(lambda: "Ask the person and wait for their yes only before" in seen.read_text(),
                   what="the balanced rules")
             assert "Standing operational approvals" in seen.read_text()
+
+            # Guarded restore can remove an explicit override and follow Auto mode again.
+            request(settings, {"expected_autonomy": "full", "change_autonomy": "inherit"}, status=409)
+            assert request(settings, {"expected_autonomy": "balanced", "change_autonomy": "inherit"})["autonomy"] is None
 
             # A goal steps by itself: progress brings the next step with the last result, complete ends it.
             plan.write_text(json.dumps(["progress", "complete"]))

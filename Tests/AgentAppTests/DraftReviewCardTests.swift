@@ -118,6 +118,42 @@ import Testing
         #expect(bot.goal == previousGoal)
     }
 
+    @Test func remountedDraftCopiesApprovedFieldsAfterReload() async throws {
+        let fixture = ServerFixture { _ in (503, [:]) }
+        let backend = GroupBackend(name: "Writer")
+        let url = temporaryStore()
+        let store = AppStore(storeURL: url, autoStart: false, backendFactory: { _ in backend },
+                             keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let source = ChatMessage(role: .assistant, content: "```email\nTo: Team\nSubject: Old\n\nOriginal text\n```")
+        let bot = Bot(name: "Writer", messages: [source])
+        store.bots = [bot]
+        let approved = DraftCard(to: "Editors", subject: "Revised", body: "Approved text", channel: "Work email")
+        let target = ConversationActionTarget.bot(botID: bot.id)
+        #expect(store.performCardAction(target: target, sourceID: source.id, index: 0,
+            expected: try #require(ChatCardParser.parse(source.content).first), editedDraft: approved))
+        try await waitUntil { !store.anyTurnRunning }
+        store.save()
+        let restored = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let chat = try #require(restored.bots.first { $0.id == bot.id })
+        let card = try #require(chat.messages.first)
+        for legacy in [false, true] {
+            if legacy { card.metadata["draftFields.0"] = nil }
+            guard case .draft(let original) = try #require(ChatCardParser.parse(card.content).first) else {
+                Issue.record("Expected an email card")
+                return
+            }
+            var copied: String?
+            let view = DraftCardView(message: card, target: target, index: 0, draft: original, shownContent: card.content) { copied = $0 }
+            try await withMountedBlock(view.environmentObject(restored),
+                                       fixture: fixture) { host in
+                let visible = try await mountedText(host)
+                #expect(visible.contains("Sent edited draft") && visible.contains("Approved text") && visible.contains("Editors"))
+                try clickMountedButton("Copy", in: host)
+                try await waitUntil { copied == approved.copyText }
+            }
+        }
+    }
+
     @Test(arguments: [true, false])
     func groupApprovalNamesOnlyTheSelectedDraftAndAuthor(sameMessage: Bool) async throws {
         let writer = Bot(name: "Writer"), other = Bot(name: "Reviewer")

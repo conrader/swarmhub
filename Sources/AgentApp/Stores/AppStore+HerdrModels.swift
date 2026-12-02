@@ -26,10 +26,60 @@ struct AutonomyScope: Identifiable {
     }
 }
 
+struct AutonomyReceipt {
+    enum Outcome: Equatable {
+        case unattempted, changed, unchanged, failed(String), restored, restoreFailed(String)
+        var label: String {
+            switch self {
+            case .unattempted: "Unattempted"
+            case .changed: "Changed"
+            case .unchanged: "Already at this level"
+            case .failed(let reason): "Failed · " + reason
+            case .restored: "Restored"
+            case .restoreFailed(let reason): "Restore failed · " + reason
+            }
+        }
+    }
+
+    enum Operation {
+        case apply, retry, resume, restore
+        func includes(_ outcome: Outcome) -> Bool {
+            switch (self, outcome) {
+            case (.apply, .unattempted), (.resume, .unattempted), (.retry, .failed), (.restore, .changed), (.restore, .restoreFailed): true
+            default: false
+            }
+        }
+    }
+
+    enum Problem: LocalizedError {
+        case ineligible, changed, olderBridge
+        var errorDescription: String? {
+            switch self {
+            case .olderBridge: "Update the workspace bridge to restore the previous level safely."
+            case .ineligible: "Bot is no longer eligible."
+            case .changed: "The current level differs from the applied level."
+            }
+        }
+    }
+
+    struct Row: Identifiable {
+        let target: AutonomyScope.Target
+        var outcome = Outcome.unattempted
+        var prior: String?
+        var id: UUID { target.id }
+    }
+    let scope: AutonomyScope
+    var rows: [Row]
+    init(_ scope: AutonomyScope, includeHidden: Bool) {
+        self.scope = scope
+        rows = scope.selected(includeHidden: includeHidden).map { Row(target: $0) }
+    }
+}
+
 /// Changing which agent program and model many bots run on at once. A server's main bot asks for it in its reply
 /// (`HerdrModelRequest`), and the person can do the same in Settings → Servers. The app matches the request against
 /// what the server offers and changes the setting of each bot. A change the main bot marked "decided", in answer to
-/// what the person wrote, is applied at once; any other waits above the composer for Apply or Not now. Idle agents
+/// what the person wrote, is applied at once; any other waits above the composer for Apply or Dismiss. Idle agents
 /// are ended so their next message starts a fresh agent with the same chat. Busy agents switch on the next direct
 /// message. What was applied stays on a card with Undo.
 extension AppStore {
@@ -107,27 +157,52 @@ extension AppStore {
         })
     }
 
-    func applyAutonomy(_ scope: AutonomyScope, includeHidden: Bool,
-                       didSave: (UUID, HerdrClient.BotAgentSettings) -> Void) async -> String {
-        let targets = scope.selected(includeHidden: includeHidden)
-        var failures: [String] = []
-        for target in targets {
-            guard herdrServer(id: scope.server.id) == scope.server,
-                  let bot = bots.first(where: { $0.id == target.id }),
-                  bot.backend == .herdr, herdrServer(for: bot) == scope.server,
-                  !bot.isReadOnlyArchive, !bot.isDemo, !bot.isHidden || (target.hidden && includeHidden) else {
-                failures.append("\(target.name) (no longer eligible)")
-                continue
-            }
+    func updateAutonomy(_ original: AutonomyReceipt, operation: AutonomyReceipt.Operation,
+                        didSave: (UUID, HerdrClient.BotAgentSettings) -> Void) async -> AutonomyReceipt {
+        let scope = original.scope
+        var receipt = operation == .apply ? original : autonomyReceipts[scope.server] ?? original
+        guard receipt.scope.id == scope.id, changingAutonomy.insert(scope.server).inserted else { return receipt }
+        defer {
+            autonomyReceipts[scope.server] = receipt
+            changingAutonomy.remove(scope.server)
+        }
+        for index in receipt.rows.indices {
+            let row = receipt.rows[index], target = row.target
+            guard operation.includes(row.outcome) else { continue }
             do {
-                let settings = try await herdrClient(for: scope.server).setAutonomy(scope.level, for: target.id)
-                didSave(target.id, settings)
+                func eligible() -> Bool {
+                    herdrServer(id: scope.server.id) == scope.server &&
+                        eligibleHerdrBots(on: scope.server).contains { $0.id == target.id && (!$0.isHidden || target.hidden) }
+                }
+                guard eligible() else { throw AutonomyReceipt.Problem.ineligible }
+                let client = try herdrClient(for: scope.server)
+                let current = try await client.botAgentSettings(for: target.id)
+                guard eligible() else { throw AutonomyReceipt.Problem.ineligible }
+                if operation == .restore {
+                    guard current.guardedAutonomy == true else { throw AutonomyReceipt.Problem.olderBridge }
+                    guard current.autonomy == scope.level else { throw AutonomyReceipt.Problem.changed }
+                    let saved = try await client.changeAutonomy(from: scope.level, to: row.prior, for: target.id)
+                    receipt.rows[index].outcome = .restored
+                    didSave(target.id, saved)
+                } else if current.autonomy == scope.level {
+                    receipt.rows[index].outcome = .unchanged
+                    didSave(target.id, current)
+                } else {
+                    receipt.rows[index].prior = current.autonomy
+                    let saved = if current.guardedAutonomy == true {
+                        try await client.changeAutonomy(from: current.autonomy, to: scope.level, for: target.id)
+                    } else {
+                        try await client.setAutonomy(scope.level, for: target.id)
+                    }
+                    receipt.rows[index].outcome = .changed
+                    didSave(target.id, saved)
+                }
             } catch {
-                failures.append("\(target.name) (\(error.localizedDescription))")
+                receipt.rows[index].outcome = operation == .restore ? .restoreFailed(error.localizedDescription) : .failed(error.localizedDescription)
+                if operation == .apply || operation == .resume { break }
             }
         }
-        let summary = "Autonomy updated for \(targets.count - failures.count) of \(targets.count) bots."
-        return failures.isEmpty ? summary : summary + " Failed: " + failures.joined(separator: ", ")
+        return receipt
     }
 
     /// The server's bots as a plan needs them: each one's stored choices, and the template those mean there now.

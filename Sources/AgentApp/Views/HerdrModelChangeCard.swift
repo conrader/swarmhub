@@ -2,16 +2,17 @@ import SwiftUI
 
 /// Above the composer of a server's main bot: the change of the bots' agent program and model that was last applied
 /// for it, with Undo, "Start fresh agents" and Done; and each change its newest reply asks the person about, with
-/// Apply and Not now. Nothing of those is changed until Apply is pressed (`AppStore+HerdrModels.swift`).
+/// Apply and Dismiss. Nothing of those is changed until Apply is pressed (`AppStore+HerdrModels.swift`).
 struct HerdrModelChangeCard: View {
     @EnvironmentObject private var store: AppStore; @ObservedObject var manager: Bot
+    var proposals: [AppStore.PendingHerdrModel]?
     @State private var applying: Set<String> = []
     /// Why Apply did not apply, by request.
     @State private var refused: [String: String] = [:]
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let pending = store.pendingHerdrModels(for: manager), records = store.herdrModelRecords(by: manager, on: store.herdrServer(for: manager))
+        let pending = proposals ?? store.pendingHerdrModels(for: manager), records = proposals != nil ? [] : store.herdrModelRecords(by: manager, on: store.herdrServer(for: manager))
         // A card that arrives or leaves does so gently, so the message box does not jump.
         Group { card(pending, records) }.animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: pending.count + records.count)
     }
@@ -38,7 +39,7 @@ struct HerdrModelChangeCard: View {
                             Spacer()
                             if applying.contains(item.id) { ProgressView().controlSize(.small) }
                             else {
-                                Button("Not now") { store.dismissHerdrModel(item) }
+                                Button("Dismiss") { store.dismissHerdrModel(item) }
                                 Button("Apply") { apply(item) }.buttonStyle(.appleProminent)
                             }
                         }

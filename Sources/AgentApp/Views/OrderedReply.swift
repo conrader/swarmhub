@@ -1,5 +1,26 @@
 import SwiftUI
 
+struct RenderedReply {
+    let segments: [ReplySegment]?
+    let indexes: [[Int]]
+    let text: TranscriptText
+
+    init(_ message: ChatMessage) {
+        segments = ReplyLayout.segments(content: message.content, activity: message.activity)
+        indexes = segments.map { ReplyLayout.blockIndexes($0, content: message.content) } ?? []
+        text = TranscriptText(reply: message.content, segments: segments)
+    }
+}
+
+extension ChatMessage {
+    var replyLayout: RenderedReply {
+        if let renderedReply { return renderedReply }
+        let reply = RenderedReply(self)
+        renderedReply = reply
+        return reply
+    }
+}
+
 /// P43: an assistant reply drawn in the order it happened — text, the steps it ran, the text after them. A reply without
 /// ordered steps (no steps, or saved before P43) is its text with one Steps row below, as before.
 struct OrderedReply: View {
@@ -11,11 +32,11 @@ struct OrderedReply: View {
     /// P41: renders open the bot-msg replies too.
 
     var body: some View {
-        let segments = ReplyLayout.segments(content: message.content, activity: message.activity)
-        let projection = TranscriptText(reply: message.content, segments: segments)
+        let layout = message.replyLayout
+        let segments = layout.segments, projection = layout.text
         let _ = selection?.rendered(.message(message.id), text: projection.string)
         if let segments {
-            let indexes = ReplyLayout.blockIndexes(segments, content: message.content)
+            let indexes = layout.indexes
             ForEach(Array(segments.enumerated()), id: \.offset) { position, segment in
                 switch segment {
                 case .text(let text): MarkdownContent(message: message, actionTarget: actionTarget, text: text, indexes: indexes[position], renderedBlocks: projection.parts[position])

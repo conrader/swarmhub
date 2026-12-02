@@ -4,6 +4,11 @@ import AppKit
 import UserNotifications
 
 @MainActor final class AppStore: ObservableObject {
+    @Published var autonomyReceipts: [HerdrServer: AutonomyReceipt] = [:]
+    @Published var changingAutonomy: Set<HerdrServer> = []
+    lazy var attentionCache = WorkspaceAttentionCache(store: self)
+    @Published var reviewedCI: [HerdrServer: Set<Int64>] = [:]
+    @Published var completedWorkspaceReviews: [WorkspaceReview] = []
     @Published var bots: [Bot] = []
     /// Window groups share chat selection. A headless store has no attached workspace.
     var focusedWorkspaceWindows: Set<UUID>?

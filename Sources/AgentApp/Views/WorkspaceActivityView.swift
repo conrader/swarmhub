@@ -7,7 +7,13 @@ struct WorkspaceActivityItem: Identifiable {
 
     let chat: SidebarChat
     let section: Section
-    let detail: String
+    var detail: String
+    var reviews: [WorkspaceReview] = []
+    var creations: [HerdrCreationProposal] = []
+    var models: [AppStore.PendingHerdrModel] = []
+    var sleeps: [AppStore.PendingHerdrSleep] = []
+    var hasChatAction = false
+    var actionCount: Int { reviews.count + creations.count + models.count + sleeps.count + (hasChatAction ? 1 : 0) }
     var id: UUID { chat.id }
 }
 
@@ -83,37 +89,49 @@ extension AppStore {
         }
 
         let conversation: any Conversation
+        var pending = item(.attention, "")
+        pending.reviews = workspaceReviews(in: chat, inboxes: inboxes).filter { review in
+            !completedWorkspaceReviews.contains { $0.refers(to: review) }
+        }
+        var detail: String?
         switch chat {
         case .bot(let bot):
             conversation = bot
-            if let review = bot.pendingSampleReview { return item(.attention, review.title) }
-            if let request = approvals(for: bot, in: nil, inboxes: inboxes).first {
-                return item(.attention, "Review " + HerdrClient.Approval.visible(request.tool))
-            }
-            if let prompt = herdrPrompts[bot.id] { return item(.attention, prompt.title) }
-            if let goal = bot.goal, goal.state == .waiting { return item(.attention, goal.detail.isEmpty ? goal.objective : goal.detail) }
-            if !pendingHerdrBots(for: bot).isEmpty { return item(.attention, "Review a bot request") }
-            if let offer = pendingHerdrSleepRequests(for: bot).first {
-                return item(.attention, offer.request.sleeping ? "Review a sleep suggestion" : "Review a wake suggestion")
-            }
-            if !pendingHerdrModels(for: bot).isEmpty { return item(.attention, "Review a model change") }
+            pending.creations = pendingHerdrBots(for: bot)
+            pending.models = pendingHerdrModels(for: bot)
+            pending.sleeps = pendingHerdrSleepRequests(for: bot)
+            if let sample = bot.pendingSampleReview { detail = sample.title }
+            else if let prompt = herdrPrompts[bot.id] { detail = prompt.title }
+            else if let goal = bot.goal, goal.state == .waiting { detail = goal.detail.isEmpty ? goal.objective : goal.detail }
         case .group(let group):
             conversation = group
             for member in members(of: group) {
-                if let request = approvals(for: member, in: group, inboxes: inboxes).first {
-                    return item(.attention, "\(member.name) · Review " + HerdrClient.Approval.visible(request.tool))
+                if let prompt = herdrPrompt(for: member, in: group) {
+                    detail = "\(member.name) · \(prompt.title)"
+                    break
                 }
-                if let prompt = herdrPrompt(for: member, in: group) { return item(.attention, "\(member.name) · \(prompt.title)") }
             }
         }
-
-        if let last = conversation.messages.last(where: { $0.role == .assistant }) {
+        let last = conversation.messages.last(where: { $0.role == .assistant })
+        if detail == nil, let last, last.needsTurnAttention {
+            if last.stopUnconfirmed { detail = "Stop unconfirmed" }
+            else if last.turnState == .notSent && last.metadata[TurnKey.ambiguous] == "1" { detail = "Delivery unconfirmed" }
+            else { detail = last.turnState == .notSent ? "Message wasn’t sent" : "Reply is incomplete" }
+        }
+        pending.hasChatAction = detail != nil
+        if let review = pending.reviews.first {
+            let prefix = review.group == nil ? "" : review.bot.name + " · "
+            detail = detail ?? prefix + "Review " + HerdrClient.Approval.visible(review.request.tool)
+        }
+        if detail == nil, !pending.creations.isEmpty { detail = "Review a bot request" }
+        if detail == nil, let offer = pending.sleeps.first { detail = offer.request.sleeping ? "Review a sleep suggestion" : "Review a wake suggestion" }
+        if detail == nil, !pending.models.isEmpty { detail = "Review a model change" }
+        if let detail {
+            pending.detail = detail
+            return pending
+        }
+        if let last {
             if !attentionOnly, last.turnState == .stopped, last.metadata[TurnKey.why] == TurnKey.stopPending { return item(.working, "Waiting for stop confirmation…") }
-            if last.needsTurnAttention {
-                if last.stopUnconfirmed { return item(.attention, "Stop unconfirmed") }
-                if last.turnState == .notSent, last.metadata[TurnKey.ambiguous] == "1" { return item(.attention, "Delivery unconfirmed") }
-                return item(.attention, last.turnState == .notSent ? "Message wasn’t sent" : "Reply is incomplete")
-            }
             if !attentionOnly && last.checkingSavedReply && last.turnState == .incomplete { return item(.working, "Checking for a saved reply") }
         }
         if attentionOnly { return nil }
@@ -145,33 +163,12 @@ struct WorkspaceActivityView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.workspaceApprovals) private var inboxes
     @Environment(\.dismiss) private var dismiss
-    @State private var snapshot: [WorkspaceActivityItem] = []
-    @State private var snapshotInboxes: [String: WorkspaceApprovalInbox]?
-
-    private var items: [WorkspaceActivityItem] {
-        let pending = remainingInboxes
-        return snapshotInboxes == pending ? snapshot : store.workspaceActivity(inboxes: pending, attentionOnly: attentionOnly)
-    }
-
-
+    private var snapshot: WorkspaceAttentionSnapshot { store.attentionCache.snapshot(inboxes) }
+    private var items: [WorkspaceActivityItem] { attentionOnly ? snapshot.attention : snapshot.activity }
     @State private var selectedReview: WorkspaceReview?
-    @State private var completed: [WorkspaceReview] = []
-
-    @State private var reviewedCI: [String: Set<Int64>] = [:]
-
-    private var remainingInboxes: [String: WorkspaceApprovalInbox] {
-        guard !completed.isEmpty else { return inboxes }
-        return inboxes.mapValues { inbox in
-            let requests = inbox.requests.mapValues { rows in
-                rows.filter { request in !completed.contains { $0.refers(to: request, on: inbox.server) } }
-            }
-            return WorkspaceApprovalInbox(server: inbox.server, requests: requests, unavailable: inbox.unavailable)
-        }
-    }
 
     private func ciFailures(on server: HerdrServer) -> [HerdrClient.CIFailure] {
-        guard let reading = serverReadings[server.id], reading.server == server else { return [] }
-        return reading.failures.filter { reviewedCI[server.id]?.contains($0.id) != true }
+        store.pendingCI(on: server, readings: serverReadings)
     }
 
     private func completions(on server: HerdrServer) -> [HerdrClient.JobCompletion] {
@@ -208,17 +205,10 @@ struct WorkspaceActivityView: View {
         let rows: [WorkspaceActivityItem]
     }
 
-    private var sampleBots: [Bot] {
-        guard attentionOnly else { return [] }
-        return SampleReview.allCases.flatMap { review in
-            store.bots.filter { !$0.isHidden && $0.sampleReview == review }
-        }
-    }
-
     private var sections: [ActivitySection] {
         WorkspaceActivityItem.Section.allCases.compactMap { section in
             let rows = items.filter { row in
-                if attentionOnly, section == .attention, case .bot(let bot) = row.chat, row.detail == bot.sampleReview?.title { return false }
+                if attentionOnly, row.actionCount == 1, section == .attention, case .bot(let bot) = row.chat, row.detail == bot.sampleReview?.title { return false }
                 return row.section == section
             }
             return rows.isEmpty ? nil : ActivitySection(id: section, rows: rows)
@@ -268,14 +258,10 @@ struct WorkspaceActivityView: View {
     }
 
     var body: some View {
-        let pending = remainingInboxes
         let receipts = visibleDecisions
         // Keep Undo reachable after applying the last pending suggestion removes its activity row.
-        let confirmed = attentionOnly ? store.bots.filter { bot in
-            !bot.isHidden && !items.contains { $0.section == .attention && $0.chat.id == bot.id }
-                && store.herdrSleepRecords(for: bot).contains(where: \.fromInbox)
-        } : []
-        let samples = sampleBots
+        let confirmed = attentionOnly ? snapshot.restoreManagers : []
+        let samples = attentionOnly ? snapshot.samples : []
         let cleared = coverage == .complete && items.isEmpty && servers.allSatisfy { ciFailures(on: $0).isEmpty && completions(on: $0).isEmpty }
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -315,7 +301,7 @@ struct WorkspaceActivityView: View {
                                            description: Text(attentionOnly ? "Requests, interrupted replies and failed checks appear here." : "Chats with pending work or unread messages appear here."))
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: attentionOnly ? 10 : 3) {
+                        LazyVStack(alignment: .leading, spacing: attentionOnly ? 10 : 3) {
                             if cleared {
                                 Label("No pending items", systemImage: "checkmark.circle").padding(.vertical, 8)
                             }
@@ -325,7 +311,7 @@ struct WorkspaceActivityView: View {
                                     ForEach(ciFailures(on: server)) { failure in
                                         WorkspaceCIFailureRow(server: server, failure: failure) {
                                             guard serverReadings[server.id]?.server == server else { return }
-                                            reviewedCI[server.id, default: []].insert(failure.id)
+                                            store.reviewedCI[server, default: []].insert(failure.id)
                                         }
                                     }
                                 }
@@ -347,9 +333,9 @@ struct WorkspaceActivityView: View {
                                         .padding(.top, 10)
                                 }
                                 ForEach(section.rows) { row in
-                                    let reviews = row.section == .attention ? store.workspaceReviews(in: row.chat, inboxes: pending) : []
+                                    let reviews = row.reviews
 
-                                    if !attentionOnly || reviews.isEmpty {
+                                    if !attentionOnly || row.hasChatAction {
                                         activityLink(row)
                                     }
                                     if !attentionOnly, case .bot(let bot) = row.chat, let review = bot.pendingSampleReview {
@@ -357,8 +343,9 @@ struct WorkspaceActivityView: View {
                                     }
                                     if row.section == .attention {
                                         if attentionOnly, case .bot(let manager) = row.chat, store.createsHerdrBots(manager) {
-                                            HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true)
-                                            HerdrSleepRequestCard(manager: manager, inInbox: true)
+                                            HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true, proposals: row.creations)
+                                            HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: row.sleeps)
+                                            HerdrModelChangeCard(manager: manager, proposals: row.models)
                                         }
                                         ForEach(reviews) { review in
                                             let inspecting = selectedReview?.refers(to: review) == true
@@ -368,7 +355,7 @@ struct WorkspaceActivityView: View {
                                                                     inboxChatName: row.chat.displayName,
                                                                     inspect: attentionOnly && !inspecting ? { selectedReview = review } : nil,
                                                                     keyboardDecisions: inspecting) {
-                                                    completed.append(review)
+                                                    store.completedWorkspaceReviews.append(review)
                                                     if selectedReview?.refers(to: review) == true { selectedReview = nil }
                                                 }.id(review.id).reviewCard(inInbox: attentionOnly, tint: review.bot.colours)
                                             } else {
@@ -420,13 +407,13 @@ struct WorkspaceActivityView: View {
         .background(AppColor.chat)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(attentionOnly ? "workspace.attention" : "workspace.activity")
-        .task(id: pending) {
-            // Messages and remote helper snapshots can change independently of the store's published lists.
-            while !Task.isCancelled {
-                if attentionOnly { store.pruneExpiredInboxDecisions() }
-                snapshot = store.workspaceActivity(inboxes: pending, attentionOnly: attentionOnly)
-                snapshotInboxes = pending
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        .task(id: store.recentInboxDecisions.map(\.id)) {
+            guard attentionOnly else { return }
+            store.pruneExpiredInboxDecisions()
+            if let oldest = store.recentInboxDecisions.compactMap(\.decidedAt).min() {
+                let delay = oldest.addingTimeInterval(86_400).timeIntervalSince(store.now())
+                do { try await Task.sleep(for: .seconds(max(0, delay))) } catch { return }
+                store.pruneExpiredInboxDecisions()
             }
         }
     }

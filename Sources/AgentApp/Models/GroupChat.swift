@@ -5,7 +5,9 @@ import Foundation
 /// that keeps sessions gets one dedicated to this group (`group-<group id>-<bot id>`), see `GroupRouting`.
 final class GroupChat: ObservableObject, Identifiable, Codable, Hashable, Conversation {
     let id: UUID; let createdAt: Date
-    @Published var name: String; @Published var memberIDs: [UUID]; @Published var messages: [ChatMessage]
+    @Published var name: String; @Published var memberIDs: [UUID]; @Published var messages: [ChatMessage] { didSet { historyRevision &+= 1 } }
+    private(set) var historyRevision = 0
+    let transcriptCache = ChatTranscriptCache()
     @Published var unreadCount: Int; @Published var manualUnread: Bool; @Published var isHidden: Bool; @Published var isMuted: Bool
     /// Session id per member (key: lowercased bot UUID).
     @Published var sessions: [String: String]

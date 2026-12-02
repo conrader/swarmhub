@@ -5,9 +5,15 @@ struct MediaTabView: View {
     @Environment(\.timeZone) private var timeZone
     @EnvironmentObject private var store: AppStore
     @ObservedObject var bot: Bot
+    @ObservedObject private var index: ChatMediaIndex
+    init(bot: Bot) {
+        self.bot = bot
+        index = bot.mediaIndex
+    }
+
     @State private var browsingPages = false
     var body: some View {
-        let items = MediaExtractor.items(in: bot)
+        let items = index.items(in: bot)
         VStack(alignment: .leading, spacing: 6) {
             if (bot.backend == .herdr && !bot.isDemo) || bot.sampleProfile != nil {
                 Button("Browse published Pages…") { browsingPages = true }
@@ -36,8 +42,8 @@ struct MediaTabView: View {
         }
     }
     @ViewBuilder private func thumbnail(_ item: MediaItem) -> some View {
-        if let attachment = item.attachment, attachment.kind == .image, let url = store.attachmentURL(attachment), let image = ThumbnailCache.image(at: url) {
-            Image(nsImage: image).resizable().scaledToFill()
+        if let attachment = item.attachment, attachment.kind == .image, let url = store.attachmentURL(attachment) {
+            PreparedImage(source: .file(url), bounds: CGSize(width: 40, height: 40))
         } else if item.kind == .image, let url = item.url {
             RemoteOrDataImage(url: url, maxWidth: 40, maxHeight: 40)
         } else if item.kind == .video {

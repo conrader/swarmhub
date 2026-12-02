@@ -1,10 +1,34 @@
+import Combine
 import SwiftUI
+
+final class ChatTranscriptCache {
+    private var revision: Int?
+    private var subscriptions: [AnyCancellable] = []
+    private var cached: ChatQueuePresentation?
+    private(set) var builds = 0
+
+    func projection(_ messages: [ChatMessage], revision: Int) -> ChatQueuePresentation {
+        if self.revision != revision {
+            subscriptions = messages.map { message in
+                message.structureDidChange.sink { [weak self] in self?.cached = nil }
+            }
+            self.revision = revision
+            cached = nil
+        }
+        if let cached { return cached }
+        let queue = ChatQueuePresentation(messages)
+        cached = queue
+        builds += 1
+        return queue
+    }
+}
 
 /// Queue markers stay in the saved transcript for delivery and recovery. Present their reason once per conversation.
 struct ChatQueuePresentation {
     var transcript: [ChatMessage] = []
     var waiting: [ChatMessage] = []
     var reason: String?
+    private(set) var order: [UUID] = []
 
     init(_ messages: [ChatMessage]) {
         transcript.reserveCapacity(messages.count)
@@ -19,7 +43,7 @@ struct ChatQueuePresentation {
             }
             previousWasWaiting = message.isQueuedUserMessage
             if previousWasWaiting { waiting.append(message) }
-            if !message.isSilent { transcript.append(message) }
+            if !message.isSilent { transcript.append(message); order.append(message.id) }
         }
     }
 }

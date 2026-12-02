@@ -131,7 +131,7 @@ struct HerdrModelRequest: Equatable, Sendable {
         "recommended" is the program's recommended model. Give "runtime", "model" or both. \
         "decision" is "\(HerdrBotRequest.decidedWord)" when the person asked for exactly this change in the message you are \
         answering: SwarmHub applies it and shows them Undo. The confirmation setting for creating bots only affects bot creation. \
-        With "\(HerdrBotRequest.askWord)" they get Apply and Not now first. If SwarmHub cannot match the program or the model, it tells you which \
+        With "\(HerdrBotRequest.askWord)" they get Apply and Dismiss first. If SwarmHub cannot match the program or the model, it tells you which \
         ones the server has. The next direct reply uses the selected model in the same chat. An answer already running finishes on its current model.
         Tell the person which choice you requested. The app hides the block. \
         Do not edit files or restart agents yourself to change a model.

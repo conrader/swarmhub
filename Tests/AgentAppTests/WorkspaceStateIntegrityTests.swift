@@ -39,9 +39,24 @@ import Testing
     @Test func confirmedAutonomyReportsPartialWrites() async {
         let rejected = Bot(name: "Third", backend: .herdr)
         let failedID = rejected.id.uuidString.lowercased()
+        let writes = AwaitableLog<String>()
+        let levels = AwaitableLog<(String, String)>()
         let fixture = ServerFixture { request in
-            if request.url?.lastPathComponent == failedID { return (503, ["error": "Offline"]) }
-            return (200, ["auto_mode": true, "autonomy": "full"] as [String: Any])
+            let id = request.url!.lastPathComponent
+            let prior = levels.all.last { $0.0 == id }?.1 ?? "inherit"
+            var current = prior
+            if request.httpMethod == "POST" {
+                writes.append(id)
+                if id == failedID && writes.all.count == 3 { return (503, ["error": "Offline"]) }
+                guard let data = request.bodyData,
+                      let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (body["expected_autonomy"] as? String ?? "inherit") == prior else { return (409, [:]) }
+                current = (body["change_autonomy"] as? [String: String])?["set"] ?? "inherit"
+                levels.append((id, current))
+            }
+            var json: [String: Any] = ["auto_mode": true, "guarded_autonomy": true]
+            if current != "inherit" { json["autonomy"] = current }
+            return (200, json)
         }
         let store = fixture.store
         let first = Bot(name: "One", backend: .herdr), next = Bot(name: "Two", backend: .herdr)
@@ -53,16 +68,32 @@ import Testing
         other.id = "other"
         store.saveHerdrServer(other, token: nil)
         store.setHerdrServer(other.id, for: foreign)
-        store.bots = [first, next, rejected, hidden, archive, foreign, Bot(name: "Sample", backend: .herdr, isDemo: true)]
+        let fourth = Bot(name: "Fourth", backend: .herdr)
+        store.bots = [first, next, rejected, fourth, hidden, archive, foreign, Bot(name: "Sample", backend: .herdr, isDemo: true)]
         let scope = store.autonomyScope(level: "full", on: fixture.server)
-        #expect(scope.confirmation(includeHidden: false) == "Apply “Does not ask” to 3 locally known bots on Fixture?")
-        #expect(scope.selected(includeHidden: true).map(\.id) == [first.id, next.id, rejected.id, hidden.id])
+        #expect(scope.confirmation(includeHidden: false) == "Apply “Does not ask” to 4 locally known bots on Fixture?")
+        #expect(scope.selected(includeHidden: true).map(\.id) == [first.id, next.id, rejected.id, fourth.id, hidden.id])
         #expect(fixture.paths.isEmpty)
         var updated: [UUID] = []
-        let result = await store.applyAutonomy(scope, includeHidden: false) { id, _ in updated.append(id) }
+        let initial = AutonomyReceipt(scope, includeHidden: false)
+        var receipt = await store.updateAutonomy(initial, operation: .apply) { id, _ in updated.append(id) }
         #expect(updated == [first.id, next.id])
-        #expect(result.contains("2 of 3") && result.contains("Failed: Third"))
-        #expect(fixture.paths.count == 3)
+        #expect(receipt.rows.map(\.id) == [first.id, next.id, rejected.id, fourth.id])
+        #expect(receipt.rows[0].outcome == .changed && receipt.rows[1].outcome == .changed)
+        if case .failed = receipt.rows[2].outcome {} else { Issue.record("Expected a failed third write") }
+        #expect(receipt.rows[3].outcome == .unattempted)
+        receipt = await store.updateAutonomy(receipt, operation: .retry) { id, _ in updated.append(id) }
+        #expect(updated == [first.id, next.id, rejected.id] && writes.all.count == 4)
+        #expect(receipt.rows[3].outcome == .unattempted)
+        receipt = await store.updateAutonomy(receipt, operation: .resume) { id, _ in updated.append(id) }
+        #expect(updated == [first.id, next.id, rejected.id, fourth.id] && writes.all.count == 5)
+        #expect(receipt.rows.allSatisfy { $0.outcome == .changed })
+        levels.append((next.id.uuidString.lowercased(), "careful"))
+        receipt = await store.updateAutonomy(receipt, operation: .restore) { _, _ in }
+        #expect(receipt.rows[0].outcome == .restored && receipt.rows[2].outcome == .restored)
+        #expect(writes.all.count == 8 && levels.all.last?.1 == "inherit")
+        if case .restoreFailed = receipt.rows[1].outcome {} else { Issue.record("A subsequent manual change must survive Undo") }
+        #expect(receipt.rows[3].outcome == .restored)
     }
 
     @Test func stagedMainRoleKeepsPermissionLocked() async throws {

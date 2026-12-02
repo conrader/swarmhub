@@ -438,6 +438,7 @@ extension HerdrClient {
         /// How much the bot asks before acting: `careful`, `balanced` or `full`. nil follows Auto mode,
         /// and is what a workspace without this setting sends.
         var autonomy: String? = nil
+        var guardedAutonomy: Bool? = nil
 
         /// The level in force, as the workspace works it out.
         var effectiveAutonomy: String { autonomy ?? (autoMode ? "balanced" : "careful") }
@@ -476,6 +477,12 @@ extension HerdrClient {
 
     func setAutonomy(_ level: String, for bot: UUID) async throws -> BotAgentSettings {
         try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", ["autonomy": level])
+    }
+
+    func changeAutonomy(from expected: String?, to level: String?, for bot: UUID) async throws -> BotAgentSettings {
+        let change: Any = level.map { ["set": $0] as Any } ?? "inherit"
+        return try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())",
+                              ["expected_autonomy": expected as Any? ?? NSNull(), "change_autonomy": change])
     }
 
     func setProjectAutoMode(_ enabled: Bool, for bot: UUID, existingAgents: [String]) async throws -> BotAgentSettings {

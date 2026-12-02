@@ -1,6 +1,23 @@
 import Foundation
 
-private extension DraftCard {
+extension DraftCard {
+    static let editedPrefix = "Send this edited draft:\n"
+
+    var copyText: String {
+        ([channel.map { "Channel: \($0)" }, to.map { "To: \($0)" }, subject.map { "Subject: \($0)" }]
+            .compactMap { $0 } + [body]).joined(separator: "\n")
+    }
+
+    @MainActor static func receipt(for source: ChatMessage, index: Int, in conversation: (any Conversation)?) -> DraftCard? {
+        let key = "draftSent.\(index)"
+        guard source.metadata[key] == "edited" else { return nil }
+        // Older transcripts only carry the approved fields on the linked outgoing row.
+        let json = source.metadata["draftFields.\(index)"] ?? conversation?.messages.first {
+            $0.role == .user && $0.replyToID == source.id && $0.metadata[ChoiceReply.cardKey] == key && $0.content.hasPrefix(editedPrefix)
+        }.map { String($0.content.dropFirst(editedPrefix.count)) }
+        return json.flatMap { try? JSONDecoder().decode(Self.self, from: Data($0.utf8)) }
+    }
+
     var approvedFields: String? {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -126,7 +143,8 @@ extension AppStore {
             key = "draftSent.\(index)"
             if let editedDraft, editedDraft != original {
                 guard let fields = editedDraft.approvedFields else { return false }
-                text = "Send this edited draft:\n" + fields
+                source.metadata["draftFields.\(index)"] = fields
+                text = DraftCard.editedPrefix + fields
                 value = "edited"
             } else {
                 text = "Send it"
@@ -144,7 +162,9 @@ extension AppStore {
             }
         default: return false
         }
-        return sendCardReply(text, bot: bot, in: conversation, source: source, key: key, value: value, question: question)
+        let accepted = sendCardReply(text, bot: bot, in: conversation, source: source, key: key, value: value, question: question)
+        if !accepted && value == "edited" { source.metadata["draftFields.\(index)"] = nil }
+        return accepted
     }
 
     @discardableResult func answerInferredChoice(target: ConversationActionTarget, source: ChatMessage, shownContent: String, answer: ChatChoiceAnswer) -> Bool {

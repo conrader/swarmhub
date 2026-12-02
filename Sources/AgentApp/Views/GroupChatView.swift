@@ -21,12 +21,12 @@ struct GroupChatView: View {
     }
 
     var body: some View {
-        let queue = ChatQueuePresentation(group.messages)
+        let queue = group.transcriptCache.projection(group.messages, revision: group.historyRevision)
         let members = store.members(of: group), shown = queue.transcript
-        let _ = viewport.show(group.id, order: shown.map(\.id), model: store.chatScroll)
+        let _ = viewport.show(group.id, order: queue.order, model: store.chatScroll)
         let commands = members.map { store.approvals(for: $0, in: group, inboxes: approvalInboxes) }
         let appStore = store, groupName = group.name
-        let _ = selection.show(rows: shown, conversation: group.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: groupName) }
+        let _ = selection.show(rows: shown, order: queue.order, conversation: group.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: groupName) }
         VStack(spacing: 0) {
             HStack(spacing: 11) {
                 ShowSidebarItem()
@@ -97,9 +97,10 @@ struct GroupChatView: View {
                     if let guidance = store.helperSteeringDrafts[group.id] {
                         HelperSteeringComposer(draft: guidance, chatID: group.id, jump: jumpToLatest).id(ObjectIdentifier(guidance))
                     } else {
+                        mentionFeedback.font(.callout).padding(.horizontal)
                         AttachmentComposer(intake: intake) { attachments in
                          ComposerView(text: $draft, attachments: attachments, jump: jumpToLatest, isStreaming: store.isStreaming(in: group), canSteer: store.canSteer(in: group), hint: store.steerHint,
-                                     send: send, stop: { store.stop(group) }, attach: { intake.attach($0, store: store) },
+                                     send: { send() }, stop: { store.stop(group) }, attach: { intake.attach($0, store: store) },
                                      pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                                      reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
                                      mentionNames: GroupRouting.mentionable(store.routingMembers(of: group)).map(\.name), wantsFocus: store.composerFocus == group.id, tookFocus: { store.composerFocus = nil }, recipient: group.name,
@@ -127,23 +128,47 @@ struct GroupChatView: View {
     private func authorName(_ message: ChatMessage) -> String {
         message.role == .user ? "you" : message.authorID.flatMap { id in store.bots.first { $0.id == id }?.name } ?? "bot"
     }
-    private func send() {
+    private var mentionAudience: GroupRouting.MentionAudience {
+        guard store.isIdle(group), store.draftReplyIDs[group.id] == nil else { return .none }
+        return GroupRouting.audience(for: draft, members: store.routingMembers(of: group))
+    }
+
+    @ViewBuilder private var mentionFeedback: some View {
+        switch mentionAudience {
+        case .none: EmptyView()
+        case .ambiguous: Text("Choose a member from the @ list to include their #id.")
+        case .resolved(let names): Text("Sending to " + names.joined(separator: ", "))
+        case .unresolved(let ids):
+            let presented = draft
+            Text(GroupRouting.unresolvedWarning)
+            Button("Send to everyone") {
+                guard draft == presented else { return }
+                send(confirmed: ids)
+            }.disabled(ids.isEmpty || verifyingAttachmentSupport || intake.isReading)
+        }
+    }
+
+    private func send(confirmed: [UUID]? = nil) {
         let value = draft, items = intake.items
         guard !verifyingAttachmentSupport, !intake.isReading,
               !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else { return }
-        if items.isEmpty || !store.isIdle(group) { submit(value, items: items); return }
+        if let confirmed {
+            guard mentionAudience == .unresolved(confirmed) else { return }
+        } else if case .unresolved = mentionAudience { return }
+        if items.isEmpty || !store.isIdle(group) { submit(value, items: items, confirmed: confirmed); return }
         verifyingAttachmentSupport = true
         Task {
             defer { verifyingAttachmentSupport = false }
             guard await store.confirmHerdrAttachments(store.groupRecipients(of: value, in: group)), store.selectedGroup?.id == group.id,
                   value == draft, items == intake.items else { return }
-            submit(value, items: items)
+            if let confirmed, mentionAudience != .unresolved(confirmed) { return }
+            submit(value, items: items, confirmed: confirmed)
         }
     }
 
-    private func submit(_ value: String, items: [ChatAttachment]) {
+    private func submit(_ value: String, items: [ChatAttachment], confirmed: [UUID]?) {
         store.chatScroll.toBottom(group.id)
-        if store.send(text: value, attachments: items, to: group) { draft = ""; intake.items = [] }
+        if store.send(text: value, attachments: items, to: group, recipientIDs: confirmed) { draft = ""; intake.items = [] }
     }
 }
 
