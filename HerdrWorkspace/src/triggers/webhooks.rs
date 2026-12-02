@@ -50,12 +50,19 @@ pub(crate) fn verify_signature(secret: &str, headers: &HeaderMap, body: &[u8], n
     }
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    // A signed body that carries a send time must be fresh, whichever header carries its
+    // signature, so a captured delivery cannot be replayed under another scheme.
+    if let Some(sent) = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|payload| payload.get("webhookTimestamp").cloned())
+        && !sent
+            .as_i64()
+            .is_some_and(|sent| (now_ms - sent).abs() <= LINEAR_MAX_AGE_MS)
+    {
+        return false;
+    }
     if let Some(raw) = header("linear-signature") {
-        let fresh = serde_json::from_slice::<Value>(body)
-            .ok()
-            .and_then(|payload| payload.get("webhookTimestamp").and_then(Value::as_i64))
-            .is_some_and(|sent| (now_ms - sent).abs() <= LINEAR_MAX_AGE_MS);
-        return fresh && decode_hex(raw).is_some_and(|sig| hmac::verify(&key, body, &sig).is_ok());
+        return decode_hex(raw).is_some_and(|sig| hmac::verify(&key, body, &sig).is_ok());
     }
     if let Some(raw) = header("x-pagerduty-signature") {
         return raw
@@ -249,12 +256,8 @@ pub(crate) fn parse_event(headers: &HeaderMap, payload: &Value) -> (String, &'st
             .or_else(|| text_at(payload, "/data/body"))
             .map(|t| plain(t, 160))
             .unwrap_or_default();
-        let dedupe = header("linear-delivery")
-            .map(|id| format!("linear:{id}"))
-            .unwrap_or_else(|| {
-                let at = payload.get("webhookTimestamp").map(Value::to_string).unwrap_or_default();
-                format!("linear:{kind}:{action}:{entity}:{at}")
-            });
+        // Delivery headers are not signed; key on the signed body only.
+        let dedupe = format!("linear:{}", &secret_digest(&payload.to_string())[..24]);
         // Linear priority 1 is Urgent.
         let severity = if payload.pointer("/data/priority").and_then(Value::as_i64) == Some(1) {
             "urgent"
@@ -298,16 +301,14 @@ pub(crate) fn parse_event(headers: &HeaderMap, payload: &Value) -> (String, &'st
         return (dedupe, "normal", format!("Teams message from {from}: {text}"));
     }
     let gh_event = header("x-github-event");
-    let gh_delivery = headers.get("x-github-delivery").and_then(|v| v.to_str().ok());
     if let Some(event) = gh_event {
         let repo = payload
             .pointer("/repository/full_name")
             .and_then(Value::as_str)
             .unwrap_or("repo");
         let action = payload["action"].as_str().unwrap_or("");
-        let dedupe = gh_delivery
-            .map(|id| format!("gh:{event}:{id}"))
-            .unwrap_or_else(|| format!("gh:{event}:{repo}:{action}"));
+        // X-GitHub-Delivery is not signed; key on the signed body only.
+        let dedupe = format!("gh:{action}:{}", &secret_digest(&payload.to_string())[..24]);
         let summary = format!("GitHub webhook `{event}` ({action}) on {repo}");
         return (dedupe, "normal", summary);
     }
@@ -337,9 +338,8 @@ pub(crate) fn parse_event(headers: &HeaderMap, payload: &Value) -> (String, &'st
         };
         let (dedupe, summary) = match (resource, action) {
             (Some(resource), Some(action)) => (
-                header("request-id")
-                    .map(|id| format!("sentry:{id}"))
-                    .unwrap_or_else(|| format!("sentry:{resource}:{action}:{issue_id}")),
+                // Request-ID and the resource header are not signed; key on the signed body.
+                format!("sentry:{action}:{issue_id}:{}", &secret_digest(&payload.to_string())[..16]),
                 format!("Sentry {resource} {action} ({level}): {title}"),
             ),
             _ => (format!("sentry:{issue_id}"), format!("Sentry {level}: {title}")),
@@ -444,7 +444,19 @@ mod tests {
 
         let payload: Value = serde_json::from_str(&body).unwrap();
         let (dedupe, severity, summary) = parse_event(&headers, &payload);
-        assert_eq!(dedupe, "linear:0b6b3c3e-0000-4000-8000-000000000001");
+        assert!(dedupe.starts_with("linear:"));
+        // A different, unsigned delivery header does not make a replay look new.
+        let mut replay = headers.clone();
+        replay.insert("linear-delivery", "ffffffff-0000-4000-8000-000000000009".parse().unwrap());
+        assert_eq!(parse_event(&replay, &payload).0, dedupe);
+        // Re-signing the stale body under another scheme does not skip the freshness rule.
+        let mut downgrade = HeaderMap::new();
+        downgrade.insert(
+            "x-hub-signature-256",
+            format!("sha256={}", hex_sig(secret.as_bytes(), body.as_bytes())).parse().unwrap(),
+        );
+        assert!(verify_signature(secret, &downgrade, body.as_bytes(), now));
+        assert!(!verify_signature(secret, &downgrade, body.as_bytes(), now + 61_000));
         assert_eq!(severity, "urgent");
         assert_eq!(summary, "Linear Issue create: PAY-42 Refunds fail");
 
@@ -509,7 +521,10 @@ mod tests {
         assert!(verify_signature(secret, &headers, body, 0));
         let payload: Value = serde_json::from_slice(body).unwrap();
         let (dedupe, severity, summary) = parse_event(&headers, &payload);
-        assert_eq!(dedupe, "sentry:req-1");
+        assert!(dedupe.starts_with("sentry:resolved:123:"));
+        let mut replay = headers.clone();
+        replay.insert("request-id", "req-2".parse().unwrap());
+        assert_eq!(parse_event(&replay, &payload).0, dedupe);
         assert_eq!(severity, "normal");
         assert_eq!(summary, "Sentry issue resolved (error): TypeError");
     }
