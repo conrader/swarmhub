@@ -1006,6 +1006,36 @@ async function verifyBrowserBox() {
   const asked = await evaluate('window.boxRequests.filter((r) => r.method === "POST")');
   assert.deepEqual(asked, [{path:"/api/browser-boxes/ana", method:"POST", body:JSON.stringify({control:false})}]);
   await evaluate('document.getElementById("desktop-close").click()');
+
+  // A box status that cannot be read leaves the agent's own desktop, which still opens.
+  await evaluate(`(() => {
+    const real = window.fetch.bind(window);
+    window.boxRequests = [];
+    window.fetch = (input, init) => {
+      const box = typeof input === "string" && input.startsWith("/api/browser-boxes/");
+      const desktop = typeof input === "string" && input.startsWith("/api/desktops/");
+      if (!box && !desktop) return real(input, init);
+      window.boxRequests.push({path:input, method:init?.method || "GET", body:init?.body ?? null});
+      if (box) return Promise.resolve(Response.json({error:"The box status fixture failed."},{status:500}));
+      if (!init?.method) return Promise.resolve(Response.json({available:true}));
+      return Promise.resolve(Response.json({error:"The agent desktop fixture has no screen."},{status:409}));
+    };
+  })()`);
+  // The button looks again at most every 4 seconds.
+  await sleep(4200);
+  await evaluate('window.swarmDesktop.render()');
+  await check('window.boxRequests.some((r) => r.path.startsWith("/api/desktops/") && r.method === "GET")');
+  await check('!document.getElementById("desktop-open").hidden');
+  await evaluate('document.getElementById("desktop-open").click()');
+  await check('document.getElementById("desktop-status").textContent === "The agent desktop fixture has no screen."');
+  const opened = await evaluate('window.boxRequests.filter((r) => r.method === "POST").map((r) => r.path)');
+  assert.equal(opened.length, 1);
+  assert.match(opened[0], /^\/api\/desktops\//);
+
+  // The agent stops: its own desktop's dialog closes, as for any agent.
+  await check('document.getElementById("desktop-dialog").open');
+  await evaluate('active().state = "exited"; window.swarmDesktop.render()');
+  await check('!document.getElementById("desktop-dialog").open');
 }
 
 function noticeFixture(tab) {

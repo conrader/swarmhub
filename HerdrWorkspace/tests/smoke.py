@@ -4229,7 +4229,7 @@ def smoke(hc, bridge, chrome=None):
                     assert request("/api/browser-boxes/ana") == {"state":"off","runtime":None}
                     assert any(row.get("bot") == "ana" for row in request("/api/workspace")["agents"])
                     subprocess.run(["node", str(Path(__file__).with_name("browser.mjs")), chrome, base, token, temp],
-                                   check=True, timeout=60)
+                                   check=True, timeout=90)
                     return
                 if focus == "desktop-teaching":
                     assert chrome, "Desktop teaching verification requires Chrome."

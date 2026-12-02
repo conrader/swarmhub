@@ -29,8 +29,10 @@
     return app.authorized && app.online && agent && (agent.bot || live(agent)) ? `${app.core}:${idOf(agent)}` : "";
   }
 
+  // A bot's browser box outlives its agent; the agent's own desktop goes when the agent stops.
   function targetMatches(target) {
-    return target && app.token === target.token && desktopKey() === `${target.core}:${target.id}`;
+    return Boolean(target && app.token === target.token && desktopKey() === `${target.core}:${target.id}`
+      && (target.bot || live(active())));
   }
 
   async function render() {
@@ -50,8 +52,9 @@
     try {
       let bot = null;
       if (agent.bot) {
-        const box = await api(`/api/browser-boxes/${encodeURIComponent(agent.bot)}`);
-        if (box.state !== "off") bot = agent.bot;
+        // A box status that cannot be read leaves the agent's own desktop.
+        const box = await api(`/api/browser-boxes/${encodeURIComponent(agent.bot)}`).catch(() => null);
+        if (box && box.state !== "off") bot = agent.bot;
       }
       const available = Boolean(bot) || (live(agent) && (await api(`/api/desktops/${idOf(agent)}`)).available);
       if (key === desktopKey()) {
