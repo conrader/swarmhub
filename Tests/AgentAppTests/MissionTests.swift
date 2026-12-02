@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -64,4 +65,75 @@ private let missionJSON = """
     // The main bot is told to give every new bot one, and its own example does.
     let note = HerdrBotRequest.note(shapes: ["star"], colours: ["blue"])
     #expect(note.contains("Always add \"mission\"") && HerdrBotRequest.requests(in: note).first?.mission != nil)
+}
+
+@MainActor private func withMountedMission<V: View>(
+    width: CGFloat, @ViewBuilder view: (Bot) -> V,
+    check: @MainActor (NSView, AppStore, Bot, HerdrClient.ServerMission) async throws -> Void
+) async throws {
+    let app = NSApplication.shared
+    // Ask this test process to publish its accessibility tree for the offscreen window.
+    let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+    let original = app.accessibilityAttributeValue(enhanced)
+    app.accessibilitySetValue(true, forAttribute: enhanced)
+    defer { app.accessibilitySetValue(original ?? false, forAttribute: enhanced) }
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let mission = try decodedMission(HerdrClient.ServerMission.self, missionJSON)
+    let bot = Bot(id: try #require(UUID(uuidString: mission.bot)), name: "Fixture", backend: .herdr)
+    store.bots = [bot]
+    store.selectedBot = bot
+    store.applyServerMissions([mission], server: store.herdrServer(for: bot))
+
+    let size = CGSize(width: width, height: 600)
+    let host = NSHostingView(rootView: view(bot).environmentObject(store).defaultAppStorage(store.defaults)
+        .environment(\.colorScheme, .light).frame(width: size.width, height: size.height))
+    let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: true)
+    window.isReleasedWhenClosed = false
+    window.contentView = host
+    window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+    window.orderFrontRegardless()
+    defer { window.contentView = nil; window.close() }
+    try await check(host, store, bot, mission)
+}
+
+// SwiftUI’s virtual accessibility elements implement these selectors alongside native views.
+@MainActor private func missionElement(_ id: String, in element: AnyObject) -> AnyObject? {
+    if element.accessibilityIdentifier?() == id { return element }
+    for child in element.accessibilityChildren?() ?? [] {
+        if let match = missionElement(id, in: child as AnyObject) { return match }
+    }
+    return nil
+}
+
+@Suite(.serialized) @MainActor struct MissionPlacementTests {
+    @Test func activeMissionOpensFromChatHeaderWithoutComposerCard() async throws {
+        try await withMountedMission(width: 500) { ChatView(bot: $0) } check: { host, store, bot, mission in
+            let text = try await mountedText(host)
+            #expect(!text.contains(mission.objective) && !text.contains("cycle 12"))
+            #expect(missionElement("chat.mission.details", in: host) == nil)
+            let button = try #require(missionElement("chat.bot.mission", in: host))
+            let state: String? = button.accessibilityValue?()
+            #expect(state == "Active")
+            let frame = try #require(button.accessibilityFrame?())
+            let window = try #require(host.window)
+            let bounds = window.convertToScreen(host.convert(host.bounds, to: nil))
+            #expect(!frame.isEmpty && bounds.contains(frame) && frame.midY >= bounds.maxY - 54)
+            #expect(button.accessibilityPerformPress?() == true)
+            try await waitUntil(timeout: .seconds(5)) { store.missionEditor?.bot == bot.id }
+        }
+    }
+
+    @Test func activeMissionDetailsOpenFromNarrowInspector() async throws {
+        try await withMountedMission(width: ChromeMetrics.infoWidth.min) { InfoPanel(bot: $0) } check: { host, store, bot, mission in
+            let text = try await mountedText(host)
+            #expect(text.contains("Active") && text.contains(mission.objective))
+            #expect(text.contains("15 stars"))
+            let details = try #require(missionElement("chat.mission.details", in: host))
+            let frame = try #require(details.accessibilityFrame?())
+            let window = try #require(host.window)
+            #expect(!frame.isEmpty && window.convertToScreen(host.convert(host.bounds, to: nil)).contains(frame))
+            try clickMountedButton("Details", in: host)
+            try await waitUntil(timeout: .seconds(5)) { store.missionEditor?.bot == bot.id }
+        }
+    }
 }

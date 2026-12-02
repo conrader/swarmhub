@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The bot's mission above the message box: how it stands, and the way into its window.
+/// The bot’s mission summary in the Details overview.
 struct MissionStatusView: View {
     @EnvironmentObject private var store: AppStore
     let bot: Bot
@@ -9,29 +9,30 @@ struct MissionStatusView: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Mission · \(MissionCopy.status(mission, now: context.date))").font(.caption.weight(.semibold))
-                    Text(mission.objective).lineLimit(2).help(mission.objective)
+                    Text(mission.objective).font(.callout).lineLimit(3).help(mission.objective)
                     if let metrics = mission.metrics, !metrics.isEmpty {
                         Text(metrics.prefix(3).map(MissionCopy.metric).joined(separator: " · "))
-                            .font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
+                            .font(.caption).foregroundStyle(AppColor.secondaryText)
                     } else if !mission.detail.isEmpty {
-                        Text(mission.detail).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1).help(mission.detail)
+                        Text(mission.detail).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(2).help(mission.detail)
                     }
                 }.accessibilityElement(children: .combine)
-                Spacer(minLength: 8)
-                if mission.isPaused && mission.pause != "budget" {
-                    Button("Resume") {
-                        busy = true
-                        Task { _ = await store.changeMission(.resume, in: bot); busy = false }
-                    }.disabled(busy).accessibilityLabel("Resume mission")
-                }
-                Button("Details") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
-                    .accessibilityLabel("Mission details").accessibilityIdentifier("chat.mission.details")
-            }
+                HStack {
+                    if mission.isPaused && mission.pause != "budget" {
+                        Button("Resume") {
+                            busy = true
+                            Task { _ = await store.changeMission(.resume, in: bot); busy = false }
+                        }.disabled(busy).accessibilityLabel("Resume mission")
+                    }
+                    Button("Details") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
+                        .accessibilityLabel("Mission details").accessibilityIdentifier("chat.mission.details")
+                }.controlSize(.small)
+            }.inspectorCard()
         }
-        .controlSize(.small).padding(.horizontal, 32).padding(.top, 8).frame(maxWidth: 768)
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.mission")
     }
 }

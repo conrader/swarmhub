@@ -61,12 +61,7 @@ struct ChatView: View {
                 } else if bot.backend == .herdr, !bot.isReadOnlyArchive {
                     ChatModelButton(bot: bot).id(bot.id)
                 }
-                if store.offersMissions(bot), store.liveMission(for: bot) == nil {
-                    Button("Mission", systemImage: "flag") { store.missionEditor = MissionEditorRequest(bot: bot.id) }
-                        .buttonStyle(.bordered).controlSize(.small).fixedSize()
-                        .help("Give \(bot.name) a lasting direction to work on around the clock")
-                        .accessibilityLabel("Set a mission for \(bot.name)").accessibilityIdentifier("chat.bot.mission")
-                }
+                if store.offersMissions(bot) { missionButton }
                 if let session {
                     ChatTerminalPreviewButton(server: store.herdrServer(for: bot),
                                               target: LiveTerminal(agent: session, title: bot.name))
@@ -89,7 +84,7 @@ struct ChatView: View {
                         .disabled(store.sleepChanges.contains(bot.id))
                 }.font(.callout).padding(.horizontal).padding(.vertical, 6)
             }
-            let hasStatusPanel = bot.goal != nil || bot.sampleProfile != nil || store.liveMission(for: bot) != nil
+            let hasStatusPanel = bot.goal != nil || bot.sampleProfile != nil
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
@@ -155,6 +150,29 @@ struct ChatView: View {
             .onChange(of: draft) { _, value in store.drafts.set(value, for: bot.id) }
             .onChange(of: store.pendingComposerAttachment) { _, _ in takePendingAttachment() }
     }
+    private var missionButton: some View {
+        let mission = store.liveMission(for: bot)
+        let help = mission.map { "Mission · \(MissionCopy.status($0, now: .now)) — \($0.objective)" }
+            ?? "Give \(bot.name) a lasting direction to work on around the clock"
+        return Button {
+            store.missionEditor = MissionEditorRequest(bot: bot.id)
+        } label: {
+            if let mission {
+                ViewThatFits(in: .horizontal) {
+                    Label("Mission", systemImage: "flag.fill").fixedSize()
+                    Image(systemName: "flag.fill")
+                }.foregroundStyle(mission.isPaused ? Color.secondary : Color.accentColor)
+            } else {
+                Label("Mission", systemImage: "flag").fixedSize()
+            }
+        }
+        .buttonStyle(.bordered).controlSize(.small)
+        .help(help)
+        .accessibilityLabel(mission == nil ? "Set a mission for \(bot.name)" : "Mission for \(bot.name)")
+        .accessibilityValue(mission.map { $0.isPaused ? "Paused" : "Active" } ?? "")
+        .accessibilityIdentifier("chat.bot.mission")
+    }
+
     /// The replies that open a run of the bot's own rows (the first after something the person, or the app, wrote):
     /// they carry the bot's face and name, so a long chat always shows who is talking.
     private func author(of message: ChatMessage, openers: Set<UUID>) -> Bot? {
@@ -216,9 +234,6 @@ struct ChatView: View {
                         }, openDetails: { helper in store.open(helper, of: bot) })
                     }
                 }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil || !helpers.isEmpty ? 8 : 0).frame(maxWidth: .infinity)
-                if let mission = store.liveMission(for: bot) {
-                    MissionStatusView(bot: bot, mission: mission)
-                }
                 if let goal = bot.goal, goal.showsStatus {
                     GoalStatusView(bot: bot, goal: goal)
                 }
