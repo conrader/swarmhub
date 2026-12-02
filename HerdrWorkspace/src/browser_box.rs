@@ -480,16 +480,24 @@ impl Boxes {
         }
     }
 
-    /// A connection through the door's gate to one of its services.
+    /// A connection through the door's gate to one of its services. A recorded box that no longer
+    /// answers (it exited, or was removed outside SwarmHub) is started again once, within this call.
     pub(crate) async fn connect(self: &Arc<Self>, data: &Path, bot: &str, service: Service) -> Result<TcpStream, String> {
         let (port, secrets) = self.ensure(data, bot).await?;
-        match knock(port, secrets.of(service)).await {
-            Ok(stream) => Ok(stream),
-            Err(why) => {
-                // The box went away under us: the next use starts it again.
-                self.running.lock().unwrap().remove(bot);
-                Err(why)
-            }
+        if let Ok(stream) = knock(port, secrets.of(service)).await {
+            return Ok(stream);
+        }
+        self.forget_box(bot, &secrets);
+        let (port, secrets) = self.ensure(data, bot).await?;
+        knock(port, secrets.of(service)).await.inspect_err(|_| self.forget_box(bot, &secrets))
+    }
+
+    /// Drops the bot's record when it is still the box with these secrets (a concurrent caller
+    /// may already have started a newer one, which stays).
+    fn forget_box(&self, bot: &str, secrets: &Secrets) {
+        let mut running = self.running.lock().unwrap();
+        if running.get(bot).is_some_and(|record| record.secrets.tool == secrets.tool) {
+            running.remove(bot);
         }
     }
 
@@ -911,6 +919,32 @@ mod lifecycle_tests {
         f.knocks.lock().unwrap().clear();
         let _stream = f.boxes.connect(&f.data(), "ana", Service::Control).await.unwrap();
         assert_eq!(*f.knocks.lock().unwrap(), vec![format!("SWARMHUB {}", s.control)]);
+    }
+
+    #[tokio::test]
+    async fn a_box_that_went_away_is_started_again_within_the_same_connect() {
+        let f = fake(true, "").await;
+        // A recorded box whose door no longer answers: nothing listens on its port.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = gone.local_addr().unwrap().port();
+        drop(gone);
+        f.boxes.record_for_test("ana", dead);
+        let _stream = f.boxes.connect(&f.data(), "ana", Service::Tool).await.unwrap();
+        assert_eq!(f.log().iter().filter(|l| l.starts_with("run --name swarmhub-browser-ana ")).count(), 1);
+        let (port, secrets) = f.boxes.running("ana").unwrap();
+        assert_ne!(port, dead);
+        assert_eq!(*f.knocks.lock().unwrap().last().unwrap(), format!("SWARMHUB {}", secrets.tool));
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_dead_box_leaves_a_newer_one() {
+        let f = fake(true, "").await;
+        f.boxes.record_for_test("ana", 1);
+        let other = f.boxes.running("ana").unwrap().1;
+        f.boxes.forget_box("ana", &Secrets::generate().unwrap());
+        assert!(f.boxes.running("ana").is_some(), "a different box's record stays");
+        f.boxes.forget_box("ana", &other);
+        assert!(f.boxes.running("ana").is_none());
     }
 
     #[tokio::test]
