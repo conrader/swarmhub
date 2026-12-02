@@ -3,7 +3,7 @@ use crate::{bots::{self, Ask, testing}, helpers::{self, Action}};
 use rusqlite::params;
 
 #[tokio::test]
-async fn final_status_command_survives_history_refresh_without_a_ninth_delivery() {
+async fn final_status_command_survives_history_refresh_without_an_extra_delivery() {
     let (root, history) = testing::journal(&["Main", "Builder", "Reviewer"]);
     let w = workspace(root.path(), history);
     let core = FakeCore::start(&w.core.0);
@@ -23,13 +23,14 @@ async fn final_status_command_survives_history_refresh_without_a_ninth_delivery(
         options: Default::default(),
         kind: kind.into(), to: "Reviewer".into(), text: "Another question?".into(),
     };
-    for id in [1, 3, 5, 7] {
+    const PAIR_LIMIT: i64 = 20;
+    for id in (1..PAIR_LIMIT).step_by(2) {
         command(&a, send("ask")).await.unwrap();
         drain(&w).await;
         command(&b, Ask::Reply { id, text: "Answer.".into() }).await.unwrap();
         drain(&w).await;
     }
-    assert_eq!(core.writes().len(), 8);
+    assert_eq!(core.writes().len(), PAIR_LIMIT as usize);
     for kind in ["ask", "tell"] {
         let refusal = command(&a, send(kind)).await.unwrap_err();
         assert!(refusal.contains("bot final-status 1"), "{refusal}");
@@ -42,16 +43,16 @@ async fn final_status_command_survives_history_refresh_without_a_ninth_delivery(
                     r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
     ).unwrap();
     let (work, messages, outbox, journal, statuses) = counts();
-    assert_eq!((work, messages, outbox, statuses), (1, 8, 8, 0));
+    assert_eq!((work, messages, outbox, statuses), (1, PAIR_LIMIT, PAIR_LIMIT, 0));
 
     let file = |id, text: &str| Ask::FinalStatus { id, text: text.into() };
     let saved = command(&a, file(1, "Build passed. Release awaits approval.")).await.unwrap();
-    for (key, id, text) in [(&a, 1, "Build passed. Release awaits approval."), (&b, 8, "Replacement")] {
+    for (key, id, text) in [(&a, 1, "Build passed. Release awaits approval."), (&b, PAIR_LIMIT, "Replacement")] {
         assert!(command(key, file(id, text)).await.unwrap().contains("already has a final status"));
     }
     drain(&w).await;
-    assert_eq!(counts(), (1, 8, 8, journal, 1));
-    assert_eq!(core.writes().len(), 8);
+    assert_eq!(counts(), (1, PAIR_LIMIT, PAIR_LIMIT, journal, 1));
+    assert_eq!(core.writes().len(), PAIR_LIMIT as usize);
 
     // Open the journal independently, then refresh the same route/cursor the Mac imports.
     let db = crate::history::connection(w.history.file()).unwrap();

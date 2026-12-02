@@ -6,7 +6,8 @@ import Testing
 @Test @MainActor func botDetailsFoldLongInstructionsInsideThePinnedHeader() async throws {
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let preview = "Collect the sources.\nCheck their dates.\nSummarize the findings."
-    let bot = Bot(name: "Research Bot", description: "Researches new topics.", persona: preview)
+    // Fill the identity header's three description lines before measuring the pinned viewport.
+    let bot = Bot(name: "Research Bot", description: "Researches new topics.\nChecks sources.\nWrites reports.", persona: preview)
     let size = NSSize(width: 330, height: 360)
     _ = NSApplication.shared
     let host = NSHostingView(rootView: InfoPanel(bot: bot).environmentObject(store).frame(width: size.width, height: size.height))

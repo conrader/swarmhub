@@ -17,15 +17,13 @@ struct AnonymousUsageStatsTests {
     private func makeStore() -> AppStore {
         let dir = FileManager.default.temporaryDirectory.appending(path: "usage-stats-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let suite = dir.appending(path: "prefs").path
-        let defaults = UserDefaults(suiteName: suite)!
         return AppStore(
             demoMode: false,
             storeURL: dir.appending(path: "store.json"),
             autoStart: false,
             backendFactory: { _ in MockBackend() },
             keyStore: MemoryKeyStore(),
-            defaults: defaults
+            defaults: isolatedDefaults()
         )
     }
 

@@ -52,7 +52,7 @@ fn expect_read_only_attachments(settings: &Value, files: &Path) {
         json!([format!("Edit(/{files}/**)")])
     );
     assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], json!([files]));
-    assert!(settings["permissions"].get("allow").is_none());
+    assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub__*"]));
 }
 
 #[test]
@@ -101,7 +101,9 @@ fn claude_manual_launch_uses_the_core_session_state_directory() {
 
     let (settings, args) = launch(&mut command);
     expect_read_only_attachments(&settings, &files);
-    assert_eq!(&args[2..], ["--permission-mode", "plan"]);
+    assert_eq!(args[0], "--mcp-config");
+    assert_eq!(args[2], "--settings");
+    assert_eq!(&args[4..], ["--permission-mode", "plan"]);
     assert!(settings["permissions"].get("defaultMode").is_none());
     assert!(settings["sandbox"].get("enabled").is_none());
     assert!(settings["hooks"].get("PermissionRequest").is_some());
@@ -115,7 +117,7 @@ fn claude_does_not_trust_a_redirected_attachment_directory() {
     std::os::unix::fs::symlink(root.path(), state.join("files")).unwrap();
 
     let (settings, _) = launch(&mut claude(root.path()));
-    assert!(settings.get("permissions").is_none());
+    assert_eq!(settings["permissions"], json!({"allow": ["mcp__swarmhub__*"]}));
     assert!(settings.get("sandbox").is_none());
 }
 
@@ -168,6 +170,7 @@ fn journal_with_launch(root: &Path, helper: bool) {
            '','[]',1,1,0,1,NULL,0,1,1,NULL);",
     )
     .unwrap();
+    db.execute_batch(include_str!("../src/migrate-bot-sleep.sql")).unwrap();
     db.execute("INSERT INTO journal(id,launch_key,agent) VALUES(1,?1,'jarvis-1a2b')", [KEY]).unwrap();
     if helper {
         db.execute("INSERT INTO helpers(launch) VALUES(1)", []).unwrap();
