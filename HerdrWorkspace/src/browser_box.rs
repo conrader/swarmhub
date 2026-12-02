@@ -1,19 +1,37 @@
 //! The per-bot browser box: a sealed container with a real browser, reached only through a door.
 //! This file holds the per-server setting and the shared secrets; `runtime` talks to the container CLI.
-#![allow(dead_code)] // Used by the bridge and the tool in the next tasks.
 
 pub(crate) mod runtime;
 
-use runtime::Kind;
+use crate::Workspace;
+use ring::rand::{SecureRandom, SystemRandom};
+use runtime::{Kind, Runtime};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, io::Write, path::Path};
+use std::{
+    collections::HashMap,
+    fs, io,
+    io::Write,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::Instant,
+};
 
 /// The image the box and door run, pinned by digest in release builds (see build.rs).
 pub(crate) const IMAGE: &str = env!("SWARMHUB_BROWSER_IMAGE");
 
 const SETTINGS_FILE: &str = "browser-box.json";
 
-/// The three secrets shared by the door and the box. Generation arrives with the bridge.
+/// The three secrets shared by the door and the box, made fresh for every start.
+#[derive(Clone)]
 pub(crate) struct Secrets {
     pub view: String,
     pub control: String,
@@ -49,6 +67,479 @@ pub(crate) fn enabled(data: &Path) -> bool {
     settings(data).enabled
 }
 
+// MARK: Lifecycle
+
+const OFF: &str = "The browser box is off on this server.";
+const NO_RUNTIME: &str = "The browser box needs Docker, OrbStack or Podman on this server.";
+const BUILD_FIRST: &str = "Build the image first: docker build -t local/swarmhub-browser:dev HerdrWorkspace/browser-box";
+const GATE_WAIT: Duration = Duration::from_secs(30);
+const KNOCK_WAIT: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(15 * 60);
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// Never prints the values.
+impl std::fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secrets(..)")
+    }
+}
+
+impl Secrets {
+    /// Three fresh secrets, 64 hex characters each.
+    pub(crate) fn generate() -> Result<Self, String> {
+        let random = SystemRandom::new();
+        let one = || -> Result<String, String> {
+            let mut bytes = [0u8; 32];
+            random.fill(&mut bytes).map_err(|_| "The browser box could not make its secrets.".to_string())?;
+            Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+        };
+        Ok(Secrets { view: one()?, control: one()?, tool: one()? })
+    }
+
+    fn of(&self, service: Service) -> &str {
+        match service {
+            Service::View => &self.view,
+            Service::Control => &self.control,
+            Service::Tool => &self.tool,
+        }
+    }
+}
+
+/// Which of the door's three listeners a connection is for; each has its own secret.
+#[allow(dead_code)] // Constructed by the tool and the viewer (Tasks 5-6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Service {
+    View,
+    Control,
+    Tool,
+}
+
+struct Running {
+    port: u16,
+    secrets: Secrets,
+    last_use: Instant,
+    viewers: usize,
+    tools: usize,
+}
+
+/// The running boxes of this server. The records sit behind a plain mutex that is never held
+/// across an await (guards update it from `Drop`); starts and stops of one bot are serialized
+/// by that bot's own async lock.
+pub(crate) struct Boxes {
+    running: Mutex<HashMap<String, Running>>,
+    starts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    runtime: tokio::sync::Mutex<Option<Runtime>>,
+    pulled: AtomicBool,
+    /// Where to look for the container CLI; `None` reads the agents' PATH.
+    folders: Option<Vec<PathBuf>>,
+    image: String,
+}
+
+impl Default for Boxes {
+    fn default() -> Self {
+        Boxes {
+            running: Mutex::default(),
+            starts: Mutex::default(),
+            runtime: tokio::sync::Mutex::default(),
+            pulled: AtomicBool::new(false),
+            folders: None,
+            image: IMAGE.to_string(),
+        }
+    }
+}
+
+fn could_not_start(why: String) -> String {
+    format!("The browser box could not start: {why}")
+}
+
+/// The folders the bridge starts agent programs from: the person's PATH found by `service run`, else ours.
+fn program_folders() -> Vec<PathBuf> {
+    std::env::var_os(crate::service::AGENT_PATH_ENV)
+        .filter(|path| !path.is_empty())
+        .or_else(|| std::env::var_os("PATH"))
+        .map(|path| std::env::split_paths(&path).filter(|f| f.is_absolute()).collect())
+        .unwrap_or_default()
+}
+
+/// `127.0.0.1:49153` (one line per binding) -> 49153.
+fn parse_port(output: &str) -> Option<u16> {
+    output.lines().find_map(|line| line.trim().rsplit_once(':')?.1.parse().ok())
+}
+
+/// Container names in `list_ours` output that are ours: one per line, or Apple's JSON listing.
+fn our_names(output: &str) -> Vec<String> {
+    fn walk(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) if s.starts_with("swarmhub-browser-") && !found.contains(s) => found.push(s.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, found)),
+            serde_json::Value::Object(map) => map.values().for_each(|v| walk(v, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(output) {
+        walk(&json, &mut found);
+        return found;
+    }
+    for line in output.lines().map(str::trim) {
+        if line.starts_with("swarmhub-browser-") && !found.iter().any(|f| f == line) {
+            found.push(line.to_string());
+        }
+    }
+    found
+}
+
+/// This computer's own interface addresses (not loopback), which the door must never connect to.
+pub(crate) fn host_addresses() -> Vec<String> {
+    let mut found = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `list` with a linked list we only read and then free once.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return found;
+    }
+    let mut at = list;
+    while !at.is_null() {
+        // SAFETY: `at` is a node of the list getifaddrs returned, alive until freeifaddrs.
+        let entry = unsafe { &*at };
+        let address = entry.ifa_addr;
+        let ip = if address.is_null() {
+            None
+        } else {
+            // SAFETY: a non-null ifa_addr points at a sockaddr whose family says its real type.
+            match i32::from(unsafe { (*address).sa_family }) {
+                libc::AF_INET => {
+                    let v4 = unsafe { &*(address as *const libc::sockaddr_in) };
+                    Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr))))
+                }
+                libc::AF_INET6 => {
+                    let v6 = unsafe { &*(address as *const libc::sockaddr_in6) };
+                    Some(IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.s6_addr)))
+                }
+                _ => None,
+            }
+        };
+        if let Some(ip) = ip
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+        {
+            let text = ip.to_string();
+            if !found.contains(&text) {
+                found.push(text);
+            }
+        }
+        at = entry.ifa_next;
+    }
+    // SAFETY: `list` came from getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(list) };
+    found
+}
+
+/// Opens the door's port and passes its gate: `SWARMHUB <secret>\n`, answered `OK\n`.
+async fn knock(port: u16, secret: &str) -> Result<TcpStream, String> {
+    let attempt = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        stream.write_all(format!("SWARMHUB {secret}\n").as_bytes()).await?;
+        let mut reply = [0u8; 3];
+        stream.read_exact(&mut reply).await?;
+        if &reply == b"OK\n" { Ok(stream) } else { Err(io::Error::other("unexpected reply")) }
+    };
+    match tokio::time::timeout(KNOCK_WAIT, attempt).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(_)) | Err(_) => Err("The browser box did not answer.".into()),
+    }
+}
+
+impl Boxes {
+    #[cfg(test)]
+    fn with_folders(folders: Vec<PathBuf>) -> Self {
+        Boxes { folders: Some(folders), ..Boxes::default() }
+    }
+
+    fn start_lock(&self, bot: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.starts.lock().unwrap().entry(bot.to_string()).or_default().clone()
+    }
+
+    fn running(&self, bot: &str) -> Option<(u16, Secrets)> {
+        let mut running = self.running.lock().unwrap();
+        let record = running.get_mut(bot)?;
+        record.last_use = Instant::now();
+        Some((record.port, record.secrets.clone()))
+    }
+
+    async fn runtime(&self) -> Option<Runtime> {
+        let mut cached = self.runtime.lock().await;
+        if cached.is_none() {
+            let folders = self.folders.clone().unwrap_or_else(program_folders);
+            *cached = runtime::find(&folders).await;
+        }
+        cached.clone()
+    }
+
+    /// The runtime to clear boxes away with, or None on a server that never had one.
+    async fn runtime_for_cleanup(&self, data: &Path) -> Option<Runtime> {
+        let set = settings(data);
+        if !set.enabled && set.runtime.is_none() {
+            return None;
+        }
+        self.runtime().await
+    }
+
+    /// The box's door port and secrets, starting the box first when it is not running.
+    pub(crate) async fn ensure(&self, data: &Path, bot: &str) -> Result<(u16, Secrets), String> {
+        runtime::valid_bot(bot)?;
+        if let Some(found) = self.running(bot) {
+            return Ok(found);
+        }
+        let lock = self.start_lock(bot);
+        let _starting = lock.lock().await;
+        if let Some(found) = self.running(bot) {
+            return Ok(found);
+        }
+        let mut set = settings(data);
+        if !set.enabled {
+            return Err(OFF.into());
+        }
+        let runtime = self.runtime().await.ok_or(NO_RUNTIME)?;
+        if set.runtime != Some(runtime.kind) {
+            set.runtime = Some(runtime.kind);
+            if let Err(error) = save(data, &set) {
+                eprintln!("SwarmHub could not record the browser box runtime: {error}");
+            }
+        }
+        runtime.can_isolate().await?;
+        self.image_ready(&runtime).await?;
+        let started = self.start(&runtime, bot).await;
+        match started {
+            Ok((port, secrets)) => {
+                self.running.lock().unwrap().insert(
+                    bot.to_string(),
+                    Running { port, secrets: secrets.clone(), last_use: Instant::now(), viewers: 0, tools: 0 },
+                );
+                Ok((port, secrets))
+            }
+            Err(why) => {
+                // Door and box go together: a half start leaves neither.
+                if let Ok(steps) = runtime.remove(bot, false) {
+                    let _ = runtime.exec(steps[0].clone()).await;
+                }
+                Err(why)
+            }
+        }
+    }
+
+    async fn image_ready(&self, runtime: &Runtime) -> Result<(), String> {
+        if self.image.starts_with("local/") {
+            let inspect = vec!["image".into(), "inspect".into(), self.image.clone().into()];
+            return runtime.exec(inspect).await.map(|_| ()).map_err(|_| BUILD_FIRST.to_string());
+        }
+        if !self.pulled.load(Ordering::Acquire) {
+            runtime.exec(runtime.pull(&self.image)).await.map_err(could_not_start)?;
+            self.pulled.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// network -> volume -> door (secrets in its environment) -> door joins the network -> box -> port -> gate.
+    async fn start(&self, runtime: &Runtime, bot: &str) -> Result<(u16, Secrets), String> {
+        let tolerate_existing = |result: Result<String, String>| match result {
+            Err(why) if !why.to_ascii_lowercase().contains("already exists") => Err(could_not_start(why)),
+            _ => Ok(()),
+        };
+        tolerate_existing(runtime.exec(runtime.network_create(bot)?).await)?;
+        tolerate_existing(runtime.exec(runtime.volume_create(bot)?).await)?;
+        // A leftover door or box of the same name would make `run` fail.
+        let _ = runtime.exec(runtime.remove(bot, false)?[0].clone()).await;
+        let secrets = Secrets::generate()?;
+        let door = runtime.run_door(bot, &self.image, &host_addresses())?;
+        runtime.exec_with_env(door, Runtime::door_env(&secrets)).await.map_err(could_not_start)?;
+        runtime.exec(runtime.connect_door(bot)?).await.map_err(could_not_start)?;
+        runtime.exec(runtime.run_box(bot, &self.image)?).await.map_err(could_not_start)?;
+        let answer = runtime.exec(runtime.port_of_door(bot)?).await.map_err(could_not_start)?;
+        let port = parse_port(&answer).ok_or_else(|| could_not_start(format!("the door has no port ({})", answer.trim())))?;
+        let deadline = Instant::now() + GATE_WAIT;
+        loop {
+            if knock(port, &secrets.tool).await.is_ok() {
+                return Ok((port, secrets));
+            }
+            if Instant::now() >= deadline {
+                return Err(could_not_start("the door did not answer within 30 seconds.".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// A connection through the door's gate to one of its services.
+    pub(crate) async fn connect(&self, data: &Path, bot: &str, service: Service) -> Result<TcpStream, String> {
+        let (port, secrets) = self.ensure(data, bot).await?;
+        match knock(port, secrets.of(service)).await {
+            Ok(stream) => Ok(stream),
+            Err(why) => {
+                // The box went away under us: the next use starts it again.
+                self.running.lock().unwrap().remove(bot);
+                Err(why)
+            }
+        }
+    }
+
+    /// Marks a use of the box, which keeps it from being stopped as idle.
+    #[allow(dead_code)] // Tasks 5-6.
+    pub(crate) fn touch(&self, bot: &str) {
+        if let Some(record) = self.running.lock().unwrap().get_mut(bot) {
+            record.last_use = Instant::now();
+        }
+    }
+
+    fn count(&self, bot: &str, viewer: bool, up: bool) {
+        if let Some(record) = self.running.lock().unwrap().get_mut(bot) {
+            let counter = if viewer { &mut record.viewers } else { &mut record.tools };
+            *counter = if up { *counter + 1 } else { counter.saturating_sub(1) };
+            record.last_use = Instant::now();
+        }
+    }
+
+    /// Held while someone watches the box: a watched box is never stopped as idle.
+    #[allow(dead_code)] // Tasks 5-6.
+    pub(crate) fn viewer(self: &Arc<Self>, bot: &str) -> ViewerHeld {
+        self.count(bot, true, true);
+        ViewerHeld(Held { boxes: self.clone(), bot: bot.to_string(), viewer: true })
+    }
+
+    /// Held while the agent's tool has a connection open (counted only; calls keep a box alive via `touch`).
+    #[allow(dead_code)] // Tasks 5-6.
+    pub(crate) fn tool(self: &Arc<Self>, bot: &str) -> ToolHeld {
+        self.count(bot, false, true);
+        ToolHeld(Held { boxes: self.clone(), bot: bot.to_string(), viewer: false })
+    }
+
+    /// Stops the bot's door and box; with `remove_volume` also removes its network and profile volume.
+    pub(crate) async fn stop(&self, data: &Path, bot: &str, remove_volume: bool) {
+        if runtime::valid_bot(bot).is_err() {
+            return;
+        }
+        let lock = self.start_lock(bot);
+        let _stopping = lock.lock().await;
+        self.running.lock().unwrap().remove(bot);
+        let Some(runtime) = self.runtime_for_cleanup(data).await else { return };
+        let steps = if remove_volume {
+            runtime.remove(bot, true)
+        } else {
+            runtime.stop(bot).map(|step| vec![step])
+        };
+        for step in steps.unwrap_or_default() {
+            if let Err(why) = runtime.exec(step).await
+                && remove_volume
+                && !why.to_ascii_lowercase().contains("no such")
+            {
+                eprintln!("SwarmHub browser box cleanup for {bot}: {why}");
+            }
+        }
+    }
+
+    /// At start: any box still running belongs to an earlier process whose secrets are gone.
+    pub(crate) async fn adopt_or_stop(&self, data: &Path) {
+        let Some(runtime) = self.runtime_for_cleanup(data).await else { return };
+        let Ok(listed) = runtime.exec(runtime.list_ours()).await else { return };
+        let names = our_names(&listed);
+        if names.is_empty() {
+            return;
+        }
+        let mut args: Vec<std::ffi::OsString> = vec!["rm".into(), "-f".into()];
+        args.extend(names.into_iter().map(Into::into));
+        if let Err(why) = runtime.exec(args).await {
+            eprintln!("SwarmHub could not stop leftover browser boxes: {why}");
+        }
+    }
+
+    /// Stops every box nobody watches that has not been used for 15 minutes.
+    pub(crate) async fn sweep(&self, data: &Path) {
+        let now = Instant::now();
+        let quiet: Vec<String> = self
+            .running
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, r)| r.viewers == 0 && now.duration_since(r.last_use) > IDLE)
+            .map(|(bot, _)| bot.clone())
+            .collect();
+        for bot in quiet {
+            self.stop(data, &bot, false).await;
+        }
+    }
+
+    pub(crate) fn state(&self, data: &Path, bot: &str) -> &'static str {
+        if self.running.lock().unwrap().contains_key(bot) {
+            return "running";
+        }
+        if !enabled(data) {
+            return "off";
+        }
+        let lock = self.start_lock(bot);
+        if lock.try_lock().is_err() { "starting" } else { "stopped" }
+    }
+
+    #[cfg(test)]
+    fn record_for_test(&self, bot: &str, port: u16) {
+        let secrets = Secrets::generate().unwrap();
+        self.running
+            .lock()
+            .unwrap()
+            .insert(bot.to_string(), Running { port, secrets, last_use: Instant::now(), viewers: 0, tools: 0 });
+    }
+}
+
+struct Held {
+    boxes: Arc<Boxes>,
+    bot: String,
+    viewer: bool,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.boxes.count(&self.bot, self.viewer, false);
+    }
+}
+
+#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
+pub(crate) struct ViewerHeld(Held);
+#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
+pub(crate) struct ToolHeld(Held);
+
+// MARK: For the bridge
+
+fn data(w: &Workspace) -> &Path {
+    w.history.file().parent().unwrap_or(Path::new("."))
+}
+
+#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
+pub(crate) async fn ensure(w: &Workspace, bot: &str) -> Result<(u16, Secrets), String> {
+    w.browser_boxes.ensure(data(w), bot).await
+}
+
+#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
+pub(crate) async fn connect(w: &Workspace, bot: &str, service: Service) -> Result<TcpStream, String> {
+    w.browser_boxes.connect(data(w), bot, service).await
+}
+
+pub(crate) async fn stop(w: &Workspace, bot: &str, remove_volume: bool) {
+    w.browser_boxes.stop(data(w), bot, remove_volume).await
+}
+
+#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
+pub(crate) fn state(w: &Workspace, bot: &str) -> &'static str {
+    w.browser_boxes.state(data(w), bot)
+}
+
+/// Stops boxes left by an earlier run, then stops idle boxes every minute.
+pub(crate) fn start_serving(w: Workspace) {
+    tokio::spawn(async move {
+        w.browser_boxes.adopt_or_stop(data(&w)).await;
+        loop {
+            tokio::time::sleep(SWEEP_EVERY).await;
+            w.browser_boxes.sweep(data(&w)).await;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +568,286 @@ mod tests {
     #[test]
     fn image_constant_is_set() {
         assert!(!IMAGE.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    struct Fake {
+        dir: tempfile::TempDir,
+        boxes: Arc<Boxes>,
+        knocks: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Fake {
+        fn data(&self) -> PathBuf {
+            self.dir.path().join("data")
+        }
+        fn log(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.path().join("log"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| !l.starts_with("info "))
+                .map(str::to_string)
+                .collect()
+        }
+        fn env_log(&self) -> String {
+            fs::read_to_string(self.dir.path().join("envlog")).unwrap_or_default()
+        }
+    }
+
+    /// A fake container CLI that logs its argv, plus a fake door that answers `OK` to any knock.
+    /// `before` runs first in the script, after logging, and may answer or fail a command.
+    async fn fake(enabled: bool, before: &str) -> Fake {
+        let dir = tempfile::tempdir().unwrap();
+        let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = door.local_addr().unwrap().port();
+        let knocks = Arc::new(Mutex::new(Vec::new()));
+        let seen = knocks.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = door.accept().await else { return };
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(socket);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.is_ok() {
+                        seen.lock().unwrap().push(line.trim_end().to_string());
+                        let _ = reader.get_mut().write_all(b"OK\n").await;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                });
+            }
+        });
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        let log = dir.path().join("log");
+        let envlog = dir.path().join("envlog");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\n{before}\ncase \"$1\" in\n  port) echo '127.0.0.1:{port}' ;;\n  run) case \"$*\" in *door*) echo \"$SWARMHUB_SECRET_VIEW $SWARMHUB_SECRET_CONTROL $SWARMHUB_SECRET_TOOL\" >> '{envlog}' ;; esac; echo id ;;\nesac\nexit 0\n",
+            log = log.display(),
+            envlog = envlog.display(),
+        );
+        let program = bin.join("docker");
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        if enabled {
+            save(&dir.path().join("data"), &Settings { enabled: true, ..Settings::default() }).unwrap();
+        }
+        let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+        Fake { dir, boxes, knocks }
+    }
+
+    fn position(log: &[String], start: &str) -> usize {
+        log.iter().position(|l| l.starts_with(start)).unwrap_or_else(|| panic!("no {start:?} in {log:#?}"))
+    }
+
+    #[tokio::test]
+    async fn off_server_starts_nothing() {
+        let f = fake(false, "").await;
+        let err = f.boxes.ensure(&f.data(), "ana").await.unwrap_err();
+        assert_eq!(err, "The browser box is off on this server.");
+        assert!(f.log().is_empty());
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "off");
+    }
+
+    #[tokio::test]
+    async fn no_runtime_is_a_plain_sentence() {
+        let f = fake(true, "").await;
+        let boxes = Boxes::with_folders(vec![f.dir.path().join("nothing-here")]);
+        let err = boxes.ensure(&f.data(), "ana").await.unwrap_err();
+        assert_eq!(err, "The browser box needs Docker, OrbStack or Podman on this server.");
+    }
+
+    #[tokio::test]
+    async fn first_use_creates_network_volume_box_door_in_order() {
+        let f = fake(true, "").await;
+        let (port, secrets) = f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        assert!(port > 0);
+        let log = f.log();
+        let order = [
+            position(&log, "image inspect local/"),
+            position(&log, "network create --internal"),
+            position(&log, "volume create swarmhub-browser-ana"),
+            position(&log, "rm -f swarmhub-browser-door-ana swarmhub-browser-ana"),
+            position(&log, "run --name swarmhub-browser-door-ana "),
+            position(&log, "network connect --alias door swarmhub-browser-ana swarmhub-browser-door-ana"),
+            position(&log, "run --name swarmhub-browser-ana "),
+            position(&log, "port swarmhub-browser-door-ana 7000/tcp"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{log:#?}");
+        assert!(f.knocks.lock().unwrap().contains(&format!("SWARMHUB {}", secrets.tool)));
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "running");
+        // The runtime it found is recorded, so removal later knows a box may exist.
+        assert_eq!(settings(&f.data()).runtime, Some(Kind::Docker));
+        // A second use starts nothing.
+        let again = f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        assert_eq!(again.0, port);
+        assert_eq!(f.log().len(), log.len());
+    }
+
+    #[tokio::test]
+    async fn the_door_gets_its_secrets_through_the_environment_only() {
+        let f = fake(true, "").await;
+        let (_, s) = f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        for secret in [&s.view, &s.control, &s.tool] {
+            assert_eq!(secret.len(), 64);
+            assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        assert_ne!(s.view, s.tool);
+        assert_eq!(f.env_log().trim(), format!("{} {} {}", s.view, s.control, s.tool));
+        let argv = f.log().join("\n");
+        for secret in [&s.view, &s.control, &s.tool] {
+            assert!(!argv.contains(secret.as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_network_and_volume_are_fine() {
+        let f = fake(
+            true,
+            "case \"$1 $2\" in 'network create'|'volume create') echo \"Error: network with name x already exists\" >&2; exit 1 ;; esac",
+        )
+        .await;
+        f.boxes.ensure(&f.data(), "ana").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_local_image_asks_for_a_build() {
+        let f = fake(true, "[ \"$1\" = image ] && exit 1").await;
+        let err = f.boxes.ensure(&f.data(), "ana").await.unwrap_err();
+        assert_eq!(err, "Build the image first: docker build -t local/swarmhub-browser:dev HerdrWorkspace/browser-box");
+        assert!(!f.log().iter().any(|l| l.starts_with("run ")));
+    }
+
+    #[tokio::test]
+    async fn a_published_image_is_pulled_once_per_process() {
+        let f = fake(true, "").await;
+        let boxes = Boxes { image: "ghcr.io/x/swarmhub-browser@sha256:abc".into(), ..Boxes::with_folders(vec![f.dir.path().join("bin")]) };
+        boxes.ensure(&f.data(), "ana").await.unwrap();
+        boxes.ensure(&f.data(), "bea").await.unwrap();
+        let pulls = f.log().iter().filter(|l| l.starts_with("pull ")).count();
+        assert_eq!(pulls, 1);
+        assert!(!f.log().iter().any(|l| l.starts_with("image ")));
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_share_one_run() {
+        let f = fake(true, "").await;
+        let data = f.data();
+        let (a, b) = tokio::join!(f.boxes.ensure(&data, "ana"), f.boxes.ensure(&data, "ana"));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1.tool, b.1.tool);
+        let runs = f.log().iter().filter(|l| l.starts_with("run --name swarmhub-browser-ana ")).count();
+        assert_eq!(runs, 1);
+    }
+
+    #[tokio::test]
+    async fn connect_sends_the_service_secret() {
+        let f = fake(true, "").await;
+        let (_, s) = f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        f.knocks.lock().unwrap().clear();
+        let _stream = f.boxes.connect(&f.data(), "ana", Service::Control).await.unwrap();
+        assert_eq!(*f.knocks.lock().unwrap(), vec![format!("SWARMHUB {}", s.control)]);
+    }
+
+    #[tokio::test]
+    async fn a_failing_cli_is_reported_not_hung() {
+        let f = fake(true, "[ \"$1\" = image ] && exit 0\necho 'Cannot connect to the Docker daemon' >&2\nexit 1").await;
+        let err = tokio::time::timeout(Duration::from_secs(2), f.boxes.ensure(&f.data(), "ana"))
+            .await
+            .expect("not hung")
+            .unwrap_err();
+        assert_eq!(err, "The browser box could not start: Cannot connect to the Docker daemon");
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
+    }
+
+    #[tokio::test]
+    async fn quiet_boxes_stop_and_watched_ones_do_not() {
+        let f = fake(true, "").await;
+        tokio::time::pause();
+        f.boxes.record_for_test("ana", 1);
+        f.boxes.record_for_test("bea", 2);
+        let watching = f.boxes.viewer("bea");
+        let _tool = f.boxes.tool("ana"); // An open tool connection does not keep a box alive.
+        tokio::time::advance(Duration::from_secs(16 * 60)).await;
+        tokio::time::resume();
+        f.boxes.sweep(&f.data()).await;
+        let log = f.log();
+        assert!(log.contains(&"stop swarmhub-browser-door-ana swarmhub-browser-ana".to_string()), "{log:#?}");
+        assert!(!log.iter().any(|l| l.contains("bea")), "{log:#?}");
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
+        assert_eq!(f.boxes.state(&f.data(), "bea"), "running");
+        drop(watching);
+    }
+
+    #[tokio::test]
+    async fn a_touched_box_stays() {
+        let f = fake(true, "").await;
+        tokio::time::pause();
+        f.boxes.record_for_test("ana", 1);
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        f.boxes.touch("ana");
+        tokio::time::advance(Duration::from_secs(10 * 60)).await;
+        tokio::time::resume();
+        f.boxes.sweep(&f.data()).await;
+        assert!(f.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_stops_leftover_boxes() {
+        let f = fake(true, "[ \"$1\" = ps ] && printf 'swarmhub-browser-ana\\nswarmhub-browser-door-ana\\nsomething-else\\n' && exit 0").await;
+        f.boxes.adopt_or_stop(&f.data()).await;
+        let log = f.log();
+        assert!(log.contains(&"rm -f swarmhub-browser-ana swarmhub-browser-door-ana".to_string()), "{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_had_a_box_calls_no_cli() {
+        let f = fake(false, "").await;
+        f.boxes.adopt_or_stop(&f.data()).await;
+        f.boxes.stop(&f.data(), "ana", true).await;
+        assert!(f.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_bot_removes_its_volume() {
+        let f = fake(true, "").await;
+        f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        f.boxes.stop(&f.data(), "ana", true).await;
+        let log = f.log();
+        position(&log, "rm -f swarmhub-browser-door-ana swarmhub-browser-ana");
+        position(&log, "network rm swarmhub-browser-ana");
+        position(&log, "volume rm swarmhub-browser-ana");
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
+        // The setting was turned off later, but a runtime was recorded: the volume still goes.
+        save(&f.data(), &Settings { enabled: false, runtime: Some(Kind::Docker), rootful_ok: false }).unwrap();
+        f.boxes.stop(&f.data(), "bea", true).await;
+        position(&f.log(), "volume rm swarmhub-browser-bea");
+    }
+
+    #[test]
+    fn host_addresses_are_plain_non_loopback_ips() {
+        let found = host_addresses();
+        let mut seen = std::collections::HashSet::new();
+        for address in &found {
+            let ip: std::net::IpAddr = address.parse().unwrap_or_else(|_| panic!("{address:?}"));
+            assert!(!ip.is_loopback() && !ip.is_unspecified(), "{address}");
+            assert!(seen.insert(address.clone()), "duplicate {address}");
+        }
     }
 }

@@ -118,6 +118,7 @@ struct Workspace {
     github_project: Option<github_project::Project>,
     vault: Option<vault::Vault>,
     slack: Option<slack_events::Signing>,
+    browser_boxes: std::sync::Arc<browser_box::Boxes>,
     port: u16,
     token: String,
 }
@@ -268,6 +269,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         approvals: approvals::Desk::default(),
         drafts: live_reply::Drafts::default(),
         vault,
+        browser_boxes: Default::default(),
         port,
         token,
     };
@@ -295,6 +297,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("SwarmHub agent access to GitHub is unavailable: {error}");
     }
     helpers::start_serving(workspace.clone());
+    browser_box::start_serving(workspace.clone());
     codejob_wake::start(workspace.history.clone());
     tokio::spawn(ci_push::deliver(workspace.history.clone()));
     tokio::spawn(alerts::deliver(workspace.history.clone()));
