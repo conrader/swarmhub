@@ -202,7 +202,7 @@ struct ChatView: View {
                         HerdrModelChangeCard(manager: bot)
                     }
                     if bot.backend == .herdr, !helpers.isEmpty {
-                        HerdrCodingAgentCard(helpers: helpers, tint: bot.colours, openTerminal: { helper in
+                        HerdrHelperAgentsCard(helpers: helpers, tint: bot.colours, openTerminal: { helper in
                             terminal = HerdrTerminalTarget(agent: helper.ref, title: "\(bot.name) · \(helper.name)")
                         }, openDetails: { helper in store.open(helper, of: bot) })
                     }
