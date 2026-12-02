@@ -29,7 +29,7 @@ enum SteerCopy {
         case "sent": return "Sending to the current answer…"
         case "queued": return "Accepted · delivery unconfirmed"
         case "uncertain": return "Delivery unconfirmed"
-        case "failed": return "Not delivered"
+        case "failed", "draftReturned": return "Not delivered"
         case "goalContext": return "Saved to goal context"
         case "next": return "Sends as the next message when the answer ends"
         case "sentNext": return "It did not get into that answer, so it was sent as your next message"

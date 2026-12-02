@@ -1,4 +1,6 @@
-import Foundation
+import AppKit
+import CryptoKit
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -157,9 +159,11 @@ import Testing
 
         #expect(!store.performCardAction(target: target, sourceID: card.id, index: 0, expected: expected, editedDraft: edited))
         card.isStreaming = false
-        let turn = store.beginTurn(in: group, bot: other, assistant: nil)
+        card.turnState = .incomplete
         #expect(!store.performCardAction(target: target, sourceID: card.id, index: 0, expected: expected, editedDraft: edited))
-        store.endTurn(turn.token)
+        card.turnState = .finished
+        #expect(!store.performCardAction(target: target, sourceID: card.id, index: 0, expected: expected,
+                                        editedDraft: edited, shownContent: card.content + "old context"))
         #expect(!store.performCardAction(target: .group(groupID: group.id, botID: other.id),
                                          sourceID: card.id, index: 0, expected: expected, editedDraft: edited))
         card.content = "```message\nChanged since review\n```"
@@ -183,24 +187,203 @@ import Testing
     }
 
     @Test func draftSendControlDeactivatesAndDimsAfterSending() {
-        let botID = UUID()
-        let target = ConversationActionTarget.bot(botID: botID)
-        let card = ChatMessage(role: .assistant, content: "```message\nVia: WhatsApp\nTo: Patryk\n\nHi!\n```")
-
-        let ready = DraftCardSendControl.resolve(message: card, target: target, index: 0, targetIsStreaming: false)
-        #expect(ready == DraftCardSendControl(canEdit: true, canSend: true, buttonTitle: "Send"))
-
-        let streaming = DraftCardSendControl.resolve(message: card, target: target, index: 0, targetIsStreaming: true)
-        #expect(streaming == DraftCardSendControl(canEdit: true, canSend: false, buttonTitle: "Send"))
-
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let card = ChatMessage(role: .assistant, content: "```draft\nHello\n```")
+        let bot = Bot(name: "Writer", messages: [card])
+        store.bots = [bot]
+        let target = ConversationActionTarget.bot(botID: bot.id)
+        func control(_ destination: ConversationActionTarget?, index: Int = 0) -> DraftCardSendControl {
+            .resolve(store: store, message: card, target: destination, index: index)
+        }
+        let ready = DraftCardSendControl(canEdit: true, canSend: true, buttonTitle: "Send", status: nil)
+        let disabled = DraftCardSendControl(canEdit: false, canSend: false, buttonTitle: "Send", status: nil)
+        #expect(control(target) == ready)
+        let turn = store.beginTurn(in: bot, bot: bot, assistant: nil)
+        #expect(store.isStreaming(in: bot))
+        #expect(control(target) == ready)
+        store.endTurn(turn.token)
+        #expect(control(nil) == disabled)
+        #expect(control(target, index: -1) == disabled)
+        #expect(control(.bot(botID: UUID())) == disabled)
+        #expect(control(.group(groupID: UUID(), botID: bot.id)) == disabled)
+        func approve() -> Bool {
+            store.performCardAction(target: target, sourceID: card.id, index: 0, expected: .draft(.init(body: "Hello")))
+        }
+        card.isStreaming = true
+        #expect(control(target) == disabled)
+        card.isStreaming = false
+        card.turnState = .incomplete
+        #expect(control(target) == disabled)
+        card.turnState = .finished
+        bot.archivedMembers = []
+        #expect(control(target) == disabled && !approve())
+        bot.archivedMembers = nil
+        store.storeRestoreOffer = .init(url: store.fileURL, digest: SHA256.hash(data: Data()), entries: [], modified: nil)
+        #expect(control(target) == disabled && !approve())
+        store.storeRestoreOffer = nil
         card.metadata["draftSent.0"] = "1"
-        let sent = DraftCardSendControl.resolve(message: card, target: target, index: 0, targetIsStreaming: false)
-        #expect(sent == DraftCardSendControl(canEdit: false, canSend: false, buttonTitle: "Sent"))
+        #expect(control(target) == DraftCardSendControl(canEdit: false, canSend: false, buttonTitle: "Sent", status: "Sent “Send it”"))
 
         #expect(NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: true, isPressed: false) == 1)
         #expect(NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: true, isPressed: true) < 1)
         #expect(NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: false, isPressed: false) < 0.2)
         #expect(NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: false, isPressed: true) ==
                 NeutralPrimaryButtonStyle.backgroundOpacity(isEnabled: false, isPressed: false))
+    }
+}
+
+extension DraftReviewCardTests {
+    @Test(arguments: [false, true])
+    func busyDraftsQueueInClickOrderWithExactFields(inGroup: Bool) async throws {
+        let writer = Bot(name: "Writer"), peer = Bot(name: "Reviewer")
+        let backend = GroupBackend(name: writer.name), other = GroupBackend(name: peer.name)
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { $0.id == writer.id ? backend : other },
+                             keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let longBody = String(repeating: "Approved wording. ", count: 500)
+        let card = ChatMessage(role: .assistant, content: "```email\nTo: Team\nSubject: Review\n\n\(longBody)End.\n```\n\n```message\nSecond\n```",
+                               authorID: writer.id)
+        let group = GroupChat(name: "Team", memberIDs: [writer.id, peer.id])
+        let chat: any Conversation = inGroup ? group : writer
+        let target: ConversationActionTarget = inGroup ? .group(groupID: group.id, botID: writer.id) : .bot(botID: writer.id)
+        store.bots = [writer, peer]
+        store.groups = [group]
+        let prior = ChatMessage(role: .user, content: "Earlier decision")
+        let answer = ChatMessage(role: .assistant, content: "Working", isStreaming: true, metadata: [TurnKey.forUser: prior.id.uuidString])
+        chat.messages = [prior, answer, card]
+        let turn = store.beginTurn(in: chat, bot: writer, assistant: answer)
+        turn.backend = backend
+        turn.steerAvailable = true
+        let blocks = ChatCardParser.parse(card.content)
+        let second = try #require(blocks.indices.last)
+        let edited = DraftCard(to: "Team", subject: "Revised", body: "Ask @Reviewer.\n\nKeep this wording.", channel: "Email")
+        func approve(_ index: Int, edits: DraftCard? = nil) -> Bool {
+            store.performCardAction(target: target, sourceID: card.id, index: index, expected: blocks[index], editedDraft: edits)
+        }
+        // Click out of document order while even a steer-capable turn is active.
+        #expect(approve(second, edits: edited))
+        #expect(approve(0))
+        #expect(!approve(second, edits: edited) && !approve(0))
+        let rows = store.turns.nextMessages.map(\.bubble)
+        try #require(rows.count == 2)
+        #expect(rows.allSatisfy { $0.replyToID == card.id })
+        #expect(rows.map { $0.metadata[ChoiceReply.cardKey] } == ["draftSent.\(second)", "draftSent.0"])
+        let prefix = "Send this edited draft:\n"
+        #expect(rows[0].content.hasPrefix(prefix))
+        let approvedEdit = try JSONDecoder().decode([String: String].self, from: Data(rows[0].content.dropFirst(prefix.count).utf8))
+        #expect(approvedEdit == ["to": "Team", "subject": "Revised", "body": edited.body, "channel": "Email"])
+        let quote = try #require(rows[1].metadata[ChoiceReply.quoteKey])
+        #expect(rows[1].content == "Send it")
+        let original = try JSONDecoder().decode([String: String].self, from: Data(quote.utf8))
+        #expect(original == ["to": "Team", "subject": "Review", "body": longBody + "End.", "channel": "Email"])
+        #expect(backend.sent.all.isEmpty && other.sent.all.isEmpty)
+        let saved = try StoreFile.decode(Data(contentsOf: store.fileURL))
+        let messages = inGroup ? saved.groups.first?.messages : saved.bots.first?.messages
+        #expect(messages?.first(where: { $0.id == card.id })?.metadata == card.metadata)
+        #expect(rows.allSatisfy { row in messages?.contains { $0.id == row.id } == true })
+        let queued = DraftCardSendControl.resolve(store: store, message: card, target: target, index: second)
+        #expect(queued == DraftCardSendControl(canEdit: false, canSend: false, buttonTitle: "Queued", status: "Queued edited draft"))
+        answer.isStreaming = false
+        answer.turnState = .finished
+        store.endTurn(turn.token)
+        store.sendQueuedNextMessage()
+        try await waitUntil { store.isIdle(chat) && !store.hasWaitingTurn(in: chat) }
+        let sent = backend.sent.all.map(\.text)
+        try #require(sent.count == 2)
+        #expect(sent[0].hasSuffix(rows[0].modelText) && sent[1].hasSuffix(rows[1].modelText))
+        #expect(other.sent.all.isEmpty)
+        #expect(DraftCardSendControl.resolve(store: store, message: card, target: target, index: second).status == "Sent edited draft")
+    }
+
+    @Test func mountedDraftQueuesCancelsAndDispatchesWhileBusy() async throws {
+        let backend = GroupBackend(name: "Writer")
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in backend },
+                             keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let card = ChatMessage(role: .assistant, content: "```draft\nFor review\n```")
+        let prior = ChatMessage(role: .user, content: "Previous")
+        let answer = ChatMessage(role: .assistant, content: "Working", isStreaming: true, metadata: [TurnKey.forUser: prior.id.uuidString])
+        let bot = Bot(name: "Writer", messages: [prior, answer, card])
+        store.bots = [bot]
+        let turn = store.beginTurn(in: bot, bot: bot, assistant: answer)
+        let target = ConversationActionTarget.bot(botID: bot.id)
+        _ = NSApplication.shared
+        let frame = NSRect(x: 0, y: 0, width: 540, height: 240)
+        let host = NSHostingView(rootView: MarkdownContent(message: card, actionTarget: target).environmentObject(store)
+            .frame(width: frame.width, height: frame.height).background(Color.white).environment(\.colorScheme, .light))
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        defer { window.contentView = nil; window.close() }
+
+        #expect(store.isStreaming(in: bot))
+        #expect(try await mountedText(host).contains("Edit"))
+        try clickMountedButton("Send", in: host)
+        let claim = try #require(store.turns.nextMessages.first)
+        let quote = try #require(claim.bubble.metadata[ChoiceReply.quoteKey])
+        #expect(try JSONDecoder().decode([String: String].self, from: Data(quote.utf8)) == ["body": "For review"])
+        #expect(try await mountedText(host).contains("Queued"))
+        try clickMountedButton("Queued", in: host)
+        #expect(store.turns.nextMessages.map(\.id) == [claim.id])
+        #expect(store.cancelQueuedSend(claim))
+        #expect(!store.canSendAsNextMessage(claim.bubble))
+        #expect(try await mountedText(host).contains("Edit"))
+        try clickMountedButton("Send", in: host)
+        let retry = try #require(store.turns.nextMessages.first)
+        #expect(retry.id != claim.id && !store.cancelQueuedSend(claim))
+        answer.isStreaming = false
+        answer.turnState = .finished
+        store.endTurn(turn.token)
+        store.sendQueuedNextMessage()
+        try await waitUntil { store.isIdle(bot) }
+        #expect(try await mountedText(host).contains("Sent"))
+        #expect(!store.cancelQueuedSend(retry))
+        #expect(card.metadata["draftSent.0"] == "1" && backend.sent.all.map(\.text) == [retry.bubble.modelText])
+    }
+
+    @Test func cancellingAfterPromptRefusalUnlocksOnlyTheUndispatchedFollower() async throws {
+        let backend = ScriptedTurnBackend(steerless: true)
+        let (store, bot) = steerStore(backend)
+        let card = ChatMessage(role: .assistant, content: "```draft\nFirst\n```\n\n```draft\nSecond\n```")
+        bot.messages.append(card)
+        let blocks = ChatCardParser.parseVisibleReply(card.content)
+        let second = try #require(blocks.indices.last)
+        func approve(_ index: Int) -> Bool {
+            store.performCardAction(target: .bot(botID: bot.id), sourceID: card.id, index: index, expected: blocks[index])
+        }
+        #expect(approve(0))
+        try await backend.calls.wait { $0.count == 1 }
+        #expect(approve(second))
+        await backend.fail(HerdrClient.Failure.waitingAtPrompt)
+        try await waitUntil { store.isIdle(bot) && store.turns.nextMessages.count == 2 }
+        // Both approvals now look like waiting rows without an assistant, but the first
+        // reached the backend. Cancelling its new claim also returns its undispatched follower.
+        let claim = try #require(store.turns.nextMessages.first)
+        #expect(claim.bubble.metadata[ChoiceReply.cardKey] == "draftSent.0")
+        #expect(store.cancelQueuedSend(claim))
+        #expect(store.turns.nextMessages.isEmpty && backend.calls.all.count == 1)
+        #expect(!approve(0) && card.metadata["draftSent.0"] == "1")
+        #expect(card.metadata["draftSent.\(second)"] == nil)
+        #expect(DraftCardSendControl.resolve(store: store, message: card, target: .bot(botID: bot.id), index: second).canSend)
+    }
+
+    @Test(arguments: [NextMessageRecord.State.submitting, .uncertain])
+    func ambiguousDraftClaimStaysLockedAfterRelaunch(state: NextMessageRecord.State) throws {
+        let url = temporaryStore()
+        let store = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let card = ChatMessage(role: .assistant, content: "```draft\nReview\n```")
+        let bot = Bot(name: "Writer", messages: [card])
+        store.bots = [bot]
+        let target = ConversationActionTarget.bot(botID: bot.id)
+        let block = try #require(ChatCardParser.parse(card.content).first)
+        _ = store.beginTurn(in: bot, bot: bot, assistant: nil)
+        #expect(store.performCardAction(target: target, sourceID: card.id, index: 0, expected: block))
+        let claim = try #require(store.turns.nextMessages.first)
+        #expect(store.recordNextMessage(claim, state))
+        #expect(!store.cancelQueuedSend(claim))
+        let restored = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let source = try #require(restored.bots.first?.messages.first { $0.id == card.id })
+        #expect(restored.turns.nextMessages.isEmpty && source.metadata["draftSent.0"] == "1")
+        #expect(!restored.performCardAction(target: target, sourceID: card.id, index: 0, expected: block))
     }
 }

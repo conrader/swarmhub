@@ -104,21 +104,22 @@ enum GroupRouting {
                 if let index = origin ?? previous.firstIndex(where: { $0.id.uuidString == trigger }) { start = index + 1 }
             }
         }
-        let lines: [(label: Int, line: String, files: String?)] = transcript[start...].compactMap { message in
+        let lines: [(label: Int, line: String, files: String?, wholeDraft: Bool)] = transcript[start...].compactMap { message in
             let isCurrent = current != nil && message.id == current
             let files = isCurrent ? AttachmentEncoder.compose(text: "", attachments: message.attachments) : ""
             let text = (isCurrent ? message.modelText : message.outgoingText).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty || !files.isEmpty, !message.isSteer, message.role != .system, !(message.role == .assistant && message.authorID == bot.id) else { return nil }
             let author = message.role == .user ? userName : message.authorID.flatMap { names[$0] } ?? "Bot"
-            return (author.count + 1, text.isEmpty ? "\(author):" : "\(author): \(text)", files.isEmpty ? nil : files)
+            return (author.count + 1, text.isEmpty ? "\(author):" : "\(author): \(text)", files.isEmpty ? nil : files, isCurrent && message.isDraftSend)
         }
         let others = members.filter { $0.id != bot.id }.map(\.name)
         let header = "[Group chat “\(groupName)” with \(([userName] + others).joined(separator: ", ")) and you (\(bot.name)). Messages since your last reply:]"
         let omitted = "[… earlier messages omitted]"
         var kept: [String] = []; var used = header.count + 1; var full = false; var dropped = false
-        for (label, line, files) in lines.reversed() {
+        for (label, line, files, wholeDraft) in lines.reversed() {
             let cost = line.count + 1
-            if !full, used + cost + omitted.count + 1 <= limit { kept.append(line + (files.map { "\n\n" + $0 } ?? "")); used += cost; continue }
+            // Older context can be trimmed. The current approval must reach the author as complete JSON.
+            if wholeDraft || (!full && used + cost + omitted.count + 1 <= limit) { kept.append(line + (files.map { "\n\n" + $0 } ?? "")); used += cost; continue }
             // Past the cap only an oversized newest line (cut) and the current message survive; the current
             // message keeps at least its author label so its attachments stay attributed.
             if kept.isEmpty || files != nil {

@@ -58,6 +58,8 @@ enum ChoiceReply {
 }
 
 extension ChatMessage {
+    var isDraftSend: Bool { metadata[ChoiceReply.cardKey]?.hasPrefix("draftSent.") == true }
+
     var isDraftApproval: Bool {
         guard let key = metadata[ChoiceReply.cardKey] else { return false }
         return key.hasPrefix("draftSent.") || key.hasPrefix("pageReview.")
