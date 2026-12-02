@@ -8,7 +8,7 @@ struct HerdrMessagingSection: View {
 
     var body: some View {
         if store.supportsSleep(bot) {
-            SettingSwitch(title: "Sleeping", detail: "Pause autonomous activity and peer messages. You can still send direct messages.",
+            SettingSwitch(title: "Sleeping", detail: "Immediately pause autonomous activity and peer messages. You can still send direct messages.",
                           symbol: "moon.zzz", colour: AppColor.sky, isOn: Binding(get: { store.isSleeping(bot) }, set: { store.setSleeping($0, for: bot) }))
                 .disabled(store.sleepChanges.contains(bot.id))
         }

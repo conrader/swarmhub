@@ -163,8 +163,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
     @MainActor func performWorkspaceAction(in store: AppStore, windowWidth: CGFloat? = nil) {
         guard isEnabled(in: store) else { return }
         if let infoTab {
-            store.infoTab = infoTab
-            store.showInfo = true
+            store.openInfoTab(infoTab)
             return
         }
         switch self {

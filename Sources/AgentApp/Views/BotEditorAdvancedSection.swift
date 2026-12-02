@@ -22,10 +22,14 @@ struct BotEditorAdvancedSection: View {
                 VStack(alignment: .leading, spacing: 14) {
                     SettingSwitch(title: "Main bot", detail: Self.mainBotCaption(bot: bot.name, isMain: fields.canManage, main: main?.id == bot.id ? nil : main?.name, server: server.name),
                                   symbol: "star.fill", colour: AppColor.clay, isOn: $fields.canManage)
-                    if fields.canManage {
+                }.disabled(bot.isReadOnlyArchive || bot.isDemo)
+                Divider()
+                GroupHeading(title: "Saved immediately", detail: "These permissions and project changes stay in effect when you close this window.")
+                VStack(alignment: .leading, spacing: 14) {
+                    if store.createsHerdrBots(bot) {
                         // Saved at once, like the agent's other switches.
                         SettingSwitch(title: "Ask me before creating bots", detail: "Off: \(bot.name) may create a bot it is sure you want, and shows it to you to keep or remove.", symbol: "hand.raised.fill", colour: AppColor.sky,
-                                      isOn: Binding(get: { store.herdrAsksFirst(bot) }, set: { store.setHerdrAsksFirst($0, for: bot) }))
+                                      isOn: Binding(get: { store.herdrAsksFirst(bot) }, set: { if store.createsHerdrBots(bot) { store.setHerdrAsksFirst($0, for: bot) } }))
                     }
                 }.disabled(bot.isReadOnlyArchive || bot.isDemo)
                 HerdrMessagingSection(bot: bot)

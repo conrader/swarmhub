@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -60,4 +61,40 @@ import Testing
     try await waitUntil { !store.anyTurnRunning }
     #expect(row.turnState == .notSent && row.metadata[TurnKey.why] == "refused" && store.canRetry(row))
     #expect(bot.messages.contains { $0.role == .system && $0.metadata[TurnKey.tone] == "warning" }, "the failure is a line in the chat")
+}
+
+@MainActor @Test func accessibleRetryConfirmsBeforeOneSend() async throws {
+    let backend = ScriptedTurnBackend()
+    let (store, _, reply) = unsentChat(backend, ambiguous: true)
+    let fixture = ServerFixture { _ in (503, [:]) }
+    let app = NSApplication.shared
+    let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+    let original = app.accessibilityAttributeValue(enhanced)
+    app.accessibilitySetValue(true, forAttribute: enhanced)
+    defer { app.accessibilitySetValue(original ?? false, forAttribute: enhanced) }
+
+    func button(_ title: String, in element: AnyObject) -> AnyObject? {
+        if element.accessibilityRole?() == .button, element.accessibilityLabel?() == title { return element }
+        for child in element.accessibilityChildren?() ?? [] {
+            if let found = button(title, in: child as AnyObject) { return found }
+        }
+        return nil
+    }
+    try await withMountedBlock(TurnStateFooter(message: reply).environmentObject(store), fixture: fixture) { host in
+        let first = try await mountedText(host)
+        #expect(first.contains("Retry"))
+        let retry = try #require(button("Retry", in: host))
+        #expect(retry.accessibilityPerformPress?() == true)
+        let title = "Send again (it may arrive twice)"
+        let second = try await mountedText(host)
+        #expect(second.contains(title))
+        #expect(backend.calls.all.isEmpty)
+        let confirmed = try #require(button(title, in: host))
+        #expect(confirmed.accessibilityPerformPress?() == true)
+        try await backend.calls.wait { $0.contains("send:please answer") }
+        await backend.emit(.completed)
+        await backend.end()
+        try await waitUntil { !store.anyTurnRunning }
+        #expect(backend.calls.all.filter { $0.hasPrefix("send:") }.count == 1)
+    }
 }

@@ -33,6 +33,16 @@ extension AppStore {
             row.metadata[TurnKey.retry] = "confirm"; return
         }
         if let full = turnCapacityProblem(for: [bot]) { presentError(full, reason: .capacity, bot: bot); return }
+        guard let activeBackend = try? backend(for: bot) else { return }
+        let payload: (images: [String], files: [HerdrClient.TaskFile])
+        do {
+            try validateArtifactAccess(trigger, botID: bot.id)
+            payload = try attachmentEncoder.retryPayload(trigger.attachments, workspace: activeBackend is HerdrBackend)
+        } catch {
+            addWarning("\(bot.name): \(error.localizedDescription) Nothing was sent.", in: conversation, after: row)
+            save()
+            return
+        }
         let ledger = "\(ObjectIdentifier(conversation).hashValue)|\(bot.id)|\(trigger.id)"
         guard turns.retryLedger.insert(ledger).inserted else { return }
         let run = group.map { GroupRun(groupID: $0.id) }
@@ -41,30 +51,24 @@ extension AppStore {
         objectWillChange.send()
         turn.task = Task { [weak self] in
             guard let self else { return }
-            await performRetry(row, bot: bot, trigger: trigger, conversation: conversation, group: group, run: run, token: token)
+            await performRetry(row, bot: bot, trigger: trigger, conversation: conversation, group: group, run: run, token: token, activeBackend: activeBackend, images: payload.images, files: payload.files)
             turns.retryLedger.remove(ledger)
             releaseSlot(token)
             objectWillChange.send(); save()
         }
     }
 
-    private func performRetry(_ row: ChatMessage, bot: Bot, trigger: ChatMessage, conversation: any Conversation, group: GroupChat?, run: GroupRun?, token: UUID) async {
+    private func performRetry(_ row: ChatMessage, bot: Bot, trigger: ChatMessage, conversation: any Conversation, group: GroupChat?, run: GroupRun?, token: UUID,
+                              activeBackend: any AgentBackend, images: [String], files: [HerdrClient.TaskFile]) async {
         guard !Task.isCancelled, isCurrent(token), !(run?.stopped ?? false), row.turnState == .notSent else { return }
-        let images: [String]
-        do { try validateArtifactAccess(trigger, botID: bot.id); images = try trigger.attachments.filter { $0.kind == .image }.map(attachmentEncoder.dataURL(for:)) }
-        catch { addWarning("\(bot.name): \(error.localizedDescription) Nothing was sent.", in: conversation, after: row); return }
-        guard let activeBackend = try? backend(for: bot) else { return }
         if let group, let run {
             group.activeMemberID = bot.id
-            await groupTurn(bot: bot, group: group, run: run, token: token, images: images, trigger: trigger, reusing: row)
+            await groupTurn(bot: bot, group: group, run: run, token: token, images: images, trigger: trigger, reusing: row, preparedFiles: files)
             return
         }
         row.turnState = .incomplete; row.isStreaming = true
         [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
         let herdr = activeBackend is HerdrBackend
-        let files: [HerdrClient.TaskFile]
-        do { files = herdr ? try trigger.attachments.map(attachmentEncoder.taskFile(for:)) : [] }
-        catch { addWarning(error.localizedDescription, in: conversation, after: row); return }
         let history = chatHistory(conversation, upTo: trigger, excluding: row, inlineFiles: !herdr)
         await runChatTurn(bot: bot, conversation: conversation, assistant: row, history: history, images: herdr ? [] : images, systemPrompt: bot.outboundPersona,
                           backend: activeBackend, token: token, files: files)

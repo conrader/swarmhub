@@ -15,6 +15,7 @@ struct BotEditorView: View {
     init(bot: Bot?, startExpanded: Bool = false) { self.bot = bot; _showAdvanced = State(initialValue: startExpanded) }
     @State private var pickingAvatar = false
     @FocusState private var nameFocused: Bool
+    private var closeTitle: String { bot?.backend == .herdr ? "Discard unsaved edits" : SimpleCopy.cancel }
     private var seed: String { bot?.avatarSeed ?? newAvatarSeed }
 
     /// Made the way a contact is: a large avatar with the name typed directly under it, then what the agent should
@@ -23,11 +24,12 @@ struct BotEditorView: View {
         VStack(spacing: 0) {
             ZStack {
                 Text(bot == nil ? SimpleCopy.newAgent : SimpleCopy.agentSettings).font(.headline)
-                HStack { Spacer(); Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary).font(.title3) }.buttonStyle(.plain).accessibilityLabel(SimpleCopy.cancel) }
+                HStack { Spacer(); Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary).font(.title3) }.buttonStyle(.plain).accessibilityLabel(closeTitle) }
             }.padding(.horizontal, 16).padding(.vertical, 12)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
+                    Text("Saved with Save").font(.headline).accessibilityAddTraits(.isHeader)
                     identity
                     SettingBlock(title: SimpleCopy.instructions, detail: SimpleCopy.herdrInstructionsCaption) {
                         TextEditor(text: $fields.persona).font(.body).scrollContentBackground(.hidden).padding(8).frame(height: 110)
@@ -63,7 +65,7 @@ struct BotEditorView: View {
             Divider()
             HStack {
                 Spacer()
-                Button(SimpleCopy.cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(closeTitle) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(SimpleCopy.save) { save() }.buttonStyle(.appleProminent).keyboardShortcut(.defaultAction).disabled(fields.name.trimmingCharacters(in: .whitespaces).isEmpty)
             }.controlSize(.large).padding(16)
         }.frame(width: 560, height: 720).background(AppColor.panel).onAppear {

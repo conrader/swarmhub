@@ -492,14 +492,16 @@ struct GroupHeading: View {
 struct FactChip: View {
     let text: String
     var symbol: String? = nil
-    var colour: Color? = nil
+    var tone = FactChipTone.neutral
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
+        let colors = tone.colors(dark: scheme == .dark)
         HStack(spacing: 4) {
             if let symbol { Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).accessibilityHidden(true) }
             Text(text).font(.caption.weight(.medium)).fixedSize()
         }
-        .foregroundStyle(colour.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
-        .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill((colour ?? .primary).opacity(colour == nil ? 0.07 : 0.14)))
+        .foregroundStyle(Color(.sRGB, red: colors.ink.red, green: colors.ink.green, blue: colors.ink.blue))
+        .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(Color(.sRGB, red: colors.background.red, green: colors.background.green, blue: colors.background.blue)))
     }
 }
 

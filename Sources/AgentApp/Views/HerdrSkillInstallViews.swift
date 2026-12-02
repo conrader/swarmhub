@@ -184,7 +184,7 @@ private struct LibraryFindingCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                FactChip(text: HerdrLibraryCopy.severity(finding.severity), symbol: serious ? "exclamationmark.octagon.fill" : nil, colour: serious ? Color.red : AppColor.caution)
+                FactChip(text: HerdrLibraryCopy.severity(finding.severity), symbol: serious ? "exclamationmark.octagon.fill" : nil, tone: serious ? .failure : .caution)
                 Text(finding.message ?? finding.pattern ?? "").font(.callout.weight(.medium)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             if let place = finding.place { Label(place, systemImage: "doc.text").font(.caption).foregroundStyle(.secondary) }

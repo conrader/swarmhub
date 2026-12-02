@@ -222,26 +222,38 @@ private struct SidebarSessionScrollView<Content: View>: View {
     }
 }
 
-private struct SidebarAttentionButton: View {
+struct SidebarAttentionButton: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.workspaceApprovals) private var inboxes
     @Environment(\.workspaceAttention) private var readings
-    @State private var chatCount = 0
+    @Environment(\.workspaceCoverage) private var coverage
 
     var body: some View {
+        TimelineView(.periodic(from: .now, by: 2)) { _ in
+            button
+        }
+    }
+
+    private var button: some View {
         let failures = store.herdrServers.reduce(0) { count, server in
             count + (readings[server.id].flatMap { $0.server == server ? $0.failures.count : nil } ?? 0)
         }
         let sampleRequests = store.bots.filter { !$0.isHidden && $0.pendingSampleReview != nil }.count
+        let chatCount = store.workspaceActivity(inboxes: inboxes, attentionOnly: true).reduce(0) { count, row in
+            if case .bot(let bot) = row.chat, bot.pendingSampleReview != nil { return count }
+            var requests = store.workspaceReviews(in: row.chat, inboxes: inboxes).count
+            if case .bot(let bot) = row.chat { requests += store.pendingHerdrBots(for: bot).count }
+            return count + max(1, requests)
+        }
         let count = chatCount + failures + sampleRequests
-        Button {
+        return Button {
             store.showOnlyAttention = true
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: "tray").foregroundStyle(.secondary)
                 Text("Needs Attention").font(.callout.weight(.medium))
                 Spacer(minLength: 2)
-                Text(String(count)).font(.caption.monospacedDigit().weight(.semibold))
+                Text(coverage.badge(count)).font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(count == 0 ? Color.secondary : Color.accentColor)
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .background((count == 0 ? Color.secondary : Color.accentColor).opacity(0.14), in: Capsule())
@@ -249,18 +261,7 @@ private struct SidebarAttentionButton: View {
                 .background(store.showOnlyAttention ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
                 .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(AppColor.separator) }
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityLabel("Needs Attention").accessibilityValue(String(count))
-            .help("Pending requests, interrupted replies and failed checks. Open to check saved SSH servers.")
-            .task(id: inboxes) {
-                while !Task.isCancelled {
-                    chatCount = store.workspaceActivity(inboxes: inboxes, attentionOnly: true).reduce(0) { count, row in
-                        if case .bot(let bot) = row.chat, bot.pendingSampleReview != nil { return count }
-                        var requests = store.workspaceReviews(in: row.chat, inboxes: inboxes).count
-                        if case .bot(let bot) = row.chat { requests += store.pendingHerdrBots(for: bot).count }
-                        return count + max(1, requests)
-                    }
-                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                }
-            }
+        }.buttonStyle(.plain).accessibilityLabel("Needs Attention").accessibilityValue(coverage.accessibleCount(count))
+            .help(coverage.detail ?? "Pending requests, interrupted replies and failed checks.")
     }
 }

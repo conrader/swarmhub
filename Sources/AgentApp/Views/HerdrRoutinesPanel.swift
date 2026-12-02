@@ -176,9 +176,9 @@ struct HerdrRoutinesPanel: View {
                 if routine.state == .paused {
                     FactChip(text: "Paused", symbol: "pause")
                 } else if isLive == false {
-                    FactChip(text: "Needs session", colour: AppColor.caution)
+                    FactChip(text: "Needs session", tone: .caution)
                 } else {
-                    FactChip(text: "Active", colour: AppColor.good)
+                    FactChip(text: "Active", tone: .good)
                 }
             }
             Text(routine.task).textSelection(.enabled)

@@ -18,9 +18,9 @@ struct LibraryStateChip: View {
     var body: some View {
         let text = HerdrLibraryCopy.state(state)
         switch state {
-        case .waiting: FactChip(text: text, symbol: "arrow.triangle.2.circlepath", colour: AppColor.caution)
-        case .update: FactChip(text: text, symbol: "arrow.down.circle", colour: AppColor.sky)
-        case .inSync: FactChip(text: text, symbol: "checkmark", colour: AppColor.good)
+        case .waiting: FactChip(text: text, symbol: "arrow.triangle.2.circlepath", tone: .caution)
+        case .update: FactChip(text: text, symbol: "arrow.down.circle", tone: .update)
+        case .inSync: FactChip(text: text, symbol: "checkmark", tone: .good)
         case .off, .unknown: FactChip(text: text)
         }
     }

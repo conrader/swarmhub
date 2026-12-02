@@ -1,5 +1,12 @@
 import SwiftUI
 
+extension ManageBotsAction {
+    func insertingRequest(in draft: String) -> String? {
+        guard let request else { return nil }
+        return draft.isEmpty ? request : draft + (draft.hasSuffix("\n") ? "\n" : "\n\n") + request
+    }
+}
+
 /// The main bot's "+" menu in its composer: ask for a new bot, or have it get to know you.
 struct ManageBotsMenu<Label: View>: View {
     let actions: [ManageBotsAction]; let perform: (ManageBotsAction) -> Void; @ViewBuilder let label: () -> Label

@@ -1,5 +1,31 @@
 import Foundation
 
+/// A snapshot of the level, workspace and bots shown for confirmation.
+struct AutonomyScope: Identifiable {
+    struct Target: Identifiable {
+        let id: UUID
+        let name: String
+        let hidden: Bool
+    }
+
+    let id = UUID()
+    let server: HerdrServer
+    let level: String
+    let targets: [Target]
+
+    func selected(includeHidden: Bool) -> [Target] { targets.filter { includeHidden || !$0.hidden } }
+    func confirmation(includeHidden: Bool) -> String {
+        let count = selected(includeHidden: includeHidden).count
+        let label: String = switch level {
+        case "careful": "Asks first"
+        case "full": "Does not ask"
+        case "balanced": "Asks when it matters"
+        default: level
+        }
+        return "Apply “\(label)” to \(count) locally known \(count == 1 ? "bot" : "bots") on \(server.name)?"
+    }
+}
+
 /// Changing which agent program and model many bots run on at once. A server's main bot asks for it in its reply
 /// (`HerdrModelRequest`), and the person can do the same in Settings → Servers. The app matches the request against
 /// what the server offers and changes the setting of each bot. A change the main bot marked "decided", in answer to
@@ -71,10 +97,43 @@ extension AppStore {
 
     // MARK: What a request comes to
 
+    func eligibleHerdrBots(on server: HerdrServer) -> [Bot] {
+        herdrBots(on: server).filter { !$0.isReadOnlyArchive && !$0.isDemo }
+    }
+
+    func autonomyScope(level: String, on server: HerdrServer) -> AutonomyScope {
+        AutonomyScope(server: server, level: level, targets: eligibleHerdrBots(on: server).map {
+            .init(id: $0.id, name: $0.name, hidden: $0.isHidden)
+        })
+    }
+
+    func applyAutonomy(_ scope: AutonomyScope, includeHidden: Bool,
+                       didSave: (UUID, HerdrClient.BotAgentSettings) -> Void) async -> String {
+        let targets = scope.selected(includeHidden: includeHidden)
+        var failures: [String] = []
+        for target in targets {
+            guard herdrServer(id: scope.server.id) == scope.server,
+                  let bot = bots.first(where: { $0.id == target.id }),
+                  bot.backend == .herdr, herdrServer(for: bot) == scope.server,
+                  !bot.isReadOnlyArchive, !bot.isDemo, !bot.isHidden || (target.hidden && includeHidden) else {
+                failures.append("\(target.name) (no longer eligible)")
+                continue
+            }
+            do {
+                let settings = try await herdrClient(for: scope.server).setAutonomy(scope.level, for: target.id)
+                didSave(target.id, settings)
+            } catch {
+                failures.append("\(target.name) (\(error.localizedDescription))")
+            }
+        }
+        let summary = "Autonomy updated for \(targets.count - failures.count) of \(targets.count) bots."
+        return failures.isEmpty ? summary : summary + " Failed: " + failures.joined(separator: ", ")
+    }
+
     /// The server's bots as a plan needs them: each one's stored choices, and the template those mean there now.
     func herdrModelTargets(on server: HerdrServer, templates: [HerdrClient.Template]) -> [HerdrModelPlan.Target] {
         let shared = defaults.string(forKey: HerdrBackend.templateKey)
-        return herdrBots(on: server).filter { !$0.isReadOnlyArchive && !$0.isDemo }.map { bot in
+        return eligibleHerdrBots(on: server).map { bot in
             let own = defaults.string(forKey: HerdrBackend.botTemplateKey(bot.id)) ?? ""
             let template = HerdrAgentReading.template(own: own, shared: shared, in: templates).template?.name
             return HerdrModelPlan.Target(id: bot.id, name: bot.name, ownTemplate: own, template: template, model: herdrModel(for: bot))
@@ -123,7 +182,7 @@ extension AppStore {
 
     /// Saves the choices, then rolls over idle sessions. Returns nil when there were no changes left to apply.
     @discardableResult func applyHerdrModels(_ plan: HerdrModelPlan, on server: HerdrServer, by manager: Bot?) async -> HerdrModelRecord? {
-        let targets = herdrBots(on: server).filter { !$0.isReadOnlyArchive && !$0.isDemo }
+        let targets = eligibleHerdrBots(on: server)
         let changes = plan.changes.filter { change in
             guard let bot = targets.first(where: { $0.id == change.bot }),
                   hasHerdrModelChoice(bot, template: change.beforeTemplate, model: change.beforeModel) else { return false }

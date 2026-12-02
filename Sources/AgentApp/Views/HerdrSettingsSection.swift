@@ -190,10 +190,12 @@ struct HerdrServerSection: View {
     let server: HerdrServer; let canRemove: Bool
     /// Hands the templates a passed Test read to the picker below the list.
     let loaded: ([HerdrClient.Template]) -> Void
-    @State private var name = ""; @State private var token = ""; @State private var result = ""; @State private var working = false
+    @State private var name = ""; @State private var keyDraft = ServerKeyDraft(); @State private var result = ""; @State private var working = false
     @State private var failed = false
     @State private var confirmRemove = false
     @State private var loginServer: HerdrServer?
+    @State private var loginTestKey: String?
+    @State private var confirmRemoveKey = false
     @State private var showKey = false
     /// The service was removed from this Mac just now: what that did stays on screen.
     @State private var localRemoval = false
@@ -222,22 +224,39 @@ struct HerdrServerSection: View {
             else if !result.isEmpty { StatusCard(kind: failed ? .warning : .good, title: result) }
             // The access key is found without typing on this Mac and over SSH, so few people ever see this field.
             QuietFold(title: "Advanced", isOpen: Binding(get: { showKey || keyMissing }, set: { showKey = $0 })) {
-                StandaloneField(title: SetupCopy.herdrAccessKeyLabel, text: $token, prompt: tokenPrompt, secure: true).frame(maxWidth: AppleMetrics.column)
-                    .onChange(of: token) { _, value in
-                        let typed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if typed != store.keyStore.key(for: server.keyAccount) { store.setHerdrToken(typed, for: server) }
+                StandaloneField(title: SetupCopy.herdrAccessKeyLabel, text: Binding(get: { keyDraft.text }, set: { keyDraft.text = $0; result = "" }), prompt: tokenPrompt, secure: true)
+                    .frame(maxWidth: AppleMetrics.column).disabled(working)
+                HStack {
+                    Button("Test key") { test(staged: keyDraft.replacement) }
+                        .disabled(working || keyDraft.replacement == nil)
+                    Button("Save key") {
+                        keyDraft.apply(to: server, store: store)
+                        result = "Saved key."
+                        failed = false
+                    }.disabled(working || keyDraft.replacement == nil)
+                    if !store.keyStore.key(for: server.keyAccount).isEmpty {
+                        Button("Remove saved key…", role: .destructive) { confirmRemoveKey = true }.disabled(working)
+                            .confirmationDialog("Remove the saved key for \(server.name)?", isPresented: $confirmRemoveKey) {
+                                Button("Remove saved key", role: .destructive) {
+                                    store.setHerdrToken("", for: server)
+                                    keyDraft = ServerKeyDraft()
+                                    result = "Removed saved key."
+                                    failed = false
+                                }
+                            }
                     }
+                }
                 // What setting this Mac up installed can be taken away again here.
                 if server.kind == .local, store.localService.isPlaced || localRemoval { LocalServiceRemoval(shown: $localRemoval).padding(.top, 8) }
             }
         }
-        .onAppear { name = server.name; token = store.keyStore.key(for: server.keyAccount) }
+        .onAppear { name = server.name }
         // The real app reads what the server can run when its connection shows, so "New bots run on" needs no Check first.
         .task(id: server.id) { if store.launchWorkEnabled, let read = try? await store.herdrTemplates(on: server) { loaded(read) } }
         .sheet(item: $loginServer) { target in
             SSHLoginSheet(server: target) { signedIn in
                 if signedIn.sshUser != server.sshUser { store.saveHerdrServer(signedIn, token: nil) }
-                test(on: signedIn)
+                test(on: signedIn, staged: loginTestKey)
             }
         }
         .confirmationDialog("Remove \(server.name)?", isPresented: $confirmRemove) {
@@ -247,7 +266,7 @@ struct HerdrServerSection: View {
 
     private var bots: Int { store.herdrBots(on: server).count }
     private var tokenPrompt: String {
-        if !token.isEmpty { return "" }
+        if !store.keyStore.key(for: server.keyAccount).isEmpty { return "Enter a replacement key" }
         return store.herdrToken(for: server).isEmpty ? (server.kind == .ssh ? "Found on the server when you check the connection" : "Paste it here") : "Found for you"
     }
     private var caption: String {
@@ -264,18 +283,22 @@ struct HerdrServerSection: View {
         if !changed.name.isEmpty, changed != server { store.saveHerdrServer(changed, token: nil) }
     }
 
-    private func test(on target: HerdrServer? = nil) {
-        if target == nil { rename() }
+    private func test(on target: HerdrServer? = nil, staged: String? = nil) {
+        if target == nil && staged == nil { rename() }
         let server = target ?? self.server
         working = true; result = ""; failed = false
         Task {
             do {
-                let tested = try await store.testHerdrServer(server)
-                if let found = tested.token { store.setHerdrToken(found, for: server); token = found }
-                result = tested.line
-                loaded(try await store.herdrTemplates(on: server))
+                let tested = try await store.testHerdrServer(server, token: staged)
+                if staged != nil {
+                    result = "Replacement key works. Choose Save key to use it."
+                } else {
+                    if let found = tested.token { store.setHerdrToken(found, for: server) }
+                    result = tested.line
+                    loaded(try await store.herdrTemplates(on: server))
+                }
             } catch {
-                if server.kind == .ssh, HerdrTunnel.offersPassword(error) { loginServer = server }
+                if server.kind == .ssh, HerdrTunnel.offersPassword(error) { loginTestKey = staged; loginServer = server }
                 else { result = error.localizedDescription; failed = true }
             }
             working = false

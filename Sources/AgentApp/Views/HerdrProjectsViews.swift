@@ -109,7 +109,7 @@ struct HerdrMachineCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         Text(isWorkspace && onThisMac ? "This Mac" : machine.name).font(.headline)
-                        FactChip(text: machine.stateLine, symbol: machine.reachable ? "checkmark.circle.fill" : "exclamationmark.circle.fill", colour: machine.reachable ? AppColor.good : AppColor.caution)
+                        FactChip(text: machine.stateLine, symbol: machine.reachable ? "checkmark.circle.fill" : "exclamationmark.circle.fill", tone: machine.reachable ? .good : .caution)
                     }
                     if !machine.target.isEmpty { Text(machine.target).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1).truncationMode(.middle) }
                 }
@@ -400,7 +400,7 @@ private struct HerdrBotProjectsBody: View {
                     }
                 }
             } else {
-                SettingBlock(title: HerdrProjectsCopy.botTitle, detail: HerdrProjectsCopy.consequence(bot.name)) {
+                SettingBlock(title: HerdrProjectsCopy.botTitle, detail: HerdrProjectsCopy.consequence(bot.name) + " Changes take effect immediately.") {
                     choices(chosen)
                 }
             }

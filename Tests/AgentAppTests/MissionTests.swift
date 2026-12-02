@@ -158,3 +158,30 @@ private let missionJSON = """
         }
     }
 }
+
+@MainActor @Test func coldMissionSavePreservesServerCap() async throws {
+    let reads = AwaitableLog<String>()
+    let fixture = ServerFixture(readOnly: true) { request in
+        let method = request.httpMethod ?? ""
+        reads.append(method)
+        if reads.all.count > 3 { return (503, ["error": "Refresh unavailable"]) }
+        let cap = reads.all.count == 1 ? 12 : 4
+        let mission = missionJSON.replacingOccurrences(of: #""interval_seconds":14400"#,
+            with: #""interval_seconds":3600,"daily_budget_usd":"# + String(cap))
+        return (200, Data("{\"mission\":\(mission)}".utf8))
+    }
+    let store = fixture.store
+    let bot = Bot(name: "Mission", backend: .herdr)
+    store.bots = [bot]
+    #expect(store.liveMission(for: bot) == nil)
+    var form = MissionForm(editedObjective: "Edited direction")
+    form.baseline = try #require(await store.loadMission(in: bot)?.mission)
+    #expect(form.budget == "12" && form.rhythm == 3_600 && form.objective == "Edited direction")
+    #expect(await store.saveMission(in: bot, form: form) == nil)
+    let post = try #require(MockHTTPProtocol.recorded(fixture.host).last?.bodyData)
+    let body = try #require(JSONSerialization.jsonObject(with: post) as? [String: String])
+    #expect(body == ["objective": "Edited direction"])
+    #expect(store.liveMission(for: bot)?.dailyBudgetUsd == 4)
+    #expect(await store.saveMission(in: bot, form: form) != nil)
+    #expect(reads.all == ["GET", "GET", "POST", "GET"])
+}

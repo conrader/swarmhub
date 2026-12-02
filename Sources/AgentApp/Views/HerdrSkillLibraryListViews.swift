@@ -285,8 +285,8 @@ private struct LibraryPlaceChip: View {
     var body: some View {
         let text = "\(place.name) · \(HerdrLibraryCopy.place(place))"
         switch place.state {
-        case "waiting": FactChip(text: text, symbol: "arrow.triangle.2.circlepath", colour: AppColor.caution)
-        case "in_sync": FactChip(text: text, symbol: "checkmark", colour: AppColor.good)
+        case "waiting": FactChip(text: text, symbol: "arrow.triangle.2.circlepath", tone: .caution)
+        case "in_sync": FactChip(text: text, symbol: "checkmark", tone: .good)
         default: FactChip(text: text)
         }
     }
@@ -363,7 +363,7 @@ private struct LibraryPreviewSettings: View {
     @ViewBuilder private func value(_ fact: HerdrLibraryPreview.Fact) -> some View {
         let parts = fact.value.parts
         if fact.hidden {
-            LibraryFlow(spacing: 6) { ForEach(Array(parts.enumerated()), id: \.offset) { _, part in FactChip(text: part, symbol: "lock.fill", colour: AppColor.olive) } }
+            LibraryFlow(spacing: 6) { ForEach(Array(parts.enumerated()), id: \.offset) { _, part in FactChip(text: part, symbol: "lock.fill", tone: .olive) } }
         } else if ["command", "url", "args"].contains(fact.key) {
             Text(parts.joined(separator: " ")).font(.system(size: 12, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(10).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
