@@ -1024,7 +1024,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "trigger_create",
-            "description": "Register a zero-token server trigger (github, health_probe, routine_escalation, or webhook) bound to a specialist bot and standing remediation scope.",
+            "description": "Register a zero-token server trigger (github, health_probe, routine_escalation, webhook, or page_watch) bound to a specialist bot and standing remediation scope. Use page_watch to react when a web page, JSON endpoint or RSS/Atom feed changes; whatever is there when the watch is created counts as already seen.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1032,9 +1032,9 @@ fn tool_definitions() -> Value {
                     "owner_bot": { "type": "string", "description": "Owning specialist bot name or ID." },
                     "source_kind": {
                         "type": "string",
-                        "enum": ["github", "health_probe", "routine_escalation", "webhook"]
+                        "enum": ["github", "health_probe", "routine_escalation", "webhook", "page_watch"]
                     },
-                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path})." },
+                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60)." },
                     "remediation_scope": {
                         "type": "string",
                         "enum": ["investigate_only", "draft_pr_or_brief", "auto_remediate_with_review"]

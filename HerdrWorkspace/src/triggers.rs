@@ -1,7 +1,8 @@
 //! Unified Zero-Token Trigger Engine & Standing Autonomous Remediation.
 //!
 //! Runs lightweight server-side watchers (authenticated private/public GitHub, local server &
-//! service health probes, routine finding escalations, and authenticated external webhooks)
+//! service health probes, watched web pages/JSON endpoints/feeds, routine finding escalations,
+//! and authenticated external webhooks)
 //! with zero model calls while healthy. On a deduplicated anomaly, wakes the owning specialist
 //! bot under its standing remediation scope (`investigate_only`, `draft_pr_or_brief`, or
 //! `auto_remediate_with_review`), enforces cooldowns, daily action caps, and a hard circuit
@@ -9,6 +10,7 @@
 
 pub(crate) mod github;
 pub(crate) mod health;
+pub(crate) mod page_watch;
 pub(crate) mod webhooks;
 
 use crate::{
@@ -35,6 +37,9 @@ use std::time::Duration;
 
 const POLL_TICK: Duration = Duration::from_secs(10);
 const DAY_MS: i64 = 86_400_000;
+/// Page watches poll other people's servers: default every 10 minutes, never under a minute.
+const PAGE_WATCH_DEFAULT_SECS: i64 = 600;
+const PAGE_WATCH_MIN_SECS: i64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Trigger {
@@ -203,9 +208,12 @@ pub(crate) fn create(
         return Ok(Err(format!("No registered bot named {:?}.", req.owner_bot)));
     };
     let kind = req.source_kind.trim().to_ascii_lowercase();
-    if !matches!(kind.as_str(), "github" | "health_probe" | "routine_escalation" | "webhook") {
+    if !matches!(
+        kind.as_str(),
+        "github" | "health_probe" | "routine_escalation" | "webhook" | "page_watch"
+    ) {
         return Ok(Err(
-            "source_kind must be 'github', 'health_probe', 'routine_escalation', or 'webhook'."
+            "source_kind must be 'github', 'health_probe', 'routine_escalation', 'webhook', or 'page_watch'."
                 .into(),
         ));
     }
@@ -248,9 +256,24 @@ pub(crate) fn create(
                 return Ok(Err(why));
             }
         }
+        "page_watch" => {
+            let parsed: page_watch::PageWatchConfig = match serde_json::from_value(config_val.clone()) {
+                Ok(c) => c,
+                Err(_) => return Ok(Err("Invalid page_watch config (expected {watch: 'page_change'|'text_appears'|'json_value'|'new_items'|'feed', url, ...}).".into())),
+            };
+            if let Err(why) = page_watch::validate_config(&parsed) {
+                return Ok(Err(why));
+            }
+        }
         _ => {}
     }
-    let poll_interval = req.poll_interval_secs.unwrap_or(60).clamp(10, 86_400);
+    let poll_interval = if kind == "page_watch" {
+        req.poll_interval_secs
+            .unwrap_or(PAGE_WATCH_DEFAULT_SECS)
+            .clamp(PAGE_WATCH_MIN_SECS, 86_400)
+    } else {
+        req.poll_interval_secs.unwrap_or(60).clamp(10, 86_400)
+    };
     let cooldown = req.cooldown_secs.unwrap_or(300).clamp(0, 86_400);
     let max_failures = req.max_consecutive_failures.unwrap_or(2).clamp(1, 10);
     let daily_cap = req.daily_action_cap.unwrap_or(20).clamp(1, 500);
@@ -625,7 +648,8 @@ pub(crate) fn on_routine_finding(
     Ok(fired)
 }
 
-/// Starts the background zero-token polling daemon for `github` and `health_probe` triggers.
+/// Starts the background zero-token polling daemon for `github`, `health_probe` and
+/// `page_watch` triggers.
 pub(crate) fn start_serving(w: Workspace) {
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
@@ -649,7 +673,7 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
         };
         let mut stmt = match db.prepare_cached(&format!(
             "SELECT {TRIGGER_COLS} FROM triggers
-             WHERE enabled=1 AND circuit_open=0 AND source_kind IN ('github','health_probe') AND next_check_ms<=?1
+             WHERE enabled=1 AND circuit_open=0 AND source_kind IN ('github','health_probe','page_watch') AND next_check_ms<=?1
              ORDER BY next_check_ms,id LIMIT 16"
         )) {
             Ok(s) => s,
@@ -724,11 +748,64 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                     Ok(())
                 });
             }
+            "page_watch" => {
+                let Ok(cfg) = serde_json::from_value::<page_watch::PageWatchConfig>(trigger.config.clone()) else {
+                    continue;
+                };
+                let outcome = page_watch::check(client, &cfg, trigger.etag.as_deref()).await;
+                let _ = bots::write(&w.history, |ctx| {
+                    if let Some((true, _)) = apply_page_watch(ctx, &trigger, next_ms, &outcome)? {
+                        woke = true;
+                    }
+                    Ok(())
+                });
+            }
             _ => {}
         }
     }
     if woke {
         bots::desk::kick();
+    }
+}
+
+/// Stores a page watch's check result and fires on a real change. Returns
+/// `Some((dispatched, event_id))` when an event was recorded.
+pub(crate) fn apply_page_watch(
+    ctx: &Ctx<'_>,
+    trigger: &Trigger,
+    next_ms: i64,
+    outcome: &page_watch::WatchOutcome,
+) -> rusqlite::Result<Option<(bool, i64)>> {
+    use page_watch::WatchOutcome;
+    match outcome {
+        WatchOutcome::Baseline { state } | WatchOutcome::Unchanged { state } => {
+            ctx.db.execute(
+                "UPDATE triggers SET etag=?2,last_checked_ms=?3,next_check_ms=?4 WHERE id=?1",
+                params![trigger.id, state, ctx.now, next_ms],
+            )?;
+            Ok(None)
+        }
+        WatchOutcome::Failed { .. } => {
+            // A page that is briefly down is not news: keep the last-seen state and try again.
+            ctx.db.execute(
+                "UPDATE triggers SET last_checked_ms=?2,next_check_ms=?3 WHERE id=?1",
+                params![trigger.id, ctx.now, next_ms],
+            )?;
+            Ok(None)
+        }
+        WatchOutcome::Changed {
+            state,
+            dedupe_key,
+            summary,
+            payload,
+        } => {
+            ctx.db.execute(
+                "UPDATE triggers SET etag=?2,last_checked_ms=?3,next_check_ms=?4 WHERE id=?1",
+                params![trigger.id, state, ctx.now, next_ms],
+            )?;
+            Ok(fire_event(ctx, trigger.id, dedupe_key, "normal", summary, payload)?
+                .map(|(event_id, dispatched)| (dispatched, event_id)))
+        }
     }
 }
 
@@ -976,6 +1053,140 @@ mod tests {
         })
         .unwrap();
         assert!(ok.contains("Digest"));
+    }
+
+    #[test]
+    fn page_watch_baselines_quietly_then_wakes_the_owner_on_new_items() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Scout"]);
+        let set = Settings::default();
+
+        let bad = create(
+            &history.db().unwrap(),
+            &CreateTrigger {
+                name: "Bad watch".into(),
+                owner_bot: "Scout".into(),
+                source_kind: "page_watch".into(),
+                config_json: r#"{"watch":"json_value","url":"https://api.example/x","field":""}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: None,
+                cooldown_secs: None,
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap();
+        assert!(bad.is_err());
+
+        let (trigger, secret) = create(
+            &history.db().unwrap(),
+            &CreateTrigger {
+                name: "New tracker rows".into(),
+                owner_bot: "Scout".into(),
+                source_kind: "page_watch".into(),
+                config_json: r#"{"watch":"new_items","url":"https://tracker.example/api","items":"rows","id_field":"id"}"#.into(),
+                remediation_scope: None,
+                poll_interval_secs: Some(15),
+                cooldown_secs: Some(0),
+                max_consecutive_failures: None,
+                daily_action_cap: None,
+                webhook_secret: None,
+            },
+            T0,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(secret.is_none());
+        // Polling someone else's server is never faster than once a minute.
+        assert_eq!(trigger.poll_interval_secs, PAGE_WATCH_MIN_SECS);
+        let cfg: page_watch::PageWatchConfig = serde_json::from_value(trigger.config.clone()).unwrap();
+
+        let base = page_watch::evaluate(&cfg, r#"{"rows":[{"id":1},{"id":2}]}"#, None);
+        let quiet = testing::at(&history, T0 + 1_000, &set, |ctx| {
+            apply_page_watch(ctx, &trigger, T0 + 61_000, &base)
+        });
+        assert!(quiet.is_none());
+        let stored = one(&history.db().unwrap(), trigger.id).unwrap().unwrap();
+        assert_eq!(stored.etag.as_deref(), Some(r#"["1","2"]"#));
+        assert_eq!(events(&history.db().unwrap(), trigger.id, 10).unwrap().len(), 0);
+
+        // A failed fetch keeps what was seen.
+        let failed = page_watch::WatchOutcome::Failed { error: "HTTP 503".into() };
+        testing::at(&history, T0 + 61_000, &set, |ctx| {
+            apply_page_watch(ctx, &stored, T0 + 121_000, &failed)
+        });
+        assert_eq!(one(&history.db().unwrap(), trigger.id).unwrap().unwrap().etag.as_deref(), Some(r#"["1","2"]"#));
+
+        let change = page_watch::evaluate(&cfg, r#"{"rows":[{"id":3},{"id":1},{"id":2}]}"#, stored.etag.as_deref());
+        let (dispatched, event_id) = testing::at(&history, T0 + 121_000, &set, |ctx| {
+            apply_page_watch(ctx, &stored, T0 + 181_000, &change)
+        })
+        .unwrap();
+        assert!(dispatched);
+        let logged = events(&history.db().unwrap(), trigger.id, 10).unwrap();
+        assert_eq!(logged[0].id, event_id);
+        assert_eq!(logged[0].summary, "1 new item at https://tracker.example/api.");
+        assert_eq!(
+            one(&history.db().unwrap(), trigger.id).unwrap().unwrap().etag.as_deref(),
+            Some(r#"["3","1","2"]"#)
+        );
+    }
+
+    #[test]
+    fn page_watch_migration_keeps_triggers_events_and_the_cascade() {
+        let migrations = crate::history::migrations();
+        let at = migrations
+            .iter()
+            .position(|script| script.contains("'page_watch'"))
+            .expect("page watch migration is registered");
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        for script in &migrations[..at] {
+            db.execute_batch(script).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO triggers (id,name,owner_bot,source_kind,config_json,created_ms,updated_ms)
+               VALUES (7,'Health','infra','health_probe','{}',1,1);
+             INSERT INTO trigger_events (id,trigger_id,dedupe_key,summary,created_ms,updated_ms)
+               VALUES (3,7,'k','down',1,1);",
+        )
+        .unwrap();
+        assert!(
+            db.execute(
+                "INSERT INTO triggers (name,owner_bot,source_kind,config_json,created_ms,updated_ms)
+                 VALUES ('w','x','page_watch','{}',1,1)",
+                [],
+            )
+            .is_err()
+        );
+
+        db.execute_batch(migrations[at]).unwrap();
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version as usize, at + 1);
+        let kept: i64 = db
+            .query_row("SELECT count(*) FROM trigger_events WHERE trigger_id=7", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+        db.execute(
+            "INSERT INTO triggers (name,owner_bot,source_kind,config_json,created_ms,updated_ms)
+             VALUES ('w','x','page_watch','{}',1,1)",
+            [],
+        )
+        .unwrap();
+        let fk_ok: i64 = db
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_ok, 0);
+        let schema: String = db
+            .query_row("SELECT sql FROM sqlite_master WHERE name='trigger_events'", [], |r| r.get(0))
+            .unwrap();
+        assert!(schema.contains("REFERENCES \"triggers\"") || schema.contains("REFERENCES triggers("));
+        db.execute("DELETE FROM triggers WHERE id=7", []).unwrap();
+        let cascaded: i64 = db
+            .query_row("SELECT count(*) FROM trigger_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cascaded, 0);
     }
 
     #[test]
