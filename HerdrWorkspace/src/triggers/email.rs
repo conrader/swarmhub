@@ -475,7 +475,15 @@ fn parse_fetch(response: &Response) -> Option<Mail> {
             .map(|(_, value)| value.clone())
             .unwrap_or_default()
     };
-    let (from_name, from_address) = split_address(&decode_words(&get("from")));
+    // The address comes from the raw header; only the display name is decoded, so an encoded
+    // word can never supply or change the address. Two From headers count as no sender.
+    let from_count = headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case("from")).count();
+    let (raw_name, from_address) = if from_count == 1 {
+        split_address(&get("from"))
+    } else {
+        (String::new(), String::new())
+    };
+    let from_name = decode_words(&raw_name);
     Some(Mail {
         uid,
         from_name,
@@ -579,7 +587,7 @@ pub(crate) fn authentication(headers: &[(String, String)], from_address: &str) -
     let top = headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("authentication-results"))
-        .map(|(_, value)| value.to_ascii_lowercase())?;
+        .map(|(_, value)| without_comments(&value.to_ascii_lowercase()))?;
     let from_domain = from_address.rsplit_once('@').map_or("", |(_, d)| d).to_owned();
     let aligned = |domain: &str| {
         let domain = domain.trim().trim_matches(['<', '>', '"', '\'']);
@@ -603,7 +611,10 @@ pub(crate) fn authentication(headers: &[(String, String)], from_address: &str) -
         };
         match (method, outcome) {
             ("dmarc", "fail") => return Some(false),
-            ("dmarc", "pass") => verdict = true,
+            // DMARC must have judged this message's From domain.
+            ("dmarc", "pass") if !from_domain.is_empty() && property("header.from") == from_domain => {
+                verdict = true;
+            }
             ("dkim", "pass") if aligned(property("header.d")) || aligned(property("header.i")) => {
                 verdict = true;
             }
@@ -612,6 +623,36 @@ pub(crate) fn authentication(headers: &[(String, String)], from_address: &str) -
         }
     }
     Some(verdict)
+}
+
+/// Drops RFC 5322 comments `( … )` (nested, with backslash escapes) and quoted strings, so text
+/// a sender may have influenced inside them is never read as a result or property.
+fn without_comments(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in value.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if depth > 0 || quoted => escaped = true,
+            '"' if depth == 0 => {
+                quoted = !quoted;
+                out.push(' ');
+            }
+            '(' if !quoted => depth += 1,
+            ')' if !quoted && depth > 0 => {
+                depth -= 1;
+                out.push(' ');
+            }
+            _ if depth > 0 || quoted => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 pub(crate) fn passes(cfg: &EmailConfig, mail: &Mail) -> bool {
@@ -886,7 +927,7 @@ mod tests {
         assert_eq!(state, r#"{"v":77,"u":40}"#);
 
         // Second check: two new messages; one from an allowed sender, one not.
-        let header1 = "From: =?UTF-8?B?QW7DoQ==?= <Ana@Customer.com>\r\nSubject: =?utf-8?Q?Refund_please?=\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\nMessage-ID: <m1@customer.com>\r\nAuthentication-Results: mx.example.com; dkim=pass; spf=pass; dmarc=pass\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n";
+        let header1 = "From: =?UTF-8?B?QW7DoQ==?= <Ana@Customer.com>\r\nSubject: =?utf-8?Q?Refund_please?=\r\nDate: Tue, 1 Dec 2026 10:00:00 +0000\r\nMessage-ID: <m1@customer.com>\r\nAuthentication-Results: mx.example.com; dkim=pass header.d=customer.com; spf=pass; dmarc=pass header.from=customer.com\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n";
         let body1 = "--b1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nMy order =E2=80=94 #123 never arrived.=\r\n Please help.\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>html</p>\r\n--b1--\r\n";
         let header2 = "From: spam@else.net\r\nSubject: Win\r\nAuthentication-Results: mx; dmarc=pass\r\n\r\n";
         let fetch = format!(
@@ -1023,7 +1064,21 @@ mod tests {
         // A forged pass lower in the message does not count; only the receiving server's
         // topmost header does.
         let headers = parse_headers(
-            "Authentication-Results: mx.example.com; spf=fail smtp.mailfrom=customer.com; dmarc=none\r\nAuthentication-Results: forged; dmarc=pass\r\n",
+            "Authentication-Results: mx.example.com; spf=fail smtp.mailfrom=customer.com; dmarc=none\r\nAuthentication-Results: forged; dmarc=pass header.from=customer.com\r\n",
+        );
+        assert_eq!(authentication(&headers, from), Some(false));
+        // DMARC passing for another domain does not vouch for this From.
+        let headers = parse_headers("Authentication-Results: mx; dmarc=pass header.from=attacker.net\r\n");
+        assert_eq!(authentication(&headers, from), Some(false));
+        let headers = parse_headers("Authentication-Results: mx; dmarc=pass (p=NONE) header.from=customer.com\r\n");
+        assert_eq!(authentication(&headers, from), Some(true));
+        // Text inside comments or quotes is never read as a result or a property.
+        let headers = parse_headers(
+            "Authentication-Results: mx; spf=fail (helo=x; dmarc=pass header.from=customer.com) smtp.mailfrom=evil.net\r\n",
+        );
+        assert_eq!(authentication(&headers, from), Some(false));
+        let headers = parse_headers(
+            "Authentication-Results: mx; dkim=pass (header.d=customer.com) header.d=evil.net\r\n",
         );
         assert_eq!(authentication(&headers, from), Some(false));
         // The server id itself (first part) is not read as a result.
@@ -1064,6 +1119,37 @@ mod tests {
         assert!(!passes(&cfg, &mail("x@evil.net, ana@customer.com")));
         cfg.from = vec!["*".into()];
         assert!(!passes(&cfg, &mail("a@b@c")), "an unparseable sender never matches a sender filter");
+    }
+
+    #[test]
+    fn encoded_words_and_repeated_from_headers_cannot_supply_the_sender() {
+        // An encoded display name that decodes to an address does not become the address.
+        let block = format!(
+            "From: =?UTF-8?B?{}?= <x@evil.net>\r\nAuthentication-Results: mx; dmarc=pass header.from=evil.net\r\n",
+            STANDARD.encode("ana@customer.com")
+        );
+        let response = Response {
+            parts: vec![
+                Part::Text(b"* 1 FETCH (UID 5 BODY[HEADER.FIELDS (FROM)] {0}".to_vec()),
+                Part::Literal(block.into_bytes()),
+                Part::Text(b")".to_vec()),
+            ],
+        };
+        let mail = parse_fetch(&response).unwrap();
+        assert_eq!(mail.from_address, "x@evil.net");
+        assert_eq!(mail.from_name, "ana@customer.com");
+        let response = Response {
+            parts: vec![
+                Part::Text(b"* 1 FETCH (UID 6 BODY[HEADER.FIELDS (FROM)] {0}".to_vec()),
+                Part::Literal(b"From: ana@customer.com\r\nFrom: x@evil.net\r\n".to_vec()),
+                Part::Text(b")".to_vec()),
+            ],
+        };
+        assert_eq!(parse_fetch(&response).unwrap().from_address, "");
+        // Bots can never request, fill or receive mailbox password entries.
+        assert!(crate::vault::workload::reserved_name("imap imap.gmail.com work"));
+        assert!(crate::vault::workload::reserved_name("IMAP imap.gmail.com"));
+        assert!(!crate::vault::workload::reserved_name("imaps-token"));
     }
 
     #[test]
