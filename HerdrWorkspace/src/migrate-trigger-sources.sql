@@ -1,5 +1,5 @@
 BEGIN IMMEDIATE;
--- Adds the 'page_watch' trigger source (watch a web page, JSON endpoint or feed).
+-- Adds the 'page_watch' (web page, JSON endpoint or feed) and 'email' (IMAP mailbox) trigger sources.
 -- SQLite cannot change a CHECK constraint in place, so both tables are rebuilt. With foreign
 -- keys on, the events table is copied and dropped first so dropping the old triggers table
 -- cascades nothing; renaming the new triggers table rewrites the new events table's reference.
@@ -7,7 +7,7 @@ CREATE TABLE triggers_new (
   id INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
   owner_bot TEXT NOT NULL,
-  source_kind TEXT NOT NULL CHECK(source_kind IN ('github','health_probe','routine_escalation','webhook','page_watch')),
+  source_kind TEXT NOT NULL CHECK(source_kind IN ('github','health_probe','routine_escalation','webhook','page_watch','email')),
   config_json TEXT NOT NULL,
   remediation_scope TEXT NOT NULL DEFAULT 'investigate_only'
     CHECK(remediation_scope IN ('investigate_only','draft_pr_or_brief','auto_remediate_with_review')),

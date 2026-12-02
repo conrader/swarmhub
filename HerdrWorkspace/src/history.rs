@@ -877,7 +877,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-triggers.sql"),
         include_str!("migrate-bot-missions.sql"),
         include_str!("migrate-codex-quota.sql"),
-        include_str!("migrate-page-watch.sql"),
+        include_str!("migrate-trigger-sources.sql"),
     ]
 }
 
