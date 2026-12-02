@@ -46,7 +46,7 @@ import SwiftUI
         let folder = "/Users/you/swarmhub-agents"
         return HerdrLocalReport(version: "0.8.0", target: "aarch64-macos", canInstall: true, program: "/Users/you/.local/bin/swarmhub-herdr", port: HerdrServer.defaultPort,
             service: .init(installed: true, loaded: true, answers: true, pid: 4242, label: "service"), core: .init(installed: true, path: "/Users/you/.local/bin/hc", version: "0.1.21", running: true),
-            programs: [.init(id: "one", name: "Claude", installed: found, template: "starter-one", how: "Install Claude Code on this computer from claude.com/claude-code, then sign in from SwarmHub.",
+            programs: [.init(id: "one", name: "Claude", installed: found, template: "starter-one", how: "Install curl and bash on this computer, then choose Install in SwarmHub.",
                              firstTime: "The first time, Claude Code asks whether it may work in your bots’ folder (\(folder)). “Yes, I trust this folder” lets it read, change and run files there."),
                        .init(id: "two", name: "Codex", installed: found, template: "starter-two", how: "Install Codex on this computer from developers.openai.com/codex, then sign in from SwarmHub.",
                              firstTime: "The first time, Codex asks you to review three small commands that SwarmHub adds so the app can show Codex’s steps and save its replies. They only report what Codex does. “Trust all and continue” lets Codex run them.")],

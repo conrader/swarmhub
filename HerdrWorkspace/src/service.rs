@@ -120,7 +120,7 @@ const PROGRAMS: [Program; 5] = [
         template: "swarmhub-claude",
         wrapper: "run-claude --workspace-approvals --workspace-preview",
         description: "Claude Code with replies saved to SwarmHub",
-        how: "Install Claude Code on this computer from claude.com/claude-code, then sign in from SwarmHub.",
+        how: "Install curl and bash on this computer, then choose Install in SwarmHub.",
         first_time: "SwarmHub prepares Claude Code’s folder trust for each private workspace it creates.",
     },
     Program {
@@ -1514,25 +1514,83 @@ fn did_lines(said: &Value) -> Vec<String> {
 
 // MARK: The AI programs, for an app on another machine
 
-/// What installs each program that npm carries. The others have an installer of their own, named in `how`.
-fn npm_package(id: &str) -> Option<&'static str> {
+/// How the server installs a program by itself: with npm, or with the maker's own installer script.
+#[derive(Debug, PartialEq)]
+enum Installer {
+    Npm(&'static str),
+    /// Anthropic's native installer for Claude Code (`curl -fsSL https://claude.ai/install.sh | bash`), which puts
+    /// `claude` in `~/.local/bin`, one of the folders the service searches and gives its agents (`usual_folders`).
+    Script(&'static str),
+}
+
+/// What installs each program. The others have an installer of their own, named in `how`.
+fn installer(id: &str) -> Option<Installer> {
     match id {
-        "codex" => Some("@openai/codex"),
-        "opencode" => Some("@opencode/cli"),
-        "gemini" => Some("@google/gemini-cli"),
+        "claude" => Some(Installer::Script("https://claude.ai/install.sh")),
+        "codex" => Some(Installer::Npm("@openai/codex")),
+        "opencode" => Some(Installer::Npm("@opencode/cli")),
+        "gemini" => Some(Installer::Npm("@google/gemini-cli")),
         _ => None,
     }
+}
+
+/// Whether what `installer` needs is on this server: npm, or curl and bash for a script.
+fn can_run(installer: &Installer, folders: &[PathBuf]) -> bool {
+    match installer {
+        Installer::Npm(_) => find("npm", folders).is_some(),
+        Installer::Script(_) => find("curl", folders).is_some() && find("bash", folders).is_some(),
+    }
+}
+
+/// The last line a failed installer wrote, short.
+fn last_line(err: &str, otherwise: &str) -> String {
+    err.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or(otherwise).chars().take(300).collect()
+}
+
+/// Runs `installer` as the service's own user, with fixed arguments only. A script is downloaded to a private file
+/// first (https only) and run from there with bash, as its maker's one-line install does.
+fn run_installer(installer: &Installer, name: &str, folders: &[PathBuf], scratch: &Path) -> Result<(), Stop> {
+    match installer {
+        Installer::Npm(package) => {
+            let npm = find("npm", folders).ok_or_else(|| Stop::failed("npm is not on this server."))?;
+            let ran = run_program(&npm, &["install".into(), "-g".into(), (*package).into()], &[], Duration::from_secs(600))
+                .map_err(|_| Stop::failed(format!("npm could not install {package} within ten minutes.")))?;
+            if !ran.ok {
+                return Err(Stop::failed(format!("npm could not install {package}: {}", last_line(&ran.err, "npm failed."))));
+            }
+        }
+        Installer::Script(url) => {
+            let (Some(curl), Some(bash)) = (find("curl", folders), find("bash", folders)) else {
+                return Err(Stop::failed("curl and bash are needed on this server to install it."));
+            };
+            private_folder(scratch).map_err(|e| Stop::failed(e.to_string()))?;
+            let script = tempfile::Builder::new().prefix("install-").suffix(".sh").tempfile_in(scratch)
+                .map_err(|e| Stop::failed(e.to_string()))?;
+            let file = script.path().to_string_lossy().into_owned();
+            let fetched = run_program(&curl, &["-fsSL".into(), "--proto".into(), "=https".into(), "--max-time".into(), "120".into(),
+                                               "-o".into(), file.clone(), (*url).into()], &[], Duration::from_secs(150))
+                .map_err(|_| Stop::failed(format!("{name}'s installer could not be downloaded in time.")))?;
+            if !fetched.ok {
+                return Err(Stop::failed(format!("{name}'s installer could not be downloaded: {}", last_line(&fetched.err, "curl failed."))));
+            }
+            let ran = run_program(&bash, &[file], &[], Duration::from_secs(600))
+                .map_err(|_| Stop::failed(format!("{name} could not be installed within ten minutes.")))?;
+            if !ran.ok {
+                return Err(Stop::failed(format!("{name} could not be installed: {}", last_line(&ran.err, "The installer failed."))));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The server's AI programs as `service status` lists them, with whether this server can install each.
 fn ai_inventory() -> Result<Value, Stop> {
     let places = Places::from_env()?;
     let folders = search_folders(&places.home);
-    let npm = find("npm", &folders).is_some();
     let mut report = look(&places, &asked(std::iter::empty())?, &folders);
     let mut programs = report["programs"].take();
     for program in programs.as_array_mut().into_iter().flatten() {
-        let installable = npm && program["id"].as_str().and_then(npm_package).is_some();
+        let installable = program["id"].as_str().and_then(installer).is_some_and(|installer| can_run(&installer, &folders));
         program["can_install"] = json!(installable && program["installed"] == false);
     }
     Ok(json!({"programs": programs, "can_add_ai": true}))
@@ -1551,7 +1609,7 @@ fn ai_answer(result: Result<Value, Stop>) -> axum::response::Response {
 }
 
 /// `GET /api/ais`: what `service status` says about the AI programs here. `POST /api/ais/{id}` registers one
-/// that is installed (`service add-ai`). `POST /api/ais/{id}/install` installs one npm carries, then registers
+/// that is installed (`service add-ai`). `POST /api/ais/{id}/install` installs one (`installer`), then registers
 /// it. Signing in is `ai_sign_in.rs`: the server runs the program's own login, and the app shows it.
 pub(crate) fn routes() -> axum::Router<crate::Workspace> {
     use axum::routing::{get, post};
@@ -1571,15 +1629,10 @@ pub(crate) fn routes() -> axum::Router<crate::Workspace> {
                 let program = PROGRAMS.iter().find(|program| program.id == id)
                     .ok_or_else(|| Stop::failed("Choose a supported AI program."))?;
                 if find(program.bin, &folders).is_none() {
-                    let (Some(package), Some(npm)) = (npm_package(&id), find("npm", &folders)) else {
+                    let Some(installer) = installer(&id).filter(|installer| can_run(installer, &folders)) else {
                         return Err(Stop::new("manual_install", program.how));
                     };
-                    let ran = run_program(&npm, &["install".into(), "-g".into(), package.into()], &[], Duration::from_secs(600))
-                        .map_err(|_| Stop::failed(format!("npm could not install {package} within ten minutes.")))?;
-                    if !ran.ok {
-                        let why: String = ran.err.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("npm failed.").chars().take(300).collect();
-                        return Err(Stop::failed(format!("npm could not install {package}: {why}")));
-                    }
+                    run_installer(&installer, program.full, &folders, &places.data.join("installers"))?;
                 }
                 add_ai(&places, &id, &search_folders(&places.home))?;
                 ai_inventory()
@@ -1900,6 +1953,38 @@ mod tests {
             data: root.join("state"),
             agents: root.join("agents"),
         }
+    }
+
+    #[test]
+    fn claude_code_installs_with_its_native_installer_and_the_rest_with_npm() {
+        assert_eq!(installer("claude"), Some(Installer::Script("https://claude.ai/install.sh")));
+        assert_eq!(installer("codex"), Some(Installer::Npm("@openai/codex")));
+        assert_eq!(installer("antigravity"), None);
+        let scratch = tempfile::tempdir().unwrap();
+        let bin = scratch.path().join("tools");
+        fs::create_dir_all(&bin).unwrap();
+        let folders = [bin.clone()];
+        let tool = |name: &str, body: &str| {
+            let file = bin.join(name);
+            fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let script = installer("claude").unwrap();
+        assert!(!can_run(&script, &folders), "no curl or bash: the server cannot install it");
+        // Nothing is downloaded: this curl writes an installer that puts a `claude` in the tools folder, and this
+        // bash runs it with sh. The URL and the file are fixed arguments, never a shell line.
+        let claude = bin.join("claude");
+        tool("curl", &format!(
+            "[ \"$1 $2 $3 $4 $5\" = '-fsSL --proto =https --max-time 120' ] || exit 7\n[ \"$8\" = https://claude.ai/install.sh ] || exit 8\nprintf '#!/bin/sh\\ntouch {0}; chmod 755 {0}\\n' > \"$7\"",
+            claude.display()));
+        tool("bash", "exec /bin/sh \"$@\"");
+        assert!(can_run(&script, &folders));
+        run_installer(&script, "Claude Code", &folders, &scratch.path().join("installers")).unwrap();
+        assert!(find("claude", &folders).is_some(), "the installed program is found where registering looks");
+        assert!(fs::read_dir(scratch.path().join("installers")).unwrap().next().is_none(), "the downloaded installer is removed");
+        tool("bash", "echo 'Unsupported platform' >&2; exit 1");
+        let failed = run_installer(&script, "Claude Code", &folders, &scratch.path().join("installers")).unwrap_err();
+        assert_eq!(failed.message, "Claude Code could not be installed: Unsupported platform");
     }
 
     #[test]
