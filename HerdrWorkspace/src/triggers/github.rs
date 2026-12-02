@@ -17,7 +17,7 @@ use std::process::Command;
 pub(crate) struct GitHubConfig {
     /// `owner/repo` (e.g. `"acme/backend"`).
     pub repo: String,
-    /// `ci_failure` | `pr_review_comments` | `merge_conflict` | `labeled_issues`.
+    /// `ci_failure` | `ci_success` | `pr_review_comments` | `merge_conflict` | `labeled_issues`.
     #[serde(default = "default_watch")]
     pub watch: String,
     /// Optional pull request number (for PR-scoped watches).
@@ -71,10 +71,10 @@ pub(crate) fn validate_config(cfg: &GitHubConfig) -> Result<(), String> {
     }
     if !matches!(
         cfg.watch.as_str(),
-        "ci_failure" | "pr_review_comments" | "merge_conflict" | "labeled_issues"
+        "ci_failure" | "ci_success" | "pr_review_comments" | "merge_conflict" | "labeled_issues"
     ) {
         return Err(
-            "GitHub `watch` must be 'ci_failure', 'pr_review_comments', 'merge_conflict', or 'labeled_issues'."
+            "GitHub `watch` must be 'ci_failure', 'ci_success', 'pr_review_comments', 'merge_conflict', or 'labeled_issues'."
                 .into(),
         );
     }
@@ -139,6 +139,54 @@ async fn get_json(
     }
     let parsed = serde_json::from_slice(&bytes).map_err(|_| None)?;
     Ok((Some(parsed), new_etag))
+}
+
+/// Reports a commit whose checks have all finished without a failure (at least one check, none
+/// still running, and no failing or pending legacy status). One event per commit.
+pub(crate) fn detect_ci_success(
+    repo: &str,
+    sha: &str,
+    check_runs: Option<&Value>,
+    legacy_status: Option<&Value>,
+) -> Option<(String, String, Value)> {
+    let runs = check_runs
+        .and_then(|v| v["check_runs"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let statuses = legacy_status
+        .and_then(|v| v["statuses"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    if runs.is_empty() && statuses.is_empty() {
+        return None;
+    }
+    // Only one page of checks is read; a pass is claimed only when every check was seen.
+    let total = check_runs
+        .and_then(|v| v["total_count"].as_u64())
+        .unwrap_or(runs.len() as u64);
+    if total > runs.len() as u64 {
+        return None;
+    }
+    let runs_green = runs.iter().all(|r| {
+        r["status"] == "completed"
+            && matches!(r["conclusion"].as_str(), Some("success" | "neutral" | "skipped"))
+    });
+    let statuses_green = statuses
+        .iter()
+        .all(|s| s["state"].as_str() == Some("success"));
+    if !runs_green || !statuses_green {
+        return None;
+    }
+    let count = runs.len() + statuses.len();
+    Some((
+        format!("ci_pass:{repo}:{sha}"),
+        format!(
+            "GitHub CI passed on {repo}@{:.8} ({count} check{}).",
+            sha,
+            if count == 1 { "" } else { "s" }
+        ),
+        json!({"repo": repo, "sha": sha, "checks": count, "conclusion": "success"}),
+    ))
 }
 
 /// Evaluates a GitHub Check Runs JSON response + optional legacy commit status JSON for failures.
@@ -321,7 +369,7 @@ pub(crate) async fn poll(
             }
         }
         _ => {
-            // `ci_failure` for either a PR head SHA or configured branch/ref.
+            // `ci_failure` / `ci_success` for either a PR head SHA or configured branch/ref.
             let (sha, new_etag) = if let Some(pr_num) = cfg.pr_number {
                 let url = format!("{api}/pulls/{pr_num}");
                 match get_json(client, &url, token.as_deref(), None).await {
@@ -339,7 +387,7 @@ pub(crate) async fn poll(
                     etag.map(str::to_owned),
                 )
             };
-            let runs_url = format!("{api}/commits/{sha}/check-runs?filter=latest&per_page=50");
+            let runs_url = format!("{api}/commits/{sha}/check-runs?filter=latest&per_page=100");
             let status_url = format!("{api}/commits/{sha}/status");
             let runs = get_json(client, &runs_url, token.as_deref(), etag).await;
             let (runs_val, runs_etag) = match runs {
@@ -351,10 +399,15 @@ pub(crate) async fn poll(
                 .await
                 .ok()
                 .and_then(|(v, _)| v);
-            match detect_ci_failure(&cfg.repo, &sha, runs_val.as_ref(), legacy.as_ref()) {
+            let detected = if cfg.watch == "ci_success" {
+                detect_ci_success(&cfg.repo, &sha, runs_val.as_ref(), legacy.as_ref())
+            } else {
+                detect_ci_failure(&cfg.repo, &sha, runs_val.as_ref(), legacy.as_ref())
+            };
+            match detected {
                 Some((dedupe_key, summary, payload)) => CheckOutcome::Triggered {
                     dedupe_key,
-                    severity: "normal",
+                    severity: if cfg.watch == "ci_success" { "clean" } else { "normal" },
                     summary,
                     payload,
                     etag: runs_etag,
@@ -368,6 +421,35 @@ pub(crate) async fn poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ci_success_needs_every_check_finished_and_green() {
+        let green = json!({"check_runs": [
+            {"status": "completed", "conclusion": "success"},
+            {"status": "completed", "conclusion": "skipped"}
+        ]});
+        let (key, summary, _) = detect_ci_success("acme/api", "0123456789abcdef", Some(&green), None).unwrap();
+        assert_eq!(key, "ci_pass:acme/api:0123456789abcdef");
+        assert_eq!(summary, "GitHub CI passed on acme/api@01234567 (2 checks).");
+        let running = json!({"check_runs": [{"status": "in_progress", "conclusion": null}]});
+        assert!(detect_ci_success("acme/api", "s", Some(&running), None).is_none());
+        let failed = json!({"check_runs": [{"status": "completed", "conclusion": "failure"}]});
+        assert!(detect_ci_success("acme/api", "s", Some(&failed), None).is_none());
+        let pending = json!({"statuses": [{"state": "pending"}]});
+        assert!(detect_ci_success("acme/api", "s", Some(&green), Some(&pending)).is_none());
+        assert!(detect_ci_success("acme/api", "s", Some(&json!({"check_runs": []})), None).is_none());
+        // More checks than one page shows: not claimed as passed.
+        let partial = json!({"total_count": 140, "check_runs": [{"status": "completed", "conclusion": "success"}]});
+        assert!(detect_ci_success("acme/api", "s", Some(&partial), None).is_none());
+        assert!(validate_config(&GitHubConfig {
+            repo: "acme/api".into(),
+            watch: "ci_success".into(),
+            pr_number: None,
+            git_ref: Some("main".into()),
+            label: None,
+        })
+        .is_ok());
+    }
 
     #[test]
     fn detects_check_run_and_legacy_commit_status_failures_and_pr_events() {

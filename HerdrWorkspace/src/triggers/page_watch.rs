@@ -13,6 +13,11 @@
 //!
 //! The last-seen state is kept in the trigger's `etag` column, which other sources use for
 //! their own conditional-request state.
+//!
+//! A private page or API can be watched with a token from the Vault (`auth_entry` on the
+//! trigger). The entry must be named `watch <host>` or `watch <host> <label>` for the URL's
+//! exact host, the URL must be HTTPS, and redirects are never followed, so the token only ever
+//! goes to the host the person saved it for. Bots cannot request, fill or read such entries.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -77,6 +82,56 @@ pub(crate) enum WatchOutcome {
     },
     /// The page could not be fetched or read; keep the previous state.
     Failed { error: String },
+    /// The server refused the saved token (401/403): retrying will not help.
+    Refused { error: String },
+}
+
+/// The Vault entry was saved for this URL's host: `watch <host>` or `watch <host> <label>`.
+pub(crate) fn entry_matches_url(entry: &str, url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    entry
+        .strip_prefix("watch ")
+        .and_then(|rest| rest.split(' ').next())
+        .is_some_and(|named| !named.is_empty() && named.eq_ignore_ascii_case(host))
+        && crate::vault::valid_name(entry)
+}
+
+/// Checks a page watch's `auth_entry` against its URL.
+pub(crate) fn validate_auth(cfg: &PageWatchConfig, entry: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(cfg.url()).map_err(|_| "Invalid watch URL.".to_owned())?;
+    if parsed.scheme() != "https" {
+        return Err("A watch that sends a saved token must use https://.".into());
+    }
+    if !entry_matches_url(entry, cfg.url()) {
+        return Err(format!(
+            "auth_entry must name a Vault entry called `watch {host}` or `watch {host} <label>`, so the token can only be sent to {host}.",
+            host = parsed.host_str().unwrap_or("the host")
+        ));
+    }
+    Ok(())
+}
+
+/// The header a saved value becomes: `Header-Name: value` as written, otherwise a bearer token.
+fn auth_header(value: &str) -> Option<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+    let value = value.trim();
+    if let Some((name, rest)) = value.split_once(':')
+        && !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Some((
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok()?,
+            reqwest::header::HeaderValue::from_str(rest.trim()).ok()?,
+        ));
+    }
+    Some((
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {value}")).ok()?,
+    ))
 }
 
 fn valid_path(path: &str) -> bool {
@@ -120,30 +175,70 @@ pub(crate) fn validate_config(cfg: &PageWatchConfig) -> Result<(), String> {
 }
 
 /// Fetches the watched URL and compares it with `previous` (the stored state). Zero model calls.
+/// `credential` is the saved Vault value for a private page; the caller has checked that it was
+/// saved for this URL's host.
 pub(crate) async fn check(
     client: &reqwest::Client,
     cfg: &PageWatchConfig,
     previous: Option<&str>,
+    credential: Option<&str>,
 ) -> WatchOutcome {
-    match fetch(client, cfg.url()).await {
+    let header = match credential.map(auth_header) {
+        None => None,
+        Some(Some(header)) => Some(header),
+        Some(None) => {
+            return WatchOutcome::Refused {
+                error: "The saved token cannot be sent as an HTTP header.".into(),
+            };
+        }
+    };
+    match fetch(client, cfg.url(), header).await {
         Ok(body) => evaluate(cfg, &body, previous),
-        Err(error) => WatchOutcome::Failed { error },
+        Err((error, true)) => WatchOutcome::Refused { error },
+        Err((error, false)) => WatchOutcome::Failed { error },
     }
 }
 
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let mut response = client
+async fn fetch(
+    client: &reqwest::Client,
+    url: &str,
+    auth: Option<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
+) -> Result<String, (String, bool)> {
+    let authed = auth.is_some();
+    // A request carrying a saved token never follows a redirect, so the token cannot be
+    // forwarded to another host.
+    let private_client;
+    let client = if authed {
+        private_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|error| (error.to_string(), false))?;
+        &private_client
+    } else {
+        client
+    };
+    let mut request = client
         .get(url)
-        .header(reqwest::header::USER_AGENT, "SwarmHub-PageWatch/1")
+        .header(reqwest::header::USER_AGENT, "SwarmHub-PageWatch/1");
+    if let Some((name, value)) = auth {
+        request = request.header(name, value);
+    }
+    let mut response = request
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| (error.to_string(), false))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("HTTP {}", status.as_u16()));
+        let refused = authed && matches!(status.as_u16(), 401 | 403);
+        return Err((format!("HTTP {}", status.as_u16()), refused));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| (error.to_string(), false))?
+    {
         let room = MAX_BODY_BYTES.saturating_sub(bytes.len());
         bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
         if bytes.len() >= MAX_BODY_BYTES {
@@ -493,7 +588,9 @@ mod tests {
             WatchOutcome::Baseline { state }
             | WatchOutcome::Unchanged { state }
             | WatchOutcome::Changed { state, .. } => state.clone(),
-            WatchOutcome::Failed { error } => panic!("unexpected failure: {error}"),
+            WatchOutcome::Failed { error } | WatchOutcome::Refused { error } => {
+                panic!("unexpected failure: {error}")
+            }
         }
     }
 
@@ -609,6 +706,26 @@ mod tests {
         assert!(matches!(evaluate(&cfg, "<html>nope</html>", None), WatchOutcome::Failed { .. }));
         // An empty but real feed is a valid baseline.
         assert!(matches!(evaluate(&cfg, "<rss><channel></channel></rss>", None), WatchOutcome::Baseline { .. }));
+    }
+
+    #[test]
+    fn saved_tokens_are_bound_to_https_and_the_exact_host() {
+        let cfg = PageWatchConfig::JsonValue {
+            url: "https://api.tracker.example/v1/status".into(),
+            field: "state".into(),
+        };
+        assert!(validate_auth(&cfg, "watch api.tracker.example").is_ok());
+        assert!(validate_auth(&cfg, "watch api.tracker.example prod").is_ok());
+        for entry in ["watch tracker.example", "watch api.tracker.example.evil.net", "imap api.tracker.example", "github token"] {
+            assert!(validate_auth(&cfg, entry).is_err(), "{entry}");
+        }
+        let plain = PageWatchConfig::PageChange { url: "http://api.tracker.example/".into() };
+        assert!(validate_auth(&plain, "watch api.tracker.example").is_err());
+        let (name, value) = auth_header("X-Api-Key: abc123").unwrap();
+        assert_eq!((name.as_str(), value.to_str().unwrap()), ("x-api-key", "abc123"));
+        let (name, value) = auth_header("tok_123").unwrap();
+        assert_eq!((name.as_str(), value.to_str().unwrap()), ("authorization", "Bearer tok_123"));
+        assert!(crate::vault::workload::reserved_name("watch api.tracker.example"));
     }
 
     #[test]

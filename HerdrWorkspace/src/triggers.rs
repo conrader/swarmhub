@@ -168,14 +168,22 @@ fn resolve_owner_bot(db: &Connection, reference: &str) -> rusqlite::Result<Optio
 
 /// The key under a trigger's config that holds its optional plain-language condition.
 const ONLY_IF: &str = "only_if";
+/// The key under a page watch's config naming its `watch <host> …` Vault token.
+const AUTH_ENTRY: &str = "auth_entry";
 
 /// A trigger's source config without the plain-language condition, for the source parser.
 fn source_config(config: &Value) -> Value {
     let mut config = config.clone();
     if let Some(object) = config.as_object_mut() {
         object.remove(ONLY_IF);
+        object.remove(AUTH_ENTRY);
     }
     config
+}
+
+/// A page watch's Vault token entry, if it has one.
+fn auth_entry(config: &Value) -> Option<&str> {
+    config.get(AUTH_ENTRY).and_then(Value::as_str)
 }
 
 /// The trigger's plain-language condition, if any ("only customer complaints").
@@ -272,6 +280,16 @@ pub(crate) fn create(
         }
     }
     let source_val = source_config(&config_val);
+    let auth = match config_val.get(AUTH_ENTRY) {
+        None => None,
+        Some(Value::String(entry)) if kind == "page_watch" => Some(entry.as_str()),
+        Some(_) => {
+            return Ok(Err(
+                "auth_entry is only for page_watch triggers, as the name of a `watch <host>` Vault entry."
+                    .into(),
+            ));
+        }
+    };
     match kind.as_str() {
         "github" => {
             let parsed: github::GitHubConfig = match serde_json::from_value(source_val.clone()) {
@@ -315,6 +333,11 @@ pub(crate) fn create(
                 Err(_) => return Ok(Err("Invalid page_watch config (expected {watch: 'page_change'|'text_appears'|'json_value'|'new_items'|'feed', url, ...}).".into())),
             };
             if let Err(why) = page_watch::validate_config(&parsed) {
+                return Ok(Err(why));
+            }
+            if let Some(entry) = auth
+                && let Err(why) = page_watch::validate_auth(&parsed, entry)
+            {
                 return Ok(Err(why));
             }
         }
@@ -795,8 +818,16 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                                 "UPDATE triggers SET etag=?2,last_checked_ms=?3,next_check_ms=?4 WHERE id=?1",
                                 params![trigger.id, etag, ctx.now, next_ms],
                             )?;
-                            if let Some((_, true)) =
-                                fire_event(ctx, trigger.id, dedupe_key, severity, summary, payload)?
+                            // A passing commit is news once, not again after every cooldown.
+                            let reported: bool = cfg.watch == "ci_success"
+                                && ctx.db.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM trigger_events WHERE trigger_id=?1 AND dedupe_key=?2)",
+                                    params![trigger.id, dedupe_key],
+                                    |row| row.get(0),
+                                )?;
+                            if !reported
+                                && let Some((_, true)) =
+                                    fire_event(ctx, trigger.id, dedupe_key, severity, summary, payload)?
                             {
                                 woke = true;
                             }
@@ -833,7 +864,20 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                 let Ok(cfg) = serde_json::from_value::<page_watch::PageWatchConfig>(source_config(&trigger.config)) else {
                     continue;
                 };
-                let outcome = page_watch::check(client, &cfg, trigger.etag.as_deref()).await;
+                let credential = match auth_entry(&trigger.config) {
+                    None => Ok(None),
+                    // Re-checked before sending: the token only goes to the host it was saved for.
+                    Some(entry) if page_watch::validate_auth(&cfg, entry).is_err() => Err(
+                        "This watch's Vault entry is not saved for its host; create it again.".to_owned(),
+                    ),
+                    Some(entry) => vault_secret(w, entry).map(Some),
+                };
+                let outcome = match credential {
+                    Ok(credential) => {
+                        page_watch::check(client, &cfg, trigger.etag.as_deref(), credential.as_deref()).await
+                    }
+                    Err(error) => page_watch::WatchOutcome::Refused { error },
+                };
                 let _ = bots::write(&w.history, |ctx| {
                     if let Some((true, _)) = apply_page_watch(ctx, &trigger, next_ms, &outcome)? {
                         woke = true;
@@ -845,20 +889,11 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                 let Ok(cfg) = serde_json::from_value::<email::EmailConfig>(source_config(&trigger.config)) else {
                     continue;
                 };
-                let password = match &w.vault {
+                let password = if email::validate_config(&cfg).is_err() {
                     // Re-checked at send time: the password only ever goes to the host it was saved for.
-                    _ if email::validate_config(&cfg).is_err() => Err(
-                        "This mail trigger's Vault entry is not saved for its server; create it again.".to_owned(),
-                    ),
-                    None => Err("Configure a vault key on the workspace host, then save the mailbox password there.".to_owned()),
-                    Some(vault) => match vault.lookup(&w.history, &cfg.password_entry) {
-                        Ok(Some(password)) => Ok(password),
-                        Ok(None) => Err(format!(
-                            "The Vault has no entry named \"{}\" for this mailbox's password.",
-                            cfg.password_entry
-                        )),
-                        Err(_) => Err("The Vault could not be read.".to_owned()),
-                    },
+                    Err("This mail trigger's Vault entry is not saved for its server; create it again.".to_owned())
+                } else {
+                    vault_secret(w, &cfg.password_entry)
                 };
                 let outcome = match password {
                     Ok(password) => email::check(&cfg, &password, trigger.etag.as_deref()).await,
@@ -879,6 +914,44 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
     }
 }
 
+/// Reads a trigger's saved secret from the Vault, or says plainly why it cannot.
+fn vault_secret(w: &Workspace, entry: &str) -> Result<String, String> {
+    let Some(vault) = &w.vault else {
+        return Err("Configure a vault key on the workspace host, then save the secret there.".to_owned());
+    };
+    match vault.lookup(&w.history, entry) {
+        Ok(Some(secret)) => Ok(secret),
+        Ok(None) => Err(format!("The Vault has no entry named \"{entry}\".")),
+        Err(_) => Err("The Vault could not be read.".to_owned()),
+    }
+}
+
+/// Pauses a trigger whose saved credential was refused or is missing, and tells its owner.
+fn pause_for_credential(ctx: &Ctx<'_>, trigger: &Trigger, what: &str, error: &str) -> rusqlite::Result<()> {
+    let reason = format!("{what} failed: {}", plans::one_line(error, 240));
+    ctx.db.execute(
+        "UPDATE triggers SET circuit_open=1,circuit_reason=?2,last_checked_ms=?3,updated_ms=?3 WHERE id=?1",
+        params![trigger.id, reason, ctx.now],
+    )?;
+    entry(
+        ctx,
+        &trigger.owner_bot,
+        "notice",
+        &format!(
+            "Trigger \"{}\" is paused: {}. Fix the saved secret or Vault entry, then reset the trigger.",
+            trigger.name,
+            plans::one_line(error, 240)
+        ),
+        About {
+            code: Some("trigger_circuit_open"),
+            ..About::default()
+        },
+        true,
+        true,
+    )?;
+    Ok(())
+}
+
 /// Stores a page watch's check result and fires on a real change. Returns
 /// `Some((dispatched, event_id))` when an event was recorded.
 pub(crate) fn apply_page_watch(
@@ -894,6 +967,10 @@ pub(crate) fn apply_page_watch(
                 "UPDATE triggers SET etag=?2,last_checked_ms=?3,next_check_ms=?4 WHERE id=?1",
                 params![trigger.id, state, ctx.now, next_ms],
             )?;
+            Ok(None)
+        }
+        WatchOutcome::Refused { error } => {
+            pause_for_credential(ctx, trigger, "Signing in to the watched page", error)?;
             Ok(None)
         }
         WatchOutcome::Failed { .. } => {
@@ -963,27 +1040,7 @@ pub(crate) fn apply_email(
             Ok(0)
         }
         EmailOutcome::Failed { error, sign_in: true } => {
-            let reason = format!("Mailbox sign-in failed: {}", plans::one_line(error, 240));
-            ctx.db.execute(
-                "UPDATE triggers SET circuit_open=1,circuit_reason=?2,last_checked_ms=?3,updated_ms=?3 WHERE id=?1",
-                params![trigger.id, reason, ctx.now],
-            )?;
-            entry(
-                ctx,
-                &trigger.owner_bot,
-                "notice",
-                &format!(
-                    "Mail trigger \"{}\" is paused: {}. Fix the password or Vault entry, then reset the trigger.",
-                    trigger.name,
-                    plans::one_line(error, 240)
-                ),
-                About {
-                    code: Some("trigger_circuit_open"),
-                    ..About::default()
-                },
-                true,
-                true,
-            )?;
+            pause_for_credential(ctx, trigger, "Mailbox sign-in", error)?;
             Ok(0)
         }
     }

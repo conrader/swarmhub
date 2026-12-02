@@ -238,6 +238,74 @@ fn plain(text: &str, limit: usize) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(limit).collect()
 }
 
+/// A readable summary for the GitHub events Grok Bot can trigger on: PRs, reviews, comments,
+/// review threads, assignments and CI results.
+fn github_summary(event: &str, action: &str, repo: &str, payload: &Value) -> (&'static str, String) {
+    let number = payload
+        .pointer("/pull_request/number")
+        .or_else(|| payload.pointer("/issue/number"))
+        .and_then(Value::as_u64)
+        .map(|n| format!("#{n}"))
+        .unwrap_or_default();
+    let title = text_at(payload, "/pull_request/title")
+        .or_else(|| text_at(payload, "/issue/title"))
+        .map(|t| format!(" \"{}\"", plain(t, 120)))
+        .unwrap_or_default();
+    let who = |pointer: &str| text_at(payload, pointer).map(|l| format!(" by {}", plain(l, 40))).unwrap_or_default();
+    let target = format!("{repo}{number}{title}");
+    match event {
+        "pull_request" => {
+            let action = if action == "closed"
+                && payload.pointer("/pull_request/merged").and_then(Value::as_bool) == Some(true)
+            {
+                "merged"
+            } else {
+                action
+            };
+            ("normal", format!("GitHub PR {action}: {target}{}", who("/sender/login")))
+        }
+        "pull_request_review" => {
+            let state = text_at(payload, "/review/state").unwrap_or(action).to_ascii_lowercase();
+            let state = match state.as_str() {
+                "approved" => "approved".to_owned(),
+                "changes_requested" => "changes requested".to_owned(),
+                other => other.replace('_', " "),
+            };
+            ("normal", format!("GitHub review {state}: {target}{}", who("/review/user/login")))
+        }
+        "pull_request_review_comment" | "issue_comment" => (
+            "normal",
+            format!("GitHub comment {action}: {target}{}", who("/comment/user/login")),
+        ),
+        "pull_request_review_thread" => ("normal", format!("GitHub review thread {action}: {target}")),
+        "issues" => ("normal", format!("GitHub issue {action}: {target}{}", who("/sender/login"))),
+        "check_suite" | "workflow_run" | "check_run" => {
+            let pointer = format!("/{event}");
+            let conclusion = payload
+                .pointer(&format!("{pointer}/conclusion"))
+                .and_then(Value::as_str)
+                .unwrap_or("pending");
+            let branch = payload
+                .pointer(&format!("{pointer}/head_branch"))
+                .and_then(Value::as_str)
+                .map(|b| format!(" on {}", plain(b, 80)))
+                .unwrap_or_default();
+            let name = payload
+                .pointer(&format!("{pointer}/name"))
+                .and_then(Value::as_str)
+                .map(|n| format!(" `{}`", plain(n, 80)))
+                .unwrap_or_default();
+            let severity = if matches!(conclusion, "failure" | "timed_out" | "startup_failure") {
+                "urgent"
+            } else {
+                "normal"
+            };
+            (severity, format!("GitHub CI{name} {conclusion}: {repo}{branch}"))
+        }
+        _ => ("normal", format!("GitHub webhook `{event}` ({action}) on {repo}")),
+    }
+}
+
 /// Extracts a normalized `(dedupe_key, severity, summary)` from GitHub, Linear, PagerDuty,
 /// Teams, Sentry, or generic JSON.
 pub(crate) fn parse_event(headers: &HeaderMap, payload: &Value) -> (String, &'static str, String) {
@@ -309,8 +377,8 @@ pub(crate) fn parse_event(headers: &HeaderMap, payload: &Value) -> (String, &'st
         let action = payload["action"].as_str().unwrap_or("");
         // X-GitHub-Delivery is not signed; key on the signed body only.
         let dedupe = format!("gh:{action}:{}", &secret_digest(&payload.to_string())[..24]);
-        let summary = format!("GitHub webhook `{event}` ({action}) on {repo}");
-        return (dedupe, "normal", summary);
+        let (severity, summary) = github_summary(event, action, repo, payload);
+        return (dedupe, severity, summary);
     }
     // Sentry alert shape (integration platform: `Sentry-Hook-Resource` + {action, data.issue}).
     if payload.get("event_id").is_some() || payload.pointer("/data/issue").is_some() {
@@ -527,6 +595,28 @@ mod tests {
         assert_eq!(parse_event(&replay, &payload).0, dedupe);
         assert_eq!(severity, "normal");
         assert_eq!(summary, "Sentry issue resolved (error): TypeError");
+    }
+
+    #[test]
+    fn github_events_get_readable_summaries() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-github-event", "pull_request_review".parse().unwrap());
+        let review = json!({"action":"submitted","repository":{"full_name":"acme/api"},
+            "pull_request":{"number":7,"title":"Fix refunds"},"review":{"state":"changes_requested","user":{"login":"ana"}}});
+        assert_eq!(parse_event(&headers, &review).2, "GitHub review changes requested: acme/api#7 \"Fix refunds\" by ana");
+        headers.insert("x-github-event", "pull_request".parse().unwrap());
+        let merged = json!({"action":"closed","repository":{"full_name":"acme/api"},
+            "pull_request":{"number":7,"title":"Fix refunds","merged":true},"sender":{"login":"bo"}});
+        assert_eq!(parse_event(&headers, &merged).2, "GitHub PR merged: acme/api#7 \"Fix refunds\" by bo");
+        headers.insert("x-github-event", "workflow_run".parse().unwrap());
+        let ci = json!({"action":"completed","repository":{"full_name":"acme/api"},
+            "workflow_run":{"name":"tests","conclusion":"failure","head_branch":"main"}});
+        let (_, severity, summary) = parse_event(&headers, &ci);
+        assert_eq!((severity, summary.as_str()), ("urgent", "GitHub CI `tests` failure: acme/api on main"));
+        headers.insert("x-github-event", "issue_comment".parse().unwrap());
+        let comment = json!({"action":"created","repository":{"full_name":"acme/api"},
+            "issue":{"number":3,"title":"Crash"},"comment":{"user":{"login":"cy"}}});
+        assert_eq!(parse_event(&headers, &comment).2, "GitHub comment created: acme/api#3 \"Crash\" by cy");
     }
 
     #[test]
