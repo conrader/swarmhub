@@ -123,8 +123,38 @@ pub(crate) fn saved_credential(value: &str) -> Option<(reqwest::Url, &str)> {
     let (prefix, token) = value.trim().split_once(' ')?;
     let prefix = reqwest::Url::parse(prefix).ok()?;
     let token = token.trim();
-    (prefix.scheme() == "https" && prefix.host_str().is_some() && !token.is_empty())
+    let plain = prefix.username().is_empty()
+        && prefix.password().is_none()
+        && prefix.query().is_none()
+        && prefix.fragment().is_none()
+        && plain_segments(&prefix).is_some();
+    (prefix.scheme() == "https" && prefix.host_str().is_some() && plain && !token.is_empty())
         .then_some((prefix, token))
+}
+
+/// Path segments with nothing a server might read differently from a string comparison:
+/// no encoded `/` or `\`, no `;` parameters, no `.` or `..` in any encoding.
+fn plain_segments(url: &reqwest::Url) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    for segment in url.path_segments()? {
+        let lower = segment.to_ascii_lowercase();
+        if lower.contains("%2f") || lower.contains("%5c") || segment.contains(';') || segment.contains('\\') {
+            return None;
+        }
+        let decoded = percent_encoding::percent_decode_str(segment)
+            .decode_utf8()
+            .ok()?
+            .into_owned();
+        if decoded == "." || decoded == ".." || decoded.contains(['/', '\\']) {
+            return None;
+        }
+        segments.push(decoded);
+    }
+    // A trailing slash leaves an empty last segment; it names the same place.
+    if segments.last().is_some_and(String::is_empty) {
+        segments.pop();
+    }
+    Some(segments)
 }
 
 /// The watched URL is under the allowed prefix: same scheme, host and port, and a path that is
@@ -142,9 +172,10 @@ pub(crate) fn url_allowed(prefix: &reqwest::Url, url: &str) -> bool {
     {
         return false;
     }
-    let base = prefix.path().trim_end_matches('/');
-    let path = url.path();
-    base.is_empty() || path == base || path.starts_with(&format!("{base}/"))
+    let (Some(base), Some(path)) = (plain_segments(prefix), plain_segments(&url)) else {
+        return false;
+    };
+    path.len() >= base.len() && path[..base.len()] == base[..]
 }
 
 /// The header a saved value becomes: `Header-Name: value` as written, otherwise a bearer token.
@@ -224,8 +255,9 @@ pub(crate) async fn check(
                 };
             };
             if !url_allowed(&prefix, cfg.url()) {
+                // The saved prefix is part of a secret value: the message does not repeat it.
                 return WatchOutcome::Refused {
-                    error: format!("The saved token is only for URLs under {prefix}."),
+                    error: "The saved token is not allowed for this URL.".into(),
                 };
             }
             match auth_header(token) {
@@ -784,12 +816,21 @@ mod tests {
             "https://api.tracker.example:8443/v1/issues",
             "http://api.tracker.example/v1/issues",
             "https://evil.example/v1/issues",
+            "https://api.tracker.example/v1/issues/..%2Fadmin",
+            "https://api.tracker.example/v1/issues/%2e%2e/admin",
+            "https://api.tracker.example/v1/issues%2F..%2Fadmin",
+            "https://api.tracker.example/v1/issues;x=1/admin",
+            "https://api.tracker.example/v1/issues/a%5c..%5cadmin",
         ] {
             assert!(!url_allowed(&prefix, other), "{other}");
         }
         assert!(saved_credential("tok_123").is_none(), "a bare token names no URL");
         assert!(saved_credential("http://api.tracker.example tok").is_none());
         assert!(saved_credential("https://api.tracker.example/ ").is_none());
+        for bad in ["https://user:pw@api.tracker.example/v1 tok", "https://api.tracker.example/v1?x=1 tok",
+                    "https://api.tracker.example/v1#f tok", "https://api.tracker.example/v1;a tok"] {
+            assert!(saved_credential(bad).is_none(), "{bad}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -799,7 +840,8 @@ mod tests {
         // Refused before any request is made (the host does not exist, so a request would fail
         // differently).
         let outcome = check(&client, &cfg, None, Some("https://api.tracker.example/v1/issues tok")).await;
-        assert!(matches!(outcome, WatchOutcome::Refused { ref error } if error.contains("only for URLs under")), "{outcome:?}");
+        assert!(matches!(outcome, WatchOutcome::Refused { ref error }
+            if error.contains("not allowed for this URL") && !error.contains("/v1/issues")), "{outcome:?}");
         let outcome = check(&client, &cfg, None, Some("tok")).await;
         assert!(matches!(outcome, WatchOutcome::Refused { ref error } if error.contains("URL prefix")), "{outcome:?}");
     }
