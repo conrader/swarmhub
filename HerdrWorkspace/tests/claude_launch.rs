@@ -170,6 +170,7 @@ fn journal_with_launch(root: &Path, helper: bool) {
            '','[]',1,1,0,1,NULL,0,1,1,NULL);",
     )
     .unwrap();
+    db.execute_batch(include_str!("../src/migrate-bot-sleep.sql")).unwrap();
     db.execute("INSERT INTO journal(id,launch_key,agent) VALUES(1,?1,'jarvis-1a2b')", [KEY]).unwrap();
     if helper {
         db.execute("INSERT INTO helpers(launch) VALUES(1)", []).unwrap();
