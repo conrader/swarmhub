@@ -1127,6 +1127,19 @@ pub(crate) fn bot_workspace(id: Option<&str>, runtime_name: &str) -> io::Result<
         .transpose()
 }
 
+/// The name of the folder for the app's bot `id` (a UUID, any case) under the bot workspace root.
+pub(crate) fn bot_folder_name(id: &str) -> Option<String> {
+    (id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        }))
+    .then(|| id.to_ascii_lowercase())
+}
+
 fn bot_workspace_at(
     root: &std::path::Path,
     id: Option<&str>,
@@ -1135,19 +1148,7 @@ fn bot_workspace_at(
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid bot workspace");
     let name = match id {
-        Some(id)
-            if id.len() == 36
-                && id.bytes().enumerate().all(|(i, c)| {
-                    if [8, 13, 18, 23].contains(&i) {
-                        c == b'-'
-                    } else {
-                        c.is_ascii_hexdigit()
-                    }
-                }) =>
-        {
-            id.to_ascii_lowercase()
-        }
-        Some(_) => return Err(invalid()),
+        Some(id) => bot_folder_name(id).ok_or_else(invalid)?,
         None if valid_name(runtime_name) => format!("agent-{runtime_name}"),
         None => return Err(invalid()),
     };

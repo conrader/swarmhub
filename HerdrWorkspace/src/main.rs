@@ -43,6 +43,7 @@ mod history;
 mod job_reviews;
 mod job_worker;
 mod jobs;
+mod linked_files;
 mod live_reply;
 mod machines;
 mod markdown;
@@ -398,6 +399,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(attention::routes())
         .merge(ci_push::routes())
         .merge(alerts::routes())
+        .merge(linked_files::routes())
         .merge(service::routes())
         .merge(activity::routes())
         .merge(skills::routes())
@@ -1916,7 +1918,7 @@ async fn download_file(
     Ok(file_download_response(&name, data))
 }
 
-fn file_download_response(name: &str, data: Vec<u8>) -> Response {
+pub(crate) fn file_download_response(name: &str, data: Vec<u8>) -> Response {
     let mut encoded = String::with_capacity(name.len());
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) {
