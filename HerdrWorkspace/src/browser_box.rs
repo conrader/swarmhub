@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -120,6 +120,8 @@ struct Running {
     last_use: Instant,
     viewers: usize,
     tools: usize,
+    /// Which start this record is, so a guard from an earlier box cannot count down a newer one.
+    generation: u64,
 }
 
 /// The running boxes of this server. The records sit behind a plain mutex that is never held
@@ -130,6 +132,7 @@ pub(crate) struct Boxes {
     starts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     runtime: tokio::sync::Mutex<Option<Runtime>>,
     pulled: AtomicBool,
+    generations: AtomicU64,
     /// Where to look for the container CLI; `None` reads the agents' PATH.
     folders: Option<Vec<PathBuf>>,
     image: String,
@@ -142,6 +145,7 @@ impl Default for Boxes {
             starts: Mutex::default(),
             runtime: tokio::sync::Mutex::default(),
             pulled: AtomicBool::new(false),
+            generations: AtomicU64::new(0),
             folders: None,
             image: IMAGE.to_string(),
         }
@@ -285,16 +289,28 @@ impl Boxes {
     }
 
     /// The box's door port and secrets, starting the box first when it is not running.
-    pub(crate) async fn ensure(&self, data: &Path, bot: &str) -> Result<(u16, Secrets), String> {
+    /// The start runs in its own task holding the bot's lock: a caller that goes away mid-start
+    /// leaves a recorded box (or a cleaned-up failure), never untracked containers.
+    pub(crate) async fn ensure(self: &Arc<Self>, data: &Path, bot: &str) -> Result<(u16, Secrets), String> {
         runtime::valid_bot(bot)?;
         if let Some(found) = self.running(bot) {
             return Ok(found);
         }
-        let lock = self.start_lock(bot);
-        let _starting = lock.lock().await;
+        let starting = self.start_lock(bot).lock_owned().await;
         if let Some(found) = self.running(bot) {
             return Ok(found);
         }
+        let (this, data, bot) = (self.clone(), data.to_path_buf(), bot.to_string());
+        tokio::spawn(async move {
+            let _starting = starting;
+            this.start_locked(&data, &bot).await
+        })
+        .await
+        .map_err(|_| could_not_start("the start was interrupted.".into()))?
+    }
+
+    /// The start itself; the caller holds the bot's lock.
+    async fn start_locked(&self, data: &Path, bot: &str) -> Result<(u16, Secrets), String> {
         let mut set = settings(data);
         if !set.enabled {
             return Err(OFF.into());
@@ -311,9 +327,10 @@ impl Boxes {
         let started = self.start(&runtime, bot).await;
         match started {
             Ok((port, secrets)) => {
+                let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
                 self.running.lock().unwrap().insert(
                     bot.to_string(),
-                    Running { port, secrets: secrets.clone(), last_use: Instant::now(), viewers: 0, tools: 0 },
+                    Running { port, secrets: secrets.clone(), last_use: Instant::now(), viewers: 0, tools: 0, generation },
                 );
                 Ok((port, secrets))
             }
@@ -369,7 +386,7 @@ impl Boxes {
     }
 
     /// A connection through the door's gate to one of its services.
-    pub(crate) async fn connect(&self, data: &Path, bot: &str, service: Service) -> Result<TcpStream, String> {
+    pub(crate) async fn connect(self: &Arc<Self>, data: &Path, bot: &str, service: Service) -> Result<TcpStream, String> {
         let (port, secrets) = self.ensure(data, bot).await?;
         match knock(port, secrets.of(service)).await {
             Ok(stream) => Ok(stream),
@@ -389,10 +406,22 @@ impl Boxes {
         }
     }
 
-    fn count(&self, bot: &str, viewer: bool, up: bool) {
-        if let Some(record) = self.running.lock().unwrap().get_mut(bot) {
+    /// Counts a guard up on the bot's current box; returns that box's generation.
+    fn count_up(&self, bot: &str, viewer: bool) -> Option<u64> {
+        let mut running = self.running.lock().unwrap();
+        let record = running.get_mut(bot)?;
+        *(if viewer { &mut record.viewers } else { &mut record.tools }) += 1;
+        record.last_use = Instant::now();
+        Some(record.generation)
+    }
+
+    /// Counts a guard down, only on the box it was counted up on.
+    fn count_down(&self, bot: &str, viewer: bool, generation: u64) {
+        if let Some(record) = self.running.lock().unwrap().get_mut(bot)
+            && record.generation == generation
+        {
             let counter = if viewer { &mut record.viewers } else { &mut record.tools };
-            *counter = if up { *counter + 1 } else { counter.saturating_sub(1) };
+            *counter = counter.saturating_sub(1);
             record.last_use = Instant::now();
         }
     }
@@ -400,15 +429,15 @@ impl Boxes {
     /// Held while someone watches the box: a watched box is never stopped as idle.
     #[allow(dead_code)] // Tasks 5-6.
     pub(crate) fn viewer(self: &Arc<Self>, bot: &str) -> ViewerHeld {
-        self.count(bot, true, true);
-        ViewerHeld(Held { boxes: self.clone(), bot: bot.to_string(), viewer: true })
+        let generation = self.count_up(bot, true);
+        ViewerHeld(Held { boxes: self.clone(), bot: bot.to_string(), viewer: true, generation })
     }
 
     /// Held while the agent's tool has a connection open (counted only; calls keep a box alive via `touch`).
     #[allow(dead_code)] // Tasks 5-6.
     pub(crate) fn tool(self: &Arc<Self>, bot: &str) -> ToolHeld {
-        self.count(bot, false, true);
-        ToolHeld(Held { boxes: self.clone(), bot: bot.to_string(), viewer: false })
+        let generation = self.count_up(bot, false);
+        ToolHeld(Held { boxes: self.clone(), bot: bot.to_string(), viewer: false, generation })
     }
 
     /// Stops the bot's door and box; with `remove_volume` also removes its network and profile volume.
@@ -419,6 +448,11 @@ impl Boxes {
         let lock = self.start_lock(bot);
         let _stopping = lock.lock().await;
         self.running.lock().unwrap().remove(bot);
+        self.clear_away(data, bot, remove_volume).await;
+    }
+
+    /// The container commands of a stop; the caller holds the bot's lock and has dropped its record.
+    async fn clear_away(&self, data: &Path, bot: &str, remove_volume: bool) {
         let Some(runtime) = self.runtime_for_cleanup(data).await else { return };
         let steps = if remove_volume {
             runtime.remove(bot, true)
@@ -452,17 +486,21 @@ impl Boxes {
 
     /// Stops every box nobody watches that has not been used for 15 minutes.
     pub(crate) async fn sweep(&self, data: &Path) {
-        let now = Instant::now();
-        let quiet: Vec<String> = self
-            .running
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, r)| r.viewers == 0 && now.duration_since(r.last_use) > IDLE)
-            .map(|(bot, _)| bot.clone())
-            .collect();
-        for bot in quiet {
-            self.stop(data, &bot, false).await;
+        let quiet = |r: &Running| r.viewers == 0 && Instant::now().duration_since(r.last_use) > IDLE;
+        let candidates: Vec<String> =
+            self.running.lock().unwrap().iter().filter(|(_, r)| quiet(r)).map(|(bot, _)| bot.clone()).collect();
+        for bot in candidates {
+            let lock = self.start_lock(&bot);
+            let _stopping = lock.lock().await;
+            // Earlier stops took time: a box that got a viewer or a use meanwhile stays.
+            {
+                let mut running = self.running.lock().unwrap();
+                if !running.get(&bot).is_some_and(quiet) {
+                    continue;
+                }
+                running.remove(&bot);
+            }
+            self.clear_away(data, &bot, false).await;
         }
     }
 
@@ -478,12 +516,17 @@ impl Boxes {
     }
 
     #[cfg(test)]
+    fn viewers_for_test(&self, bot: &str) -> usize {
+        self.running.lock().unwrap().get(bot).map_or(0, |r| r.viewers)
+    }
+
+    #[cfg(test)]
     fn record_for_test(&self, bot: &str, port: u16) {
         let secrets = Secrets::generate().unwrap();
         self.running
             .lock()
             .unwrap()
-            .insert(bot.to_string(), Running { port, secrets, last_use: Instant::now(), viewers: 0, tools: 0 });
+            .insert(bot.to_string(), Running { port, secrets, last_use: Instant::now(), viewers: 0, tools: 0, generation: self.generations.fetch_add(1, Ordering::Relaxed) + 1 });
     }
 }
 
@@ -491,11 +534,15 @@ struct Held {
     boxes: Arc<Boxes>,
     bot: String,
     viewer: bool,
+    /// None when there was no box to count on.
+    generation: Option<u64>,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.boxes.count(&self.bot, self.viewer, false);
+        if let Some(generation) = self.generation {
+            self.boxes.count_down(&self.bot, self.viewer, generation);
+        }
     }
 }
 
@@ -667,7 +714,7 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn no_runtime_is_a_plain_sentence() {
         let f = fake(true, "").await;
-        let boxes = Boxes::with_folders(vec![f.dir.path().join("nothing-here")]);
+        let boxes = Arc::new(Boxes::with_folders(vec![f.dir.path().join("nothing-here")]));
         let err = boxes.ensure(&f.data(), "ana").await.unwrap_err();
         assert_eq!(err, "The browser box needs Docker, OrbStack or Podman on this server.");
     }
@@ -736,7 +783,7 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn a_published_image_is_pulled_once_per_process() {
         let f = fake(true, "").await;
-        let boxes = Boxes { image: "ghcr.io/x/swarmhub-browser@sha256:abc".into(), ..Boxes::with_folders(vec![f.dir.path().join("bin")]) };
+        let boxes = Arc::new(Boxes { image: "ghcr.io/x/swarmhub-browser@sha256:abc".into(), ..Boxes::with_folders(vec![f.dir.path().join("bin")]) });
         boxes.ensure(&f.data(), "ana").await.unwrap();
         boxes.ensure(&f.data(), "bea").await.unwrap();
         let pulls = f.log().iter().filter(|l| l.starts_with("pull ")).count();
@@ -768,6 +815,9 @@ mod lifecycle_tests {
     #[tokio::test]
     async fn a_failing_cli_is_reported_not_hung() {
         let f = fake(true, "[ \"$1\" = image ] && exit 0\necho 'Cannot connect to the Docker daemon' >&2\nexit 1").await;
+        // The first run of a freshly written script can take seconds on a busy Mac (the system
+        // checks new executables); find the runtime first so the 2 s below time only the start.
+        assert!(f.boxes.runtime().await.is_some());
         let err = tokio::time::timeout(Duration::from_secs(2), f.boxes.ensure(&f.data(), "ana"))
             .await
             .expect("not hung")
@@ -793,6 +843,59 @@ mod lifecycle_tests {
         assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
         assert_eq!(f.boxes.state(&f.data(), "bea"), "running");
         drop(watching);
+    }
+
+    #[tokio::test]
+    async fn a_viewer_arriving_during_the_sweep_keeps_the_box() {
+        let f = fake(true, "").await;
+        tokio::time::pause();
+        f.boxes.record_for_test("bea", 2);
+        tokio::time::advance(Duration::from_secs(16 * 60)).await;
+        tokio::time::resume();
+        // The sweep finds "bea" quiet, then waits for its lock; a viewer arrives meanwhile.
+        let held = f.boxes.start_lock("bea").lock_owned().await;
+        let (boxes, data) = (f.boxes.clone(), f.data());
+        let sweep = tokio::spawn(async move { boxes.sweep(&data).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let watching = f.boxes.viewer("bea");
+        drop(held);
+        sweep.await.unwrap();
+        assert!(!f.log().iter().any(|l| l.contains("bea")), "{:#?}", f.log());
+        assert_eq!(f.boxes.state(&f.data(), "bea"), "running");
+        drop(watching);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_caller_does_not_orphan_a_start() {
+        let f = fake(true, "case \"$*\" in 'run --name swarmhub-browser-ana '*) sleep 1 ;; esac").await;
+        let (boxes, data) = (f.boxes.clone(), f.data());
+        let caller = tokio::spawn(async move { boxes.ensure(&data, "ana").await });
+        let mut waited = 0;
+        while !f.log().iter().any(|l| l.starts_with("run --name swarmhub-browser-ana ")) {
+            assert!(waited < 100, "the box never ran");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += 1;
+        }
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        let mut waited = 0;
+        while f.boxes.state(&f.data(), "ana") != "running" {
+            assert!(waited < 100, "the start was lost: {:#?}", f.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_guard_does_not_count_down_a_newer_box() {
+        let f = fake(true, "").await;
+        f.boxes.record_for_test("ana", 1);
+        let old = f.boxes.viewer("ana");
+        f.boxes.stop(&f.data(), "ana", false).await;
+        f.boxes.record_for_test("ana", 2);
+        let _new = f.boxes.viewer("ana");
+        drop(old);
+        assert_eq!(f.boxes.viewers_for_test("ana"), 1);
     }
 
     #[tokio::test]
