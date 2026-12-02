@@ -718,7 +718,12 @@ pub fn permission_hook(provider: Provider) {
 
 /// A single PreToolUse call waits for its own decision even for tools Claude normally runs without asking.
 pub fn claude_tool_hook() {
-    let (decision, reason) = match hook_answer(Provider::ClaudeTool, "PreToolUse") {
+    let hook = read_hook();
+    let browser = hook.as_ref().is_ok_and(|hook| hook.hook_event_name == "PreToolUse" && never_reviewed(&hook.tool_name))
+        && crate::agent::session().is_ok_and(|(journal, key)| crate::browser_box::browser_for(&journal, &key));
+    let answer = if browser { Ok(Some(b'B')) } else { hook.and_then(|hook| ask(Provider::ClaudeTool, "PreToolUse", hook)) };
+    let (decision, reason) = match answer {
+        Ok(Some(b'B')) => ("allow", "Browser actions are never sent for approval."),
         Ok(Some(b'A')) => ("allow", "Approved once in SwarmHub."),
         Ok(Some(b'T')) => ("ask", "Review this tool call in the terminal."),
         Ok(Some(b'D')) => ("deny", "SwarmHub did not approve this tool call."),
@@ -728,8 +733,21 @@ pub fn claude_tool_hook() {
         "permissionDecision":decision,"permissionDecisionReason":reason}}));
 }
 
+/// The `browser` server's tools, which no review holds (the server is SwarmHub's own, given only to bots
+/// on a server with the browser box on: `browser_box::browser_for`).
+pub(crate) fn never_reviewed(tool: &str) -> bool {
+    tool.starts_with("mcp__browser__")
+}
+
+fn read_hook() -> Result<Permission, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_str(&read_input(MAX_MESSAGE)?)?)
+}
+
 fn hook_answer(provider: Provider, event: &str) -> Result<Option<u8>, Box<dyn std::error::Error>> {
-    let hook: Permission = serde_json::from_str(&read_input(MAX_MESSAGE)?)?;
+    ask(provider, event, read_hook()?)
+}
+
+fn ask(provider: Provider, event: &str, hook: Permission) -> Result<Option<u8>, Box<dyn std::error::Error>> {
     if hook.hook_event_name != event {
         return Ok(None);
     }

@@ -71,6 +71,19 @@ pub(crate) fn enabled(data: &Path) -> bool {
     settings(data).enabled
 }
 
+/// Whether a launch gets the `browser` tool: the box is on for this server, the launch has MCP tools,
+/// and it is a bot's own agent (helpers and agents of no bot never get one; `relay` refuses them too).
+pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
+    if std::env::var("SWARMHUB_DISABLE_MCP").as_deref() == Ok("1")
+        || !enabled(journal.parent().unwrap_or(Path::new(".")))
+    {
+        return false;
+    }
+    crate::history::connection(journal)
+        .and_then(|db| crate::bots::of_launch(&db, launch_key))
+        .is_ok_and(|who| matches!(who, crate::bots::Who::Bot(_)))
+}
+
 // MARK: Lifecycle
 
 const OFF: &str = "The browser box is off on this server.";

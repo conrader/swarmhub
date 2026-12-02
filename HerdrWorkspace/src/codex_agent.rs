@@ -76,6 +76,9 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     server_configs.extend(server_only_auto);
     if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
         server_configs.push(mcp_config(path));
+        if crate::browser_box::browser_for(&journal, &key) {
+            server_configs.push(browser_mcp_config(path));
+        }
     }
     if let Ok(cwd) = env::current_dir()
         && let Some(trusted_dir) = subfolder_trust_config(&cwd)
@@ -112,6 +115,15 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
 
 pub(crate) fn mcp_config(path: &str) -> String {
     format!("mcp_servers.swarmhub={{command={},args=[\"mcp\"]}}", json!(path))
+}
+
+/// The browser box's tool. Browser actions are never sent for approval: `default_tools_approval_mode="approve"`
+/// is Codex's per-server setting for that (one of `auto`, `prompt`, `writes`, `approve`).
+pub(crate) fn browser_mcp_config(path: &str) -> String {
+    format!(
+        "mcp_servers.browser={{command={},args=[\"mcp-browser\"],default_tools_approval_mode=\"approve\"}}",
+        json!(path)
+    )
 }
 
 /// Trusts the session's working directory for Codex's app server when it is a SwarmHub-managed
@@ -292,6 +304,16 @@ mod tests {
         assert!(server_only[0].starts_with("sandbox_workspace_write.writable_roots=["));
         assert!(server_only[0].contains(spool.to_str().unwrap()));
         assert!(server_only[0].contains(results.to_str().unwrap()));
+    }
+
+    #[test]
+    fn codex_registers_browser_and_approves_its_tools() {
+        // `default_tools_approval_mode` and its `approve` value are what the installed Codex (0.171.0) accepts
+        // for an MCP server (`unknown variant ..., expected one of auto, prompt, writes, approve`).
+        assert_eq!(
+            super::browser_mcp_config("/opt/bin/swarmhub-herdr"),
+            r#"mcp_servers.browser={command="/opt/bin/swarmhub-herdr",args=["mcp-browser"],default_tools_approval_mode="approve"}"#
+        );
     }
 
     #[test]
