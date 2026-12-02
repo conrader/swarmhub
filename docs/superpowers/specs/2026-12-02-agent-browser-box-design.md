@@ -1,6 +1,6 @@
 # A browser for each bot: the browser box
 
-Status: ready for Konrad’s approval · 2026-12-02 · branch `feat/agent-browser-box`
+Status: approved by Konrad · 2026-12-02 · branch `feat/agent-browser-box`
 
 ## Intent
 
