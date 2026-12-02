@@ -1,6 +1,6 @@
 //! Antigravity's terminal reports its status to Core. Its workspace Stop hook identifies the
 //! transcript and completed conversation so the final model response can also reach the chat.
-use crate::{agent, history};
+use crate::{agent, history, session_usage::{Change, SessionUsage}};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -289,7 +289,10 @@ fn capture_stop(
     {
         return Ok(());
     }
-    let Some(mut found) = read_final_step(&expected_real)? else {
+    let Some(transcript) = Transcript::read(&expected_real, if name == "transcript.jsonl" { USAGE_LIMIT } else { REPLY_LIMIT })? else {
+        return Ok(());
+    };
+    let Some(mut found) = final_step(transcript.lines().rev()) else {
         return Ok(());
     };
     if found.truncated && name == "transcript.jsonl" {
@@ -298,7 +301,8 @@ fn capture_stop(
             .join(LOGS)
             .join("transcript_full.jsonl");
         if full_real.canonicalize().ok().as_ref() == Some(&full_real)
-            && let Ok(Some(full)) = read_final_step(&full_real)
+            && let Ok(Some(full_log)) = Transcript::read(&full_real, REPLY_LIMIT)
+            && let Some(full) = final_step(full_log.lines().rev())
             && full.index == found.index
             && !full.truncated
         {
@@ -306,11 +310,47 @@ fn capture_stop(
         }
     }
     let key = format!("agy:{id}:{}", found.index);
-    if !history::publish_reply(db, launch, "Antigravity CLI", &found.text, Some(&key))
+    let compact;
+    let usage_log = if name == "transcript.jsonl" {
+        Some(&transcript)
+    } else {
+        let path = expected_real.with_file_name("transcript.jsonl");
+        compact = if path.canonicalize().ok().as_ref() == Some(&path) {
+            Transcript::read(&path, USAGE_LIMIT).ok().flatten()
+        } else { None };
+        compact.as_ref()
+    };
+    let (session, turn) = usage_log.map(|log| log.usage(found.index)).unwrap_or_default();
+    let mut conn = history::connection(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !history::publish_reply_on(&tx, launch, "Antigravity CLI", &found.text, Some(&key))
         .map_err(|_| "Could not save the reply.")?
     {
         return Err("Unknown bot launch.".into());
     }
+    if let Some(report) = turn {
+        tx.execute("UPDATE journal SET usage_thread=?3, session_usage=?4 WHERE reply_for=?1 AND event_key=?2",
+            rusqlite::params![launch, key, id, json!(report).to_string()])?;
+    }
+    // A repeated Stop can revisit an older event. Only the current reply owns the launch snapshot.
+    let prefix = format!("agy:{id}:");
+    let latest: bool = tx.query_row(
+        "SELECT event_key=?2 AND NOT EXISTS (
+             SELECT 1 FROM journal WHERE reply_for=?1 AND event_key GLOB ?3||'*'
+               AND CAST(substr(event_key,length(?3)+1) AS INTEGER)>?4
+         ) FROM journal WHERE reply_for=?1 AND event_key LIKE 'agy:%' ORDER BY id DESC LIMIT 1",
+        rusqlite::params![launch, key, prefix, found.index], |r| r.get(0),
+    )?;
+    if latest {
+        Change::Start(id.clone(), None).save_to(&tx, launch)?;
+        if let Some(report) = session {
+            Change::Report(id, report).save_to(&tx, launch)?;
+        } else {
+            // A bounded tail may cover the whole turn but only part of the session.
+            tx.execute("UPDATE journal SET session_usage=NULL WHERE launch_key=?", [launch])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -321,25 +361,69 @@ struct FinalStep {
     truncated: bool,
 }
 
-fn read_final_step(path: &Path) -> Result<Option<FinalStep>, Error> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Ok(None);
+const REPLY_LIMIT: u64 = 4 * 1024 * 1024;
+const USAGE_LIMIT: u64 = 32 * 1024 * 1024;
+
+struct Transcript {
+    bytes: Vec<u8>,
+    partial: bool,
+}
+
+impl Transcript {
+    fn read(path: &Path, limit: u64) -> Result<Option<Self>, Error> {
+        let mut file = fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() { return Ok(None); }
+        let offset = metadata.len().saturating_sub(limit);
+        file.seek(SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes)?;
+        Ok(Some(Self { bytes, partial: offset != 0 }))
     }
-    const LIMIT: u64 = 4 * 1024 * 1024;
-    let offset = file.metadata()?.len().saturating_sub(LIMIT);
-    let mut file = file;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut tail = Vec::new();
-    file.take(LIMIT).read_to_end(&mut tail)?;
-    let mut lines = tail.split(|b| *b == b'\n');
-    if offset != 0 {
-        lines.next();
+
+    fn lines(&self) -> impl DoubleEndedIterator<Item = &[u8]> {
+        let mut lines = self.bytes.split(|b| *b == b'\n');
+        if self.partial { lines.next(); }
+        lines
     }
-    Ok(final_step(lines.rev()))
+
+    fn usage(&self, end: u64) -> (Option<SessionUsage>, Option<SessionUsage>) {
+        let mut session = SessionUsage::default();
+        let mut turn = SessionUsage::default();
+        let mut complete_turn = !self.partial;
+        let mut last = None;
+        for line in self.lines() {
+            let Ok(step) = serde_json::from_slice::<Value>(line) else { continue };
+            let Some(index) = step["step_index"].as_u64() else { continue };
+            if index > end { break; }
+            if step["type"] == "USER_INPUT" {
+                turn = SessionUsage::default();
+                complete_turn = true;
+            }
+            if step["type"] != "PLANNER_RESPONSE" || step["source"] != "MODEL"
+                || step["status"] != "DONE" || last.is_some_and(|n| index <= n) { continue; }
+            let count = |field: &str| step[field].as_i64().filter(|n| *n >= 0);
+            let (Some(uncached), Some(output)) = (count("input_tokens"), count("output_tokens")) else { continue };
+            // Antigravity reports newly processed input separately from cache reads.
+            let cached = count("cache_read_tokens").unwrap_or(0);
+            let input = uncached.saturating_add(cached);
+            let total = input.saturating_add(output);
+            for usage in [&mut session, &mut turn] {
+                for (field, n) in [(&mut usage.input_tokens, input), (&mut usage.cache_read_tokens, cached),
+                    (&mut usage.uncached_input_tokens, uncached), (&mut usage.output_tokens, output)] {
+                    *field = Some(field.unwrap_or(0).saturating_add(n));
+                }
+                usage.context_tokens = Some(total);
+                usage.total_tokens = usage.total_tokens.saturating_add(total);
+                usage.model = step["model"].as_str().map(str::to_owned);
+            }
+            last = Some(index);
+        }
+        // Never label a bounded tail as a complete conversation or attribute it to a different Stop.
+        if last != Some(end) { return (None, None); }
+        ((!self.partial).then_some(session), complete_turn.then_some(turn))
+    }
 }
 
 fn final_step<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<FinalStep> {
@@ -388,6 +472,57 @@ mod tests {
         );
         assert_eq!(final_step([user, msg].into_iter()), None);
         assert_eq!(final_step([tool, msg].into_iter()), None);
+    }
+
+    #[test]
+    fn stop_records_session_and_turn_usage() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path();
+        let workspace = home.join("bot");
+        fs::create_dir(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        let id = "00000000-0000-0000-0000-000000000001";
+        let logs = home.join(".gemini/antigravity-cli/brain").join(id).join(LOGS);
+        fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+        let model = |i, raw, cache: Option<i64>, out| {
+            let mut step = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+                "step_index":i,"content":"ok","input_tokens":raw,"output_tokens":out,"model":"fixture"});
+            if let Some(n) = cache { step["cache_read_tokens"] = json!(n); }
+            step.to_string()
+        };
+        let transcript = [
+            model(1, 10, Some(40), 2),
+            json!({"type":"USER_INPUT","step_index":2}).to_string(),
+            model(3, 5, Some(20), 1), model(3, 5, Some(20), 1),
+            "{malformed".into(), json!({"type":"CHECKPOINT","input_tokens":400}).to_string(),
+            json!({"type":"PLANNER_RESPONSE","step_index":4}).to_string(), model(5, 6, None, 2),
+        ].join("\n");
+        let tail = Transcript { bytes: transcript.as_bytes().to_vec(), partial: true };
+        let (session, turn) = tail.usage(5);
+        assert!(session.is_none());
+        assert_eq!(turn.unwrap().total_tokens, 34);
+        fs::write(&path, &transcript).unwrap();
+        let history = history::History::open_at(&home.join("data")).unwrap();
+        let (_, launch) = history.start_launch("core", "fixture", "Ask", None, "{}", "").unwrap().unwrap();
+        let payload = json!({"conversationId":id, "transcriptPath":path, "workspacePaths":[workspace],
+            "terminationReason":"model_stop"}).to_string();
+        for _ in 0..2 { capture_stop(history.file(), &launch, &workspace, home, &payload).unwrap(); }
+        let db = history.db().unwrap();
+        let rows: Vec<(String, String, String)> = db.prepare(
+            "SELECT kind,usage_thread,session_usage FROM journal WHERE session_usage IS NOT NULL ORDER BY id"
+        ).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
+        assert_eq!(rows.len(), 2);
+        for ((kind, thread, data), (input, uncached, cached, output)) in rows.iter().zip([(81,21,60,5),(31,11,20,3)]) {
+            assert_eq!(kind == "reply", input == 31);
+            assert_eq!(thread, id);
+            let report: SessionUsage = serde_json::from_str(data).unwrap();
+            assert_eq!((report.input_tokens, report.uncached_input_tokens, report.cache_read_tokens, report.output_tokens),
+                (Some(input), Some(uncached), Some(cached), Some(output)));
+            assert_eq!(report.model.as_deref(), Some("fixture"));
+            assert_eq!(report.total_tokens, input+output);
+            assert_eq!(report.context_tokens, Some(8));
+        }
     }
 
     #[test]

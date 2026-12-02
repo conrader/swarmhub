@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 
 /// Counts from the provider. The latest model call measures context. The cumulative total can exceed its window.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SessionUsage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<i64>,
@@ -12,6 +12,16 @@ pub(crate) struct SessionUsage {
     pub total_tokens: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opencode_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncached_input_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<i64>,
 }
 
 impl SessionUsage {
@@ -21,9 +31,9 @@ impl SessionUsage {
         let window_tokens = data["modelContextWindow"].as_i64().filter(|n| *n > 0);
         Some(Self {
             context_tokens: Some(context_tokens),
-            opencode_cost_usd: None,
             window_tokens,
             total_tokens,
+            ..Self::default()
         })
     }
 }
@@ -41,6 +51,10 @@ impl Change {
         let db = Connection::open_with_flags(journal, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         // Telemetry shares the reply follower. A busy journal must not stall incoming chat text.
         db.busy_timeout(std::time::Duration::from_millis(60))?;
+        self.save_to(&db, key)
+    }
+
+    pub(crate) fn save_to(self, db: &Connection, key: &str) -> rusqlite::Result<()> {
         match self {
             Self::Configured(thread, model) => {
                 db.execute("UPDATE journal SET codex_session_model=?3 WHERE launch_key=?1 AND usage_thread=?2",
@@ -79,5 +93,19 @@ impl Change {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_usage_json() {
+        for raw in [serde_json::json!({"context_tokens":8,"window_tokens":100,"total_tokens":12}),
+                    serde_json::json!({"window_tokens":null,"total_tokens":55,"opencode_cost_usd":0.5})] {
+            let report: SessionUsage = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(serde_json::to_value(report).unwrap(), raw);
+        }
     }
 }

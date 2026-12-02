@@ -1350,7 +1350,7 @@ mod tests {
         assert_eq!(compacted.context_tokens, Some(15));
         assert_eq!(compacted.total_tokens, 455);
         assert!(compacted.window_tokens.is_none());
-        assert_eq!(record(note("thread/started", json!({"thread":{"id":"internal","source":{"subAgent":"review"}}}))), Some(compacted));
+        assert_eq!(record(note("thread/started", json!({"thread":{"id":"internal","source":{"subAgent":"review"}}}))), Some(compacted.clone()));
         assert_eq!(record(note("thread/closed", json!({"threadId":"child"}))), Some(compacted));
         assert!(record(note("thread/started", json!({"thread":{"id":"new"}}))).is_none());
         assert!(record(usage(THREAD, 77, Some(100), 532)).is_none());

@@ -245,6 +245,7 @@ pub(crate) fn save_usage(db: &mut rusqlite::Connection, launch: &str, session: &
         window_tokens: None,
         total_tokens: tokens,
         opencode_cost_usd: Some(cost),
+        ..Default::default()
     };
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::bots::missions::record_spend(&tx, launch, session, cost, now)?;

@@ -10,7 +10,8 @@ use std::time::Duration;
 pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server; the person can read them in both chats):
   swarmhub-herdr bot list                     who you can write to, and what is open
   swarmhub-herdr bot ask NAME TEXT            you need an answer; it comes later as a message to you
-  swarmhub-herdr bot tell NAME TEXT           for its information; no answer comes
+  swarmhub-herdr bot tell [--fyi | --alert] [--event-id KEY] NAME TEXT
+      FYI skips waking pilot recipients. An event ID deduplicates FYI retries for any recipient.
   swarmhub-herdr bot handoff NAME TEXT        it takes the work over and reports back when done
   swarmhub-herdr bot reply ID TEXT            answer an ask, or report the result of a hand-off you accepted
   swarmhub-herdr bot final-status ID TEXT     record one final status for the work of a capped exchange
@@ -50,11 +51,41 @@ pub(crate) const NOT_A_BOT: &str = "This terminal is not the agent of one of the
 pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 const TEXT_BYTES: usize = 32 * 1024;
 
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TellOptions {
+    pub informational: bool,
+    pub alert: bool,
+    pub event_id: Option<String>,
+}
+
+impl TellOptions {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if self.informational && self.alert {
+            return Err("Choose either --fyi or --alert.".into());
+        }
+        if let Some(key) = &self.event_id {
+            if !self.informational {
+                return Err("An event ID requires an informational tell (--fyi).".into());
+            }
+            if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)) {
+                return Err("Use 1 to 128 ASCII letters, digits, dots, underscores, colons or hyphens for the event ID.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What a command asks the workspace.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "op", rename_all = "snake_case")]
 pub(crate) enum Ask {
     List,
+    DeliveryRead { id: i64 },
     CompletionInbox { id: Option<String> },
     CompletionAck { id: String },
     Park { command: Box<crate::parks::Command> },
@@ -62,6 +93,8 @@ pub(crate) enum Ask {
     JobReview { command: Box<crate::job_reviews::Command> },
     /// `kind` is `ask`, `tell` or `handoff`.
     Send {
+        #[serde(default, skip_serializing_if = "TellOptions::is_default")]
+        options: TellOptions,
         kind: String,
         to: String,
         text: String,
@@ -331,6 +364,10 @@ fn parse(
         }
     };
     let ask = match (family, *verb) {
+        ("bot", "delivery-read") => {
+            alone(1)?;
+            Ask::DeliveryRead { id: id(rest.first())? }
+        }
         ("bot", "list") => {
             alone(0)?;
             Ask::List
@@ -392,10 +429,26 @@ fn parse(
             Ask::Park { command: Box::new(command) }
         }
         ("bot", kind @ ("ask" | "tell" | "handoff" | "hand-off")) => {
+            let mut options = TellOptions::default();
+            let mut rest = rest;
+            while kind == "tell" && rest.first().is_some_and(|s| s.starts_with("--")) {
+                match rest {
+                    ["--fyi", tail @ ..] => { options.informational = true; rest = tail; }
+                    ["--alert", tail @ ..] => { options.alert = true; rest = tail; }
+                    ["--event-id", key, tail @ ..] if options.event_id.is_none() => {
+                        options.event_id = Some((*key).into());
+                        rest = tail;
+                    }
+                    ["--", tail @ ..] => { rest = tail; break; }
+                    _ => return Err(format!("Invalid tell options.\n{USAGE}")),
+                }
+            }
+            options.validate()?;
             let to = rest
                 .first()
                 .ok_or_else(|| format!("Name the bot to write to.\n{USAGE}"))?;
             Ask::Send {
+                options,
                 kind: kind.replace('-', ""),
                 to: (*to).to_owned(),
                 text: text(&rest[1..], "Write what to send.")?,
@@ -589,11 +642,24 @@ mod tests {
     }
 
     #[test]
+    fn tell_flags() {
+        let Ask::Send { options, .. } = ask("bot", "tell --event-id build:1 --fyi B ready") else { panic!() };
+        assert!(options.informational && !options.alert);
+        assert_eq!(options.event_id.as_deref(), Some("build:1"));
+        assert!(matches!(ask("bot", "tell --alert B help"), Ask::Send { options, .. } if options.alert));
+        for line in ["tell --alert --fyi B x", "tell --event-id key B x",
+                     "tell --fyi --event-id bad/key B x", "tell --fyi --event-id"] {
+            assert!(parsed("bot", line).is_err());
+        }
+    }
+
+    #[test]
     fn reads_the_messages_between_bots() {
         assert_eq!(ask("bot", "list"), Ask::List);
         assert_eq!(
             ask("bot", "ask Infra Which port does staging use?"),
             Ask::Send {
+                options: Default::default(),
                 kind: "ask".into(),
                 to: "Infra".into(),
                 text: "Which port does staging use?".into()
@@ -604,6 +670,7 @@ mod tests {
         assert_eq!(
             parse("bot", &args, || unreachable!()),
             Ok(Command::Ask(Ask::Send {
+                options: Default::default(),
                 kind: "tell".into(),
                 to: "Infra Bot".into(),
                 text: "Standup moved.".into()
@@ -613,6 +680,7 @@ mod tests {
             assert_eq!(
                 ask("bot", line),
                 Ask::Send {
+                    options: Default::default(),
                     kind: "handoff".into(),
                     to: "Infra".into(),
                     text: "from stdin".into()
