@@ -71,7 +71,13 @@ pub(crate) fn enabled(data: &Path) -> bool {
     settings(data).enabled
 }
 
-/// Whether a launch gets the `browser` tool: the box is on for this server, the launch has MCP tools,
+/// The name SwarmHub registers the browser's MCP server under in every agent program. It is reserved:
+/// a person's own server named `browser` must never share the browser's exemption from review.
+pub(crate) const SERVER: &str = "swarmhub_browser";
+/// Set to `1` on the agent's environment when its launch registered `SERVER` (`approvals::browser_exempt`).
+pub(crate) const TOOL_ENV: &str = "SWARMHUB_BROWSER_TOOL";
+
+/// Whether a launch gets the browser tool: the box is on for this server, the launch has MCP tools,
 /// and it is a bot's own agent (helpers and agents of no bot never get one; `relay` refuses them too).
 pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
     if std::env::var("SWARMHUB_DISABLE_MCP").as_deref() == Ok("1")

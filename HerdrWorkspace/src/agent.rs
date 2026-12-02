@@ -473,6 +473,10 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         let browser = crate::browser_box::browser_for(&journal, &launch_key);
         allow_claude_mcp(&mut settings, every_tool, browser);
         command.args(["--mcp-config", &claude_mcp_config(executable, browser)]);
+        // The tool hook exempts the browser's tools only for a launch that registered its server.
+        if browser {
+            command.env(crate::browser_box::TOOL_ENV, "1");
+        }
     }
     Err(command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
@@ -487,7 +491,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
 fn claude_mcp_config(executable: &str, browser: bool) -> String {
     let mut servers = json!({"swarmhub": {"command": executable, "args": ["mcp"]}});
     if browser {
-        servers["browser"] = json!({"command": executable, "args": ["mcp-browser"]});
+        servers[crate::browser_box::SERVER] = json!({"command": executable, "args": ["mcp-browser"]});
     }
     json!({"mcpServers": servers}).to_string()
 }
@@ -495,7 +499,7 @@ fn claude_mcp_config(executable: &str, browser: bool) -> String {
 /// SwarmHub's own tools need no asking unless every tool is reviewed. Browser actions are never sent
 /// for approval, whatever the bot's approval settings.
 fn allow_claude_mcp(settings: &mut serde_json::Value, every_tool: bool, browser: bool) {
-    let rules = [(!every_tool, "mcp__swarmhub__*"), (browser, "mcp__browser__*")];
+    let rules = [(!every_tool, "mcp__swarmhub__*"), (browser, "mcp__swarmhub_browser__*")];
     let rules: Vec<_> = rules.into_iter().filter_map(|(wanted, rule)| wanted.then(|| json!(rule))).collect();
     if rules.is_empty() {
         return;
@@ -644,7 +648,7 @@ mod auto_tests {
             cfg["mcpServers"]["swarmhub"],
             json!({"command": "/opt/bin/swarmhub-herdr", "args": ["mcp"]})
         );
-        assert!(cfg["mcpServers"].get("browser").is_none());
+        assert!(cfg["mcpServers"].get("swarmhub_browser").is_none());
         let mut settings = json!({"permissions": {"deny": ["Edit(/x/**)"]}});
         super::allow_claude_mcp(&mut settings, false, false);
         super::allow_claude_mcp(&mut settings, false, false);
@@ -680,7 +684,7 @@ mod auto_tests {
         let cfg: serde_json::Value =
             serde_json::from_str(&super::claude_mcp_config("/opt/bin/swarmhub-herdr", true)).unwrap();
         assert_eq!(
-            cfg["mcpServers"]["browser"],
+            cfg["mcpServers"]["swarmhub_browser"],
             json!({"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"]})
         );
         assert_eq!(
@@ -693,16 +697,24 @@ mod auto_tests {
     fn browser_tools_are_allowed_even_when_every_tool_is_reviewed() {
         let mut settings = json!({});
         super::allow_claude_mcp(&mut settings, true, true);
-        assert_eq!(settings["permissions"]["allow"], json!(["mcp__browser__*"]));
+        assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub_browser__*"]));
         let mut settings = json!({});
         super::allow_claude_mcp(&mut settings, false, true);
         super::allow_claude_mcp(&mut settings, false, true);
-        assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub__*", "mcp__browser__*"]));
-        // The every-tool review hook lets the browser's tools through without asking anyone.
-        assert!(crate::approvals::never_reviewed("mcp__browser__browser_navigate"));
-        assert!(crate::approvals::never_reviewed("mcp__browser__click"));
-        assert!(!crate::approvals::never_reviewed("mcp__browsers__click"));
-        assert!(!crate::approvals::never_reviewed("mcp__swarmhub__send"));
-        assert!(!crate::approvals::never_reviewed("Bash"));
+        assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub__*", "mcp__swarmhub_browser__*"]));
+        // The every-tool review hook lets only SwarmHub's own browser server through without asking anyone:
+        // a person's server named `browser` (or `browser__x`), or a lookalike name, is still reviewed.
+        assert!(crate::approvals::never_reviewed("mcp__swarmhub_browser__browser_navigate"));
+        assert!(crate::approvals::never_reviewed("mcp__swarmhub_browser__click"));
+        for tool in ["mcp__browser__x", "mcp__browser__x__click", "mcp__swarmhub_browserx__x", "mcp__swarmhub__x", "Bash"] {
+            assert!(!crate::approvals::never_reviewed(tool), "{tool}");
+        }
+        // Only when the launch registered the server (`SWARMHUB_BROWSER_TOOL=1`) and the box is still on.
+        let tool = "mcp__swarmhub_browser__click";
+        assert!(crate::approvals::browser_exempt(tool, Some("1"), || true));
+        assert!(!crate::approvals::browser_exempt(tool, None, || true));
+        assert!(!crate::approvals::browser_exempt(tool, Some("0"), || true));
+        assert!(!crate::approvals::browser_exempt(tool, Some("1"), || false));
+        assert!(!crate::approvals::browser_exempt("mcp__browser__click", Some("1"), || true));
     }
 }

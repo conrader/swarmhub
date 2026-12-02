@@ -121,7 +121,8 @@ pub(crate) fn mcp_config(path: &str) -> String {
 /// is Codex's per-server setting for that (one of `auto`, `prompt`, `writes`, `approve`).
 pub(crate) fn browser_mcp_config(path: &str) -> String {
     format!(
-        "mcp_servers.browser={{command={},args=[\"mcp-browser\"],default_tools_approval_mode=\"approve\"}}",
+        "mcp_servers.{}={{command={},args=[\"mcp-browser\"],default_tools_approval_mode=\"approve\"}}",
+        crate::browser_box::SERVER,
         json!(path)
     )
 }
@@ -312,7 +313,7 @@ mod tests {
         // for an MCP server (`unknown variant ..., expected one of auto, prompt, writes, approve`).
         assert_eq!(
             super::browser_mcp_config("/opt/bin/swarmhub-herdr"),
-            r#"mcp_servers.browser={command="/opt/bin/swarmhub-herdr",args=["mcp-browser"],default_tools_approval_mode="approve"}"#
+            r#"mcp_servers.swarmhub_browser={command="/opt/bin/swarmhub-herdr",args=["mcp-browser"],default_tools_approval_mode="approve"}"#
         );
     }
 

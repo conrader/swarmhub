@@ -142,7 +142,7 @@ fn settings(exe: &str, enable_mcp: bool, browser: bool) -> Value {
         let mut servers = json!({"swarmhub": {"command": exe, "args": ["mcp"], "trust": true}});
         if browser {
             // Browser actions are never sent for approval.
-            servers["browser"] = json!({"command": exe, "args": ["mcp-browser"], "trust": true});
+            servers[crate::browser_box::SERVER] = json!({"command": exe, "args": ["mcp-browser"], "trust": true});
         }
         json!({"general": {"enableAutoUpdate": false}, "hooks": hooks, "mcpServers": servers})
     } else {
@@ -327,11 +327,11 @@ mod tests {
     fn gemini_trusts_the_browser_server() {
         let with = settings("/opt/bin/swarmhub-herdr", true, true);
         assert_eq!(
-            with["mcpServers"]["browser"],
+            with["mcpServers"]["swarmhub_browser"],
             json!({"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"], "trust": true})
         );
         assert_eq!(with["mcpServers"]["swarmhub"]["trust"], true);
-        assert!(settings("/opt/bin/swarmhub-herdr", true, false)["mcpServers"].get("browser").is_none());
+        assert!(settings("/opt/bin/swarmhub-herdr", true, false)["mcpServers"].get("swarmhub_browser").is_none());
         assert!(settings("/opt/bin/swarmhub-herdr", false, false).get("mcpServers").is_none());
     }
 

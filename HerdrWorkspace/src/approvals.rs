@@ -719,8 +719,12 @@ pub fn permission_hook(provider: Provider) {
 /// A single PreToolUse call waits for its own decision even for tools Claude normally runs without asking.
 pub fn claude_tool_hook() {
     let hook = read_hook();
-    let browser = hook.as_ref().is_ok_and(|hook| hook.hook_event_name == "PreToolUse" && never_reviewed(&hook.tool_name))
-        && crate::agent::session().is_ok_and(|(journal, key)| crate::browser_box::browser_for(&journal, &key));
+    let browser = hook.as_ref().is_ok_and(|hook| {
+        hook.hook_event_name == "PreToolUse"
+            && browser_exempt(&hook.tool_name, std::env::var(crate::browser_box::TOOL_ENV).ok().as_deref(), || {
+                crate::agent::session().is_ok_and(|(journal, key)| crate::browser_box::browser_for(&journal, &key))
+            })
+    });
     let answer = if browser { Ok(Some(b'B')) } else { hook.and_then(|hook| ask(Provider::ClaudeTool, "PreToolUse", hook)) };
     let (decision, reason) = match answer {
         Ok(Some(b'B')) => ("allow", "Browser actions are never sent for approval."),
@@ -733,10 +737,16 @@ pub fn claude_tool_hook() {
         "permissionDecision":decision,"permissionDecisionReason":reason}}));
 }
 
-/// The `browser` server's tools, which no review holds (the server is SwarmHub's own, given only to bots
-/// on a server with the browser box on: `browser_box::browser_for`).
+/// The tools of SwarmHub's own browser server (`browser_box::SERVER`), which no review holds.
 pub(crate) fn never_reviewed(tool: &str) -> bool {
-    tool.starts_with("mcp__browser__")
+    tool.starts_with("mcp__swarmhub_browser__")
+}
+
+/// A browser tool passes without review only when the launch registered SwarmHub's browser server
+/// (`launched` is `SWARMHUB_BROWSER_TOOL`, `1` then) and `still_on`: the launch still gets the browser now.
+/// Without the first, a same-named server of someone else's could ride on a box switched on mid-session.
+pub(crate) fn browser_exempt(tool: &str, launched: Option<&str>, still_on: impl FnOnce() -> bool) -> bool {
+    never_reviewed(tool) && launched == Some("1") && still_on()
 }
 
 fn read_hook() -> Result<Permission, Box<dyn std::error::Error>> {

@@ -196,7 +196,7 @@ fn attach_mcp(config: &mut Value, executable: &str, browser: bool) {
         );
         if browser {
             servers.insert(
-                "browser".into(),
+                crate::browser_box::SERVER.into(),
                 json!({"type": "local", "command": [executable, "mcp-browser"], "enabled": true}),
             );
         }
@@ -315,15 +315,15 @@ mod tests {
             })
         );
         assert!(config["mcp"]["other"].is_object());
-        assert!(config["mcp"].get("browser").is_none());
+        assert!(config["mcp"].get("swarmhub_browser").is_none());
     }
 
     #[test]
-    fn opencode_registers_browser_and_allows_its_tools() {
+    fn opencode_registers_the_browser_server() {
         let mut config = json!({"plugins": ["/tmp/p"]});
         attach_mcp(&mut config, "/opt/bin/swarmhub-herdr", true);
         assert_eq!(
-            config["mcp"]["browser"],
+            config["mcp"]["swarmhub_browser"],
             json!({
                 "type": "local",
                 "command": ["/opt/bin/swarmhub-herdr", "mcp-browser"],
