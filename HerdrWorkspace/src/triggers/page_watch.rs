@@ -16,8 +16,10 @@
 //!
 //! A private page or API can be watched with a token from the Vault (`auth_entry` on the
 //! trigger). The entry must be named `watch <host>` or `watch <host> <label>` for the URL's
-//! exact host, the URL must be HTTPS, and redirects are never followed, so the token only ever
-//! goes to the host the person saved it for. Bots cannot request, fill or read such entries.
+//! exact host, and its value is `<https URL prefix> <token>`: the person states which URLs the
+//! token may be used for. It is only sent to URLs under that prefix (same scheme, host and port,
+//! whole path segments), the URL must be HTTPS, and redirects are never followed. Bots cannot
+//! request, fill or read such entries.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -116,6 +118,35 @@ pub(crate) fn validate_auth(cfg: &PageWatchConfig, entry: &str) -> Result<(), St
     Ok(())
 }
 
+/// Splits a saved `watch` value into the URL prefix the person allowed and the token.
+pub(crate) fn saved_credential(value: &str) -> Option<(reqwest::Url, &str)> {
+    let (prefix, token) = value.trim().split_once(' ')?;
+    let prefix = reqwest::Url::parse(prefix).ok()?;
+    let token = token.trim();
+    (prefix.scheme() == "https" && prefix.host_str().is_some() && !token.is_empty())
+        .then_some((prefix, token))
+}
+
+/// The watched URL is under the allowed prefix: same scheme, host and port, and a path that is
+/// the prefix's path or below it on a segment boundary.
+pub(crate) fn url_allowed(prefix: &reqwest::Url, url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if url.scheme() != prefix.scheme()
+        || !url
+            .host_str()
+            .zip(prefix.host_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        || url.port_or_known_default() != prefix.port_or_known_default()
+    {
+        return false;
+    }
+    let base = prefix.path().trim_end_matches('/');
+    let path = url.path();
+    base.is_empty() || path == base || path.starts_with(&format!("{base}/"))
+}
+
 /// The header a saved value becomes: `Header-Name: value` as written, otherwise a bearer token.
 fn auth_header(value: &str) -> Option<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
     let value = value.trim();
@@ -183,13 +214,28 @@ pub(crate) async fn check(
     previous: Option<&str>,
     credential: Option<&str>,
 ) -> WatchOutcome {
-    let header = match credential.map(auth_header) {
+    let header = match credential {
         None => None,
-        Some(Some(header)) => Some(header),
-        Some(None) => {
-            return WatchOutcome::Refused {
-                error: "The saved token cannot be sent as an HTTP header.".into(),
+        Some(value) => {
+            // Nothing is sent unless the person allowed this URL when saving the token.
+            let Some((prefix, token)) = saved_credential(value) else {
+                return WatchOutcome::Refused {
+                    error: "The saved value must be `<https URL prefix> <token>`, naming the URLs the token may be used for.".into(),
+                };
             };
+            if !url_allowed(&prefix, cfg.url()) {
+                return WatchOutcome::Refused {
+                    error: format!("The saved token is only for URLs under {prefix}."),
+                };
+            }
+            match auth_header(token) {
+                Some(header) => Some(header),
+                None => {
+                    return WatchOutcome::Refused {
+                        error: "The saved token cannot be sent as an HTTP header.".into(),
+                    };
+                }
+            }
         }
     };
     match fetch(client, cfg.url(), header).await {
@@ -726,6 +772,36 @@ mod tests {
         let (name, value) = auth_header("tok_123").unwrap();
         assert_eq!((name.as_str(), value.to_str().unwrap()), ("authorization", "Bearer tok_123"));
         assert!(crate::vault::workload::reserved_name("watch api.tracker.example"));
+
+        // The saved value names the URLs the token may be used for.
+        let (prefix, token) = saved_credential("https://api.tracker.example/v1/issues tok_123").unwrap();
+        assert_eq!(token, "tok_123");
+        assert!(url_allowed(&prefix, "https://api.tracker.example/v1/issues"));
+        assert!(url_allowed(&prefix, "https://api.tracker.example/v1/issues/42?x=1"));
+        for other in [
+            "https://api.tracker.example/v1/issues-admin",
+            "https://api.tracker.example/v1/users",
+            "https://api.tracker.example:8443/v1/issues",
+            "http://api.tracker.example/v1/issues",
+            "https://evil.example/v1/issues",
+        ] {
+            assert!(!url_allowed(&prefix, other), "{other}");
+        }
+        assert!(saved_credential("tok_123").is_none(), "a bare token names no URL");
+        assert!(saved_credential("http://api.tracker.example tok").is_none());
+        assert!(saved_credential("https://api.tracker.example/ ").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_token_is_not_sent_outside_its_saved_prefix() {
+        let cfg = PageWatchConfig::PageChange { url: "https://api.tracker.example/v1/admin".into() };
+        let client = reqwest::Client::new();
+        // Refused before any request is made (the host does not exist, so a request would fail
+        // differently).
+        let outcome = check(&client, &cfg, None, Some("https://api.tracker.example/v1/issues tok")).await;
+        assert!(matches!(outcome, WatchOutcome::Refused { ref error } if error.contains("only for URLs under")), "{outcome:?}");
+        let outcome = check(&client, &cfg, None, Some("tok")).await;
+        assert!(matches!(outcome, WatchOutcome::Refused { ref error } if error.contains("URL prefix")), "{outcome:?}");
     }
 
     #[test]
