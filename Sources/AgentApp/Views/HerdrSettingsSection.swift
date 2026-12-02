@@ -29,7 +29,8 @@ struct HerdrSettingsSection: View {
 
     var body: some View {
         let servers = store.herdrServers, current = servers.first { $0.id == chosen } ?? (chosen == Self.addID ? nil : servers.first)
-        VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
+        // Optional blocks mount to load their capabilities. Only visible rows add group spacing.
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
                 GroupHeading(title: "Servers", detail: "Where your bots run.")
                 let tiles = servers.map { NamedChoice(id: $0.id, name: $0.name, note: $0.place == $0.name ? nil : $0.place) } + [NamedChoice(id: Self.addID, name: "Add a server")]
@@ -41,6 +42,7 @@ struct HerdrSettingsSection: View {
                     }
                 }
             }
+            .padding(.bottom, AppleMetrics.groupSpacing)
             if let current {
                 VStack(alignment: .leading, spacing: 18) {
                     if !store.movableHerdrBots(on: current).isEmpty {
@@ -58,7 +60,11 @@ struct HerdrSettingsSection: View {
                     mainBotPicker(on: current)
                     SegmentedChoice(title: "Part of \(current.name)", options: Part.allCases.map { ($0, $0.rawValue) }, selection: $part).frame(maxWidth: 480)
                     switch part {
-                    case .connection: HerdrServerSection(server: current, canRemove: servers.count > 1) { templates = $0 }.id(current.id)
+                    case .connection:
+                        VStack(alignment: .leading, spacing: 0) {
+                            HerdrServerSection(server: current, canRemove: servers.count > 1) { templates = $0 }
+                            PhonePairingBlock(server: current)
+                        }.id(current.id)
                     case .helpers: HerdrHelperPolicySection(server: current, named: servers.count > 1).id(current.id)
                     case .skills: HerdrSkillsSection(server: current, named: servers.count > 1).id(current.id)
                     case .projects: HerdrProjectsSection(server: current, named: servers.count > 1).id(current.id)
@@ -70,10 +76,10 @@ struct HerdrSettingsSection: View {
                 SettingBlock(title: "New bots run on") {
                     HerdrTemplatePicker(selection: $template, templates: templates, defaultName: templates.first?.name, defaultNote: "Default")
                 }
+                .padding(.top, AppleMetrics.groupSpacing)
             }
             if let current { HerdrAllBotsModelBlock(server: current).id(current.id) }
             if let current { HerdrServerAIsBlock(server: current).id(current.id) }
-            if let current { PhonePairingBlock(server: current).id(current.id) }
             if let current { HerdrAlertAddressBlock(server: current).id(current.id) }
         }
         .sheet(item: $moveSource) { HerdrMoveBotsSheet(source: $0) }

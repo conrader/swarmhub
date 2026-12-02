@@ -18,7 +18,7 @@ struct HerdrAllBotsModelBlock: View {
 
     var body: some View {
         let count = store.herdrModelTargets(on: server, templates: templates).count, records = store.herdrModelRecords(by: nil, on: server)
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if count > 1, !templates.isEmpty {
                 SettingBlock(title: "All bots on \(server.name)", detail: "Put every bot on this server on one AI and model at once.") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -37,9 +37,11 @@ struct HerdrAllBotsModelBlock: View {
                         }
                     }
                 }
+                .padding(.top, AppleMetrics.groupSpacing)
             }
         }
         .task(id: server.id) {
+            guard store.launchWorkEnabled else { return }
             templates = (try? await store.herdrTemplates(on: server)) ?? []
             if !templates.contains(where: { $0.name == template }) { template = templates.first?.name ?? "" }
         }

@@ -16,17 +16,20 @@ struct HerdrPromptCard: View {
     var body: some View {
         let prompt = store.herdrPrompt(for: bot, in: group)
         Group {
-            if let prompt { card(prompt).transition(.opacity.combined(with: .move(edge: .bottom))) }
-        }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: prompt != nil)
-        // What the terminal shows is read again while the card is on screen, so it follows a second question.
-        .task(id: prompt?.since) {
-            guard prompt != nil, store.launchWorkEnabled else { return }
-            while !Task.isCancelled {
-                await store.refreshHerdrPrompt(for: bot, in: group)
-                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            if let prompt {
+                card(prompt)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    // Follow a second question while the card is on screen.
+                    .task(id: prompt.since) {
+                        guard store.launchWorkEnabled else { return }
+                        while !Task.isCancelled {
+                            await store.refreshHerdrPrompt(for: bot, in: group)
+                            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                        }
+                    }
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: prompt != nil)
     }
 
     private func card(_ prompt: HerdrPrompt) -> some View {
