@@ -1,12 +1,20 @@
 import Foundation
 
 extension HerdrClient {
-    struct TeamMember: Encodable, Equatable {
+    struct TeamMember: Codable, Equatable {
         let id, name, agentName, template: String
         var model: String
         let instructions: String
         let projects: [Int]
         let main, takesMessages, takesInitiative, notifications: Bool
+        // Ordinary registration omits this field, preserving the workspace's state on every device.
+        private(set) var sleepState: Bool? = nil
+        var sleeping: Bool { sleepState ?? false }
+
+        enum CodingKeys: String, CodingKey {
+            case id, name, agentName, template, model, instructions, projects, main, takesMessages, takesInitiative, notifications
+            case sleepState = "sleeping"
+        }
     }
 
     struct TeamPage: Decodable {
@@ -29,6 +37,7 @@ extension HerdrClient {
         }
         let items: [Entry]
         let more: Bool
+        var sleepingBots: [String]? = nil
         /// Every bot's newest goal, from a workspace that keeps goals itself. An older workspace sends none.
         var goals: [ServerGoal]? = nil
         /// Every bot's newest mission, from a workspace that keeps missions. An older workspace sends none.

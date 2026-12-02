@@ -140,7 +140,7 @@ extension AppStore {
     /// time and has not been written to is ended first, and the new one starts as now chosen. An agent that has had
     /// a message is never ended here.
     @discardableResult func warmHerdrAgent(for bot: Bot, replacingUnused: Bool = false) -> Task<Void, Never>? {
-        guard storeRestoreOffer == nil, bot.backend == .herdr, !bot.isReadOnlyArchive, !bot.isDemo, herdrWarming[bot.id] == nil,
+        guard !isSleeping(bot), storeRestoreOffer == nil, bot.backend == .herdr, !bot.isReadOnlyArchive, !bot.isDemo, herdrWarming[bot.id] == nil,
               !runningTurns.values.contains(where: { $0.botID == bot.id }), herdrStartsAhead(for: bot),
               let backend = try? herdrBackend(for: bot) else { return nil }
         let starts = herdrKeepsReady(bot)
@@ -151,7 +151,7 @@ extension AppStore {
                 self?.herdrReadiness[id] = nil
                 self?.clearAutoSwitch(id)
             }
-            let outcome = starts ? try? await backend.client.warm(name: backend.agentName, template: backend.template, model: backend.model, projects: backend.projects, workspaceID: backend.botID) : nil
+            let outcome = starts && self?.isSleeping(bot) == false ? try? await backend.client.warm(name: backend.agentName, template: backend.template, model: backend.model, projects: backend.projects, workspaceID: backend.botID) : nil
             guard let self else { return }
             self.herdrWarming[id] = nil
             guard self.bots.contains(bot), self.herdrServer(for: bot) == server else { return }

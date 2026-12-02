@@ -95,6 +95,10 @@ extension AppStore {
             receipt("Handoff from " + bot.name + " could not be sent. Check the group rule and the recipient’s workspace and message settings.")
             return
         }
+        guard !isSleeping(peer) else {
+            receipt(peer.name + " is sleeping until woken.")
+            return
+        }
         let delivery = [group.id, trigger.id, bot.id].map(\.uuidString).joined(separator: "/")
         let times = Self.herdrMessageTimesKey(bot.id)
         guard herdrAllowed(times, limit: HerdrBotRelay.messageLimit) else {

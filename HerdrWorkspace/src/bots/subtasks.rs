@@ -561,7 +561,8 @@ pub(crate) fn dispatch_ready(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .prepare_cached(&format!(
             "SELECT s.{cols} FROM bot_goal_subtasks s
              JOIN bot_goals g ON g.id=s.goal_id
-             WHERE s.state='pending' AND g.state IN ('queued','running') AND g.plan_approval!='required'
+             WHERE s.state='pending' AND NOT EXISTS (SELECT 1 FROM bots WHERE id IN (g.bot,s.assignee_bot) AND sleeping)
+               AND g.state IN ('queued','running') AND g.plan_approval!='required'
              ORDER BY s.id LIMIT 64",
             cols = SUBTASK_COLS.replace(',', ",s.")
         ))?
@@ -1058,6 +1059,7 @@ pub(crate) fn expire_reviews(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .prepare_cached(&format!(
             "SELECT {SUBTASK_COLS} FROM bot_goal_subtasks
              WHERE state='in_review' AND review_deadline_ms IS NOT NULL AND review_deadline_ms<=?1
+               AND NOT EXISTS (SELECT 1 FROM bots WHERE id IN (parent_bot,reviewer_bot) AND sleeping)
              ORDER BY id LIMIT 32"
         ))?
         .query_map([ctx.now], |row| read_subtask(ctx.db, row))?
@@ -1309,6 +1311,7 @@ mod tests {
             takes_messages: Some(true),
             takes_initiative: Some(true),
             notifications: Some(true),
+            sleeping: None,
             mission: None,
         };
         testing::at(history, T0, &Settings::default(), |ctx| {

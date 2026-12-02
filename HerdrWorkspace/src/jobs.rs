@@ -141,7 +141,9 @@ fn queue(
         }
         return Ok(prior);
     }
-    let owner = bots::one(tx, owner_bot_id)?.ok_or(Error::UnknownOwner)?;
+    let registered: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM bots WHERE id=?1 AND removed_ms IS NULL)",
+        [owner_bot_id], |row| row.get(0))?;
+    if !registered { return Err(Error::UnknownOwner); }
     let mut runtime = serde_json::to_value(&job.runtime).map_err(|_| Error::InvalidInput)?;
     if let Some(placement) = placement {
         runtime["placement"] = serde_json::to_value(placement).map_err(|_| Error::InvalidInput)?;
@@ -154,7 +156,7 @@ fn queue(
                            submit_key,payload_digest,created_ms)
          VALUES (lower(hex(randomblob(16))),?1,?2,?3,?4,?5,?6,?7,?8)
          RETURNING id",
-        params![owner.id, job.project, job.brief, job.workdir, runtime, key, digest, now()],
+        params![owner_bot_id, job.project, job.brief, job.workdir, runtime, key, digest, now()],
         |r| r.get(0),
     )?;
     tx.execute(

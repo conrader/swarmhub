@@ -410,9 +410,7 @@ fn gapplan_12_int_v58_fresh_and_seeded_v57_reopen_preserve_rows() {
         old.execute_batch(migration).unwrap();
     }
     assert_eq!(super::super::schema(&old), 57);
-    bots::register(&old, &bots::Registration {
-        id: OWNER.into(), name: Some("Fixture owner".into()), ..Default::default()
-    }, 1).unwrap().unwrap();
+    jobs_fixture::seed_legacy_owner(&old);
     let job = jobs_fixture::submit_fixture(&mut old, "existing-v57-job");
     let park = parks::file(&old, "existing-v57-park", &super::super::manifest()).unwrap();
     old.execute("INSERT INTO job_review_lineages VALUES (?1,?2,1,'advance_staging_ref')", params![job.id, OWNER]).unwrap();

@@ -222,6 +222,7 @@ pub(crate) struct Bot {
     pub takes_messages: bool,
     /// Its planned check-ins fire, and (the main bot) it is told about problems.
     pub takes_initiative: bool,
+    pub sleeping: bool,
     /// History entries for it may raise a notification.
     pub notifications: bool,
     #[serde(skip)]
@@ -231,7 +232,7 @@ pub(crate) struct Bot {
     pub updated_ms: i64,
 }
 
-const BOT: &str = "id,name,agent_name,main,template,model,instructions,projects,may_message,takes_messages,takes_initiative,notifications,noted_launch,read_through,created_ms,updated_ms";
+const BOT: &str = "id,name,agent_name,main,template,model,instructions,projects,may_message,takes_messages,takes_initiative,notifications,noted_launch,read_through,created_ms,updated_ms,sleeping";
 
 fn read_bot(row: &Row<'_>) -> rusqlite::Result<Bot> {
     Ok(Bot {
@@ -251,6 +252,7 @@ fn read_bot(row: &Row<'_>) -> rusqlite::Result<Bot> {
         read_through: row.get(13)?,
         created_ms: row.get(14)?,
         updated_ms: row.get(15)?,
+        sleeping: row.get(16)?,
     })
 }
 
@@ -377,6 +379,8 @@ pub(crate) struct Registration {
     pub may_message: Option<bool>,
     pub takes_messages: Option<bool>,
     pub takes_initiative: Option<bool>,
+    #[serde(default)]
+    pub sleeping: Option<bool>,
     pub notifications: Option<bool>,
     /// The mission a new bot starts with (`missions`). Ignored for a bot the server already has.
     #[serde(default)]
@@ -483,6 +487,7 @@ pub(crate) fn register(
             before.as_ref().map(|b| b.takes_initiative),
             true,
         ),
+        sleeping: flag(wanted.sleeping, before.as_ref().map(|b| b.sleeping), false),
         notifications: flag(
             wanted.notifications,
             before.as_ref().map(|b| b.notifications),
@@ -510,13 +515,13 @@ pub(crate) fn register(
     }
     db.execute(
         "INSERT INTO bots (id,name,agent_name,main,template,model,instructions,projects,may_message,
-                           takes_messages,takes_initiative,notifications,created_ms,updated_ms,removed_ms)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL)
+                           takes_messages,takes_initiative,notifications,created_ms,updated_ms,removed_ms,sleeping)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15)
          ON CONFLICT(id) DO UPDATE SET name=excluded.name,agent_name=excluded.agent_name,main=excluded.main,
            template=excluded.template,model=excluded.model,instructions=excluded.instructions,
            projects=excluded.projects,may_message=excluded.may_message,takes_messages=excluded.takes_messages,
            takes_initiative=excluded.takes_initiative,notifications=excluded.notifications,
-           updated_ms=excluded.updated_ms,removed_ms=NULL",
+           updated_ms=excluded.updated_ms,removed_ms=NULL,sleeping=excluded.sleeping",
         params![
             bot.id,
             bot.name,
@@ -531,10 +536,18 @@ pub(crate) fn register(
             bot.takes_initiative,
             bot.notifications,
             bot.created_ms,
-            at
+            at,
+            bot.sleeping
         ],
     )?;
-    if !bot.takes_initiative { missions::hold_untyped(db, &bot.id)?; }
+    if !bot.sleeping && before.as_ref().is_some_and(|b| b.sleeping) {
+        crate::routines::skip_sleeping_interval(db, &bot, at)?;
+        // Pending work held by sleep gets a normal delivery window when its recipient returns.
+        let window = rules::seconds(Settings::load(db)?.deliver_seconds);
+        db.execute("UPDATE bot_outbox SET give_up_ms=max(give_up_ms,?2)
+            WHERE bot=?1 AND state='pending'", params![bot.id, at.saturating_add(window)])?;
+    }
+    if bot.sleeping || !bot.takes_initiative { missions::hold_untyped(db, &bot.id)?; }
     let change = Change {
         messaging_off: before.as_ref().is_some_and(|b| b.may_message) && !bot.may_message,
     };
@@ -686,7 +699,7 @@ pub(crate) fn profile_moved(
     if before == after && !city_changed {
         return Ok(());
     }
-    let Some(main) = main_bot(db)? else {
+    let Some(main) = main_bot(db)?.filter(|bot| !bot.sleeping) else {
         return Ok(());
     };
     const MOVE_NOTE_GAP_MS: i64 = 60_000;
@@ -772,6 +785,11 @@ pub(crate) mod testing {
 
     pub(crate) fn bot(history: &History, name: &str) -> Bot {
         one(&history.db().unwrap(), &id_of(name)).unwrap().unwrap()
+    }
+
+    pub(crate) fn set_sleeping(db: &Connection, bot: &Bot, sleeping: bool, at: i64) -> rusqlite::Result<Bot> {
+        let registration = Registration { id: bot.id.clone(), sleeping: Some(sleeping), ..Default::default() };
+        Ok(register(db, &registration, at)?.unwrap().0)
     }
 
     /// Runs rules at a chosen time with chosen settings.

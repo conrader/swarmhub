@@ -7,6 +7,11 @@ struct HerdrMessagingSection: View {
     @ObservedObject var bot: Bot
 
     var body: some View {
+        if store.supportsSleep(bot) {
+            SettingSwitch(title: "Sleeping", detail: "Pause autonomous activity and peer messages. You can still send direct messages.",
+                          symbol: "moon.zzz", colour: AppColor.sky, isOn: Binding(get: { store.isSleeping(bot) }, set: { store.setSleeping($0, for: bot) }))
+                .disabled(store.sleepChanges.contains(bot.id))
+        }
         SettingSwitch(title: "Other bots can message it", detail: Self.caption(bot: bot.name, server: store.herdrServer(for: bot).name, takes: store.herdrTakesMessages(bot)),
                       symbol: "bubble.left.and.bubble.right.fill", colour: AppColor.sky, isOn: Binding(get: { store.herdrTakesMessages(bot) }, set: { store.setHerdrTakesMessages($0, for: bot) }))
         SettingSwitch(title: "Takes initiative", detail: "Run planned check-ins. The main bot can also offer help when work needs attention.",

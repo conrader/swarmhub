@@ -370,6 +370,29 @@ mod tests {
     }
 
     #[test]
+    fn sleeping_preserves_finished_codejob_until_wake() {
+        let (scratch, history) = testing::journal(&["Owner"]);
+        let owner = testing::bot(&history, "Owner");
+        let root = scratch.path().join("work");
+        let at = crate::history::now();
+        assert!(!sweep(&history, &root, at - 1).unwrap());
+        testing::set_sleeping(&history.db().unwrap(), &owner, true, at).unwrap();
+        job(&root.join(&owner.name), "20261201T024456Z-result.json",
+            json!({"tool":"sb-codejob","ended":iso(at),"exit_code":0,"wake":"done"}));
+        assert!(sweep(&history, &root, at + 1).unwrap());
+        assert!(!sweep(&history, &root, at + 2).unwrap());
+        let wake = at + 7 * 86_400_000;
+        testing::at(&history, wake, &bots::Settings::default(), |ctx| {
+            assert_eq!(rules::give_up(ctx)?, 0);
+            testing::set_sleeping(ctx.db, &owner, false, ctx.now)?;
+            let ready: i64 = ctx.db.query_row("SELECT count(*) FROM bot_outbox WHERE bot=?1
+                AND cause='outcome' AND state='pending' AND give_up_ms>?2", params![owner.id, wake], |r| r.get(0))?;
+            assert_eq!(ready, 1);
+            Ok(())
+        });
+    }
+
+    #[test]
     fn wake_cleans_metadata_and_preserves_a_bounded_unicode_tail() {
         let huge = "🦀".repeat(12_000);
         let status = serde_json::from_value(json!({"label":"  CI\u{1b}\n check ", "review":huge, "workdir":huge,

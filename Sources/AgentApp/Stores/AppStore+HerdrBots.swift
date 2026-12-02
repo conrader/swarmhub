@@ -425,6 +425,7 @@ extension AppStore {
     /// once when the bot is idle, otherwise as its next message when the running answer ends.
     /// `extra`: what else the message carries (an exchange between bots: `HerdrBotRelay.ExchangeKey`).
     @discardableResult func herdrPassOn(_ text: String, to bot: Bot, kind: String, asker: Bot, name: String?, extra: [String: String] = [:], attachments: [ChatAttachment] = []) -> Bool {
+        guard !isSleeping(bot) else { return false }
         var metadata = extra.merging([HerdrBotRelay.Key.kind: kind, HerdrBotRelay.Key.asker: asker.id.uuidString.lowercased()]) { _, own in own }
         metadata[HerdrBotRelay.Key.name] = name
         if isIdle(bot) { return send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: nil, waitWhenFull: true, metadata: metadata) }

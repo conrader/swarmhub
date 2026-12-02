@@ -49,7 +49,7 @@ extension AppStore {
 
     /// The names `bot` can write to, as its agent is told them (`HerdrBackend.roster`): the other bots of its server
     /// that take messages. The agent is told again when a bot is added, renamed, removed or switched.
-    func herdrRoster(for bot: Bot) -> String { HerdrBotMessage.roster(herdrPeers(of: bot).filter(herdrTakesMessages).map(\.name)) }
+    func herdrRoster(for bot: Bot) -> String { HerdrBotMessage.roster(herdrPeers(of: bot).filter { herdrTakesMessages($0) && !isSleeping($0) }.map(\.name)) }
 
     // MARK: When a reply ends
 
@@ -88,8 +88,8 @@ extension AppStore {
         let before = HerdrBotRelay.ids(part?.metadata[HerdrBotRelay.ExchangeKey.chain]), chain = before.isEmpty ? [own] : before
         // How often each two bots have written to each other in this exchange: what bounds two that keep following up.
         let rounds = HerdrBotRelay.rounds(part?.metadata[HerdrBotRelay.ExchangeKey.rounds])
-        let peers = herdrPeers(of: bot), open = peers.filter(herdrTakesMessages).map(\.name)
-        let candidates = peers.map { HerdrBotMessage.Candidate(id: Self.herdrID($0), name: $0.name, open: herdrTakesMessages($0)) }
+        let peers = herdrPeers(of: bot), open = peers.filter { herdrTakesMessages($0) && !isSleeping($0) }.map(\.name)
+        let candidates = peers.map { HerdrBotMessage.Candidate(id: Self.herdrID($0), name: $0.name, open: herdrTakesMessages($0) && !isSleeping($0)) }
         var messages = bot.documentReadOnly || !passOutgoing ? [] : HerdrBotMessage.messages(in: text)
         // A bot that answers another bot's message and still addresses that bot with a block has put its answer
         // there: those words go back with the reply, not as a new message.

@@ -275,7 +275,7 @@ pub(crate) struct Checkin {
 }
 
 const CHECKIN: &str = "c.id,c.bot,c.what,c.schedule,c.next_ms,c.state,c.planned_by,c.created_ms,c.last_fired_ms,c.last_outcome,c.fires,
-    NOT c.enabled OR NOT coalesce((SELECT takes_initiative FROM bots WHERE id=c.bot),1),c.enabled,c.control_revision";
+    NOT c.enabled OR NOT coalesce((SELECT takes_initiative AND NOT sleeping FROM bots WHERE id=c.bot),1),c.enabled,c.control_revision";
 
 fn read_checkin(row: &Row<'_>) -> rusqlite::Result<Checkin> {
     Ok(Checkin {
@@ -445,7 +445,7 @@ pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let due: Vec<Checkin> = ctx
         .db
         .prepare_cached(&format!(
-            "SELECT {CHECKIN} FROM bot_checkins c WHERE c.state='planned' AND c.enabled AND c.next_ms<=?1 AND (json_extract(c.schedule,'$.kind')!='ci' OR json_extract(c.schedule,'$.failure') IS NOT NULL) ORDER BY c.next_ms,c.id LIMIT 64"
+            "SELECT {CHECKIN} FROM bot_checkins c WHERE c.state='planned' AND c.enabled AND NOT EXISTS (SELECT 1 FROM bots WHERE id=c.bot AND sleeping) AND c.next_ms<=?1 AND (json_extract(c.schedule,'$.kind')!='ci' OR json_extract(c.schedule,'$.failure') IS NOT NULL) ORDER BY c.next_ms,c.id LIMIT 64"
         ))?
         .query_map([ctx.now], read_checkin)?
         .collect::<Result<_, _>>()?;
@@ -521,7 +521,7 @@ pub(crate) fn unanswered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .db
         .prepare_cached(
             "SELECT o.id,o.bot,o.checkin,o.state,o.detail,o.text,o.quiet,o.delivery_receipt IS 'uncertain' FROM bot_outbox o
-             WHERE o.cause='checkin' AND o.outcome IS NULL
+             WHERE o.cause='checkin' AND o.outcome IS NULL AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
                AND (o.state IN ('failed','dropped')
                     OR (o.state='typed' AND coalesce(o.typed_ms,o.created_ms)<=?1))
              ORDER BY o.id",
@@ -564,7 +564,7 @@ pub(crate) fn unanswered(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             params![id, fired.unwrap_or(0)],
             |row| row.get(0),
         )?;
-        if !uncertain && tries < 2 && super::one(ctx.db, bot)?.is_some_and(|bot| bot.takes_initiative) {
+        if !uncertain && tries < 2 && super::one(ctx.db, bot)?.is_some_and(|bot| bot.takes_initiative && !bot.sleeping) {
             post(
                 ctx,
                 Post {
@@ -776,7 +776,8 @@ pub(crate) fn raise_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .db
         .prepare_cached(&format!(
             "SELECT {PROMISE} FROM bot_promises
-             WHERE (state='open' AND due_ms<=?1) OR (state='raised' AND raised_ms<=?2) ORDER BY id LIMIT 64"
+             WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_promises.bot AND sleeping)
+               AND ((state='open' AND due_ms<=?1) OR (state='raised' AND raised_ms<=?2)) ORDER BY id LIMIT 64"
         ))?
         .query_map(
             params![ctx.now, ctx.now - seconds(ctx.set.promise_grace_seconds)],
@@ -908,7 +909,7 @@ pub(crate) fn flag(ctx: &Ctx<'_>, kind: &str, key: &str, text: &str) -> rusqlite
 /// bot whose "Takes initiative" switch is on and the last note is long enough ago. Returns how many flags it
 /// carries.
 pub(crate) fn note_main(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
-    let Some(main) = super::main_bot(ctx.db)?.filter(|main| main.takes_initiative) else {
+    let Some(main) = super::main_bot(ctx.db)?.filter(|main| main.takes_initiative && !main.sleeping) else {
         return Ok(0);
     };
     let last: i64 = ctx

@@ -105,6 +105,11 @@ extension AppStore {
         var held: Set<UUID> = []; var index = 0
         while index < turns.nextMessages.count {
             let next = turns.nextMessages[index], key = next.conversation.id
+            if let bot = next.conversation as? Bot, isSleeping(bot),
+               next.bubble.metadata[HerdrBotRelay.Key.kind] != nil || next.bubble.metadata[GoalKey.attempt] != nil {
+                index += 1
+                continue
+            }
             guard !held.contains(key), !next.restored, turns.pendingInterrupts[key] == nil else {
                 held.insert(key); index += 1; continue
             }

@@ -124,7 +124,7 @@ fn failed_check(runs: &[Value], sha: &str) -> Option<u64> {
 
 fn settle(ctx: &Ctx<'_>, id: i64, bot: &str, url: &str, outcome: &Outcome) -> rusqlite::Result<()> {
     // Recheck inside the transaction: a person may have cancelled or paused it while GitHub was answering.
-    let owned = "id=?1 AND bot=?2 AND enabled AND state='planned' AND json_extract(schedule,'$.failure') IS NULL AND EXISTS(SELECT 1 FROM bots WHERE id=?2 AND removed_ms IS NULL AND takes_initiative)";
+    let owned = "id=?1 AND bot=?2 AND enabled AND state='planned' AND json_extract(schedule,'$.failure') IS NULL AND EXISTS(SELECT 1 FROM bots WHERE id=?2 AND removed_ms IS NULL AND takes_initiative AND NOT sleeping)";
     match outcome {
         Outcome::Waiting => {}
         Outcome::Failed(link) => {
@@ -168,7 +168,7 @@ fn settle(ctx: &Ctx<'_>, id: i64, bot: &str, url: &str, outcome: &Outcome) -> ru
 /// Reserve all active watches for the first due PR in one transaction.
 fn reserve(ctx: &Ctx<'_>) -> rusqlite::Result<Vec<(i64, String, String, i64)>> {
     let active = "FROM bot_checkins c JOIN bots b ON b.id=c.bot
-        WHERE b.removed_ms IS NULL AND b.takes_initiative AND c.enabled AND c.state='planned'
+        WHERE b.removed_ms IS NULL AND b.takes_initiative AND NOT b.sleeping AND c.enabled AND c.state='planned'
         AND json_extract(c.schedule,'$.kind')='ci' AND json_extract(c.schedule,'$.failure') IS NULL";
     let first: Option<String> = ctx.db.query_row(&format!(
         "SELECT json_extract(c.schedule,'$.url') {active} AND c.next_ms<=?1 ORDER BY c.next_ms,c.id LIMIT 1"),
@@ -303,12 +303,36 @@ mod tests {
         });
     }
 
+    const TEST_PR: &str = "https://github.com/example/project/pull/123";
+
+    #[test]
+    fn sleeping_holds_checkins_and_ci_watches() {
+        let (_scratch, history) = testing::journal(&["Owner"]);
+        let bot = testing::bot(&history, "Owner");
+        let url = TEST_PR;
+        testing::at(&history, 1_000, &Settings::default(), |ctx| {
+            plans::plan(ctx, &bot, &plans::When::In { seconds: 1800 }, "Check", "person")?.unwrap();
+            let watch = plans::plan(ctx, &bot, &plans::When::Ci { url: url.into() }, "Watch", "person")?.unwrap();
+            testing::set_sleeping(ctx.db, &bot, true, ctx.now)?;
+            settle(ctx, watch.id, &bot.id, url, &Outcome::Failed("fixture".into()))?;
+            assert!(reserve(ctx)?.is_empty());
+            Ok(())
+        });
+        testing::at(&history, 2_000_000, &Settings::default(), |ctx| {
+            assert_eq!(plans::fire_due(ctx)?, 0);
+            testing::set_sleeping(ctx.db, &bot, false, ctx.now)?;
+            assert_eq!(reserve(ctx)?.len(), 1);
+            assert_eq!(plans::fire_due(ctx)?, 1);
+            Ok(())
+        });
+    }
+
     #[test]
     fn wakes_once_only_after_a_failure_and_respects_cancellation() {
         let (_scratch, history) = testing::journal(&["Jarvis"]);
         let settings = Settings::default();
         let bot = testing::bot(&history, "Jarvis");
-        let url = "https://github.com/example/project/pull/123";
+        let url = TEST_PR;
         let when = plans::When::Ci { url: url.into() };
         testing::at(&history, 1_000_000, &settings, |ctx| {
             let watch = plans::plan(

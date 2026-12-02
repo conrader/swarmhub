@@ -1,6 +1,54 @@
 import Foundation
 
 extension AppStore {
+    private func sleepKey(_ server: HerdrServer) -> String { "herdrSleepingBots.\(server.id)" }
+
+    func supportsSleep(_ bot: Bot) -> Bool {
+        bot.backend == .herdr && !bot.isDemo && !bot.isReadOnlyArchive && bot.sampleProfile == nil
+            && defaults.stringArray(forKey: sleepKey(herdrServer(for: bot))) != nil
+    }
+
+    func isSleeping(_ bot: Bot) -> Bool {
+        supportsSleep(bot) && (sleepChanges.contains(bot.id) ||
+            defaults.stringArray(forKey: sleepKey(herdrServer(for: bot)))?.contains(bot.id.uuidString.lowercased()) == true)
+    }
+
+    /// The history feed carries the complete sleep state, including changes made on another device.
+    func applySleepingBots(_ ids: [String]?, on server: HerdrServer) {
+        let key = sleepKey(server)
+        let previous = defaults.stringArray(forKey: key)
+        guard previous != ids else { return }
+        objectWillChange.send()
+        defaults.set(ids, forKey: key)
+        if let ids, let previous, !Set(previous).isSubset(of: ids) { sendQueuedNextMessage() }
+    }
+
+    func setSleeping(_ sleeping: Bool, for bot: Bot) {
+        guard supportsSleep(bot), isSleeping(bot) != sleeping, sleepChanges.insert(bot.id).inserted else { return }
+        let server = herdrServer(for: bot)
+        let id = bot.id.uuidString.lowercased()
+        sleepRevision[server.id, default: 0] += 1
+        Task {
+            defer {
+                sleepRevision[server.id, default: 0] += 1
+                sleepChanges.remove(bot.id)
+                sendQueuedNextMessage()
+            }
+            do {
+                struct Answer: Decodable { let bot: HerdrClient.TeamMember }
+                let answer: Answer = try await herdrClient(for: server).post("/api/bots/\(id)", ["sleeping": sleeping])
+                guard answer.bot.id == id, answer.bot.sleepState == sleeping else {
+                    throw BackendError.unavailable("The workspace did not confirm the sleep setting.")
+                }
+                var ids = Set(defaults.stringArray(forKey: sleepKey(server)) ?? [])
+                if sleeping { ids.insert(id) } else { ids.remove(id) }
+                applySleepingBots(ids.sorted(), on: server)
+            } catch {
+                errorMessage = "Could not change the sleep setting for \(bot.name). \(error.localizedDescription)"
+            }
+        }
+    }
+
     func takesInitiative(_ bot: Bot) -> Bool {
         defaults.object(forKey: "herdrInitiative.\(bot.id)") as? Bool ?? true
     }
@@ -161,7 +209,9 @@ extension AppStore {
         var cursor = defaults.integer(forKey: key)
         var selectedRead = cursor
         repeat {
+            let revision = sleepRevision[server.id, default: 0]
             let page: HerdrClient.TeamPage = try await client.get("/api/bots/history?after=\(cursor)&limit=200")
+            if revision == sleepRevision[server.id, default: 0] { applySleepingBots(page.sleepingBots, on: server) }
             if let goals = page.goals { applyServerGoals(goals, server: server) }
             if let missions = page.missions { applyServerMissions(missions, server: server) }
             var changed = false, held = false, goalCheck = false

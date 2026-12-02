@@ -49,9 +49,26 @@ pub(crate) enum Wait {
     Held,
     /// Nobody: the caller was told that the task is queued.
     Queued,
+    Background { queued: bool },
     Outbox { id: i64, task: i64 },
 }
 impl Wait {
+    pub(crate) fn check_delivery(self, history: &History, agent: &Terminal) -> Result<(), Failure> {
+        if matches!(self, Self::Background { .. }) {
+            let db = history.db().map_err(|_| Failure::Input("Could not read the bot state."))?;
+            let sleeping = db.query_row("SELECT b.sleeping FROM journal j JOIN bots b ON b.id=j.parent_bot_id
+                WHERE j.launch_key=?1 AND b.removed_ms IS NULL", [agent.launch_key()], |row| row.get::<_, bool>(0))
+                .optional().and_then(|owner| match owner {
+                    Some(sleeping) => Ok(sleeping),
+                    None => Ok(crate::bots::of_agent(&db, agent.display_name())?.is_some_and(|bot| bot.sleeping)),
+                }).map_err(|_| Failure::Input("Could not read the bot state."))?;
+            if sleeping {
+                return Err(Failure::Input(SLEEPING));
+            }
+        }
+        self.check_outbox(history)
+    }
+
     pub(crate) fn check_outbox(self, history: &History) -> Result<(), Failure> {
         if let Self::Outbox { id, task } = self {
             let ready = history.db().is_ok_and(|db| {
@@ -59,7 +76,7 @@ impl Wait {
                     "SELECT EXISTS(SELECT 1 FROM bot_outbox o JOIN bots b ON b.id=o.bot
                      LEFT JOIN helper_followups f ON f.outbox=o.id
                      WHERE o.id=?1 AND o.task=?2 AND o.state='typing' AND o.give_up_ms>?3
-                       AND b.removed_ms IS NULL AND coalesce(f.cancelled,0)=0
+                       AND b.removed_ms IS NULL AND NOT b.sleeping AND coalesce(f.cancelled,0)=0
                        AND CASE WHEN o.cause='checkin' THEN b.takes_initiative ELSE b.takes_messages OR f.task IS NOT NULL END
                        AND (o.cause='outcome' OR NOT EXISTS (
                            SELECT 1 FROM bot_work WHERE id=o.work AND state='stopped')))",
@@ -80,6 +97,7 @@ const IDLE_MINUTES: u64 = 30;
 const IDLE_MOST: u64 = 7 * 24 * 60;
 const SWEEP: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(200);
+pub(crate) const SLEEPING: &str = "This bot is sleeping until woken.";
 /// Core's answer while a young program's screen is still changing. Nothing was typed.
 const SETTLING: &str = "is still starting: its output has not settled";
 
@@ -105,8 +123,8 @@ fn start_wait(asked: Option<&str>, wait: Wait) -> Duration {
             seconds.clamp(*START_WAIT_BOUNDS.start(), *START_WAIT_BOUNDS.end())
         });
     match wait {
-        Wait::Queued | Wait::Outbox { .. } => Duration::from_secs(seconds),
-        Wait::Held => HELD_WAIT.min(Duration::from_secs(seconds)),
+        Wait::Queued | Wait::Outbox { .. } | Wait::Background { queued: true } => Duration::from_secs(seconds),
+        Wait::Held | Wait::Background { queued: false } => HELD_WAIT.min(Duration::from_secs(seconds)),
     }
 }
 
@@ -179,6 +197,9 @@ pub(crate) fn start(
     let hints = serde_json::to_string(hints).map_err(|_| StoreError)?;
     let mut db = history.db()?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if crate::bots::of_agent(&tx, name)?.is_some_and(|bot| bot.sleeping) {
+        return Ok(None);
+    }
     let at = now();
     let launch: Option<(i64, String)> = tx
         .query_row(
@@ -414,15 +435,14 @@ async fn send_prompt(
     let typed = crate::person_profile::prompt(&w.history, agent.display_name(), prompt.clone())?;
     let settling_until = warm_launch.map(|_| Instant::now() + Duration::from_secs(10));
     loop {
-        wait.check_outbox(&w.history)?;
+        wait.check_delivery(&w.history, agent)?;
         match w.core.send(agent, &typed).await {
             Ok(sent) => {
                 let outcome = w.core.recover_send(agent, &typed, &prompt, sent, |has_input| {
                     // Outbox attempts may have reached the agent. Only press Enter on
                     // a still-authorized attempt. Never paste its message a second time.
-                    !matches!(wait, Wait::Outbox { .. }) || (has_input
-                        && wait.check_outbox(&w.history).is_ok()
-                        && agent.launch_key().is_some_and(|key| matches!(w.approvals.waits_on(key), Ok(false))))
+                    wait.check_delivery(&w.history, agent).is_ok() && (!matches!(wait, Wait::Outbox { .. }) || (has_input
+                        && agent.launch_key().is_some_and(|key| matches!(w.approvals.waits_on(key), Ok(false)))))
                 }).await;
                 if let Some(launch) = warm_launch
                     && outcome.as_ref().is_ok_and(|delivery| delivery.started != Some(false))
@@ -451,6 +471,7 @@ pub(crate) async fn send_completion(
     let gate = gate(key);
     let _one = gate.lock().await;
     let lookup = |_| Failure::Input("The workspace could not read this session. The task was not sent.");
+    Wait::Background { queued: false }.check_delivery(&w.history, agent)?;
     let waiting = waiting(&w.history, key).map_err(lookup)?;
     let prompt = if let Some(waiting) = &waiting {
         let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();

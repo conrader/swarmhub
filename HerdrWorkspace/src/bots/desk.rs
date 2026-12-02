@@ -449,8 +449,9 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
             "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
                     EXISTS(SELECT 1 FROM helper_followups f WHERE f.outbox=o.id),o.mission,o.cause='checkin'
              FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
-             WHERE (d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
-                OR (d.state!='acknowledged' AND d.retry_ms<=?1)
+             WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
+               AND ((d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
+                OR (d.state!='acknowledged' AND d.retry_ms<=?1))
              ORDER BY CASE WHEN d.outbox IS NULL THEN o.created_ms ELSE d.retry_ms END, o.id LIMIT 200",
         )
         .and_then(|mut rows| {
@@ -639,6 +640,7 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
         return;
     }
     let bot = match w.history.db().map(|db| super::one(&db, &item.bot)) {
+        Ok(Ok(Some(bot))) if bot.sleeping => return,
         Ok(Ok(Some(bot))) if bot.takes_messages => bot,
         Ok(Ok(Some(_))) => return defer(Blocker::Paused),
         Ok(Ok(None)) => return defer(Blocker::Removed),
@@ -832,6 +834,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         Ok(Ok(None)) => return Outcome::Failed("the bot was removed.".into()),
         _ => return Outcome::Later,
     };
+    if bot.sleeping { return Outcome::Later; }
     if item.mission.is_some() && !bot.takes_initiative {
         let _ = super::write(&w.history, |ctx| super::missions::hold_untyped(ctx.db, &bot.id));
         return Outcome::Later;
@@ -953,7 +956,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     };
     let claimed = w.history.db().is_ok_and(|db| {
         db.execute(
-            "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3",
+            "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)",
             params![item.id, record,now(),item.recoverable],
         ) == Ok(1)
     });
@@ -970,7 +973,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let wait = if item.recoverable {
         warm::Wait::Outbox { id: item.id, task: record }
     } else {
-        warm::Wait::Queued
+        warm::Wait::Background { queued: true }
     };
     let sent = crate::deliver_task_waiting(w.clone(), agent, record, text, wait).await;
     if item.recoverable {
@@ -985,6 +988,17 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
                 let _ = super::noted(&w.history, &bot.id, &key);
             }
             Outcome::Typed
+        }
+        Err(crate::core::Failure::Input(warm::SLEEPING)) => {
+            let _ = super::write(&w.history, |ctx| {
+                ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL
+                    WHERE id=?1 AND task=?2 AND state='typing'", params![item.id, record])?;
+                if item.mission.is_some() && super::one(ctx.db, &bot.id)?.is_some_and(|b| b.sleeping) {
+                    super::missions::hold_untyped(ctx.db, &bot.id)?;
+                }
+                Ok(())
+            });
+            Outcome::Later
         }
         Err(error) => Outcome::Failed(crate::helpers::explain(error)),
     }

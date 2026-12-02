@@ -19,6 +19,12 @@ fn register(db: &Connection, id: &str) {
     bots::register(db, &registration, 1).unwrap().unwrap();
 }
 
+/// Seed only columns present in the historical schemas exercised by upgrade tests.
+pub(crate) fn seed_legacy_owner(db: &Connection) {
+    db.execute("INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES (?1,'Fixture owner',?1,1,1)",
+        [OWNER]).unwrap();
+}
+
 pub(crate) fn submission() -> Submission {
     Submission {
         project: 42,

@@ -124,10 +124,13 @@ struct BotRow: View {
                 } else {
                     RowText(name: bot.name, fragment: fragment(fixedNow ?? .now), unread: bot.isUnread, program: store.sidebarProgram(for: bot), mainBotLabel: main, headerInset: headerInset)
                 }
+                if store.isSleeping(bot) {
+                    Image(systemName: "moon.zzz.fill").foregroundStyle(.secondary).accessibilityHidden(true)
+                }
                 if bot.isUnread { UnreadDot().offset(y: headerInset > 0 ? 9 : 0) }
             }.modifier(RowChrome(selected: selected, hovering: hovering)).onHover { hovering = $0 }
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue([bot.isUnread ? "Unread" : nil, attention ? "Needs attention" : nil].compactMap { $0 }.joined(separator: ", ")).contextMenu {
+            .accessibilityValue([store.isSleeping(bot) ? "Sleeping" : nil, bot.isUnread ? "Unread" : nil, attention ? "Needs attention" : nil].compactMap { $0 }.joined(separator: ", ")).contextMenu {
             SidebarChatMenu(chat: .bot(bot), askNewSection: askNewSection) { botToDelete = bot }
         }
     }

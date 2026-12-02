@@ -12,6 +12,12 @@ struct SidebarChatMenu: View {
     var body: some View {
         switch chat {
         case .bot(let bot):
+            if store.supportsSleep(bot) {
+                let sleeping = store.isSleeping(bot)
+                Button(sleeping ? "Wake up" : "Put to sleep", systemImage: sleeping ? "sun.max" : "moon.zzz") {
+                    store.setSleeping(!sleeping, for: bot)
+                }.disabled(store.sleepChanges.contains(bot.id))
+            }
             Button("Edit", systemImage: "pencil") { store.editingBot = bot }
             if !bot.isUnread { Button("Mark as Unread", systemImage: "circle.fill") { store.markUnread(bot) } }
             Button(bot.isHidden ? "Show in Sidebar" : "Hide from Sidebar", systemImage: bot.isHidden ? "eye" : "eye.slash") { store.setHidden(bot, !bot.isHidden) }
