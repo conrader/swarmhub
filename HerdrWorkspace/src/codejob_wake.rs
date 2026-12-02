@@ -27,6 +27,10 @@ const MAX_TAIL: usize = 2_000;
 const MAX_FIELD_BYTES: usize = 512;
 const SINCE: &str = "codejob_wake_since";
 const SEEN: &str = "codejob_wake:";
+/// Per probed host: when the workspace first read it. Jobs that ended earlier are not news.
+const HOST_SINCE: &str = "codejob_wake_since:";
+/// The probe reports an ended job for 15 minutes; one whose wake was never recorded is told after 10.
+const REMOTE_GRACE_MS: i64 = 10 * 60_000;
 
 pub(crate) fn start(history: History) {
     tokio::spawn(async move {
@@ -53,7 +57,7 @@ fn work_root() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Status {
     tool: Option<String>,
     ended: Option<String>,
@@ -71,6 +75,53 @@ struct Status {
 #[derive(Deserialize)]
 struct Payload {
     summary_tail: Option<String>,
+}
+
+/// What the codejob probe reports about a job that ended on its host, for its wake only.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Finish {
+    ended: String,
+    slug: String,
+    woke: bool,
+    log: Option<String>,
+    workdir: Option<String>,
+    tail: Option<String>,
+    #[serde(default)]
+    review: Option<String>,
+    #[serde(default)]
+    wake_reason: Option<String>,
+}
+
+impl Finish {
+    pub(crate) fn valid(&self) -> bool {
+        let word = |s: &str| (1..=64).contains(&s.len())
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        let path = |p: &Option<String>| p.as_deref().is_none_or(|p| p.len() <= 2048 && p.starts_with('/'));
+        self.ended_ms().is_some()
+            && word(&self.slug)
+            && path(&self.log)
+            && path(&self.workdir)
+            && self.tail.as_deref().is_none_or(|t| t.chars().count() <= 1_500)
+            && self.review.as_deref().is_none_or(word)
+            && self.wake_reason.as_deref().is_none_or(word)
+    }
+
+    fn ended_ms(&self) -> Option<i64> {
+        (self.ended.len() <= 64).then_some(())?;
+        chrono::DateTime::parse_from_rfc3339(&self.ended).ok().map(|e| e.timestamp_millis())
+    }
+}
+
+/// A job a probed host reported as ended.
+pub(crate) struct Remote<'a> {
+    /// The probe's id: the SHA-256 of the status file's path, as the local sweep keys it.
+    pub job: &'a str,
+    pub owner: &'a str,
+    pub exit_code: Option<i64>,
+    pub minutes: Option<f64>,
+    pub finish: &'a Finish,
 }
 
 struct Ended {
@@ -124,15 +175,20 @@ fn field(raw: &str) -> String {
     format!("{}…", &line[..line.floor_char_boundary(MAX_FIELD_BYTES - '…'.len_utf8())])
 }
 
-fn message(file: &str, s: &Status) -> String {
+/// The bot's turn for one ended job, wherever it ran. `host` names a probed host.
+fn message(slug: &str, host: Option<&str>, s: &Status) -> String {
     let label = field(s.label.as_deref().unwrap_or_default());
-    let slug = if label.is_empty() { &file[17..file.len() - 5] } else { &label };
+    let slug = if label.is_empty() { slug } else { &label };
     let outcome = match s.exit_code {
         Some(0) => "succeeded (exit 0)".to_owned(),
         Some(code) => format!("failed (exit {code})"),
         None => "ended without an exit code".to_owned(),
     };
-    let mut text = format!("[From SwarmHub] Your sb-codejob job {slug} {outcome}");
+    let mut text = format!("[From SwarmHub] Your sb-codejob job {slug}");
+    if let Some(host) = host {
+        text.push_str(&format!(" on {}", field(host)));
+    }
+    text.push_str(&format!(" {outcome}"));
     if let Some(minutes) = s.minutes {
         text.push_str(&format!(" after {minutes:.1} min"));
     }
@@ -227,7 +283,7 @@ fn ended(root: &Path, bots: &[bots::Bot], since: i64, at: i64) -> Vec<Ended> {
                 key,
                 bot: bot.id.clone(),
                 ended_ms,
-                text: message(file_name, &status),
+                text: message(&file_name[17..file_name.len() - 5], None, &status),
             });
         }
     }
@@ -261,7 +317,68 @@ pub(crate) fn sweep(history: &History, root: &Path, at: i64) -> Result<bool, cra
     if bots.is_empty() {
         return Ok(false);
     }
-    let jobs = ended(root, &bots, since, at);
+    post(history, ended(root, &bots, since, at), at)
+}
+
+/// Posts each job ended on a probed host to its bot once, under the same keys as the local
+/// sweep, so a job seen both ways wakes once. The first read of a host only marks when.
+pub(crate) fn remote(
+    history: &History,
+    host: &str,
+    jobs: &[Remote],
+    at: i64,
+) -> Result<bool, crate::history::StoreError> {
+    let mark = format!("{HOST_SINCE}{host}");
+    let (since, bots) = {
+        let db = history.db()?;
+        let since: Option<i64> = db
+            .query_row("SELECT CAST(value AS INTEGER) FROM bot_state WHERE key=?1", [&mark], |row| row.get(0))
+            .optional()?;
+        (since, bots::all(&db)?)
+    };
+    let Some(since) = since else {
+        bots::write(history, |ctx| {
+            ctx.db.execute("INSERT OR IGNORE INTO bot_state (key,value) VALUES (?1,?2)", params![mark, at])
+        })?;
+        return Ok(false);
+    };
+    let mut found = Vec::new();
+    for job in jobs {
+        let Some(ended_ms) = job.finish.ended_ms() else { continue };
+        if ended_ms <= since || ended_ms < at - RECENT_MS || !job.finish.valid() {
+            continue;
+        }
+        if !job.finish.woke && ended_ms > at - REMOTE_GRACE_MS {
+            continue;
+        }
+        if job.job.len() != 64 || !job.job.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(bot) = bots.iter().find(|b| b.id.eq_ignore_ascii_case(job.owner)) else { continue };
+        let f = job.finish;
+        let status = Status {
+            tool: Some("sb-codejob".to_owned()),
+            exit_code: job.exit_code,
+            minutes: job.minutes,
+            log: f.log.clone(),
+            workdir: f.workdir.clone(),
+            review: f.review.clone(),
+            wake_reason: f.wake_reason.clone(),
+            payload: Some(Payload { summary_tail: f.tail.clone() }),
+            ..Default::default()
+        };
+        found.push(Ended {
+            key: job.job[..32].to_ascii_lowercase(),
+            bot: bot.id.clone(),
+            ended_ms,
+            text: message(&f.slug, Some(host), &status),
+        });
+    }
+    found.sort_by_key(|e| e.ended_ms);
+    post(history, found, at)
+}
+
+fn post(history: &History, jobs: Vec<Ended>, at: i64) -> Result<bool, crate::history::StoreError> {
     if jobs.is_empty() {
         return Ok(false);
     }
@@ -397,7 +514,7 @@ mod tests {
         let huge = "🦀".repeat(12_000);
         let status = serde_json::from_value(json!({"label":"  CI\u{1b}\n check ", "review":huge, "workdir":huge,
             "log":huge, "exit_code":0, "payload":{"summary_tail":format!("{huge}END")}})).unwrap();
-        let wake = message("20261201T024456Z-ci.json", &status);
+        let wake = message("ci", None, &status);
         assert!(wake.contains("CI check succeeded") && wake.contains("tell the person"));
         assert!(!wake.contains("Konrad") && !wake.contains('\u{1b}'));
         assert!(wake.ends_with("END") && wake.len() < 11_000);
@@ -409,6 +526,96 @@ mod tests {
         let text = format!("{}\nlast line", "x".repeat(3_000));
         assert_eq!(tail(&text, 20), "last line");
         assert_eq!(tail("short", 20), "short");
+    }
+
+    fn finish(ended_ms: i64, woke: bool) -> Finish {
+        serde_json::from_value(json!({"ended":iso(ended_ms),"slug":"ovh-build","woke":woke,
+            "log":"/root/work/SwarmHub/20261201T024456Z-ovh-build.log","workdir":"/root/src/app",
+            "tail":"compiled\nall tests passed"})).unwrap()
+    }
+
+    fn remote_job<'a>(job: &'a str, owner: &'a str, finish: &'a Finish) -> Remote<'a> {
+        Remote { job, owner, exit_code: Some(2), minutes: Some(3.5), finish }
+    }
+
+    #[test]
+    fn a_remote_ended_job_wakes_its_bot_once_and_only_after_the_hosts_first_read() {
+        let (_scratch, history) = testing::journal(&["SwarmHub", "Infra"]);
+        let swarm = testing::bot(&history, "SwarmHub").id;
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let old = finish(T0 - 1_000, true);
+        let new = finish(T0 + 60_000, true);
+
+        // The first successful read of a host only records when watching it started.
+        assert!(!remote(&history, "ovh", &[remote_job(&a, &swarm, &old)], T0).unwrap());
+        assert!(outbox(&history).is_empty());
+
+        let jobs = [remote_job(&a, &swarm, &old), remote_job(&b, &swarm, &new)];
+        assert!(remote(&history, "ovh", &jobs, T0 + 120_000).unwrap());
+        let posted = outbox(&history);
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert_eq!((posted[0].0.as_str(), posted[0].1.as_str()), (swarm.as_str(), "outcome"));
+        assert!(posted[0].2.contains("job ovh-build on ovh failed (exit 2) after 3.5 min"), "{}", posted[0].2);
+        assert!(posted[0].2.ends_with("compiled\nall tests passed"), "{}", posted[0].2);
+        assert!(posted[0].2.contains("Workdir: /root/src/app"));
+
+        // Seen again, on a later read or after a restart (state lives in bot_state): nothing new.
+        assert!(!remote(&history, "ovh", &jobs, T0 + 135_000).unwrap());
+        assert_eq!(outbox(&history).len(), 1);
+
+        // Another host has its own first read.
+        let c = "c".repeat(64);
+        assert!(!remote(&history, "box", &[remote_job(&c, &swarm, &new)], T0 + 150_000).unwrap());
+        assert_eq!(outbox(&history).len(), 1);
+    }
+
+    #[test]
+    fn remote_jobs_for_unknown_owners_or_without_a_recorded_wake_wait_or_drop() {
+        let (_scratch, history) = testing::journal(&["SwarmHub"]);
+        let swarm = testing::bot(&history, "SwarmHub").id;
+        assert!(!remote(&history, "ovh", &[], T0).unwrap());
+        let stranger = "00112233-4455-6677-8899-aabbccddeeff";
+        let done = finish(T0 + 60_000, true);
+        let unwoken = finish(T0 + 61_000, false);
+        let d = "d".repeat(64);
+        let e = "e".repeat(64);
+        assert!(!remote(&history, "ovh", &[remote_job(&d, stranger, &done)], T0 + 120_000).unwrap());
+        assert!(!remote(&history, "ovh", &[remote_job(&e, &swarm, &unwoken)], T0 + 120_000).unwrap());
+        assert!(outbox(&history).is_empty());
+        // Its supervisor never recorded a wake: still reported once the grace period passes.
+        assert!(remote(&history, "ovh", &[remote_job(&e, &swarm, &unwoken)], T0 + 61_000 + REMOTE_GRACE_MS + 1).unwrap());
+        assert_eq!(outbox(&history).len(), 1);
+    }
+
+    #[test]
+    fn a_job_seen_locally_and_by_the_probe_wakes_once() {
+        let (scratch, history) = testing::journal(&["SwarmHub"]);
+        let swarm = testing::bot(&history, "SwarmHub").id;
+        let root = scratch.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        assert!(!sweep(&history, &root, T0).unwrap());
+        assert!(!remote(&history, "local", &[], T0).unwrap());
+        let status = root.join("SwarmHub").join("20261201T024456Z-both.json");
+        job(&root.join("SwarmHub"), "20261201T024456Z-both.json",
+            json!({"tool":"sb-codejob","ended":iso(T0 + 60_000),"exit_code":0,"wake":"HTTP 200"}));
+        // The probe names a job by the SHA-256 of its status file's path.
+        let probe_id: String = Sha256::digest(status.as_os_str().as_encoded_bytes())
+            .iter().map(|b| format!("{b:02x}")).collect();
+        let seen = finish(T0 + 60_000, true);
+        assert!(sweep(&history, &root, T0 + 120_000).unwrap());
+        assert!(!remote(&history, "local", &[remote_job(&probe_id, &swarm, &seen)], T0 + 125_000).unwrap());
+        assert_eq!(outbox(&history).len(), 1);
+
+        // And the other way round: the probe first, then the local sweep.
+        let other = root.join("SwarmHub").join("20261201T024457Z-first.json");
+        let probe_id: String = Sha256::digest(other.as_os_str().as_encoded_bytes())
+            .iter().map(|b| format!("{b:02x}")).collect();
+        assert!(remote(&history, "local", &[remote_job(&probe_id, &swarm, &seen)], T0 + 130_000).unwrap());
+        job(&root.join("SwarmHub"), "20261201T024457Z-first.json",
+            json!({"tool":"sb-codejob","ended":iso(T0 + 60_000),"exit_code":0,"wake":"HTTP 200"}));
+        assert!(!sweep(&history, &root, T0 + 135_000).unwrap());
+        assert_eq!(outbox(&history).len(), 2);
     }
 
     use serde_json::json;

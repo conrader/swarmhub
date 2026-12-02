@@ -114,6 +114,8 @@ enum State {
     Queued,
     Wrapper,
     Unknown,
+    /// Ended within the probe's window (15 minutes). Sent to an app only when it asks.
+    Ended,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -128,6 +130,28 @@ struct Job {
     /// The model id sb-codejob recorded for the job; absent from older runners and probes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    /// Ended jobs only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    minutes: Option<f64>,
+    /// An ended job's wake details (log, workdir, redacted tail): for its bot, never for the app.
+    #[serde(default, skip_serializing)]
+    finish: Option<crate::codejob_wake::Finish>,
+}
+
+impl Job {
+    fn ended_fields_fit(&self) -> bool {
+        match self.state {
+            State::Ended => {
+                self.provider.is_none()
+                    && self.finish.as_ref().is_some_and(crate::codejob_wake::Finish::valid)
+                    && self.exit_code.is_none_or(|c| (-1024..=1024).contains(&c))
+                    && self.minutes.is_none_or(|m| m.is_finite() && (0.0..=1e6).contains(&m))
+            }
+            _ => self.exit_code.is_none() && self.minutes.is_none() && self.finish.is_none(),
+        }
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -135,6 +159,28 @@ struct Job {
 struct Reading {
     complete: bool,
     jobs: Vec<Job>,
+}
+
+impl Reading {
+    fn ended(&self) -> impl Iterator<Item = crate::codejob_wake::Remote<'_>> {
+        self.jobs.iter().filter_map(|j| {
+            Some(crate::codejob_wake::Remote {
+                job: &j.job,
+                owner: &j.owner,
+                exit_code: j.exit_code,
+                minutes: j.minutes,
+                finish: j.finish.as_ref().filter(|_| matches!(j.state, State::Ended))?,
+            })
+        })
+    }
+
+    /// Older apps cannot decode an ended job, so only an app that asks receives them.
+    fn for_app(mut self, include_ended: bool) -> Self {
+        if !include_ended {
+            self.jobs.retain(|j| !matches!(j.state, State::Ended));
+        }
+        self
+    }
 }
 
 #[derive(Serialize)]
@@ -187,6 +233,7 @@ impl Host {
                     && self.scope.owners.iter().any(|o| o.bot_id == j.owner)
                     && j.label.as_deref().is_none_or(label)
                     && j.model.as_deref().is_none_or(model)
+                    && j.ended_fields_fit()
                     && match (&j.state, &j.provider) {
                         (State::Working, Some(p)) => {
                             if self.scope.auto {
@@ -353,11 +400,81 @@ pub(crate) async fn log_tail(
     Ok(axum::Json(tail))
 }
 
+/// Each host's reading, None when it failed or its connection changed while the probe ran.
+async fn read_hosts(core: &Core, hosts: &[Host], machines: &[Machine], supports_exec: bool) -> Vec<Option<Reading>> {
+    let mut results = join_all(hosts.iter().map(|host| async {
+        if supports_exec { host.read(core, machines).await } else { None }
+    }))
+    .await;
+    // Core machine names can be rebound during a read. Discard observations if
+    // the persistent registration or connection changed while the probe ran.
+    if hosts.iter().any(|h| h.connection(machines).is_some()) {
+        let current = core.machines().await.unwrap_or_default();
+        for (host, result) in hosts.iter().zip(&mut results) {
+            if host.machine.is_some()
+                && !host
+                    .connection(machines)
+                    .zip(host.connection(&current))
+                    .is_some_and(|(a, b)| {
+                        a.session == b.session && a.host == b.host && a.since_ms == b.since_ms
+                    })
+            {
+                *result = None;
+            }
+        }
+    }
+    results
+}
+
+const WAKE_READS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Reads the codejob hosts on its own schedule and wakes bots whose jobs ended there.
+pub(crate) fn start_wakes(core: Core, history: crate::history::History) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(WAKE_READS);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Ok(hello) = core.identify().await else { continue };
+            if !hello.supports("machine.exec") {
+                continue;
+            }
+            let machines = core.machines().await.unwrap_or_default();
+            let Some(hosts) = resolved_hosts(&history, &machines) else { continue };
+            if hosts.is_empty() {
+                continue;
+            }
+            let readings = read_hosts(&core, &hosts, &machines, true).await;
+            let read: Vec<(String, Reading)> = hosts
+                .into_iter()
+                .zip(readings)
+                .filter_map(|(host, reading)| Some((host.id, reading?)))
+                .collect();
+            let history = history.clone();
+            let woke = tokio::task::spawn_blocking(move || {
+                let mut posted = false;
+                for (host, reading) in &read {
+                    let ended: Vec<_> = reading.ended().collect();
+                    posted |= crate::codejob_wake::remote(&history, host, &ended, crate::history::now())?;
+                }
+                Ok::<_, crate::history::StoreError>(posted)
+            })
+            .await;
+            match woke {
+                Ok(Ok(true)) => crate::bots::desk::kick(),
+                Ok(Ok(false)) | Err(_) => {}
+                Ok(Err(error)) => eprintln!("Could not tell a bot its remote sb-codejob job ended: {error:?}"),
+            }
+        }
+    });
+}
+
 /// None is a failed configuration read. An empty array is an explicitly unconfigured bridge.
 pub(crate) async fn snapshot(
     core: &Core,
     history: &crate::history::History,
     supports_exec: bool,
+    include_ended: bool,
 ) -> Option<Vec<HostReading>> {
     let explicit = std::env::var_os("SWARMHUB_CODEJOB_HOSTS").is_some();
     let configured = configured_hosts()?;
@@ -373,35 +490,15 @@ pub(crate) async fn snapshot(
     } else {
         vec![]
     };
-    let mut results = join_all(hosts.iter().map(|host| async {
-        let reading = if supports_exec {
-            host.read(core, &machines).await
-        } else {
-            None
-        };
-        HostReading {
+    let readings = read_hosts(core, &hosts, &machines, supports_exec).await;
+    let mut results: Vec<HostReading> = hosts
+        .iter()
+        .zip(readings)
+        .map(|(host, reading)| HostReading {
             host: host.id.clone(),
-            reading: reading.unwrap_or_default(),
-        }
-    }))
-    .await;
-    // Core machine names can be rebound during a read. Discard observations if
-    // the persistent registration or connection changed while the probe ran.
-    if hosts.iter().any(|h| h.connection(&machines).is_some()) {
-        let current = core.machines().await.unwrap_or_default();
-        for (host, result) in hosts.iter().zip(&mut results) {
-            if host.machine.is_some()
-                && !host
-                    .connection(&machines)
-                    .zip(host.connection(&current))
-                    .is_some_and(|(a, b)| {
-                        a.session == b.session && a.host == b.host && a.since_ms == b.since_ms
-                    })
-            {
-                result.reading = Reading::default();
-            }
-        }
-    }
+            reading: reading.unwrap_or_default().for_app(include_ended),
+        })
+        .collect();
     if !explicit {
         // Hide auto-probed hosts that have no active external jobs to keep workspace payloads lean.
         results.retain(|r| !r.reading.jobs.is_empty());
@@ -530,5 +627,42 @@ mod tests {
         // Unknown fields stay refused.
         row["reviewer_model"] = "gpt-6.2-astra".into();
         assert!(h.decode(output(json!([row]))).is_none());
+    }
+
+    fn ended_row(h: &Host) -> Value {
+        json!({"job":"f".repeat(64),"owner":h.scope.owners[0].bot_id,"state":"ended","provider":null,
+            "exit_code":1,"minutes":2.5,"finish":{"ended":"2026-12-02T10:00:00+00:00","slug":"ovh-build",
+            "woke":true,"log":"/work/Swarmhub/20261202T095700Z-ovh-build.log","workdir":"/project","tail":"boom"}})
+    }
+
+    #[test]
+    fn an_ended_job_is_validated_and_its_wake_details_never_reach_the_app() {
+        let h = host();
+        let reading = h.decode(output(json!([ended_row(&h)]))).expect("ended reading");
+        assert_eq!(reading.ended().count(), 1);
+        let wire = serde_json::to_value(reading.for_app(true)).unwrap();
+        assert_eq!(wire["jobs"][0]["state"], "ended");
+        assert_eq!((wire["jobs"][0]["exit_code"].clone(), wire["jobs"][0]["minutes"].clone()), (json!(1), json!(2.5)));
+        let text = wire.to_string();
+        assert!(!text.contains("finish") && !text.contains("/project") && !text.contains("boom"), "{text}");
+        // An app that did not ask for ended jobs never sees one (older apps cannot decode them).
+        let reading = h.decode(output(json!([ended_row(&h)]))).unwrap();
+        assert!(reading.for_app(false).jobs.is_empty());
+
+        let mut bad = ended_row(&h);
+        bad["provider"] = "codex".into();
+        assert!(h.decode(output(json!([bad]))).is_none());
+        let mut bad = ended_row(&h);
+        bad["finish"]["workdir"] = "relative".into();
+        assert!(h.decode(output(json!([bad]))).is_none());
+        let mut bad = ended_row(&h);
+        bad.as_object_mut().unwrap().remove("finish");
+        assert!(h.decode(output(json!([bad]))).is_none());
+        // Running jobs carry no ended fields.
+        let mut bad = json!({"job":"a".repeat(64),"owner":h.scope.owners[0].bot_id,"state":"working","provider":"codex","exit_code":0});
+        assert!(h.decode(output(json!([bad.clone()]))).is_none());
+        bad.as_object_mut().unwrap().remove("exit_code");
+        bad["finish"] = ended_row(&h)["finish"].clone();
+        assert!(h.decode(output(json!([bad]))).is_none());
     }
 }
