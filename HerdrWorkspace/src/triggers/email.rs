@@ -8,7 +8,10 @@
 //! plain-text excerpt.
 //!
 //! The password (for Gmail, iCloud, Outlook and Fastmail an app password) is read from the
-//! Vault entry named in the config at check time; the config itself holds no secret. The
+//! Vault entry named in the config at check time; the config itself holds no secret. The entry
+//! must be named `imap <host>` or `imap <host> <label>`: the person names the server when they
+//! save the password, so a trigger (which a bot can create) can never send a Vault secret to
+//! another host, and no other kind of secret can be used. The
 //! last-seen position (`{"v": UIDVALIDITY, "u": last UID}`) is kept in the trigger's `etag`.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -44,7 +47,8 @@ pub(crate) struct EmailConfig {
     #[serde(default = "default_port")]
     pub port: u16,
     pub username: String,
-    /// Name of the Vault entry holding the password or app password.
+    /// Vault entry holding the password or app password, named `imap <host>` or
+    /// `imap <host> <label>` (e.g. `imap imap.gmail.com work`).
     pub password_entry: String,
     #[serde(default = "default_mailbox")]
     pub mailbox: String,
@@ -80,8 +84,11 @@ pub(crate) fn validate_config(cfg: &EmailConfig) -> Result<(), String> {
     if cfg.username.trim().is_empty() || cfg.username.len() > 254 || !plain_line(&cfg.username) {
         return Err("username must be 1 to 254 plain characters.".into());
     }
-    if !crate::vault::valid_name(&cfg.password_entry) {
-        return Err("password_entry must name a Vault entry holding the mailbox password.".into());
+    if !crate::vault::valid_name(&cfg.password_entry) || !entry_matches_host(&cfg.password_entry, &cfg.host) {
+        return Err(format!(
+            "password_entry must name a Vault entry called `imap {host}` or `imap {host} <label>`, so the password can only be sent to {host}.",
+            host = cfg.host
+        ));
     }
     if cfg.mailbox.trim().is_empty()
         || cfg.mailbox.len() > 100
@@ -115,6 +122,15 @@ pub(crate) fn validate_config(cfg: &EmailConfig) -> Result<(), String> {
         return Err("subject_contains must be 1 to 200 plain characters.".into());
     }
     Ok(())
+}
+
+/// The Vault entry was saved for this host: `imap <host>` or `imap <host> <label>`.
+pub(crate) fn entry_matches_host(entry: &str, host: &str) -> bool {
+    let Some(rest) = entry.strip_prefix("imap ") else {
+        return false;
+    };
+    let named = rest.split(' ').next().unwrap_or("");
+    !host.is_empty() && named.eq_ignore_ascii_case(host)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,13 +478,13 @@ fn parse_fetch(response: &Response) -> Option<Mail> {
     let (from_name, from_address) = split_address(&decode_words(&get("from")));
     Some(Mail {
         uid,
-        from_address,
         from_name,
         subject: short(&decode_words(&get("subject")), 300),
         date: short(&get("date"), 80),
         message_id: short(get("message-id").trim(), 300),
         excerpt: excerpt(&get("content-type"), &get("content-transfer-encoding"), &text),
-        authenticated: authentication(&headers),
+        authenticated: authentication(&headers, &from_address),
+        from_address,
     })
 }
 
@@ -506,49 +522,113 @@ pub(crate) fn parse_headers(block: &str) -> Vec<(String, String)> {
     headers
 }
 
-/// `Name <addr>` / `addr` into (name, lowercase address).
+/// A single `Name <addr>` or `addr` mailbox into (name, lowercase address). The address is
+/// empty unless the header holds exactly one plain mailbox: no list, no group, one `<…>` at the
+/// end, exactly one `@` with a non-empty local part and a domain of letters, digits, `.` and
+/// `-`. Sender filters never match an empty address.
 pub(crate) fn split_address(from: &str) -> (String, String) {
     let from = from.trim();
-    if let (Some(open), Some(close)) = (from.rfind('<'), from.rfind('>'))
-        && open < close
-    {
-        let name = from[..open].trim().trim_matches('"').trim().to_owned();
-        return (name, from[open + 1..close].trim().to_ascii_lowercase());
+    // Commas, semicolons and colons outside a quoted display name mean a list or a group.
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in from.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' | ';' | ':' if !quoted => return (String::new(), String::new()),
+            _ => {}
+        }
     }
-    (String::new(), from.to_ascii_lowercase())
+    let (name, address) = if from.ends_with('>') {
+        let Some(open) = from.rfind('<') else {
+            return (String::new(), String::new());
+        };
+        let name = from[..open].trim().trim_matches('"').trim();
+        if name.contains(['<', '>']) {
+            return (String::new(), String::new());
+        }
+        (name.to_owned(), &from[open + 1..from.len() - 1])
+    } else if from.contains(['<', '>', ' ']) {
+        return (String::new(), String::new());
+    } else {
+        (String::new(), from)
+    };
+    let address = address.trim().to_ascii_lowercase();
+    let valid = address.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && !local.contains(['<', '>', ' ', '"'])
+            && !domain.is_empty()
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+            && domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+    }) && address.matches('@').count() == 1;
+    if valid { (name, address) } else { (name, String::new()) }
 }
 
-/// Some(true) when the receiving server recorded a pass, Some(false) for a failure or no pass,
-/// None when there is no Authentication-Results header.
-pub(crate) fn authentication(headers: &[(String, String)]) -> Option<bool> {
-    let results: Vec<String> = headers
+/// Whether the receiving server vouched for the From address.
+///
+/// Only the topmost `Authentication-Results` header counts: the receiving server adds it last,
+/// and anything below it may have been written by the sender. Its results are read one by one:
+/// `dmarc=pass` passes; otherwise `dkim=pass` whose signing domain (`header.d`) or `spf=pass`
+/// whose envelope sender (`smtp.mailfrom`) is aligned with the From domain passes; `dmarc=fail`
+/// always fails. Some(false) when nothing passes, None when there is no such header.
+pub(crate) fn authentication(headers: &[(String, String)], from_address: &str) -> Option<bool> {
+    let top = headers
         .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case("authentication-results"))
-        .map(|(_, value)| value.to_ascii_lowercase())
-        .collect();
-    if results.is_empty() {
-        return None;
+        .find(|(key, _)| key.eq_ignore_ascii_case("authentication-results"))
+        .map(|(_, value)| value.to_ascii_lowercase())?;
+    let from_domain = from_address.rsplit_once('@').map_or("", |(_, d)| d).to_owned();
+    let aligned = |domain: &str| {
+        let domain = domain.trim().trim_matches(['<', '>', '"', '\'']);
+        let domain = domain.rsplit_once('@').map_or(domain, |(_, d)| d);
+        !domain.is_empty()
+            && !from_domain.is_empty()
+            && (from_domain == domain || from_domain.ends_with(&format!(".{domain}")))
+    };
+    let mut verdict = false;
+    // The first `;`-separated part is the receiving server's id (and optional version).
+    for result in top.split(';').skip(1) {
+        let mut tokens = result.split_whitespace();
+        let Some((method, outcome)) = tokens.next().and_then(|t| t.split_once('=')) else {
+            continue;
+        };
+        let property = |name: &str| {
+            result
+                .split_whitespace()
+                .find_map(|t| t.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')))
+                .unwrap_or("")
+        };
+        match (method, outcome) {
+            ("dmarc", "fail") => return Some(false),
+            ("dmarc", "pass") => verdict = true,
+            ("dkim", "pass") if aligned(property("header.d")) || aligned(property("header.i")) => {
+                verdict = true;
+            }
+            ("spf", "pass") if aligned(property("smtp.mailfrom")) => verdict = true,
+            _ => {}
+        }
     }
-    let all = results.join(" ");
-    if all.contains("dmarc=fail") {
-        return Some(false);
-    }
-    Some(all.contains("dmarc=pass") || all.contains("dkim=pass") || all.contains("spf=pass"))
+    Some(verdict)
 }
 
 pub(crate) fn passes(cfg: &EmailConfig, mail: &Mail) -> bool {
     if cfg.require_authenticated && mail.authenticated != Some(true) {
         return false;
     }
+    let domain = mail.from_address.split_once('@').map(|(_, d)| d);
     let sender_ok = cfg.from.is_empty()
-        || cfg.from.iter().any(|allowed| {
-            let allowed = allowed.trim().to_ascii_lowercase();
-            allowed == "*"
-                || allowed
-                    .strip_prefix("*@")
-                    .is_some_and(|domain| mail.from_address.ends_with(&format!("@{domain}")))
-                || allowed == mail.from_address
-        });
+        || (!mail.from_address.is_empty()
+            && cfg.from.iter().any(|allowed| {
+                let allowed = allowed.trim().to_ascii_lowercase();
+                allowed == "*"
+                    || allowed
+                        .strip_prefix("*@")
+                        .is_some_and(|allowed_domain| domain == Some(allowed_domain))
+                    || allowed == mail.from_address
+            }));
     let subject_ok = cfg.subject_contains.as_deref().is_none_or(|needle| {
         mail.subject
             .to_lowercase()
@@ -760,7 +840,7 @@ mod tests {
             host: "imap.example.com".into(),
             port: 993,
             username: "me@example.com".into(),
-            password_entry: "imap-work".into(),
+            password_entry: "imap imap.example.com work".into(),
             mailbox: "INBOX".into(),
             from: vec!["*@customer.com".into(), "boss@example.com".into()],
             subject_contains: None,
@@ -927,11 +1007,63 @@ mod tests {
         cfg.subject_contains = Some("refund".into());
         assert!(!passes(&cfg, &mail));
 
-        let headers = parse_headers("Authentication-Results: mx;\r\n dkim=pass;\r\n dmarc=fail\r\n");
-        assert_eq!(authentication(&headers), Some(false));
-        let headers = parse_headers("Authentication-Results: mx; spf=softfail\r\n");
-        assert_eq!(authentication(&headers), Some(false));
-        assert_eq!(authentication(&[]), None);
+        let from = "ana@customer.com";
+        let headers = parse_headers("Authentication-Results: mx;\r\n dkim=pass header.d=customer.com;\r\n dmarc=fail\r\n");
+        assert_eq!(authentication(&headers, from), Some(false));
+        let headers = parse_headers("Authentication-Results: mx; spf=softfail smtp.mailfrom=customer.com\r\n");
+        assert_eq!(authentication(&headers, from), Some(false));
+        assert_eq!(authentication(&[], from), None);
+        // DKIM must be signed by the From domain (or its parent), not any domain.
+        let headers = parse_headers("Authentication-Results: mx; dkim=pass header.d=attacker.net\r\n");
+        assert_eq!(authentication(&headers, from), Some(false));
+        let headers = parse_headers("Authentication-Results: mx; dkim=pass header.d=customer.com\r\n");
+        assert_eq!(authentication(&headers, from), Some(true));
+        let headers = parse_headers("Authentication-Results: mx; spf=pass smtp.mailfrom=bounce@mail.customer.com\r\n");
+        assert_eq!(authentication(&headers, "ana@mail.customer.com"), Some(true));
+        // A forged pass lower in the message does not count; only the receiving server's
+        // topmost header does.
+        let headers = parse_headers(
+            "Authentication-Results: mx.example.com; spf=fail smtp.mailfrom=customer.com; dmarc=none\r\nAuthentication-Results: forged; dmarc=pass\r\n",
+        );
+        assert_eq!(authentication(&headers, from), Some(false));
+        // The server id itself (first part) is not read as a result.
+        let headers = parse_headers("Authentication-Results: dmarc=pass.example; spf=none\r\n");
+        assert_eq!(authentication(&headers, from), Some(false));
+    }
+
+    #[test]
+    fn from_header_must_be_one_plain_mailbox() {
+        assert_eq!(split_address("\"Ana, Sales\" <Ana@Customer.com>"), ("Ana, Sales".into(), "ana@customer.com".into()));
+        assert_eq!(split_address("ana@customer.com").1, "ana@customer.com");
+        for spoof in [
+            "\"Ana\" <ana@customer.com>, x@evil.net",
+            "x@evil.net, <ana@customer.com>",
+            "undisclosed: ana@customer.com;",
+            "a@evil.net@customer.com",
+            "<a@evil.net> <ana@customer.com>",
+            "ana@customer.com <x@evil.net",
+            "ana@customer.com.",
+            "@customer.com",
+        ] {
+            assert_eq!(split_address(spoof).1, "", "{spoof}");
+        }
+        let mut cfg = config();
+        cfg.require_authenticated = false;
+        let mail = |from: &str| Mail {
+            uid: 1,
+            from_address: split_address(from).1,
+            from_name: String::new(),
+            subject: String::new(),
+            date: String::new(),
+            message_id: String::new(),
+            excerpt: String::new(),
+            authenticated: Some(true),
+        };
+        assert!(passes(&cfg, &mail("ana@customer.com")));
+        assert!(!passes(&cfg, &mail("ana@sub.customer.com")), "*@domain is that exact domain");
+        assert!(!passes(&cfg, &mail("x@evil.net, ana@customer.com")));
+        cfg.from = vec!["*".into()];
+        assert!(!passes(&cfg, &mail("a@b@c")), "an unparseable sender never matches a sender filter");
     }
 
     #[test]
@@ -962,6 +1094,17 @@ mod tests {
         let mut bad = config();
         bad.mailbox = "In\"box".into();
         assert!(validate_config(&bad).is_err());
+        // The Vault entry must be saved for this exact host.
+        for entry in ["github token", "imap imap.example.com.evil.net", "imap", "imap-imap.example.com"] {
+            let mut bad = config();
+            bad.password_entry = entry.into();
+            assert!(validate_config(&bad).is_err(), "{entry}");
+        }
+        let mut ok = config();
+        ok.password_entry = "imap imap.example.com".into();
+        assert!(validate_config(&ok).is_ok());
+        ok.host = "IMAP.example.com".into();
+        assert!(validate_config(&ok).is_ok());
         assert!(
             serde_json::from_value::<EmailConfig>(json!({"host":"h","username":"u","password_entry":"p","password":"oops"}))
                 .is_err(),

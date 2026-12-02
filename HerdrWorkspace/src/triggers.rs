@@ -846,6 +846,10 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                     continue;
                 };
                 let password = match &w.vault {
+                    // Re-checked at send time: the password only ever goes to the host it was saved for.
+                    _ if email::validate_config(&cfg).is_err() => Err(
+                        "This mail trigger's Vault entry is not saved for its server; create it again.".to_owned(),
+                    ),
                     None => Err("Configure a vault key on the workspace host, then save the mailbox password there.".to_owned()),
                     Some(vault) => match vault.lookup(&w.history, &cfg.password_entry) {
                         Ok(Some(password)) => Ok(password),
@@ -1391,7 +1395,7 @@ mod tests {
             name: "Customer mail".into(),
             owner_bot: "Inbox".into(),
             source_kind: "email".into(),
-            config_json: r#"{"host":"imap.example.com","username":"me@example.com","password_entry":"imap-work","from":["*@customer.com"]}"#.into(),
+            config_json: r#"{"host":"imap.example.com","username":"me@example.com","password_entry":"imap imap.example.com work","from":["*@customer.com"]}"#.into(),
             remediation_scope: scope.map(str::to_owned),
             poll_interval_secs: None,
             cooldown_secs: None,
