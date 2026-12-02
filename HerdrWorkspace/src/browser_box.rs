@@ -101,6 +101,10 @@ const BUILD_FIRST: &str = "Build the image first: docker build -t local/swarmhub
 pub(crate) const PULL_NOTE: Duration = Duration::from_secs(30);
 const GATE_WAIT: Duration = Duration::from_secs(30);
 const KNOCK_WAIT: Duration = Duration::from_secs(5);
+/// How long a start waits for an old door and box of the bot to be gone. Both run with `--rm`, so
+/// right after one exits Docker may still be removing it, and `run --name` would find the name taken.
+const REMOVED_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const STILL_THERE: &str = "The browser box could not start: its previous containers are still being removed; try again in a moment.";
 const IDLE: Duration = Duration::from_secs(15 * 60);
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
@@ -461,6 +465,7 @@ impl Boxes {
         tolerate_existing(runtime.exec(runtime.volume_create(bot)?).await)?;
         // A leftover door or box of the same name would make `run` fail.
         let _ = runtime.exec(runtime.remove(bot, false)?[0].clone()).await;
+        self.until_removed(runtime, bot).await?;
         let secrets = Secrets::generate()?;
         let door = runtime.run_door(bot, &self.image, &host_addresses())?;
         runtime.exec_with_env(door, Runtime::door_env(&secrets)).await.map_err(could_not_start)?;
@@ -480,6 +485,26 @@ impl Boxes {
         }
     }
 
+    /// Waits until neither the bot's door nor its box is listed any more (a removal Docker had
+    /// already begun finishes on its own); a clear error when they are still there.
+    async fn until_removed(&self, runtime: &Runtime, bot: &str) -> Result<(), String> {
+        let names = [runtime::door_name(bot), runtime::box_name(bot)];
+        let deadline = Instant::now() + REMOVED_WAIT;
+        loop {
+            let listed = runtime.exec(runtime.list_ours()).await.map_err(could_not_start)?;
+            let left = our_names(&listed);
+            if !names.iter().any(|name| left.contains(name)) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(STILL_THERE.into());
+            }
+            // Asked again: a container that was mid-removal may have been left stopped instead.
+            let _ = runtime.exec(runtime.remove(bot, false)?[0].clone()).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     /// A connection through the door's gate to one of its services. A recorded box that no longer
     /// answers (it exited, or was removed outside SwarmHub) is started again once, within this call.
     pub(crate) async fn connect(self: &Arc<Self>, data: &Path, bot: &str, service: Service) -> Result<TcpStream, String> {
@@ -489,7 +514,26 @@ impl Boxes {
         }
         self.forget_box(bot, &secrets);
         let (port, secrets) = self.ensure(data, bot).await?;
-        knock(port, secrets.of(service)).await.inspect_err(|_| self.forget_box(bot, &secrets))
+        match knock(port, secrets.of(service)).await {
+            Ok(stream) => Ok(stream),
+            Err(why) => {
+                // The box just started does not answer either: it is stopped, not left running untracked.
+                let lock = self.start_lock(bot);
+                let _stopping = lock.lock().await;
+                let ours = {
+                    let mut running = self.running.lock().unwrap();
+                    let ours = running.get(bot).is_some_and(|record| record.secrets.tool == secrets.tool);
+                    if ours {
+                        running.remove(bot);
+                    }
+                    ours
+                };
+                if ours {
+                    self.clear_away(data, bot, false).await;
+                }
+                Err(why)
+            }
+        }
     }
 
     /// Drops the bot's record when it is still the box with these secrets (a concurrent caller
@@ -934,6 +978,58 @@ mod lifecycle_tests {
         let (port, secrets) = f.boxes.running("ana").unwrap();
         assert_ne!(port, dead);
         assert_eq!(*f.knocks.lock().unwrap().last().unwrap(), format!("SWARMHUB {}", secrets.tool));
+    }
+
+    #[tokio::test]
+    async fn a_box_still_being_removed_is_waited_for_before_run() {
+        // `ps` lists the old door and box for the first 3 polls, then nothing.
+        let f = fake(
+            true,
+            "if [ \"$1\" = ps ]; then c=\"$(dirname \"$0\")/polls\"; n=$(cat \"$c\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$c\"; \
+             [ \"$n\" -lt 3 ] && printf 'swarmhub-browser-door-ana\\nswarmhub-browser-ana\\n'; exit 0; fi",
+        )
+        .await;
+        f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        let log = f.log();
+        assert_eq!(log.iter().filter(|l| l.starts_with("ps -a ")).count(), 4, "{log:#?}");
+        assert!(position(&log, "ps -a ") < position(&log, "run --name swarmhub-browser-door-ana "));
+    }
+
+    #[tokio::test]
+    async fn a_box_that_is_never_removed_is_a_clear_error_and_nothing_runs() {
+        let f = fake(true, "[ \"$1\" = ps ] && printf 'swarmhub-browser-ana\\n' && exit 0").await;
+        let err = f.boxes.ensure(&f.data(), "ana").await.unwrap_err();
+        assert_eq!(err, STILL_THERE);
+        assert!(!f.log().iter().any(|l| l.starts_with("run ")), "{:#?}", f.log());
+        assert!(f.boxes.running("ana").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_restarted_box_that_does_not_answer_is_stopped() {
+        // A door that answers only its first knock: the start's check passes, the call's knock does not.
+        let dir = tempfile::tempdir().unwrap();
+        let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = door.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Ok((socket, _)) = door.accept().await {
+                if std::mem::take(&mut first) {
+                    let mut reader = BufReader::new(socket);
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line).await;
+                    let _ = reader.get_mut().write_all(b"OK\n").await;
+                }
+            }
+        });
+        let bin = fake_cli(dir.path(), port, "");
+        let data = dir.path().join("data");
+        save(&data, &Settings { enabled: true, rootful_ok: true, ..Settings::default() }).unwrap();
+        let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+        boxes.record_for_test("ana", 1);
+        assert!(boxes.connect(&data, "ana", Service::View).await.is_err());
+        assert!(boxes.running("ana").is_none());
+        let log: Vec<String> = fs::read_to_string(dir.path().join("log")).unwrap().lines().map(str::to_string).collect();
+        assert!(position(&log, "run --name swarmhub-browser-ana ") < position(&log, "stop swarmhub-browser-door-ana swarmhub-browser-ana"));
     }
 
     #[tokio::test]
