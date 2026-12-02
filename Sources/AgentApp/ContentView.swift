@@ -18,7 +18,7 @@ struct ContentView: View {
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     private var hasCompetingVaultSheet: Bool {
         (store.showingNewBot && store.herdrConfigured) || store.showingTemplateImport || store.showingGrokImport
-            || store.showingNewGroup || store.editingBot != nil || store.showingCommandPalette || store.showingActivity || store.modalErrorMessage != nil
+            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.showingActivity || store.modalErrorMessage != nil
     }
 
     private func continueLaunch() {
@@ -146,6 +146,9 @@ struct ContentView: View {
         .sheet(isPresented: $store.showingTemplateImport) { TemplateImportView() }
         .sheet(isPresented: $store.showingGrokImport) { GrokImportSheet(store: store) }
         .sheet(isPresented: $store.showingNewGroup) { NewGroupSheet(preselected: store.selectedGroup == nil ? Set(store.selectedBot.map { [$0.id] } ?? []) : []) }
+        .sheet(item: $store.missionEditor) { request in
+            if let owner = store.bots.first(where: { $0.id == request.bot }) { MissionSheet(bot: owner, draft: request.draft) }
+        }
         .sheet(item: $store.editingBot) { BotEditorView(bot: $0) }
         .onReceive(NotificationCenter.default.publisher(for: .toggleSidebar)) { _ in store.sidebarHidden.toggle() }
         .onReceive(NotificationCenter.default.publisher(for: .newBot)) { _ in store.showingNewBot = true }

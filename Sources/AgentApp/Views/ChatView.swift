@@ -132,9 +132,6 @@ struct ChatView: View {
             if hasStatusPanel { bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty) }
         }.background(AppColor.chat)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }
-            .sheet(item: $store.missionEditor) { request in
-                if let owner = store.bots.first(where: { $0.id == request.bot }) { MissionSheet(bot: owner, draft: request.draft) }
-            }
             .onChange(of: bot.id) { _, _ in terminal = nil }
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
@@ -158,9 +155,10 @@ struct ChatView: View {
             store.missionEditor = MissionEditorRequest(bot: bot.id)
         } label: {
             if let mission {
+                let symbol = mission.isPaused ? "pause.circle.fill" : "flag.fill"
                 ViewThatFits(in: .horizontal) {
-                    Label("Mission", systemImage: "flag.fill").fixedSize()
-                    Image(systemName: "flag.fill")
+                    Label("Mission", systemImage: symbol).fixedSize()
+                    Image(systemName: symbol)
                 }.foregroundStyle(mission.isPaused ? Color.secondary : Color.accentColor)
             } else {
                 Label("Mission", systemImage: "flag").fixedSize()

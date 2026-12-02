@@ -77,7 +77,7 @@ private let missionJSON = """
     let original = app.accessibilityAttributeValue(enhanced)
     app.accessibilitySetValue(true, forAttribute: enhanced)
     defer { app.accessibilitySetValue(original ?? false, forAttribute: enhanced) }
-    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, readOnly: true, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
     let mission = try decodedMission(HerdrClient.ServerMission.self, missionJSON)
     let bot = Bot(id: try #require(UUID(uuidString: mission.bot)), name: "Fixture", backend: .herdr)
     store.bots = [bot]
@@ -134,6 +134,27 @@ private let missionJSON = """
             #expect(!frame.isEmpty && window.convertToScreen(host.convert(host.bounds, to: nil)).contains(frame))
             try clickMountedButton("Details", in: host)
             try await waitUntil(timeout: .seconds(5)) { store.missionEditor?.bot == bot.id }
+        }
+    }
+
+    @Test func attentionInspectorPresentsMissionSheet() async throws {
+        try await withMountedMission(width: 1120) { _ in ContentView() } check: { host, store, bot, _ in
+            store.showOnlyAttention = true
+            try await waitUntil(timeout: .seconds(5)) {
+                host.layoutSubtreeIfNeeded()
+                return missionElement("chat.bot.mission", in: host) == nil
+                    && missionElement("chat.mission.details", in: host) != nil
+            }
+            let details = try #require(missionElement("chat.mission.details", in: host))
+            #expect(details.accessibilityPerformPress?() == true)
+            try await waitUntil(timeout: .seconds(5)) {
+                NSApp.windows.contains { window in
+                    guard window.isVisible, window.isSheet, let content = window.contentView else { return false }
+                    return missionElement("mission.save", in: content) != nil
+                }
+            }
+            #expect(store.missionEditor?.bot == bot.id)
+            store.missionEditor = nil
         }
     }
 }
