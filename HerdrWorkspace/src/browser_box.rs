@@ -168,6 +168,9 @@ pub(crate) struct Boxes {
     image: String,
     /// The tool's `initialize` result and tool list per (bot, image), so opening a session needs no box.
     openings: Mutex<HashMap<(String, String), relay::Opening>>,
+    /// Held for writing while the bridge clears away boxes of an earlier run; starts wait for it,
+    /// so that cleanup never removes a box just started.
+    startup: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Default for Boxes {
@@ -181,6 +184,7 @@ impl Default for Boxes {
             folders: None,
             image: IMAGE.to_string(),
             openings: Mutex::default(),
+            startup: Arc::default(),
         }
     }
 }
@@ -379,6 +383,8 @@ impl Boxes {
         if let Some(found) = self.running(bot) {
             return Ok(found);
         }
+        // Waits for the startup cleanup of leftover boxes, which would otherwise remove this one.
+        drop(self.startup.read().await);
         let starting = self.start_lock(bot).lock_owned().await;
         if let Some(found) = self.running(bot) {
             return Ok(found);
@@ -630,6 +636,16 @@ impl Boxes {
         }
     }
 
+    /// The startup cleanup (`adopt_or_stop`); starts wait from this call on until the returned future is done.
+    pub(crate) fn cleanup_at_start(self: &Arc<Self>, data: PathBuf) -> impl Future<Output = ()> + Send + 'static {
+        let held = self.startup.clone().try_write_owned();
+        let this = self.clone();
+        async move {
+            let _held = held;
+            this.adopt_or_stop(&data).await;
+        }
+    }
+
     /// Stops every box nobody watches that has not been used for 15 minutes.
     pub(crate) async fn sweep(&self, data: &Path) {
         // Turned off elsewhere: every record goes, whatever its viewers (the containers were stopped).
@@ -721,13 +737,16 @@ pub(crate) fn state(w: &Workspace, bot: &str) -> &'static str {
     w.browser_boxes.state(data(w), bot)
 }
 
-/// Opens the agents' browser socket, stops boxes left by an earlier run, then stops idle boxes every minute.
+/// Opens the agents' browser socket, stops boxes left by an earlier run (starts wait for that), then
+/// stops idle boxes every minute.
 pub(crate) fn start_serving(w: Workspace) {
+    // Taken before the socket opens: no start can run until the leftovers are gone.
+    let cleanup = w.browser_boxes.cleanup_at_start(data(&w).to_path_buf());
     if let Err(error) = relay::listen(w.clone()) {
         eprintln!("SwarmHub agents have no browser tool: {error}");
     }
     tokio::spawn(async move {
-        w.browser_boxes.adopt_or_stop(data(&w)).await;
+        cleanup.await;
         loop {
             tokio::time::sleep(SWEEP_EVERY).await;
             w.browser_boxes.sweep(data(&w)).await;
@@ -1161,6 +1180,26 @@ mod lifecycle_tests {
         f.boxes.adopt_or_stop(&f.data()).await;
         let log = f.log();
         assert!(log.contains(&"rm -f swarmhub-browser-ana swarmhub-browser-door-ana".to_string()), "{log:#?}");
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_for_the_startup_cleanup() {
+        // `ps` lists a leftover box once (the cleanup's look), then nothing; `rm` of leftovers is slow.
+        let f = fake(
+            true,
+            "if [ \"$1\" = ps ]; then c=\"$(dirname \"$0\")/listed\"; [ -f \"$c\" ] && exit 0; touch \"$c\"; printf 'swarmhub-browser-ana\\n'; exit 0; fi\n\
+             [ \"$*\" = 'rm -f swarmhub-browser-ana' ] && sleep 1",
+        )
+        .await;
+        let cleanup = f.boxes.cleanup_at_start(f.data());
+        let (boxes, data) = (f.boxes.clone(), f.data());
+        let start = tokio::spawn(async move { boxes.ensure(&data, "ana").await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cleanup.await;
+        start.await.unwrap().unwrap();
+        let log = f.log();
+        assert!(position(&log, "rm -f swarmhub-browser-ana") < position(&log, "network create"), "{log:#?}");
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "running");
     }
 
     #[tokio::test]
