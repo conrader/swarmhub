@@ -163,7 +163,7 @@ struct BotEditorFields {
     var name = "", title = "", details = "", persona = "You are a thoughtful, capable assistant."
     var backend = BackendKind.herdr
     var avatar = AvatarChoice.unpicked
-    var hidden = false, notifications = true
+    var notifications = true
     struct Permissions {
         var asksFirst = false, helpers = true, messages = true, initiative = true, sleeping = false
         var projects: [HerdrBotProject] = []
@@ -191,7 +191,7 @@ struct BotEditorFields {
     }
     @MainActor init(bot: Bot, store: AppStore) {
         name = bot.name; title = bot.title; details = bot.botDescription; persona = bot.persona; backend = bot.backend
-        avatar = AvatarChoice(bot: bot); hidden = bot.isHidden; notifications = bot.notificationsEnabled
+        avatar = AvatarChoice(bot: bot); notifications = bot.notificationsEnabled
         canManage = store.createsHerdrBots(bot)
         originalCanManage = canManage
         server = store.herdrServer(for: bot)
@@ -207,9 +207,7 @@ struct BotEditorFields {
         }
         switch operation {
         case .profile:
-            guard store.persistenceEnabled else { throw BackendError.unavailable("Local storage is read-only.") }
-            apply(to: bot, store: store, avatarTouched: avatarTouched)
-            try store.writeStore()
+            try apply(to: bot, store: store, avatarTouched: avatarTouched)
             return "Saved on this Mac"
         case .sleep:
             guard store.supportsSleep(bot), !store.sleepChanges.contains(bot.id) else {
@@ -233,19 +231,33 @@ struct BotEditorFields {
         }
     }
 
-    @MainActor func apply(to bot: Bot, store: AppStore, avatarTouched: Bool) {
+    @MainActor func apply(to bot: Bot, store: AppStore, avatarTouched: Bool) throws {
+        guard store.persistenceEnabled else { throw BackendError.unavailable("Local storage is read-only.") }
+        let profile = (bot.name, bot.title, bot.botDescription, bot.persona, bot.notificationsEnabled)
+        let priorAvatar = (bot.avatarName, bot.avatarMark, bot.avatarMarkMigrated)
+        let manages = canManage && bot.backend == .herdr
+        let roleChanged = originalCanManage != manages
+        let priorRoles = roleChanged ? store.bots.map { ($0, $0.canManageBots) } : []
         bot.name = name; bot.title = title; bot.botDescription = details; bot.persona = persona
         if avatarTouched { avatar.apply(to: bot) }
-        if bot.isHidden != hidden { store.setHidden(bot, hidden) }
         bot.notificationsEnabled = notifications
+        if roleChanged { store.updateMainRole(of: bot, enabled: manages) }
+        do {
+            try store.writeStore()
+        } catch {
+            (bot.name, bot.title, bot.botDescription, bot.persona, bot.notificationsEnabled) = profile
+            if avatarTouched { (bot.avatarName, bot.avatarMark, bot.avatarMarkMigrated) = priorAvatar }
+            for (other, prior) in priorRoles where other.canManageBots != prior { other.canManageBots = prior }
+            throw error
+        }
+        // Defaults can become effective as soon as they are written. Apply them only after the file commits.
         if originalCanManage && canManage && store.createsHerdrBots(bot), original.asksFirst != permissions.asksFirst {
             store.setHerdrAsksFirst(permissions.asksFirst, for: bot)
         }
         if original.helpers != permissions.helpers { store.setStartsHerdrHelpers(permissions.helpers, for: bot) }
         if original.messages != permissions.messages { store.setHerdrTakesMessages(permissions.messages, for: bot) }
         if original.initiative != permissions.initiative { store.setInitiative(permissions.initiative, for: bot) }
-        let manages = canManage && bot.backend == .herdr
-        if originalCanManage != manages { store.setCanManageBots(bot, manages) }
+        store.objectWillChange.send()
     }
 }
 

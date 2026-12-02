@@ -51,6 +51,7 @@ struct TemplateImportView: View {
         let fields = plan.report.filter { ["Bot", "Instructions"].contains($0.category) && $0.status == .mapped }
             .map { $0.name == "Persona" ? "instructions" : $0.name.lowercased() }
         let profile = fields.isEmpty ? "The bot uses default profile settings." : "Imports " + fields.formatted() + "."
+        guard skipped > 0 else { return profile }
         return profile + (skipped == 1 ? " One routine is skipped." : " \(skipped) routines are skipped.")
     }
 

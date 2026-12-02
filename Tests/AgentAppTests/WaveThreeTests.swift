@@ -174,6 +174,28 @@ import Testing
         #expect(store.herdrProjects(for: bot) == grant.permissions.projects)
     }
 
+    @Test func failedProfileWriteRestoresRolesAndPermissions() async throws {
+        let fixture = offline(), store = fixture.store
+        let current = Bot(name: "Current main", backend: .herdr)
+        let worker = Bot(name: "Worker", backend: .herdr)
+        store.bots = [current, worker]
+        store.setCanManageBots(current, true)
+        let committed = try Data(contentsOf: store.fileURL)
+        var fields = BotEditorFields(bot: worker, store: store)
+        fields.canManage = true
+        fields.name = "Renamed"
+        fields.permissions.messages = false
+        // Model another writer changing this fixture's store after the sheet opened.
+        try Data("changed".utf8).write(to: store.fileURL, options: .atomic)
+        await #expect(throws: (any Error).self) { try await fields.save(.profile, bot: worker, store: store, avatarTouched: false) }
+        #expect(worker.name == "Worker" && store.herdrMainBot(on: fixture.server) === current)
+        #expect(store.herdrTakesMessages(worker))
+        try committed.write(to: store.fileURL, options: .atomic)
+        _ = try await fields.save(.profile, bot: worker, store: store, avatarTouched: false)
+        #expect(worker.name == "Renamed" && store.herdrMainBot(on: fixture.server) === worker)
+        #expect(!store.herdrTakesMessages(worker))
+    }
+
     @Test func unverifiedAccountAndSkippedRoutines() async throws {
         let fixture = offline()
         let row = HerdrAIRow(id: "fixture", name: "Example program", template: "fixture", state: .unknown(canSignIn: false))
@@ -182,11 +204,17 @@ import Testing
             #expect(copy.contains("Sign-in not verified") && !copy.contains("Ready") && row.usable)
         }
         let offer = HerdrOffer(programs: [.init(template: "fixture", name: "Fixture", takesModel: false, models: [])])
-        let unavailable = HerdrAIRow.rows(programs: nil, offer: offer, accounts: [:], failed: ["fixture"])
-        let failed = try #require(unavailable.first)
-        #expect(!failed.usable && WizardCopy.aiState(failed.state).contains("try again"))
+        for status in [404, 503] {
+            let service = ServerFixture { _ in (status, [:]) }
+            let rows = await service.store.readServerAIs(on: service.server, key: nil, offer: offer)
+            let account = try #require(rows.first)
+            #expect(account.usable == (status == 404))
+            #expect(WizardCopy.aiState(account.state).contains(status == 404 ? "not verified" : "try again"))
+        }
         let manifest = try GrokTemplateParser.parse(Data(#"{"name":"Sample","routines":[{"name":"One","prompt":"First task"},{"name":"Two","prompt":"Second task"}]}"#.utf8))
         #expect(TemplateImportView.summary(TemplateImportMapper.makePlan(from: manifest)).contains("2 routines are skipped"))
+        let empty = try GrokTemplateParser.parse(Data(#"{"name":"Sample"}"#.utf8))
+        #expect(!TemplateImportView.summary(TemplateImportMapper.makePlan(from: empty)).contains("routines"))
     }
 
     @Test func importedDescriptionAllowsSecondEdit() async throws {
@@ -348,6 +376,8 @@ extension WaveThreeTests {
             #expect(menu.handle(key: 53, choices: members, selected: members[0], draft: draft) == .dismiss)
             try await waitUntil(timeout: .seconds(3)) { element("@" + names[0], in: host) == nil }
         }
+        #expect(!GroupRouting.hasMention(in: "post it in @#releases"))
+        #expect(!GroupRouting.hasMention(in: "post it in @*"))
         for name in ["ภาษาไทย", "Żółw", "👩🏽‍💻助手", "اللغة"] {
             let member = GroupRouting.Member(id: UUID(), name: name)
             #expect(GroupRouting.audience(for: "@" + name, members: [member]) == .resolved([name]))

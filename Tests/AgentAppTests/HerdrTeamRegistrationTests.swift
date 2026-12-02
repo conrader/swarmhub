@@ -234,7 +234,7 @@ struct HerdrTeamRegistrationTests {
         store.bots.append(new)
         store.setCanManageBots(new, true)
         oldSettings.name = "Former main"
-        oldSettings.apply(to: oldMain, store: store, avatarTouched: false)
+        try oldSettings.apply(to: oldMain, store: store, avatarTouched: false)
         #expect(store.herdrMainBot(on: server) === new && !store.createsHerdrBots(oldMain))
         store.launchWorkEnabled = true
         let request = AgentRequest(sessionID: "fixture", systemPrompt: "", messages: [("user", message)])

@@ -22,14 +22,22 @@ extension AppStore {
 
     /// Makes `bot` its server's main bot (and takes the role from any other bot there), or takes the role from it.
     func setCanManageBots(_ bot: Bot, _ on: Bool) {
+        updateMainRole(of: bot, enabled: on)
+        objectWillChange.send()
+        save()
+    }
+
+    /// Change the flags together so the editor can include them in its atomic profile write.
+    func updateMainRole(of bot: Bot, enabled on: Bool) {
         guard on else {
             for other in duplicateHerdrMainBots(of: bot) { other.canManageBots = false }
-            bot.canManageBots = false; objectWillChange.send(); save(); return
+            bot.canManageBots = false
+            return
         }
         guard bot.backend == .herdr, !bot.isReadOnlyArchive, !bot.isDemo, bots.contains(where: { $0 === bot }) else { return }
         let target = connection(of: bot)
         for other in bots where other.id != bot.id && other.canManageBots && connection(of: other) == target { other.canManageBots = false }
-        bot.canManageBots = true; objectWillChange.send(); save()
+        bot.canManageBots = true
     }
 
     /// A small line in a bot's chat: app-only, never sent to the agent (`AppOnlyLine`).

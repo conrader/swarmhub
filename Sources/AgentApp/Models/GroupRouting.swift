@@ -41,7 +41,7 @@ enum GroupRouting {
             let next = text.index(after: at)
             guard next < text.endIndex else { return false }
             let first = text[next]
-            return first.isLetter || first.isNumber || first == "_" || first.unicodeScalars.contains { $0.properties.isEmoji }
+            return first.isLetter || first.isNumber || first == "_" || first.unicodeScalars.contains { $0.properties.isEmojiPresentation || $0.value == 0xFE0F }
         }
     }
 

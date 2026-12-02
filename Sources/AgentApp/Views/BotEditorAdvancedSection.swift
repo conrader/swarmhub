@@ -37,7 +37,10 @@ struct BotEditorAdvancedSection: View {
                               symbol: "person.2.fill", colour: AppColor.sage, isOn: $fields.permissions.helpers)
                 HerdrBotProjectsSection(bot: bot, staged: $fields.permissions.projects)
             } else if bot == nil, fields.backend == .herdr {
-                SettingSwitch(title: "Main bot", detail: "Give this bot the Main role on its server when you save.",
+                let server = store.herdrServers[0]
+                let main = store.herdrMainBot(on: server)
+                SettingSwitch(title: "Main bot", detail: Self.mainBotCaption(bot: fields.name.isEmpty ? "This bot" : fields.name,
+                                  isMain: fields.canManage, main: main?.name, server: server.name),
                               symbol: "star.fill", colour: AppColor.clay, isOn: $fields.canManage)
             }
         }.onAppear { hadDescription = !fields.details.isEmpty }

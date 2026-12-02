@@ -137,8 +137,8 @@ import UserNotifications
     /// Each Herdr server's library, and skillshare on every server (`HerdrSkillLibraryModel.swift`).
     var herdrLibraryModels: [String: HerdrLibraryModel] = [:]; var herdrLibraryServersModel: HerdrLibraryServersModel?
     /// One per Herdr server: its project servers and projects (`HerdrProjectsModel`).
-    var applyingProjects: [UUID: Task<String, Error>] = [:]
     var herdrProjectModels: [String: HerdrProjectsModel] = [:]
+    var applyingProjects: [UUID: Task<String, Error>] = [:]
     /// The setup wizard's ending (`AppStore+SetupHerdr.swift`): the bot whose composer takes the keyboard once, and the
     /// chat it ended in with the number of messages it had then, which says that the first reply takes longer.
     let composerKeyboard = ComposerKeyboardHandoff()
