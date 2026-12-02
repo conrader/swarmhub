@@ -379,6 +379,7 @@ def main(hc, bridge):
             assert "result" in reply, reply
             mcp.notify("notifications/initialized")
             tools = mcp.request("tools/list", timeout=240)
+            assert "result" in tools, tools
             names = [t["name"] for t in tools["result"]["tools"]]
             assert "browser_navigate" in names and "browser_snapshot" in names, names
             assert request(f"/api/browser-boxes/{bot}")["state"] == "running"
@@ -461,6 +462,10 @@ def main(hc, bridge):
             return "; ".join(said)
         check("5a from inside the box: host, bridge port, gateway, metadata, internet unreachable", isolation)
 
+        # Only that the door was given the list. On a host like DMT every address (LAN 192.168.x,
+        # Tailscale 100.64/10, docker 172.17.x) is also inside the door's fixed private ranges, so a
+        # refusal there cannot tell the deny list apart from those rules; door.test.mjs covers the list
+        # with a public address.
         def deny_list():
             env = json.loads(docker("inspect", door, "--format", "{{json .Config.Env}}").stdout)
             deny = next((e.split("=", 1)[1] for e in env if e.startswith("SWARMHUB_DENY_ADDRESSES=")), "")
@@ -479,9 +484,9 @@ def main(hc, bridge):
         check("6 chrome://password-manager shows the policy block page", password_page)
 
         def refused(url):
-            """Navigates to `url` and asserts the door answered it with 403 (Chrome shows its own error page)."""
+            """Navigates to `url` and asserts the door answered it with its 403 refusal page."""
             text, error = navigate(url, timeout=60)
-            assert error and "ERR_HTTP_RESPONSE_CODE_FAILURE" in text, f"{url}: {text[:600]}"
+            assert not error and "Page Title: Blocked by SwarmHub" in text, f"{url}: {text[:600]}"
             requests_seen = mcp.call("browser_network_requests")[0]
             assert f"[GET] {url} => [403] Forbidden" in requests_seen, f"{url}: {requests_seen[:800]}"
 
@@ -493,39 +498,72 @@ def main(hc, bridge):
                         urls.append(f"http://{address}/" if target_port == 80 else f"http://{address}:{target_port}/")
             for url in urls:
                 refused(url)
-                # Chrome is still committing its error page for a few seconds (see 5d).
-                time.sleep(5)
-            return "[403] Forbidden from the door for " + ", ".join(urls)
+            return "the door's 403 page for " + ", ".join(urls)
         check("5c browser_navigate to 10.0.0.1 and the host's own listening addresses gets the door's refusal",
               refused_pages)
 
         def right_after_refusal():
             refused("http://10.0.0.1/")
             text, error = navigate("https://example.com")
-            assert not error, text[:600]
+            assert not error and "Example Domain" in text, text[:600]
             return "navigated"
         check("5d a navigation right after a refused page succeeds", right_after_refusal)
 
         def blocked_right_after_refusal():
-            time.sleep(5)
             refused("http://10.0.0.1/")
             text, error = navigate("chrome://password-manager")
+            assert "ERR_BLOCKED_BY_ADMINISTRATOR" in text, text[:600]
             snapshot = mcp.call("browser_snapshot")[0]
             assert "This page is blocked" in snapshot, f"navigate: {text[:400]} / snapshot: {snapshot[:400]}"
             return "blocked page shown, Chrome still up"
         check("5e chrome://password-manager right after a refused page shows the block page (Chrome stays up)",
               blocked_right_after_refusal)
 
-        def recovers():
-            said = []
-            for attempt in range(1, 4):
-                text, error = navigate("https://example.com", timeout=180)
-                said.append(text.splitlines()[0] if error and text else ("ok" if not error else "error"))
-                if not error and "Example Domain" in mcp.call("browser_snapshot")[0]:
-                    return f"attempt {attempt}: " + " | ".join(said)
-                time.sleep(3)
-            raise AssertionError(" | ".join(said))
-        check("5f the tool works again after the above (restarting a box whose Chrome died)", recovers)
+        def container_id(name):
+            return docker("inspect", "--format", "{{.Id}}", name).stdout.strip()
+
+        def chrome_restarts():
+            return docker("logs", box, timeout=30).stderr.count("box-init: Chrome exited")
+
+        def works_again(box_id, restarts_before, why):
+            # Chrome takes a moment to start again; the box itself must be the same one.
+            time.sleep(3)
+            text, error = navigate("https://example.com", timeout=120)
+            assert not error and "Example Domain" in text, f"one call after {why}: {text[:600]}"
+            assert container_id(box) == box_id, "the box was replaced instead of Chrome restarting in it"
+            return chrome_restarts() - restarts_before
+
+        def tunnel_refusal_then_blocked_page():
+            # Chrome 158 crashes (SIGTRAP) on a policy-blocked chrome:// page opened while its own error
+            # page for a failed CONNECT is still committing; the door cannot give that one a page.
+            box_id, before = container_id(box), chrome_restarts()
+            navigate("https://10.0.0.1/", timeout=60)
+            navigate("chrome://password-manager")
+            restarted = works_again(box_id, before, "a CONNECT refusal and a blocked page")
+            return f"Chrome restarted {restarted} time(s) in the same box; the next call worked"
+        check("5f after a refused https page and a blocked page, the next call works in the same box",
+              tunnel_refusal_then_blocked_page)
+
+        def chrome_killed():
+            box_id, before = container_id(box), chrome_restarts()
+            kill = ("const fs=require('fs');for(const p of fs.readdirSync('/proc')){if(!/^\\d+$/.test(p))continue;"
+                    "let c='';try{c=fs.readFileSync('/proc/'+p+'/cmdline','latin1')}catch{continue}"
+                    "if(c.includes('--remote-debugging-port=9222')&&!c.includes('--type=')){process.kill(+p,'SIGKILL');"
+                    "console.log(p)}}")
+            killed = docker("exec", box, "node", "-e", kill).stdout.split()
+            assert killed, "no Chrome browser process found in the box"
+            restarted = works_again(box_id, before, "Chrome was killed")
+            assert restarted == 1, f"box-init said it restarted Chrome {restarted} times"
+            return f"killed pid {killed[0]}; restarted in the same box; the next call worked"
+        check("5g Chrome killed inside the box comes back in the same box", chrome_killed)
+
+        def box_exited():
+            docker("kill", box, timeout=30)
+            until(lambda: box not in containers(), 30, "the killed box to go")
+            text, error = navigate("https://example.com", timeout=180)
+            assert not error and "Example Domain" in text, f"the first call after the box exited: {text[:600]}"
+            return "restarted within the first call"
+        check("5h a box that exited is started again within the agent's next call", box_exited)
 
         # 7. Stop keeps the profile; the next call starts the box again.
         def stop_and_restart():
