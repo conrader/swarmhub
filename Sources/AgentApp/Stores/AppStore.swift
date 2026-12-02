@@ -289,11 +289,18 @@ import UserNotifications
         if connectivity != nil { listenForConnectivity() }
     }
 
+    func pruneExpiredInboxDecisions() {
+        let date = now()
+        let recent = recentInboxDecisions.filter { $0.isRecent(at: date) }
+        if recent.count != recentInboxDecisions.count { recentInboxDecisions = recent }
+    }
+
     /// The decoded store becomes this window's state (launch, and the restore of a set-aside store).
     func adoptStoreFile(_ file: StoreFile) {
         turns.scheduledGoals.removeAll()
         bots = file.bots
-        recentInboxDecisions = Array((file.recentInboxDecisions ?? []).prefix(20))
+        let date = now()
+        recentInboxDecisions = Array((file.recentInboxDecisions ?? []).filter { $0.isRecent(at: date) }.prefix(20))
         restoreSampleSessions()
         groups = file.groups; removedBots = file.removedBots ?? [:]; deletedGroupIDs = file.deletedGroupIDs ?? []
         pendingHerdrEndings = file.pendingHerdrEndings ?? []
@@ -380,7 +387,8 @@ import UserNotifications
         file.deletedGroupIDs = deletedGroupIDs.isEmpty ? nil : deletedGroupIDs
         file.pendingHerdrEndings = pendingHerdrEndings.isEmpty ? nil : pendingHerdrEndings
         let botIDs = Set(bots.map(\.id))
-        let receipts = recentInboxDecisions.filter { botIDs.contains($0.botID) }
+        let date = now()
+        let receipts = recentInboxDecisions.filter { botIDs.contains($0.botID) && $0.isRecent(at: date) }
         file.recentInboxDecisions = receipts.isEmpty ? nil : receipts
         return file
     }

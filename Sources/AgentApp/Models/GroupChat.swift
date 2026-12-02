@@ -56,9 +56,6 @@ final class GroupChat: ObservableObject, Identifiable, Codable, Hashable, Conver
     }
 }
 
-/// store.json. Version 1 was a bare array of bots; version 2 is `{"version": 2, "bots": […], "groups": […]}`.
-/// Both decode; saving always writes the current version. A key this build does not know (the settings of features
-/// older builds had) is ignored, never an error.
 struct InboxDecisionReceipt: Identifiable, Codable {
     var id = UUID()
     let botID: UUID
@@ -66,8 +63,18 @@ struct InboxDecisionReceipt: Identifiable, Codable {
     let subject: String
     let outcome: String
     var reviewer: HerdrClient.Approval.Reviewer? = nil
+    // Synthesized decoding leaves this nil for receipts saved before timestamps were added.
+    var decidedAt: Date? = Date()
+
+    func isRecent(at now: Date = Date()) -> Bool {
+        guard let decidedAt else { return false }
+        return now.timeIntervalSince(decidedAt) < 24 * 60 * 60
+    }
 }
 
+/// store.json. Version 1 was a bare array of bots; version 2 is `{"version": 2, "bots": […], "groups": […]}`.
+/// Both decode; saving always writes the current version. A key this build does not know (the settings of features
+/// older builds had) is ignored, never an error.
 struct StoreFile: Codable {
     static let currentVersion = 2
     var version = StoreFile.currentVersion; var bots: [Bot]; var groups: [GroupChat]
