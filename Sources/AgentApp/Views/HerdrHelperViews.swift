@@ -355,22 +355,47 @@ struct HerdrHelperGlyph: View {
     }
 }
 
-/// Helpers available from the conversation and their latest result.
-struct HerdrCodingAgentCard: View {
+/// Helpers available from the conversation and their latest result. It folds to one line ("Hide"), remembered
+/// across chats, for a person who does not want it taking room above the message box.
+struct HerdrHelperAgentsCard: View {
     let helpers: [HerdrClient.Helper]
     let tint: BotTint
     let openTerminal: (HerdrClient.Helper) -> Void
     let openDetails: (HerdrClient.Helper) -> Void
+    @AppStorage("chat.helperAgents.collapsed") private var collapsed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Coding agents").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
-            if helpers.count > 3 {
-                ScrollView { rows }.frame(height: 144)
-            } else {
-                rows
+            HStack(spacing: 8) {
+                Text("Helper agents").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                if collapsed {
+                    Text(Self.summary(helpers)).font(.caption).foregroundStyle(AppColor.secondaryText).lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    collapsed.toggle()
+                } label: {
+                    Label(collapsed ? "Show" : "Hide", systemImage: collapsed ? "chevron.up" : "chevron.down")
+                }
+                .buttonStyle(.borderless).controlSize(.small)
+                .help(collapsed ? "Show helper agents" : "Hide helper agents")
+                .accessibilityIdentifier("chat.helperAgents.toggle")
             }
-        }.chatCard(tint: tint).accessibilityElement(children: .contain).accessibilityIdentifier("chat.codingAgents")
+            if !collapsed {
+                if helpers.count > 3 {
+                    ScrollView { rows }.frame(height: 144)
+                } else {
+                    rows
+                }
+            }
+        }.chatCard(tint: tint).accessibilityElement(children: .contain).accessibilityIdentifier("chat.helperAgents")
+    }
+
+    /// The folded card's one line: the helper and its state, or how many there are and how many work.
+    nonisolated static func summary(_ helpers: [HerdrClient.Helper]) -> String {
+        if helpers.count == 1, let helper = helpers.first { return "\(helper.name) · \(helper.statusLine)" }
+        let working = helpers.filter(\.isWorking).count
+        return "\(helpers.count) helpers" + (working > 0 ? ", \(working) working" : "")
     }
 
     private var rows: some View {

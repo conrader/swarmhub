@@ -44,7 +44,7 @@ struct BotAvatar: View {
             if hasActiveCodingAgent && showsCodingBadge {
                 AvatarTerminalBadge(avatarSize: size)
                     .offset(x: -1, y: 1).allowsHitTesting(false)
-                    .accessibilityLabel("Coding agent active")
+                    .accessibilityLabel("Helper agent active")
             }
         }
         .overlay(alignment: .bottomTrailing) {
