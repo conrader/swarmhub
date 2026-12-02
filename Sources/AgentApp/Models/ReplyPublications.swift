@@ -66,10 +66,16 @@ enum PublishedFileOpening {
 
     /// A copy that outlives the preview sheet, so the other app can still read it after the sheet closes.
     /// One folder per journal row keeps two publications with the same name apart.
-    static func keptCopy(of file: URL, journalID: Int, in root: URL = FileManager.default.temporaryDirectory
-        .appending(path: "SwarmHub Opened Files", directoryHint: .isDirectory)) throws -> URL {
+    static func keptCopy(of file: URL, journalID: Int, in root: URL = keptRoot) throws -> URL {
+        try keptCopy(of: file, folder: String(journalID), in: root)
+    }
+
+    static var keptRoot: URL { FileManager.default.temporaryDirectory.appending(path: "SwarmHub Opened Files", directoryHint: .isDirectory) }
+
+    /// `folder`: one per source, so two files with the same name stay apart.
+    static func keptCopy(of file: URL, folder: String, in root: URL = keptRoot) throws -> URL {
         let fm = FileManager.default
-        let directory = root.appending(path: String(journalID), directoryHint: .isDirectory)
+        let directory = root.appending(path: folder, directoryHint: .isDirectory)
         try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let name = file.lastPathComponent
         let copy = directory.appending(path: name.isEmpty || name.hasPrefix(".") ? "Published file" : name, directoryHint: .notDirectory)
