@@ -16,6 +16,12 @@
 //!   exactly that and nothing a person did themselves.
 //! - Nothing here allows a tool, skips a permission prompt, or changes a sandbox or approval setting.
 //!
+//! Claude Code also shows one-time notices about its own settings, in the terminal, before it reads a task: a helper
+//! started in that moment waits at a dialog nobody sees. With the same agreement (`claude_notices`), `run-claude`
+//! answers the ones listed in `NOTICES` the way the notice's own "keep" choice does, just before each start, by
+//! writing what Claude Code writes when a person picks it. Only notices about Claude Code's own settings are listed;
+//! a question about trust, a permission, a sign-in or anything not listed is left for the person.
+//!
 //! Codex asks about the hooks `run-codex` gives it. Nothing is written for that: with the person's agreement,
 //! which is written down here, `run-codex` tells Codex at each start that exactly those hooks are trusted
 //! (`codex_agent::trust`). `undo` withdraws the agreement, and Codex asks again.
@@ -46,6 +52,9 @@ struct Record {
     /// The person agreed that `run-codex` tells Codex to trust the hooks it passes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     codex_hooks: bool,
+    /// The person agreed that `run-claude` answers Claude Code's one-time settings notices (`NOTICES`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    claude_notices: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -259,6 +268,125 @@ fn untrust(trusted: &Trusted) -> Result<bool, Left> {
     Ok(done.is_some())
 }
 
+/// A one-time notice Claude Code shows about its own settings, and how it remembers that it was answered.
+struct Notice {
+    /// What the notice says, for the person.
+    about: &'static str,
+    /// The top-level member of `.claude.json`: a list of the accounts it was shown to.
+    asked_of: &'static str,
+}
+
+/// The notices `run-claude` answers. Each is answered "keep the current setting": the member is the one Claude Code
+/// adds the account to when a person picks that (or presses Esc), so nothing about how it works changes.
+const NOTICES: &[Notice] = &[Notice {
+    about: "“Autocompact now defaults to …” (kept as it is)",
+    asked_of: "lowerAutoWindowAskedOf",
+}];
+
+/// The ids Claude Code may file an answer under: the signed-in account, and this computer's id for an API key.
+fn claude_ids(tree: &mut Node) -> Vec<String> {
+    let account = tree
+        .text_of("oauthAccount")
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|account| account["accountUuid"].as_str().map(str::to_owned));
+    let device = tree
+        .text_of("userID")
+        .and_then(|text| serde_json::from_str::<String>(&text).ok());
+    account
+        .into_iter()
+        .chain(device)
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .collect()
+}
+
+/// Marks each notice in `NOTICES` answered for this account. `Ok(n)`: how many were newly marked.
+fn answer_notices_in(file: &Path) -> Result<usize, Left> {
+    let done = edit(file, false, |tree| {
+        let ids = claude_ids(tree);
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let mut marked = 0;
+        for notice in NOTICES {
+            let mut asked: Vec<String> = match tree.text_of(notice.asked_of) {
+                None => Vec::new(),
+                Some(text) => match serde_json::from_str(&text) {
+                    Ok(list) => list,
+                    // Not a list of ids: Claude Code keeps it some other way now. Leave it to the person.
+                    Err(_) => continue,
+                },
+            };
+            let before = asked.len();
+            for id in &ids {
+                if !asked.contains(id) {
+                    asked.push(id.clone());
+                }
+            }
+            if asked.len() == before {
+                continue;
+            }
+            let text = serde_json::to_string(&asked).map_err(|_| Left::Unrecognised("it could not be written again"))?;
+            tree.set(notice.asked_of, &text)
+                .ok_or(Left::Unrecognised("it is not a JSON object"))?;
+            marked += 1;
+        }
+        Ok((marked > 0).then_some(marked))
+    })?;
+    Ok(done.unwrap_or(0))
+}
+
+/// Whether the person agreed that `run-claude` answers Claude Code's one-time settings notices.
+pub(crate) fn claude_notices_agreed(data: &Path) -> bool {
+    Record::load(data).claude_notices
+}
+
+pub(crate) fn agree_claude_notices(data: &Path, agreed: bool) -> std::io::Result<()> {
+    let mut record = Record::load(data);
+    record.claude_notices = agreed;
+    record.save(data)
+}
+
+/// What `prepare` says about the notices, in a sentence.
+pub(crate) fn claude_notices_sentence() -> String {
+    let list: Vec<_> = NOTICES.iter().map(|notice| notice.about).collect();
+    format!(
+        "Claude Code's one-time notices about its own settings are answered “keep the current setting” before each start, so helpers do not wait at them: {}.",
+        list.join(", ")
+    )
+}
+
+/// Called by `run-claude` just before Claude Code starts. Does nothing unless the person agreed; a file it does not
+/// recognise is left alone, and Claude Code then shows the notice as it would anyway.
+pub(crate) fn answer_claude_notices(journal: &Path) {
+    let Some(data) = journal.parent() else { return };
+    let Some(home) = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    else {
+        return;
+    };
+    let _ = answer_claude_notices_at(data, &claude_file(&home));
+}
+
+/// `Ok(n)`: how many notices were newly marked answered (none without the person's agreement).
+fn answer_claude_notices_at(data: &Path, file: &Path) -> Result<usize, Left> {
+    if !claude_notices_agreed(data) {
+        return Ok(0);
+    }
+    let Ok(lock) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(data.join("claude-trust.lock"))
+    else {
+        return Err(Left::NotWritten("its lock could not be opened".into()));
+    };
+    lock.lock().map_err(|error| Left::NotWritten(error.to_string()))?;
+    answer_notices_in(file)
+}
+
 /// Whether the person agreed that Codex is told to trust the hooks `run-codex` passes.
 pub(crate) fn codex_hooks_agreed(data: &Path) -> bool {
     Record::load(data).codex_hooks
@@ -413,6 +541,10 @@ pub(crate) fn undo(data: &Path) -> Vec<String> {
                 record.workspaces.push(trusted);
             }
         }
+    }
+    if record.claude_notices {
+        record.claude_notices = false;
+        did.push("Claude Code's one-time notices are no longer answered on SwarmHub's word; it shows them again from now on.".into());
     }
     if record.codex_hooks {
         record.codex_hooks = false;
@@ -678,5 +810,47 @@ mod tests {
             None,
         );
         assert_eq!(absent, json!([]));
+    }
+
+    #[test]
+    fn settings_notices_are_answered_only_with_agreement_and_leave_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let home = root.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let config = home.join(".claude.json");
+        let before = "{\n  \"numStartups\": 3,\n  \"userID\": \"dev-1\",\n  \"oauthAccount\": {\n    \"accountUuid\": \"acct-1\",\n    \"emailAddress\": \"ada@example.com\"\n  },\n  \"lowerAutoWindowAskedOf\": [\"other\"]\n}\n";
+        fs::write(&config, before).unwrap();
+        // Without agreement nothing is written.
+        assert_eq!(answer_claude_notices_at(&data, &config).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&config).unwrap(), before);
+
+        agree_claude_notices(&data, true).unwrap();
+        assert_eq!(answer_claude_notices_at(&data, &config).unwrap(), 1);
+        let value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(value["lowerAutoWindowAskedOf"], json!(["other", "acct-1", "dev-1"]));
+        assert_eq!(value["numStartups"], 3);
+        assert_eq!(value["oauthAccount"]["emailAddress"], "ada@example.com");
+        // Answered already: nothing changes the second time.
+        let once = fs::read_to_string(&config).unwrap();
+        assert_eq!(answer_notices_in(&config).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&config).unwrap(), once);
+
+        // A member in a shape this code does not know is left as it is.
+        fs::write(&config, r#"{"userID":"dev-1","lowerAutoWindowAskedOf":{"x":1}}"#).unwrap();
+        assert_eq!(answer_notices_in(&config).unwrap(), 0);
+        // A file with no account id gets nothing, and a missing file is not made.
+        fs::write(&config, r#"{"numStartups":1}"#).unwrap();
+        assert_eq!(answer_notices_in(&config).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&config).unwrap(), r#"{"numStartups":1}"#);
+        fs::remove_file(&config).unwrap();
+        assert!(answer_notices_in(&config).is_err());
+        assert!(!config.exists());
+
+        let said = undo(&data);
+        assert!(said.iter().any(|line| line.contains("no longer answered")));
+        assert!(!claude_notices_agreed(&data));
+        assert_eq!(answer_claude_notices_at(&data, &config).unwrap(), 0);
     }
 }

@@ -121,7 +121,7 @@ const PROGRAMS: [Program; 5] = [
         wrapper: "run-claude --workspace-approvals --workspace-preview",
         description: "Claude Code with replies saved to SwarmHub",
         how: "Install curl and bash on this computer, then choose Install in SwarmHub.",
-        first_time: "SwarmHub prepares Claude Code’s folder trust for each private workspace it creates.",
+        first_time: "SwarmHub prepares Claude Code’s folder trust for each private workspace it creates, and answers Claude Code’s one-time notices about its own settings with “keep the current setting”, so a bot or helper does not wait at them.",
     },
     Program {
         id: "codex",
@@ -1498,6 +1498,12 @@ fn first_time(places: &Places, folders: &[PathBuf]) -> Value {
     {
         items.push(json!({"id":"claude","done":true,"changed":false,
             "what":"Claude Code trusts each bot’s private folder when SwarmHub creates it."}));
+        items.push(match crate::first_time::agree_claude_notices(&places.data, true) {
+            Ok(()) => json!({"id":"claude-notices","done":true,"changed":false,
+                "what":crate::first_time::claude_notices_sentence()}),
+            Err(error) => json!({"id":"claude-notices","done":false,"changed":false,
+                "why":format!("Claude Code's one-time notices will still be shown: the agreement could not be saved ({error}).")}),
+        });
     }
     answers
 }
