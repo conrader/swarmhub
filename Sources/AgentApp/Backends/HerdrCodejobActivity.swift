@@ -9,7 +9,7 @@ extension HerdrClient {
         }
 
         struct Job: Decodable, Hashable, Sendable {
-            enum State: String, Decodable, Hashable { case working, queued, wrapper, unknown }
+            enum State: String, Decodable, Hashable { case working, queued, wrapper, unknown, ended }
             enum Provider: String, Decodable, Hashable { case codex, claude, gemini, opencode }
             let owner: UUID
             let job: String
@@ -18,8 +18,12 @@ extension HerdrClient {
             var label: String? = nil
             /// The model id the runner recorded for the job ("gpt-6.2-astra"); nil from an older server or runner.
             var model: String? = nil
+            /// An ended job (reported for 15 minutes after it ends): its exit code and run time.
+            var exitCode: Int? = nil
+            var minutes: Double? = nil
 
             var isWorking: Bool { state == .working && provider != nil }
+            var failed: Bool { state == .ended && exitCode != 0 }
             var providerLabel: String? {
                 switch provider {
                 case .codex: "Codex"
@@ -44,7 +48,16 @@ extension HerdrClient {
                 case .queued: "Queued · waiting for a lock"
                 case .wrapper: "Wrapper running · worker unconfirmed"
                 case .unknown: "Worker status unknown"
+                case .ended: ended
                 }
+            }
+            private var ended: String {
+                var text = exitCode.map { "Exited \($0)" } ?? "Ended"
+                if let minutes, minutes.isFinite, minutes >= 0 {
+                    let rounded = (minutes * 10).rounded() / 10
+                    text += " after " + (rounded == rounded.rounded() ? String(Int(rounded)) : String(format: "%.1f", rounded)) + " min"
+                }
+                return text
             }
         }
 

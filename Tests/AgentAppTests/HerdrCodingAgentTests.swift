@@ -884,6 +884,23 @@ private let detachedRosterFixture = Testing.ConditionTrait.enabled("Requires bri
         #expect(visedScoped.codejobs.map(\.job.title) == ["xreview-claude"])
     }
 
+    @Test func endedExternalCodejobsReadAsExitedAfterMinutes() throws {
+        let owner = UUID()
+        let data = Data("""
+        [{"host":"ovh","complete":true,"jobs":[
+            {"owner":"\(owner.uuidString)","job":"\(String(repeating: "a", count: 64))","state":"ended","provider":null,"label":"ovh-build","exit_code":2,"minutes":3.5},
+            {"owner":"\(owner.uuidString)","job":"\(String(repeating: "b", count: 64))","state":"ended","provider":null,"exit_code":0,"minutes":12}
+        ]}]
+        """.utf8)
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let jobs = try #require(try decoder.decode(HerdrClient.CodejobActivity.self, from: data).hosts?.first?.jobs)
+        #expect(jobs.count == 2)
+        #expect(jobs[0].description == "Exited 2 after 3.5 min" && jobs[0].failed && !jobs[0].isWorking)
+        #expect(jobs[0].title == "ovh-build")
+        #expect(jobs[1].description == "Exited 0 after 12 min" && !jobs[1].failed)
+        #expect(jobs[1].title == "Exited 0 after 12 min")
+    }
+
     @Test func externalCodejobRowNamesItsRecordedModelBeforeTheProgram() throws {
         let owner = UUID()
         let data = Data("""

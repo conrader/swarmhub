@@ -499,7 +499,7 @@ extension AppStore {
         let observed = ContinuousClock.now
         let workspace: HerdrClient.Workspace?
         var needsLogin = false
-        do { workspace = try await client?.workspace(includingCodejobs: true) }
+        do { workspace = try await client?.workspace(includingCodejobs: true, endedCodejobs: true) }
         catch {
             workspace = nil
             needsLogin = server.kind == .ssh && HerdrTunnel.offersPassword(error)
