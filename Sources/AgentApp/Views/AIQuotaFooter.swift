@@ -1,23 +1,31 @@
 import SwiftUI
 
-/// The sidebar footer's line of AI usage limits: one short meter per account that reports one, the weekly
-/// limit where there is one. A click shows each account's windows, when they reset and how old the reading is.
+/// The footer shows account meters when they fit. Its popover identifies each workspace and
+/// account alongside its plan, windows and reset times.
 struct AIQuotaFooter: View {
-    let quotas: [AIQuota]
+    let quotas: [AIQuota.Row]
     @State private var showing = false
 
     var body: some View {
         Button { showing.toggle() } label: {
             HStack(spacing: 10) {
-                ForEach(quotas, id: \.provider) { quota in
-                    if let window = quota.weekly ?? quota.shortWindow {
-                        HStack(spacing: 4) {
-                            Text(quota.provider)
-                            AIQuotaMeter(percent: window.usedPercent).frame(width: 28)
-                            Text("\(window.usedPercent)%").monospacedDigit()
-                                .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        ForEach(quotas) { entry in
+                            let quota = entry.quota
+                            if let window = quota.weekly ?? quota.shortWindow {
+                                HStack(spacing: 4) {
+                                    Text(quota.provider)
+                                    AIQuotaMeter(percent: window.usedPercent).frame(width: 28)
+                                    Text("\(window.usedPercent)%").monospacedDigit()
+                                        .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
+                                }
+                            } else {
+                                Text(quota.provider)
+                            }
                         }
-                    }
+                    }.fixedSize()
+                    Text("AI usage limits (\(quotas.count))")
                 }
                 Spacer(minLength: 0)
             }.contentShape(Rectangle())
@@ -25,26 +33,28 @@ struct AIQuotaFooter: View {
         .buttonStyle(.plain)
         .help("AI usage limits")
         .accessibilityLabel("AI usage limits")
-        .accessibilityValue(quotas.compactMap { quota in
-            (quota.weekly ?? quota.shortWindow).map { "\(quota.provider) \($0.usedPercent)%" }
+        .accessibilityValue(quotas.compactMap { entry in
+            (entry.quota.weekly ?? entry.quota.shortWindow).map { "\(entry.quota.provider), \(entry.sourceLabel), \($0.usedPercent)%" }
         }.joined(separator: ", "))
         .popover(isPresented: $showing, arrowEdge: .top) { AIQuotaDetails(quotas: quotas) }
     }
 }
 
 struct AIQuotaDetails: View {
-    let quotas: [AIQuota]
+    let quotas: [AIQuota.Row]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("AI usage limits").font(.headline).accessibilityAddTraits(.isHeader)
-            ForEach(quotas, id: \.provider) { quota in
+            ForEach(quotas) { entry in
+                let quota = entry.quota
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Text([quota.provider, quota.planLabel].compactMap { $0 }.joined(separator: " · ")).font(.callout.weight(.medium))
                         Spacer()
                         Text("as of \(quota.updated.formatted(.relative(presentation: .named)))").font(.caption).foregroundStyle(.secondary)
                     }
+                    Text(entry.sourceLabel).font(.caption).textSelection(.enabled)
                     ForEach(Array([quota.weekly, quota.shortWindow].compactMap { $0 }.enumerated()), id: \.offset) { _, window in
                         row(window)
                     }

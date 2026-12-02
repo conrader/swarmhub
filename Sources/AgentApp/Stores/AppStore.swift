@@ -75,7 +75,7 @@ import UserNotifications
     @Published var teamErrors: [String: String] = [:]
     @Published var herdrCodejobReads: [String: HerdrCodejobRead] = [:]
     /// Each server's AI usage-limit readings, from its workspace feed.
-    @Published var herdrAIQuotas: [String: [AIQuota]] = [:]
+    @Published var herdrAIQuotas: [String: [AIQuota.Row]] = [:]
     /// Each Herdr bot's newest mission, as its workspace last reported it (`AppStore+Missions.swift`).
     @Published var herdrMissions: [UUID: HerdrClient.ServerMission] = [:]
     /// Servers that keep missions: their bots show the Mission button.

@@ -401,7 +401,7 @@ pub async fn run() -> Result<(), Failed> {
                             }
                         }
                         if let Some(snapshot) = follower.quota.take()
-                            && let Err(error) = crate::ai_quota::save_codex(&journal, &snapshot)
+                            && let Err(error) = crate::ai_quota::save_codex(&journal, &feed.key, &snapshot)
                         {
                             note(&format!("Could not save Codex usage limits: {error}"));
                         }
@@ -875,6 +875,7 @@ impl Follower {
 
     /// The account's usage limits, read once per connection; rolling updates follow as notifications.
     fn read_quota(&mut self) -> Vec<Value> {
+        if self.quota_read.is_some() { return Vec::new(); }
         let (id, request) = self.request("account/rateLimits/read", json!({"excludeResetCreditDetails":true}));
         self.quota_read = Some(id);
         vec![request]
@@ -934,7 +935,9 @@ impl Follower {
             }
         }
         match method.as_str() {
-            "account/rateLimits/updated" => self.quota = Some(params["rateLimits"].clone()),
+            // Rolling updates omit accountId. Read the owner and limits in one response, including
+            // after sign-in changes. Never attribute a notification to the last account we saw.
+            "account/rateLimits/updated" | "account/updated" => return self.read_quota(),
             "thread/settings/updated" if self.joined.contains(thread) => {
                 self.configured(thread, model_id(&params["threadSettings"]["model"]));
             }
@@ -1095,7 +1098,7 @@ impl Follower {
         if self.children.answer(id, result.as_ref()) { return Vec::new(); }
         if self.quota_read == Some(id) {
             self.quota_read = None;
-            self.quota = result.as_ref().map(|result| crate::ai_quota::codex_read(result).clone());
+            self.quota = result;
             return Vec::new();
         }
         if self.listing == Some(id) {
@@ -1241,6 +1244,20 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_quota_refetches_the_owner_instead_of_using_the_previous_account() {
+        let mut follower = Follower::default();
+        for account in ["A", "B"] {
+            let requests = follower.heard(r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":90}}}}"#);
+            assert!(follower.quota.is_none());
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["method"], "account/rateLimits/read");
+            let result = json!({"accountId":account,"rateLimits":{"planType":"pro"}});
+            follower.heard(&json!({"id":requests[0]["id"],"result":result}).to_string());
+            assert_eq!(follower.quota.take(), Some(result));
+        }
+    }
 
     #[test]
     fn the_current_turn_is_any_turn_in_progress_of_the_main_thread() {

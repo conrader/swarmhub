@@ -119,7 +119,7 @@ struct SidebarView: View {
             // The bottom bar floats over the list where the Mac has Liquid Glass: the rows pass beneath it.
             .floatingBar(edge: .bottom, backing: AppColor.sidebar) {
                 VStack(spacing: 0) {
-                    let quotas = AIQuota.merged(store.herdrServers.compactMap { store.herdrAIQuotas[$0.id] })
+                    let quotas = store.herdrServers.flatMap { store.herdrAIQuotas[$0.id] ?? [] }
                     if !quotas.isEmpty {
                         AIQuotaFooter(quotas: quotas).font(.caption).foregroundStyle(.secondary)
                             .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
