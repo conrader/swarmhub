@@ -24,7 +24,7 @@ fn install_hint() -> &'static str {
     if cfg!(target_os = "macos") {
         "Install OrbStack (orbstack.dev) or Docker Desktop, then run this again."
     } else {
-        "Install Podman (rootless) or Docker in rootless mode, then run this again."
+        "Install Docker in rootless mode (Podman is not supported yet), then run this again."
     }
 }
 

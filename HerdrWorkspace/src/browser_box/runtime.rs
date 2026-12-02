@@ -25,7 +25,8 @@ pub(crate) struct Runtime {
 }
 
 const NAME: &str = "swarmhub-browser";
-const NO_ISOLATION: &str = "Apple's container cannot keep a box off the local network yet. Install OrbStack or Docker Desktop to use the browser box on this Mac.";
+const NO_ISOLATION: &str = "Apple's container cannot run the browser box: it cannot join a running container to a second network or publish a port on 127.0.0.1 only. Install OrbStack or Docker Desktop to use the browser box on this Mac.";
+const PODMAN_UNVERIFIED: &str = "Podman's isolation is not verified yet; use Docker (rootless preferred).";
 
 fn os(parts: &[&str]) -> Vec<OsString> {
     parts.iter().map(OsString::from).collect()
@@ -107,23 +108,23 @@ impl Runtime {
     pub(crate) async fn can_isolate(&self) -> Result<(), String> {
         match self.kind {
             Kind::Docker => Ok(()),
-            Kind::Podman => {
-                // CNI turns DNS off on internal networks, so the box and door aliases would not resolve.
-                let backend = output_of(&self.program, &["info", "--format", "{{.Host.NetworkBackend}}"]).await;
-                if backend.is_some_and(|b| b.trim() == "netavark") {
-                    Ok(())
-                } else {
-                    Err("Podman needs its netavark network backend to keep a box off the local network. Update Podman or use Docker.".into())
-                }
-            }
-            Kind::AppleContainer => {
-                let text = output_of(&self.program, &["network", "create", "--help"]).await;
-                if text.is_some_and(|t| t.contains("--internal") || t.contains("--no-gateway")) {
-                    Ok(())
-                } else {
-                    Err(NO_ISOLATION.into())
-                }
-            }
+            // Ruling R16: under netavark the host keeps an address on the internal network, which the
+            // box could likely reach; refused until that is checked like Docker's was.
+            Kind::Podman => Err(PODMAN_UNVERIFIED.into()),
+            // `network connect` and `-p 127.0.0.1::PORT` are not available, so the door cannot work.
+            Kind::AppleContainer => Err(NO_ISOLATION.into()),
+        }
+    }
+
+    /// What Podman needs once its isolation is verified: CNI turns DNS off on internal networks,
+    /// so the box and door aliases would not resolve without netavark.
+    #[allow(dead_code)]
+    pub(crate) async fn podman_network_ready(&self) -> Result<(), String> {
+        let backend = output_of(&self.program, &["info", "--format", "{{.Host.NetworkBackend}}"]).await;
+        if backend.is_some_and(|b| b.trim() == "netavark") {
+            Ok(())
+        } else {
+            Err("Podman needs its netavark network backend to keep a box off the local network. Update Podman or use Docker.".into())
         }
     }
 
@@ -494,24 +495,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apple_container_isolation_needs_an_internal_option() {
+    async fn apple_container_is_refused_with_a_plain_reason() {
+        // Even a `container` that lists an internal-network option cannot join a running container
+        // to a second network or publish a port on 127.0.0.1 only, so it is never ready.
         let dir = tempfile::tempdir().unwrap();
-        let without = script(dir.path(), "container", "echo 'OPTIONS: --label --subnet'");
-        let r = Runtime { kind: Kind::AppleContainer, program: without, rootless: true, known: true };
-        assert!(r.can_isolate().await.unwrap_err().contains("OrbStack"));
-        let with = script(dir.path(), "container2", "echo 'OPTIONS: --internal'");
-        let r = Runtime { kind: Kind::AppleContainer, program: with, rootless: true, known: true };
-        assert!(r.can_isolate().await.is_ok());
+        for (name, help) in [("container", "OPTIONS: --label --subnet"), ("container2", "OPTIONS: --internal")] {
+            let program = script(dir.path(), name, &format!("echo '{help}'"));
+            let r = Runtime { kind: Kind::AppleContainer, program, rootless: true, known: true };
+            assert_eq!(r.can_isolate().await.unwrap_err(), NO_ISOLATION, "{help}");
+        }
+        assert!(NO_ISOLATION.contains("OrbStack"));
         assert!(rt(Kind::Docker).can_isolate().await.is_ok());
     }
 
     #[tokio::test]
-    async fn podman_isolation_needs_netavark() {
+    async fn podman_is_refused_until_its_isolation_is_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        for backend in ["netavark", "cni"] {
+            let program = script(dir.path(), "podman", &format!("echo {backend}"));
+            let r = Runtime { kind: Kind::Podman, program, rootless: true, known: true };
+            assert_eq!(r.can_isolate().await.unwrap_err(), "Podman's isolation is not verified yet; use Docker (rootless preferred).", "{backend}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_kept_podman_check_still_needs_netavark() {
         let dir = tempfile::tempdir().unwrap();
         for (backend, ok) in [("netavark", true), ("cni", false)] {
             let program = script(dir.path(), "podman", &format!("echo {backend}"));
             let r = Runtime { kind: Kind::Podman, program, rootless: true, known: true };
-            assert_eq!(r.can_isolate().await.is_ok(), ok, "{backend}");
+            assert_eq!(r.podman_network_ready().await.is_ok(), ok, "{backend}");
         }
     }
 

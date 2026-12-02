@@ -2064,14 +2064,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enable_with_rootless_podman_saves_and_pulls() {
+    async fn enable_refuses_podman_until_its_isolation_is_verified() {
         let root = tempfile::tempdir().unwrap();
         let folders = fake_runtime(root.path(), "podman", "*Rootless*) echo true ;;\n*NetworkBackend*) echo netavark ;;");
-        let on = browser_run(root.path(), &folders, PUBLISHED, &["enable"]).await.unwrap();
-        assert_eq!((on["enabled"].clone(), on["runtime"].clone(), on["isolates"].clone()), (json!(true), json!("podman"), json!(true)));
-        let saved = crate::browser_box::settings(&root.path().join("state"));
-        assert!(saved.enabled && saved.runtime == Some(crate::browser_box::runtime::Kind::Podman));
-        assert!(log_of(root.path()).contains(&format!("pull {PUBLISHED}")));
+        let refused = browser_run(root.path(), &folders, PUBLISHED, &["enable"]).await.err().unwrap();
+        assert_eq!(refused.message, "Podman's isolation is not verified yet; use Docker (rootless preferred).");
+        assert!(!crate::browser_box::enabled(&root.path().join("state")));
+        assert!(!log_of(root.path()).contains("pull"));
+        let status = browser_run(root.path(), &folders, PUBLISHED, &["status"]).await.unwrap();
+        assert_eq!(status["isolates"], "Podman's isolation is not verified yet; use Docker (rootless preferred).");
     }
 
     #[tokio::test]

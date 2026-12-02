@@ -95,7 +95,7 @@ pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
 // MARK: Lifecycle
 
 const OFF: &str = "The browser box is off on this server.";
-const NO_RUNTIME: &str = "The browser box needs Docker, OrbStack or Podman on this server.";
+const NO_RUNTIME: &str = "The browser box needs Docker or OrbStack on this server.";
 const BUILD_FIRST: &str = "Build the image first: docker build -t local/swarmhub-browser:dev HerdrWorkspace/browser-box";
 /// How often a long image pull says it is still going.
 pub(crate) const PULL_NOTE: Duration = Duration::from_secs(30);
@@ -869,7 +869,7 @@ mod lifecycle_tests {
         let f = fake(true, "").await;
         let boxes = Arc::new(Boxes::with_folders(vec![f.dir.path().join("nothing-here")]));
         let err = boxes.ensure(&f.data(), "ana").await.unwrap_err();
-        assert_eq!(err, "The browser box needs Docker, OrbStack or Podman on this server.");
+        assert_eq!(err, "The browser box needs Docker or OrbStack on this server.");
     }
 
     #[tokio::test]
