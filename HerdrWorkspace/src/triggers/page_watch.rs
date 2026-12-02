@@ -145,7 +145,8 @@ fn plain_segments(url: &reqwest::Url) -> Option<Vec<String>> {
             .decode_utf8()
             .ok()?
             .into_owned();
-        if decoded == "." || decoded == ".." || decoded.contains(['/', '\\']) {
+        // Still encoded after one decode (`%252e`): a server that decodes twice would differ.
+        if decoded == "." || decoded == ".." || decoded.contains(['/', '\\', '%', ';']) {
             return None;
         }
         segments.push(decoded);
@@ -821,6 +822,8 @@ mod tests {
             "https://api.tracker.example/v1/issues%2F..%2Fadmin",
             "https://api.tracker.example/v1/issues;x=1/admin",
             "https://api.tracker.example/v1/issues/a%5c..%5cadmin",
+            "https://api.tracker.example/v1/issues/%252e%252e/admin",
+            "https://api.tracker.example/v1/issues/%252F..%252Fadmin",
         ] {
             assert!(!url_allowed(&prefix, other), "{other}");
         }
