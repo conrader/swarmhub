@@ -256,6 +256,15 @@ pub(crate) fn create(
                 return Ok(Err(why));
             }
         }
+        "webhook" => {
+            let parsed: webhooks::WebhookConfig = match serde_json::from_value(config_val.clone()) {
+                Ok(c) => c,
+                Err(_) => return Ok(Err("Invalid webhook config (expected {} or {filters: [{field, equals}]}).".into())),
+            };
+            if let Err(why) = webhooks::validate_config(&parsed) {
+                return Ok(Err(why));
+            }
+        }
         "page_watch" => {
             let parsed: page_watch::PageWatchConfig = match serde_json::from_value(config_val.clone()) {
                 Ok(c) => c,
@@ -946,7 +955,7 @@ async fn webhook_ingress(
     let Some(secret) = trigger.webhook_secret_hash.as_deref() else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if !webhooks::verify_signature(secret, &headers, &bytes) {
+    if !webhooks::verify_signature(secret, &headers, &bytes, now()) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "Invalid webhook signature."})),
@@ -954,11 +963,38 @@ async fn webhook_ingress(
             .into_response();
     }
     let raw: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    let config: webhooks::WebhookConfig =
+        serde_json::from_value(trigger.config.clone()).unwrap_or_default();
+    let teams = webhooks::is_teams(&headers);
+    if !webhooks::filters_match(&config.filters, &raw) {
+        // Like a successful delivery to the sender, so it does not retry; nothing runs.
+        if teams {
+            return Json(json!({"type": "message", "text": "Not something this trigger watches."}))
+                .into_response();
+        }
+        return (
+            StatusCode::OK,
+            Json(json!({"ignored": true, "reason": "filter_mismatch"})),
+        )
+            .into_response();
+    }
     let redacted = webhooks::redacted_json(&raw);
     let (dedupe_key, severity, summary) = webhooks::parse_event(&headers, &redacted);
     let result = bots::write(&w.history, |ctx| {
         fire_event(ctx, trigger.id, &dedupe_key, severity, &summary, &redacted)
     });
+    if teams && let Ok(outcome) = &result {
+        // Teams shows the response in the channel, and expects a message activity.
+        let text = match outcome {
+            Some((_, true)) => format!("{} is on it.", trigger.owner_name),
+            Some((_, false)) => "Already being handled.".to_owned(),
+            None => "This trigger is paused.".to_owned(),
+        };
+        if matches!(outcome, Some((_, true))) {
+            bots::desk::kick();
+        }
+        return Json(json!({"type": "message", "text": text})).into_response();
+    }
     match result {
         Ok(Some((event_id, dispatched))) => {
             if dispatched {
