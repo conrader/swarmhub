@@ -35,6 +35,14 @@ enum HerdrProgramName {
         return word.prefix(1).uppercased() + word.dropFirst()
     }
 
+    /// The model for a sidebar badge: its short name from the id or label ("Neon"), else a name that only says the
+    /// maker and version ("GPT-5", "Gemini (High)") when it is short. nil when nothing short names it.
+    static func sidebarModel(id: String, label: String?) -> String? {
+        let label = [label, HerdrModelNames.label(id)].compactMap { $0 }.first { !$0.isEmpty && $0 != id }
+        if let short = shortModel(id) ?? label.flatMap(shortModel) { return short }
+        return [label, id].compactMap { $0 }.first { !$0.isEmpty && $0.count <= 14 }
+    }
+
     private static func baseName(_ name: String) -> String {
         let base = name.replacingOccurrences(of: #"(?:\s*\([^()]*\))+$"#, with: "", options: .regularExpression)
         return base.isEmpty ? name : base

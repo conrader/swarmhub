@@ -12,6 +12,8 @@ import uuid
 
 STATUS = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]+\.json")
 STATUS_LOG = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]+\.log")
+# The model id the runner recorded for the job ("gpt-6.2-astra"). Anything else stays on its host.
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,79}")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -391,6 +393,9 @@ def snapshot(scope):
                                         return {"text": text}
                                 continue
                             item = dict(job=job, owner=owners_here[0]["bot_id"], state=state, provider=provider)
+                            model = rec.get("model")
+                            if isinstance(model, str) and MODEL.fullmatch(model):
+                                item["model"] = model
                             if include_labels:
                                 slug = safe_slug(entry.name)
                                 if slug:

@@ -56,6 +56,14 @@ fn label(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// The probe's `MODEL` pattern: 1–80 bytes of `[A-Za-z0-9._:/@+-]`, starting alphanumeric.
+fn model(s: &str) -> bool {
+    (1..=80).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
+}
+
 fn uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
@@ -117,6 +125,9 @@ struct Job {
     provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     label: Option<String>,
+    /// The model id sb-codejob recorded for the job; absent from older runners and probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -175,6 +186,7 @@ impl Host {
                     && jobs.insert(&j.job)
                     && self.scope.owners.iter().any(|o| o.bot_id == j.owner)
                     && j.label.as_deref().is_none_or(label)
+                    && j.model.as_deref().is_none_or(model)
                     && match (&j.state, &j.provider) {
                         (State::Working, Some(p)) => {
                             if self.scope.auto {
@@ -494,5 +506,29 @@ mod tests {
             "label": "../escape"
         });
         assert!(h.decode(output(json!([bad_label]))).is_none());
+    }
+
+    #[test]
+    fn job_model_is_optional_validated_and_passed_through() {
+        let h = host();
+        let owner = h.scope.owners[0].bot_id.clone();
+        let mut row = json!({"job":"e".repeat(64),"owner":owner,"state":"working","provider":"codex"});
+        // An older probe sends no model.
+        let reading = h.decode(output(json!([row]))).expect("reading without model");
+        assert!(reading.jobs[0].model.is_none());
+        assert!(serde_json::to_value(&reading).unwrap()["jobs"][0].get("model").is_none());
+        row["model"] = "gpt-6.2-astra".into();
+        let reading = h.decode(output(json!([row]))).expect("reading with model");
+        assert_eq!(reading.jobs[0].model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(serde_json::to_value(&reading).unwrap()["jobs"][0]["model"], "gpt-6.2-astra");
+        for bad in ["", "gpt 6", "../x", "-gpt", "gpt\n", &"a".repeat(81)] {
+            row["model"] = bad.into();
+            assert!(h.decode(output(json!([row]))).is_none(), "{bad:?}");
+        }
+        row["model"] = "openai/gpt-6.2:astra@2026+x".into();
+        assert!(h.decode(output(json!([row]))).is_some());
+        // Unknown fields stay refused.
+        row["reviewer_model"] = "gpt-6.2-astra".into();
+        assert!(h.decode(output(json!([row]))).is_none());
     }
 }
