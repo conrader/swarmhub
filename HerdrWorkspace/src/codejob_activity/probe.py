@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 
 STATUS = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]+\.json")
@@ -244,11 +245,13 @@ def log_tail(directory, name):
 def tail_of(text):
     """The last TAIL_LINES non-empty lines, ANSI stripped, secret-looking lines dropped, then
     cut to the last TAIL_CHARS. Whole lines are dropped before the cut, so it cannot split one."""
-    lines = [ln.rstrip() for ln in ANSI.sub("", text).replace("\r", "\n").splitlines()]
+    # Normalise before checking, and emit only the normalised text: an escape sequence, a
+    # control, format (zero-width) or fullwidth character must not split a secret past the check.
+    text = unicodedata.normalize("NFKC", ANSI.sub("", text).replace("\r", "\n"))
+    text = "".join(c for c in text if c in "\n\t" or not unicodedata.category(c).startswith("C"))
+    lines = [ln.rstrip() for ln in text.splitlines()]
     lines = [ln for ln in lines if ln.strip()][-TAIL_LINES:]
-    kept = "\n".join(ln for ln in lines if not secret_line(ln))
-    kept = "".join(c for c in kept if c in "\n\t" or (ord(c) >= 32 and ord(c) != 127))
-    return kept[-TAIL_CHARS:]
+    return "\n".join(ln for ln in lines if not secret_line(ln))[-TAIL_CHARS:]
 
 
 def ended_at(value):

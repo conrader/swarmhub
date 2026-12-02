@@ -56,6 +56,12 @@ def test_redaction():
     assert "starting" in tail and "fine line" in tail and "\x1b" not in tail, tail
     for secret in ("sk-live", "ghp_", "hunter2", "Bearer", "QUJD", "0123456789abcdef", "BEGIN"):
         assert secret not in tail, (secret, tail)
+    # Escapes, control, zero-width and fullwidth characters cannot split a secret past the check.
+    for split in ("tok\x1b[0men=abc123", "tok\x00en=abc123", "tok\u200ben=abc123",
+                  "\uff54\uff4f\uff4b\uff45\uff4e=abc123", "pass\x7fword: abc123",
+                  "\x1b]0;x\x07token=abc123"):
+        assert "abc123" not in redact("before\n" + split + "\nafter"), split
+    assert redact("caf\u00e9 \uff41") == "caf\u00e9 a"
     many = "\n".join("line %d" % n for n in range(40))
     assert redact(many).splitlines() == ["line %d" % n for n in range(25, 40)]
     long = "\n".join(("word " * 200) + str(n) for n in range(15))
