@@ -29,6 +29,11 @@ impl Rig {
     fn data(&self) -> PathBuf {
         self.dir.path().join("data")
     }
+    /// How many times the bot's box was started.
+    fn runs(&self, bot: &str) -> usize {
+        let start = format!("run --name swarmhub-browser-{bot} ");
+        fs::read_to_string(self.dir.path().join("log")).unwrap_or_default().lines().filter(|l| l.starts_with(&start)).count()
+    }
     fn seen(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
@@ -63,6 +68,9 @@ impl Client {
     async fn recv(&mut self) -> Value {
         serde_json::from_str(&self.line().await.expect("a line")).unwrap()
     }
+    async fn send_raw(&mut self, line: &str) {
+        self.write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    }
     async fn send(&mut self, message: Value) {
         let mut bytes = serde_json::to_vec(&message).unwrap();
         bytes.push(b'\n');
@@ -74,7 +82,8 @@ impl Client {
         self.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})).await;
         let reply = self.recv().await;
         assert_eq!(reply["id"], 1);
-        assert_eq!(reply["result"]["serverInfo"]["name"], "fake");
+        assert_eq!(reply["result"]["protocolVersion"], "2025-03-26");
+        assert!(reply["result"]["serverInfo"]["name"].is_string());
         self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
     }
 }
@@ -95,7 +104,11 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
     loop {
         let mut line = String::new();
         tokio::select! {
-            _ = kill.changed() => return,
+            _ = kill.changed() => {
+                // A slow answer still waiting holds the write half: close it for the relay to see.
+                let _ = write.lock().await.shutdown().await;
+                return;
+            }
             read = read.read_line(&mut line) => if !matches!(read, Ok(n) if n > 0) { return },
         }
         let message: Value = serde_json::from_str(&line).unwrap();
@@ -107,6 +120,7 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
             "tools/call" if message["params"]["name"] == "big" => {
                 json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"x".repeat(LINE_LIMIT + 10)}]}})
             }
+            "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"fake_tool"}]}}),
             "tools/call" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]}}),
             _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
         };
@@ -273,24 +287,34 @@ async fn a_box_that_cannot_start_answers_the_call_with_why() {
     let mut c = r.open().await;
     assert_eq!(c.line().await.as_deref(), Some("{\"ok\":true}"));
     let why = "The browser box could not start: Cannot connect to the Docker daemon";
-    c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).await;
-    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":why}}));
+    // Opening the session needs no box.
+    c.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})).await;
+    let opened = c.recv().await;
+    assert_eq!(opened["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(opened["result"]["capabilities"], json!({"tools":{}}));
+    assert_eq!(opened["result"]["serverInfo"]["name"], "browser");
     c.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
-    c.send(call(2, "browser_navigate", "x")).await;
+    // With no tool list kept yet, the list needs the box.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":why}}));
+    c.send(call(3, "browser_navigate", "x")).await;
     assert_eq!(
         c.recv().await,
-        json!({"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":why}],"isError":true}})
+        json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":why}],"isError":true}})
     );
 }
 
 #[tokio::test]
 async fn lines_over_4_mib_close_the_session() {
     let r = rig("relay-big").await;
-    // From the box.
+    // From the box: that call is answered, only the box connection goes.
     let mut c = r.open().await;
     c.start().await;
     c.send(call(2, "big", "")).await;
-    assert_eq!(c.line().await, None);
+    assert_eq!(c.recv().await, tool_error(&json!(2), TOO_LARGE));
+    c.send(call(3, "browser_navigate", "still here")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "still here");
+    assert_eq!(r.seen().iter().filter(|m| *m == "initialize").count(), 2);
     // From the client.
     let mut c = r.open().await;
     c.start().await;
@@ -328,4 +352,106 @@ async fn the_client_swallows_ok_and_prints_only_relayed_lines() {
     .unwrap();
     assert_eq!(refused.0, Err("Helpers have no browser yet.".to_string()));
     assert!(refused.1.is_empty());
+}
+
+#[tokio::test]
+async fn a_call_in_flight_when_the_box_stops_is_answered() {
+    let r = rig("relay-inflight").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(3, "slow", "never")).await;
+    r.wait_seen("tools/call", 1).await;
+    r.kill.send_modify(|n| *n += 1);
+    assert_eq!(
+        c.recv().await,
+        json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"The browser box stopped during this call; try again."}],"isError":true}})
+    );
+}
+
+#[tokio::test]
+async fn opening_a_session_starts_no_box_until_the_first_call() {
+    let r = rig("relay-lazy").await;
+    let tools = json!({"tools":[{"name":"browser_navigate"}]});
+    r.boxes.openings.lock().unwrap().insert(r.boxes.image.clone(), Opening { initialize: None, tools: Some(tools.clone()) });
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":2,"result":tools}));
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"ping"})).await;
+    assert_eq!(c.recv().await["id"], 3);
+    assert_eq!(r.boxes.state(&r.data(), "relay-lazy"), "stopped");
+    assert_eq!(r.runs("relay-lazy"), 0);
+    c.send(call(4, "browser_navigate", "go")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "go");
+    assert_eq!(r.boxes.state(&r.data(), "relay-lazy"), "running");
+    assert_eq!(r.seen(), vec!["initialize", "notifications/initialized", "tools/call"]);
+}
+
+#[tokio::test]
+async fn the_first_tool_list_starts_the_box_and_is_kept_for_later_sessions() {
+    let r = rig("relay-keep").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    assert_eq!(c.recv().await["result"]["tools"][0]["name"], "fake_tool");
+    assert_eq!(r.runs("relay-keep"), 1);
+    let mut later = r.open().await;
+    later.start().await;
+    later.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    assert_eq!(later.recv().await["result"]["tools"][0]["name"], "fake_tool");
+    // The later session got the box's own opening and sent nothing to the box.
+    later.send(json!({"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})).await;
+    let opened = later.recv().await;
+    assert_eq!(opened["result"]["serverInfo"]["name"], "fake");
+    assert_eq!(opened["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/list").count(), 1);
+}
+
+#[tokio::test]
+async fn garbage_and_batches_are_refused_and_never_forwarded() {
+    let r = rig("relay-garbage").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "first")).await;
+    assert_eq!(c.recv().await["id"], 2);
+    c.send_raw("not json").await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}));
+    c.send_raw(&format!("[{}]", call(3, "browser_navigate", "batched"))).await;
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Batches are not supported"}}));
+    c.send_raw("5").await;
+    assert_eq!(c.recv().await["error"]["code"], -32600);
+    // A duplicate key is checked and forwarded as the one value the relay saw.
+    c.send_raw(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"x","arguments":{"text":"a","text":"b"}}}"#).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "b");
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 2);
+}
+
+#[tokio::test]
+async fn an_id_less_call_while_a_person_has_control_is_dropped() {
+    let r = rig("relay-noid").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "first")).await;
+    assert_eq!(c.recv().await["id"], 2);
+    crate::desktop::set_controlled_for_test("box:relay-noid", true);
+    c.send(json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"browser_click","arguments":{}}})).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    crate::desktop::set_controlled_for_test("box:relay-noid", false);
+    c.send(call(4, "browser_navigate", "after")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 4);
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 2);
+}
+
+#[test]
+fn the_version_comes_from_the_image_tag() {
+    assert_eq!(image_version("local/swarmhub-browser:dev"), "dev");
+    assert_eq!(image_version("ghcr.io/x/swarmhub-browser@sha256:abc"), "1");
+    assert_eq!(image_version("localhost:5000/browser"), "1");
+}
+
+#[test]
+fn the_id_is_found_at_the_start_of_a_long_line() {
+    assert_eq!(id_in_head(br#"{"jsonrpc":"2.0","id":17,"result":{"content":[{"te"#), Some(json!(17)));
+    assert_eq!(id_in_head(br#"{"jsonrpc":"2.0","result":{"conte"#), None);
 }
