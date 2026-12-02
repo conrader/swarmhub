@@ -62,35 +62,76 @@ struct BotUsageOverview: View {
     }
 }
 
+@MainActor
+final class RuntimeSignInState: ObservableObject {
+    @Published var sheet: HerdrClient.SignInStart?
+    @Published private(set) var errorMessage: String?
+
+    func begin(start: () async throws -> HerdrClient.SignInStart, announce: (String) -> Void) async {
+        errorMessage = nil
+        do {
+            let result = try await start()
+            guard !Task.isCancelled else { return }
+            sheet = result
+        } catch {
+            guard !Task.isCancelled else { return }
+            let message = "Sign-in failed. " + error.localizedDescription
+            errorMessage = message
+            announce(message)
+        }
+    }
+}
+
 private struct RuntimeAccountRow: View {
     @EnvironmentObject private var store: AppStore
     let server: HerdrServer
     let template: String?
     @State private var account: HerdrClient.RuntimeAccount?
     @State private var unavailable = false
-    @State private var signIn: HerdrClient.SignInStart?
-    @State private var signInError: String?
+    @StateObject private var signIn = RuntimeSignInState()
+    @State private var startRequested = false
+    @State private var legacyStatus = false
     @State private var checks = 0
 
     var body: some View {
-        HStack(spacing: 6) {
-            if let account {
-                if let billing = account.billing { Text(billing); Spacer(minLength: 2) }
-                switch account.state {
-                case .signedIn: Text("CLI signed in")
-                case .signedOut: Text("CLI signed out").foregroundStyle(AppColor.caution)
-                case .unreported: Text("CLI account unreported")
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if let account {
+                    if let billing = account.billing { Text(billing); Spacer(minLength: 2) }
+                    switch account.state {
+                    case .signedIn: Text("CLI signed in")
+                    case .signedOut: Text("CLI signed out").foregroundStyle(AppColor.caution)
+                    case .unreported: Text("CLI account unreported")
+                    }
+                } else if unavailable { Text("CLI status unavailable") }
+                if account?.state != .signedIn && (account != nil || unavailable || legacyStatus) {
+                    Spacer(minLength: 2)
+                    Button("Sign in…") { startRequested = true }.buttonStyle(.link)
+                        .disabled(startRequested)
                 }
-            } else if unavailable { Text("CLI status unavailable") }
-            if account?.state != .signedIn && (account != nil || unavailable) {
-                Spacer(minLength: 2)
-                Button("Sign in…") { startSignIn() }.buttonStyle(.link)
+            }
+            .foregroundStyle(.secondary)
+            if let message = signIn.errorMessage {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(verbatim: message))
+                    .accessibilityIdentifier("overview.signInError")
             }
         }
-        .font(.caption).foregroundStyle(.secondary)
-        .contextMenu { Button("Sign in again…") { startSignIn() } }
-        .help(signInError ?? "")
-        .sheet(item: $signIn) { start in
+        .font(.caption)
+        .contextMenu { Button("Sign in again…") { startRequested = true }.disabled(startRequested) }
+        .task(id: startRequested) {
+            guard startRequested else { return }
+            await signIn.begin {
+                try await store.herdrClient(for: server).startSignIn(template: template)
+            } announce: { message in
+                AccessibilityNotification.Announcement(message).post()
+            }
+            startRequested = false
+        }
+        .sheet(item: $signIn.sheet) { start in
             AISignInSheet(server: server, start: start) { checks += 1 }
         }
         .task(id: checks) {
@@ -101,7 +142,10 @@ private struct RuntimeAccountRow: View {
                     account = next
                     unavailable = false
                 } catch HerdrClient.Failure.http(404, _) {
-                    // Workspaces predating account status still supply session usage.
+                    guard !Task.isCancelled else { return }
+                    account = nil
+                    unavailable = false
+                    legacyStatus = true
                     return
                 } catch {
                     guard !Task.isCancelled else { return }
@@ -109,17 +153,6 @@ private struct RuntimeAccountRow: View {
                     unavailable = true
                 }
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
-            }
-        }
-    }
-
-    private func startSignIn() {
-        Task {
-            do {
-                signIn = try await store.herdrClient(for: server).startSignIn(template: template)
-                signInError = nil
-            } catch {
-                signInError = error.localizedDescription
             }
         }
     }

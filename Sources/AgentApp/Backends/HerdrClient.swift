@@ -404,10 +404,17 @@ struct HerdrClient: Sendable {
 
     /// Starts the program of `template` (nil: the one new bots use) signing in again on the server.
     func startSignIn(template: String?) async throws -> SignInStart {
-        guard let template else { return try await post("/api/runtime-account/sign-in", [:], timeout: 40) }
-        guard template != ".", template != "..", template.range(of: #"\A[a-z0-9._-]{1,32}\z"#, options: .regularExpression) != nil
-        else { throw Failure.invalidURL }
-        return try await post("/api/runtime-account/\(template)/sign-in", [:], timeout: 40)
+        var path = "/api/runtime-account"
+        if let template {
+            guard template != ".", template != "..", template.range(of: #"\A[a-z0-9._-]{1,32}\z"#, options: .regularExpression) != nil
+            else { throw Failure.invalidURL }
+            path += "/" + template
+        }
+        do {
+            return try await post(path + "/sign-in", [:], timeout: 40)
+        } catch Failure.http(404, let reason) where reason == "The Herdr workspace answered HTTP 404." {
+            throw Failure.http(404, "Update the SwarmHub service to sign in here, or sign in directly on the server.")
+        }
     }
 
     func signInStatus(_ agent: AgentRef) async throws -> SignInStatus {

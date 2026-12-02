@@ -22,11 +22,31 @@ import Testing
     #expect(AIQuota.name(of: .init(usedPercent: 0, windowMins: 43_200)) == "30-day")
 }
 
-@Test func aiQuotaKeepsTheNewestReadingPerProviderAcrossServers() {
-    let old = AIQuota(provider: "Codex", secondary: .init(usedPercent: 10, windowMins: 10080), updatedMs: 1)
-    let new = AIQuota(provider: "Codex", secondary: .init(usedPercent: 30, windowMins: 10080), updatedMs: 2)
-    let claude = AIQuota(provider: "Claude", secondary: .init(usedPercent: 5, windowMins: 10080), updatedMs: 1)
-    let merged = AIQuota.merged([[new], [old, claude]])
-    #expect(merged.map(\.provider) == ["Claude", "Codex"] && merged.last?.weekly?.usedPercent == 30)
+@Test func aiQuotaKeepsAlternatingAccountsAndWorkspacesSeparate() throws {
+    let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
+    let other = HerdrServer(id: "two", name: "Laptop", kind: .local, address: "")
+    let feed = Data("""
+    [{"provider":"Codex","account_id":"A","plan":"pro","primary":{"used_percent":10,"resets_at":111},"updated_ms":1},
+     {"provider":"Codex","account_id":"B","plan":"plus","secondary":{"used_percent":81,"resets_at":222},"updated_ms":2},
+     {"provider":"Codex","account_id":"A","plan":"pro","primary":{"used_percent":13,"resets_at":111},"updated_ms":3},
+     {"provider":"Codex","account_id":"B","secondary":{"used_percent":82},"updated_ms":4}]
+    """.utf8)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let readings = try decoder.decode([AIQuota].self, from: feed)
+    let rows = AIQuota.rows(readings, server: server, core: "core")
+    #expect(rows.map(\.id.account) == ["A", "B"])
+    let a = rows[0], b = rows[1]
+    #expect(a.quota.planLabel == "Pro" && a.quota.primary == .init(usedPercent: 13, resetsAt: 111))
+    #expect(a.quota.secondary == nil && a.sourceLabel == "Studio · A")
+    #expect(b.quota.plan == nil && b.quota.primary == nil && b.sourceLabel == "Studio · B")
+    #expect(b.quota.weekly == .init(usedPercent: 82))
+    let previous = AIQuota.rows(Array(readings.prefix(2)), server: server, core: "core")
+    #expect(previous.map(\.id) == rows.map(\.id))
+    #expect(previous[1].quota.planLabel == "Plus" && previous[1].quota.weekly?.resetsAt == 222)
+    #expect(AIQuota.rows(readings, server: other, core: "core")[0].id != a.id)
+    #expect(AIQuota.rows(readings, server: server, core: "replacement")[0].id != a.id)
+    let legacy = AIQuota(provider: "Codex", updatedMs: 1)
+    #expect(AIQuota.rows([legacy], server: server, core: nil)[0].id != AIQuota.rows([legacy], server: other, core: nil)[0].id)
     #expect(AIQuota.level(79) == .normal && AIQuota.level(80) == .high && AIQuota.level(95) == .critical)
 }

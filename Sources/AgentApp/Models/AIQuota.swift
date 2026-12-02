@@ -13,6 +13,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
     }
 
     let provider: String
+    var accountId: String? = nil
     var plan: String? = nil
     /// The shorter rolling window and the longer one, as the program names them.
     var primary: Window? = nil
@@ -54,14 +55,34 @@ struct AIQuota: Decodable, Sendable, Equatable {
         return "\(mins)-minute"
     }
 
-    /// One reading per provider across every server: the newest, since all of a provider's agents on one account
-    /// report the same limit.
-    static func merged(_ readings: [[AIQuota]]) -> [AIQuota] {
-        var newest: [String: AIQuota] = [:]
-        for reading in readings.joined() where newest[reading.provider].map({ $0.updatedMs < reading.updatedMs }) ?? true {
-            newest[reading.provider] = reading
+    struct Row: Identifiable, Equatable, Sendable {
+        struct ID: Hashable, Sendable {
+            let server: String
+            let core: String?
+            let provider: String
+            let account: String?
         }
-        return newest.values.sorted { $0.provider.localizedStandardCompare($1.provider) == .orderedAscending }
+        let id: ID
+        let workspaceName: String
+        let quota: AIQuota
+
+        var sourceLabel: String {
+            [workspaceName, id.account].compactMap { $0 }.joined(separator: " · ")
+        }
+    }
+
+    /// The bridge has already merged sparse updates. Take each row intact, including readings
+    /// from older servers that identify only the provider.
+    static func rows(_ readings: [AIQuota], server: HerdrServer, core: String?) -> [Row] {
+        var newest: [Row.ID: Row] = [:]
+        for quota in readings {
+            let id = Row.ID(server: server.id, core: core, provider: quota.provider, account: quota.accountId)
+            if let prior = newest[id], prior.quota.updatedMs >= quota.updatedMs { continue }
+            newest[id] = Row(id: id, workspaceName: server.name, quota: quota)
+        }
+        return newest.values.sorted {
+            ($0.id.provider, $0.id.account ?? "") < ($1.id.provider, $1.id.account ?? "")
+        }
     }
 
     enum Level: Equatable { case normal, high, critical }
