@@ -27,8 +27,10 @@ with Quick Look. It sends the file only when all of these hold:
   never opened, then again on the opened descriptor, which must be the same inode), with one hard link
   (`bounded_regular_artifact`, as for collected results), no larger than `MAX_FILE` (8 MB).
 
-Otherwise it answers JSON `{"error": "<reason>"}`: 404 when the file is gone, 413 when too large, 422 for outside
-the bot's folder / symbolic link / not a plain file / no bot folders on this server. Never 403, which the app
+Otherwise it answers JSON `{"error": "<reason>"}`: 404 only when the file is gone (ENOENT/ENOTDIR), 413 when too
+large, 422 for outside the bot's folder / symbolic link / not a plain file / not readable by the server's account
+(EACCES/EPERM) / no bot folders on this server, and 500 "could not read this file" for anything else (EMFILE, I/O
+errors, a failed task). Never 403, which the app
 reads as a refused connection address.
 
 **Mac app.** Clicking a link to a path on a remote Herdr bot's machine that the reply did not publish fetches it
@@ -51,4 +53,6 @@ files nobody opens.
   file outside the folder.
 - Helper agents' replies and demo bots keep the alert (no bot folder to ask for); image and video links keep their
   existing inline previews.
-- Fetch before showing: a refusal is the alert with the reason rather than an empty sheet with an error.
+- Fetch before showing: a refusal is the alert with the reason rather than an empty sheet with an error. While the
+  fetch runs, a small progress line under the reply says "Opening <name> from the bot’s server…"; clicking another
+  linked file replaces it.

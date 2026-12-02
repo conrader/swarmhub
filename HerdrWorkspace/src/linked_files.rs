@@ -20,6 +20,7 @@ use axum::{
 use rustix::{
     fd::OwnedFd,
     fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat},
+    io::Errno,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -50,6 +51,10 @@ pub(crate) enum Refusal {
     Missing,
     NotPlain,
     TooLarge,
+    /// The server's account may not read it (EACCES, EPERM).
+    Unreadable,
+    /// Anything else that went wrong while reading (too many open files, an I/O error, a failed task).
+    Failed,
 }
 
 impl Refusal {
@@ -71,6 +76,10 @@ impl Refusal {
             Self::TooLarge => {
                 "This file is larger than 8 MB, so SwarmHub will not send it. Ask the bot to publish a smaller copy."
             }
+            Self::Unreadable => {
+                "SwarmHub on the bot’s server is not allowed to read this file. Ask the bot to publish it."
+            }
+            Self::Failed => "The bot’s server could not read this file. Try again in a moment.",
         }
     }
 
@@ -79,8 +88,25 @@ impl Refusal {
         match self {
             Self::Missing => StatusCode::NOT_FOUND,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Failed => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         }
+    }
+
+    /// Only a missing entry is "gone": a path through a file (ENOTDIR) is gone too, but a permission error or a
+    /// lack of resources is not.
+    fn from_errno(error: Errno) -> Self {
+        match error {
+            Errno::NOENT | Errno::NOTDIR => Self::Missing,
+            Errno::ACCESS | Errno::PERM => Self::Unreadable,
+            _ => Self::Failed,
+        }
+    }
+
+    fn from_io(error: &std::io::Error) -> Self {
+        error
+            .raw_os_error()
+            .map_or(Self::Failed, |code| Self::from_errno(Errno::from_raw_os_error(code)))
     }
 }
 
@@ -108,7 +134,7 @@ async fn linked_file(Path(bot): Path<String>, Query(query): Query<LinkedQuery>) 
     match read {
         Ok(Ok((name, data))) => crate::file_download_response(&name, data),
         Ok(Err(refusal)) => refusal.into_response(),
-        Err(_) => Refusal::Missing.into_response(),
+        Err(_) => Refusal::Failed.into_response(),
     }
 }
 
@@ -165,20 +191,23 @@ pub(crate) fn read(roots: &Roots, bot: &str, path: &str) -> Result<(String, Vec<
         })
         .collect::<Result<Vec<_>, _>>()?;
     let (name, folders) = names.split_last().ok_or(Refusal::Outside)?;
-    let root = open(&roots.canonical, DIRECTORY, Mode::empty()).map_err(|_| Refusal::NoFolder)?;
+    let root = open(&roots.canonical, DIRECTORY, Mode::empty()).map_err(|error| match error {
+        Errno::NOENT | Errno::NOTDIR => Refusal::NoFolder,
+        error => Refusal::from_errno(error),
+    })?;
     let mut dir = step(&root, OsStr::new(&folder))?;
     for each in folders {
         dir = step(&dir, each)?;
     }
-    let before = statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| Refusal::Missing)?;
+    let before = statat(&dir, *name, AtFlags::SYMLINK_NOFOLLOW).map_err(Refusal::from_errno)?;
     match FileType::from_raw_mode(before.st_mode) {
         FileType::RegularFile => {}
         FileType::Symlink => return Err(Refusal::Symlink),
         _ => return Err(Refusal::NotPlain),
     }
-    let opened = openat(&dir, *name, FILE, Mode::empty()).map_err(|_| why(&dir, name))?;
+    let opened = openat(&dir, *name, FILE, Mode::empty()).map_err(|error| why(&dir, name, error))?;
     let mut file = File::from(opened);
-    let meta = file.metadata().map_err(|_| Refusal::Missing)?;
+    let meta = file.metadata().map_err(|error| Refusal::from_io(&error))?;
     if meta.dev() != before.st_dev as u64 || meta.ino() != before.st_ino as u64 {
         return Err(Refusal::Missing);
     }
@@ -192,7 +221,7 @@ pub(crate) fn read(roots: &Roots, bot: &str, path: &str) -> Result<(String, Vec<
     (&mut file)
         .take(MAX_FILE as u64 + 1)
         .read_to_end(&mut data)
-        .map_err(|_| Refusal::Missing)?;
+        .map_err(|error| Refusal::from_io(&error))?;
     if data.len() > MAX_FILE {
         return Err(Refusal::TooLarge);
     }
@@ -201,14 +230,15 @@ pub(crate) fn read(roots: &Roots, bot: &str, path: &str) -> Result<(String, Vec<
 
 /// Opens the folder `name` inside `dir`, refusing a symbolic link.
 fn step(dir: &OwnedFd, name: &OsStr) -> Result<OwnedFd, Refusal> {
-    openat(dir, name, DIRECTORY, Mode::empty()).map_err(|_| why(dir, name))
+    openat(dir, name, DIRECTORY, Mode::empty()).map_err(|error| why(dir, name, error))
 }
 
-/// Systems differ in the error a refused link gives (ELOOP, ENOTDIR, EMLINK), so look at the entry itself.
-fn why(dir: &OwnedFd, name: &OsStr) -> Refusal {
+/// Systems differ in the error a refused link gives (ELOOP, ENOTDIR, EMLINK), so look at the entry itself;
+/// anything that is not a link keeps the reason the open gave.
+fn why(dir: &OwnedFd, name: &OsStr, error: Errno) -> Refusal {
     match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => Refusal::Symlink,
-        _ => Refusal::Missing,
+        _ => Refusal::from_errno(error),
     }
 }
 
@@ -377,9 +407,51 @@ mod tests {
             Refusal::Missing,
             Refusal::NotPlain,
             Refusal::TooLarge,
+            Refusal::Unreadable,
+            Refusal::Failed,
         ] {
             let status = refusal.into_response().status();
-            assert!(status.is_client_error() && status.as_u16() != 403 && status.as_u16() != 401);
+            assert!(status.is_client_error() || status.is_server_error());
+            assert!(status.as_u16() != 403 && status.as_u16() != 401);
         }
+    }
+
+    #[test]
+    fn only_a_missing_entry_reads_as_gone() {
+        use rustix::io::Errno;
+        assert_eq!(Refusal::from_errno(Errno::NOENT), Refusal::Missing);
+        assert_eq!(Refusal::from_errno(Errno::NOTDIR), Refusal::Missing);
+        assert_eq!(Refusal::from_errno(Errno::ACCESS), Refusal::Unreadable);
+        assert_eq!(Refusal::from_errno(Errno::PERM), Refusal::Unreadable);
+        assert_eq!(Refusal::from_errno(Errno::MFILE), Refusal::Failed);
+        assert_eq!(Refusal::from_errno(Errno::IO), Refusal::Failed);
+        assert_eq!(
+            Refusal::from_io(&std::io::Error::other("no code")),
+            Refusal::Failed
+        );
+        assert_eq!(
+            Refusal::Failed.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn a_file_or_folder_the_server_may_not_read_is_not_called_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads regardless of mode bits
+        }
+        let f = Fixture::new();
+        let folder = f.root.join(FOLDER);
+        fs::write(folder.join("locked.md"), "x").unwrap();
+        fs::set_permissions(folder.join("locked.md"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::create_dir(folder.join("closed")).unwrap();
+        fs::write(folder.join("closed/inner.md"), "x").unwrap();
+        fs::set_permissions(folder.join("closed"), fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = read(&f.roots(), BOT, &f.path("locked.md"));
+        let closed = read(&f.roots(), BOT, &f.path("closed/inner.md"));
+        fs::set_permissions(folder.join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(locked, Err(Refusal::Unreadable));
+        assert_eq!(closed, Err(Refusal::Unreadable));
     }
 }

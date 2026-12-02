@@ -14,6 +14,7 @@ private let published = HerdrReplyResults(serverID: "vps", items: [
     let file = LinkedBotFile(serverID: "vps", botID: bot, path: "/root/swarmhub-agents/264aa7d8-3c46-48c1-974a-d13023343a35/research/studies/study.md")
     #expect(action == .linked(file))
     #expect(file.name == "study.md")
+    #expect(file.openingLabel == "Opening study.md from the bot’s server…")
     // A bare absolute path is a link to the same machine.
     #expect(ReplyLinkAction.resolve(URL(string: "/srv/notes.md")!, published: nil, media: [], localMedia: false, linkedFiles: source)
         == .linked(.init(serverID: "vps", botID: bot, path: "/srv/notes.md")))

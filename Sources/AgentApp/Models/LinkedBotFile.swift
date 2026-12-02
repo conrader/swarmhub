@@ -21,6 +21,8 @@ struct LinkedBotFile: Identifiable, Hashable, Sendable {
 
     var id: String { "\(serverID)|\(botID.uuidString)|\(path)" }
     var name: String { (path as NSString).lastPathComponent }
+    /// Shown under the reply while the server sends the file.
+    var openingLabel: String { "Opening \(name) from the bot’s server…" }
 
     /// The bridge route for this file. The path travels as a query value, with everything but unreserved
     /// characters and `/` percent-encoded (`&`, `=`, `+`, `#` and `%` included).

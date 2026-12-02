@@ -81,7 +81,9 @@ struct ProseBlock: View {
     @State private var serverOnlyFile: (name: String, reason: String?)?
     /// A linked file the bot's server sent, shown in the publication sheet.
     @State private var linkedFile: LinkedFilePreview?
+    /// The linked file being fetched, shown under the reply until it opens or fails; a click on another link replaces it.
     @State private var openingLinked: LinkedBotFile?
+    @State private var openingTask: Task<Void, Never>?
     private func publishedFile(_ link: ReplyMediaLink) -> HerdrPublishedResult? { published?.publication(forLink: link.url) }
     private var blocks: [TranscriptText.Prose] {
         if let rendered { return rendered }
@@ -120,6 +122,13 @@ struct ProseBlock: View {
                         ReplyMediaPreview(link: link, messageID: replyID, isLocal: localMedia, inGallery: gallery) { selectedMedia = link }
                     }
                 }
+            }
+            if let openingLinked {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(openingLinked.openingLabel).font(.caption).foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
             }
             let urls = ChatCardParser.bareURLs(in: text)
             if !urls.isEmpty { LinkPillRow(urls: urls) }
@@ -164,16 +173,20 @@ private struct LinkedFilePreview: Identifiable {
 extension ProseBlock {
     /// Fetches first, so a refusal shows as the alert with the server's reason instead of an empty sheet.
     fileprivate func openLinked(_ file: LinkedBotFile) {
-        guard openingLinked == nil else { return }
+        // The same file again: it is already on its way, and the line under the reply says so.
+        guard openingLinked != file else { return }
+        openingTask?.cancel()
         openingLinked = file
-        Task { @MainActor in
-            defer { openingLinked = nil }
+        openingTask = Task { @MainActor in
             do {
                 let data = try await store.linkedBotFile(file)
+                try Task.checkCancellation()
                 linkedFile = LinkedFilePreview(file: file, local: try PublishedLocalFile(data: data, title: file.name))
             } catch {
+                if Task.isCancelled { return }
                 serverOnlyFile = (file.name, error.localizedDescription)
             }
+            if openingLinked == file { openingLinked = nil; openingTask = nil }
         }
     }
 }
