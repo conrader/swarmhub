@@ -239,6 +239,8 @@ def direct_reads(host):
             p = subprocess.run(["/usr/bin/python3", "-I", "-B", "-c", PROBE, json.dumps(host["scope"])],
                                check=True, capture_output=True, timeout=5)
             reading = json.loads(p.stdout)
+            for job in reading["jobs"]:
+                job.pop("finish", None)  # Like the bridge: wake details never reach the app.
         else:
             reading = dict(jobs=[], complete=False)
         return dict(core="fixture", templates=[], agents=[], codejob_activity=[dict(host=host["id"], **reading)])
@@ -355,7 +357,9 @@ def main():
                     assert not failed["complete"] and failed["jobs"] == []
                 assert snapshot()["jobs"] == [working]
             ended = snapshot()
-            assert ended["complete"] and ended["jobs"] == []
+            # A real runner's job just ended: it is reported as ended (never with its workdir or log).
+            assert ended["complete"] and all(j["state"] == "ended" for j in ended["jobs"]), ended
+            assert len(ended["jobs"]) == int(bool(args.runner)), ended
             # A supervisor may exit before filling in ended. Restore its last live
             # record after the fixture exits, then simulate reuse and a previous boot.
             reused = start_token(os.getpid()) - 1 if sys.platform.startswith("linux") else "Thu Jan  1 00:00:01 1970"

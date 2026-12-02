@@ -1,4 +1,5 @@
 """Fixed read-only machine.exec probe. Its only argument is operator-supplied scope."""
+import datetime
 import hashlib
 import json
 import os
@@ -8,13 +9,30 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 import uuid
 
 STATUS = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]+\.json")
+LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 STATUS_LOG = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9._-]+\.log")
 # The model id the runner recorded for the job ("gpt-6.2-astra"). Anything else stays on its host.
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,79}")
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# Jobs that ended this recently are reported once more, so the bridge can wake their bot.
+ENDED_WINDOW = 15 * 60
+MAX_ENDED = 16
+TAIL_LINES, TAIL_CHARS, TAIL_BUDGET = 15, 1500, 16 * 1024
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b.")
+# sb-codejob's secretscan is not loaded: this fixed probe never executes host code. Instead
+# drop any line that might hold a secret: key/token assignments, long encoded runs, PEM blocks.
+SECRET_LINE = re.compile(r"(?i)(api[_-]?key|token|secret|password|bearer)\s*[:=]|bearer\s|-----BEGIN|[0-9A-Fa-f]{32,}")
+# A long base64-like run is a secret unless it is a plain path (slashes, no digits).
+ENCODED = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
+
+
+def secret_line(line):
+    return bool(SECRET_LINE.search(line)) or any(
+        "/" not in run or re.search(r"[0-9]", run) for run in ENCODED.findall(line))
 
 
 def private_directory(path, allow_group_write=False):
@@ -223,6 +241,45 @@ def log_tail(directory, name):
         return source.read(8192).decode("utf-8", errors="replace")
 
 
+def tail_of(text):
+    """The last TAIL_LINES non-empty lines, ANSI stripped, secret-looking lines dropped, then
+    cut to the last TAIL_CHARS. Whole lines are dropped before the cut, so it cannot split one."""
+    lines = [ln.rstrip() for ln in ANSI.sub("", text).replace("\r", "\n").splitlines()]
+    lines = [ln for ln in lines if ln.strip()][-TAIL_LINES:]
+    kept = "\n".join(ln for ln in lines if not secret_line(ln))
+    kept = "".join(c for c in kept if c in "\n\t" or (ord(c) >= 32 and ord(c) != 127))
+    return kept[-TAIL_CHARS:]
+
+
+def ended_at(value):
+    if not isinstance(value, str) or len(value) > 64:
+        raise ValueError()
+    at = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if at.tzinfo is None:
+        raise ValueError()
+    return at.timestamp()
+
+
+def finished(directory, entry_name, rec, folder):
+    """The bridge's wake details for an ended job. Bounded: paths of at most 1024 characters."""
+    payload = rec.get("payload")
+    summary = payload.get("summary_tail") if isinstance(payload, dict) else None
+    if isinstance(summary, str) and payload.get("tail_redacted") is True:
+        tail = tail_of(summary[-65536:])
+    else:
+        try:
+            tail = tail_of(log_tail(directory, entry_name[:-5] + ".log"))
+        except (OSError, ValueError):
+            tail = None
+    detail = dict(ended=rec["ended"], slug=safe_slug(entry_name) or "job", woke=rec.get("wake") is not None,
+                  log=str(folder / (entry_name[:-5] + ".log")), workdir=rec["workdir"], tail=tail or None)
+    for key in ("review", "wake_reason"):
+        value = rec.get(key)
+        if isinstance(value, str) and LABEL.fullmatch(value):
+            detail[key] = value
+    return detail
+
+
 def norm_key(name):
     return re.sub(r"[^a-z0-9]+", "", name.lower())
 
@@ -345,6 +402,35 @@ def snapshot(scope):
             bindings.setdefault(owner["agent"], []).append(owner)
         for agent, owners in bindings.items():
             targets[root_path / agent] = (agent, owners)
+    ended_rows, now = [], time.time()
+
+    def report_ended(name, rec, folder, owners, directory):
+        # A finished record that does not fit is skipped, never a reason to call the host incomplete.
+        try:
+            age = now - ended_at(rec["ended"])
+            if not -300 <= age <= ENDED_WINDOW:
+                return
+            workdir = rec["workdir"]
+            if (rec["host"] != runner_host or rec["agent"] != agent_of[folder] or
+                    rec["log"] != str(folder / (name[:-5] + ".log")) or not isinstance(workdir, str) or
+                    len(workdir) > 1024 or len(str(folder)) > 1000 or not Path(workdir).is_absolute()):
+                return
+            here = [o for o in owners if Path(o["workdir"]) in (Path(workdir), *Path(workdir).parents)]
+            if len(here) != 1:
+                return
+            exit_code, minutes = rec.get("exit_code"), rec.get("minutes")
+            item = dict(job=hashlib.sha256(os.fsencode(folder / name)).hexdigest(), owner=here[0]["bot_id"],
+                        state="ended", provider=None,
+                        exit_code=exit_code if type(exit_code) is int and -1024 <= exit_code <= 1024 else None,
+                        minutes=float(minutes) if type(minutes) in (int, float) and 0 <= minutes <= 1e6 else None)
+            if include_labels and safe_slug(name):
+                item["label"] = safe_slug(name)
+            item["finish"] = finished(directory, name, rec, folder)
+            ended_rows.append((age, item))
+        except (OSError, KeyError, ValueError, TypeError, OverflowError):
+            return
+
+    agent_of = {folder: agent for folder, (agent, _) in targets.items()}
     for folder, (agent, owners) in targets.items():
         try:
             directory = private_directory(folder, allow_group_write=auto)
@@ -364,6 +450,8 @@ def snapshot(scope):
                             if rec.get("tool") != "sb-codejob":
                                 continue
                             if rec["ended"] is not None or rec["exit_code"] is not None:
+                                if "preview" not in scope:
+                                    report_ended(entry.name, rec, folder, owners, directory)
                                 continue
                             if (rec["host"] != runner_host or rec["agent"] != agent or
                                     rec["log"] != str(folder / (entry.name[:-5] + ".log"))):
@@ -412,6 +500,18 @@ def snapshot(scope):
         return {"text": None}
     if len(rows) > 256:
         raise ValueError()
+    # The newest ended jobs fit beside the running ones; tails share one bounded budget.
+    budget = TAIL_BUDGET
+    for _, item in sorted(ended_rows, key=lambda pair: pair[0])[:max(0, min(MAX_ENDED, 256 - len(rows)))]:
+        if any(item["job"] == row["job"] for row in rows):
+            continue
+        tail = item["finish"]["tail"]
+        cost = len(json.dumps(tail))
+        if cost > budget:
+            item["finish"]["tail"] = None
+        else:
+            budget -= cost
+        rows.append(item)
     return dict(complete=complete, jobs=sorted(rows, key=lambda row: row["job"]))
 
 
