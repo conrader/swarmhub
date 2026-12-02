@@ -525,3 +525,23 @@ async fn the_replayed_initialize_asks_for_the_version_the_client_was_told() {
     let asked = r.asked.lock().unwrap().clone();
     assert_eq!(asked, vec!["2025-03-26".to_string()]);
 }
+
+#[tokio::test]
+async fn an_initialize_whose_params_are_not_an_object_is_replayed_without_a_panic() {
+    let r = rig("relay-params").await;
+    for (n, params) in [json!([1, 2]), json!(5), Value::Null].into_iter().enumerate() {
+        let mut c = r.open().await;
+        assert_eq!(c.line().await.as_deref(), Some("{\"ok\":true}"));
+        let mut initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize"});
+        if !params.is_null() {
+            initialize["params"] = params.clone();
+        }
+        c.send(initialize).await;
+        assert_eq!(c.recv().await["result"]["protocolVersion"], "2025-03-26", "{params}");
+        // Each session opens its own box connection, which replays the initialize.
+        c.send(call(2, "browser_navigate", "x")).await;
+        assert_eq!(c.recv().await["result"]["content"][0]["text"], "x", "{params}");
+        assert_eq!(r.asked.lock().unwrap().len(), n + 1);
+        assert_eq!(r.asked.lock().unwrap()[n], "2025-03-26");
+    }
+}

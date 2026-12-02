@@ -575,7 +575,13 @@ impl Relay {
         initialize["id"] = id.clone();
         // The box is asked for the version the client was told.
         let version = chosen_version(&initialize).to_string();
-        initialize["params"]["protocolVersion"] = json!(version);
+        // Params that are not an object (an array, a number, none) carry no version: an object replaces them.
+        match initialize.get_mut("params") {
+            Some(Value::Object(params)) => {
+                params.insert("protocolVersion".into(), json!(version));
+            }
+            _ => initialize["params"] = json!({ "protocolVersion": version }),
+        }
         let up = self.upstream.as_mut().ok_or_else(lost)?;
         send(&mut up.write, &initialize).await.map_err(|_| lost())?;
         let answered = timeout(REPLAY_WAIT, async {
