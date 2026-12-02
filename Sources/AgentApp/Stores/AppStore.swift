@@ -456,7 +456,8 @@ import UserNotifications
             }
             guard let revised, validateHerdrDraft(revised.request(for: UUID(), guidance: stepGuidance), attachments: attachments, bot: bot) else { return false }
         } else { revised = nil }
-        if let turn = turn(in: conversation) {
+        let activeTurn = turn(in: conversation)
+        if let turn = activeTurn, !user.isDraftSend {
             return steer(user, bot: bot, turn: turn)
         }
         if herdrWaits(bot).waits {
@@ -504,8 +505,10 @@ import UserNotifications
         }
         conversation.messages.append(user)
         let accepted: Bool
-        if let reason = full ?? (hasWaitingTurn(in: conversation) ? TurnWaitCopy.behind : nil) {
-            accepted = waitForTurn(user, in: conversation, reason: reason, predecessor: predecessorForSend(user, in: conversation))
+        let draftWait = activeTurn == nil ? nil : TurnWaitCopy.afterAnswer
+        if let reason = full ?? draftWait ?? (hasWaitingTurn(in: conversation) ? TurnWaitCopy.behind : nil) {
+            accepted = waitForTurn(user, in: conversation, reason: reason, predecessor: predecessorForSend(user, in: conversation),
+                                   initialDraftSend: user.isDraftSend)
         } else {
             accepted = startChatTurn(bot: bot, conversation: conversation, user: user, images: images, backend: activeBackend)
         }

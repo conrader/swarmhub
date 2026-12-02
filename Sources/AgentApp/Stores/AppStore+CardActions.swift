@@ -23,9 +23,6 @@ enum ConversationActionTarget: Hashable, Sendable {
 }
 
 extension AppStore {
-    /// A card's target chat streams (its pick waits for that turn only).
-    func isStreaming(for target: ConversationActionTarget) -> Bool { actionConversation(target).map { isStreaming(in: $0.1) } ?? false }
-
     /// The bot and conversation a target names, or nil once the bot or group (or the bot's membership) is gone.
     func actionConversation(_ target: ConversationActionTarget) -> (Bot, any Conversation)? {
         switch target {
@@ -36,6 +33,13 @@ extension AppStore {
                   let bot = bots.first(where: { $0.id == botID }) else { return nil }
             return (bot, group)
         }
+    }
+
+    func canSendDraft(_ source: ChatMessage, at index: Int, bot: Bot, in conversation: any Conversation) -> Bool {
+        index >= 0 && source.metadata["draftSent.\(index)"] == nil && source.role == .assistant &&
+            !source.isStreaming && (source.turnState == nil || source.turnState == .finished) &&
+            storeRestoreOffer == nil && !bot.isReadOnlyArchive &&
+            (!(conversation is GroupChat) || source.authorID == bot.id) && conversation.messages.contains { $0 === source }
     }
 
     /// Ordinary questions remain answerable in history. A reply linked to a message
@@ -80,7 +84,6 @@ extension AppStore {
             presentError("This card changed. Review the current version before answering it.", reason: .card, bot: bot); return false
         }
         var question: String?
-        let queueChoice: Bool
         let key: String, text: String, value: String
         switch expected {
         case .choices(let prompt, let options):
@@ -93,13 +96,11 @@ extension AppStore {
                 else if case .markdown(let prose)? = blocks[..<index].last { question = prose }
                 else { question = "Choice \(index + 1) (\(options.joined(separator: " / ")))" }
             }
-            queueChoice = true
             key = "picked.\(index)"; text = reply; value = reply
         case .multiChoices(let prompt, let options):
             question = prompt.isEmpty ? SwarmhubBlock.visibleText(source.content) : prompt
             guard choiceStatus(source, target: target, key: "picked.\(index)", binary: false).enabled,
                   let reply = choice?.multipleText(options: options) else { return false }
-            queueChoice = true
             key = "picked.\(index)"; text = reply; value = reply
         case .pageDraft(let draft):
             key = "pageReview.\(index)"
@@ -120,10 +121,8 @@ extension AppStore {
             question = String(decoding: json, as: UTF8.self)
             text = pageDecision.reply
             value = pageDecision.rawValue
-            queueChoice = true
         case .draft(let original):
-            guard !source.isStreaming, source.turnState == nil || source.turnState == .finished else { return false }
-            queueChoice = false
+            guard canSendDraft(source, at: index, bot: bot, in: conversation) else { return false }
             key = "draftSent.\(index)"
             if let editedDraft, editedDraft != original {
                 guard let fields = editedDraft.approvedFields else { return false }
@@ -136,7 +135,8 @@ extension AppStore {
                     if case .draft = block { return offset != index }
                     return false
                 }
-                if conversation.messages.last !== source || hasOtherDraft {
+                if conversation.messages.last !== source || hasOtherDraft || !isIdle(conversation) ||
+                    hasWaitingTurn(in: conversation) || turnCapacityProblem(for: [bot]) != nil {
                     // “Send it” needs the entire selected draft when it could refer to another.
                     guard let fields = original.approvedFields else { return false }
                     question = fields
@@ -144,7 +144,7 @@ extension AppStore {
             }
         default: return false
         }
-        return sendCardReply(text, bot: bot, in: conversation, source: source, key: key, value: value, queueChoice: queueChoice, question: question)
+        return sendCardReply(text, bot: bot, in: conversation, source: source, key: key, value: value, question: question)
     }
 
     @discardableResult func answerInferredChoice(target: ConversationActionTarget, source: ChatMessage, shownContent: String, answer: ChatChoiceAnswer) -> Bool {
@@ -155,15 +155,15 @@ extension AppStore {
         let key = ChatChoiceInference.answerKey
         guard choiceStatus(source, target: target, key: key, binary: binary).enabled else { return false }
         return sendCardReply(reply, bot: bot, in: conversation, source: source, key: key, value: reply,
-                             queueChoice: true, question: SwarmhubBlock.visibleText(shownContent))
+                             question: SwarmhubBlock.visibleText(shownContent))
     }
 
     private func sendCardReply(_ text: String, bot: Bot, in conversation: any Conversation, source: ChatMessage,
-                               key: String, value: String, queueChoice: Bool, question: String?) -> Bool {
+                               key: String, value: String, question: String?) -> Bool {
         guard source.metadata[key] == nil else { return false }
-        guard queueChoice || isIdle(conversation) else { return false }
+        let draftSend = key.hasPrefix("draftSent.")
         var metadata = [ChoiceReply.cardKey: key]
-        if let question, queueChoice, !key.hasPrefix("pageReview.") {
+        if let question, !draftSend, !key.hasPrefix("pageReview.") {
             let excerpt = question.trimmingCharacters(in: .whitespacesAndNewlines)
             let quote = excerpt.count > 1200 ? "…" + String(excerpt.suffix(1200)) : excerpt
             metadata[ChoiceReply.quoteKey] = "\(bot.name): \(quote)"
@@ -171,14 +171,14 @@ extension AppStore {
             metadata[ChoiceReply.quoteKey] = question
         }
         // The accepted turn saves the transcript before send returns. Persist the draft marker with it.
-        if !queueChoice { source.metadata[key] = value }
+        if draftSend { source.metadata[key] = value }
         let accepted = if let group = conversation as? GroupChat {
-            send(text: text, to: group, recipientIDs: [bot.id], sourceMessageID: source.id, queueChoice: queueChoice, metadata: metadata)
+            send(text: text, to: group, recipientIDs: [bot.id], sourceMessageID: source.id, queueChoice: true, metadata: metadata)
         } else {
-            send(text: text, bot: bot, conversation: conversation, replyToID: source.id, waitWhenFull: queueChoice, metadata: metadata)
+            send(text: text, bot: bot, conversation: conversation, replyToID: source.id, waitWhenFull: true, metadata: metadata)
         }
-        if accepted { source.metadata[key] = value; save() }
-        else if !queueChoice { source.metadata[key] = nil }
+        if !accepted && draftSend { source.metadata[key] = nil }
+        if accepted && !draftSend { source.metadata[key] = value; save() }
         return accepted
     }
 }

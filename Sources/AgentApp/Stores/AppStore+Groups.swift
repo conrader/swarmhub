@@ -127,7 +127,8 @@ extension AppStore {
             message.metadata[ChoiceReply.quoteKey] = String(SwarmhubBlock.visibleText(source.content).suffix(1200))
         }
         let targeted = recipientIDs ?? (!mentioned.isEmpty ? mentioned : source?.authorID.map { [$0] })
-        if !isIdle(group) {
+        let busy = !isIdle(group)
+        if busy, !message.isDraftSend {
             let active = runningTurns.values.filter { $0.conversation === group }
             let ids = targeted ?? (active.count == 1 ? active.compactMap(\.botID) : [])
             guard !ids.isEmpty, ids.allSatisfy({ id in members.contains { $0.id == id } }) else {
@@ -185,7 +186,10 @@ extension AppStore {
         captureAttachments(message, readers: recipients)
         group.messages.append(message)
         if usesComposerReply { draftReplyIDs[group.id] = nil }
-        if let reason = full ?? (hasWaitingTurn(in: group) ? TurnWaitCopy.behind : nil) { return waitForTurn(message, in: group, reason: reason) }
+        let draftWait = busy ? TurnWaitCopy.afterAnswer : nil
+        if let reason = full ?? draftWait ?? (hasWaitingTurn(in: group) ? TurnWaitCopy.behind : nil) {
+            return waitForTurn(message, in: group, reason: reason, initialDraftSend: message.isDraftSend)
+        }
         return startGroupRound(group, message: message, recipients: recipients, images: images)
     }
 

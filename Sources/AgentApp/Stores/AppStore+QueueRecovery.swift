@@ -128,8 +128,8 @@ extension AppStore {
                 case .turn:
                     guard anchor.metadata[TurnWaitCopy.key] == "waiting", anchor.content == record.text else {
                         if anchor.metadata[TurnWaitCopy.key] == "waiting" {
-                            endWait(anchor, in: conversation)
-                            addWarning("The queued message changed before it could be sent.", in: conversation, after: anchor)
+                            giveBackBubble(QueuedNextMessage(id: record.id, conversation: conversation, bubble: anchor, kind: .turn),
+                                           warning: "The queued message changed before it could be sent.")
                             save()
                         }
                         try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
@@ -251,7 +251,19 @@ extension AppStore {
         case .reviewNotes: break
         case .turn:
             // The explicit resend action keeps this text available and out of subsequent model history.
-            if next.predecessor != .conversation { next.bubble.metadata[SteerKey.steer] = "failed" }
+            // Only the original waiting claim may unlock this card. Dispatch consumes its ID
+            // in endWait. Submitting/uncertain recovery never returns an approval, and a
+            // post-dispatch wait or a stale cancel cannot unlock a later approval of the card.
+            let bubble = next.bubble
+            if bubble.isDraftSend, bubble.metadata[TurnWaitCopy.initialDraftClaim] == next.id.uuidString,
+               !turns.inFlightSteers.contains(bubble.id),
+               !next.conversation.messages.contains(where: { $0.role == .assistant && $0.metadata[TurnKey.forUser] == bubble.id.uuidString }),
+               let key = bubble.metadata[ChoiceReply.cardKey],
+               let source = next.conversation.messages.first(where: { $0.id == bubble.replyToID && $0.role == .assistant }) {
+                source.metadata[key] = nil
+                // The card owns the retry. Keep this old row out of model history and the steer resend UI.
+                bubble.metadata[SteerKey.steer] = "draftReturned"
+            } else if next.predecessor != .conversation { bubble.metadata[SteerKey.steer] = "failed" }
             TurnWaitCopy.clearDestination(of: next.bubble)
             endWait(next.bubble, in: next.conversation)
             addWarning(warning, in: next.conversation, after: next.bubble)

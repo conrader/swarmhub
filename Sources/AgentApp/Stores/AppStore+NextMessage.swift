@@ -191,7 +191,7 @@ extension AppStore {
                       (try? await client.approvals(for: name).isEmpty) == true,
                       herdrServer(for: bot) == server, turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
             } else if let agent {
-                if agent.status?.state == "working", next.bubble.metadata[TurnWaitCopy.busyCore] != nil,
+                if agent.status?.state == "working", !next.bubble.isDraftSend, next.bubble.metadata[TurnWaitCopy.busyCore] != nil,
                    next.bubble.metadata[TurnWaitCopy.steerRefused] == nil, workspace.currentTurnSteer == true, let core = workspace.core {
                     await steerIntoServerTurn(next, bot: bot, agent: agent, core: core, client: client)
                     return
@@ -307,12 +307,16 @@ extension AppStore {
 
     /// The user's message is already in `conversation`; it waits there with one line until a turn may start.
     func waitForTurn(_ user: ChatMessage, in conversation: any Conversation, reason: String, startupTarget: StartupSteerTarget? = nil,
-                     predecessor: QueuePredecessor = .conversation, keepOnFailure: Bool = false) -> Bool {
+                     predecessor: QueuePredecessor = .conversation, initialDraftSend: Bool = false, keepOnFailure: Bool = false) -> Bool {
         user.metadata[TurnWaitCopy.key] = "waiting"
         var next = QueuedNextMessage(conversation: conversation, bubble: user, kind: .turn, predecessor: predecessor)
+        // Only a freshly appended approval owns the card. A backend prompt refusal can
+        // requeue the same bubble after dispatch, with a different claim ID and no ownership.
+        if initialDraftSend { user.metadata[TurnWaitCopy.initialDraftClaim] = next.id.uuidString }
         next.startupTarget = startupTarget
         guard enqueueNextMessage(next) else {
             user.metadata[TurnWaitCopy.key] = nil
+            user.metadata[TurnWaitCopy.initialDraftClaim] = nil
             if !keepOnFailure { conversation.messages.removeAll { $0 === user } }
             return false
         }
@@ -336,6 +340,7 @@ extension AppStore {
     /// The message leaves the wait: its marker and the "Waiting" line go.
     func endWait(_ user: ChatMessage, in conversation: any Conversation) {
         user.metadata[TurnWaitCopy.key] = nil
+        user.metadata[TurnWaitCopy.initialDraftClaim] = nil
         if let index = conversation.messages.firstIndex(where: { $0 === user }), index + 1 < conversation.messages.endIndex,
            conversation.messages[index + 1].metadata[TurnWaitCopy.key] == "line" { conversation.messages.remove(at: index + 1) }
     }
@@ -343,6 +348,7 @@ extension AppStore {
 
 /// P39 6: the line under a message that waits for a free turn.
 enum TurnWaitCopy {
+    static let initialDraftClaim = "initialDraftWaitID"
     static let recipients = "queuedRecipientIDs"
     static let key = "turnWait"
     static let promptServer = "waitingAtPromptServer"

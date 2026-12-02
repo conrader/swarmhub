@@ -52,7 +52,7 @@ struct MarkdownContent: View {
                                                 expected: block, pageDecision: decision, shownContent: shownContent)
                     }
                 case .draft(let draft):
-                    DraftCardView(message: message, target: actionTarget, index: index, draft: draft).id(draft)
+                    DraftCardView(message: message, target: actionTarget, index: index, draft: draft, shownContent: shownContent).id(draft)
                 case .image(let alt, let url):
                     if let video = URL(string: url), ["http", "https"].contains(video.scheme?.lowercased() ?? ""), ChatMediaKind(filename: video.lastPathComponent) == .video {
                         ChatVideo(url: video).frame(maxWidth: 420).frame(height: 208).accessibilityLabel(alt)
@@ -464,11 +464,22 @@ struct DraftCardSendControl: Equatable {
     let canSend: Bool
     let buttonTitle: String
 
-    static func resolve(message: ChatMessage, target: ConversationActionTarget?, index: Int, targetIsStreaming: Bool) -> Self {
-        let sent = message.metadata["draftSent.\(index)"] != nil
-        let canEdit = target != nil && index >= 0 && !sent && !message.isStreaming
-            && (message.turnState == nil || message.turnState == .finished)
-        return Self(canEdit: canEdit, canSend: canEdit && !targetIsStreaming, buttonTitle: sent ? "Sent" : "Send")
+    let status: String?
+
+    @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int) -> Self {
+        let key = "draftSent.\(index)"
+        let destination = target.flatMap(store.actionConversation)
+        if let sent = message.metadata[key] {
+            let queued = store.turns.nextMessages.contains {
+                $0.conversation.id == target?.conversationID && $0.bubble.replyToID == message.id && $0.bubble.metadata[ChoiceReply.cardKey] == key
+            }
+            let title = queued ? "Queued" : "Sent"
+            let detail = sent == "edited" ? "edited draft" : "“Send it”"
+            let simulation = queued || sent == "edited" ? nil : message.metadata["draftSimulation.\(index)"]
+            return Self(canEdit: false, canSend: false, buttonTitle: title, status: simulation ?? "\(title) \(detail)")
+        }
+        let enabled = destination.map { store.canSendDraft(message, at: index, bot: $0.0, in: $0.1) } ?? false
+        return Self(canEdit: enabled, canSend: enabled, buttonTitle: "Send", status: nil)
     }
 }
 
@@ -478,24 +489,19 @@ private struct DraftCardView: View {
     let target: ConversationActionTarget?
     let index: Int
     let draft: DraftCard
+    let shownContent: String
     @State private var current: DraftCard
     @State private var isEditing = false
 
-    init(message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard) {
+    init(message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard, shownContent: String) {
         self.message = message
         self.target = target
         self.index = index
         self.draft = draft
+        self.shownContent = shownContent
         _current = State(initialValue: draft)
     }
 
-    private var sentState: String? { message.metadata["draftSent.\(index)"] }
-    private var sendControl: DraftCardSendControl {
-        DraftCardSendControl.resolve(message: message, target: target, index: index,
-                                     targetIsStreaming: target.map(store.isStreaming(for:)) == true)
-    }
-    private var canEdit: Bool { sendControl.canEdit }
-    private var editing: Bool { isEditing && canEdit }
     private var title: String {
         if current.isEmail { return "Review email" }
         if let channel = current.channel { return "Review \(channel)" }
@@ -507,12 +513,14 @@ private struct DraftCardView: View {
     }
 
     var body: some View {
+        let sendControl = DraftCardSendControl.resolve(store: store, message: message, target: target, index: index)
+        let editing = isEditing && sendControl.canEdit
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Label(title, systemImage: current.isEmail ? "envelope" : "bubble.left.and.text.bubble.right")
                     .font(.callout.weight(.semibold))
                 Spacer()
-                if canEdit {
+                if sendControl.canEdit {
                     if current != draft {
                         Button("Reset") { current = draft }.buttonStyle(.link)
                     }
@@ -549,8 +557,7 @@ private struct DraftCardView: View {
             }
             Divider()
             HStack {
-                if let sentState {
-                    let status = sentState == "edited" ? "Sent edited draft" : message.metadata["draftSimulation.\(index)"] ?? "Sent “Send it”"
+                if let status = sendControl.status {
                     Text(status).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -575,9 +582,9 @@ private struct DraftCardView: View {
     }
 
     private func send() {
-        guard let target, sendControl.canSend else { return }
+        guard let target else { return }
         if store.performCardAction(target: target, sourceID: message.id, index: index, expected: .draft(draft),
-                                   editedDraft: current == draft ? nil : current) {
+                                   editedDraft: current == draft ? nil : current, shownContent: shownContent) {
             isEditing = false
         }
     }
