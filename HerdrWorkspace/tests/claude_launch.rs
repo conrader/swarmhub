@@ -129,3 +129,20 @@ fn every_tool_review_supersedes_project_auto_and_keeps_activity_and_preview() {
     assert!(settings["hooks"].get("Stop").is_some());
     assert!(!command.arg("--permission-mode=bypassPermissions").output().unwrap().status.success());
 }
+
+#[test]
+fn claude_launch_answers_settings_notices_only_with_agreement() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join(".claude.json");
+    let before = r#"{"userID":"dev-1","oauthAccount":{"accountUuid":"acct-1"},"projects":{}}"#;
+    fs::write(&config, before).unwrap();
+    launch(&mut claude(root.path()));
+    assert_eq!(fs::read_to_string(&config).unwrap(), before, "nothing without agreement");
+
+    // `service prepare` writes this agreement into the data folder (the journal's folder).
+    fs::write(root.path().join("first-time.json"), r#"{"claude_notices":true}"#).unwrap();
+    launch(&mut claude(root.path()));
+    let value: Value = serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(value["lowerAutoWindowAskedOf"], json!(["acct-1", "dev-1"]));
+    assert_eq!(value["oauthAccount"]["accountUuid"], "acct-1");
+}

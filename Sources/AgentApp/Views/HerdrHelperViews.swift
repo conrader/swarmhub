@@ -549,6 +549,15 @@ struct HerdrHelperView: View {
                         StatusCard(kind: .info, title: "Helper activity is unavailable.", detail: "Showing the last details received from \(store.herdrServer(for: bot).name).")
                     } else if listed == nil, shown != nil {
                         StatusCard(kind: .info, title: "This helper has finished.", detail: "This is how it looked at the end.")
+                    } else if let listed, Self.waitsForAnswer(listed), !stopped {
+                        // A question in its own terminal (a permission, a sign-in, a notice) holds the helper until a
+                        // person answers there; nothing here answers it.
+                        StatusCard(kind: .warning, title: Self.waitTitle(listed),
+                                   detail: "It asked in its terminal and does nothing until you answer there.") {
+                            Button(listed.status?.kind?.lowercased() == "auth" ? "Sign in here" : "Answer here") {
+                                terminal = HerdrTerminalTarget(agent: listed.ref, title: "\(bot.name) · \(listed.name)")
+                            }.controlSize(.small).accessibilityIdentifier("helper.answer")
+                        }
                     }
                     if showDetails || closeOverviewDetails != nil {
                     helperPart("Task", detail: stopped ? "Stopped" : shown?.statusLine) {
@@ -800,6 +809,15 @@ struct HerdrHelperView: View {
                             placeholder: shown?.answered == true ? "No reply recorded." : "No reply yet.",
                             media: draft == nil ? previewMedia(shown) : latestMedia(for: shown), output: log?.screen)
         }
+    }
+
+    /// A running helper that Herdr says is held at a question in its terminal.
+    nonisolated static func waitsForAnswer(_ helper: HerdrClient.Helper) -> Bool {
+        helper.isLive && helper.status?.state == "blocked"
+    }
+
+    nonisolated static func waitTitle(_ helper: HerdrClient.Helper) -> String {
+        helper.status?.kind?.lowercased() == "auth" ? "\(helper.name) needs you to sign in" : "\(helper.name) is waiting for your answer"
     }
 
     static func assignment(_ source: String) -> AttributedString {

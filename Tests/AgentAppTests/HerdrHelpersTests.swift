@@ -38,6 +38,11 @@ private let listingJSON = """
     let failed = HerdrClient.Helper(address: "a", createdMs: 1, name: "n", state: "live", status: .init(state: "error"))
     let starting = HerdrClient.Helper(address: "a", createdMs: 1, name: "n", state: "live"), quiet = HerdrClient.Helper(address: "a", createdMs: 1, name: "n", state: "finished")
     #expect([waiting, failed, starting, quiet].map(\.statusLine) == ["Waiting for an answer in its terminal", "Reported an error", "Starting", "Stopped without an answer"])
+    // Only a running helper held at a question gets the card that opens its terminal to answer.
+    let signIn = HerdrClient.Helper(address: "a", createdMs: 1, name: "n", state: "live", status: .init(state: "blocked", kind: "auth"))
+    let ended = HerdrClient.Helper(address: "a", createdMs: 1, name: "n", state: "finished", status: .init(state: "blocked"))
+    #expect([waiting, signIn, failed, starting, ended].map(HerdrHelperView.waitsForAnswer) == [true, true, false, false, false])
+    #expect(HerdrHelperView.waitTitle(waiting) == "n is waiting for your answer" && HerdrHelperView.waitTitle(signIn) == "n needs you to sign in")
 }
 
 @Test func nativeCodexChildrenKeepTheirOwningLaunchAndCore() throws {

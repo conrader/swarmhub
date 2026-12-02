@@ -362,7 +362,7 @@ fn read_artifact(path: &Path, limit: usize) -> Result<Upload, Box<dyn std::error
 }
 
 fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
-    let (_, launch_key) = session()?;
+    let (journal, launch_key) = session()?;
     let path = env::current_exe()?;
     let executable = path
         .to_str()
@@ -446,6 +446,8 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
             json!([{"hooks":[{"type":"command","command":command,"timeout":55}]}]);
     }
     crate::runtimes::ModelAgent::Claude.add_model_arg(&mut args)?;
+    // A one-time settings notice would hold the task at a dialog nobody sees (`first_time::NOTICES`).
+    crate::first_time::answer_claude_notices(&journal);
     let mut command =
         crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN");
     claude_preview::configure(
