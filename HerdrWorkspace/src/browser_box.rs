@@ -1,6 +1,7 @@
 //! The per-bot browser box: a sealed container with a real browser, reached only through a door.
 //! This file holds the per-server setting and the shared secrets; `runtime` talks to the container CLI.
 
+pub(crate) mod relay;
 pub(crate) mod runtime;
 
 use crate::Workspace;
@@ -399,7 +400,6 @@ impl Boxes {
     }
 
     /// Marks a use of the box, which keeps it from being stopped as idle.
-    #[allow(dead_code)] // Tasks 5-6.
     pub(crate) fn touch(&self, bot: &str) {
         if let Some(record) = self.running.lock().unwrap().get_mut(bot) {
             record.last_use = Instant::now();
@@ -434,7 +434,6 @@ impl Boxes {
     }
 
     /// Held while the agent's tool has a connection open (counted only; calls keep a box alive via `touch`).
-    #[allow(dead_code)] // Tasks 5-6.
     pub(crate) fn tool(self: &Arc<Self>, bot: &str) -> ToolHeld {
         let generation = self.count_up(bot, false);
         ToolHeld(Held { boxes: self.clone(), bot: bot.to_string(), viewer: false, generation })
@@ -548,8 +547,8 @@ impl Drop for Held {
 
 #[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
 pub(crate) struct ViewerHeld(Held);
-#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
-pub(crate) struct ToolHeld(Held);
+/// Kept only for its `Drop`, which counts the connection down.
+pub(crate) struct ToolHeld(#[allow(dead_code)] Held);
 
 // MARK: For the bridge
 
@@ -576,8 +575,11 @@ pub(crate) fn state(w: &Workspace, bot: &str) -> &'static str {
     w.browser_boxes.state(data(w), bot)
 }
 
-/// Stops boxes left by an earlier run, then stops idle boxes every minute.
+/// Opens the agents' browser socket, stops boxes left by an earlier run, then stops idle boxes every minute.
 pub(crate) fn start_serving(w: Workspace) {
+    if let Err(error) = relay::listen(w.clone()) {
+        eprintln!("SwarmHub agents have no browser tool: {error}");
+    }
     tokio::spawn(async move {
         w.browser_boxes.adopt_or_stop(data(&w)).await;
         loop {
@@ -678,11 +680,22 @@ mod lifecycle_tests {
                 });
             }
         });
-        let bin = dir.path().join("bin");
+        let bin = fake_cli(dir.path(), port, before);
+        if enabled {
+            save(&dir.path().join("data"), &Settings { enabled: true, ..Settings::default() }).unwrap();
+        }
+        let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+        Fake { dir, boxes, knocks }
+    }
+
+    /// Writes a fake `docker` into `<dir>/bin` that logs its argv to `<dir>/log` and answers `port`
+    /// with `127.0.0.1:<port>`; also creates `<dir>/data`. Returns the bin folder.
+    pub(super) fn fake_cli(dir: &Path, port: u16, before: &str) -> PathBuf {
+        let bin = dir.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        fs::create_dir_all(dir.path().join("data")).unwrap();
-        let log = dir.path().join("log");
-        let envlog = dir.path().join("envlog");
+        fs::create_dir_all(dir.join("data")).unwrap();
+        let log = dir.join("log");
+        let envlog = dir.join("envlog");
         let script = format!(
             "#!/bin/sh\necho \"$*\" >> '{log}'\n{before}\ncase \"$1\" in\n  port) echo '127.0.0.1:{port}' ;;\n  run) case \"$*\" in *door*) echo \"$SWARMHUB_SECRET_VIEW $SWARMHUB_SECRET_CONTROL $SWARMHUB_SECRET_TOOL\" >> '{envlog}' ;; esac; echo id ;;\nesac\nexit 0\n",
             log = log.display(),
@@ -691,11 +704,7 @@ mod lifecycle_tests {
         let program = bin.join("docker");
         fs::write(&program, script).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-        if enabled {
-            save(&dir.path().join("data"), &Settings { enabled: true, ..Settings::default() }).unwrap();
-        }
-        let boxes = Arc::new(Boxes::with_folders(vec![bin]));
-        Fake { dir, boxes, knocks }
+        bin
     }
 
     fn position(log: &[String], start: &str) -> usize {

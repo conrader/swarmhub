@@ -89,6 +89,17 @@ pub(crate) fn controlled(key: &str) -> bool {
     CONTROLLERS.lock().is_ok_and(|held| held.contains(key))
 }
 
+/// Marks the screen with this key as held (or released) by a person, for tests elsewhere.
+#[cfg(test)]
+pub(crate) fn set_controlled_for_test(key: &str, held: bool) {
+    let mut set = CONTROLLERS.lock().unwrap();
+    if held {
+        set.insert(key.to_string());
+    } else {
+        set.remove(key);
+    }
+}
+
 struct Control(String);
 impl Drop for Control {
     fn drop(&mut self) {
