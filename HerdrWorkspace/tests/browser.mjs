@@ -982,6 +982,32 @@ async function verifyConnectedFiles(offline) {
   await check('document.getElementById("direct-draft-files").hidden && document.getElementById("tasks").textContent.includes("Launch notes.docx")');
 }
 
+async function verifyBrowserBox() {
+  // The fixture server has the box off; the page sees it running and its ticket request refused.
+  await evaluate(`(() => {
+    const real = window.fetch.bind(window);
+    window.boxRequests = [];
+    window.fetch = (input, init) => {
+      if (typeof input !== "string" || !input.startsWith("/api/browser-boxes/")) return real(input, init);
+      window.boxRequests.push({path:input, method:init?.method || "GET", body:init?.body ?? null});
+      if (!init?.method) return Promise.resolve(Response.json({state:"running",runtime:"docker"}));
+      return Promise.resolve(Response.json({error:"The browser box fixture has no screen."},{status:409}));
+    };
+  })()`);
+  const agent = '[...document.querySelectorAll("#agents button")].find(button => button.querySelector("strong")?.textContent === "ana-agent")';
+  await check(`Boolean(${agent})`);
+  await evaluate(`${agent}.click()`);
+  await check('document.getElementById("title").textContent === "ana-agent"');
+  await evaluate('document.getElementById("details-toggle").click()');
+  await check('!document.getElementById("desktop-open").hidden');
+  await check('window.boxRequests.some((r) => r.path === "/api/browser-boxes/ana" && r.method === "GET")');
+  await evaluate('document.getElementById("desktop-open").click()');
+  await check('document.getElementById("desktop-status").textContent === "The browser box fixture has no screen."');
+  const asked = await evaluate('window.boxRequests.filter((r) => r.method === "POST")');
+  assert.deepEqual(asked, [{path:"/api/browser-boxes/ana", method:"POST", body:JSON.stringify({control:false})}]);
+  await evaluate('document.getElementById("desktop-close").click()');
+}
+
 function noticeFixture(tab) {
   if (location.protocol !== "http:") return;
   window.fakeNotifications = [];
@@ -2261,6 +2287,10 @@ try {
   if (focus === "appearance") {
     const {verifyAppearance} = await import("./appearance-browser.mjs");
     await verifyAppearance({evaluate, check, cdp});
+  } else if (focus === "browser-box") {
+    await check('document.getElementById("core-status").textContent === "Herdr Core connected"');
+    await verifyBrowserBox();
+    console.log("Chrome verified the Desktop button and ticket request of a bot's browser box.");
   } else if (focus === "desktop-teaching") {
     const {verifyDesktopTeaching} = await import("./desktop-teaching-browser.mjs");
     await check('document.getElementById("core-status").textContent === "Herdr Core connected"');

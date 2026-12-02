@@ -1,0 +1,282 @@
+use crate::browser_box::{Boxes, Settings, lifecycle_tests::fake_cli, relay, save};
+use crate::{Workspace, bots::testing::{id_of, journal}};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
+    task::JoinHandle,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{self, client::IntoClientRequest},
+};
+
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const WAIT: Duration = Duration::from_secs(10);
+
+/// A bridge on a loopback port with one registered bot, the fake container CLI, and a fake door
+/// that answers every knock `OK`, then keeps the connection open and answers MCP lines.
+struct Rig {
+    _journal: tempfile::TempDir,
+    _cli: tempfile::TempDir,
+    w: Workspace,
+    bot: String,
+    port: u16,
+    http: reqwest::Client,
+    server: JoinHandle<()>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn fake_door(stream: TcpStream) {
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    let mut line = String::new();
+    if read.read_line(&mut line).await.is_err() || write.write_all(b"OK\n").await.is_err() {
+        return;
+    }
+    loop {
+        line.clear();
+        if !matches!(read.read_line(&mut line).await, Ok(n) if n > 0) {
+            return;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(id) = message.get("id").cloned() else { continue };
+        let result = match message["method"].as_str() {
+            Some("initialize") => json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}),
+            Some("tools/call") => json!({"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]}),
+            _ => json!({}),
+        };
+        let mut bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"result":result})).unwrap();
+        bytes.push(b'\n');
+        if write.write_all(&bytes).await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn rig(name: &str, enabled: bool) -> Rig {
+    let (journal_dir, history) = journal(&[name]);
+    let cli = tempfile::tempdir().unwrap();
+    let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let door_port = door.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = door.accept().await {
+            tokio::spawn(fake_door(stream));
+        }
+    });
+    let bin = fake_cli(cli.path(), door_port, "");
+    let data = history.file().parent().unwrap().to_path_buf();
+    if enabled {
+        save(&data, &Settings { enabled: true, ..Settings::default() }).unwrap();
+    }
+    let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+    // The first run of a freshly written script can be slow on a busy Mac; find it up front.
+    assert!(boxes.runtime().await.is_some());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let w = Workspace {
+        core: crate::Core(journal_dir.path().join("core.sock")),
+        history,
+        worker_core: None,
+        fleet_policy: Ok(None),
+        parks: crate::parks::Service::default(),
+        approvals: Default::default(),
+        drafts: Default::default(),
+        connected_files: None,
+        drive_access: Default::default(),
+        drive_files: None,
+        github_project: None,
+        vault: None,
+        slack: None,
+        browser_boxes: boxes,
+        port,
+        token: TOKEN.into(),
+    };
+    let app = crate::workspace_router(w.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::builder().no_proxy().timeout(WAIT).build().unwrap();
+    Rig { _journal: journal_dir, _cli: cli, w, bot: id_of(name), port, http, server }
+}
+
+async fn answer(response: reqwest::Response) -> (u16, Value) {
+    let status = response.status().as_u16();
+    (status, serde_json::from_slice(&response.bytes().await.unwrap()).unwrap_or(Value::Null))
+}
+
+impl Rig {
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+    async fn get(&self, path: &str) -> (u16, Value) {
+        answer(self.http.get(self.url(path)).bearer_auth(TOKEN).send().await.unwrap()).await
+    }
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let response = self
+            .http
+            .post(self.url(path))
+            .bearer_auth(TOKEN)
+            .header("origin", self.origin())
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        answer(response).await
+    }
+    async fn ticket(&self, control: bool) -> String {
+        let (status, body) = self.post(&format!("/api/browser-boxes/{}", self.bot), json!({"control":control})).await;
+        assert_eq!(status, 200, "{body}");
+        let path = body["path"].as_str().unwrap().to_string();
+        assert!(path.starts_with("/desktop/session/"), "{path}");
+        path
+    }
+    async fn upgrade_from(&self, path: &str, origin: &str) -> Result<Socket, u16> {
+        let tcp = TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        let mut request = format!("ws://127.0.0.1:{}{path}", self.port).into_client_request().unwrap();
+        request.headers_mut().insert("origin", origin.parse().unwrap());
+        match tokio_tungstenite::client_async(request, MaybeTlsStream::Plain(tcp)).await {
+            Ok((socket, _)) => Ok(socket),
+            Err(tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+            Err(error) => panic!("upgrade failed: {error}"),
+        }
+    }
+    async fn upgrade(&self, path: &str) -> Result<Socket, u16> {
+        self.upgrade_from(path, &self.origin()).await
+    }
+    fn key(&self) -> String {
+        crate::desktop::Screen::Box { bot: self.bot.clone() }.key()
+    }
+    async fn until_released(&self) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while crate::desktop::controlled(&self.key()) {
+            assert!(tokio::time::Instant::now() < deadline, "control was never released");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_says_off_until_enabled() {
+    let r = rig("box-status", false).await;
+    let path = format!("/api/browser-boxes/{}", r.bot);
+    assert_eq!(r.get(&path).await, (200, json!({"state":"off","runtime":null})));
+    // Opening the desktop of an off box says why, as a sentence the page can show.
+    assert_eq!(
+        r.post(&path, json!({"control":false})).await,
+        (409, json!({"error":"The browser box is off on this server."}))
+    );
+    save(r.w.history.file().parent().unwrap(), &Settings { enabled: true, ..Settings::default() }).unwrap();
+    assert_eq!(r.get(&path).await, (200, json!({"state":"stopped","runtime":null})));
+    // Opening the desktop is a first use: it starts the box.
+    r.ticket(false).await;
+    assert_eq!(r.get(&path).await, (200, json!({"state":"running","runtime":"docker"})));
+    assert_eq!(r.post(&format!("{path}/stop"), json!({})).await, (200, json!({"state":"stopped"})));
+    assert_eq!(r.get(&path).await.1["state"], "stopped");
+}
+
+#[tokio::test]
+async fn a_second_controller_is_refused() {
+    let r = rig("box-second", true).await;
+    let (first, second) = (r.ticket(true).await, r.ticket(true).await);
+    let mut held = r.upgrade(&first).await.expect("the first controller connects");
+    assert!(crate::desktop::controlled(&r.key()));
+    assert_eq!(r.w.browser_boxes.viewers_for_test(&r.bot), 1);
+    assert_eq!(r.upgrade(&second).await.err(), Some(409));
+    // A watcher is not a controller: it still connects.
+    let watching = r.upgrade(&r.ticket(false).await).await.expect("a viewer connects");
+    assert_eq!(r.w.browser_boxes.viewers_for_test(&r.bot), 2);
+    held.close(None).await.unwrap();
+    drop(held);
+    r.until_released().await;
+    assert!(r.upgrade(&r.ticket(true).await).await.is_ok());
+    drop(watching);
+}
+
+#[tokio::test]
+async fn a_launch_desktop_keeps_one_controller_too() {
+    let key = crate::desktop::Screen::Launch("/launch/one-controller".into()).key();
+    let held = crate::desktop::acquire(key.clone()).expect("the first controller");
+    assert_eq!(crate::desktop::acquire(key.clone()).err(), Some(axum::http::StatusCode::CONFLICT));
+    drop(held);
+    assert!(crate::desktop::acquire(key).is_ok());
+}
+
+#[tokio::test]
+async fn holding_control_pauses_the_tool() {
+    let r = rig("box-pause", true).await;
+    let socket = r._journal.path().join("browser.sock");
+    let bot = r.bot.clone();
+    relay::serve_on(
+        UnixListener::bind(&socket).unwrap(),
+        Arc::new(move |_| Ok(bot.clone())),
+        r.w.browser_boxes.clone(),
+        r.w.history.file().parent().unwrap().to_path_buf(),
+    );
+    let tool = UnixStream::connect(&socket).await.unwrap();
+    let (read, mut write) = tool.into_split();
+    let mut read = BufReader::new(read);
+    let mut recv = async || -> Value {
+        let mut line = String::new();
+        tokio::time::timeout(WAIT, read.read_line(&mut line)).await.unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    write.write_all(b"{\"launch\":\"00112233445566778899aabbccddeeff\"}\n").await.unwrap();
+    assert_eq!(recv().await, json!({"ok":true}));
+    let mut send = async |message: Value| {
+        let mut bytes = serde_json::to_vec(&message).unwrap();
+        bytes.push(b'\n');
+        write.write_all(&bytes).await.unwrap();
+    };
+    send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}})).await;
+    assert_eq!(recv().await["id"], 1);
+    send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+    let call = |id: u64, text: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"browser_click","arguments":{"text":text}}});
+
+    let mut held = r.upgrade(&r.ticket(true).await).await.expect("control connects");
+    send(call(7, "while held")).await;
+    assert_eq!(
+        recv().await["result"]["content"][0]["text"],
+        "A person has control of the browser; wait and try again."
+    );
+    held.close(None).await.unwrap();
+    drop(held);
+    r.until_released().await;
+    send(call(8, "after")).await;
+    let reply = recv().await;
+    assert_eq!(reply["id"], 8);
+    assert_eq!(reply["result"]["content"][0]["text"], "after");
+}
+
+#[tokio::test]
+async fn cross_origin_upgrade_is_forbidden() {
+    let r = rig("box-origin", true).await;
+    let path = r.ticket(true).await;
+    assert_eq!(r.upgrade_from(&path, "http://evil.example").await.err(), Some(403));
+    assert!(!crate::desktop::controlled(&r.key()));
+    assert_eq!(r.w.browser_boxes.viewers_for_test(&r.bot), 0);
+}
+
+#[tokio::test]
+async fn a_removed_bot_has_no_box() {
+    let r = rig("box-removed", true).await;
+    let path = format!("/api/browser-boxes/{}", r.bot);
+    assert_eq!(r.get("/api/browser-boxes/nobody-id").await.0, 404);
+    // A ticket issued before the removal does not open the box afterwards.
+    let ticket = r.ticket(false).await;
+    assert_eq!(r.post(&format!("/api/bots/{}/remove", r.bot), json!({})).await.0, 200);
+    assert_eq!(r.get(&path).await.0, 404);
+    assert_eq!(r.post(&path, json!({"control":false})).await.0, 404);
+    assert_eq!(r.post(&format!("{path}/stop"), json!({})).await.0, 404);
+    assert_eq!(r.upgrade(&ticket).await.err(), Some(404));
+}

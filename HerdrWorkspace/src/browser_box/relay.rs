@@ -49,7 +49,7 @@ const NO_WORKSPACE: &str = "The SwarmHub workspace is not running, so the browse
 const NO_ANSWER: &str = "The SwarmHub workspace did not answer the browser tool.";
 
 /// Who a launch key belongs to: the bot's id, or the refusal to send.
-type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
+pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
 
 pub(crate) fn socket_path(journal: &Path) -> PathBuf {
     journal.with_file_name("browser.sock")
@@ -134,7 +134,7 @@ pub(crate) fn listen(w: Workspace) -> io::Result<()> {
     Ok(())
 }
 
-fn serve_on(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
+pub(super) fn serve_on(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
     let slots = Arc::new(Semaphore::new(SESSIONS));
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {

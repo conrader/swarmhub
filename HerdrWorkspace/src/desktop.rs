@@ -3,7 +3,13 @@ mod runner;
 
 pub use runner::run;
 
-use crate::{ApiError, Workspace, core::Failure, history::StoreError, same_origin, token_matches};
+use crate::{
+    ApiError, Workspace,
+    browser_box::{self, Service},
+    core::Failure,
+    history::StoreError,
+    same_origin, token_matches,
+};
 use axum::{
     Json, Router,
     extract::{
@@ -30,13 +36,15 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
-    sync::Semaphore,
+    sync::{Semaphore, SemaphorePermit},
     time::timeout,
 };
 
 const UNAVAILABLE: ApiError =
     ApiError::Conflict("This session has no available graphical desktop.");
 const TICKET_AGE: Duration = Duration::from_secs(20);
+/// The ticket request started the box; this only covers a box that went away in between.
+const BOX_WAIT: Duration = Duration::from_secs(10);
 const LIMIT: usize = 64 * 1024;
 static TICKETS: Mutex<Vec<Grant>> = Mutex::new(Vec::new());
 static VIEWERS: Semaphore = Semaphore::const_new(12);
@@ -100,7 +108,18 @@ pub(crate) fn set_controlled_for_test(key: &str, held: bool) {
     }
 }
 
-struct Control(String);
+/// Held by the one person in control of a screen; dropping it lets go.
+pub(crate) struct Control(String);
+
+/// Takes control of the screen with this key, or answers 409 when someone already has it.
+pub(crate) fn acquire(key: String) -> Result<Control, StatusCode> {
+    let mut held = CONTROLLERS.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if !held.insert(key.clone()) {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(Control(key))
+}
+
 impl Drop for Control {
     fn drop(&mut self) {
         if let Ok(mut held) = CONTROLLERS.lock() {
@@ -257,27 +276,23 @@ async fn upgrade(
     let Ok(viewer) = VIEWERS.try_acquire() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let Target::Agent { core, id, created } = &grant.screen else {
-        // Browser boxes are wired in with the box connector.
-        return StatusCode::CONFLICT.into_response();
+    let (core, id, created) = match grant.screen {
+        Target::Box { bot } => return open_box(w, bot, grant.control, viewer, websocket).await,
+        Target::Agent { core, id, created } => (core, id, created),
     };
     let Ok(Ok(path)) = timeout(
         Duration::from_secs(5),
-        resolve(&w, core, id, *created, grant.control),
+        resolve(&w, &core, &id, created, grant.control),
     )
     .await
     else {
         return StatusCode::CONFLICT.into_response();
     };
     let control = if grant.control {
-        let Ok(mut held) = CONTROLLERS.lock() else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        let key = Screen::Launch(path.clone()).key();
-        if !held.insert(key.clone()) {
-            return StatusCode::CONFLICT.into_response();
+        match acquire(Screen::Launch(path.clone()).key()) {
+            Ok(control) => Some(control),
+            Err(status) => return status.into_response(),
         }
-        Some(Control(key))
     } else {
         None
     };
@@ -289,6 +304,40 @@ async fn upgrade(
         .max_frame_size(LIMIT)
         .on_upgrade(move |socket| async move {
             let (_viewer, _control) = (viewer, control);
+            transport(socket, stream).await;
+        })
+}
+
+/// The box's screen through its door, while the bot still exists; held as a watcher for the socket's life.
+async fn open_box(
+    w: Workspace,
+    bot: String,
+    control: bool,
+    viewer: SemaphorePermit<'static>,
+    websocket: WebSocketUpgrade,
+) -> Response {
+    if let Err(error) = browser_box::known(&w, &bot) {
+        return error.into_response();
+    }
+    let control = if control {
+        match acquire(Screen::Box { bot: bot.clone() }.key()) {
+            Ok(control) => Some(control),
+            Err(status) => return status.into_response(),
+        }
+    } else {
+        None
+    };
+    let service = if control.is_some() { Service::Control } else { Service::View };
+    let Ok(Ok(stream)) = timeout(BOX_WAIT, browser_box::connect(&w, &bot, service)).await else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    // Counted only now: a guard taken with no box running never counts.
+    let watching = w.browser_boxes.viewer(&bot);
+    websocket
+        .max_message_size(LIMIT)
+        .max_frame_size(LIMIT)
+        .on_upgrade(move |socket| async move {
+            let _held = (viewer, control, watching);
             transport(socket, stream).await;
         })
 }

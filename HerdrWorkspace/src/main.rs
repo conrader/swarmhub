@@ -395,6 +395,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(slack_events::routes())
         .merge(terminal::routes())
         .merge(desktop::routes())
+        .merge(browser_box::routes())
         .merge(approvals::routes())
         .merge(parks::routes())
         .merge(job_reviews::routes())
@@ -779,6 +780,9 @@ struct AgentView<'a> {
     #[serde(flatten)]
     launch_status: codex_agent::stream::LaunchStatus,
     vault_session_stale: bool,
+    /// Set for a bot's own agent: the bot's id, whose browser box the Desktop button opens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot: Option<String>,
     /// `ready`, `warm` and `warm_ends_ms`: whether a task sent now is typed at once (`warm`).
     #[serde(flatten)]
     start: warm::Start,
@@ -797,6 +801,10 @@ impl<'a> AgentView<'a> {
                 && w.vault.as_ref().is_some_and(|v| v.predates_session_credentials(terminal.created_ms)),
             launch_status: codex_agent::stream::launch_status(history, terminal.launch_key()),
             opencode_api: terminal.uses_opencode_api(),
+            bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.db().ok()?, key) {
+                Ok(bots::Who::Bot(bot)) => Some(bot.id),
+                _ => None,
+            }),
             parent,
             reply_arrives_whole: terminal
                 .launch_key()

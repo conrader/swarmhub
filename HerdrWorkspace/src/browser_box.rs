@@ -2,7 +2,10 @@
 //! This file holds the per-server setting and the shared secrets; `runtime` talks to the container CLI.
 
 pub(crate) mod relay;
+mod routes;
 pub(crate) mod runtime;
+
+pub(crate) use routes::{known, routes};
 
 use crate::Workspace;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -107,7 +110,6 @@ impl Secrets {
 }
 
 /// Which of the door's three listeners a connection is for; each has its own secret.
-#[allow(dead_code)] // Constructed by the tool and the viewer (Tasks 5-6).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Service {
     View,
@@ -430,7 +432,6 @@ impl Boxes {
     }
 
     /// Held while someone watches the box: a watched box is never stopped as idle.
-    #[allow(dead_code)] // Tasks 5-6.
     pub(crate) fn viewer(self: &Arc<Self>, bot: &str) -> ViewerHeld {
         let generation = self.count_up(bot, true);
         ViewerHeld(Held { boxes: self.clone(), bot: bot.to_string(), viewer: true, generation })
@@ -548,8 +549,8 @@ impl Drop for Held {
     }
 }
 
-#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
-pub(crate) struct ViewerHeld(Held);
+/// Kept only for its `Drop`, which counts the watcher down.
+pub(crate) struct ViewerHeld(#[allow(dead_code)] Held);
 /// Kept only for its `Drop`, which counts the connection down.
 pub(crate) struct ToolHeld(#[allow(dead_code)] Held);
 
@@ -559,12 +560,10 @@ fn data(w: &Workspace) -> &Path {
     w.history.file().parent().unwrap_or(Path::new("."))
 }
 
-#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
 pub(crate) async fn ensure(w: &Workspace, bot: &str) -> Result<(u16, Secrets), String> {
     w.browser_boxes.ensure(data(w), bot).await
 }
 
-#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
 pub(crate) async fn connect(w: &Workspace, bot: &str, service: Service) -> Result<TcpStream, String> {
     w.browser_boxes.connect(data(w), bot, service).await
 }
@@ -573,7 +572,6 @@ pub(crate) async fn stop(w: &Workspace, bot: &str, remove_volume: bool) {
     w.browser_boxes.stop(data(w), bot, remove_volume).await
 }
 
-#[allow(dead_code)] // Called by the agent's tool and the viewer (Tasks 5-6).
 pub(crate) fn state(w: &Workspace, bot: &str) -> &'static str {
     w.browser_boxes.state(data(w), bot)
 }
