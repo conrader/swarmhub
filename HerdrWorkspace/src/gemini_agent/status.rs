@@ -26,7 +26,7 @@ pub(super) fn line(state: &str, kind: Option<&str>) -> String {
     }
 }
 
-fn write(terminal: &Path, state: &str, kind: Option<&str>) -> std::io::Result<()> {
+pub(crate) fn write(terminal: &Path, state: &str, kind: Option<&str>) -> std::io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)

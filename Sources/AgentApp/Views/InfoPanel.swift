@@ -139,6 +139,12 @@ struct InfoPanel: View {
 
     private var overview: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if store.sleepingWithActiveMission(bot) {
+                SleepingMissionWarning(bot: bot)
+            }
+            if let goal = bot.goal, !bot.isReadOnlyArchive {
+                LongGoalWaitWarning(bot: bot, goal: goal, showsActions: true)
+            }
             if let mission = store.liveMission(for: bot) {
                 MissionStatusView(bot: bot, mission: mission)
             }

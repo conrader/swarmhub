@@ -21,6 +21,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 mod blocks;
+mod stalls;
+pub(crate) mod rotation;
 pub(crate) mod helper_followups;
 mod ci;
 pub(crate) mod completions;
@@ -102,6 +104,10 @@ pub(crate) struct Settings {
     pub initiative_seconds: u64,
     /// Notify the main bot of an undeliverable job completion.
     pub completion_fallback_to_main: bool,
+    pub auto_rotate_context_tokens: u64,
+    pub auto_rotate_idle_context_tokens: u64,
+    pub auto_rotate_idle_seconds: u64,
+    pub stuck_waiting_goal_seconds: u64,
     /// The fallback IANA time zone when the workspace person has no saved zone.
     pub timezone: String,
 }
@@ -122,13 +128,21 @@ impl Default for Settings {
             promise_grace_seconds: 600,
             initiative_seconds: 300,
             completion_fallback_to_main: false,
+            auto_rotate_context_tokens: 200_000,
+            auto_rotate_idle_context_tokens: 150_000,
+            auto_rotate_idle_seconds: 7200,
+            stuck_waiting_goal_seconds: 7200,
             timezone: configured_server_timezone().unwrap_or_else(|| "UTC".to_owned()),
         }
     }
 }
 
 /// The lowest and highest value each number may be set to.
-pub(crate) const BOUNDS: [(&str, u64, u64); 12] = [
+pub(crate) const BOUNDS: [(&str, u64, u64); 16] = [
+    ("auto_rotate_context_tokens", 1, 100_000_000),
+    ("auto_rotate_idle_context_tokens", 1, 100_000_000),
+    ("auto_rotate_idle_seconds", 1, 31_536_000),
+    ("stuck_waiting_goal_seconds", 1, 31_536_000),
     ("ask_seconds", 30, 86_400),
     ("handoff_accept_seconds", 30, 86_400),
     ("pair_messages", 2, 64),

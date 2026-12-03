@@ -67,6 +67,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     let id: UUID; let role: MessageRole; @Published var content: String {
         didSet {
             renderedReply = nil
+            cachedUserText = nil
             mediaDidChange.send()
             if role != .user, attachments.isEmpty,
                SilentReply.isSilent(oldValue) != isSilent || metadata[TurnWaitCopy.key] == "line" {
@@ -77,6 +78,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     let mediaDidChange = PassthroughSubject<Void, Never>()
     let structureDidChange = PassthroughSubject<Void, Never>()
     var renderedReply: RenderedReply?
+    var cachedUserText: TranscriptText?
     let createdAt: Date
     /// First output after a delivered steer when this row reused an empty placeholder.
     var continuedAt: Date?

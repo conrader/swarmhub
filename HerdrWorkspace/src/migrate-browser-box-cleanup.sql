@@ -10,5 +10,5 @@ CREATE TABLE IF NOT EXISTS browser_box_cleanup (
     deleted INTEGER NOT NULL DEFAULT 0,
     recheck_ms INTEGER NOT NULL DEFAULT 0
 );
-PRAGMA user_version=102;
+PRAGMA user_version=103;
 COMMIT;

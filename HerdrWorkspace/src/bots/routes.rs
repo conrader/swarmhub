@@ -101,6 +101,8 @@ fn body<T: for<'a> Deserialize<'a>>(bytes: &[u8], shape: &str) -> Result<T, Refu
 /// The directory as the app reads it: every bot with its counts, the main bot, the settings.
 fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
     let bots = super::all(db)?;
+    let settings = Settings::load(db)?;
+    let warnings = super::stalls::warnings(db, crate::history::now(), &settings, None)?;
     let mut listed = Vec::with_capacity(bots.len());
     for bot in &bots {
         let (unread, planned, promised, waiting): (i64, i64, i64, i64) = db.query_row(
@@ -116,12 +118,13 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         view["checkins"] = planned.into();
         view["promises"] = promised.into();
         view["open_exchanges"] = waiting.into();
+        view["warnings"] = json!(warnings.iter().filter(|w| w.bot == bot.id).collect::<Vec<_>>());
         listed.push(view);
     }
     Ok(json!({
         "bots": listed,
         "main": bots.iter().find(|bot| bot.main).map(|bot| &bot.id),
-        "settings": Settings::load(db)?,
+        "settings": settings,
         "command": super::command(),
     }))
 }
@@ -368,8 +371,11 @@ struct NewGoal {
 
 async fn goal(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     answered((|| {
-        let found = for_bot(&w, &id, |ctx, bot| goals::latest(ctx.db, &bot.id))?;
-        Ok(Json(json!({"goal":found})).into_response())
+        let view = for_bot(&w, &id, |ctx, bot| {
+            let goal = goals::latest(ctx.db, &bot.id)?;
+            Ok(json!({"goal":goal, "warnings":super::stalls::for_item(ctx, &bot.id, "stuck_waiting_goal")?}))
+        })?;
+        Ok(Json(view).into_response())
     })())
 }
 
@@ -441,10 +447,10 @@ async fn mission(State(w): State<Workspace>, Path(id): Path<String>, Query(query
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
         let found = for_bot(&w, &id, |ctx, bot| {
             let Some(mission) = missions::latest(ctx.db, &bot.id, ctx.now)? else {
-                return Ok(json!({"mission":null,"journal":[]}));
+                return Ok(json!({"mission":null,"journal":[], "warnings":[]}));
             };
             let journal = missions::journal(ctx.db, mission.id, limit)?;
-            Ok(json!({"mission":mission,"journal":journal}))
+            Ok(json!({"mission":mission,"journal":journal, "warnings":super::stalls::for_item(ctx, &bot.id, "sleeping_active_mission")?}))
         })?;
         Ok(Json(found).into_response())
     })())

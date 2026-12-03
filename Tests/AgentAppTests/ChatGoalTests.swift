@@ -55,6 +55,44 @@ private actor GoalBackend: AgentBackend {
 }
 
 struct ChatGoalTests {
+    @MainActor @Test func goalWaitWarningStartsStrictlyAfterTwoHoursAndClearsOnResume() throws {
+        let store = goalStore(GoalBackend()), bot = addGoalBot(store, "Scout")
+        var goal = ChatGoal(objective: "Review", destination: store.goalDestination(for: bot))
+        goal.wait("Needs a decision.")
+        let since = try #require(goal.waitingSince)
+        let deadline = since.addingTimeInterval(7_200)
+        #expect(!goal.hasLongWait(at: deadline.addingTimeInterval(-1)))
+        #expect(!goal.hasLongWait(at: deadline))
+        goal = try JSONDecoder().decode(ChatGoal.self, from: JSONEncoder().encode(goal))
+        goal.wait("Still waiting.")
+        #expect(goal.hasLongWait(at: deadline.addingTimeInterval(1)))
+        goal.resume()
+        #expect(goal.waitingSince == nil && !goal.hasLongWait(at: deadline.addingTimeInterval(1)))
+    }
+
+    @MainActor @Test func workspaceGoalWaitWarningUsesReportedTimeAndSurvivesRepeatedPolls() throws {
+        let store = goalStore(GoalBackend()), bot = addGoalBot(store, "Scout")
+        var goal = ChatGoal(objective: "Review", destination: store.goalDestination(for: bot))
+        var reading = HerdrClient.ServerGoal(id: 1, bot: bot.id.uuidString.lowercased(), objective: goal.objective,
+            state: "waiting", iteration: 2, stepLimit: 5, detail: "", updatedMs: 1_000_000)
+        goal.apply(reading)
+        #expect(goal.waitingSince == Date(timeIntervalSince1970: 1_000))
+        reading.updatedMs = 7_000_000
+        goal.apply(reading)
+        #expect(goal.hasLongWait(at: Date(timeIntervalSince1970: 8_201)))
+        reading.waitingSinceMs = 6_000_000
+        goal.apply(reading)
+        #expect(!goal.hasLongWait(at: Date(timeIntervalSince1970: 8_201)))
+
+        let olderServer = HerdrClient.ServerGoal(id: 1, bot: reading.bot, objective: goal.objective,
+            state: "waiting", iteration: 3, stepLimit: 5, detail: "")
+        goal.apply(olderServer)
+        let observed = try #require(goal.waitingSince)
+        #expect(!goal.hasLongWait(at: .now))
+        goal.apply(olderServer)
+        #expect(goal.waitingSince == observed)
+    }
+
     @MainActor @Test func sessionSpendGuardChecksIdentityAndFreshUsageAfterRestore() throws {
         let store = goalStore(GoalBackend())
         let bot = addGoalBot(store, "Budget")

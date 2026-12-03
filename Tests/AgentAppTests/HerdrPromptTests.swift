@@ -104,6 +104,22 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
 
     private let blocked = HerdrTurnStatus.blocked(program: "Agent One")
 
+    @Test func blockedSendOffersTheOriginalBotsTerminalWithoutAnApprovalCard() async throws {
+        let (store, bot, other, _) = makeStore()
+        store.selectedBot = bot
+        store.herdrPromptBook.turnWaits[bot.id] = (bot.id, "Agent One")
+        #expect(store.herdrPrompts[bot.id] == nil)
+        #expect(!store.send(text: "Follow up"))
+        store.selectedBot = other
+        let target = try #require(store.blockedDecisionBot)
+        #expect(target === bot && bot.messages.isEmpty)
+        #expect(store.modalErrorMessage?.contains("live terminal") == true)
+        store.dismissError()
+        let ref = try await store.liveTerminalRef(for: target)
+        #expect(ref == HerdrClient.AgentRef(address: "t7", createdMs: 9))
+        #expect(store.blockedDecisionBot == nil && store.recentErrors.first?.reason == .decision)
+    }
+
     enum QueueCause: CaseIterable { case prompt, busy, helper }
 
     @Test(arguments: [false, true], QueueCause.allCases)

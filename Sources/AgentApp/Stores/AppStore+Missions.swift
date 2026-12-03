@@ -18,6 +18,10 @@ extension AppStore {
         herdrMissions[bot.id].flatMap { $0.isLive ? $0 : nil }
     }
 
+    func sleepingWithActiveMission(_ bot: Bot) -> Bool {
+        isSleeping(bot) && liveMission(for: bot)?.state == "active"
+    }
+
     /// A bot of a workspace that keeps missions.
     func offersMissions(_ bot: Bot) -> Bool {
         bot.backend == .herdr && !bot.isReadOnlyArchive && !bot.isDemo && bot.sampleProfile == nil

@@ -93,9 +93,10 @@ struct SidebarBotSessions<ParentRow: View>: View {
                     let server = store.herdrServer(for: bot)
                     let selection = HerdrHelperSelection.externalCodejob(botID: bot.id, host: row.id.host, job: row.job, server: server)
                     let target = LiveTerminal(host: row.id.host, job: row.job, botName: bot.name)
-                    let subtitle = row.job.label != nil
+                    let jobDetail = row.job.label != nil
                         ? (row.job.isWorking ? target.detail : row.job.description + " · " + row.id.host)
                         : target.detail
+                    let subtitle = "sb-codejob terminal · " + jobDetail
                     let isSelected = !store.showOnlyAttention && store.openHerdrHelper?.botID == bot.id
                         && store.openHerdrHelper?.helperID == selection.helperID
                     SidebarSessionRow(
@@ -165,6 +166,7 @@ private struct SidebarSessionRow<Glyph: View, Clock: View>: View {
     let bot: Bot
     let name: String
     let detail: String
+    var model: String? = nil
     let selected: Bool
     let target: LiveTerminal?
     let folded: Bool
@@ -179,7 +181,21 @@ private struct SidebarSessionRow<Glyph: View, Clock: View>: View {
     private var controlsWidth: CGFloat { (target == nil ? 0 : 24) + (toggleBranch == nil ? 0 : 24) }
 
     private var title: some View { Text(verbatim: name).font(.system(size: 12, weight: .semibold)) }
-    private var subtitle: some View { Text(verbatim: detail).font(.system(size: 11)).foregroundStyle(AppColor.secondaryText) }
+    private var subtitle: some View {
+        Group {
+            if let model, !model.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: detail + " · " + model).fixedSize()
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(verbatim: detail)
+                        Text(verbatim: model).font(.system(size: 10, design: .monospaced))
+                    }
+                }
+            } else {
+                Text(verbatim: detail)
+            }
+        }.font(.system(size: 11)).foregroundStyle(AppColor.secondaryText)
+    }
     private var duration: some View { clock().font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary) }
 
     var body: some View {
@@ -194,7 +210,7 @@ private struct SidebarSessionRow<Glyph: View, Clock: View>: View {
                                 Spacer(minLength: 0)
                                 duration.fixedSize()
                             }.padding(.trailing, controlsWidth)
-                            Color.clear.frame(height: 14).overlay(alignment: .leading) { subtitle }
+                            Color.clear.frame(height: model?.isEmpty == false ? 27 : 14).overlay(alignment: .leading) { subtitle }
                         }
                         VStack(alignment: .leading, spacing: 2) {
                             title.padding(.trailing, controlsWidth)
@@ -240,11 +256,11 @@ struct HerdrHelperRow: View {
     static let height: CGFloat = 50
 
     var body: some View {
-        SidebarSessionRow(bot: bot, name: helper.name, detail: Self.fragment(helper), selected: selected,
+        SidebarSessionRow(bot: bot, name: helper.name, detail: Self.activity(helper), model: helper.runLine, selected: selected,
                           target: helper.isLive ? LiveTerminal(agent: helper.ref, title: helper.name, core: row.core) : nil,
                           folded: row.folded, toggleBranch: row.hasChildren ? { store.setHelperBranchFolded(!row.folded, branch: row.branch, for: bot) } : nil,
                           accessibilityName: ["Helper " + helper.name, helper.runLine, helper.statusLine].filter { !$0.isEmpty }.joined(separator: ", "),
-                          accessibilityDetail: Self.rowDetail(helper),
+                          accessibilityDetail: Self.fragment(helper),
                           helpText: [helper.name, helper.runLine, helper.statusLine, helper.assignment ?? ""].filter { !$0.isEmpty }.joined(separator: " · "),
                           open: open, glyph: { HerdrHelperGlyph(helper: helper) }, clock: { sessionTime })
     }
@@ -268,10 +284,14 @@ struct HerdrHelperRow: View {
         return helper.taskLine
     }
 
-    nonisolated static func fragment(_ helper: HerdrClient.Helper) -> String {
+    nonisolated private static func activity(_ helper: HerdrClient.Helper) -> String {
         let state = helper.isLive && helper.status?.state == "blocked" ? "Waiting" : helper.statusLine
         let detail = rowDetail(helper)
-        return detail.isEmpty ? state : "\(state) · \(detail)"
+        return detail.isEmpty ? state : state + " · " + detail
+    }
+
+    nonisolated static func fragment(_ helper: HerdrClient.Helper) -> String {
+        [activity(helper), helper.runLine].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
@@ -299,10 +319,10 @@ private struct SidebarNativeThread: View {
         }
         let summary = thread.sidebarSummary.flatMap(HelperAssignment.readable) ?? detail
         let subtitle = [thread.statusLine, summary].filter { !$0.isEmpty }.joined(separator: " · ")
-        return SidebarSessionRow(bot: bot, name: thread.name, detail: subtitle, selected: selected, target: row.target,
+        return SidebarSessionRow(bot: bot, name: thread.name, detail: subtitle, model: thread.model, selected: selected, target: row.target,
                                  folded: row.folded, toggleBranch: row.hasChildren ? { store.setNativeSessionFolded(!row.folded, target: row.id, for: bot) } : nil,
                                  accessibilityName: thread.provider.label + " agent " + thread.name + ", " + thread.statusLine,
-                                 accessibilityDetail: summary, helpText: "Open session for " + thread.name,
+                                 accessibilityDetail: [summary, thread.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · "), helpText: "Open session for " + thread.name,
                                  open: { store.openAndFocusComposer(selection, of: bot) },
                                  glyph: { Image(systemName: icon).foregroundStyle(color) }, clock: { NativeThreadDuration(thread: thread) })
 
@@ -978,7 +998,7 @@ struct ExternalCodejobView: View {
     var body: some View {
         let job = liveRow?.job ?? codejob.job
         let target = LiveTerminal(host: codejob.host, job: job, botName: bot.name)
-        let title = job.title + " · Helper of " + bot.name
+        let title = job.title + " · sb-codejob terminal for " + bot.name
         let statusText: String = {
             if liveRow == nil { return "Finished · " + target.detail }
             return job.isWorking ? "Working · " + target.detail : job.description + " · " + codejob.host

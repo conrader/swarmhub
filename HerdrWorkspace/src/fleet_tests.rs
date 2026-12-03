@@ -729,6 +729,8 @@ mod job_delivery {
         machines: Vec<Value>,
         writes: Vec<Value>,
         launches: usize,
+        screen: String,
+        status_pty: Option<std::fs::File>,
         hold_reply: Option<Arc<Notify>>,
         before_guarded_write: Option<Value>,
         reject_next_send: Option<&'static str>,
@@ -780,6 +782,12 @@ mod job_delivery {
             Self { state, wrote, task }
         }
 
+        pub(super) fn artifact_terminal(&self, screen: &str, pty: std::fs::File) {
+            let mut state = self.state.lock().unwrap();
+            state.screen = screen.to_owned();
+            state.status_pty = Some(pty);
+        }
+
         pub(super) fn agents(&self, agents: Vec<Value>) {
             self.state.lock().unwrap().agents = agents;
         }
@@ -808,7 +816,22 @@ mod job_delivery {
                 }
                 "machine.list" => json!({"machines":self.machines}),
                 "terminal.list" => json!({"terminals":self.agents}),
+                "terminal.read" => json!({"text":self.screen, "complete":true}),
+                "terminal.kill" => {
+                    let agent = self.agents.iter_mut().find(|a| a["address"] == p["terminal"]).unwrap();
+                    assert!(matches!(agent["status"]["state"].as_str(), Some("idle" | "done")));
+                    agent["state"] = json!("finished");
+                    self.writes.push(q.clone());
+                    agent.clone()
+                }
                 "terminal.get" => {
+                    if let Some(pty) = &mut self.status_pty {
+                        let mut bytes = [0; 128];
+                        if let Ok(n) = pty.read(&mut bytes) {
+                            assert_eq!(&bytes[..n], b"\x1b]7501;state=done\x1b\\");
+                            self.agents[0]["status"] = json!({"state":"done"});
+                        }
+                    }
                     let Some(agent) = self.agents.iter().find(|agent| agent["address"] == p["terminal"]) else {
                         return (Err("not_found"), None);
                     };
@@ -846,6 +869,7 @@ mod job_delivery {
                     {
                         return (Err("status_mismatch"), None);
                     }
+                    if agent["status"]["state"] == "blocked" { return (Err("blocked"), None); }
                     agent["status"] = json!({"state":"working"});
                     self.writes.push(p.clone());
                     wrote.notify_one();
@@ -1322,6 +1346,74 @@ mod job_delivery {
                     JOIN bot_outbox_undelivered USING(id) WHERE id=?", [id],
                     |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?))).unwrap();
                 assert_eq!(delivery, (600123, 567));
+            }
+        }
+    }
+
+    #[test]
+    fn browser_box_migration_recovers_draft_cleanup_and_keeps_fleet_waits() {
+        let migrations = history::migrations();
+        for (initial_version, draft) in [
+            (100, false),
+            (101, false),
+            (102, false),
+            (102, true),
+            (103, true),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            db.pragma_update(None, "foreign_keys", true).unwrap();
+            let shared_version = if draft { 101 } else { initial_version };
+            for script in &migrations[..shared_version] {
+                db.execute_batch(script).unwrap();
+            }
+            if draft {
+                db.execute_batch(migrations[102]).unwrap();
+                db.pragma_update(None, "user_version", initial_version)
+                    .unwrap();
+                db.execute(
+                    "INSERT INTO browser_box_cleanup(bot,daemon,pending,remove_profile)
+                            VALUES ('fixture','fixture-daemon',1,1)",
+                    [],
+                )
+                .unwrap();
+            }
+            db.execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms,sleeping)
+                 VALUES ('fixture','Fixture','fixture',10,11,1);
+                 INSERT INTO bot_goals(id,bot,objective,state,step_limit,created_ms,updated_ms)
+                 VALUES (91,'fixture','goal','waiting',3,10,20);",
+            )
+            .unwrap();
+            let existing_fleet = initial_version == 102 && !draft;
+            if existing_fleet {
+                db.execute_batch(
+                    "UPDATE bot_goal_waits SET since_ms=13 WHERE goal=91;
+                     INSERT INTO bot_warning_notices VALUES ('stuck_waiting_goal',91,'fixture');",
+                )
+                .unwrap();
+            }
+            for _ in 0..2 {
+                history::migrate(&db, None).unwrap();
+                assert_eq!(schema(&db), migrations.len());
+                let wait: i64 = db
+                    .query_row(
+                        "SELECT waiting_since_ms FROM bot_stall_conditions WHERE item=91",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(wait, if existing_fleet { 13 } else { 20 });
+                let notices: usize = db
+                    .query_row("SELECT count(*) FROM bot_warning_notices", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(notices, usize::from(existing_fleet));
+                let cleanup: usize = db.query_row("SELECT count(*) FROM browser_box_cleanup
+                    WHERE bot='fixture' AND daemon='fixture-daemon' AND pending=1 AND remove_profile=1",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(cleanup, usize::from(draft));
             }
         }
     }
@@ -2224,3 +2316,4 @@ mod outbound_delivery;
 
 mod team_registration;
 mod bot_final_status;
+mod fleet_stalls;

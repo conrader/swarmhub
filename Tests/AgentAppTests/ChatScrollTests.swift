@@ -146,3 +146,37 @@ import Testing
     store.showSampleStory(.team)
     #expect(bot.messages.count == count)
 }
+
+@MainActor @Test func openingPageFitsActualRowsAroundSavedAnchor() {
+    let ids = (0..<80).map { _ in UUID() }
+    let store = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
+    store.restore([chat.uuidString: ids[37].uuidString])
+    viewport.show(chat, order: ids, model: store, fitOpeningPage: true)
+    func measure(height: CGFloat) {
+        let frames = Dictionary(uniqueKeysWithValues: viewport.range.map { index in
+            (ids[index], CGRect(x: 0, y: CGFloat(index - 37) * height, width: 400, height: height))
+        })
+        viewport.measured(ChatVisibleRows(rows: frames, height: 600))
+    }
+    let first = viewport.range
+    #expect(first.count < ChatViewport.pageSize && first.contains(37))
+    measure(height: 40)
+    let expanded = viewport.range
+    #expect(expanded.count > first.count && expanded.contains(37))
+    measure(height: 400)
+    #expect(viewport.range == expanded && viewport.destination == .row(ids[37], .top))
+    viewport.arrived(1)
+    #expect(store.positions[chat] == ids[37] && store.away[chat] == 1)
+    #expect(viewport.destination == .row(ids[37], .top))
+}
+
+@Test func transcriptProjectionsRefreshWhenMessageTextChanges() {
+    let user = ChatMessage(role: .user, content: "**One**")
+    #expect(user.userText.string == "One")
+    user.content = "**Two**"
+    #expect(user.userText.string == "Two")
+    let reply = ChatMessage(role: .assistant, content: "https://example.org/a")
+    #expect(reply.replyLayout.text.parts.first?.first?.links?.bare == ["https://example.org/a"])
+    reply.content = "Other words"
+    #expect(reply.replyLayout.text.parts.first?.first?.links?.all == [])
+}

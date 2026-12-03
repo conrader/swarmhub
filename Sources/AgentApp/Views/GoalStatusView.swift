@@ -31,6 +31,7 @@ struct GoalStatusView: View {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Goal · \(status)").font(.caption.weight(.semibold))
+                    LongGoalWaitWarning(bot: bot, goal: goal, showsActions: false)
                     if let meta = metadataLine {
                         Text(meta).font(.caption).foregroundStyle(AppColor.secondaryText)
                             .help(goal.spendProgress == nil ? meta : (bot.sampleProfile != nil ? "Offline sample steps cost $0." : "OpenCode reports an estimate. A step already running may exceed the limit."))
@@ -49,23 +50,7 @@ struct GoalStatusView: View {
                     }
                 }.accessibilityElement(children: .combine)
                 Spacer(minLength: 8)
-                if goal.planApproval == "required" && goal.serverGoal != nil && bot.sampleProfile == nil {
-                    let approving = store.isApprovingGoal(goal.id)
-                    Button(approving ? "Approving…" : "Approve & Run") { store.approveGoal(in: bot) }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(approving)
-                        .accessibilityLabel("Approve multi-bot goal plan")
-                } else if goal.state == .waiting && bot.sampleProfile == nil {
-                    Button("Resume") { store.resumeGoal(in: bot) }
-                        .disabled(goal.serverGoal == nil && (!store.isIdle(bot) || !store.goalDestinationMatches(bot) || store.herdrWaits(bot).waits))
-                        .accessibilityLabel("Resume goal")
-                }
-                if goal.state.active {
-                    Button("Stop goal") { store.stopGoal(in: bot) }
-                } else {
-                    Button("Dismiss") { store.dismissGoal(in: bot) }
-                        .accessibilityLabel("Dismiss goal status")
-                }
+                GoalActions(bot: bot, goal: goal)
             }
             if let subtasks = goal.subtasks, !subtasks.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -103,5 +88,65 @@ struct GoalStatusView: View {
             }
         }
         .controlSize(.small).padding(.horizontal, 32).padding(.top, 8).frame(maxWidth: 768)
+    }
+}
+
+private struct GoalActions: View {
+    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+    let goal: ChatGoal
+
+    var body: some View {
+        if goal.planApproval == "required" && goal.serverGoal != nil && bot.sampleProfile == nil {
+            let approving = store.isApprovingGoal(goal.id)
+            Button(approving ? "Approving…" : "Approve & Run") { store.approveGoal(in: bot) }
+                .buttonStyle(.borderedProminent)
+                .disabled(approving)
+                .accessibilityLabel("Approve multi-bot goal plan")
+        } else if goal.state == .waiting && bot.sampleProfile == nil {
+            Button("Resume") {
+                if goal.serverGoal == nil, store.openConversation !== bot { store.open(bot) }
+                store.resumeGoal(in: bot)
+            }
+                .disabled(goal.serverGoal == nil && (!store.isIdle(bot) || !store.goalDestinationMatches(bot) || store.herdrWaits(bot).waits))
+                .accessibilityLabel("Resume goal")
+        }
+        if goal.state.active {
+            Button("Stop goal") { store.stopGoal(in: bot) }
+        } else {
+            Button("Dismiss") { store.dismissGoal(in: bot) }
+                .accessibilityLabel("Dismiss goal status")
+        }
+    }
+}
+
+struct LongGoalWaitWarning: View {
+    let bot: Bot
+    let goal: ChatGoal
+    let showsActions: Bool
+
+    var body: some View {
+        if bot.sampleProfile == nil, goal.state == .waiting, let since = goal.waitingSince {
+            let now = Date.now
+            if goal.hasLongWait(at: now) {
+                warning
+            } else {
+                // Refresh once when the threshold passes, even if the workspace stays quiet.
+                let warningDate = since.addingTimeInterval(ChatGoal.waitWarningInterval + 1)
+                TimelineView(.explicit([now, warningDate])) { tick in
+                    if goal.hasLongWait(at: tick.date) { warning }
+                }.id(warningDate)
+            }
+        }
+    }
+
+    private var warning: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("Goal has been waiting for over 2 hours.", systemImage: "clock")
+                .font(.callout).foregroundStyle(AppColor.caution)
+            if showsActions {
+                HStack { GoalActions(bot: bot, goal: goal) }.controlSize(.small)
+            }
+        }
     }
 }

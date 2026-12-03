@@ -215,12 +215,19 @@ extension AppStore {
         openHerdrTerminal(herdrPromptAnswer(for: bot, in: group), name: bot.name)
     }
 
+    func liveTerminalRef(for bot: Bot, sessionID: String? = nil) async throws -> HerdrClient.AgentRef {
+        let backend = try herdrBackend(for: bot)
+        let name = sessionID.map(backend.runtimeName(sessionID:)) ?? backend.agentName
+        guard let agent = backend.client.liveAgent(named: name, in: try await backend.client.workspace()) else {
+            throw BackendError.unavailable("The agent’s terminal is no longer available.")
+        }
+        return agent.ref
+    }
+
     func viewHerdrTerminal(for bot: Bot, sessionID: String? = nil) async {
         do {
-            let backend = try herdrBackend(for: bot)
-            let name = sessionID.map(backend.runtimeName(sessionID:)) ?? backend.agentName
-            guard let agent = backend.client.liveAgent(named: name, in: try await backend.client.workspace()),
-                  openHerdrTerminal(herdrTerminalAnswer(for: bot, agent: agent.ref), name: bot.name) else {
+            let ref = try await liveTerminalRef(for: bot, sessionID: sessionID)
+            guard openHerdrTerminal(herdrTerminalAnswer(for: bot, agent: ref), name: bot.name) else {
                 presentError("The agent’s terminal is no longer available.", reason: .terminal, bot: bot)
                 return
             }
