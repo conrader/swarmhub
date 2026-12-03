@@ -189,7 +189,8 @@ async fn completed_artifact_footer_unblocks_chat_send() {
         .client
         .post(format!("{ORIGIN}/api/agents/t7/42/messages"))
         .bearer_auth(AUTH)
-        .json(&json!({"text":"Continue"}))
+        .header("content-type", "application/json")
+        .body(json!({"text":"Continue"}).to_string())
         .send()
         .await
         .unwrap();
@@ -216,7 +217,8 @@ async fn auth_and_interactive_permissions_keep_chat_blocked() {
             .client
             .post(format!("{ORIGIN}/api/agents/t7/42/messages"))
             .bearer_auth(AUTH)
-            .json(&json!({"text":"Continue"}))
+            .header("content-type", "application/json")
+            .body(json!({"text":"Continue"}).to_string())
             .send()
             .await
             .unwrap();
