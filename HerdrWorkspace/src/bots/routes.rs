@@ -142,7 +142,8 @@ fn last_line(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result<Value> {
         .query_row([&bot.agent_name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
         .optional()?;
     let noted: Option<(String, String, i64)> = db
-        .prepare_cached("SELECT kind,text,at_ms FROM bot_history WHERE bot=?1 ORDER BY id DESC LIMIT 1")?
+        // Only what the phone's chat shows from the bot's history: its notices.
+        .prepare_cached("SELECT kind,text,at_ms FROM bot_history WHERE bot=?1 AND kind='notice' ORDER BY id DESC LIMIT 1")?
         .query_row([&bot.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
     let (kind, state, text, at) = match (said, noted) {
@@ -155,11 +156,38 @@ fn last_line(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result<Value> {
         Some(at) if kind == "task" => &text[at + "\n\nMy first message:\n".len()..],
         _ => text.as_str(),
     };
+    // The workspace's notes come off before the cut, so a long note never fills the line in place of the message.
+    let text = if kind == "task" { without_notes(text) } else { text };
     let mut cut: String = text.chars().take(LAST_CHARS).collect();
     if cut.len() < text.len() {
         cut.push('…');
     }
     Ok(json!({"kind": kind, "state": state, "text": cut, "at_ms": at}))
+}
+
+/// A task without the workspace's notes, as the phone's chat shows it (`Transcript.task`): notes before the
+/// message end at the last paragraph after their lead that is not one of their items; notes after it are cut off.
+/// A task that is only notes keeps just their lead, which the chat shows as "SwarmHub notes for this bot".
+fn without_notes(text: &str) -> &str {
+    let lead = crate::warm::NOTE_LEAD;
+    let mut text = text;
+    if text.starts_with(lead) {
+        let (mut offset, mut start) = (0, None);
+        for (index, part) in text.split("\n\n").enumerate() {
+            if index > 0 && !part.starts_with('-') && !part.starts_with(' ') {
+                start = Some(offset);
+            }
+            offset += part.len() + 2;
+        }
+        match start {
+            Some(start) => text = &text[start..],
+            None => return lead,
+        }
+    }
+    match text.find(&format!("\n\n{lead}")) {
+        Some(at) => &text[..at],
+        None => text,
+    }
 }
 
 async fn list(State(w): State<Workspace>) -> Response {
@@ -1004,6 +1032,44 @@ mod tests {
         let listed = directory(&db).unwrap();
         let jarvis = listed["bots"].as_array().unwrap().iter().find(|bot| bot["name"] == "Jarvis").unwrap()["last"].clone();
         assert_eq!(jarvis["text"], "Hello", "a first task without the standing instructions");
+    }
+
+    #[test]
+    fn the_newest_line_for_the_phone_is_never_the_workspaces_notes() {
+        let (_scratch, history) = testing::journal(&["Long", "Trailing", "Only", "Said"]);
+        let db = history.db().unwrap();
+        let agent = |name: &str| super::super::one(&db, &testing::id_of(name)).unwrap().unwrap().agent_name;
+        let said = |name: &str, kind: &str, text: &str, at: i64| {
+            db.execute(
+                "INSERT INTO journal (core_id,agent,kind,state,text,at_ms) VALUES ('core',?1,?2,'sent',?3,?4)",
+                params![agent(name), kind, text, at],
+            )
+            .unwrap();
+        };
+        // Notes longer than the cut, before what the person typed.
+        let items: String = (0..40).map(|n| format!("- Rule number {n} for this bot, kept by the workspace.\n")).collect();
+        let notes = format!("[SwarmHub notes for the bot \"Long\"] These hold for this whole conversation.\n\n{items}");
+        said("Long", "task", &format!("{notes}\nFree some disk on the build box"), 10);
+        // Notes after what the person typed.
+        said("Trailing", "task", "Check the backups\n\n[SwarmHub notes for the bot \"Trailing\"] Offer first.\n- Ask before deleting.", 10);
+        // Notes and nothing else.
+        said("Only", "task", &notes, 10);
+        // A bot history line the chat does not show is not the newest line either.
+        said("Said", "reply", "Done.", 10);
+        db.execute(
+            "INSERT INTO bot_history (bot,kind,text,at_ms) VALUES (?1,'said','internal copy of a follow-up',20)",
+            [testing::id_of("Said")],
+        )
+        .unwrap();
+        let listed = directory(&db).unwrap();
+        let last = |name: &str| {
+            listed["bots"].as_array().unwrap().iter().find(|bot| bot["name"] == name).unwrap()["last"].clone()
+        };
+        assert_eq!(last("Long")["text"], "Free some disk on the build box");
+        assert_eq!(last("Trailing")["text"], "Check the backups");
+        let only = last("Only")["text"].as_str().unwrap().to_string();
+        assert!(!only.contains("Rule number") && only.starts_with("[SwarmHub notes"), "{only}");
+        assert_eq!((last("Said")["kind"].as_str(), last("Said")["text"].as_str()), (Some("reply"), Some("Done.")));
     }
 
     #[test]

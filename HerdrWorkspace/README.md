@@ -596,7 +596,7 @@ Every route needs the access token, and a `POST` the `Origin` header, as everywh
 }
 ```
 
-`unread` counts the bot's history lines with `unread` set and an id above `read_through`. `checkins` counts planned check-ins, `promises` open promises, `open_exchanges` asks and hand-offs that have not ended. `command` is how an agent's shell runs the commands on this server. `last` is the newest line of the bot's conversation, for a list: a `task` or `reply` of its agent (a first task without the standing instructions before the person's words) or the newest line of its history (`message`, `said`, `notice`, with an empty `state`), whichever is later, cut to 600 characters; `null` when there is none. An older workspace leaves it out.
+`unread` counts the bot's history lines with `unread` set and an id above `read_through`. `checkins` counts planned check-ins, `promises` open promises, `open_exchanges` asks and hand-offs that have not ended. `command` is how an agent's shell runs the commands on this server. `last` is the newest line of the bot's conversation, for a list: a `task` or `reply` of its agent (a first task without the standing instructions before the person's words, and a task without the workspace's `[SwarmHub notes` before or after them; a task that is only notes keeps just that lead) or the newest `notice` of its history (with an empty `state`), whichever is later, cut to 600 characters after the notes are off; `null` when there is none. An older workspace leaves it out.
 
 #### The app's layout
 
