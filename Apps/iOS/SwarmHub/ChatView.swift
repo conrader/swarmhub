@@ -23,11 +23,15 @@ struct ChatView: View {
                         EmptyDestination(title: "No messages yet", symbol: "bubble.left", description: "Write to \(bot.name). Its agent starts on the server if it is not running.")
                             .padding(.top, 60)
                     }
-                    ForEach(chat.lines) { line in
-                        LineView(line: line, bot: bot) { option, choices in
-                            Task { await store.answer(option, to: choices, from: bot) }
+                    ForEach(ChatTimeline.entries(chat.lines)) { entry in
+                        if let day = entry.dayTitle {
+                            DayLine(title: day)
+                        } else if let line = entry.line {
+                            LineView(line: line, time: entry.time) { option, choices in
+                                Task { await store.answer(option, to: choices, from: bot) }
+                            }
+                            .id(line.id)
                         }
-                        .id(line.id)
                     }
                     Color.clear.frame(height: 1).id("end")
                 }
@@ -90,15 +94,32 @@ struct ChatView: View {
     }
 }
 
+/// "Today", "Yesterday" or the date, where a chat's lines move to another day.
+struct DayLine: View {
+    let title: String
+    var body: some View {
+        Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            .padding(.horizontal, 10).padding(.vertical, 3)
+            .background(.quaternary.opacity(0.5), in: Capsule())
+            .frame(maxWidth: .infinity).padding(.vertical, 4)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
 struct LineView: View {
     let line: ChatLine
-    let bot: Bot
+    /// The line's time ("14:05"), shown small under it.
+    var time: String = ""
     let choose: (String, ChatLine.Choices) -> Void
+
+    private var stamp: some View {
+        Text(time).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+    }
 
     var body: some View {
         switch line.role {
         case .system:
-            Text(line.text).font(.caption).foregroundStyle(.secondary)
+            Text(time.isEmpty ? line.text : "\(line.text) · \(time)").font(.caption).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 2)
         case .person:
             VStack(alignment: .trailing, spacing: 3) {
@@ -109,6 +130,7 @@ struct LineView: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
                     .foregroundStyle(.white)
+                if !time.isEmpty { stamp }
             }
             .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 40)
         case .bot:
@@ -141,6 +163,7 @@ struct LineView: View {
                     }
                     .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
                 }
+                if !time.isEmpty { stamp.padding(.leading, 4) }
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 30)
         }

@@ -106,6 +106,22 @@ struct WorkspaceAPI: Sendable {
         return try await get(path)
     }
 
+    /// The Mac's sidebar arrangement, or nil from a workspace that keeps none (an older one answers 404).
+    func layout() async throws -> PhoneLayout? {
+        let (data, response): (Data, URLResponse)
+        do { (data, response) = try await session.data(for: request("/api/app/layout")) }
+        catch { throw Failure.unreachable(error.localizedDescription) }
+        guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
+        if http.statusCode == 404 { return nil }
+        guard http.statusCode == 200 else { throw Failure.http(http.statusCode, "The layout could not be read.") }
+        return try PhoneLayout.decodeAnswer(data)
+    }
+
+    /// The helpers of a bot's running agent, as the Mac's sidebar reads them.
+    func helpers(of agent: Agent) async throws -> HelperList {
+        try await get("/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/helpers")
+    }
+
     func mission(bot: String) async throws -> MissionPage { try await get("/api/bots/\(Self.segment(bot))/mission?limit=60") }
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
 
@@ -157,6 +173,8 @@ struct Agent: Decodable, Sendable, Equatable {
     let state: String
     let createdMs: Int64
     var status: Status? = nil
+    /// False while its program is not ready for a task yet.
+    var ready: Bool? = nil
     var parent: Parent? = nil
     struct Parent: Decodable, Sendable, Equatable {}
 }
@@ -172,6 +190,15 @@ struct Bot: Decodable, Sendable, Identifiable, Equatable {
     var projects: [Int] = []
     var unread: Int = 0
     var readThrough: Int = 0
+    /// The newest line of the bot's conversation, from a workspace that sends it.
+    var last: Last? = nil
+
+    struct Last: Decodable, Sendable, Equatable {
+        let kind: String
+        var state: String = ""
+        let text: String
+        let atMs: Int64
+    }
 }
 
 struct Directory: Decodable, Sendable {

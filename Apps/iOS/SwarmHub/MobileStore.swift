@@ -14,6 +14,15 @@ import SwiftUI
     @Published var refreshing = false
     @Published private(set) var serverVersion: String?
     @Published private(set) var chats: [String: Chat] = [:]
+    /// The Mac's arrangement of the list, from a workspace that keeps it.
+    @Published private(set) var layout: PhoneLayout?
+    /// The server's agents, for each bot's working state.
+    @Published private(set) var workspace: Workspace?
+    /// The helpers of each bot's running agent, by bot id.
+    @Published private(set) var helperLists: [String: HelperList] = [:]
+    @Published private(set) var health = ConnectionHealth()
+    /// Sections folded or opened on this phone, by section id; the Mac's folds otherwise.
+    @Published var folds: [String: Bool] = [:]
 
     struct Chat: Equatable {
         var session: SessionRef?
@@ -81,6 +90,7 @@ import SwiftUI
         try? keychain.remove(Self.tokenAccount)
         defaults.removeObject(forKey: Self.addressKey)
         api = nil; bots = []; missions = [:]; approvals = []; chats = [:]; serverVersion = nil; problem = nil
+        layout = nil; workspace = nil; helperLists = [:]; health = ConnectionHealth(); folds = [:]
     }
 
     // MARK: Reading
@@ -89,10 +99,13 @@ import SwiftUI
         guard let api else { return }
         refreshing = true
         defer { refreshing = false }
+        health.began(at: .now)
         do {
             async let directory = api.bots()
             async let pending = api.approvals()
             async let feed = api.botHistory(bot: "", after: nil, limit: 1)
+            async let agents = api.workspace()
+            async let arrangement = api.layout()
             let found = try await directory
             bots = Self.ordered(found.bots, main: found.main)
             mainBot = found.main
@@ -101,10 +114,52 @@ import SwiftUI
             if let all = (try? await feed)?.missions {
                 missions = Dictionary(all.map { ($0.bot, $0) }, uniquingKeysWith: { $1 })
             }
+            // An older workspace has no layout: the list is then newest first, as the Mac shows it unarranged.
+            if let read = try? await arrangement { layout = read }
+            if let read = try? await agents {
+                workspace = read
+                helperLists = await Self.helpers(of: bots, in: read, api: api)
+            }
             problem = nil
+            health.succeeded(at: .now)
+        } catch WorkspaceAPI.Failure.unreachable(_) {
+            // Shown by the banner only once it lasts (`ConnectionHealth`): one dropped request does not flash it.
+            health.failed(at: .now)
         } catch {
             problem = error.localizedDescription
+            health.failed(at: .now)
         }
+    }
+
+    /// Each running bot's helpers, read side by side. A bot whose list can't be read shows none this time.
+    nonisolated static func helpers(of bots: [Bot], in workspace: Workspace, api: WorkspaceAPI) async -> [String: HelperList] {
+        await withTaskGroup(of: (String, HelperList?).self) { group in
+            for bot in bots {
+                guard let agent = liveAgent(of: bot, in: workspace) else { continue }
+                group.addTask { (bot.id, try? await api.helpers(of: agent)) }
+            }
+            var lists: [String: HelperList] = [:]
+            for await (id, list) in group { if let list { lists[id] = list } }
+            return lists
+        }
+    }
+
+    var serverName: String { api?.base.host ?? "the server" }
+
+    func activity(of bot: Bot) -> BotActivity {
+        BotListModel.activity(bot, workspace: workspace, helpers: helperLists[bot.id], approvals: approvals)
+    }
+
+    func helperRows(of bot: Bot, now: Date = .now) -> [HelperRow] {
+        helperLists[bot.id].map { BotListModel.helperRows($0, now: now) } ?? []
+    }
+
+    func look(of bot: Bot) -> PhoneLayout.Look? { layout?.bots[bot.id.lowercased()] }
+
+    /// A helper's conversation, read-only.
+    func helperTranscript(_ session: SessionRef) async throws -> [ChatLine] {
+        guard let api else { return [] }
+        return Transcript.lines(from: try await api.history(session).items)
     }
 
     /// The main bot first, then the ones with unread lines, then by name.
