@@ -89,6 +89,18 @@ import Testing
         #expect(opened.map(\.absoluteString) == [tokenPage])
     }
 
+    @Test func visibleLinkOpensWhileItsRowIsMissingFromTheSelectionIndex() throws {
+        var opened: [URL] = []
+        let (selection, window) = mounted("[PR #389](\(pull))") { row in
+            row.environment(\.openURL, OpenURLAction { opened.append($0); return .handled })
+        }
+        defer { window.contentView = nil }
+        selection.characters.show(UUID(), rows: []) { _ in "" }
+        try click("PR #389", selection: selection, window: window)
+        #expect(opened.map(\.absoluteString) == [pull])
+        #expect(selection.characters.range == nil)
+    }
+
     @Test func unhandledReplyClickReachesTheGuardedWindowOpener() throws {
         let probe = UUID().uuidString
         let (selection, window) = mounted("[PR #389](\(pull))") { $0.openingExternalLinks(probe: probe) }
