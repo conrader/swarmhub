@@ -728,6 +728,8 @@ mod job_delivery {
         machines: Vec<Value>,
         writes: Vec<Value>,
         launches: usize,
+        screen: String,
+        status_pty: Option<std::fs::File>,
         hold_reply: Option<Arc<Notify>>,
         before_guarded_write: Option<Value>,
         reject_next_send: Option<&'static str>,
@@ -779,6 +781,12 @@ mod job_delivery {
             Self { state, wrote, task }
         }
 
+        pub(super) fn artifact_terminal(&self, screen: &str, pty: std::fs::File) {
+            let mut state = self.state.lock().unwrap();
+            state.screen = screen.to_owned();
+            state.status_pty = Some(pty);
+        }
+
         pub(super) fn agents(&self, agents: Vec<Value>) {
             self.state.lock().unwrap().agents = agents;
         }
@@ -807,7 +815,22 @@ mod job_delivery {
                 }
                 "machine.list" => json!({"machines":self.machines}),
                 "terminal.list" => json!({"terminals":self.agents}),
+                "terminal.read" => json!({"text":self.screen, "complete":true}),
+                "terminal.kill" => {
+                    let agent = self.agents.iter_mut().find(|a| a["address"] == p["terminal"]).unwrap();
+                    assert!(matches!(agent["status"]["state"].as_str(), Some("idle" | "done")));
+                    agent["state"] = json!("finished");
+                    self.writes.push(q.clone());
+                    agent.clone()
+                }
                 "terminal.get" => {
+                    if let Some(pty) = &mut self.status_pty {
+                        let mut bytes = [0; 128];
+                        if let Ok(n) = pty.read(&mut bytes) {
+                            assert_eq!(&bytes[..n], b"\x1b]7501;state=done\x1b\\");
+                            self.agents[0]["status"] = json!({"state":"done"});
+                        }
+                    }
                     let Some(agent) = self.agents.iter().find(|agent| agent["address"] == p["terminal"]) else {
                         return (Err("not_found"), None);
                     };
@@ -845,6 +868,7 @@ mod job_delivery {
                     {
                         return (Err("status_mismatch"), None);
                     }
+                    if agent["status"]["state"] == "blocked" { return (Err("blocked"), None); }
                     agent["status"] = json!({"state":"working"});
                     self.writes.push(p.clone());
                     wrote.notify_one();
@@ -2222,3 +2246,4 @@ mod outbound_delivery;
 
 mod team_registration;
 mod bot_final_status;
+mod fleet_stalls;

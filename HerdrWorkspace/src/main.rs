@@ -824,7 +824,14 @@ struct WorkspaceQuery {
 
 async fn workspace_state(State(w): State<Workspace>, Query(query): Query<WorkspaceQuery>) -> Result<Json<serde_json::Value>, ApiError> {
     let hello = w.core.identify().await?;
-    let (agents, templates) = tokio::try_join!(w.core.agents(), w.core.templates())?;
+    let (mut agents, templates) = tokio::try_join!(w.core.agents(), w.core.templates())?;
+    for agent in &mut agents {
+        if antigravity_agent::artifact_footer(agent)
+            && let Some(updated) = antigravity_agent::recover_footer(&w, agent).await
+        {
+            *agent = updated;
+        }
+    }
     let catalog = runtimes::Catalog::load(w.history.file());
     let templates = runtimes::beta_last(
         templates
@@ -1067,16 +1074,22 @@ async fn launch_agent(
     };
     // The agent of a registered bot reads the workspace's notes for bots with its first task (`bots`).
     let bot_note = bots::launch_note_for(&w, &body.name, &connected_ais)?;
+    let folder = core::bot_workspace(body.workspace_id.as_deref(), &body.name)
+        .map_err(|_| Failure::Input("Could not prepare this bot’s private workspace folder."))?;
+    let carry = match (&bot_note, &folder) {
+        (Some((id, _)), Some(folder)) if body.workspace_id.as_ref().is_none_or(|owner| owner.eq_ignore_ascii_case(id)) =>
+            bots::rotation::stage_handoff(&*w.history.db()?, id, folder)?,
+        _ => None,
+    };
     let hints: Vec<&str> = body
         .collect_results
         .then_some(warm::RESULTS_HINT)
         .into_iter()
         .chain(project_hint.as_deref())
+        .chain(carry.as_ref().map(|(_, hint)| hint.as_str()))
         .chain(bot_note.as_ref().map(|(_, note)| note.as_str()))
         .chain(w.vault.as_ref().map(|_| vault::NOTE))
         .collect();
-    let folder = core::bot_workspace(body.workspace_id.as_deref(), &body.name)
-        .map_err(|_| Failure::Input("Could not prepare this bot’s private workspace folder."))?;
     if let Some(folder) = &folder
         && serde_json::from_str::<serde_json::Value>(&runtime)
             .ok()
@@ -1224,7 +1237,7 @@ async fn launch_agent(
     } else {
         None
     };
-    if let Some((directory, _)) = staged {
+    for (directory, _) in staged.into_iter().chain(carry) {
         // The agent will read these paths after launch, including when a reply is disconnected.
         let _ = directory.keep();
     }
@@ -2092,21 +2105,29 @@ async fn end_if_idle(
         None => unused,
         _ => false,
     };
-    let parents = helpers::parents(&w.history, &hello.core.id, &agents)?;
+    if !idle || (request.unused_only && !unused) {
+        return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
+    }
+    check_rollover(&w, &hello.core.id, &agents, agent, key)?;
+    Ok(Json(w.core.end(agent).await?))
+}
+
+fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &core::Terminal, key: &str) -> Result<(), ApiError> {
+    let parents = helpers::parents(&w.history, core, agents)?;
     let helper_busy = agents.iter().filter(|a| a.state == "live").any(|a| {
         a.launch_key().and_then(|key| parents.get(key)).and_then(Option::as_ref)
-            .is_some_and(|p| p.address == id && p.created_ms == created)
+            .is_some_and(|p| p.address == agent.address && p.created_ms == agent.created_ms)
             && !a.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
     });
-    if !idle || helper_busy || (request.unused_only && !unused) || w.approvals.waits_on(key)? {
+    if helper_busy || w.approvals.waits_on(key)? {
         return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
     }
     let pending: bool = w.history.db()?.query_row(
         "SELECT EXISTS(SELECT 1 FROM journal WHERE core_id=? AND address=? AND created_ms=? AND kind='task' AND state='pending')",
-        rusqlite::params![request.expected_core, id, created], |row| row.get(0)
+        rusqlite::params![core, agent.address, agent.created_ms], |row| row.get(0)
     ).map_err(StoreError::from)?;
     if pending { return Err(ApiError::Conflict("The existing session has a pending delivery.")); }
-    Ok(Json(w.core.end(agent).await?))
+    Ok(())
 }
 
 async fn end(

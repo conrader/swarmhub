@@ -321,6 +321,7 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             plans::fire_due(ctx)?;
             plans::unanswered(ctx)?;
             plans::raise_due(ctx)?;
+            super::stalls::notice(ctx)?;
             goals::overdue(ctx)?;
             goals::advance(ctx)?;
             super::missions::overdue(ctx)?;
@@ -1054,6 +1055,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             Err(why) => return Outcome::Failed(format!("its agent could not be started: {why}")),
         },
     };
+    let agent = if crate::antigravity_agent::artifact_footer(&agent) {
+        crate::antigravity_agent::recover_footer(w, &agent).await.unwrap_or(agent)
+    } else { agent };
     // A pending desk review can precede the terminal's blocked status.
     let Some(launch) = agent.launch_key() else { return Outcome::Later; };
     if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
@@ -1231,6 +1235,13 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     let (Ok(hello), Ok(agents)) = (w.core.identify().await, w.core.agents().await) else {
         return;
     };
+    for agent in &agents {
+        if crate::antigravity_agent::artifact_footer(agent) {
+            crate::antigravity_agent::recover_footer(w, agent).await;
+        } else if super::rotation::ready(agent) {
+            let _ = super::rotation::rotate_if_due(w, &hello.core.id, agent).await;
+        }
+    }
     let at = now();
     let mut flags: Vec<(&str, String, String)> = Vec::new();
     let mut gemini_probes: Vec<(usize, String, Option<(String, bool)>)> = Vec::new();

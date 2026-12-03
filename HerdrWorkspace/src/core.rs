@@ -71,11 +71,15 @@ impl Hello {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Status {
     pub state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub app: String,
+    #[serde(default, skip_serializing)]
+    pub msg: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -92,6 +96,10 @@ pub struct Terminal {
     pub name: Option<String>,
     pub state: String,
     pub status: Option<Status>,
+    #[serde(default, skip_serializing)]
+    pub status_ms: Option<i64>,
+    #[serde(default, skip_serializing)]
+    pub pid: Option<u32>,
     pub template: Option<String>,
     pub created_ms: u64,
     pub exit_code: Option<i32>,
