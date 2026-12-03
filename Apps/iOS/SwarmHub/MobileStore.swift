@@ -42,8 +42,14 @@ import SwiftUI
     /// A pairing link opened from the Camera app, waiting for the setup screen (or for confirmation to switch).
     @Published var pendingPairing: Pairing?
 
-    init(defaults: UserDefaults = .standard) {
+    /// `api`: a server to use as it is, without the saved one (tests).
+    init(defaults: UserDefaults = .standard, api given: WorkspaceAPI? = nil) {
         self.defaults = defaults
+        if let given {
+            address = given.base.absoluteString
+            api = given
+            return
+        }
         #if DEBUG
         // Debug builds only: connect from launch arguments, without the Keychain (`-ServerAddress URL -ServerToken HEX`).
         let arguments = UserDefaults(suiteName: nil) ?? .standard
@@ -104,11 +110,15 @@ import SwiftUI
             async let directory = api.bots()
             async let pending = api.approvals()
             async let feed = api.botHistory(bot: "", after: nil, limit: 1)
-            async let agents = api.workspace()
+            async let agents = api.workspace(codejobs: true)
             async let arrangement = api.layout()
             let found = try await directory
             bots = Self.ordered(found.bots, main: found.main)
             mainBot = found.main
+            // The server answered: that is what the banner is about. The reads below fill in the list; one that is
+            // slow or fails (a bot's helpers above all) does not make the server unreachable.
+            problem = nil
+            health.succeeded(at: .now)
             // Approvals are read on their own: a reading that fails must not stop the bots and missions.
             do { approvals = try await pending.pending; approvalsProblem = nil } catch { approvalsProblem = error.localizedDescription }
             if let all = (try? await feed)?.missions {
@@ -121,8 +131,6 @@ import SwiftUI
                 workspace = read
                 helperLists = await Self.helpers(of: bots, in: read, api: api)
             }
-            problem = nil
-            health.succeeded(at: .now)
         } catch WorkspaceAPI.Failure.unreachable(_) {
             // Shown by the banner only once it lasts (`ConnectionHealth`): one dropped request does not flash it.
             health.failed(at: .now)

@@ -206,8 +206,9 @@ enum BotListModel {
 
     // MARK: State
 
-    /// From the same signals the Mac reads: the agent's status on the server (working, or starting; blocked is
-    /// waiting at a question), a tool action waiting for approval, and helpers that are working or owe an answer.
+    /// From the same signals the Mac reads (`isWorking`, `hasActiveCodingAgent`): the agent's status on the server
+    /// (working, or starting; blocked is waiting at a question), a tool action waiting for approval, helpers that are
+    /// working or owe an answer, and the bot's code jobs that are working.
     static func activity(_ bot: Bot, workspace: Workspace?, helpers: HelperList?, approvals: [Approvals.Pending]) -> BotActivity {
         let agent = workspace.flatMap { MobileStore.liveAgent(of: bot, in: $0) }
         if agent?.status?.state == "blocked" { return .waiting }
@@ -215,6 +216,7 @@ enum BotListModel {
         if agent?.status?.state == "working" || (agent?.ready == false) { return .working }
         if let helpers, helpers.helpers.contains(where: { $0.isWorking || ($0.isLive && $0.answered != true) })
             || helpers.threads.contains(where: { $0.state == "working" }) { return .working }
+        if let workspace, workspace.codejobs.contains(where: { $0.isWorking && $0.owner.lowercased() == bot.id.lowercased() }) { return .working }
         return .idle
     }
 
@@ -267,44 +269,43 @@ enum BotListModel {
 
     // MARK: Text
 
-    /// The newest line as the chat would show it, on one line; the person's own lines start with "You:".
+    /// The newest line as the chat would show it, on one line; the person's own lines start with "You:". Only kinds
+    /// the chat shows (its agent's tasks and replies, the workspace's notices); anything else has no preview.
     static func preview(_ last: Bot.Last?) -> String? {
         guard let last else { return nil }
-        var text: String
-        var mine = false
+        let line: ChatLine?
         switch last.kind {
         case "task", "reply":
-            guard let line = Transcript.line(HistoryPage.Item(id: 0, kind: last.kind, state: last.state, text: last.text, atMs: last.atMs)) else { return nil }
-            text = line.text.isEmpty ? (line.choices?.prompt ?? "") : line.text
-            mine = line.role == .person
+            line = Transcript.line(HistoryPage.Item(id: 0, kind: last.kind, state: last.state, text: last.text, atMs: last.atMs))
         default:
-            text = last.text
+            line = Transcript.line(BotHistory.Entry(id: 0, kind: last.kind, text: last.text, atMs: last.atMs, unread: false))
         }
+        guard let line else { return nil }
+        var text = line.text.isEmpty ? (line.choices?.prompt ?? "") : line.text
+        let mine = line.role == .person
         text = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !text.isEmpty else { return nil }
         return mine ? "You: " + text : text
     }
 
-    /// Today the clock ("14:05"), then "Yesterday", the weekday within a week, the day and month this year, and the
-    /// full date before that.
+    /// Today the clock ("14:05"), then "Yesterday" in the phone's language, the weekday within a week, the day and
+    /// month this year, and the full date before that. A time a little ahead of the phone's clock (the server's
+    /// clock runs ahead, up to a day) shows the clock too, never a date.
     static func listTime(_ ms: Int64, now: Date = .now, calendar: Calendar = .current) -> String {
         let date = Date(timeIntervalSince1970: Double(ms) / 1000)
-        let format = DateFormatter()
-        format.calendar = calendar
-        format.locale = calendar.locale ?? .current
-        format.timeZone = calendar.timeZone
-        if calendar.isDate(date, inSameDayAs: now) {
-            format.setLocalizedDateFormatFromTemplate("jjmm")
-        } else if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
-            return "Yesterday"
-        } else if let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day, days < 7, days > 0 {
-            format.setLocalizedDateFormatFromTemplate("EEE")
-        } else if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
-            format.setLocalizedDateFormatFromTemplate("dMMM")
-        } else {
-            format.dateStyle = .short
+        if calendar.isDate(date, inSameDayAs: now) || (date > now && date.timeIntervalSince(now) < 86_400) {
+            return DateFormats.formatter("jjmm", calendar: calendar).string(from: date)
         }
-        return format.string(from: date)
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
+            return DateFormats.relativeDay(-1, calendar: calendar)
+        }
+        if let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day, days < 7, days > 0 {
+            return DateFormats.formatter("EEE", calendar: calendar).string(from: date)
+        }
+        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            return DateFormats.formatter("dMMM", calendar: calendar).string(from: date)
+        }
+        return DateFormats.formatter("short", calendar: calendar).string(from: date)
     }
 
     // MARK: Avatars
@@ -338,9 +339,7 @@ struct ChatTimeline {
     }
 
     static func entries(_ lines: [ChatLine], now: Date = .now, calendar: Calendar = .current) -> [Entry] {
-        let clock = DateFormatter()
-        clock.calendar = calendar; clock.locale = calendar.locale ?? .current; clock.timeZone = calendar.timeZone
-        clock.setLocalizedDateFormatFromTemplate("jjmm")
+        let clock = DateFormats.formatter("jjmm", calendar: calendar)
         var entries: [Entry] = []
         var day: DateComponents?
         for line in lines {
@@ -357,12 +356,12 @@ struct ChatTimeline {
     }
 
     static func dayTitle(_ date: Date, now: Date, calendar: Calendar) -> String {
-        if calendar.isDate(date, inSameDayAs: now) { return "Today" }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) { return "Yesterday" }
-        let format = DateFormatter()
-        format.calendar = calendar; format.locale = calendar.locale ?? .current; format.timeZone = calendar.timeZone
-        format.setLocalizedDateFormatFromTemplate(calendar.component(.year, from: date) == calendar.component(.year, from: now) ? "EEEEdMMMM" : "EEEEdMMMMy")
-        return format.string(from: date)
+        if calendar.isDate(date, inSameDayAs: now) { return DateFormats.relativeDay(0, calendar: calendar) }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
+            return DateFormats.relativeDay(-1, calendar: calendar)
+        }
+        let template = calendar.component(.year, from: date) == calendar.component(.year, from: now) ? "EEEEdMMMM" : "EEEEdMMMMy"
+        return DateFormats.formatter(template, calendar: calendar).string(from: date)
     }
 }
 
@@ -399,9 +398,39 @@ struct ConnectionHealth: Equatable {
     }
 
     static func updatedText(_ date: Date, calendar: Calendar = .current) -> String {
-        let format = DateFormatter()
-        format.calendar = calendar; format.locale = calendar.locale ?? .current; format.timeZone = calendar.timeZone
-        format.setLocalizedDateFormatFromTemplate("jjmm")
-        return "Updated " + format.string(from: date)
+        "Updated " + DateFormats.formatter("jjmm", calendar: calendar).string(from: date)
+    }
+}
+
+/// Date formatters made once per format, language, calendar and time zone: making one is slow, and the list and the
+/// chat format a time for every row on every render.
+enum DateFormats {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var made: [String: DateFormatter] = [:]
+
+    /// `template` is a `setLocalizedDateFormatFromTemplate` template, or "relative" for "Today" and "Yesterday".
+    static func formatter(_ template: String, calendar: Calendar) -> DateFormatter {
+        let locale = calendar.locale ?? .current
+        let key = [template, locale.identifier, calendar.timeZone.identifier, "\(calendar.identifier)"].joined(separator: "|")
+        return lock.withLock {
+            if let formatter = made[key] { return formatter }
+            let formatter = DateFormatter()
+            formatter.calendar = calendar; formatter.locale = locale; formatter.timeZone = calendar.timeZone
+            switch template {
+            case "relative": formatter.dateStyle = .medium; formatter.timeStyle = .none; formatter.doesRelativeDateFormatting = true
+            case "short": formatter.dateStyle = .short; formatter.timeStyle = .none
+            default: formatter.setLocalizedDateFormatFromTemplate(template)
+            }
+            made[key] = formatter
+            return formatter
+        }
+    }
+
+    /// "Today" (0) or "Yesterday" (-1) in the calendar's language ("Dzisiaj", "Wczoraj"). The system words are
+    /// relative to the real clock, so they are read off a day that far from it; the caller has already decided
+    /// which day the date is relative to its own `now`.
+    static func relativeDay(_ offset: Int, calendar: Calendar) -> String {
+        let day = calendar.date(byAdding: .day, value: offset, to: Date()) ?? Date()
+        return formatter("relative", calendar: calendar).string(from: day)
     }
 }

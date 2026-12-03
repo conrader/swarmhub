@@ -71,8 +71,8 @@ struct WorkspaceAPI: Sendable {
         }
     }
 
-    func get<T: Decodable>(_ path: String, as type: T.Type = T.self) async throws -> T {
-        try await send(request(path), as: type)
+    func get<T: Decodable>(_ path: String, as type: T.Type = T.self, timeout: TimeInterval = 20) async throws -> T {
+        try await send(request(path, timeout: timeout), as: type)
     }
 
     func post<T: Decodable>(_ path: String, json: Any, as type: T.Type = T.self) async throws -> T {
@@ -89,7 +89,8 @@ struct WorkspaceAPI: Sendable {
 
     // MARK: Reading
 
-    func workspace() async throws -> Workspace { try await get("/api/workspace") }
+    /// `codejobs`: with the code jobs on the server's hosts, which the list counts as work like the Mac.
+    func workspace(codejobs: Bool = false) async throws -> Workspace { try await get(codejobs ? "/api/workspace?codejobs=true" : "/api/workspace") }
     func bots() async throws -> Directory { try await get("/api/bots") }
     func profiles() async throws -> [Profile] { try await get("/api/profiles") }
 
@@ -117,9 +118,10 @@ struct WorkspaceAPI: Sendable {
         return try PhoneLayout.decodeAnswer(data)
     }
 
-    /// The helpers of a bot's running agent, as the Mac's sidebar reads them.
+    /// The helpers of a bot's running agent, as the Mac's sidebar reads them. A short wait: the list shows none
+    /// for that bot this time rather than hold up the refresh.
     func helpers(of agent: Agent) async throws -> HelperList {
-        try await get("/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/helpers")
+        try await get("/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/helpers", timeout: 8)
     }
 
     func mission(bot: String) async throws -> MissionPage { try await get("/api/bots/\(Self.segment(bot))/mission?limit=60") }
@@ -164,6 +166,25 @@ struct Workspace: Decodable, Sendable {
     var agents: [Agent] = []
     var templates: [Template] = []
     var botMissions: Bool? = nil
+    /// Code jobs on the server's hosts (`?codejobs=true`), as the Mac reads them for a bot's working state.
+    var codejobActivity: CodejobActivity? = nil
+
+    var codejobs: [CodejobActivity.Job] { codejobActivity?.hosts?.flatMap(\.jobs) ?? [] }
+
+    struct CodejobActivity: Decodable, Sendable {
+        struct Host: Decodable, Sendable { let host: String; var jobs: [Job] = [] }
+        struct Job: Decodable, Sendable, Equatable {
+            let owner: String
+            let job: String
+            let state: String
+            var provider: String? = nil
+            /// The Mac's `CodejobActivity.Job.isWorking`.
+            var isWorking: Bool { state == "working" && provider != nil }
+        }
+        /// A feed this app can't read is no feed: the agents are still read.
+        let hosts: [Host]?
+        init(from decoder: Decoder) throws { hosts = try? decoder.singleValueContainer().decode([Host].self) }
+    }
 }
 
 struct Agent: Decodable, Sendable, Equatable {

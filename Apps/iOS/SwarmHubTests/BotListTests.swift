@@ -142,3 +142,107 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     let derived = GrokDefaultLook.mark(for: "seed")
     #expect(odd?.type == AvatarKitMap.body(for: derived.shape).type && odd?.hex == AvatarColour(rawValue: derived.colour)?.hex)
 }
+
+@Test func aBotWhoseCodeJobIsWorkingIsWorkingLikeOnTheMac() throws {
+    let id = "6c1f0a52-8b0e-4a53-9a43-0d1d3b2f9e01"
+    let infra = bot(id, "Infra")
+    func workspace(_ state: String, provider: String?) throws -> Workspace {
+        let provider = provider.map { #""\#($0)""# } ?? "null"
+        return try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"""
+        {"core":"c","agents":[],"templates":[],
+         "codejob_activity":[{"host":"build","complete":true,"jobs":[{"owner":"\#(id.uppercased())","job":"j1","state":"\#(state)","provider":\#(provider)}]}]}
+        """#.utf8))
+    }
+    #expect(BotListModel.activity(infra, workspace: try workspace("working", provider: "codex"), helpers: nil, approvals: []) == .working,
+            "no agent running, but its code job works")
+    #expect(BotListModel.activity(infra, workspace: try workspace("queued", provider: nil), helpers: nil, approvals: []) == .idle)
+    #expect(BotListModel.activity(infra, workspace: try workspace("ended", provider: "codex"), helpers: nil, approvals: []) == .idle)
+    #expect(BotListModel.activity(bot("other", "Other"), workspace: try workspace("working", provider: "codex"), helpers: nil, approvals: []) == .idle)
+    // A feed this app can't read does not stop the agents.
+    let odd = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c","agents":[],"templates":[],"codejob_activity":{"x":1}}"#.utf8))
+    #expect(odd.codejobs.isEmpty)
+}
+
+@Test func thePreviewShowsOnlyWhatTheChatShows() {
+    func last(_ kind: String, _ text: String) -> Bot.Last { .init(kind: kind, state: "", text: text, atMs: 1) }
+    #expect(BotListModel.preview(last("said", "An internal copy")) == nil)
+    #expect(BotListModel.preview(last("message", "From another bot")) == nil)
+    #expect(BotListModel.preview(last("notice", "Goal  completed.")) == "Goal completed.")
+}
+
+@Test func timesSayYesterdayInThePhonesLanguageAndASlightlyLaterClockShowsTheTime() {
+    var polish = warsaw
+    polish.locale = Locale(identifier: "pl_PL")
+    #expect(BotListModel.listTime(ms(now.addingTimeInterval(-86_400)), now: now, calendar: polish) == "Wczoraj")
+    #expect(ChatTimeline.dayTitle(now.addingTimeInterval(-86_400), now: now, calendar: polish) == "Wczoraj")
+    #expect(ChatTimeline.dayTitle(now, now: now, calendar: polish) == "Dzisiaj")
+    // A server clock a little ahead of the phone's, just before midnight: the time, not tomorrow's date.
+    let lateEvening = Date(timeIntervalSince1970: 1_796_338_770) // 2026-12-03 23:59:30 in Warsaw
+    #expect(BotListModel.listTime(ms(lateEvening.addingTimeInterval(90)), now: lateEvening, calendar: warsaw) == "00:01")
+    #expect(BotListModel.listTime(ms(now.addingTimeInterval(120)), now: now, calendar: warsaw) == "15:02")
+}
+
+@Test func dateFormattersAreMadeOncePerFormat() {
+    let first = DateFormats.formatter("jjmm", calendar: warsaw), again = DateFormats.formatter("jjmm", calendar: warsaw)
+    #expect(first === again)
+    var polish = warsaw
+    polish.locale = Locale(identifier: "pl_PL")
+    #expect(DateFormats.formatter("jjmm", calendar: polish) !== first, "another language is another formatter")
+}
+
+/// A workspace that answers everything at once except a bot's helpers, which wait until let go.
+private final class SlowHelpers: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var held: [SlowHelpers] = []
+    nonisolated(unsafe) static var paths: [String] = []
+    nonisolated(unsafe) static var helperTimeout: TimeInterval?
+    static let lock = NSLock()
+
+    static func release() {
+        let waiting = lock.withLock { let all = held; held = []; return all }
+        for request in waiting { request.answer(200, #"{"core":"c","parent":{"address":"t1","created_ms":1},"helpers":[]}"#) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        Self.lock.withLock { Self.paths.append(url.path + (url.query.map { "?" + $0 } ?? "")) }
+        if url.path.hasSuffix("/helpers") {
+            Self.lock.withLock { Self.held.append(self); Self.helperTimeout = request.timeoutInterval }
+            return
+        }
+        switch url.path {
+        case "/api/bots": answer(200, #"{"bots":[{"id":"j","name":"Jarvis","agent_name":"jarvis-j","main":true,"template":"","model":"","instructions":"","projects":[],"unread":0,"read_through":0}],"main":"j"}"#)
+        case "/api/approvals": answer(200, #"{"pending":[]}"#)
+        case "/api/bots/history": answer(200, #"{"items":[],"more":false}"#)
+        case "/api/workspace": answer(200, #"{"core":"c","agents":[{"address":"t1","name":"jarvis-j","state":"live","created_ms":1}],"templates":[]}"#)
+        default: answer(404, #"{"error":"no route"}"#)
+        }
+    }
+
+    private func answer(_ status: Int, _ body: String) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor @Test func aSlowHelperReadDoesNotSayTheServerCantBeReached() async throws {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [SlowHelpers.self]
+    var api = WorkspaceAPI(base: URL(string: "https://studio.test")!, token: String(repeating: "a", count: 64))
+    api.session = URLSession(configuration: configuration)
+    let store = MobileStore(defaults: UserDefaults(suiteName: "slow-\(UUID().uuidString)")!, api: api)
+    let refresh = Task { await store.refresh() }
+    for _ in 0..<200 where SlowHelpers.lock.withLock({ SlowHelpers.held.isEmpty }) { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(SlowHelpers.lock.withLock { !SlowHelpers.held.isEmpty }, "the helpers were asked for")
+    #expect(store.health.lastSuccess != nil, "the directory answered: the server is reachable")
+    #expect(store.health.banner(at: Date().addingTimeInterval(30)) == nil, "however long the helpers take")
+    #expect(SlowHelpers.lock.withLock { SlowHelpers.helperTimeout } == 8)
+    #expect(SlowHelpers.lock.withLock { SlowHelpers.paths }.contains("/api/workspace?codejobs=true"), "code jobs are read with the agents")
+    SlowHelpers.release()
+    await refresh.value
+    #expect(store.bots.map(\.id) == ["j"] && store.helperLists["j"] != nil)
+}
