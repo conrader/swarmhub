@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Fleet-wide facts are written once and seen by every bot on its next turn; FYI tells, autonomy notices and reminders ride along with real work instead of waking bots; several waiting notices cost one turn; check-ins don't fire into a bot that is already busy; a bot whose provider runs out of quota keeps working on a fallback model and goes back when the quota resets.
+**Goal:** Fleet-wide facts are written once and seen by every bot on its next turn; FYI tells, autonomy notices and reminders ride along with real work instead of waking bots; several waiting notices cost one turn; check-ins don't fire into a bot that is already busy; a bot whose provider runs out of quota keeps working on a fallback model and goes back when the quota resets; the Mac app no longer overwrites bot changes made on the server.
 
 **Architecture:** A new journal table `fleet_notes` rendered (changed-since-last-seen only) into the existing per-turn person-profile suffix (`person_profile::prompt`). Quiet delivery is a new `bot_outbox` state `deferred` that `desk::deliver` prepends to the next real task. `desk::drain` merges pending `outcome`/`note` rows per bot. App gets a Fleet notes section.
 
@@ -32,6 +32,7 @@
 3. Fleet notes text with newlines, `[/SwarmHub person profile]` or control characters: rejected on write, never breaks the prompt block — test in Task 2.
 4. Five job wakes for one bot within seconds: one turn containing five sections, all five rows marked typed together; a failed typing leaves all five pending — test in Task 7.
 5. A recurring check-in when the bot had a turn 2 minutes ago: postponed by the gap, not dropped, and fires later — test in Task 6.
+7. Two Macs, or a Mac and Jarvis, editing different fields of one bot within a minute: both edits survive and neither Mac re-sends forever — test in Task 11.
 6. A sign-in error or crash that mentions "limit" in passing must not count as a quota event; and the fallback provider running out too must stop, not ping-pong — tests in Task 9.
 
 ---
@@ -216,3 +217,22 @@
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `swift build && swift test --filter HerdrFleetNotesTests` — PASS.
 - [ ] **Step 5: Commit** "App: shows and configures the quota fallback".
+
+### Task 11: The Mac app stops overwriting server-side bot changes
+
+**Files:**
+- Modify: `HerdrWorkspace/src/bots.rs` (`revision` column via migration, bump in `register` and every other bot writer, `base_revision` check), `HerdrWorkspace/src/bots/routes.rs` (`GET /api/bots` returns `revision`; `POST /api/bots` per-bot 409 body), new `HerdrWorkspace/src/migrate-bot-revision.sql`; `Sources/AgentApp/Backends/HerdrTeam.swift` (`TeamMember` optional fields, `revision`), `Sources/AgentApp/Stores/AppStore+HerdrTeam.swift:101-200` (`ensureTeam`), a new `Sources/AgentApp/Models/TeamSync.swift` for the pure merge rules
+- Test: `Tests/AgentAppTests/TeamSyncTests.swift`; Rust tests in `bots.rs`
+
+**Interfaces:**
+- Server: `Bot.revision: i64`; `Registration.base_revision: Option<i64>`; when `base_revision` is given and older than the row's, and a field in the request also changed on the server since (compare to the request's `base` values when sent, otherwise refuse only when the sent value differs from the current one), answer per bot `{"id", "conflict": true, "bot": <current>}` with HTTP 409 for a single-bot request, or in a `conflicts` array for a batch while applying the others.
+- App: `nonisolated enum TeamSync` with `static func plan(local: TeamMember, synced: TeamMember?, server: TeamMember?) -> (adopt: TeamMember?, send: PartialMember?)` — `adopt` = local with server-changed, locally-unedited fields taken from server; `send` = only the locally edited fields (+ `base_revision`), nil when nothing was edited; a bot absent on the server sends whole.
+- The synced copies persist with the app's store (so a restart doesn't turn every bot into "edited").
+
+- [ ] **Step 1: Failing tests:**
+  - Rust: `any_change_bumps_the_revision`, `a_stale_base_that_touches_a_server_changed_field_is_refused`, `a_stale_base_on_a_different_field_merges`, `a_registration_without_base_behaves_as_today`.
+  - Swift (`TeamSyncTests`): `aServerEditIsAdoptedWhenNotEditedLocally` (server instructions changed 6.1→6.2, app unchanged → adopt, send nil), `anUneditedBotSendsNothing`, `aLocalEditSendsOnlyThatField`, `bothSidesEditingDifferentFieldsMerge`, `bothEditingTheSameFieldKeepsTheLocalEditAndReportsIt`, `aBotTheServerHasNeverSeenIsSentWhole`, `syncedCopiesSurviveARestart`.
+- [ ] **Step 2: Run** `cargo test --bin swarmhub-herdr bots::tests` and `swift test --filter TeamSyncTests` — FAIL.
+- [ ] **Step 3: Implement**; remove the unconditional 5-minute full re-send in `ensureTeam` (keep the cached-hash shortcut for unchanged rounds).
+- [ ] **Step 4: Run** the same plus `swift build` and the full `cargo test --bin swarmhub-herdr` — PASS except the known failure.
+- [ ] **Step 5: Commit** "The Mac app keeps bot changes made on the server".

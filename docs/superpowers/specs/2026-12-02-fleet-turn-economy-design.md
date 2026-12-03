@@ -33,6 +33,12 @@ traffic rides along with real work; notices waiting for one bot cost one turn, n
    provider says its quota or usage limit is used up, the bot keeps working on the next fallback model, with the
    chat so far, until the quota resets; then it goes back. Nobody has to switch models by hand.
 
+8. **The Mac app stops overwriting server-side bot changes** (added by Konrad 2026-12-03). Today
+   `ensureTeam` (`AppStore+HerdrTeam.swift:112-160`) re-sends every bot's full record (`POST /api/bots`) at least every
+   5 minutes, so an edit made on the server (by Jarvis, the API, another Mac, or by hand) is reverted; this reverted the
+   gpt-6.1→6.2 instruction edits and left bots on the wrong model. After the change a server edit sticks and appears in
+   the app.
+
 ## Non-goals
 
 - Changing sb-codejob itself (outside this repo); its wake routing is fixed separately by configuration.
@@ -102,6 +108,20 @@ traffic rides along with real work; notices waiting for one bot cost one turn, n
 - `note_main` appends new flags to a main-bot `note` row that is still pending instead of adding another.
 - Autonomy changes and "not sent"/open-ask reminders become deferred rows (they ride with the next turn), dropping
   "Answer with one short sentence".
+
+### Server edits stick
+- Server: each bot row gains `revision` (integer, bumped by any change to name, template, model, instructions,
+  projects, main, takes-messages/initiative, notifications — whoever made it) and `GET /api/bots` returns it.
+  `register` already keeps a field the request leaves out (`keep(new, old)`).
+- Mac: per bot and server, keep the **synced copy** (the server's values as last read). On each sync round, first read
+  the server's bots: a field whose server value differs from the synced copy and that the person has not edited locally
+  since is **adopted** into the app (and the synced copy updated). Then send only the fields the person actually changed
+  locally since the synced copy, with `base_revision`. A bot nobody edited locally sends nothing (the 5-minute full
+  re-send goes away; a bot the server has never seen is still registered whole).
+- Both sides changed the same field: the server answers 409 for that bot with its current copy; the app keeps the
+  person's edit (they just made it), shows "Changed on the server too — kept yours" in the bot's settings, and resends
+  on the new base. Different fields changed on each side merge without a prompt.
+- Older servers without `revision`: today's behaviour.
 
 ### Quota fallback
 - **Fleet fallback list** in bot settings: `fallback_models: [{template, model}]`, ordered, default
