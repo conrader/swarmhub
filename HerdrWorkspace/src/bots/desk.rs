@@ -340,7 +340,8 @@ const BUSY_WINDOW_MS: i64 = 30 * 60 * 1_000;
 /// attempt succeeds or transport fails, so a long turn can finish after 10m.
 fn ready_after_busy(ctx: &super::Ctx<'_>, bot: &str, before: Option<i64>) -> rusqlite::Result<()> {
     ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=0 WHERE bot=?1 AND state='pending'
-        AND (?2 IS NULL OR id<?2) AND retry_after_ms!=0 AND id IN (SELECT outbox FROM bot_outbox_busy)",
+        AND (?2 IS NULL OR id<?2) AND retry_after_ms!=0 AND id IN
+        (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')",
         params![bot, before])?;
     ctx.db.execute("UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?3 WHERE outbox IN
         (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending' AND (?2 IS NULL OR id<?2))",
@@ -387,11 +388,12 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
     match turn {
         Turn::Working => defer_busy(ctx, target),
         Turn::Ready => {
-            ready_after_busy(ctx, target, None)?;
             ctx.db.execute("UPDATE job_deliveries SET retry_ms=0,blocker=NULL
                 WHERE state!='acknowledged' AND blocker=?2 AND outbox IN
-                (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')",
+                (SELECT o.id FROM bot_outbox o JOIN bot_outbox_busy b ON b.outbox=o.id
+                 WHERE o.bot=?1 AND o.state='pending' AND b.reason='working')",
                 params![target, Blocker::Busy.text()])?;
+            ready_after_busy(ctx, target, None)?;
             Ok(())
         }
         Turn::Prompt => {
@@ -1127,7 +1129,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let _ = w.history.finish(
             record,
             crate::history::State::NotSent,
-            Some("The exchange this belonged to was ended."),
+            Some("The queued delivery was no longer ready to send."),
             None,
         );
         return Outcome::Typed;

@@ -730,6 +730,7 @@ mod job_delivery {
         launches: usize,
         hold_reply: Option<Arc<Notify>>,
         before_guarded_write: Option<Value>,
+        reject_next_send: Option<&'static str>,
         unsupported: bool,
     }
 
@@ -827,6 +828,9 @@ mod job_delivery {
                     agent
                 }
                 COMPLETION_SEND | "terminal.send" => {
+                    if let Some(kind) = self.reject_next_send.take() {
+                        return (Err(kind), None);
+                    }
                     if method == COMPLETION_SEND && let Some(status) = self.before_guarded_write.take() {
                         self.agents[0]["status"] = status;
                     }
@@ -1047,6 +1051,17 @@ mod job_delivery {
         agent["status"]["state"] = json!("idle");
         core.agents(vec![agent]);
         observe(&w).await;
+        for refusal in ["status_mismatch", "blocked"] {
+            core.state.lock().unwrap().reject_next_send = Some(refusal);
+            drain(&w).await;
+            assert!(core.writes().is_empty());
+            assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
+            observe(&w).await; // An unchanged idle snapshot does not cancel the retry.
+            let retry: i64 = db.query_row("SELECT retry_after_ms FROM bot_outbox WHERE id=?",
+                [head], |r| r.get(0)).unwrap();
+            assert!(retry > history::now());
+            db.execute("UPDATE bot_outbox SET retry_after_ms=0 WHERE id=?", [head]).unwrap();
+        }
         drain(&w).await;
         assert_eq!(db.query_row("SELECT state FROM bot_outbox WHERE id=?", [head], |r| r.get::<_, String>(0)).unwrap(), "typed");
         observe(&w).await; // Core began the next turn when it accepted the head.

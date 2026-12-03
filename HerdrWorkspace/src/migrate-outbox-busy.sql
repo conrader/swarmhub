@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS bot_outbox_busy (
     outbox INTEGER PRIMARY KEY REFERENCES bot_outbox(id) ON DELETE CASCADE,
     original_deadline_ms INTEGER NOT NULL,
     last_live_ms INTEGER NOT NULL,
+    refused_task INTEGER,
     reason TEXT NOT NULL DEFAULT 'working' CHECK (reason IN ('working','ready','prompt'))
 );
 CREATE INDEX IF NOT EXISTS bot_outbox_fifo ON bot_outbox(bot,id)

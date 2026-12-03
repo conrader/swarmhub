@@ -1007,8 +1007,11 @@ pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<boo
     let Some((state, deadline)) = result else { return Ok(false); };
     match state.as_deref() {
         Some("not_sent") => {
-            ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL,delivery_receipt='unsent' WHERE id=?", [id])?;
-            retry_unavailable(ctx, id)?;
+            let reachable: bool = ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM bot_outbox_busy b
+                JOIN bot_outbox o ON o.id=b.outbox WHERE o.id=? AND b.refused_task=o.task)", [id], |r| r.get(0))?;
+            ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL,delivery_receipt='unsent',
+                retry_after_ms=?2+5000 WHERE id=?1", params![id, ctx.now])?;
+            if !reachable { retry_unavailable(ctx, id)?; }
             if ctx.db.query_row("SELECT give_up_ms<=?2 FROM bot_outbox WHERE id=?1", params![id,ctx.now], |r| r.get(0))? {
                 expire_pending(ctx, id)?;
                 return Ok(false);
