@@ -15,10 +15,28 @@ struct ContentView: View {
     @Environment(\.controlActiveState) private var windowActivity
     @State private var readingWindow = UUID()
     @State private var pendingCommand: AppCommand?
+    private struct DecisionTerminal: Identifiable {
+        let bot: Bot
+        let agent: HerdrClient.AgentRef
+        var id: UUID { bot.id }
+    }
+    @State private var decisionTerminal: DecisionTerminal?
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     private var hasCompetingVaultSheet: Bool {
         (store.showingNewBot && store.herdrConfigured) || store.showingTemplateImport || store.showingGrokImport
-            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.showingActivity || store.modalErrorMessage != nil
+            || store.showingNewGroup || store.editingBot != nil || store.missionEditor != nil || store.showingCommandPalette || store.showingActivity || store.modalErrorMessage != nil || decisionTerminal != nil
+    }
+
+    private func openDecisionTerminal(for bot: Bot) {
+        store.dismissError()
+        let server = store.herdrServer(for: bot)
+        Task {
+            do {
+                let ref = try await store.liveTerminalRef(for: bot)
+                guard store.bots.contains(bot), store.herdrServer(for: bot) == server else { return }
+                decisionTerminal = DecisionTerminal(bot: bot, agent: ref)
+            } catch { store.presentError(error.localizedDescription, reason: .terminal, bot: bot) }
+        }
     }
 
     private func continueLaunch() {
@@ -171,6 +189,17 @@ struct ContentView: View {
         .sheet(isPresented: $store.showingActivity) { WorkspaceActivityView() }
         .modifier(WorkspaceApprovalReader())
         .modifier(HerdrVaultPrompts(anotherSheet: hasCompetingVaultSheet))
-        .alert("Something went wrong", isPresented: Binding(get: { store.modalErrorMessage != nil }, set: { if !$0, store.modalErrorMessage != nil { store.dismissError() } })) { Button("OK") { store.dismissError() } } message: { Text(store.modalErrorMessage ?? "") }
+        .sheet(item: $decisionTerminal) { target in
+            HerdrTerminalSheet(bot: target.bot, agent: target.agent)
+        }
+        .alert(store.blockedDecisionBot == nil ? "Something went wrong" : "Session waiting for a decision",
+               isPresented: Binding(get: { store.modalErrorMessage != nil }, set: { if !$0, store.modalErrorMessage != nil { store.dismissError() } })) {
+            if let bot = store.blockedDecisionBot {
+                Button("Open Live Terminal") { openDecisionTerminal(for: bot) }
+                Button("Close", role: .cancel) { store.dismissError() }
+            } else {
+                Button("OK") { store.dismissError() }
+            }
+        } message: { Text(store.modalErrorMessage ?? "") }
     }
 }

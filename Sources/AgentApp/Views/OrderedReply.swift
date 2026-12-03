@@ -1,18 +1,27 @@
 import SwiftUI
 
 struct RenderedReply {
+    let inferredChoices: [ChatChoiceOption]?
     let segments: [ReplySegment]?
     let indexes: [[Int]]
     let text: TranscriptText
 
     init(_ message: ChatMessage) {
+        inferredChoices = ChatChoiceInference.options(in: message.content)
         segments = ReplyLayout.segments(content: message.content, activity: message.activity)
         indexes = segments.map { ReplyLayout.blockIndexes($0, content: message.content) } ?? []
-        text = TranscriptText(reply: message.content, segments: segments)
+        text = TranscriptText(reply: message.content, segments: segments, includeLinks: true)
     }
 }
 
 extension ChatMessage {
+    var userText: TranscriptText {
+        if let cachedUserText { return cachedUserText }
+        let text = TranscriptText(user: content)
+        cachedUserText = text
+        return text
+    }
+
     var replyLayout: RenderedReply {
         if let renderedReply { return renderedReply }
         let reply = RenderedReply(self)
@@ -54,7 +63,7 @@ struct OrderedReply: View {
         }
         let shownContent = message.content
         if let actionTarget,
-           let options = ChatChoiceInference.options(in: shownContent) {
+           let options = layout.inferredChoices {
             let status = store.choiceStatus(message, target: actionTarget, key: ChatChoiceInference.answerKey,
                                             binary: ChoiceReply.isYesNo(options.map(\.label)))
             if status.enabled || status.picked != nil {

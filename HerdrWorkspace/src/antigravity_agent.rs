@@ -56,7 +56,14 @@ pub fn models() -> Result<(), Error> {
 }
 
 pub fn launch() -> Result<(), Error> {
-    agent::session()?;
+    let (journal, key) = agent::session()?;
+    if let Some(tty) = crate::opencode_agent::terminal_path().and_then(|s| s.into_string().ok()) {
+        // A telemetry write must never veto starting the CLI.
+        let _ = history::connection(&journal).and_then(|db| db.execute(
+            "INSERT OR REPLACE INTO antigravity_terminals(launch,tty) SELECT id,?2 FROM journal WHERE launch_key=?1",
+            params![key, tty],
+        ));
+    }
     let folder = env::current_dir()?;
     if !crate::gemini_agent::bridge_made(&folder) {
         return Err("Antigravity needs a SwarmHub bot workspace.".into());
@@ -86,6 +93,58 @@ pub fn launch() -> Result<(), Error> {
             .exec()
             .into(),
     )
+}
+
+pub(crate) fn artifact_footer(agent: &crate::core::Terminal) -> bool {
+    agent.require_live().is_ok() && agent.status.as_ref().is_some_and(|s|
+        s.state == "blocked" && s.app == "antigravity" && s.kind.as_deref() == Some("permission")
+            && s.msg == "Approve plan")
+}
+
+fn idle_artifacts(screen: &str) -> bool {
+    let mut lines = screen.lines().rev().map(str::trim).filter(|s| !s.is_empty());
+    if lines.next() != Some(">") { return false; }
+    lines.next().and_then(|line| line.split_once(" · ")).is_some_and(|(count, action)| {
+        action == "/artifact to review" && count.split_once(' ').is_some_and(|(n, word)|
+            n.parse::<u32>().is_ok_and(|n| n > 0) && matches!(word, "artifact" | "artifacts"))
+    })
+}
+
+/// Polls and outbox preflight must not correct an old status across an in-flight send.
+pub(crate) async fn recover_footer_if_free(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
+    let _turn = crate::terminal_gate(w, &agent.address, agent.created_ms, crate::TerminalAccess::Task)
+        .try_write_owned().ok()?;
+    recover_footer(w, agent).await
+}
+
+/// Correct Core's own state so its send-time permission gate still protects every send.
+/// Re-read the launch after inspecting the screen. A different prompt or turn wins.
+pub(crate) async fn recover_footer(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
+    let key = agent.launch_key()?;
+    if !artifact_footer(agent) || !crate::core::local_address(&agent.address)
+        || w.approvals.waits_on(key).ok()? { return None; }
+    let screen = w.core.output(agent).await.ok()?;
+    if !idle_artifacts(&screen.text) { return None; }
+    let tty: Option<String> = w.history.db().ok()?.query_row(
+        "SELECT tty FROM antigravity_terminals t JOIN journal j ON j.id=t.launch WHERE j.launch_key=?",
+        [key], |r| r.get(0)).optional().ok()?;
+    let path = tty.map(PathBuf::from);
+    // Launches already running at upgrade predate the terminal registration.
+    #[cfg(target_os = "linux")]
+    let path = path.or_else(|| fs::read_link(format!("/proc/{}/fd/1", agent.pid?)).ok());
+    let path = path?;
+    if !path.starts_with("/dev") || path.components().any(|c| c == std::path::Component::ParentDir) { return None; }
+    let current = w.core.agent(&agent.address, agent.created_ms).await.ok()?;
+    if !artifact_footer(&current) || current.launch_key() != Some(key) || current.turn() != agent.turn()
+        || current.pid != agent.pid || w.approvals.waits_on(key).ok()? { return None; }
+    crate::gemini_agent::status::write(&path, "done", None).ok()?;
+    for _ in 0..5 {
+        let current = w.core.agent(&agent.address, agent.created_ms).await.ok()?;
+        if current.launch_key() != Some(key) { return None; }
+        if !artifact_footer(&current) { return Some(current); }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    None
 }
 
 fn has_settings_arg(args: &[std::ffi::OsString]) -> bool {

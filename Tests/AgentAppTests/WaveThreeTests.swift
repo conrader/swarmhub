@@ -3,7 +3,7 @@ import SwiftUI
 import Testing
 @testable import AgentApp
 
-@MainActor private func withAccessibleBlock(_ view: some View, fixture: ServerFixture,
+@MainActor func withAccessibleBlock(_ view: some View, fixture: ServerFixture,
                                            size: CGSize = .init(width: 600, height: 480),
                                            check: @MainActor (NSView) async throws -> Void) async throws {
     let app = NSApplication.shared
@@ -14,7 +14,7 @@ import Testing
     try await withMountedBlock(view.defaultAppStorage(fixture.store.defaults), fixture: fixture, size: size, check: check)
 }
 
-@MainActor private func element(_ name: String, role: NSAccessibility.Role? = nil, in root: AnyObject) -> AnyObject? {
+@MainActor func element(_ name: String, role: NSAccessibility.Role? = nil, in root: AnyObject) -> AnyObject? {
     let named = root.accessibilityIdentifier?() == name || root.accessibilityLabel?() == name || root.accessibilityTitle?() == name
     if named, role == nil || root.accessibilityRole?() == role { return root }
     for child in root.accessibilityChildren?() ?? [] {
@@ -23,7 +23,7 @@ import Testing
     return nil
 }
 
-@MainActor private func press(_ name: String, in host: NSView) async throws {
+@MainActor func press(_ name: String, in host: NSView) async throws {
     host.layoutSubtreeIfNeeded()
     if let button = element(name, in: host), button.accessibilityPerformPress?() == true {
         try await Task.sleep(for: .milliseconds(120))
@@ -310,12 +310,14 @@ import Testing
             let text = try await mountedText(host)
             #expect(text.contains("Starting Fixture"))
         }
-        var copied: String?
-        try await withAccessibleBlock(CodeBlock(code: "sample", run: .init(value: .init("sample"), offset: 0), copy: { copied = $0; return true }), fixture: fixture) { host in
+        var copied: NSPasteboardItem?
+        let block = CodeBlock(code: "sample", run: .init(value: .init("sample"), offset: 0))
+            .environment(\.writeChatClipboard, { copied = $0; return true })
+        try await withAccessibleBlock(block, fixture: fixture) { host in
             _ = try await mountedText(host)
             try await press("Copy code", in: host)
             #expect(try await mountedText(host).contains("Copied"))
-            #expect(copied == "sample")
+            #expect(copied?.string(forType: .string) == "sample")
             try await waitUntil(timeout: .seconds(4)) { element("Copy code", in: host) != nil }
         }
     }

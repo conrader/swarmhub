@@ -71,6 +71,8 @@ extension HerdrClient {
         let iteration: Int
         let stepLimit: Int
         let detail: String
+        var waitingSinceMs: Int64? = nil
+        var updatedMs: Int64? = nil
         var budgetUsd: Double? = nil
         var perGoalBudget: Bool? = nil
         var spentUsd: Double? = nil
