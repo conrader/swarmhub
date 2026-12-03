@@ -33,9 +33,59 @@ import Testing
                             sections: [.init(id: work.uuidString, name: "Work", collapsed: false, bots: ["other-mac-bot-2", key(b)])],
                             bots: ["other-mac-bot": look])
         let layout = SidebarLayoutSync.export(org, server: server, looks: [:], foreign: theirs)
-        #expect(layout.pinned == [key(a), "other-mac-bot"], "c was unpinned here; the other Mac's bot keeps its pin")
-        #expect(layout.sections.first?.bots == [key(b), "other-mac-bot-2"])
+        #expect(layout.pinned == ["other-mac-bot", key(a)], "c was unpinned here; the other Mac's bot keeps its pin, a is new")
+        #expect(layout.sections.first?.bots == ["other-mac-bot-2", key(b)])
         #expect(layout.bots == ["other-mac-bot": look])
+    }
+
+    @Test func theExportKeepsTheServersOrderAndFillsThisMacsSlotsInItsOwnOrder() {
+        var org = SidebarOrganisation()
+        org.pin(b); org.pin(a)
+        let work = org.createSection(named: "Work", adding: c)!
+        org.moveChat(a, toSection: work)
+        let theirs = Layout(pinned: ["x", key(a), "y", key(b)],
+                            sections: [.init(id: work.uuidString, name: "Work", collapsed: false, bots: ["z", key(c), "w"])])
+        let layout = SidebarLayoutSync.export(org, server: server, looks: [:], foreign: theirs)
+        #expect(layout.pinned == ["x", key(b), "y", key(a)], "the other Mac's pins stay put; this Mac's two slots hold its pins in its order")
+        #expect(layout.sections.first?.bots == ["z", key(c), "w", key(a)], "a member this Mac added goes at the end")
+        // Exporting what was just taken in gives the server's copy back.
+        let ids = Dictionary(uniqueKeysWithValues: server.map { (key($0), $0) })
+        let adopted = SidebarLayoutSync.adopt(theirs, into: SidebarOrganisation(), ids: ids)
+        #expect(SidebarLayoutSync.export(adopted, server: server, looks: [:], foreign: theirs).pinned == theirs.pinned)
+    }
+
+    @Test func aFullPinListDropsAnotherMacsLastPinBeforeThisMacsNewOne() {
+        var org = SidebarOrganisation()
+        org.pin(a)
+        let theirs = Layout(pinned: (1...9).map { "f\($0)" })
+        let layout = SidebarLayoutSync.export(org, server: server, looks: [:], foreign: theirs)
+        #expect(layout.pinned == (1...8).map { "f\($0)" } + [key(a)])
+    }
+
+    @Test func botsTheServerHasNeverHeardOfKeepThisMacsPinsAndSections() {
+        // B's bots b and c are pinned and in "Ops"; the server's copy was written by a Mac that knows only its own bots.
+        var org = SidebarOrganisation()
+        org.pin(b); org.pin(group); org.pin(c)
+        let ops = org.createSection(named: "Ops", adding: b)!
+        org.moveChat(c, toSection: ops)
+        let theirs = Layout(pinned: ["x"], sections: [.init(id: UUID().uuidString, name: "Infra", collapsed: false, bots: ["y"])],
+                            bots: ["x": look])
+        let ids = Dictionary(uniqueKeysWithValues: server.map { (key($0), $0) })
+        let adopted = SidebarLayoutSync.adopt(theirs, into: org, ids: ids)
+        #expect(adopted.pinned == [b, group, c])
+        #expect(adopted.sections.map(\.name) == ["Infra", "Ops"] && adopted.sections[1].chats == [b, c])
+        let union = SidebarLayoutSync.export(adopted, server: server, looks: [:], foreign: theirs)
+        #expect(union.pinned == ["x", key(b), key(c)] && union.sections.map(\.bots) == [["y"], [key(b), key(c)]])
+
+        // A section with the same name but another id: this Mac's members join the server's section.
+        let sameName = Layout(sections: [.init(id: UUID().uuidString, name: "ops", collapsed: true, bots: ["y"])])
+        let joined = SidebarLayoutSync.adopt(sameName, into: org, ids: ids)
+        #expect(joined.sections.count == 1 && joined.sections[0].id.uuidString == sameName.sections[0].id && joined.sections[0].chats == [b, c])
+
+        // Once the server mentions a bot, its copy is the truth: unpinned and out of the section there means here too.
+        let known = Layout(pinned: ["x"], bots: [key(b): look, key(c): look])
+        let taken = SidebarLayoutSync.adopt(known, into: org, ids: ids)
+        #expect(taken.pinned == [group] && taken.sections.isEmpty)
     }
 
     @Test func theWireFormatIsSnakeCaseAndKeepsFieldsALaterMacAdded() throws {
@@ -134,9 +184,13 @@ private final class LayoutServer: @unchecked Sendable {
     private let lock = NSLock()
     private var revision = 0, layout: [String: Any]? = nil, supported = true
     private(set) var writes = 0
+    /// Written by "another Mac" just before the next write arrives, so that write is based on an older copy.
+    private var interject: [String: Any]?
 
     var current: (Int, [String: Any]?) { lock.withLock { (revision, layout) } }
+    var writeCount: Int { lock.withLock { writes } }
     func store(_ next: [String: Any]) { lock.withLock { revision += 1; layout = next } }
+    func storeBeforeNextWrite(_ next: [String: Any]) { lock.withLock { interject = next } }
     func retire() { lock.withLock { supported = false } }
 
     func session() -> (address: String, session: URLSession) {
@@ -150,6 +204,7 @@ private final class LayoutServer: @unchecked Sendable {
             if request.httpMethod == "GET" { return (200, ["revision": revision, "layout": (layout as Any?) ?? NSNull()]) }
             guard let body = request.bodyData, let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                   let base = object["base_revision"] as? Int, let next = object["layout"] as? [String: Any] else { return (422, ["error": "shape"]) }
+            if let next = interject { interject = nil; revision += 1; layout = next }
             guard base == revision else {
                 return (409, ["kind": "revision_conflict", "revision": revision, "layout": (layout as Any?) ?? NSNull(), "error": "changed"])
             }
@@ -201,6 +256,103 @@ private final class LayoutServer: @unchecked Sendable {
         let saved = workspace.current.1?["sections"] as? [[String: Any]]
         #expect(saved?.first?["name"] as? String == "Operations" && saved?.first?["collapsed"] as? Bool == false)
         #expect(store.sidebar.sections.first?.name == "Operations" && store.sidebar.sections.first?.collapsed == false)
+    }
+
+    private func makeStores(_ server: LayoutServer, count: Int) -> [AppStore] { (0..<count).map { _ in makeStore(server) } }
+
+    private func pinned(_ workspace: LayoutServer) -> [String] { workspace.current.1?["pinned"] as? [String] ?? [] }
+    private func sectionBots(_ workspace: LayoutServer) -> [String: [String]] {
+        var out: [String: [String]] = [:]
+        for section in workspace.current.1?["sections"] as? [[String: Any]] ?? [] {
+            out[section["name"] as? String ?? ""] = section["bots"] as? [String] ?? []
+        }
+        return out
+    }
+
+    @Test func twoMacsWithTheirOwnPinnedBotsAgreeAndStopWriting() async {
+        let workspace = LayoutServer()
+        let stores = makeStores(workspace, count: 2)
+        let a = Bot(name: "A", backend: .herdr), b = Bot(name: "B", backend: .herdr)
+        stores[0].bots = [a]; stores[1].bots = [b]
+        stores[0].sidebar.pin(a.id); stores[1].sidebar.pin(b.id)
+        let server = stores[0].herdrServer(for: a)
+        for _ in 0..<2 { for store in stores { await store.syncSidebarLayout(server) } }
+        let settled = (workspace.writeCount, pinned(workspace))
+        #expect(Set(settled.1) == [key(a), key(b)], "both Macs' pins are on the server")
+        for _ in 0..<4 { for store in stores { await store.syncSidebarLayout(server) } }
+        #expect(workspace.writeCount == settled.0, "nothing changed, nothing written")
+        #expect(pinned(workspace) == settled.1, "the phone's order stays put")
+        #expect(stores[0].sidebar.pinned == [a.id] && stores[1].sidebar.pinned == [b.id])
+    }
+
+    @Test func twoMacsTheServerAlreadyKnowsDoNotRewriteEachOthersOrder() async {
+        let workspace = LayoutServer()
+        let stores = makeStores(workspace, count: 2)
+        let a = Bot(name: "A", backend: .herdr), b = Bot(name: "B", backend: .herdr)
+        stores[0].bots = [a]; stores[1].bots = [b]
+        let look: [String: Any] = ["avatar_name": a.avatarName.rawValue]
+        let ops = UUID().uuidString
+        workspace.store(["pinned": [key(a), key(b)], "sections": [["id": ops, "name": "Ops", "collapsed": false, "bots": [key(a), key(b)]]],
+                         "unsectioned_collapsed": false, "bots": [key(a): look, key(b): look]])
+        let server = stores[0].herdrServer(for: a)
+        for _ in 0..<2 { for store in stores { await store.syncSidebarLayout(server) } }
+        let settled = workspace.writeCount
+        for _ in 0..<4 { for store in stores { await store.syncSidebarLayout(server) } }
+        #expect(workspace.writeCount == settled, "nothing changed, nothing written")
+        #expect(pinned(workspace) == [key(a), key(b)] && sectionBots(workspace) == ["Ops": [key(a), key(b)]], "the server's order stays")
+    }
+
+    @Test func twoMacsWithBotsInOneSectionAgreeAndStopWriting() async {
+        let workspace = LayoutServer()
+        let stores = makeStores(workspace, count: 2)
+        let a = Bot(name: "A", backend: .herdr), b = Bot(name: "B", backend: .herdr)
+        stores[0].bots = [a]; stores[1].bots = [b]
+        stores[0].sidebar.createSection(named: "Ops", adding: a.id)
+        stores[1].sidebar.createSection(named: "Ops", adding: b.id)
+        let server = stores[0].herdrServer(for: a)
+        for _ in 0..<2 { for store in stores { await store.syncSidebarLayout(server) } }
+        let settled = (workspace.writeCount, sectionBots(workspace))
+        #expect(settled.1.count == 1 && Set(settled.1["Ops"] ?? []) == [key(a), key(b)], "one Ops section holding both Macs' bots")
+        for _ in 0..<4 { for store in stores { await store.syncSidebarLayout(server) } }
+        #expect(workspace.writeCount == settled.0 && sectionBots(workspace) == settled.1)
+        #expect(stores[0].sidebar.sections.map(\.chats) == [[a.id]] && stores[1].sidebar.sections.map(\.chats) == [[b.id]])
+        #expect(stores[0].sidebar.sections[0].id == stores[1].sidebar.sections[0].id)
+    }
+
+    @Test func aSecondMacsFirstSyncKeepsItsPinsAndSections() async {
+        let workspace = LayoutServer()
+        let stores = makeStores(workspace, count: 2)
+        let a = Bot(name: "A", backend: .herdr), b1 = Bot(name: "B1", backend: .herdr), b2 = Bot(name: "B2", backend: .herdr)
+        stores[0].bots = [a]; stores[1].bots = [b1, b2]
+        stores[0].sidebar.pin(a.id)
+        stores[1].sidebar.pin(b1.id); stores[1].sidebar.pin(b2.id)
+        let ops = stores[1].sidebar.createSection(named: "Ops", adding: b1.id)!
+        stores[1].sidebar.moveChat(b2.id, toSection: ops)
+        let server = stores[0].herdrServer(for: a)
+        await stores[0].syncSidebarLayout(server)
+        await stores[1].syncSidebarLayout(server)
+        #expect(stores[1].sidebar.pinned == [b1.id, b2.id] && stores[1].sidebar.sections.map(\.chats) == [[b1.id, b2.id]])
+        #expect(pinned(workspace) == [key(a), key(b1), key(b2)] && sectionBots(workspace) == ["Ops": [key(b1), key(b2)]])
+        let writes = workspace.writeCount
+        await stores[0].syncSidebarLayout(server)
+        await stores[1].syncSidebarLayout(server)
+        #expect(workspace.writeCount == writes && stores[0].sidebar.pinned == [a.id])
+    }
+
+    @Test func twoMacsRacingOnAnEmptyServerKeepBothLayouts() async {
+        let workspace = LayoutServer()
+        let stores = makeStores(workspace, count: 2)
+        let a = Bot(name: "A", backend: .herdr), b = Bot(name: "B", backend: .herdr)
+        stores[0].bots = [a]; stores[1].bots = [b]
+        stores[0].sidebar.pin(a.id)
+        stores[1].sidebar.pin(b.id)
+        stores[1].sidebar.createSection(named: "Ops", adding: b.id)
+        let server = stores[0].herdrServer(for: a)
+        // B read revision 0, but A's first write lands before B's.
+        workspace.storeBeforeNextWrite(["pinned": [key(a)], "sections": [], "unsectioned_collapsed": false, "bots": [key(a): ["avatar_name": "robot"]]])
+        await stores[1].syncSidebarLayout(server)
+        #expect(stores[1].sidebar.pinned == [b.id] && stores[1].sidebar.sections.map(\.chats) == [[b.id]])
+        #expect(pinned(workspace) == [key(a), key(b)] && sectionBots(workspace) == ["Ops": [key(b)]])
     }
 
     @Test func aServerWithoutTheRouteLeavesTheSidebarAsItIs() async {

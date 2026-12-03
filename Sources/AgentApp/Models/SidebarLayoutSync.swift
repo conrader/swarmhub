@@ -97,51 +97,81 @@ enum SidebarLayoutSync {
     static func key(_ id: UUID) -> String { id.uuidString.lowercased() }
 
     /// The layout for one server. `server` is this Mac's bots on it; entries for bots only another Mac knows are
-    /// carried over from `foreign` (the server's copy) so writing never drops them.
+    /// carried over from `foreign` (the server's copy) so writing never drops them. The server's order is kept: this
+    /// Mac's bots fill the places the server gives them, in this Mac's order, and only bots new to the server go at the
+    /// end, so two Macs exporting the same copy write the same thing and neither rewrites the other's order.
     static func export(_ org: SidebarOrganisation, server: Set<UUID>, looks: [UUID: ServerSidebarLayout.Look],
                        foreign: ServerSidebarLayout? = nil) -> ServerSidebarLayout {
         let known = Set(server.map(key))
-        let isForeign = { (id: String) in !known.contains(id) }
-        var pinned = org.pinned.filter(server.contains).map(key)
-        for id in foreign?.pinned ?? [] where isForeign(id) && !pinned.contains(id) && pinned.count < SidebarOrganisation.maxPinned {
-            pinned.append(id)
-        }
+        let isMine = { (id: String) in known.contains(id.lowercased()) }
+        var pinned = merge(org.pinned.filter(server.contains).map(key), into: foreign?.pinned, isMine: isMine)
+        // Over the cap (another Mac's pins and a new one here): the other Macs' last pins give way first.
+        while pinned.count > SidebarOrganisation.maxPinned, let last = pinned.lastIndex(where: { !isMine($0) }) { pinned.remove(at: last) }
+        pinned = Array(pinned.prefix(SidebarOrganisation.maxPinned))
         let sections = org.sections.map { section in
             let theirs = foreign?.sections.first { $0.id.caseInsensitiveCompare(section.id.uuidString) == .orderedSame }
-            let bots = section.chats.filter(server.contains).map(key) + (theirs?.bots ?? []).filter(isForeign)
+            let bots = merge(section.chats.filter(server.contains).map(key), into: theirs?.bots ?? [], isMine: isMine)
             return ServerSidebarLayout.Section(id: section.id.uuidString, name: section.name, collapsed: section.collapsed, bots: bots)
         }
         var styles = Dictionary(uniqueKeysWithValues: looks.filter { server.contains($0.key) }.map { (key($0.key), $0.value) })
-        for (id, look) in foreign?.bots ?? [:] where isForeign(id) { styles[id] = look }
+        for (id, look) in foreign?.bots ?? [:] where !isMine(id) { styles[id] = look }
         return ServerSidebarLayout(pinned: pinned, sections: sections, unsectionedCollapsed: org.unsectionedCollapsed, bots: styles)
     }
 
+    /// `theirs` with this Mac's entries replaced by `mine`: another Mac's ids stay where they are, the places this
+    /// Mac's ids held go to those it still lists (in its order), and the rest of `mine` follows at the end.
+    static func merge(_ mine: [String], into theirs: [String]?, isMine: (String) -> Bool) -> [String] {
+        guard let given = theirs else { return mine }
+        let wanted = Set(mine.map { $0.lowercased() })
+        var seen = Set<String>()
+        let theirs = given.filter { seen.insert($0.lowercased()).inserted }
+        let held = Set(theirs.map { $0.lowercased() })
+        var slots = mine.filter { held.contains($0.lowercased()) }[...]
+        var result: [String] = []
+        for id in theirs {
+            if !isMine(id) { result.append(id) }
+            else if wanted.contains(id.lowercased()), let next = slots.popFirst() { result.append(next) }
+        }
+        return result + mine.filter { !held.contains($0.lowercased()) }
+    }
+
     /// The server's arrangement taken into the sidebar. `ids` maps the server's bot ids to this Mac's bots on it;
-    /// everything else (groups, other servers' bots) keeps its pin slot and its section.
+    /// everything else (groups, other servers' bots) keeps its pin slot and its section, and so does a bot of this
+    /// Mac the server copy never mentions (a second Mac's first sync, or two Macs racing): the next write adds it.
+    /// A section of this Mac that the server has under another id but the same name is that section.
     static func adopt(_ layout: ServerSidebarLayout, into org: SidebarOrganisation, ids: [String: UUID]) -> SidebarOrganisation {
         let server = Set(ids.values)
+        let mentioned = Set((layout.pinned + layout.sections.flatMap(\.bots) + Array(layout.bots.keys)).map { $0.lowercased() })
+        let unheard = Set(ids.filter { !mentioned.contains($0.key.lowercased()) }.map(\.value))
+        let kept = { (chat: UUID) in !server.contains(chat) || unheard.contains(chat) }
         var result = org
         // Pins: the server's, in its order, in the slots this Mac's pins of that server's bots held.
         var incoming = layout.pinned.compactMap { ids[$0.lowercased()] }.reduce(into: [UUID]()) { if !$0.contains($1) { $0.append($1) } }
         var pinned: [UUID] = []
         for chat in org.pinned {
-            if !server.contains(chat) { pinned.append(chat) }
+            if kept(chat) { pinned.append(chat) }
             else if !incoming.isEmpty { pinned.append(incoming.removeFirst()) }
         }
         pinned += incoming
         result.pinned = Array(pinned.prefix(SidebarOrganisation.maxPinned))
         // Sections: the server's, in its order, each keeping this Mac's own members; then a local section that
         // still holds something only this Mac has.
+        let remoteIDs = Set(layout.sections.compactMap { UUID(uuidString: $0.id) })
+        var claimed = Set<UUID>()
         var placed = Set<UUID>()
         var sections: [SidebarSection] = []
         for remote in layout.sections {
             guard let id = UUID(uuidString: remote.id), !sections.contains(where: { $0.id == id }) else { continue }
-            let own = org.section(id)?.chats.filter { !server.contains($0) } ?? []
+            let local = org.section(id) ?? org.sections.first {
+                !remoteIDs.contains($0.id) && !claimed.contains($0.id) && $0.name.caseInsensitiveCompare(remote.name) == .orderedSame
+            }
+            if let local { claimed.insert(local.id) }
+            let own = local?.chats.filter(kept) ?? []
             let bots = remote.bots.compactMap { ids[$0.lowercased()] }.filter { placed.insert($0).inserted }
             sections.append(SidebarSection(id: id, name: remote.name, collapsed: remote.collapsed, chats: own + bots))
         }
-        for local in org.sections where !sections.contains(where: { $0.id == local.id }) {
-            let own = local.chats.filter { !server.contains($0) }
+        for local in org.sections where !claimed.contains(local.id) && !sections.contains(where: { $0.id == local.id }) {
+            let own = local.chats.filter(kept)
             if !own.isEmpty { sections.append(SidebarSection(id: local.id, name: local.name, collapsed: local.collapsed, chats: own)) }
         }
         result.sections = sections

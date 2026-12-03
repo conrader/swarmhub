@@ -72,17 +72,22 @@ extension AppStore {
                   let revision = object["revision"] as? Int else { return }
             let raw = (object["layout"] as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
             let stored = SidebarLayoutSync.Stored(revision: revision, layout: raw.flatMap { try? JSONDecoder().decode(ServerSidebarLayout.self, from: $0) })
-            let local = localSidebarLayout(on: server, foreign: stored.layout)
+            // This Mac's layout over the copy it last synced, so a difference is a change made here, never just
+            // what another Mac wrote since.
+            let synced = sidebarLayoutSynced(on: server)
+            let local = localSidebarLayout(on: server, foreign: synced?.layout)
             let write: (ServerSidebarLayout, Int)
-            switch SidebarLayoutSync.decide(local: local, synced: sidebarLayoutSynced(on: server), server: stored) {
+            switch SidebarLayoutSync.decide(local: local, synced: synced, server: stored) {
             case .none:
                 return
             case .adopt(let layout, let revision):
                 applyServerSidebarLayout(layout, from: server)
                 setSidebarLayoutSynced(.init(revision: revision, layout: layout), on: server)
-                // What only this Mac adds to it (its own bots' looks) is written in the next pass.
-                if localSidebarLayout(on: server, foreign: layout) == layout { return }
-                continue
+                // Exported again, the copy just taken comes back as it is unless this Mac adds something to it (its
+                // own bots' looks, pins and sections the copy never mentioned): then that is written, once.
+                let mine = localSidebarLayout(on: server, foreign: layout)
+                if mine == layout { return }
+                write = (mine, revision)
             case .push(let layout, let base):
                 write = (layout, base)
             case .rebase(let layout, let base):
