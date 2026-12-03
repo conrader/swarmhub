@@ -1011,7 +1011,7 @@ pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<boo
     let result: Option<(Option<String>,i64)> = ctx.db.query_row(
         "SELECT j.state,o.give_up_ms FROM bot_outbox o LEFT JOIN journal j ON j.id=o.task
          WHERE o.id=? AND o.cause IN ('message','outcome','checkin')
-           AND (o.state='typing' OR (o.state='failed' AND o.delivery_receipt='uncertain' AND j.state='sent'))",
+           AND (o.state='typing' OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain' AND j.state='sent'))",
         [id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((state, deadline)) = result else { return Ok(false); };
     match state.as_deref() {
@@ -1131,7 +1131,7 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         "SELECT o.id FROM bot_outbox o JOIN journal j ON j.id=o.task
          WHERE o.cause IN ('message','outcome','checkin')
            AND ((o.state='typing' AND j.state IN ('sent','not_sent'))
-             OR (o.state='failed' AND o.delivery_receipt='uncertain' AND j.state='sent'))
+             OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain' AND j.state='sent'))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
     for id in settled { reconcile_delivery(ctx, id)?; }

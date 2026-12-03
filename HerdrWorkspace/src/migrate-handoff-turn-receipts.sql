@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS task_reply_receipts (
 CREATE TRIGGER IF NOT EXISTS observed_task_reply AFTER INSERT ON task_reply_receipts
 BEGIN
     UPDATE journal SET state='sent' WHERE id=NEW.task AND state='start_not_observed';
+    UPDATE routine_runs SET state='sent' WHERE task_id=NEW.task AND state='start_not_observed'
+        AND EXISTS (SELECT 1 FROM journal WHERE id=NEW.task AND state='sent');
 END;
 CREATE TRIGGER IF NOT EXISTS observed_task_finish AFTER UPDATE OF state ON journal
 WHEN NEW.state='start_not_observed' AND EXISTS (SELECT 1 FROM task_reply_receipts WHERE task=NEW.id)
@@ -36,18 +38,12 @@ BEGIN
     UPDATE journal SET state='sent' WHERE id=NEW.id;
 END;
 CREATE TRIGGER IF NOT EXISTS explicit_task_reply AFTER INSERT ON journal
-WHEN NEW.kind='reply' AND NEW.reply_for IS NOT NULL
+WHEN NEW.kind='reply' AND NEW.reply_for IS NOT NULL AND NEW.answers_task IS NOT NULL
 BEGIN
     INSERT OR IGNORE INTO task_reply_receipts(task,reply)
     SELECT t.id,NEW.id FROM journal t JOIN journal l ON l.launch_key=NEW.reply_for
-    WHERE t.kind='task' AND t.state IN ('pending','start_not_observed') AND
-       (t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)) AND
-       (t.id=NEW.answers_task OR (NEW.answers_task IS NULL AND t.id=l.id AND t.text!=''
-         AND NOT EXISTS (SELECT 1 FROM antigravity_dispatches WHERE task=t.id)
-         AND NOT EXISTS (SELECT 1 FROM journal j WHERE j.id>t.id AND j.id<NEW.id AND
-             ((j.reply_for=l.launch_key AND j.kind='reply') OR (j.kind='task' AND j.core_id=l.core_id
-                 AND j.address=l.address AND j.created_ms=l.created_ms)))
-         AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='floor:'||l.launch_key AND CAST(value AS INTEGER)>=t.id)));
+    WHERE t.id=NEW.answers_task AND t.kind='task' AND t.state IN ('pending','start_not_observed') AND
+       (t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms));
 END;
 PRAGMA user_version=101;
 COMMIT;

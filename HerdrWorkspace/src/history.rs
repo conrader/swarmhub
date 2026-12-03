@@ -1133,6 +1133,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thread_receipts_require_a_task_match_within_the_launch() {
+        let scratch = tempfile::tempdir().unwrap();
+        let db = History::open_at(&scratch.path().join("db")).unwrap();
+        let (first, key) = db
+            .start_launch("core", "bot", "First", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t1","created_ms":42}))
+                .unwrap();
+        db.finish(first, State::StartNotObserved, None, Some(&agent))
+            .unwrap();
+        let state = |id| {
+            db.db()
+                .unwrap()
+                .query_row("SELECT state FROM journal WHERE id=?", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+        };
+        assert!(publish_reply(db.file(), &key, "Agent", "First reply", Some("one")).unwrap());
+        assert_eq!(state(first), "start_not_observed");
+        let first_reply = db
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM journal WHERE reply_for=? AND event_key='one'",
+                [&key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let quote = db
+            .direct_reply_quote("core", "t1", 42, first_reply)
+            .unwrap()
+            .unwrap();
+        let (next, token) = db
+            .start_task("core", &agent, "Follow up", Some(&quote), true, &[])
+            .unwrap();
+        db.finish(next, State::StartNotObserved, None, None)
+            .unwrap();
+        assert!(publish_reply(db.file(), &key, "Agent", "First reply", Some("one")).unwrap());
+        assert!(publish_reply(db.file(), &key, "Agent", "Uncorrelated chat", Some("two")).unwrap());
+        assert_eq!(state(next), "start_not_observed");
+        assert!(publish_thread_answer(db.file(), &key, &token.unwrap(), "Thread answer").unwrap());
+        assert_eq!(state(next), "sent");
+    }
+
+    #[test]
     fn the_signature_moves_with_every_write_and_only_then() {
         let scratch = tempfile::tempdir().unwrap();
         let history = History::open_at(&scratch.path().join("workspace")).unwrap();

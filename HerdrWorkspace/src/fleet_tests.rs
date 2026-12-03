@@ -1188,6 +1188,63 @@ mod job_delivery {
     }
 
     #[tokio::test]
+    async fn delivered_handoff_loses_grace_when_idle_or_offline() {
+        for offline in [false, true] {
+            let (_temp, w, core) = new_fixture();
+            let db = history::connection(w.history.file()).unwrap();
+            let mut agent = session(&w.history, OWNER, "t1", 1, "idle");
+            core.agents(vec![agent.clone()]);
+            let (sender, _) = bots::register(
+                &db,
+                &bots::Registration {
+                    id: "sender".into(),
+                    name: Some("Sender".into()),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+            .unwrap();
+            let id = bots::write(&w.history, |ctx| {
+                bots::rules::send(
+                    ctx,
+                    &sender,
+                    None,
+                    bots::rules::Kind::Handoff,
+                    OWNER,
+                    "Audit",
+                    "test",
+                )
+            })
+            .unwrap()
+            .unwrap()
+            .id;
+            drain(&w).await;
+            let writes = core.writes();
+            assert!(
+                writes[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("FIRST run: ")
+            );
+            let now = history::now();
+            db.execute(
+                "UPDATE bot_messages SET delivered_ms=?2-300000,deadline_ms=?2 WHERE id=?1",
+                rusqlite::params![id, now],
+            )
+            .unwrap();
+            agent["status"]["state"] = json!("running");
+            core.agents(vec![agent.clone()]);
+            observe(&w).await;
+            assert_eq!(bots::write(&w.history, bots::rules::expire).unwrap(), 0);
+            agent["status"]["state"] = json!("idle");
+            core.agents(if offline { vec![] } else { vec![agent] });
+            observe(&w).await;
+            assert_eq!(bots::write(&w.history, bots::rules::expire).unwrap(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn ask_behind_busy_outcome_keeps_its_place_and_answer_window() {
         let (_temp, w, core) = new_fixture();
         let db = history::connection(w.history.file()).unwrap();

@@ -257,27 +257,39 @@ fn record_session_hook() -> Result<(), Error> {
         && let Ok(session) = serde_json::from_str::<Session>(&raw)
         && session.belongs_to(Path::new(&folder))
     {
-        let cursor = env::var_os("HOME")
-            .and_then(|home| baseline(Path::new(&home), &session.conversation_id));
-        let mut connection = history::connection(&db)?;
-        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO antigravity_sessions(launch,conversation) SELECT id,?2 FROM journal WHERE launch_key=?1
-             ON CONFLICT(launch) DO UPDATE SET conversation=excluded.conversation",
-            params![launch,session.conversation_id],
-        )?;
-        if let (Some(prompt), Some(cursor)) = (&session.prompt, cursor) {
-            // New sessions have no pre-dispatch transcript cursor. The submit hook
-            // identifies the exact input even when its timestamp rounds down.
-            tx.execute(
-                "UPDATE antigravity_dispatches SET conversation=?2,after_step=?5
-                 WHERE launch=?1 AND conversation IS NULL AND prompt_hash=?3 AND dispatched_ms>=?4-135000
-                   AND task IN (SELECT id FROM journal WHERE state='pending')",
-                params![launch,session.conversation_id,format!("{:x}",Sha256::digest(prompt)),history::now(),cursor],
-            )?;
-        }
-        tx.commit()?;
+        let home = env::var_os("HOME").ok_or("Missing home directory.")?;
+        bind_session(&db, &launch, &session, Path::new(&home))?;
     }
+    Ok(())
+}
+
+fn bind_session(db: &Path, launch: &str, session: &Session, home: &Path) -> Result<(), Error> {
+    let snapshot = snapshot(home, &session.conversation_id);
+    let mut connection = history::connection(db)?;
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO antigravity_sessions(launch,conversation) SELECT id,?2 FROM journal WHERE launch_key=?1
+         ON CONFLICT(launch) DO UPDATE SET conversation=excluded.conversation",
+        params![launch,session.conversation_id],
+    )?;
+    if let (Some(prompt), Some((cursor, last_input))) = (&session.prompt, snapshot) {
+        let hash = format!("{:x}", Sha256::digest(prompt));
+        let existing = last_input.filter(|input| input.hash == hash);
+        // Providers may run the submit hook before or after appending USER_INPUT.
+        // If that input demonstrably postdates dispatch, include it in the scan.
+        // A same-second pre-existing input has ambiguous ordering; keep the cursor.
+        tx.execute(
+            "UPDATE antigravity_dispatches SET conversation=?2,
+                 after_step=CASE WHEN ?6>=dispatched_ms THEN ?7-1 ELSE ?5 END
+             WHERE task=(SELECT min(d.task) FROM antigravity_dispatches d JOIN journal t ON t.id=d.task
+                 WHERE d.launch=?1 AND d.conversation IS NULL AND d.prompt_hash=?3
+                   AND d.dispatched_ms BETWEEN ?4-135000 AND ?4 AND t.state IN ('pending','start_not_observed')
+                 HAVING count(*)=1)",
+            params![launch,session.conversation_id,hash,history::now(),cursor,
+                existing.as_ref().map(|i| i.at_ms),existing.as_ref().map(|i| i.index)],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -302,19 +314,23 @@ fn compact_path(home: &Path, id: &str) -> Option<PathBuf> {
     (path.canonicalize().ok().as_ref() == Some(&path)).then_some(path)
 }
 
-fn baseline(home: &Path, id: &str) -> Option<i64> {
+fn snapshot(home: &Path, id: &str) -> Option<(i64, Option<Input>)> {
     let path = transcript_path(home, id)?;
     match path.canonicalize() {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(-1),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some((-1, None)),
         Ok(real) if real == path => (),
         _ => return None,
     }
     let log = Transcript::read(&path, START_LIMIT).ok()??;
     if log.bytes.is_empty() {
-        return Some(-1);
+        return Some((-1, None));
+    }
+    if !log.bytes.ends_with(b"\n") {
+        return None;
     }
     let last = log.lines().rev().find(|line| !line.is_empty())?;
-    serde_json::from_slice::<Value>(last).ok()?["step_index"].as_i64()
+    let step = serde_json::from_slice::<Value>(last).ok()?;
+    Some((step["step_index"].as_i64()?, user_input(&step)))
 }
 
 struct Input {
@@ -431,7 +447,7 @@ impl Dispatch {
             .optional()
             .ok()??;
         drop(db);
-        let after_step = conversation.as_deref().and_then(|id| baseline(&home, id));
+        let after_step = conversation.as_deref().and_then(|id| snapshot(&home,id)).map(|(index,_)| index);
         let hash = format!("{:x}", Sha256::digest(prompt));
         let at_ms = history::now();
         if let Some(task) = task {
@@ -597,6 +613,7 @@ fn capture_stop(
         compact.as_ref()
     };
     let (session, turn) = usage_log.map(|log| log.usage(found.index)).unwrap_or_default();
+    let input = usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, &expected_real));
     let mut conn = history::connection(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=? AND event_key=?)",
@@ -606,7 +623,7 @@ fn capture_stop(
     {
         return Err("Unknown bot launch.".into());
     }
-    if !existing && let Some(input) = usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, &expected_real)) {
+    if !existing && let Some(input) = input {
         // A Stop can precede the transport result or be replayed days later. Bind
         // only a unique dispatch of this exact input in this launch and time window.
         tx.execute(
@@ -834,6 +851,53 @@ mod tests {
     }
 
     #[test]
+    fn first_session_binds_multiline_input_on_either_side_of_submit() {
+        let prompt = "Audit the build.\nPreserve the output.\n";
+        for already_written in [false, true] {
+            let (tmp, db, task, old, file) = dispatch_fixture();
+            db.db()
+                .unwrap()
+                .execute(
+                    "UPDATE journal SET usage_thread=NULL WHERE launch_key=?",
+                    [&old.launch],
+                )
+                .unwrap();
+            let probe = Dispatch::begin_at(&db, &old.launch, Some(task), prompt, tmp.path().to_owned())
+                .unwrap();
+            // The provider stamps whole seconds. Simulate a slow first input and
+            // transport finishing before the submit hook takes its write lock.
+            let start = history::now() - 2000;
+            db.db()
+                .unwrap()
+                .execute(
+                    "UPDATE antigravity_dispatches SET dispatched_ms=? WHERE task=?",
+                    params![start, task],
+                )
+                .unwrap();
+            let probe = Dispatch {
+                at_ms: start,
+                ..probe
+            };
+            db.finish(task, history::State::StartNotObserved, None, None)
+                .unwrap();
+            let input = input_line(prompt, 5, (start / 1000 + 1) * 1000);
+            if already_written {
+                fs::write(&file, &input).unwrap();
+            }
+            let session = Session {
+                conversation_id: CONVERSATION.into(),
+                workspace_paths: vec![],
+                prompt: Some(prompt.into()),
+            };
+            bind_session(db.file(), &probe.launch, &session, tmp.path()).unwrap();
+            if !already_written {
+                fs::write(&file, &input).unwrap();
+            }
+            assert!(probe.observed(&db));
+        }
+    }
+
+    #[test]
     fn transcript_probe_rejects_stale_unrelated_and_incomplete_input() {
         let (_tmp, db, _, probe, file) = dispatch_fixture();
         let good = input_line("Audit", 5, probe.at_ms);
@@ -890,6 +954,8 @@ mod tests {
             db.db().unwrap().execute("INSERT INTO bot_outbox(bot,text,cause,state,created_ms,give_up_ms,task,delivery_receipt)
                 VALUES ('bot','Audit','outcome','typing',0,?1,?2,'uncertain')",params![i64::MAX, task]).unwrap();
             if !finish_first {
+                // Older versions left ambiguous attempts typed before a Stop arrived.
+                db.db().unwrap().execute("UPDATE bot_outbox SET state='typed' WHERE task=?", [task]).unwrap();
                 stop();
             }
             db.finish(task, initial, None, None).unwrap();
