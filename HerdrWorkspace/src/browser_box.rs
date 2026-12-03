@@ -653,6 +653,55 @@ impl Boxes {
         })
     }
 
+    /// Writes saved passwords into the bot's Chrome profile while its box is stopped: the box stops
+    /// first and stays stopped. A profile Chrome has never opened has no password database yet, so
+    /// the box is started once and stopped again first. The logins reach the one-off import container
+    /// on its stdin only; they are not logged, recorded or kept.
+    pub(crate) async fn import_logins(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        logins: &[Login],
+    ) -> Result<Imported, String> {
+        runtime::valid_bot(bot)?;
+        if !enabled(data) {
+            return Err(OFF.into());
+        }
+        self.check_present(bot)?;
+        let input = serde_json::to_vec(&serde_json::json!({ "logins": logins })).map_err(|e| e.to_string())?;
+        for first in [true, false] {
+            {
+                let _setup = setup::lifecycle_guard(data, false).await?;
+                let lock = self.start_lock(bot);
+                let _held = lock.lock().await;
+                self.check_present(bot)?;
+                self.stop_locked(data, bot, false).await?;
+                let runtime = configured_runtime(&self.folders(), &settings(data)).await?;
+                let owner = runtime::Owner::new(data, bot)?;
+                if runtime.volume_exists(&owner).await? {
+                    self.image_ready(&runtime).await?;
+                    match runtime
+                        .exec_with_input(runtime.import_logins(&owner, &self.image), input.clone())
+                        .await
+                    {
+                        Ok(out) => {
+                            return serde_json::from_str(out.trim())
+                                .map_err(|_| "The password import gave no answer.".to_string());
+                        }
+                        Err(why) if why == "NO_PROFILE" => {}
+                        Err(why) => return Err(why),
+                    }
+                }
+            }
+            if !first {
+                break;
+            }
+            // Chrome makes its password database when it first opens the profile.
+            self.ensure(data, bot).await?;
+        }
+        Err("Chrome has not made its password database yet. Open the bot's Desktop once, then import again.".into())
+    }
+
     pub(crate) async fn stop(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
         runtime::valid_bot(bot)?;
         let lock = self.start_lock(bot);
@@ -849,6 +898,29 @@ impl Drop for Held {
     }
 }
 
+/// One saved password to write into a box's Chrome (`Boxes::import_logins`).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Login {
+    pub url: String,
+    pub username: String,
+    pub password: String,
+}
+
+/// Never prints the values.
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Login(..)")
+    }
+}
+
+/// What an import did: logins new to the profile, and known ones whose password changed.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub(crate) struct Imported {
+    pub added: usize,
+    pub updated: usize,
+}
+
 /// Kept only for its `Drop`, which counts the watcher down.
 pub(crate) struct ViewerHeld(#[allow(dead_code)] Held);
 /// Kept only for its `Drop`, which counts the connection down.
@@ -866,6 +938,10 @@ pub(crate) async fn ensure(w: &Workspace, bot: &str) -> Result<(u16, Secrets), S
 
 pub(crate) async fn connect(w: &Workspace, bot: &str, service: Service) -> Result<TcpStream, String> {
     w.browser_boxes.connect(data(w), bot, service).await
+}
+
+pub(crate) async fn import_logins(w: &Workspace, bot: &str, logins: &[Login]) -> Result<Imported, String> {
+    w.browser_boxes.import_logins(data(w), bot, logins).await
 }
 
 pub(crate) async fn stop(w: &Workspace, bot: &str, remove_volume: bool) -> Result<(), String> {
@@ -1143,6 +1219,76 @@ exec python3 -S '{fixture}' "$@"
         let again = f.boxes.ensure(&f.data(), "ana").await.unwrap();
         assert_eq!(again.0, port);
         assert_eq!(f.log().len(), log.len());
+    }
+
+    /// Answers the import container like `import_logins.js`, keeping what it read on stdin.
+    fn import_answer(dir: &Path, answer: &str) -> String {
+        format!(
+            "if [ \"$1\" = run ]; then cat > '{}'; {answer}; fi",
+            dir.join("import-stdin").display()
+        )
+    }
+
+    fn sample() -> Vec<Login> {
+        vec![Login {
+            url: "https://example.com/login".into(),
+            username: "alice@example.com".into(),
+            password: "S3cret-known-pw!".into(),
+        }]
+    }
+
+    #[tokio::test]
+    async fn import_starts_a_new_profile_once_then_writes_while_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = fake(true, &import_answer(dir.path(), "printf '{\"added\":1,\"updated\":0}\\n'; exit 0")).await;
+        let done = f.boxes.import_logins(&f.data(), "ana", &sample()).await.unwrap();
+        assert_eq!(done, Imported { added: 1, updated: 0 });
+        let log = f.log();
+        let owner = f.owner("ana");
+        // A profile with no volume yet: the box starts once (Chrome makes the database), stops, then the import runs.
+        let created = position(&log, &format!("create --name {} ", owner.box_name()));
+        let run = position(&log, "run --rm -i --network none ");
+        assert!(created < run, "{log:#?}");
+        assert!(log[created..run].iter().any(|l| l.starts_with("rm ") || l.starts_with("stop ")), "{log:#?}");
+        assert!(log[run].contains(&format!("-v {}:/profile ", owner.volume_name())));
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
+        // The logins went in on stdin, and nowhere else.
+        let stdin = fs::read_to_string(dir.path().join("import-stdin")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stdin).unwrap(),
+            serde_json::json!({"logins":[{"url":"https://example.com/login","username":"alice@example.com","password":"S3cret-known-pw!"}]})
+        );
+        assert!(!log.join("\n").contains("S3cret-known-pw!"));
+        assert!(!f.env_log().contains("S3cret-known-pw!"));
+        assert_eq!(format!("{:?}", sample()[0]), "Login(..)");
+    }
+
+    #[tokio::test]
+    async fn import_stops_a_running_box_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = fake(true, &import_answer(dir.path(), "printf '{\"added\":0,\"updated\":1}\\n'; exit 0")).await;
+        f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        let before = f.log().len();
+        let done = f.boxes.import_logins(&f.data(), "ana", &sample()).await.unwrap();
+        assert_eq!(done, Imported { added: 0, updated: 1 });
+        let log = f.log()[before..].to_vec();
+        let run = position(&log, "run --rm -i ");
+        assert!(log[..run].iter().any(|l| l.starts_with("rm ") || l.starts_with("stop ")), "{log:#?}");
+        // Exactly one import and no second start.
+        assert!(!log.iter().any(|l| l.starts_with("create --name")), "{log:#?}");
+        assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
+    }
+
+    #[tokio::test]
+    async fn import_reports_the_containers_plain_reason_and_never_runs_when_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = fake(true, &import_answer(dir.path(), "echo 'Could not write the passwords: disk full' >&2; exit 5")).await;
+        f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        let err = f.boxes.import_logins(&f.data(), "ana", &sample()).await.unwrap_err();
+        assert_eq!(err, "Could not write the passwords: disk full");
+        let off = fake(false, "").await;
+        assert_eq!(off.boxes.import_logins(&off.data(), "ana", &sample()).await.unwrap_err(), OFF);
+        assert!(off.log().is_empty());
     }
 
     #[tokio::test]

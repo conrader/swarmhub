@@ -340,3 +340,40 @@ async fn the_server_setting_turns_on_and_off() {
     assert_eq!((code, off["enabled"].clone()), (200, json!(false)));
     assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "off");
 }
+
+#[tokio::test]
+async fn password_import_refuses_bad_requests_without_quoting_them() {
+    let r = rig("pw-check", true).await;
+    let path = format!("/api/browser-boxes/{}/passwords", r.bot);
+    let one = |url: &str, password: &str| json!({"logins":[{"url":url,"username":"alice","password":password}]});
+    for (body, why) in [
+        (json!({"logins":[]}), "Tick at least one site to import."),
+        (one("ftp://example.com/", "S3cret-known-pw!"), "Only http and https sites can be imported."),
+        (one("not a url S3cret-known-pw!", "x"), "A site's address could not be read."),
+        (one("https://example.com/", ""), "A login without a password cannot be imported."),
+        (one("https://example.com/", &"p".repeat(4097)), "A site's address, user name or password is too long."),
+        (json!({"logins":[{"url":"https://example.com/","username":"alice","password":7}]}), "The passwords could not be read."),
+        (json!({"logins":"S3cret-known-pw!"}), "The passwords could not be read."),
+    ] {
+        let (status, answer) = r.post(&path, body).await;
+        assert_eq!((status, answer["error"].as_str()), (400, Some(why)));
+        assert!(!answer.to_string().contains("S3cret-known-pw!"));
+    }
+    let many: Vec<Value> = (0..5001)
+        .map(|i| json!({"url":format!("https://s{i}.example.com/"),"username":"a","password":"b"}))
+        .collect();
+    let (status, answer) = r.post(&path, json!({ "logins": many })).await;
+    assert_eq!((status, answer["error"].as_str()), (400, Some("Import at most 5000 passwords at a time.")));
+    // Nothing ran: no box, no import container.
+    assert_eq!(r.get(&format!("/api/browser-boxes/{}", r.bot)).await.1["state"], "stopped");
+    let (status, _) = r.post("/api/browser-boxes/00000000-0000-0000-0000-000000000000/passwords", one("https://example.com/", "x")).await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn password_import_is_refused_while_the_box_is_off() {
+    let r = rig("pw-off", false).await;
+    let body = json!({"logins":[{"url":"https://example.com/","username":"alice","password":"x"}]});
+    let (status, answer) = r.post(&format!("/api/browser-boxes/{}/passwords", r.bot), body).await;
+    assert_eq!((status, answer["error"].as_str()), (409, Some("The browser box is off on this server.")));
+}

@@ -261,13 +261,19 @@ fn consume_ticket(value: &str) -> Option<Grant> {
     Some(tickets.swap_remove(index))
 }
 
+/// The workspace's own page, or the Mac app's viewer through an SSH forward on another loopback
+/// port (the terminal's rule: Origin must be the forwarded Host). The ticket still has to match.
+fn origin_allowed(headers: &HeaderMap, port: u16, ticket: &str) -> bool {
+    same_origin(headers, port) || crate::terminal::forwarded_resource(&format!("/desktop/session/{ticket}"), headers)
+}
+
 async fn upgrade(
     State(w): State<Workspace>,
     Path(ticket): Path<String>,
     headers: HeaderMap,
     websocket: WebSocketUpgrade,
 ) -> Response {
-    if !same_origin(&headers, w.port) {
+    if !origin_allowed(&headers, w.port, &ticket) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(grant) = consume_ticket(&ticket) else {
@@ -426,6 +432,24 @@ mod tests {
         assert!(!controlled("box:bo"));
         drop(held);
         assert!(!controlled("box:ana"));
+    }
+
+    #[test]
+    fn a_forwarded_viewer_on_another_loopback_port_is_allowed() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:8787".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
+        assert!(origin_allowed(&headers, 8787, "t"));
+        headers.insert(header::HOST, "127.0.0.1:49153".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://127.0.0.1:49153".parse().unwrap());
+        assert!(origin_allowed(&headers, 8787, "t"));
+        headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
+        assert!(!origin_allowed(&headers, 8787, "t"));
+        headers.remove(header::ORIGIN);
+        assert!(!origin_allowed(&headers, 8787, "t"));
+        headers.insert(header::HOST, "evil.test:49153".parse().unwrap());
+        headers.insert(header::ORIGIN, "http://evil.test:49153".parse().unwrap());
+        assert!(!origin_allowed(&headers, 8787, "t"));
     }
 
     #[test]

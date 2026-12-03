@@ -5,7 +5,8 @@ use super::{runtime::Kind, settings};
 use crate::{ApiError, Workspace, desktop};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -23,6 +24,10 @@ pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
         .route("/api/browser-boxes/{bot}", get(status).post(ticket))
         .route("/api/browser-boxes/{bot}/stop", post(stop))
+        .route(
+            "/api/browser-boxes/{bot}/passwords",
+            post(import_passwords).layer(DefaultBodyLimit::max(PASSWORDS_BODY)),
+        )
         .route("/api/browser-box", get(server_status).post(server_set))
 }
 
@@ -108,6 +113,68 @@ async fn stop(State(w): State<Workspace>, Path(bot): Path<String>) -> Result<Res
             Json(json!({"state":"stopping","error":why})),
         )
             .into_response(),
+    })
+}
+
+/// The most a password import may carry: 5000 logins at their longest fit well within it.
+const PASSWORDS_BODY: usize = 4 * 1024 * 1024;
+const MOST_LOGINS: usize = 5000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Import {
+    logins: Vec<super::Login>,
+}
+
+/// Why an import is refused before anything runs; never quotes a value from the request.
+fn check_logins(logins: &[super::Login]) -> Result<(), &'static str> {
+    if logins.is_empty() {
+        return Err("Tick at least one site to import.");
+    }
+    if logins.len() > MOST_LOGINS {
+        return Err("Import at most 5000 passwords at a time.");
+    }
+    for login in logins {
+        let url = reqwest::Url::parse(&login.url).map_err(|_| "A site's address could not be read.")?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
+            return Err("Only http and https sites can be imported.");
+        }
+        if login.url.len() > 2048 || login.username.len() > 1024 || login.password.len() > 4096 {
+            return Err("A site's address, user name or password is too long.");
+        }
+        if login.password.is_empty() {
+            return Err("A login without a password cannot be imported.");
+        }
+    }
+    Ok(())
+}
+
+/// Saved passwords from a Chrome export, for the ticked sites only, written into the box's Chrome
+/// while it is stopped. The request body is read here, not by a JSON extractor, so that no parse
+/// error can echo a value back; nothing in it is logged or kept.
+async fn import_passwords(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    let refuse = |why: &str| (StatusCode::BAD_REQUEST, Json(json!({"error":why}))).into_response();
+    let Ok(import) = serde_json::from_slice::<Import>(&body) else {
+        return Ok(refuse("The passwords could not be read."));
+    };
+    drop(body);
+    if let Err(why) = check_logins(&import.logins) {
+        return Ok(refuse(why));
+    }
+    Ok(match super::import_logins(&w, &bot, &import.logins).await {
+        Ok(done) => Json(json!({
+            "imported": done.added + done.updated,
+            "added": done.added,
+            "updated": done.updated,
+            "state": "stopped",
+        }))
+        .into_response(),
+        Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),
     })
 }
 
