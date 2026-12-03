@@ -174,9 +174,10 @@ impl Workspace {
                 "This agent needs attention before it can receive another task.".into(),
             ));
         }
-        let prompt = person_profile::prompt(&self.history, current.display_name(), prompt)?;
+        let person_profile::Prompt { text: prompt, shown } =
+            person_profile::prompt(&self.history, current.display_name(), prompt)?;
         wait.check_delivery(&self.history, &current)?;
-        match group {
+        let sent = match group {
             Some(binding) => {
                 opencode_agent::follow_up::send_group(
                     self.history.file(),
@@ -187,7 +188,11 @@ impl Workspace {
                 .await
             }
             None => opencode_agent::follow_up::send(self.history.file(), &current, &prompt).await,
+        };
+        if sent.is_ok() {
+            shown.delivered(&self.history);
         }
+        sent
     }
 }
 
@@ -1118,10 +1123,11 @@ async fn launch_agent(
         &instructions,
         &hints,
     )?;
-    let message = if body.warm {
-        message
+    let (message, shown) = if body.warm {
+        (message, person_profile::Shown::default())
     } else {
-        person_profile::prompt(&w.history, &body.name, message)?
+        let prompt = person_profile::prompt(&w.history, &body.name, message)?;
+        (prompt.text, prompt.shown)
     };
     if let Some(fixture) = &fixture {
         let db = w.history.db()?;
@@ -1322,6 +1328,9 @@ async fn launch_agent(
                     (None, None) if body.warm => (DeliveryState::Sent, None),
                     (None, None) => (DeliveryState::Unconfirmed, None),
                 };
+                if matches!(state, DeliveryState::Sent) {
+                    shown.delivered(&w.history);
+                }
                 w.history
                     .finish(record, state, detail, Some(&terminal))
                     .map_err(|_| Failure::Uncertain)?;

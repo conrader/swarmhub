@@ -264,3 +264,23 @@ async fn completions_exchange_outcomes_goal_and_mission_notes_are_never_merged()
         assert!(!rode, "{kind}: never merged into another task");
     }
 }
+
+#[tokio::test]
+async fn a_fleet_note_is_shown_again_when_the_turn_was_not_sent() {
+    let f = Fixture::new();
+    crate::fleet_notes::set(&f.w.history.db().unwrap(), "deploy", "Frozen until Friday", "person", 5).unwrap();
+    f.post("outcome", &wake(0));
+    f.core.reject_next_send("blocked");
+    f.drain().await;
+    assert!(f.typed().is_empty(), "the send failed");
+    f.w.history.db().unwrap().execute("UPDATE bot_outbox SET retry_after_ms=0", []).unwrap();
+    f.drain().await;
+    let typed = f.typed();
+    assert_eq!(typed.len(), 1);
+    assert!(typed[0].contains("Fleet notes: deploy: Frozen until Friday."), "{}", typed[0]);
+    // Seen once delivered.
+    let launch: String = f.w.history.db().unwrap()
+        .query_row("SELECT launch_key FROM journal WHERE launch_key IS NOT NULL ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(crate::fleet_notes::unseen(&f.w.history.db().unwrap(), &launch).unwrap(), None);
+}

@@ -342,13 +342,34 @@ fn launch_of(db: &Connection, agent: &str) -> rusqlite::Result<Option<String>> {
     .optional()
 }
 
+/// A prompt with the person-profile block, and the fleet notes it shows: they count as seen only once the
+/// prompt was sent (`delivered`).
+#[derive(Debug)]
+pub(crate) struct Prompt {
+    pub(crate) text: String,
+    pub(crate) shown: Shown,
+}
+
+/// The fleet notes a prompt shows, to be recorded as seen once it was sent.
+#[derive(Debug, Default)]
+pub(crate) struct Shown(Option<crate::fleet_notes::Seen>);
+
+impl Shown {
+    /// The prompt reached the agent: its fleet notes are not shown to this launch again.
+    pub(crate) fn delivered(&self, history: &History) {
+        if let Some(seen) = &self.0 {
+            let _ = history.db().map(|db| crate::fleet_notes::mark_seen(&db, seen));
+        }
+    }
+}
+
 /// The injected line is for the live prompt only. Keep saved task text and API
 /// errors independent of the person's location.
-pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<String, Failure> {
+pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<Prompt, Failure> {
     validate_task(&text)?;
     // A targeted runtime control is one line of machine input. Personal context belongs to conversation turns.
     if crate::agent::claude_control::is_control_message(&text) {
-        return Ok(text);
+        return Ok(Prompt { text, shown: Shown::default() });
     }
     let context = (|| -> Result<_, StoreError> {
         let db = history.db()?;
@@ -368,19 +389,19 @@ pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<Str
         }
         // A bot with no journal launch yet still gets every note once, under its agent name.
         let launch = launch_of(&db, agent)?.unwrap_or_else(|| format!("agent:{agent}"));
-        if let Some(notes) = crate::fleet_notes::changed_for(&db, &launch, now())? {
+        let mut seen = None;
+        if let Some((notes, position)) = crate::fleet_notes::unseen(&db, &launch)? {
             line.push(' ');
             line.push_str(&notes);
+            seen = Some(position);
         }
-        Ok(Some(line))
+        Ok(Some((line, seen)))
     })()
     .map_err(|_| Failure::Input("Could not read the workspace profile."))?;
-    let Some(context) = context else {
-        return Ok(text);
+    let Some((context, seen)) = context else {
+        return Ok(Prompt { text, shown: Shown::default() });
     };
-    Ok(format!(
-        "{text}\n\n{CONTEXT_START} {context}{CONTEXT_FOOTER}"
-    ))
+    Ok(Prompt { text: format!("{text}\n\n{CONTEXT_START} {context}{CONTEXT_FOOTER}"), shown: Shown(seen) })
 }
 
 // Internal delivery paths can receive a decorated prompt across a process boundary.
@@ -464,6 +485,13 @@ mod tests {
     use crate::bots::{Settings, testing};
     use chrono_tz::{Asia::Bangkok, Europe::Warsaw};
     use serde_json::json;
+
+    /// The prompt of a turn that was sent: what it shows counts as seen.
+    fn prompt(history: &History, agent: &str, text: String) -> Result<String, Failure> {
+        let prompt = super::prompt(history, agent, text)?;
+        prompt.shown.delivered(history);
+        Ok(prompt.text)
+    }
 
     fn ms(text: &str) -> i64 {
         DateTime::parse_from_rfc3339(text)
@@ -860,6 +888,26 @@ mod tests {
         assert!(validate_prompt(&first).is_ok());
         let second = prompt(&history, &agent, "Task".into()).unwrap();
         assert!(!second.contains("Fleet notes:"));
+    }
+
+    #[test]
+    fn fleet_notes_of_a_prompt_that_was_not_sent_are_shown_again() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let agent = testing::bot(&history, "Main").agent_name;
+        history.start_launch("core", &agent, "Go", None, "{}", "").unwrap().unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO fleet_notes VALUES('deploy','Frozen until Friday','t',5)", [])
+            .unwrap();
+        let failed = super::prompt(&history, &agent, "Task".into()).unwrap();
+        assert!(failed.text.contains("Fleet notes: deploy: Frozen until Friday."));
+        let again = super::prompt(&history, &agent, "Task".into()).unwrap();
+        assert!(again.text.contains("Fleet notes: deploy: Frozen until Friday."), "the first was never sent");
+        again.shown.delivered(&history);
+        // A late confirmation of an older prompt does not move the position back.
+        failed.shown.delivered(&history);
+        assert!(!super::prompt(&history, &agent, "Task".into()).unwrap().text.contains("Fleet notes:"));
     }
 
     #[test]

@@ -209,13 +209,18 @@ pub(crate) fn list_text(db: &Connection) -> rusqlite::Result<String> {
         .join("\n"))
 }
 
-/// The notes this launch has not seen since they last changed, as one line.
-/// Records that the launch has now seen them.
-pub(crate) fn changed_for(
-    db: &Connection,
-    launch: &str,
-    _now: i64,
-) -> rusqlite::Result<Option<String>> {
+/// Where a launch has read up to, in (updated_ms, key) order. Recorded only once the turn that showed the
+/// notes was sent (`mark_seen`), so a failed send shows them again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Seen {
+    launch: String,
+    ms: i64,
+    key: String,
+}
+
+/// The notes this launch has not seen since they last changed, as one line, and the position to record once
+/// that line reached the agent. Records nothing.
+pub(crate) fn unseen(db: &Connection, launch: &str) -> rusqlite::Result<Option<(String, Seen)>> {
     let seen: Option<(i64, String)> = db
         .query_row(
             "SELECT seen_ms,seen_key FROM fleet_note_seen WHERE launch=?1",
@@ -238,11 +243,25 @@ pub(crate) fn changed_for(
     // Seen position is the last note shown in (updated_ms, key) order, so what
     // the cap omitted stays changed for the next turn.
     let last = &changed[shown - 1];
+    Ok(Some((line, Seen { launch: launch.to_owned(), ms: last.updated_ms, key: last.key.clone() })))
+}
+
+/// Records that the launch has read the notes up to `seen`. Never moves a launch's position back.
+pub(crate) fn mark_seen(db: &Connection, seen: &Seen) -> rusqlite::Result<()> {
     db.execute(
         "INSERT INTO fleet_note_seen(launch,seen_ms,seen_key) VALUES(?1,?2,?3)
-         ON CONFLICT(launch) DO UPDATE SET seen_ms=excluded.seen_ms,seen_key=excluded.seen_key",
-        params![launch, last.updated_ms, last.key],
+         ON CONFLICT(launch) DO UPDATE SET seen_ms=excluded.seen_ms,seen_key=excluded.seen_key
+         WHERE (excluded.seen_ms,excluded.seen_key)>(fleet_note_seen.seen_ms,fleet_note_seen.seen_key)",
+        params![seen.launch, seen.ms, seen.key],
     )?;
+    Ok(())
+}
+
+/// `unseen`, recorded as seen at once: for tests that look at what a launch reads turn by turn.
+#[cfg(test)]
+pub(crate) fn changed_for(db: &Connection, launch: &str, _now: i64) -> rusqlite::Result<Option<String>> {
+    let Some((line, seen)) = unseen(db, launch)? else { return Ok(None) };
+    mark_seen(db, &seen)?;
     Ok(Some(line))
 }
 
