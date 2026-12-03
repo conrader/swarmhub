@@ -1,7 +1,8 @@
 #!/bin/zsh
 # One release, on the Mac that holds the keys: a signed and notarized app with its appcast, and the workspace
-# server's signed manifest. It builds and checks everything and uploads nothing; the last lines print the one
-# command that publishes it.
+# server's signed manifest. It builds and checks everything and uploads nothing; the last lines print the commands
+# that publish it: the update files go to the fixed `updates` release, the DMG (and the Linux server program) to the
+# versioned release people download from.
 #
 #   SWARMHUB_SIGN_IDENTITY='Developer ID Application: Your Name (TEAMID)' \
 #   SWARMHUB_NOTARY_PROFILE='swarmhub-notary' ./scripts/release.sh v<version>
@@ -20,7 +21,19 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 [[ $# == 1 && "$1" == v* ]] || die "usage: $0 v<version>"
 TAG="$1"
 REPO="conrader/swarmhub"
-FEED="https://github.com/$REPO/releases/latest/download"
+# Installed apps and servers read their update files from the fixed `updates` release (docs/updates.md).
+FEED="https://github.com/$REPO/releases/download/updates"
+UPDATES_TITLE="Update files"
+UPDATES_NOTES="Files the SwarmHub app and servers download to update themselves. To install SwarmHub, use the newest release."
+# Apps and servers from before the switch read the same files from the newest release instead. Up to and including
+# this version, each release still carries appcast.xml and the workspace manifest (+ .sig) itself, so those installs
+# find an update to a version that reads `updates`; the files may point into `updates` (old apps and servers accept
+# any address under releases/download/). Once a release after LEGACY_FEED_LAST is the newest, installs that never
+# updated past the switch see no update file and stay where they are until reinstalled from the DMG. To retire the
+# transition, delete LEGACY_FEED_LAST and the lines marked LEGACY below (keep LEGACY_FEED until no release reads it
+# as a fallback, then delete it too).
+LEGACY_FEED="https://github.com/$REPO/releases/latest/download"
+LEGACY_FEED_LAST="0.8.151"
 PLIST="$ROOT_DIR/Resources/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
 BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
@@ -49,7 +62,8 @@ else
 fi
 [[ "$SIGNING_PUBLIC_KEY" == "$PUBLIC_KEY" ]] || die "the selected release key differs from the one trusted by installed apps."
 # Sparkle offers an update only when its build number is higher than the installed one.
-PUBLISHED="$(python3 "$ROOT_DIR/scripts/release_feed.py" previous-build "$FEED")"
+LEGACY="$(python3 "$ROOT_DIR/scripts/release_feed.py" legacy-feed "$VERSION" "$LEGACY_FEED_LAST")"
+PUBLISHED="$(python3 "$ROOT_DIR/scripts/release_feed.py" previous-build "$FEED" "$LEGACY_FEED")"
 if [[ -z "$PUBLISHED" ]]; then
   echo "No previous appcast (HTTP 404)."
 elif [[ "$PUBLISHED" == "$BUILD" || "$(printf '%s\n%s\n' "$PUBLISHED" "$BUILD" | sort -V | tail -1)" != "$BUILD" ]]; then
@@ -75,6 +89,7 @@ MANIFEST="$ROOT_DIR/dist/workspace-manifest.json"
 : > "$MANIFEST"; : > "$MANIFEST.sig"
 FRAGMENTS=("$ROOT_DIR"/dist/workspace/*.asset.json(N))
 PROGRAMS=()
+LINUX_PROGRAM=""
 if [[ ${#FRAGMENTS[@]} -gt 0 ]]; then
   WORKSPACE_NOTES="${SWARMHUB_WORKSPACE_NOTES:-}"
   [[ -n "$WORKSPACE_NOTES" ]] || die "set SWARMHUB_WORKSPACE_NOTES to one or two plain sentences on what the new workspace server changes; the app shows them beside Update."
@@ -98,11 +113,13 @@ if [[ ${#FRAGMENTS[@]} -gt 0 ]]; then
       [[ "$PROGRAM_TEAM" == "$APP_TEAM" ]] || die "$PROGRAM is signed by team $PROGRAM_TEAM and the app by team $APP_TEAM. $AGAIN"
       [[ "$SIGNED" =~ 'flags=0x[0-9a-f]+\([a-z,-]*runtime' ]] || die "$PROGRAM is signed without the hardened runtime. $AGAIN"
     fi
+    [[ "$TARGET" != x86_64-linux ]] || LINUX_PROGRAM="$PROGRAM"
     PROGRAMS+=("$PROGRAM")
   done
   "$SPARKLE_DIR/bin/sign_update" "${KEY_ARGS[@]}" -p "$MANIFEST" > "$MANIFEST.sig"
 else
-  python3 "$ROOT_DIR/scripts/release_feed.py" carry-workspace "$FEED" "$MANIFEST"
+  # From `updates`, or for the first release after the switch, from the newest release.
+  python3 "$ROOT_DIR/scripts/release_feed.py" carry-workspace "$MANIFEST" "$FEED" "$LEGACY_FEED"
 fi
 # Which kinds of machine the manifest serves, new or carried over. A missing kind does not stop the release.
 CARRIED=()
@@ -116,9 +133,21 @@ if [[ -s "$MANIFEST" ]]; then
   done
 fi
 
-# 5. What to upload. `latest` must be this release: the app's feed and the servers' feed are its assets.
-ASSETS=("$DMG" "$ZIP" "$ROOT_DIR/dist/appcast.xml")
-[[ ! -s "$MANIFEST" ]] || ASSETS+=("$MANIFEST" "$MANIFEST.sig" "${PROGRAMS[@]}")
+# 5. What to upload. The update files go to `updates`, under version-named files (the zip and the programs), so
+# --clobber replaces only appcast.xml and the manifest; older files stay for clients mid-download (docs/updates.md has
+# the manual tidy-up). The zip goes before the appcast and the programs before the manifest that names them. The
+# manifest goes up carried over too: it is how the first release after the switch puts it into `updates`.
+UPDATE_FILES=("$ZIP")
+[[ ! -s "$MANIFEST" ]] || UPDATE_FILES+=("${PROGRAMS[@]}" "$MANIFEST" "$MANIFEST.sig")
+UPDATE_FILES+=("$ROOT_DIR/dist/appcast.xml")
+# The versioned release holds only what people download: the DMG, and the Linux server program when there is a new one.
+ASSETS=("$DMG")
+[[ -z "$LINUX_PROGRAM" ]] || ASSETS+=("$LINUX_PROGRAM")
+if [[ "$LEGACY" == yes ]]; then
+  # LEGACY: the files installs from before the switch read from the newest release (see LEGACY_FEED_LAST).
+  ASSETS+=("$ROOT_DIR/dist/appcast.xml")
+  [[ ! -s "$MANIFEST" ]] || ASSETS+=("$MANIFEST" "$MANIFEST.sig")
+fi
 echo
 echo "Ready: $VERSION (build $BUILD), signed by team $APP_TEAM, notarized, appcast and signatures checked."
 if [[ -s "$MANIFEST" ]]; then
@@ -131,8 +160,15 @@ if [[ -s "$MANIFEST" ]]; then
     esac
   done
 fi
-echo "Nothing was uploaded. To publish, push the commit and its tag, then run:"
+echo "Nothing was uploaded. To publish, push the commit and its tag, then run, in this order:"
 echo
+echo "  # 1. The fixed release for update files, if it does not exist yet (never the latest one)."
+printf '  gh release view updates --repo %s >/dev/null 2>&1 || gh release create updates --repo %s --prerelease --latest=false --title %q --notes %q\n' "$REPO" "$REPO" "$UPDATES_TITLE" "$UPDATES_NOTES"
+echo "  # 2. The update files."
+printf '  gh release upload updates --repo %s --clobber' "$REPO"
+printf ' \\\n    %q' "${UPDATE_FILES[@]}"
+echo
+echo "  # 3. The release people download from."
 printf '  gh release create %s --repo %s --latest --title %q --notes-file %q' "$TAG" "$REPO" "SwarmHub $VERSION" "$NOTES"
 printf ' \\\n    %q' "${ASSETS[@]}"
 echo

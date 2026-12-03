@@ -84,7 +84,7 @@ ARCHIVE_SHA="$(shasum -a 256 "$STAGING/feed/${ARCHIVE:t}" | awk '{print $1}')"
 [[ "$ARCHIVE_SHA" =~ '^[a-f0-9]{64}$' ]] || exit 1
 CACHE_DIR="${CFFIXED_USER_HOME:-$HOME}/Library/Caches/Sparkle_generate_appcast/$ARCHIVE_SHA"
 "$SPARKLE_DIR/bin/generate_appcast" "${KEY_ARGS[@]}" --maximum-deltas 0 --embed-release-notes \
-  --download-url-prefix "${SWARMHUB_UPDATE_DOWNLOAD_URL_PREFIX:-https://github.com/conrader/swarmhub/releases/download/$RELEASE_TAG/}" \
+  --download-url-prefix "${SWARMHUB_UPDATE_DOWNLOAD_URL_PREFIX:-https://github.com/conrader/swarmhub/releases/download/updates/}" \
   -o "$STAGING/feed/appcast.xml" "$STAGING/feed"
 SIGNATURE="$(python3 - "$STAGING/feed/appcast.xml" "$ARCHIVE" "${SWARMHUB_REHEARSAL:-}" <<'PY'
 import base64, pathlib, sys, urllib.parse, xml.etree.ElementTree as ET
@@ -116,4 +116,4 @@ fi
 mkdir -p "$OUTPUT_DIR"
 cp "$STAGING/feed/appcast.xml" "$OUTPUT_DIR/appcast.xml"
 echo "$OUTPUT_DIR/appcast.xml"
-echo "Upload appcast.xml and ${ARCHIVE:t} as assets of the GitHub release $RELEASE_TAG."
+echo "Upload appcast.xml and ${ARCHIVE:t} to the GitHub release 'updates' (scripts/release.sh prints the command)."

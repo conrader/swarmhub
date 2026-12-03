@@ -58,7 +58,8 @@ class WorkspaceManifestTests(unittest.TestCase):
     def test_a_manifest_joins_the_builds_of_one_version(self):
         made = manifests.join([fragment("x86_64-linux"), fragment("aarch64-linux")], "v0.7.1", " Faster starts. ", "2026-11-17")
         self.assertEqual((made["product"], made["version"], made["api"], made["api_min"]), ("swarmhub-herdr", "0.2.1", 1, 1))
-        self.assertEqual(made["base"], "https://github.com/conrader/swarmhub/releases/download/v0.7.1/")
+        # New programs are served from the fixed `updates` release, whichever version they come with.
+        self.assertEqual(made["base"], "https://github.com/conrader/swarmhub/releases/download/updates/")
         self.assertEqual([asset["target"] for asset in made["assets"]], ["aarch64-linux", "x86_64-linux"])
         self.assertEqual(made["notes"], "Faster starts.")
         self.assertEqual(manifests.join([fragment()], "v0.7.2", "x", "2026-11-18", "https://github.com/conrader/swarmhub/releases/download/v0.7.1/")["base"][-7:], "v0.7.1/")
