@@ -734,6 +734,8 @@ mod job_delivery {
         before_guarded_write: Option<Value>,
         reject_next_send: Option<&'static str>,
         unsupported: bool,
+        /// Core can stage files into a terminal (`terminal.put`).
+        stages_files: bool,
     }
 
     pub(super) struct FakeCore {
@@ -798,6 +800,10 @@ mod job_delivery {
         pub(super) fn writes(&self) -> Vec<Value> {
             self.state.lock().unwrap().writes.clone()
         }
+
+        pub(super) fn stages_files(&self) {
+            self.state.lock().unwrap().stages_files = true;
+        }
     }
 
     impl CoreState {
@@ -811,6 +817,7 @@ mod job_delivery {
                     if !self.unsupported {
                         methods.extend([COMPLETION_SEND, COMPLETION_START]);
                     }
+                    if self.stages_files { methods.push("terminal.put"); }
                     json!({"generation":1,"version":"fixture","core":{"id":"core"},"methods":methods})
                 }
                 "machine.list" => json!({"machines":self.machines}),
@@ -837,6 +844,12 @@ mod job_delivery {
                     agent.clone()
                 }
                 "templates.list" => json!({"templates":[{"name":"fixture","description":"Offline fixture"}]}),
+                "terminal.put" => {
+                    assert!(self.stages_files);
+                    self.writes.push(p.clone());
+                    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, p["data"].as_str().unwrap()).unwrap().len();
+                    json!({"path":format!("/staged/{}", p["name"].as_str().unwrap()),"bytes":bytes})
+                }
                 COMPLETION_START => {
                     assert_eq!(p["core"], "core");
                     assert_eq!(p["argv"], json!(["fixture"]));
@@ -2246,4 +2259,5 @@ mod outbound_delivery;
 
 mod team_registration;
 mod bot_final_status;
+mod current_turn_files;
 mod fleet_stalls;
