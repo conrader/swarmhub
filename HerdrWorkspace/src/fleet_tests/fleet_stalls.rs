@@ -130,6 +130,12 @@ async fn working_helper_and_sleep_defer_until_idle() {
         .unwrap()
         .execute("UPDATE bots SET sleeping=0", [])
         .unwrap();
+    let viewer = crate::terminal_gate(&f.w, "t7", 42, crate::TerminalAccess::Interactive)
+        .read_owned()
+        .await;
+    f.rotate().await;
+    f.assert_rotations(0);
+    drop(viewer);
     f.rotate().await;
     f.assert_rotations(1);
 }
@@ -189,6 +195,7 @@ async fn completed_artifact_footer_unblocks_chat_send() {
         .client
         .post(format!("{ORIGIN}/api/agents/t7/42/messages"))
         .bearer_auth(AUTH)
+        .header("origin", ORIGIN)
         .header("content-type", "application/json")
         .body(json!({"text":"Continue"}).to_string())
         .send()
@@ -217,6 +224,7 @@ async fn auth_and_interactive_permissions_keep_chat_blocked() {
             .client
             .post(format!("{ORIGIN}/api/agents/t7/42/messages"))
             .bearer_auth(AUTH)
+            .header("origin", ORIGIN)
             .header("content-type", "application/json")
             .body(json!({"text":"Continue"}).to_string())
             .send()

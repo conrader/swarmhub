@@ -58,10 +58,11 @@ pub fn models() -> Result<(), Error> {
 pub fn launch() -> Result<(), Error> {
     let (journal, key) = agent::session()?;
     if let Some(tty) = crate::opencode_agent::terminal_path().and_then(|s| s.into_string().ok()) {
-        history::connection(&journal)?.execute(
+        // A telemetry write must never veto starting the CLI.
+        let _ = history::connection(&journal).and_then(|db| db.execute(
             "INSERT OR REPLACE INTO antigravity_terminals(launch,tty) SELECT id,?2 FROM journal WHERE launch_key=?1",
             params![key, tty],
-        )?;
+        ));
     }
     let folder = env::current_dir()?;
     if !crate::gemini_agent::bridge_made(&folder) {
@@ -107,6 +108,13 @@ fn idle_artifacts(screen: &str) -> bool {
         action == "/artifact to review" && count.split_once(' ').is_some_and(|(n, word)|
             n.parse::<u32>().is_ok_and(|n| n > 0) && matches!(word, "artifact" | "artifacts"))
     })
+}
+
+/// Polls and outbox preflight must not correct an old status across an in-flight send.
+pub(crate) async fn recover_footer_if_free(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
+    let _turn = crate::terminal_gate(w, &agent.address, agent.created_ms, crate::TerminalAccess::Task)
+        .try_write_owned().ok()?;
+    recover_footer(w, agent).await
 }
 
 /// Correct Core's own state so its send-time permission gate still protects every send.

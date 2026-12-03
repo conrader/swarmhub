@@ -827,7 +827,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
     let (mut agents, templates) = tokio::try_join!(w.core.agents(), w.core.templates())?;
     for agent in &mut agents {
         if antigravity_agent::artifact_footer(agent)
-            && let Some(updated) = antigravity_agent::recover_footer(&w, agent).await
+            && let Some(updated) = antigravity_agent::recover_footer_if_free(&w, agent).await
         {
             *agent = updated;
         }
@@ -1420,28 +1420,33 @@ async fn send_with_files(
     send_message(w, id, created, body, files).await
 }
 
-/// Serialize the availability check and reservation with sends to this terminal.
-async fn task_turn(w: &Workspace, address: &str, created: u64) -> tokio::sync::OwnedMutexGuard<()> {
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, Mutex, Weak},
-    };
-    type Key = (PathBuf, String, u64);
-    type Gate = tokio::sync::Mutex<()>;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TerminalAccess {
+    Task,
+    Interactive,
+}
+
+/// One gate per terminal incarnation. The task gate serializes sends and helper admission.
+/// Interactive attachments share a separate gate so normal sends still respect Core's input queue.
+fn terminal_gate(w: &Workspace, address: &str, created: u64, access: TerminalAccess)
+    -> std::sync::Arc<tokio::sync::RwLock<()>>
+{
+    use std::{collections::BTreeMap, sync::{Arc, Mutex, Weak}};
+    type Key = (PathBuf, String, u64, TerminalAccess);
+    type Gate = tokio::sync::RwLock<()>;
     static TURNS: Mutex<BTreeMap<Key, Weak<Gate>>> = Mutex::new(BTreeMap::new());
-    let gate = {
-        let mut turns = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        turns.retain(|_, gate| gate.strong_count() != 0);
-        let slot = turns
-            .entry((w.history.file().to_owned(), address.to_owned(), created))
-            .or_default();
-        slot.upgrade().unwrap_or_else(|| {
-            let gate = Arc::new(Gate::new(()));
-            *slot = Arc::downgrade(&gate);
-            gate
-        })
-    };
-    gate.lock_owned().await
+    let mut gates = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    let slot = gates.entry((w.history.file().to_owned(), address.to_owned(), created, access)).or_default();
+    slot.upgrade().unwrap_or_else(|| {
+        let gate = Arc::new(Gate::new(()));
+        *slot = Arc::downgrade(&gate);
+        gate
+    })
+}
+
+async fn task_turn(w: &Workspace, address: &str, created: u64) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    terminal_gate(w, address, created, TerminalAccess::Task).write_owned().await
 }
 
 async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, text: &str, files: &[groups::Upload]) -> Result<String, ApiError> {

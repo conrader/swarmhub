@@ -1056,7 +1056,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         },
     };
     let agent = if crate::antigravity_agent::artifact_footer(&agent) {
-        crate::antigravity_agent::recover_footer(w, &agent).await.unwrap_or(agent)
+        crate::antigravity_agent::recover_footer_if_free(w, &agent).await.unwrap_or(agent)
     } else { agent };
     // A pending desk review can precede the terminal's blocked status.
     let Some(launch) = agent.launch_key() else { return Outcome::Later; };
@@ -1237,7 +1237,7 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     };
     for agent in &agents {
         if crate::antigravity_agent::artifact_footer(agent) {
-            crate::antigravity_agent::recover_footer(w, agent).await;
+            crate::antigravity_agent::recover_footer_if_free(w, agent).await;
         } else if super::rotation::ready(agent) {
             let _ = super::rotation::rotate_if_due(w, &hello.core.id, agent).await;
         }

@@ -140,7 +140,14 @@ pub(crate) async fn rotate_if_due(
     if eligible(old)?.is_none() {
         return Ok(());
     }
-    let _turn = crate::task_turn(w, &old.address, old.created_ms).await;
+    let gate =
+        |access| crate::terminal_gate(w, &old.address, old.created_ms, access).try_write_owned();
+    let Ok(_turn) = gate(crate::TerminalAccess::Task) else {
+        return Ok(());
+    };
+    let Ok(_interactive) = gate(crate::TerminalAccess::Interactive) else {
+        return Ok(());
+    };
     if w.core.identify().await?.core.id != core {
         return Ok(());
     }

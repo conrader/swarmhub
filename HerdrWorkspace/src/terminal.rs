@@ -171,6 +171,9 @@ async fn session(w: Workspace, id: String, created: u64, mut ws: WebSocket) {
             .await;
         return;
     }
+    let _interactive = if connect.observe { None } else {
+        Some(crate::terminal_gate(&w, &id, created, crate::TerminalAccess::Interactive).read_owned().await)
+    };
     let result = timeout(Duration::from_secs(8), async {
         if let Some(expected) = &connect.expected_core {
             if w.core.identify().await.ok()?.core.id != *expected { return None; }
