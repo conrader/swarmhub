@@ -87,6 +87,10 @@ import UserNotifications
     var teamPolling: Task<Void, Never>?
     var teamRegistrations: [String: Task<Bool, Error>] = [:]
     var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]
+    /// Servers whose sidebar layout is being read or written now (`AppStore+SidebarLayoutSync.swift`).
+    var sidebarLayoutSyncing: Set<String> = []
+    /// Servers without `/api/app/layout`, and when to look again.
+    var sidebarLayoutUnsupported: [String: Date] = [:]
     @Published var sleepChanges: Set<UUID> = []
     @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]
