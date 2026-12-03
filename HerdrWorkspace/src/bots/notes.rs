@@ -152,6 +152,7 @@ pub(crate) fn standing(
             }
             note.push('.');
         }
+        note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals, warm starts and peer messages. Direct person chats still work. `bot list` / MCP `bot_list` marks sleeping bots live.");
     }
     if bot.main && bot.takes_initiative {
@@ -375,6 +376,17 @@ pub(crate) fn is_quiet(reply: &str) -> bool {
 mod tests {
     use super::*;
     use crate::bots::testing;
+
+    #[test]
+    fn the_main_bot_is_told_to_use_fleet_notes() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
+        let line = "For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"swarmhub-herdr bot fleet-note set KEY TEXT\") instead of telling each bot.";
+        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        assert!(all[0].main && main.contains(line));
+        let other = standing(&all[1], &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        assert!(!other.contains("fleet note"));
+    }
 
     #[test]
     fn the_standing_note_says_how_to_behave_and_only_the_commands_a_bot_may_use() {

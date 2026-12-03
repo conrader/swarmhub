@@ -36,6 +36,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/settings", get(settings).post(set_settings))
         .route("/api/bots/history", get(history))
         .route("/api/bots/fleet-policy", get(fleet_policy))
+        .route("/api/bots/fleet-notes", get(fleet_notes).post(set_fleet_note))
         .route("/api/bots/events", get(events))
         .route("/api/bots/{id}", post(update))
         .route("/api/bots/{id}/remove", post(remove))
@@ -143,6 +144,47 @@ async fn fleet_policy(State(w): State<Workspace>) -> Response {
     .await
     .map(|view| Json(view).into_response())
     .map_err(storage))
+}
+
+fn notes_view(db: &rusqlite::Connection) -> Result<Value, Refusal> {
+    let notes = crate::fleet_notes::list(db).map_err(storage)?;
+    let notes: Vec<Value> = notes
+        .into_iter()
+        .map(|note| json!({"key":note.key,"text":note.text,"author":note.author,"updated_ms":note.updated_ms}))
+        .collect();
+    Ok(json!({"notes":notes}))
+}
+
+async fn fleet_notes(State(w): State<Workspace>) -> Response {
+    answered((|| {
+        let db = w.history.db().map_err(storage)?;
+        Ok(Json(notes_view(&db)?).into_response())
+    })())
+}
+
+/// The person sets a fleet note, or clears it with `"text": null`.
+fn save_fleet_note(history: &crate::history::History, bytes: &[u8]) -> Result<Value, Refusal> {
+    const SHAPE: &str = "Send the note as {\"key\":\"...\",\"text\":\"...\"}; text null clears it.";
+    let wanted: Value = body(bytes, SHAPE)?;
+    let (Some(key), Some(text)) = (wanted.get("key").and_then(Value::as_str), wanted.get("text")) else {
+        return Err(invalid(SHAPE));
+    };
+    let db = history.db().map_err(storage)?;
+    match text {
+        Value::Null => {
+            crate::fleet_notes::clear(&db, key).map_err(storage)?;
+        }
+        Value::String(text) => {
+            crate::fleet_notes::set(&db, key, text, "person", crate::history::now())
+                .map_err(|refusal| invalid(&refusal.0))?;
+        }
+        _ => return Err(invalid(SHAPE)),
+    }
+    notes_view(&db)
+}
+
+async fn set_fleet_note(State(w): State<Workspace>, bytes: Bytes) -> Response {
+    answered(save_fleet_note(&w.history, &bytes).map(|view| Json(view).into_response()))
 }
 
 /// Saves a bot and ends what the change ends.
@@ -935,6 +977,23 @@ mod tests {
     use super::*;
     use crate::bots::{plans::When, testing};
     use rusqlite::params;
+
+    #[test]
+    fn route_round_trips_and_null_clears() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let set = save_fleet_note(&history, br#"{"key":"model","text":"Use gpt-6.2-sol"}"#).unwrap();
+        assert_eq!(set["notes"][0]["key"], "model");
+        assert_eq!(set["notes"][0]["text"], "Use gpt-6.2-sol");
+        assert_eq!(set["notes"][0]["author"], "person");
+        assert!(set["notes"][0]["updated_ms"].as_i64().unwrap() > 0);
+        assert_eq!(notes_view(&history.db().unwrap()).unwrap(), set);
+        let (status, Json(refused)) = save_fleet_note(&history, br#"{"key":"Bad","text":"x"}"#).unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refused["error"], "A fleet note key is 1 to 32 lowercase letters, digits or dashes.");
+        assert!(save_fleet_note(&history, br#"{"key":"model"}"#).is_err());
+        let cleared = save_fleet_note(&history, br#"{"key":"model","text":null}"#).unwrap();
+        assert_eq!(cleared, json!({"notes":[]}));
+    }
 
     #[test]
     fn a_new_bot_starts_with_its_mission_and_a_known_bot_keeps_its_own() {

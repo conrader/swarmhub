@@ -28,6 +28,9 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot completion inbox [ID]   recover your job completions by JOB:ATTEMPT
   swarmhub-herdr bot completion ack ID       acknowledge and return the durable next-step key
   swarmhub-herdr bot park file ID -         file an immutable manifest JSON as the current owner
+  swarmhub-herdr bot fleet-note set KEY TEXT   main bot: a fact every bot sees on its next turn, once per change
+  swarmhub-herdr bot fleet-note clear KEY      main bot: remove a fleet note
+  swarmhub-herdr bot fleet-note list           the fleet notes
   swarmhub-herdr bot park status ID         inspect your park and its receipt
   swarmhub-herdr bot park judge -           submit a delegated execute signature as JSON
   swarmhub-herdr bot park backstop -        submit a delegated auto_execute signature as JSON
@@ -143,6 +146,9 @@ pub(crate) enum Ask {
         /// Another bot's name: only the chief of staff sets it.
         bot: Option<String>,
     },
+    FleetNoteSet { key: String, text: String },
+    FleetNoteClear { key: String },
+    FleetNoteList,
     GoalStatus,
     GoalReport {
         iteration: String,
@@ -394,6 +400,15 @@ fn parse(
             };
             Ask::Job { command: Box::new(command) }
         }
+        ("bot", "fleet-note") => match rest {
+            ["list"] => Ask::FleetNoteList,
+            ["clear", key] => Ask::FleetNoteClear { key: (*key).into() },
+            ["set", key, words @ ..] => Ask::FleetNoteSet {
+                key: (*key).into(),
+                text: text(words, "Write the fleet note.")?,
+            },
+            _ => return Err("Use bot fleet-note set KEY TEXT, clear KEY or list.".into()),
+        },
         ("bot", "completion") => {
             let event_id = |id: &str| {
                 super::completions::valid_id(id)

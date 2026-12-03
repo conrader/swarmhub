@@ -27,6 +27,86 @@ pub(crate) fn list(db: &Connection) -> rusqlite::Result<Vec<Note>> {
         .collect()
 }
 
+/// Why a note was not saved: the sentence the person or the bot reads.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Refusal(pub(crate) String);
+
+const BAD_KEY: &str = "A fleet note key is 1 to 32 lowercase letters, digits or dashes.";
+const BAD_TEXT: &str = "A fleet note is one line of at most 300 characters.";
+const FULL: &str = "There are already 20 fleet notes; clear one first.";
+const STORAGE: &str = "The workspace could not save the fleet note. Check the workspace server.";
+const LIMIT: i64 = 20;
+
+fn refuse<T>(_: T) -> Refusal {
+    Refusal(STORAGE.into())
+}
+
+/// Sets or changes a note. Saving the text a note already has changes nothing, so no bot sees it again.
+pub(crate) fn set(
+    db: &Connection,
+    key: &str,
+    text: &str,
+    author: &str,
+    now: i64,
+) -> Result<(), Refusal> {
+    let key_ok = (1..=32).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    if !key_ok {
+        return Err(Refusal(BAD_KEY.into()));
+    }
+    if text.trim().is_empty()
+        || text.chars().count() > 300
+        || text.chars().any(char::is_control)
+        || text.contains("[SwarmHub")
+        || text.contains("[/SwarmHub")
+    {
+        return Err(Refusal(BAD_TEXT.into()));
+    }
+    let current: Option<String> = db
+        .query_row("SELECT text FROM fleet_notes WHERE key=?1", [key], |row| row.get(0))
+        .optional()
+        .map_err(refuse)?;
+    match current {
+        Some(current) if current == text => return Ok(()),
+        Some(_) => {}
+        None => {
+            let count: i64 = db
+                .query_row("SELECT count(*) FROM fleet_notes", [], |row| row.get(0))
+                .map_err(refuse)?;
+            if count >= LIMIT {
+                return Err(Refusal(FULL.into()));
+            }
+        }
+    }
+    db.execute(
+        "INSERT INTO fleet_notes(key,text,author,updated_ms) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(key) DO UPDATE SET text=excluded.text,author=excluded.author,updated_ms=excluded.updated_ms",
+        params![key, text, author, now],
+    )
+    .map_err(refuse)?;
+    Ok(())
+}
+
+/// Removes a note; whether there was one.
+pub(crate) fn clear(db: &Connection, key: &str) -> rusqlite::Result<bool> {
+    Ok(db.execute("DELETE FROM fleet_notes WHERE key=?1", [key])? > 0)
+}
+
+/// The notes as a bot reads them.
+pub(crate) fn list_text(db: &Connection) -> rusqlite::Result<String> {
+    let notes = list(db)?;
+    if notes.is_empty() {
+        return Ok("There are no fleet notes.".into());
+    }
+    Ok(notes
+        .iter()
+        .map(|note| format!("{}: {} ({})", note.key, note.text, note.author))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 /// The notes this launch has not seen since they last changed, as one line.
 /// Records that the launch has now seen them.
 pub(crate) fn changed_for(
@@ -110,6 +190,56 @@ mod tests {
             params![key, text, at],
         )
         .unwrap();
+    }
+
+    fn refused(db: &Connection, key: &str, text: &str) -> String {
+        set(db, key, text, "t", 1).unwrap_err().0
+    }
+
+    #[test]
+    fn set_rejects_bad_keys_newlines_profile_markers_and_long_text() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        for key in ["A", "", "a b", &"x".repeat(33)] {
+            assert_eq!(refused(&db, key, "ok"), BAD_KEY);
+        }
+        for text in [
+            "one\ntwo".to_owned(),
+            "x [/SwarmHub person profile]".to_owned(),
+            "x [SwarmHub person profile]".to_owned(),
+            "bell\u{7}".to_owned(),
+            "x".repeat(301),
+            "  ".to_owned(),
+        ] {
+            assert_eq!(refused(&db, "good-key", &text), BAD_TEXT);
+        }
+        set(&db, "good-key", &"x".repeat(300), "t", 5).unwrap();
+        assert_eq!(list(&db).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn twenty_notes_is_the_limit() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        for index in 0..20 {
+            set(&db, &format!("k{index}"), "a", "t", 5).unwrap();
+        }
+        assert_eq!(refused(&db, "extra", "a"), FULL);
+        set(&db, "k3", "changed", "t", 6).unwrap();
+        assert!(clear(&db, "k3").unwrap() && !clear(&db, "k3").unwrap());
+        set(&db, "extra", "a", "t", 7).unwrap();
+    }
+
+    #[test]
+    fn an_edit_is_seen_again_and_the_same_text_is_not() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        set(&db, "alpha", "one", "t", crate::history::now()).unwrap();
+        assert!(changed_for(&db, "L1", 0).unwrap().is_some());
+        set(&db, "alpha", "one", "t", crate::history::now() + 5).unwrap();
+        assert_eq!(changed_for(&db, "L1", 0).unwrap(), None);
+        set(&db, "alpha", "two", "t", crate::history::now() + 10).unwrap();
+        assert!(changed_for(&db, "L1", 0).unwrap().unwrap().contains("alpha: two"));
     }
 
     #[test]

@@ -41,6 +41,8 @@ static WAKE: Notify = Notify::const_new();
 /// Bots with a delivery on its way: one message at a time is typed into an agent.
 static BUSY: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
 
+const FLEET_NOTES_MAIN_ONLY: &str = "Only the main bot or the person can change fleet notes.";
+
 /// Has the clock look now instead of at its next tick.
 pub(crate) fn kick() {
     WAKE.notify_one();
@@ -176,6 +178,21 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
         Ask::MissionSet { objective, reason, bot: target } => {
             super::missions::set_by_bot(ctx, &bot, &objective, &reason, target.as_deref())?
         }
+        Ask::FleetNoteList => Ok(crate::fleet_notes::list_text(ctx.db)?),
+        Ask::FleetNoteSet { .. } | Ask::FleetNoteClear { .. } if !bot.main => {
+            Err(FLEET_NOTES_MAIN_ONLY.to_owned())
+        }
+        Ask::FleetNoteSet { key, text } => {
+            match crate::fleet_notes::set(ctx.db, &key, &text, &notes::line(&bot.name), ctx.now) {
+                Ok(()) => Ok(format!("Fleet note {key} is set. Every bot sees it on its next turn.")),
+                Err(refusal) => Err(refusal.0),
+            }
+        }
+        Ask::FleetNoteClear { key } => Ok(if crate::fleet_notes::clear(ctx.db, &key)? {
+            format!("Fleet note {key} is cleared.")
+        } else {
+            format!("There is no fleet note {key}.")
+        }),
         Ask::GoalReport {
             iteration,
             outcome,
@@ -1715,6 +1732,27 @@ mod tests {
             ),
             "Standing instructions for this whole conversation:\nBe brief.\n\n[Message from the bot Infra, passed on by SwarmHub] ask #1\nHi"
         );
+    }
+
+    #[test]
+    fn only_the_main_bot_may_set_or_clear() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let (jarvis, infra) = (
+            testing::session(&history, "Jarvis", "t7"),
+            testing::session(&history, "Infra", "t8"),
+        );
+        let set = Settings::default();
+        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask));
+        let put = || Ask::FleetNoteSet { key: "model".into(), text: "Use gpt-6.2-sol".into() };
+        let only = "Only the main bot or the person can change fleet notes.";
+        assert_eq!(run(&infra, put()).unwrap_err(), only);
+        assert_eq!(run(&infra, Ask::FleetNoteClear { key: "model".into() }).unwrap_err(), only);
+        assert!(run(&jarvis, put()).is_ok());
+        assert_eq!(run(&infra, Ask::FleetNoteList).unwrap(), "model: Use gpt-6.2-sol (Jarvis)");
+        assert_eq!(run(&infra, Ask::FleetNoteClear { key: "model".into() }).unwrap_err(), only);
+        assert!(run(&jarvis, Ask::FleetNoteClear { key: "model".into() }).is_ok());
+        assert_eq!(run(&infra, Ask::FleetNoteList).unwrap(), "There are no fleet notes.");
+        assert_eq!(run(&jarvis, Ask::FleetNoteSet { key: "BAD".into(), text: "x".into() }).unwrap_err(), "A fleet note key is 1 to 32 lowercase letters, digits or dashes.");
     }
 
     #[test]
