@@ -54,12 +54,28 @@ import Testing
         #expect(SidebarLayoutSync.export(adopted, server: server, looks: [:], foreign: theirs).pinned == theirs.pinned)
     }
 
-    @Test func aFullPinListDropsAnotherMacsLastPinBeforeThisMacsNewOne() {
+    @Test func aFullPinListKeepsEveryPinTheServerHasAndLeavesThisMacsNewOneLocal() {
         var org = SidebarOrganisation()
         org.pin(a)
         let theirs = Layout(pinned: (1...9).map { "f\($0)" })
         let layout = SidebarLayoutSync.export(org, server: server, looks: [:], foreign: theirs)
-        #expect(layout.pinned == (1...8).map { "f\($0)" } + [key(a)])
+        #expect(layout.pinned == theirs.pinned, "the other Mac's pins stay; a is pinned here only")
+        // Taking that copy in keeps a pinned here: it didn't fit, it was not unpinned.
+        let ids = Dictionary(uniqueKeysWithValues: server.map { (key($0), $0) })
+        let adopted = SidebarLayoutSync.adopt(Layout(pinned: theirs.pinned, bots: [key(a): look]), into: org, ids: ids)
+        #expect(adopted.pinned == [a])
+    }
+
+    @Test func aRebaseMergesPinsPerBot() {
+        // Base: a and b pinned. This Mac pinned c; the other Mac unpinned a meanwhile.
+        let base = Layout(pinned: [key(a), key(b)])
+        let mine = Layout(pinned: [key(a), key(c), key(b)])
+        let theirs = Layout(pinned: [key(b)])
+        #expect(SidebarLayoutSync.rebase(mine: mine, base: base, theirs: theirs).pinned == [key(c), key(b)],
+                "a stays unpinned; c goes where this Mac put it, before b")
+        // This Mac unpinned b; the other Mac pinned x.
+        let other = Layout(pinned: [key(a), key(b), "x"])
+        #expect(SidebarLayoutSync.rebase(mine: Layout(pinned: [key(a)]), base: base, theirs: other).pinned == [key(a), "x"])
     }
 
     @Test func botsTheServerHasNeverHeardOfKeepThisMacsPinsAndSections() {
@@ -300,6 +316,42 @@ private final class LayoutServer: @unchecked Sendable {
         for _ in 0..<4 { for store in stores { await store.syncSidebarLayout(server) } }
         #expect(workspace.writeCount == settled, "nothing changed, nothing written")
         #expect(pinned(workspace) == [key(a), key(b)] && sectionBots(workspace) == ["Ops": [key(a), key(b)]], "the server's order stays")
+    }
+
+    @Test func twoMacsWithFivePinsEachKeepTheFirstMacsPinsAndSettle() async {
+        let workspace = LayoutServer()
+        let stores = makeStores(workspace, count: 2)
+        let mine = (1...5).map { Bot(name: "A\($0)", backend: .herdr) }, theirs = (1...5).map { Bot(name: "B\($0)", backend: .herdr) }
+        stores[0].bots = mine; stores[1].bots = theirs
+        for bot in mine { stores[0].sidebar.pin(bot.id) }
+        for bot in theirs { stores[1].sidebar.pin(bot.id) }
+        let server = stores[0].herdrServer(for: mine[0])
+        for _ in 0..<2 { for store in stores { await store.syncSidebarLayout(server) } }
+        let settled = (workspace.writeCount, pinned(workspace))
+        #expect(settled.1 == mine.map(key) + theirs.prefix(4).map(key), "nine on the server: all of A's, B's first four")
+        for _ in 0..<4 { for store in stores { await store.syncSidebarLayout(server) } }
+        #expect(workspace.writeCount == settled.0 && pinned(workspace) == settled.1, "settled, no loop")
+        #expect(stores[0].sidebar.pinned == mine.map(\.id), "A keeps a5")
+        #expect(stores[1].sidebar.pinned == theirs.map(\.id), "B's fifth stays pinned on B")
+    }
+
+    @Test func anUnpinOnOneMacSurvivesAPinOnAnotherMadeOnTheOlderCopy() async {
+        let workspace = LayoutServer()
+        let stores = makeStores(workspace, count: 2)
+        let a1 = Bot(name: "A1", backend: .herdr), b1 = Bot(name: "B1", backend: .herdr), b3 = Bot(name: "B3", backend: .herdr)
+        stores[0].bots = [a1]; stores[1].bots = [b1, b3]
+        stores[0].sidebar.pin(a1.id); stores[1].sidebar.pin(b1.id)
+        let server = stores[0].herdrServer(for: a1)
+        for _ in 0..<2 { for store in stores { await store.syncSidebarLayout(server) } }
+        #expect(pinned(workspace) == [key(a1), key(b1)])
+        // A unpins a1 and writes; B pins b3 on the copy it had.
+        stores[0].sidebar.unpin(a1.id)
+        await stores[0].syncSidebarLayout(server)
+        stores[1].sidebar.pin(b3.id)
+        await stores[1].syncSidebarLayout(server)
+        #expect(pinned(workspace) == [key(b1), key(b3)], "a1 stays unpinned")
+        await stores[0].syncSidebarLayout(server)
+        #expect(stores[0].sidebar.pinned.isEmpty)
     }
 
     @Test func twoMacsWithBotsInOneSectionAgreeAndStopWriting() async {

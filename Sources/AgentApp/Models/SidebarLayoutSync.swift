@@ -105,8 +105,12 @@ enum SidebarLayoutSync {
         let known = Set(server.map(key))
         let isMine = { (id: String) in known.contains(id.lowercased()) }
         var pinned = merge(org.pinned.filter(server.contains).map(key), into: foreign?.pinned, isMine: isMine)
-        // Over the cap (another Mac's pins and a new one here): the other Macs' last pins give way first.
-        while pinned.count > SidebarOrganisation.maxPinned, let last = pinned.lastIndex(where: { !isMine($0) }) { pinned.remove(at: last) }
+        // Over the cap: a pin the server already has is never dropped (it may be another Mac's). This Mac's pins
+        // the server doesn't have yet stay pinned here only (`adopt` keeps them while the server's pins are full).
+        let held = Set((foreign?.pinned ?? []).map { $0.lowercased() })
+        while pinned.count > SidebarOrganisation.maxPinned, let last = pinned.lastIndex(where: { !held.contains($0.lowercased()) }) {
+            pinned.remove(at: last)
+        }
         pinned = Array(pinned.prefix(SidebarOrganisation.maxPinned))
         let sections = org.sections.map { section in
             let theirs = foreign?.sections.first { $0.id.caseInsensitiveCompare(section.id.uuidString) == .orderedSame }
@@ -147,9 +151,11 @@ enum SidebarLayoutSync {
         var result = org
         // Pins: the server's, in its order, in the slots this Mac's pins of that server's bots held.
         var incoming = layout.pinned.compactMap { ids[$0.lowercased()] }.reduce(into: [UUID]()) { if !$0.contains($1) { $0.append($1) } }
+        // While the server's pins are full, a pin of this Mac's it doesn't have did not fit there; it stays here.
+        let full = layout.pinned.count >= SidebarOrganisation.maxPinned
         var pinned: [UUID] = []
         for chat in org.pinned {
-            if kept(chat) { pinned.append(chat) }
+            if kept(chat) || (full && !incoming.contains(chat) && !layout.pinned.contains { $0.lowercased() == key(chat) }) { pinned.append(chat) }
             else if !incoming.isEmpty { pinned.append(incoming.removeFirst()) }
         }
         pinned += incoming
@@ -184,7 +190,7 @@ enum SidebarLayoutSync {
     static func rebase(mine: ServerSidebarLayout, base: ServerSidebarLayout, theirs: ServerSidebarLayout) -> ServerSidebarLayout {
         func pick<T: Equatable>(_ mine: T, _ base: T, _ theirs: T) -> T { mine != base ? mine : theirs }
         var result = theirs
-        result.pinned = pick(mine.pinned, base.pinned, theirs.pinned)
+        result.pinned = mergePins(mine: mine.pinned, base: base.pinned, theirs: theirs.pinned)
         result.unsectionedCollapsed = pick(mine.unsectionedCollapsed, base.unsectionedCollapsed, theirs.unsectionedCollapsed)
 
         // Which sections, in which order.
@@ -229,6 +235,24 @@ enum SidebarLayoutSync {
         for id in Set(mine.bots.keys).union(base.bots.keys) where mine.bots[id] != base.bots[id] { looks[id] = mine.bots[id] }
         result.bots = looks
         return result
+    }
+
+    /// Pins merged bot by bot against the copy both were made on: pinned on either side is in, unpinned on either
+    /// side is out. The server's order, with this Mac's new pins after the pin it put them after. Over the cap, this
+    /// Mac's new pins give way.
+    static func mergePins(mine: [String], base: [String], theirs: [String]) -> [String] {
+        let baseSet = Set(base), mineSet = Set(mine)
+        let removedHere = baseSet.subtracting(mineSet)
+        var result = theirs.filter { !removedHere.contains($0) }
+        var added: [String] = []
+        for (index, id) in mine.enumerated() where !baseSet.contains(id) && !result.contains(id) {
+            let after = mine[..<index].last { result.contains($0) }
+            let at = after.flatMap { result.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+            result.insert(id, at: at)
+            added.append(id)
+        }
+        while result.count > SidebarOrganisation.maxPinned, let last = added.popLast() { result.removeAll { $0 == last } }
+        return Array(result.prefix(SidebarOrganisation.maxPinned))
     }
 
     /// One sync round: what to do with the server's answer, given this Mac's layout now and the copy it last synced.
