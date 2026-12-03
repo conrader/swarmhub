@@ -39,7 +39,7 @@ struct HerdrTeamActivity: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Team activity").font(.headline).accessibilityAddTraits(.isHeader)
             if let syncError = store.teamErrors[store.herdrServer(for: bot).id] { Text(syncError).foregroundStyle(.secondary) }
-            if let kept = store.teamKeptEdits[bot.id] { Text(kept).foregroundStyle(.secondary) }
+            if let notice = store.teamSyncNotices[bot.id] { Text(notice).foregroundStyle(.secondary) }
             if !error.isEmpty { Text(error).textSelection(.enabled) }
             if !loaded && error.isEmpty { ProgressView().controlSize(.small) }
             if loaded && recent.isEmpty && exchanges.isEmpty && plans.isEmpty && promises.isEmpty { Text("No open handoffs, check-ins or promises.").foregroundStyle(.secondary) }

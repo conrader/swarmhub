@@ -117,8 +117,9 @@ struct HerdrTeamRegistrationTests {
         let expectedIDs = [main.id.uuidString.lowercased()] + team.dropLast().map { $0.id.uuidString.lowercased() }
         #expect(sent.compactMap { $0["id"] as? String } == expectedIDs)
         let instructions = try #require(sent.first?["instructions"] as? String)
-        // Trimmed, as the server saves it, so the app's copy compares equal to the server's.
-        #expect(instructions == HerdrClient.plain(fullLaunch, bytes: 12 * 1024).trimmingCharacters(in: .whitespacesAndNewlines))
+        // Capped, trimmed as the server saves it, and the bot's own part before the notes marker (`TeamSync`).
+        #expect(instructions.utf8.count <= 12 * 1024 && instructions.contains(TeamSync.notesMarker))
+        #expect(TeamSync.persona(of: instructions) == HerdrClient.plain(persona, bytes: HerdrClient.instructionsBytes - 2).trimmingCharacters(in: .whitespacesAndNewlines))
         #expect(sent.first?["main"] as? Bool == true && team.allSatisfy { store.bridgeCoordinates($0) })
         #expect(calls(host) == ["GET /api/bots", "GET /api/workspace"] + Array(repeating: "POST /api/bots", count: bodies.count))
         #expect(main.persona == persona)

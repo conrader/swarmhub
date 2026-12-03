@@ -55,6 +55,8 @@ nonisolated enum TeamSync {
     struct Copy: Codable, Equatable, Sendable {
         var member: Member
         var modelFrom: String? = nil
+        /// The server no longer lists the bot: it was removed there. The app does not register it again.
+        var removed: Bool? = nil
     }
 
     /// `local`: the bot as the app has it now; `synced`: the copy last read from the server (nil when never);
@@ -76,7 +78,15 @@ nonisolated enum TeamSync {
             }
         }
         field(\.name, \.name); field(\.template, \.template); field(\.model, \.model)
-        field(\.instructions, \.instructions); field(\.projects, \.projects); field(\.main, \.main)
+        // Instructions differ only by the person's part: the notes after it are each Mac's own.
+        let mine = persona(of: local.instructions), last = persona(of: synced.instructions), theirs = persona(of: server.instructions)
+        if mine == last {
+            if theirs != last { adopt.instructions = server.instructions }
+        } else if mine != theirs {
+            sent.instructions = local.instructions
+            base.instructions = server.instructions
+        }
+        field(\.projects, \.projects); field(\.main, \.main)
         field(\.takesMessages, \.takesMessages); field(\.takesInitiative, \.takesInitiative)
         field(\.notifications, \.notifications)
         let send = sent == Fields() ? nil : PartialMember(id: local.id, fields: sent, baseRevision: server.revision, base: base)
@@ -86,17 +96,53 @@ nonisolated enum TeamSync {
     /// The fields both the person and the server changed, each to something else: the person's edit is kept.
     static func conflicts(local: Member, synced: Member?, server: Member?) -> [Field] {
         guard let synced, let server else { return [] }
-        func clash<T: Equatable>(_ field: KeyPath<Member, T>) -> Bool {
-            local[keyPath: field] != synced[keyPath: field] && server[keyPath: field] != synced[keyPath: field]
-                && local[keyPath: field] != server[keyPath: field]
+        func clash<T: Equatable>(_ field: KeyPath<Member, T>, _ part: (T) -> T = { $0 }) -> Bool {
+            let mine = part(local[keyPath: field]), last = part(synced[keyPath: field]), theirs = part(server[keyPath: field])
+            return mine != last && theirs != last && mine != theirs
         }
         let checks: [(Field, Bool)] = [
             (.name, clash(\.name)), (.template, clash(\.template)), (.model, clash(\.model)),
-            (.instructions, clash(\.instructions)), (.projects, clash(\.projects)), (.main, clash(\.main)),
+            (.instructions, clash(\.instructions, persona(of:))), (.projects, clash(\.projects)), (.main, clash(\.main)),
             (.takesMessages, clash(\.takesMessages)), (.takesInitiative, clash(\.takesInitiative)),
             (.notifications, clash(\.notifications)),
         ]
         return checks.filter(\.1).map(\.0)
+    }
+
+    // MARK: The bot's own instructions and the notes each Mac adds after them
+
+    /// The line between the bot's own instructions and the notes the app adds (`instructions(persona:notes:)`).
+    static let notesMarker = "[SwarmHub notes from the app: the bot's own instructions end above this line]"
+
+    /// The opening words of the notes an app from before `notesMarker` put right after the bot's instructions.
+    static let noteLeads = [
+        HerdrBackend.operationalMarker, "For a model change", "Offer sleep", HerdrBackend.choiceMarker,
+        HerdrBackend.draftMarker, HerdrBackend.publishMarker, HerdrHelperNote.marker, "Delegate a self-contained task",
+        "To message another bot", "SwarmHub team commands", HerdrBotMessage.rosterLead, HerdrAboutYou.lead,
+        "SwarmHub keeps a short text",
+    ]
+
+    /// What the app registers as a bot's instructions: its own, then the marker and this Mac's notes.
+    static func instructions(persona: String, notes: String) -> String {
+        let persona = persona.trimmingCharacters(in: .whitespacesAndNewlines)
+        let notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !notes.isEmpty else { return persona }
+        return persona.isEmpty ? notesMarker + "\n" + notes : persona + "\n\n" + notesMarker + "\n" + notes
+    }
+
+    /// The bot's own instructions in registered instructions: what comes before the notes marker, or (written by an
+    /// app from before the marker) before the first paragraph that opens like one of the notes; else all of it.
+    static func persona(of instructions: String) -> String {
+        var cut = instructions.endIndex
+        if instructions.hasPrefix(notesMarker) { cut = instructions.startIndex }
+        else if let marker = instructions.range(of: "\n" + notesMarker) { cut = marker.lowerBound }
+        else {
+            for lead in noteLeads {
+                if instructions.hasPrefix(lead) { cut = instructions.startIndex; break }
+                if let found = instructions.range(of: "\n\n" + lead), found.lowerBound < cut { cut = found.lowerBound }
+            }
+        }
+        return String(instructions[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// What the bot's settings say after a conflict.

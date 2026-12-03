@@ -1239,6 +1239,24 @@ mod tests {
     }
 
     #[test]
+    fn a_base_of_revision_zero_cannot_overwrite_a_bot_the_server_has() {
+        let (_scratch, history) = testing::journal(&["Main", "Infra"]);
+        let db = history.db().unwrap();
+        // A bot from before revisions is counted from 1, so revision 0 is older than every bot the server has.
+        db.execute("DELETE FROM bot_revisions WHERE bot='infra-id'", []).unwrap();
+        db.execute_batch(include_str!("migrate-bot-revision.sql")).unwrap();
+        assert_eq!(revision(&db, "infra-id"), 1);
+        let whole = |id: &str, instructions: &str| Registration {
+            id: id.into(), name: Some("Infra".into()), instructions: Some(instructions.into()), base_revision: Some(0),
+            ..Default::default()
+        };
+        assert!(matches!(register(&db, &whole("infra-id", "An old copy"), 2_000).unwrap(), Err(Refused::Conflict(_))));
+        // The same values are no conflict, and a bot the server does not have is created.
+        register(&db, &whole("infra-id", ""), 2_000).unwrap().unwrap();
+        assert_eq!(register(&db, &whole("new-id", "Fresh"), 2_000).unwrap().unwrap().0.instructions, "Fresh");
+    }
+
+    #[test]
     fn a_registration_without_base_behaves_as_today() {
         let (_scratch, history) = testing::journal(&["Main", "Infra"]);
         let db = history.db().unwrap();

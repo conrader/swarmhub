@@ -162,6 +162,153 @@ struct TeamSyncTests {
         let sent = written(1)
         #expect(Set(sent.keys) == ["id", "model", "base_revision", "base"])
         #expect(sent["model"] == "gpt-6.2-sol" && sent["base_revision"] == "2")
-        #expect(serverInstructions() == changed && store.teamKeptEdits[bot.id] == nil)
+        #expect(serverInstructions() == changed && store.teamSyncNotices[bot.id] == nil)
+    }
+
+    // MARK: The bot's own instructions, apart from the notes each Mac adds
+
+    private func member(persona: String, notes: String, revision: Int64? = nil) -> Member {
+        member(instructions: TeamSync.instructions(persona: persona, notes: notes), revision: revision)
+    }
+
+    @Test func aServerEditUnderOtherNotesAdoptsOnlyThePersona() throws {
+        let synced = member(persona: "Use model 6.1.", notes: "Choice cards for the person: old wording.", revision: 4)
+        let server = member(persona: "Use model 6.2.", notes: "Choice cards for the person: another Mac's wording.", revision: 5)
+        let local = member(persona: "Use model 6.1.", notes: "Choice cards for the person: this Mac's wording.")
+        let plan = TeamSync.plan(local: local, synced: synced, server: server)
+        #expect(plan.send == nil)
+        let adopted = try #require(plan.adopt)
+        #expect(TeamSync.persona(of: adopted.instructions) == "Use model 6.2.")
+        #expect(!TeamSync.persona(of: adopted.instructions).contains("Choice cards"))
+    }
+
+    @Test func theFirstSyncAfterAnUpgradeReadsThePersonaOutOfAnOldNotesBlock() throws {
+        // An app from before the marker sent the persona and its notes, one after the other.
+        let old = "Use model 6.2.\n\n\(HerdrBackend.operationalMarker) old approvals.\n\n\(HerdrBackend.choiceMarker): old wording."
+        #expect(TeamSync.persona(of: old) == "Use model 6.2.")
+        #expect(TeamSync.persona(of: "\(HerdrBackend.choiceMarker): only notes.") == "")
+        #expect(TeamSync.persona(of: "Just a persona.\n\nWith two paragraphs.") == "Just a persona.\n\nWith two paragraphs.")
+        let local = member(persona: "Use model 6.1.", notes: "\(HerdrBackend.choiceMarker): new wording.")
+        let plan = TeamSync.plan(local: local, synced: nil, server: member(instructions: old, revision: 9))
+        #expect(plan.send == nil)
+        #expect(TeamSync.persona(of: try #require(plan.adopt).instructions) == "Use model 6.2.")
+        // The same persona under an old notes block is no edit: nothing to adopt, nothing to send.
+        let same = TeamSync.plan(local: member(persona: "Use model 6.2.", notes: "x"), synced: nil, server: member(instructions: old, revision: 9))
+        #expect(same.adopt == nil && same.send == nil)
+    }
+
+    @Test func twoMacsWithDifferentNotesConvergeAfterOneRound() {
+        // Mac A wrote the bot with its notes; Mac B has the same persona under other notes.
+        let written = member(persona: "Build things.", notes: "Notes of Mac A.", revision: 3)
+        let macB = member(persona: "Build things.", notes: "Notes of Mac B.")
+        let first = TeamSync.plan(local: macB, synced: nil, server: written)
+        #expect(first.send == nil)
+        // From then on Mac B's synced copy is the server's: neither side writes again.
+        let next = TeamSync.plan(local: macB, synced: written, server: written)
+        #expect(next.adopt == nil && next.send == nil)
+        let macA = member(persona: "Build things.", notes: "Notes of Mac A.")
+        #expect(TeamSync.plan(local: macA, synced: written, server: written).send == nil)
+        // An edit to the persona sends the persona with this Mac's notes.
+        let edited = member(persona: "Build better things.", notes: "Notes of Mac B.")
+        #expect(TeamSync.plan(local: edited, synced: written, server: written).send?.fields.instructions == edited.instructions)
+        #expect(TeamSync.conflicts(local: edited, synced: written, server: written).isEmpty)
+    }
+
+    // MARK: The app's writes when it cannot read the server, and a bot removed there
+
+    @MainActor private func store(_ handler: @escaping MockHTTPProtocol.Handler) -> (AppStore, HerdrServer, String) {
+        let http = MockHTTPProtocol.serve(handler)
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let server = HerdrServer(id: HerdrServer.defaultID, name: "Fixture", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session; $0.following = .polling }
+        return (store, server, http.host)
+    }
+
+    @MainActor @Test func aBotSentWithoutReadingTheServerCannotOverwriteIt() async throws {
+        let writes = AwaitableLog<Data>()
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (503, [:])
+            case ("POST", "/api/bots"):
+                if let data = request.bodyData { writes.append(data) }
+                return (200, [:])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [Bot(name: "Builder", persona: "Use model 6.1.", backend: .herdr)]
+        _ = try await store.ensureTeam(server)
+        let body = try #require(writes.all.first.flatMap { Self.object($0) })
+        let sent = try #require((body["bots"] as? [[String: Any]])?.first)
+        let revision = sent["base_revision"] as? Int
+        // Revision 0: an existing bot refuses whatever differs (the server's copy wins); a new bot is created.
+        #expect(revision == 0)
+    }
+
+    @MainActor @Test func aBotRemovedOnTheServerIsNotRegisteredAgainAndIsShown() async throws {
+        let listed = LockedValue(true)
+        let writes = AwaitableLog<Data>()
+        let bot = Bot(name: "Builder", persona: "Use model 6.1.", backend: .herdr)
+        let id = bot.id.uuidString.lowercased()
+        let (store, server, host) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"):
+                return (200, ["bots": listed.current ? [["id": id, "name": "Builder", "agent_name": "builder", "template": "",
+                    "model": "", "instructions": "Use model 6.1.", "projects": [], "main": false, "takes_messages": true,
+                    "takes_initiative": true, "notifications": true, "revision": 3]] : []])
+            case ("POST", "/api/bots"):
+                if let data = request.bodyData { writes.append(data) }
+                return (200, [:])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [bot]
+        #expect(try await store.ensureTeam(server))
+        #expect(TeamSync.copies(in: store.defaults, server: server.id)[id] != nil)
+        // Removed on the server: the next read does not list it.
+        _ = listed.swap(false)
+        store.teamFeedRevisions[server.id] = [:]
+        #expect(try await store.ensureTeam(server))
+        #expect(try await store.ensureTeam(server))
+        #expect(writes.all.isEmpty, "a bot removed on the server is not registered again")
+        #expect(store.bots.contains { $0 === bot })
+        #expect(store.teamSyncNotices[bot.id] == "Removed on the server: Builder")
+        let reads = MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "GET" && $0.url?.path == "/api/bots" }.count
+        #expect(try await store.ensureTeam(server))
+        #expect(MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "GET" && $0.url?.path == "/api/bots" }.count == reads)
+    }
+
+    @MainActor @Test func aKeptEditNoticeClearsOnceTheServerTakesTheEdit() async throws {
+        let row = LockedValue<Data?>(nil)
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (200, ["bots": Self.object(row.current).map { [$0] } ?? []])
+            case ("POST", "/api/bots"):
+                guard let sent = (Self.object(request.bodyData)?["bots"] as? [[String: Any]])?.first else { return (422, [:]) }
+                var bot = Self.object(row.current) ?? ["revision": 0]
+                for (key, value) in sent where key != "base_revision" && key != "base" { bot[key] = value }
+                bot["revision"] = (bot["revision"] as? Int ?? 0) + 1
+                _ = row.swap(try? JSONSerialization.data(withJSONObject: bot))
+                return (200, ["bots": [bot]])
+            default: return (404, [:])
+            }
+        }
+        let bot = Bot(name: "Builder", persona: "Use model 6.1.", backend: .herdr)
+        store.bots = [bot]
+        #expect(try await store.ensureTeam(server))
+        // Both change the model.
+        var edited = try #require(Self.object(row.current))
+        edited["model"] = "server-model"
+        edited["revision"] = (edited["revision"] as? Int ?? 0) + 1
+        _ = row.swap(try JSONSerialization.data(withJSONObject: edited))
+        store.teamFeedRevisions[server.id] = [bot.id.uuidString.lowercased(): Int64(edited["revision"] as? Int ?? 0)]
+        store.setHerdrModel("my-model", for: bot)
+        #expect(try await store.ensureTeam(server))
+        #expect(store.herdrModel(for: bot) == "my-model")
+        #expect(Self.object(row.current)?["model"] as? String == "my-model")
+        #expect(store.teamSyncNotices[bot.id] == nil, "the edit was taken, so the notice goes")
     }
 }

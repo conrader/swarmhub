@@ -91,9 +91,9 @@ import UserNotifications
     var teamFeedRevisions: [String: [String: Int64]] = [:]
     /// Servers without bot revisions: the app sends them every bot whole, as before.
     var teamLegacyServers: Set<String> = []
-    /// A bot whose edit the person made while the server changed the same setting: the edit was kept, and its
-    /// settings say so (`TeamSync.keptNotice`).
-    @Published var teamKeptEdits: [UUID: String] = [:]
+    /// What a bot's settings say about its sync with the server: an edit the person made while the server changed the
+    /// same setting was kept (`TeamSync.keptNotice`), until the server takes it; or the bot was removed on the server.
+    @Published var teamSyncNotices: [UUID: String] = [:]
     @Published var sleepChanges: Set<UUID> = []
     @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]

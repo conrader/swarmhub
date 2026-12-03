@@ -3,6 +3,8 @@ BEGIN IMMEDIATE;
 -- the person's command line, a bot). The app sends the revision it last read, so a change made on the server is not
 -- overwritten by an older copy. Side tables and triggers, not columns, so that a replay changes nothing.
 CREATE TABLE IF NOT EXISTS bot_revisions (bot TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+-- A bot from before revisions starts at 1, so a client's base revision 0 ("never read") is older than every bot.
+INSERT INTO bot_revisions(bot,revision) SELECT id,1 FROM bots WHERE id NOT IN (SELECT bot FROM bot_revisions);
 -- No OR IGNORE in these triggers: the conflict rule of the statement that fires a trigger overrides its own.
 CREATE TRIGGER IF NOT EXISTS bot_revision_new AFTER INSERT ON bots BEGIN
   INSERT INTO bot_revisions(bot,revision) SELECT NEW.id,0

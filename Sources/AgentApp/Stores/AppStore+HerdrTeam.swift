@@ -217,8 +217,13 @@ extension AppStore {
             var backend = try herdrBackend(for: bot)
             backend.messageNote = nil
             backend.roster = nil
-            // The bridge limits decoded instructions independently of its JSON body limit; it saves them trimmed.
-            let instructions = HerdrClient.plain(backend.launchInstructions ?? "", bytes: 12 * 1024).trimmingCharacters(in: .whitespacesAndNewlines)
+            // The bot's own instructions, then a marker and this Mac's notes, so that a copy read back from the
+            // server compares by the bot's own part (`TeamSync.persona(of:)`). The bridge limits decoded instructions
+            // independently of its JSON body limit; it saves them trimmed.
+            let own = HerdrClient.plain(backend.instructions ?? "", bytes: HerdrClient.instructionsBytes - 2)
+            let notes = HerdrClient.plain((backend.notes.map(\.note) + backend.rosters.map(\.note)).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
+            let instructions = HerdrClient.plain(TeamSync.instructions(persona: own, notes: notes), bytes: 12 * 1024)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             return HerdrClient.TeamMember(id: id, name: String(bot.name.prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines),
                 agentName: backend.agentName, template: backend.template ?? "",
                 model: TeamSync.localModel(backend.model ?? "", copy: copies[id]), instructions: instructions,
@@ -232,7 +237,9 @@ extension AppStore {
         let copies = TeamSync.copies(in: defaults, server: server.id)
         if ids.contains(where: { copies[$0] == nil }) { return true }
         guard let feed = teamFeedRevisions[server.id] else { return false }
-        return ids.contains { id in feed[id].map { $0 > (copies[id]?.member.revision ?? 0) } ?? true }
+        return ids.contains { id in
+            copies[id]?.removed != true && (feed[id].map { $0 > (copies[id]?.member.revision ?? 0) } ?? true)
+        }
     }
 
     /// The server's copies to plan with: read from `GET /api/bots` when the server changed a bot or the app has
@@ -264,13 +271,22 @@ extension AppStore {
             let id = bot.id.uuidString.lowercased()
             guard var mine = try? teamMembers([bot], on: server, copies: copies).first else { continue }
             let copy = copies[id], their = theirs[id] ?? (complete ? nil : copy?.member)
+            // Removed on the server since the app read it: not registered again, and the bot's settings say so.
+            if let copy, their == nil || copy.removed == true && theirs[id] == nil {
+                if copy.removed != true { copies[id]?.removed = true }
+                let notice = "Removed on the server: \(bot.name)"
+                if teamSyncNotices[bot.id] != notice { teamSyncNotices[bot.id] = notice }
+                continue
+            }
             let chosen = herdrModel(for: bot), leftToApp = chosen == HerdrModelChoice.recommended || chosen.isEmpty
             if let sent = resolved[id], sent.from == chosen { mine.model = sent.to }
             // Never read before: the model the server runs is what the person's choice was resolved to.
             else if copy == nil, leftToApp, let their { mine.model = their.model }
             let plan = TeamSync.plan(local: mine, synced: copy?.member, server: their)
             let clashes = TeamSync.conflicts(local: mine, synced: copy?.member, server: their)
-            if !clashes.isEmpty { teamKeptEdits[bot.id] = TeamSync.keptNotice(clashes) }
+            if !clashes.isEmpty { teamSyncNotices[bot.id] = TeamSync.keptNotice(clashes) }
+            // The server has the bot and the person's edit: nothing to say any more.
+            else if their != nil, plan.send == nil, teamSyncNotices[bot.id] != nil { teamSyncNotices[bot.id] = nil }
             if let adopt = plan.adopt { adoptTeamMember(adopt, over: mine, into: bot); changed = true }
             if let their {
                 // The person's choice stays theirs while the server runs the model it was resolved to.
@@ -278,7 +294,12 @@ extension AppStore {
                     && (plan.adopt.map { $0.model == mine.model } ?? true)
                 copies[id] = TeamSync.Copy(member: their, modelFrom: resolution ? chosen : nil)
             }
-            if let send = plan.send { sends.append(send) }
+            if var send = plan.send {
+                // Never read from the server (it could not be read): revision 0 is older than every bot it has, so
+                // an existing bot refuses whatever differs and keeps its own values; a new bot is created.
+                if copy == nil { send.baseRevision = send.baseRevision ?? 0 }
+                sends.append(send)
+            }
         }
         let kept = Set(herdrBots(on: server).map { $0.id.uuidString.lowercased() })
         TeamSync.save(copies.filter { kept.contains($0.key) }, in: defaults, server: server.id)
@@ -291,7 +312,8 @@ extension AppStore {
         if member.name != current.name { bot.name = member.name }
         if member.template != current.template { setHerdrTemplate(member.template, for: bot) }
         if member.model != current.model { setHerdrModel(member.model, for: bot) }
-        if member.instructions != current.instructions { bot.persona = ownInstructions(member.instructions, of: bot) }
+        let persona = TeamSync.persona(of: member.instructions)
+        if persona != TeamSync.persona(of: current.instructions) { bot.persona = persona.isEmpty ? Bot.defaultPersona : persona }
         if member.projects != current.projects {
             let chosen = herdrProjects(for: bot)
             // A project this Mac has not listed yet takes its name when the server's list is read next.
@@ -301,24 +323,6 @@ extension AppStore {
         if member.takesMessages != current.takesMessages { setHerdrTakesMessages(member.takesMessages, for: bot) }
         if member.takesInitiative != current.takesInitiative { setInitiative(member.takesInitiative, for: bot) }
         if member.notifications != current.notifications { bot.notificationsEnabled = member.notifications }
-    }
-
-    /// The bot's own instructions in what the server has: the app's notes it sends after them taken off again.
-    private func ownInstructions(_ text: String, of bot: Bot) -> String {
-        guard var backend = try? herdrBackend(for: bot) else { return text }
-        backend.messageNote = nil
-        backend.roster = nil
-        // What `launchInstructions` puts after the bot's own instructions.
-        let launch = backend.launchInstructions ?? ""
-        let mine = HerdrClient.plain(backend.instructions ?? "", bytes: HerdrClient.instructionsBytes - 2).trimmingCharacters(in: .whitespacesAndNewlines)
-        let notes = launch.hasPrefix(mine + "\n\n") ? String(launch.dropFirst(mine.count + 2)) : mine.isEmpty ? launch : ""
-        let told = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-        var own = text
-        if !told.isEmpty {
-            if text == told { own = "" }
-            else if text.hasSuffix("\n\n" + told) { own = String(text.dropLast(told.count + 2)) }
-        }
-        return own.isEmpty ? Bot.defaultPersona : own
     }
 
     private func teamBatches(_ desired: [HerdrClient.TeamMember], client: HerdrClient) async throws -> [HerdrClient.TeamRegistrationBatch] {

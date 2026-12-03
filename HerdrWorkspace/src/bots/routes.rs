@@ -413,8 +413,9 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         let missions = missions::latest_all(&db, crate::history::now()).map_err(storage)?;
         let sleeping: Vec<String> = db.prepare_cached("SELECT id FROM bots WHERE sleeping AND removed_ms IS NULL")
             .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect()).map_err(storage)?;
-        let fallbacks = quota_fallbacks(&db).map_err(storage)?;
-        let revisions = revisions(&db).map_err(storage)?;
+        let bots = super::all(&db).map_err(storage)?;
+        let fallbacks = quota_fallbacks(&db, &bots);
+        let revisions = revisions(&bots);
         Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
                 "quota_fallbacks":fallbacks,"bot_revisions":revisions}))
             .into_response())
@@ -422,19 +423,18 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
 }
 
 /// Each bot's revision, so the app reads the directory again only after a bot was changed on the server.
-fn revisions(db: &rusqlite::Connection) -> rusqlite::Result<serde_json::Map<String, Value>> {
-    Ok(super::all(db)?.into_iter().map(|bot| (bot.id, bot.revision.into())).collect())
+fn revisions(bots: &[Bot]) -> serde_json::Map<String, Value> {
+    bots.iter().map(|bot| (bot.id.clone(), bot.revision.into())).collect()
 }
 
 /// Each bot's quota fallback setting and the fallback it is on (null when none), for the feed the app polls.
-fn quota_fallbacks(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Value>> {
-    Ok(super::all(db)?
-        .into_iter()
+fn quota_fallbacks(db: &rusqlite::Connection, bots: &[Bot]) -> Vec<Value> {
+    bots.iter()
         .map(|bot| {
             let on = super::quota_fallback::view(db, &bot.id).unwrap_or(Value::Null);
             json!({"bot":bot.id,"fallback":bot.fallback,"quota_fallback":on})
         })
-        .collect())
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -1046,7 +1046,8 @@ mod tests {
         let record = json!({"from":{"template":"swarmhub-antigravity","model":"g"},"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},
             "provider":"Antigravity","since_ms":1,"until_ms":5_000,"reason":"429","strikes":1});
         history.db().unwrap().execute("INSERT INTO bot_state(key,value) VALUES(?1,?2)", params![format!("quota_fallback:{}", main.id), record.to_string()]).unwrap();
-        let listed = quota_fallbacks(&history.db().unwrap()).unwrap();
+        let db = history.db().unwrap();
+        let listed = quota_fallbacks(&db, &crate::bots::all(&db).unwrap());
         let of = |id: &str| listed.iter().find(|entry| entry["bot"] == id).cloned().unwrap();
         assert_eq!(of(&main.id), json!({"bot":main.id,"fallback":true,
             "quota_fallback":{"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":5_000,"provider":"Antigravity"}}));
@@ -1060,7 +1061,7 @@ mod tests {
         let read: Value = serde_json::to_value(directory(&db).unwrap()).unwrap();
         let revision = |name: &str| read["bots"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()["revision"].as_i64().unwrap();
         let (infra, main) = (revision("Infra"), revision("Main"));
-        assert_eq!(revisions(&db).unwrap()["infra-id"], infra);
+        assert_eq!(revisions(&crate::bots::all(&db).unwrap())["infra-id"], infra);
         db.execute("UPDATE bots SET instructions='Use gpt-6.2' WHERE id='infra-id'", []).unwrap();
         let wanted: Sync = serde_json::from_value(json!({"bots":[
             {"id":"infra-id","instructions":"Use gpt-6.1","base_revision":infra,"base":{"instructions":""}},
