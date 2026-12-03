@@ -3,7 +3,8 @@
 //! - `http`: local/LAN/HTTPS endpoint status & optional body check
 //! - `disk`: free space threshold via `statvfs`
 //! - `memory`: available memory threshold via `/proc/meminfo`
-//! - `log_spike`: recent error pattern spike in a log file
+//! - `log_spike`: match the initial tail once, then apply the threshold to newly completed
+//!   lines in each bounded poll. Counts do not accumulate between polls.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

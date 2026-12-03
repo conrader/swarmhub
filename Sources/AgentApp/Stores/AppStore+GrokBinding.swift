@@ -37,7 +37,7 @@ extension AppStore {
             return .group(GroupChat(name: "", memberIDs: resolveMembers(prepared.members)), created: true)
         }
         if let linked = bots.first(where: { $0.grokSourceID == bundle.sourceId }) { return .bot(linked, .linked) }
-        return .bot(Bot(id: destination?.newBotIDs[bundle.sourceId] ?? UUID(), name: "", backend: .herdr), .new)
+        return .bot(Bot(id: destination?.newBotIDs[bundle.sourceId] ?? UUID(), name: Self.importedGrokName(prepared.name), backend: .herdr), .new)
     }
 
     /// Applies a bundle whose history is already merged (`historyCount`) to its target and returns the report row.

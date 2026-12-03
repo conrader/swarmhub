@@ -1066,6 +1066,13 @@ pub(crate) fn report_direct(ctx: &Ctx<'_>, bot: &Bot, report_json: &str) -> rusq
     if !expected.eq_ignore_ascii_case(report.cycle.trim()) {
         return Ok(Err(format!("Cycle token mismatch. Expected `{expected}` for cycle {}.", mission.cycle)));
     }
+    // A tool report can arrive after the prose reply but before its nudge is typed.
+    if mission.format_retried {
+        ctx.db.execute(
+            "UPDATE bot_outbox SET state='dropped',outcome='stopped' WHERE id=?1 AND mission=?2 AND state='pending'",
+            params![mission.outbox, mission.id],
+        )?;
+    }
     let after = mission.finish(ctx, bot, &report)?;
     save(ctx, &mission)?;
     if let Some((line, notify)) = after {
@@ -1474,6 +1481,24 @@ mod tests {
             ).unwrap();
             assert_eq!(pending, 0);
         }
+    }
+
+    #[test]
+    fn mission_tool_report_retires_a_pending_format_retry() {
+        let f = Fixture::new(&["Growth"]);
+        person(&f, "Growth", "Check sources", Options::default());
+        let bot = f.bot("Growth");
+        assert_eq!(f.at(NOON, advance), 1);
+        let (_, token) = f.typed("Growth", NOON);
+        f.replies("Growth", NOON + MINUTE, "Checked.");
+        let retry = f.mission("Growth").outbox.unwrap();
+        let report = format!(r#"{{"cycle":"{token}","outcome":"progress","did":"Checked sources"}}"#);
+        f.at(NOON + MINUTE, |ctx| report_direct(ctx, &bot, &report)).unwrap();
+        let state: String = f.history.db().unwrap().query_row(
+            "SELECT state FROM bot_outbox WHERE id=?1", [retry], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(state, "dropped");
+        assert!(!f.mission("Growth").running);
     }
 
     #[test]

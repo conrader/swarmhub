@@ -378,8 +378,8 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         },
         "mission_report" => {
             let outcome = required_str(args, "outcome")?.to_ascii_lowercase();
-            if !matches!(outcome.as_str(), "progress" | "no_progress" | "blocked") {
-                return Err("Argument `outcome` must be one of: progress, no_progress, blocked.".into());
+            if !matches!(outcome.as_str(), "progress" | "complete" | "no_progress" | "failed" | "blocked") {
+                return Err("Argument `outcome` must be one of: progress, complete, no_progress, failed, blocked.".into());
             }
             let mut report = json!({
                 "cycle": required_str(args, "cycle")?,
@@ -778,7 +778,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "cycle": { "type": "string", "description": "Exact cycle token given in the mission cycle prompt." },
-                    "outcome": { "type": "string", "enum": ["progress", "no_progress", "blocked"], "description": "progress needs a concrete new result; blocked means a decision is needed." },
+                    "outcome": { "type": "string", "enum": ["progress", "no_progress", "blocked", "complete", "failed"], "description": "Use progress for a new result, no_progress for a monitoring cycle, or blocked for a needed decision. A complete report counts as progress and a failed report counts as a stall." },
                     "did": { "type": "string", "description": "What this cycle did and its concrete result." },
                     "next": { "type": "string", "description": "What the next cycle should start with." },
                     "learned": { "type": "string", "description": "A fact or decision worth keeping for later cycles." },
@@ -1222,6 +1222,11 @@ mod tests {
 
     #[test]
     fn mcp_tool_calls_translate_to_exact_bot_asks_and_surface_errors() {
+        for outcome in ["no_progress", "failed", "complete"] {
+            assert!(parse_tool_call("mission_report", &json!({
+                "cycle":"current", "outcome":outcome, "did":"Checked", "metrics":[{"name":"checks","value":2}]
+            })).is_ok());
+        }
         let seen = RefCell::new(Vec::new());
         let exec = |action: Action| -> Result<String, String> {
             seen.borrow_mut().push(action);

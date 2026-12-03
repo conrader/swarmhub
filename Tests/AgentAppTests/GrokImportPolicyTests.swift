@@ -32,6 +32,7 @@ private func inApp(_ server: String? = nil, refresh: Bool = false) -> GrokImport
     let store = policyStore(server: server)
     try await store.importGrokBundles(bundles, policy: inApp(server))
     let plain = try #require(store.bots.first { $0.grokSourceID == plainID })
+    #expect(plain.herdrAgentName == HerdrBackend.agentName(botName: plain.name, botID: plain.id))
     #expect(plain.isHidden && store.bots.first { $0.grokSourceID == jarvisID }?.isHidden == false)
     plain.isHidden = false
     try await store.importGrokBundles(bundles, policy: inApp(server, refresh: true))

@@ -878,6 +878,13 @@ pub(crate) fn report_direct(
         measurement,
         alternate_action: alternate_action.map(str::to_owned),
     };
+    // A tool report can arrive after the prose reply but before its nudge is typed.
+    if goal.format_retried {
+        ctx.db.execute(
+            "UPDATE bot_outbox SET state='dropped',outcome='stopped' WHERE id=?1 AND goal=?2 AND state='pending'",
+            params![goal.outbox, goal.id],
+        )?;
+    }
     goal.finish(&report);
     save(ctx, &goal)?;
     let name = notes::line(&bot.name);
@@ -986,13 +993,13 @@ pub(crate) fn overdue(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
                 save(ctx, &goal)?;
             }
             "failed" | "dropped" => {
-                goal.pause(
-                    "undelivered",
-                    format!(
-                        "The step did not reach {name}'s agent, also on a second try: {}",
-                        detail.as_deref().unwrap_or("it could not be typed.")
-                    ),
-                );
+                let reason = detail.as_deref().unwrap_or("it could not be typed.");
+                let message = if goal.format_retried {
+                    format!("The request for the step report did not reach {name}'s agent: {reason}")
+                } else {
+                    format!("The step did not reach {name}'s agent, also on a second try: {reason}")
+                };
+                goal.pause("undelivered", message);
                 save(ctx, &goal)?;
                 told(ctx, &goal, &format!("Goal paused: {}", goal.detail))?;
                 paused += 1;
@@ -1375,6 +1382,19 @@ mod tests {
         f.replies(NOON + 2 * MINUTE, &format!(r#"{{"iteration":"{token}","outcome":"complete","evidence":"Both answered"}}"#));
         assert_eq!((f.goal().state.as_str(), f.goal().iteration), ("completed", 1));
         assert!(pending(&f.history).is_empty());
+    }
+
+    #[test]
+    fn goal_tool_report_retires_a_pending_format_retry() {
+        let f = Fixture::new();
+        f.at(NOON, |ctx| start(ctx, &f.bot, "Check the mirrors", None)).unwrap();
+        assert_eq!(f.at(NOON, advance), 1);
+        let (_, token) = f.typed(NOON);
+        f.replies(NOON + MINUTE, "Both mirrors answered.");
+        assert_eq!(pending(&f.history).len(), 1);
+        f.at(NOON + MINUTE, |ctx| report_direct(ctx, &f.bot, &token, "complete", "Both answered", None, None)).unwrap();
+        assert!(pending(&f.history).is_empty());
+        assert_eq!(f.goal().state, "completed");
     }
 
     #[test]
