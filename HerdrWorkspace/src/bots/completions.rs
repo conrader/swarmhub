@@ -228,7 +228,7 @@ pub(crate) enum Blocker {
 }
 
 impl Blocker {
-    fn text(self) -> &'static str {
+    pub(super) fn text(self) -> &'static str {
         match self {
             Self::Removed => "Owner was removed.",
             Self::Paused => "Owner has paused incoming messages.",
@@ -359,6 +359,7 @@ pub(crate) fn reserve(
         "SELECT EXISTS (
            SELECT 1 FROM job_deliveries d JOIN bot_outbox o ON o.id=d.outbox
            WHERE d.outbox=?1 AND o.bot=?2 AND d.state!='acknowledged' AND d.retry_ms<=?3
+             AND NOT EXISTS (SELECT 1 FROM bot_outbox_undelivered older WHERE older.bot=o.bot AND older.id<o.id)
              AND NOT EXISTS (
                SELECT 1 FROM job_delivery_offers f JOIN journal j ON j.id=f.task
                WHERE f.outbox=d.outbox AND (j.state='pending' OR (f.launch=?4 AND j.state!='not_sent'))

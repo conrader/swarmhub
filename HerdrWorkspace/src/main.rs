@@ -759,6 +759,12 @@ fn delivery_failure(error: &Failure) -> (DeliveryState, Option<&str>) {
 
 fn record_failure(history: &History, record: i64, error: &Failure) -> Result<(), StoreError> {
     let (state, detail) = delivery_failure(error);
+    // Persist a reachable refusal before publishing not_sent. Reconciliation may
+    // run on the next clock tick or after a restart, without the typed Core error.
+    if matches!(error, Failure::Rejected(kind, _) if matches!(kind.as_str(), "status_mismatch" | "blocked")) {
+        history.db()?.execute("UPDATE bot_outbox_busy SET refused_task=?1 WHERE outbox IN
+            (SELECT id FROM bot_outbox WHERE task=?1 AND state='typing')", [record])?;
+    }
     history.finish(record, state, detail, None)
 }
 
