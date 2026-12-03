@@ -181,7 +181,7 @@ extension AppStore {
             guard let client = try? herdrClient(for: server), let workspace = try? await client.workspace(),
                   workspace.core != nil, herdrServer(for: bot) == server,
                   turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
-            let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+            let name = bot.herdrAgentName
             let agent = client.liveAgent(named: name, in: workspace)
             if let core = next.bubble.metadata[TurnWaitCopy.busyCore],
                core != workspace.core || next.bubble.metadata[TurnWaitCopy.busyAddress] != agent?.address

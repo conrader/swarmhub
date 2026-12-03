@@ -522,7 +522,7 @@ extension AppStore {
         var archiveTargets: [HerdrHelperParent: HerdrClient.ArchivedHelperParent] = [:]
         let archives = workspace?.archivedHelperParents ?? []
         let rootArchives = Dictionary(grouping: archives.filter { $0.delegatedBy == nil }, by: \.agent)
-        let directNames = Dictionary(grouping: group.map { HerdrBackend.agentName(botName: $0.name, botID: $0.id) },
+        let directNames = Dictionary(grouping: group.map { $0.herdrAgentName },
                                      by: HerdrClient.suffix(of:))
         let renamedArchives = Dictionary(grouping: rootArchives.keys.filter { name in
             let registered = directNames[HerdrClient.suffix(of: name)]
@@ -540,7 +540,7 @@ extension AppStore {
         var groupNames: [HerdrHelperParent: String] = [:]
         let usableTemplates = workspace?.templates.filter { $0.error == nil } ?? []
         for bot in group {
-            let direct = workspace.flatMap { client?.liveAgent(named: HerdrBackend.agentName(botName: bot.name, botID: bot.id), in: $0) }
+            let direct = workspace.flatMap { client?.liveAgent(named: bot.herdrAgentName, in: $0) }
             if let workspace, previousPresence[bot.id] == herdrAgentPresence[bot.id] {
                 let nextTemplate = herdrTemplate(for: bot)
                 let template: HerdrClient.Template?
@@ -566,7 +566,7 @@ extension AppStore {
                 } else {
                     targets.append((parent, direct))
                 }
-                let name = parent.groupRuntime ?? HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+                let name = parent.groupRuntime ?? bot.herdrAgentName
                 let priorNames = parent.groupRuntime == nil ? renamedArchives[HerdrClient.suffix(of: name)] ?? [] : []
                 for archive in ([name] + priorNames).flatMap({ rootArchives[$0] ?? [] }) {
                     let source = HerdrHelperSource(core: archive.core, session: archive.session)

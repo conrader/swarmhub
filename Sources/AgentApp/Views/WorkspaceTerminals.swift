@@ -245,7 +245,7 @@ struct WorkspaceTerminals: View {
                 guard group.memberIDs.contains(bot.id) else { continue }
                 for name in store.approvalAgentNames(for: bot, in: group) { names[name] = bot.name }
             } else {
-                names[HerdrBackend.agentName(botName: bot.name, botID: bot.id)] = bot.name
+                names[bot.herdrAgentName] = bot.name
             }
         }
         func displayName(_ agent: HerdrClient.Agent) -> String {

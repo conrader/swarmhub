@@ -25,7 +25,7 @@ extension AppStore {
 
     func herdrExistingAgentNames(for bot: Bot) -> [String] {
         // Older workspace launches have no stored bot ID. Include their direct and group names.
-        let direct = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+        let direct = bot.herdrAgentName
         let groups = groups.filter { $0.memberIDs.contains(bot.id) }.compactMap { group in
             let session = group.session(for: bot.id) ?? sessionNamespace + GroupRouting.sessionID(group: group.id, bot: bot.id)
             return HerdrBackend.groupRuntimeName(sessionID: session, botID: bot.id)
@@ -96,7 +96,7 @@ extension AppStore {
             await collectPromotedReply(for: bot, on: server, workspace: current, client: client, preparingDirectTurn: true)
             try checkChoice()
         }
-        let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+        let name = bot.herdrAgentName
         do {
             if let agent = client.liveAgent(named: name, in: current) {
                 let staleAuto = agent.autoRestartPending == true && current.program(of: agent) == "Codex"

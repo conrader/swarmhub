@@ -151,6 +151,8 @@ pub(crate) struct Goal {
     #[serde(skip)]
     tries: i64,
     #[serde(skip)]
+    format_retried: bool,
+    #[serde(skip)]
     stalls: i64,
     #[serde(skip)]
     seen: Vec<String>,
@@ -172,7 +174,7 @@ pub(crate) struct StartOptions {
     pub attachments: Vec<String>,
 }
 
-const GOAL: &str = "id,bot,objective,state,pause,iteration,step_limit,detail,best,created_ms,updated_ms,attempt,outbox,tries,stalls,seen,budget_usd,per_goal_budget,spent_usd,baseline_spend_usd,attachments,plan_approval";
+const GOAL: &str = "id,bot,objective,state,pause,iteration,step_limit,detail,best,created_ms,updated_ms,attempt,outbox,tries,stalls,seen,budget_usd,per_goal_budget,spent_usd,baseline_spend_usd,attachments,plan_approval,format_retried";
 
 fn read_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
     let best: Option<String> = row.get(8)?;
@@ -193,6 +195,7 @@ fn read_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
         updated_ms: row.get(10)?,
         attempt: row.get(11)?,
         outbox: row.get(12)?,
+        format_retried: row.get(22)?,
         tries: row.get(13)?,
         stalls: row.get(14)?,
         seen: serde_json::from_str(&seen).unwrap_or_default(),
@@ -209,7 +212,7 @@ fn read_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
 fn save(ctx: &Ctx<'_>, goal: &Goal) -> rusqlite::Result<()> {
     ctx.db.execute(
         "UPDATE bot_goals SET state=?2,pause=?3,iteration=?4,detail=?5,best=?6,attempt=?7,outbox=?8,tries=?9,
-                stalls=?10,seen=?11,spent_usd=?12,baseline_spend_usd=?13,updated_ms=?14 WHERE id=?1",
+                stalls=?10,seen=?11,spent_usd=?12,baseline_spend_usd=?13,updated_ms=?14,format_retried=?15 WHERE id=?1",
         params![
             goal.id,
             goal.state,
@@ -224,7 +227,8 @@ fn save(ctx: &Ctx<'_>, goal: &Goal) -> rusqlite::Result<()> {
             serde_json::to_string(&goal.seen).unwrap_or_else(|_| "[]".into()),
             goal.spent_usd,
             goal.baseline_spend_usd,
-            ctx.now
+            ctx.now,
+            goal.format_retried
         ],
     )?;
     Ok(())
@@ -532,8 +536,10 @@ fn told(ctx: &Ctx<'_>, goal: &Goal, line: &str) -> rusqlite::Result<()> {
 pub(super) fn current_session_spend_usd(db: &rusqlite::Connection, bot: &Bot) -> Option<f64> {
     let usage: Option<String> = db
         .query_row(
-            "SELECT session_usage FROM journal WHERE agent=?1 AND session_usage IS NOT NULL ORDER BY id DESC LIMIT 1",
-            [&bot.agent_name],
+            "SELECT session_usage FROM journal j WHERE (agent=?1 OR (launch_key=?2
+               AND (parent_bot_id IS NULL OR parent_bot_id=?3) AND NOT EXISTS (SELECT 1 FROM helpers WHERE launch=j.id)))
+             AND session_usage IS NOT NULL ORDER BY id DESC LIMIT 1",
+            params![bot.agent_name, bot.noted_launch, bot.id],
             |row| row.get(0),
         )
         .optional()
@@ -758,6 +764,7 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         goal.pause = None;
         goal.attempt = Some(attempt);
         goal.outbox = Some(outbox);
+        goal.format_retried = false;
         goal.tries = 1;
         save(ctx, &goal)?;
         stepped += 1;
@@ -871,6 +878,13 @@ pub(crate) fn report_direct(
         measurement,
         alternate_action: alternate_action.map(str::to_owned),
     };
+    // A tool report can arrive after the prose reply but before its nudge is typed.
+    if goal.format_retried {
+        ctx.db.execute(
+            "UPDATE bot_outbox SET state='dropped',outcome='stopped' WHERE id=?1 AND goal=?2 AND state='pending'",
+            params![goal.outbox, goal.id],
+        )?;
+    }
     goal.finish(&report);
     save(ctx, &goal)?;
     let name = notes::line(&bot.name);
@@ -910,6 +924,15 @@ pub(crate) fn settle(ctx: &Ctx<'_>, bot: &Bot, id: i64, outbox: i64, reply: &str
     let Some((report, text)) = read.filter(|(report, _)| {
         goal.attempt.as_deref().is_some_and(|attempt| attempt.eq_ignore_ascii_case(report.iteration.trim()))
     }) else {
+        if let Some(token) = goal.attempt.as_deref()
+            && !goal.format_retried && !bot.sleeping
+        {
+            let text = format!(r#"Reply with ONLY the one-line JSON report for this step ({{"iteration":"{token}","outcome":"…","evidence":"…"}}). Report the work already done."#);
+            goal.outbox = Some(post(ctx, Post { bot: &goal.bot, text: &text, cause: "note", goal: Some(id), ..Post::default() })?);
+            goal.format_retried = true;
+            save(ctx, &goal)?;
+            return Ok(Some(Settled { text: reply.to_owned(), after: None }));
+        }
         goal.pause("unconfirmed", "The reply had no confirmed goal outcome. Review it before resuming.".into());
         save(ctx, &goal)?;
         return Ok(Some(Settled {
@@ -960,7 +983,7 @@ pub(crate) fn overdue(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             continue;
         };
         match state.as_str() {
-            "failed" | "dropped" if goal.tries < 2 => {
+            "failed" | "dropped" if !goal.format_retried && goal.tries < 2 => {
                 let outbox = post(
                     ctx,
                     Post { bot: &goal.bot, text: &text, cause: "note", goal: Some(goal.id), ..Post::default() },
@@ -970,13 +993,13 @@ pub(crate) fn overdue(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
                 save(ctx, &goal)?;
             }
             "failed" | "dropped" => {
-                goal.pause(
-                    "undelivered",
-                    format!(
-                        "The step did not reach {name}'s agent, also on a second try: {}",
-                        detail.as_deref().unwrap_or("it could not be typed.")
-                    ),
-                );
+                let reason = detail.as_deref().unwrap_or("it could not be typed.");
+                let message = if goal.format_retried {
+                    format!("The request for the step report did not reach {name}'s agent: {reason}")
+                } else {
+                    format!("The step did not reach {name}'s agent, also on a second try: {reason}")
+                };
+                goal.pause("undelivered", message);
                 save(ctx, &goal)?;
                 told(ctx, &goal, &format!("Goal paused: {}", goal.detail))?;
                 paused += 1;
@@ -1330,13 +1353,48 @@ mod tests {
         assert_eq!(lines(&f.history, "Infra", "said").last().unwrap().1, "Late.");
         let _ = outbox;
 
-        // A reply to a step without its report line pauses the goal for the person to read.
+        // Two replies without a report pause the goal for the person to read.
         f.at(NOON + 71 * MINUTE, |ctx| resume(ctx, &f.bot.id));
         assert_eq!(f.at(NOON + 71 * MINUTE, advance), 1);
         f.typed(NOON + 71 * MINUTE);
         f.replies(NOON + 72 * MINUTE, "I looked at the mirrors.");
+        assert_eq!(f.goal().state, "running");
+        f.typed(NOON + 73 * MINUTE);
+        f.replies(NOON + 74 * MINUTE, "Still missing.");
+        assert!(pending(&f.history).is_empty());
         let unconfirmed = f.goal();
         assert_eq!((unconfirmed.state.as_str(), unconfirmed.pause.as_deref()), ("waiting", Some("unconfirmed")));
+    }
+
+    #[test]
+    fn goal_format_retry_keeps_the_step_and_accepts_its_report() {
+        let f = Fixture::new();
+        f.at(NOON, |ctx| start(ctx, &f.bot, "Check the mirrors", Some(1))).unwrap();
+        assert_eq!(f.at(NOON, advance), 1);
+        let (_, token) = f.typed(NOON);
+        f.replies(NOON + MINUTE, "Both mirrors answered.");
+        assert_eq!(f.goal().state, "running");
+        assert_eq!(f.at(NOON + MINUTE, advance), 0);
+        let queued = pending(&f.history);
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].1.starts_with("Reply with ONLY"));
+        assert_eq!(f.typed(NOON + MINUTE).1, token);
+        f.replies(NOON + 2 * MINUTE, &format!(r#"{{"iteration":"{token}","outcome":"complete","evidence":"Both answered"}}"#));
+        assert_eq!((f.goal().state.as_str(), f.goal().iteration), ("completed", 1));
+        assert!(pending(&f.history).is_empty());
+    }
+
+    #[test]
+    fn goal_tool_report_retires_a_pending_format_retry() {
+        let f = Fixture::new();
+        f.at(NOON, |ctx| start(ctx, &f.bot, "Check the mirrors", None)).unwrap();
+        assert_eq!(f.at(NOON, advance), 1);
+        let (_, token) = f.typed(NOON);
+        f.replies(NOON + MINUTE, "Both mirrors answered.");
+        assert_eq!(pending(&f.history).len(), 1);
+        f.at(NOON + MINUTE, |ctx| report_direct(ctx, &f.bot, &token, "complete", "Both answered", None, None)).unwrap();
+        assert!(pending(&f.history).is_empty());
+        assert_eq!(f.goal().state, "completed");
     }
 
     #[test]

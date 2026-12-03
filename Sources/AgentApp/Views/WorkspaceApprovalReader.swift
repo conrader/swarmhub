@@ -81,7 +81,7 @@ extension EnvironmentValues {
 
 extension AppStore {
     func approvalAgentNames(for bot: Bot, in group: GroupChat?) -> Set<String> {
-        guard let group else { return [HerdrBackend.agentName(botName: bot.name, botID: bot.id)] }
+        guard let group else { return [bot.herdrAgentName] }
         let sessions = [turnSessionID(in: group, bot: bot), group.session(for: bot.id)].compactMap { $0 }
         return Set(sessions.compactMap { HerdrBackend.groupRuntimeName(sessionID: $0, botID: bot.id) })
     }

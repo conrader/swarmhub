@@ -31,7 +31,7 @@ extension AppStore {
     /// What removing `bot` ends on its server; nil for a bot that has no agent there.
     func herdrEnding(for bot: Bot) -> HerdrAgentEnding? {
         guard bot.backend == .herdr, !bot.isReadOnlyArchive, !bot.isDemo else { return nil }
-        return HerdrAgentEnding(server: herdrServer(for: bot).id, agent: HerdrBackend.agentName(botName: bot.name, botID: bot.id), bot: bot.name)
+        return HerdrAgentEnding(server: herdrServer(for: bot).id, agent: bot.herdrAgentName, bot: bot.name)
     }
 
     /// The name of the server `bot`'s agent runs on, for the confirmation; nil when removing it ends nothing there.
