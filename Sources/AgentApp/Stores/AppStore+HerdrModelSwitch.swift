@@ -109,7 +109,13 @@ extension AppStore {
                 }
                 var replace = autoPending || staleAuto || (target.name != agent.template && (agent.template != nil || modelPending))
                 var liveModel: HerdrClient.Template.Model?
-                if !replace, target.takesModel, modelPending || !model.isEmpty {
+                // The reading kept for this very session already shows it on the chosen model and nothing is pending:
+                // no fresh read (workspace, profiles and the server's model list, which runs `codex-models` for Codex).
+                if !replace, target.takesModel, !modelPending, !model.isEmpty, let kept = herdrAgentReadings[bot.id],
+                   kept.session == agent.ref, kept.core == current.core, kept.catalogServer == server, kept.model?.id == model,
+                   case .model(let active, _) = kept.running, active == model {
+                    liveModel = kept.model
+                } else if !replace, target.takesModel, modelPending || !model.isEmpty {
                     if let reading = await refreshHerdrAgentReading(for: bot, requireFresh: true), reading.session == agent.ref, reading.core == current.core {
                         liveModel = reading.model
                         if case .model(let active, _) = reading.running { replace = reading.model.map { $0.id != active } ?? modelPending }

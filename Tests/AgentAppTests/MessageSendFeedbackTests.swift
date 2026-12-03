@@ -98,3 +98,40 @@ import Testing
     _ = try await store.prepareDirectModel(bot: bot, server: server, template: "tpl-one", model: "gpt-x", in: workspace)
     #expect(bridge.sent.filter { $0.route == "end" }.count == ends, "no switch was pending, so nothing is ended")
 }
+
+/// Every message to a bot on a chosen model read the agent afresh: the workspace, its profiles and the server's model
+/// list (for Codex the server runs `codex-models`, seconds each time). When nothing is pending and the reading kept
+/// for this same session already shows the chosen model, the message goes without that read.
+@Test @MainActor func aSecondMessageToAnAgentAlreadyOnItsModelSkipsTheModelRead() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    bridge.modelAgent = "Codex"
+    let (store, bot) = try handoffStore(bridge)
+    store.setHerdrTemplate("tpl-one", for: bot)
+    store.setHerdrModel("gpt-x", for: bot)
+    store.clearModelSwitch(bot.id)
+    let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+    bridge.seed(agent: name)
+    let server = store.herdrServer(for: bot)
+    let first = try await store.herdrClient(for: server).workspace()
+    let agent = try #require(first.agents.first { $0.name == name })
+    store.rememberModel(.init(server: server.id, core: "c", address: agent.address, created: agent.createdMs, id: "gpt-x", label: "GPT X"), for: bot)
+
+    _ = try await store.prepareDirectModel(bot: bot, server: server, template: "tpl-one", model: "gpt-x", in: first)
+    #expect(bridge.requests.contains { $0.hasPrefix("POST /api/runtime-models/") }, "the first message reads the agent")
+    let before = bridge.requests.count
+    let second = try await store.herdrClient(for: server).workspace()
+    let afterWorkspace = bridge.requests.count
+    #expect(afterWorkspace == before + 1)
+
+    _ = try await store.prepareDirectModel(bot: bot, server: server, template: "tpl-one", model: "gpt-x", in: second)
+    let read = bridge.requests.dropFirst(afterWorkspace)
+    #expect(read.isEmpty, "no second read: \(Array(read))")
+    #expect(!bridge.sent.contains { $0.route == "end" })
+
+    // A pending switch still reads the agent first.
+    store.markModelSwitch(bot)
+    let beforePending = bridge.requests.count
+    _ = try? await store.prepareDirectModel(bot: bot, server: server, template: "tpl-one", model: "gpt-x", in: second)
+    #expect(bridge.requests.dropFirst(beforePending).contains { $0.hasPrefix("POST /api/runtime-models/") })
+}
