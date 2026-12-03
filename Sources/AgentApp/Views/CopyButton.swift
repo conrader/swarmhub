@@ -3,32 +3,40 @@ import AppKit
 import SwiftUI
 
 extension EnvironmentValues {
-    /// A named pasteboard lets mounted chat views exercise the real write in isolation.
-    @Entry var chatCopyPasteboardName: NSPasteboard.Name? = nil
+    @Entry var writeChatClipboard: @MainActor (NSPasteboardItem) -> Bool = { item in
+        ChatClipboard.write(item, to: .general)
+    }
 }
 
-private func writePlainText(_ value: String, to pasteboard: NSPasteboard) -> Bool {
-    pasteboard.clearContents()
-    return pasteboard.setString(value, forType: .string)
+enum ChatClipboard {
+    static func item(_ text: String) -> NSPasteboardItem? {
+        let item = NSPasteboardItem()
+        return item.setString(text, forType: .string) ? item : nil
+    }
+
+    static func write(_ item: NSPasteboardItem, to board: NSPasteboard) -> Bool {
+        board.clearContents()
+        return board.writeObjects([item])
+    }
 }
 
 func copyToPasteboard(_ value: String) {
-    _ = writePlainText(value, to: .general)
+    if let item = ChatClipboard.item(value) { _ = ChatClipboard.write(item, to: .general) }
 }
 
 @MainActor struct CopyFeedback: DynamicProperty {
-    @Environment(\.chatCopyPasteboardName) private var pasteboardName
+    @Environment(\.writeChatClipboard) private var write
     @State private var resetTask: Task<Void, Never>?
 
     var copied: Bool { resetTask != nil }
 
     func copy(_ text: String, announcement: String) {
         clear()
-        let pasteboard = pasteboardName.map { NSPasteboard(name: $0) } ?? .general
-        guard writePlainText(text, to: pasteboard) else { return }
+        guard let item = ChatClipboard.item(text), write(item) else { return }
         AccessibilityNotification.Announcement(announcement).post()
         resetTask = Task { @MainActor in
             do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+            guard !Task.isCancelled else { return }
             resetTask = nil
         }
     }

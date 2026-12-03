@@ -23,7 +23,7 @@ import Testing
     return nil
 }
 
-@MainActor private func press(_ name: String, in host: NSView) async throws {
+@MainActor func press(_ name: String, in host: NSView) async throws {
     host.layoutSubtreeIfNeeded()
     if let button = element(name, in: host), button.accessibilityPerformPress?() == true {
         try await Task.sleep(for: .milliseconds(120))
@@ -310,15 +310,14 @@ import Testing
             let text = try await mountedText(host)
             #expect(text.contains("Starting Fixture"))
         }
-        let pasteboard = NSPasteboard.withUniqueName()
-        defer { pasteboard.releaseGlobally() }
+        var copied: NSPasteboardItem?
         let block = CodeBlock(code: "sample", run: .init(value: .init("sample"), offset: 0))
-            .environment(\.chatCopyPasteboardName, pasteboard.name)
+            .environment(\.writeChatClipboard, { copied = $0; return true })
         try await withAccessibleBlock(block, fixture: fixture) { host in
             _ = try await mountedText(host)
             try await press("Copy code", in: host)
             #expect(try await mountedText(host).contains("Copied"))
-            #expect(pasteboard.string(forType: .string) == "sample")
+            #expect(copied?.string(forType: .string) == "sample")
             try await waitUntil(timeout: .seconds(4)) { element("Copy code", in: host) != nil }
         }
     }

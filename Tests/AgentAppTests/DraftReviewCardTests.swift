@@ -142,16 +142,15 @@ import Testing
                 Issue.record("Expected an email card")
                 return
             }
-            let pasteboard = NSPasteboard.withUniqueName()
-            defer { pasteboard.releaseGlobally() }
+            var copied: NSPasteboardItem?
             let view = DraftCardView(message: card, target: target, index: 0, draft: original, shownContent: card.content)
-                .environment(\.chatCopyPasteboardName, pasteboard.name)
+                .environment(\.writeChatClipboard, { copied = $0; return true })
             try await withMountedBlock(view.environmentObject(restored),
                                        fixture: fixture) { host in
                 let visible = try await mountedText(host)
                 #expect(visible.contains("Sent edited draft") && visible.contains("Approved text") && visible.contains("Editors"))
                 try clickMountedButton("Copy", in: host)
-                try await waitUntil { pasteboard.string(forType: .string) == approved.copyText }
+                try await waitUntil { copied?.string(forType: .string) == approved.copyText }
             }
         }
     }

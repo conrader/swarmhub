@@ -31,6 +31,8 @@ import Testing
     }
     row.metadata = [SteerKey.steer: "delivered"]
     #expect(UserBubbleAppearance(row) == .standard && SteerCopy.caption(row) == "Delivered")
+    row.metadata = [SteerKey.steer: "goalContext"]
+    #expect(UserBubbleAppearance(row) == .standard)
     row.metadata = [SteerKey.steer: "failed"]
     #expect(UserBubbleAppearance(row) == .unconfirmed)
     row.metadata = [SteerKey.correction: "stopping"]

@@ -12,7 +12,7 @@ enum UserBubbleAppearance {
         }
         switch message.metadata[SteerKey.steer] {
         case "sent", "queued", "next": self = .pending
-        case nil, "delivered", "server", "sentNext": self = .standard
+        case nil, "delivered", "server", "sentNext", "goalContext": self = .standard
         default: self = .unconfirmed
         }
     }

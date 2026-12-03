@@ -16,6 +16,7 @@ import SwiftUI
     // Mount a few actual rows around the opening anchor first. Short messages can
     // fill out the page after measurement. Tall Markdown rows need few neighbours.
     private var fittingOpeningPage = false
+    private var needsOpen = true
     private var settled = false
     private var waitingForRow: UUID?
     private var visible = ChatVisibleRows()
@@ -30,6 +31,7 @@ import SwiftUI
             restoringArchive = model.archivePositions[id]
             let saved = model.positions[id].flatMap { order.firstIndex(of: $0) }
             destination = saved.map { .row(order[$0], .top) } ?? .latest
+            needsOpen = true
             fittingOpeningPage = fitOpeningPage && restoringArchive == nil
             range = page(around: saved ?? order.count, size: fittingOpeningPage ? 4 : Self.pageSize)
         } else if self.order != order {
@@ -131,6 +133,7 @@ import SwiftUI
     private func move(to target: Destination, range: Range<Int>, archive: GrokHistoryPage? = nil) {
         objectWillChange.send()
         restoringArchive = nil
+        needsOpen = false
         fittingOpeningPage = false
         settled = false
         waitingForRow = nil
@@ -145,7 +148,7 @@ import SwiftUI
         let request = revision
         await Task.yield()
         guard !Task.isCancelled, request == revision, restoringArchive == nil else { return }
-        if request == 0, let conversation { _ = model?.open(conversation, shown: order) }
+        beginOpening()
         switch destination {
         case .latest: proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
         case let .row(message, anchor):
@@ -163,6 +166,12 @@ import SwiftUI
         if let conversation { model?.opened(conversation, top: nil, atBottom: destination == .latest) }
         // scrollTo takes effect in a subsequent layout. The old frames describe the previous position.
         if destination != .latest { report() }
+    }
+
+    private func beginOpening() {
+        guard needsOpen, let conversation else { return }
+        needsOpen = false
+        _ = model?.open(conversation, shown: order)
     }
 
     func measured(_ frames: ChatVisibleRows, follow: Bool = true) {
@@ -220,6 +229,7 @@ import SwiftUI
 
     func arrived(_ count: Int, follow: Bool = true) {
         guard let conversation, count > 0 else { return }
+        beginOpening()
         if model?.arrived(conversation, count: count) == true, follow { latest() }
     }
 

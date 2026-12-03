@@ -150,7 +150,7 @@ import Testing
 @MainActor @Test func openingPageFitsActualRowsAroundSavedAnchor() {
     let ids = (0..<80).map { _ in UUID() }
     let store = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
-    store.saw(chat, top: ids[37], atBottom: false)
+    store.restore([chat.uuidString: ids[37].uuidString])
     viewport.show(chat, order: ids, model: store, fitOpeningPage: true)
     func measure(height: CGFloat) {
         let frames = Dictionary(uniqueKeysWithValues: viewport.range.map { index in
@@ -165,7 +165,9 @@ import Testing
     #expect(expanded.count > first.count && expanded.contains(37))
     measure(height: 400)
     #expect(viewport.range == expanded && viewport.destination == .row(ids[37], .top))
-    #expect(store.positions[chat] == ids[37])
+    viewport.arrived(1)
+    #expect(store.positions[chat] == ids[37] && store.away[chat] == 1)
+    #expect(viewport.destination == .row(ids[37], .top))
 }
 
 @Test func transcriptProjectionsRefreshWhenMessageTextChanges() {
