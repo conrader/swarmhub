@@ -131,7 +131,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
     if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
         && let Some(exe) = executable.to_str()
     {
-        attach_mcp(&mut config, exe, crate::browser_box::browser_for(&journal, &key));
+        attach_mcp(&mut config, exe);
     }
     let config = serde_json::to_string(&config)?;
     let tty = terminal_path().unwrap_or_default();
@@ -180,7 +180,7 @@ pub(crate) fn terminal_path() -> Option<OsString> {
     None
 }
 
-fn attach_mcp(config: &mut Value, executable: &str, browser: bool) {
+fn attach_mcp(config: &mut Value, executable: &str) {
     let Some(root) = config.as_object_mut() else {
         return;
     };
@@ -194,12 +194,6 @@ fn attach_mcp(config: &mut Value, executable: &str, browser: bool) {
                 "enabled": true
             }),
         );
-        if browser {
-            servers.insert(
-                crate::browser_box::SERVER.into(),
-                json!({"type": "local", "command": [executable, "mcp-browser"], "enabled": true}),
-            );
-        }
     }
 }
 
@@ -306,7 +300,7 @@ mod tests {
                 "other": { "type": "local", "command": ["other-mcp"], "enabled": true }
             }
         });
-        attach_mcp(&mut config, "/opt/bin/swarmhub-herdr", false);
+        attach_mcp(&mut config, "/opt/bin/swarmhub-herdr");
         assert_eq!(
             config["mcp"]["swarmhub"],
             json!({
@@ -316,21 +310,5 @@ mod tests {
             })
         );
         assert!(config["mcp"]["other"].is_object());
-        assert!(config["mcp"].get("swarmhub_browser").is_none());
-    }
-
-    #[test]
-    fn opencode_registers_the_browser_server() {
-        let mut config = json!({"plugins": ["/tmp/p"]});
-        attach_mcp(&mut config, "/opt/bin/swarmhub-herdr", true);
-        assert_eq!(
-            config["mcp"]["swarmhub_browser"],
-            json!({
-                "type": "local",
-                "command": ["/opt/bin/swarmhub-herdr", "mcp-browser"],
-                "enabled": true
-            })
-        );
-        assert!(config["mcp"]["swarmhub"].is_object());
     }
 }

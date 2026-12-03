@@ -20,19 +20,15 @@
   let checking = false;
   let stream = null;
   let sequence = 0;
-  // The bot whose browser box the button opens, when the active agent is a bot with its box on.
-  let boxBot = null;
   const teaching = window.desktopTeaching?.create(dialog,screen,detach);
 
   function desktopKey() {
     const agent = active();
-    return app.authorized && app.online && agent && (agent.bot || live(agent)) ? `${app.core}:${idOf(agent)}` : "";
+    return app.authorized && app.online && live(agent) ? `${app.core}:${idOf(agent)}` : "";
   }
 
-  // A bot's browser box outlives its agent; the agent's own desktop goes when the agent stops.
   function targetMatches(target) {
-    return Boolean(target && app.token === target.token && desktopKey() === `${target.core}:${target.id}`
-      && (target.bot || live(active())));
+    return target && app.token === target.token && desktopKey() === `${target.core}:${target.id}`;
   }
 
   async function render() {
@@ -42,25 +38,14 @@
     if (key !== previous) {
       previous = key;
       checked = 0;
-      boxBot = null;
       launchButton.hidden = true;
     }
     if (!key || checking || (Date.now() - checked < 4000)) return;
     checking = true;
     checked = Date.now();
-    const agent = active();
     try {
-      let bot = null;
-      if (agent.bot) {
-        // A box status that cannot be read leaves the agent's own desktop.
-        const box = await api(`/api/browser-boxes/${encodeURIComponent(agent.bot)}`).catch(() => null);
-        if (box && box.state !== "off") bot = agent.bot;
-      }
-      const available = Boolean(bot) || (live(agent) && (await api(`/api/desktops/${idOf(agent)}`)).available);
-      if (key === desktopKey()) {
-        boxBot = bot;
-        launchButton.hidden = !available;
-      }
+      const info = await api(`/api/desktops/${idOf(active())}`);
+      if (key === desktopKey()) launchButton.hidden = !info.available;
     } catch {
       if (key === desktopKey()) launchButton.hidden = true;
     } finally { checking = false; }
@@ -91,8 +76,7 @@
     try {
       const [{default:RFB}, {path}] = await Promise.all([
         import("/vendor/novnc.js"),
-        target.bot ? api(`/api/browser-boxes/${encodeURIComponent(target.bot)}`, {control:takeover})
-          : api(`/api/desktops/${target.id}`, {core:target.core,control:takeover}),
+        api(`/api/desktops/${target.id}`, {core:target.core,control:takeover}),
       ]);
       if (!attached()) return;
       if (typeof path !== "string" || !/^\/desktop\/session\/[A-Za-z0-9_-]{43}$/.test(path)) throw new Error("The desktop link was invalid.");
@@ -134,7 +118,7 @@
   launchButton.addEventListener("click", () => {
     const agent = active();
     if (!desktopKey() || dialog.open) return;
-    current = {core:app.core,id:idOf(agent),token:app.token,bot:boxBot};
+    current = {core:app.core,id:idOf(agent),token:app.token};
     get("desktop-title").textContent = `${agent.name || "Agent"} desktop`;
     control.hidden = false;
     watch.hidden = true;

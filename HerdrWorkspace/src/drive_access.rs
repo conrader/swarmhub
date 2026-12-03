@@ -586,7 +586,6 @@ mod tests {
             github_project: None,
             vault: None,
             slack: None,
-            browser_boxes: Default::default(),
             port,
             token: access_token.clone(),
         };
