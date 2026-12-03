@@ -132,7 +132,7 @@ pub(crate) fn standing(
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake; include reviewer & report in WHAT). Runs with app closed; no separate promise needed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
+            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake; include reviewer & report in WHAT). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. Runs with app closed; no separate promise needed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
@@ -378,6 +378,15 @@ mod tests {
     use crate::bots::testing;
 
     #[test]
+    fn checkin_guidance_mentions_jobs_that_notify() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let note = standing(&bot, &[bot.clone()], "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        assert!(note.contains("Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job."));
+        assert!(note.contains("checkin cancel ID"));
+    }
+
+    #[test]
     fn the_main_bot_is_told_to_use_fleet_notes() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
@@ -427,7 +436,7 @@ mod tests {
             "a bot is not told to write to itself"
         );
         assert!(!note.contains("You are the main bot"));
-        assert!(note.len() < 3_900, "{} bytes", note.len());
+        assert!(note.len() < 4_100, "{} bytes", note.len());
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.

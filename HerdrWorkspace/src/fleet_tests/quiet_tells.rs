@@ -154,7 +154,7 @@ async fn deferred_tells_older_than_six_hours_are_delivered_alone() {
 async fn deferred_tells_that_do_not_fit_wait_for_a_later_task() {
     let f = Fixture::new();
     let tells: Vec<i64> = (0..5)
-        .map(|n| f.tell(&format!("Tell {n}: {}", "x".repeat(3_900))))
+        .map(|n| f.tell(&format!("Tell {n}: {}", "x".repeat(3_700))))
         .collect();
     f.send(Kind::Ask, "Does the deploy pass?", &TellOptions::default());
     f.drain().await;
