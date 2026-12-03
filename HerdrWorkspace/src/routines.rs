@@ -1145,7 +1145,9 @@ impl History {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
         if tx.execute(
-            "UPDATE routine_runs SET state=?2,detail=?3,
+            "UPDATE routine_runs SET state=CASE WHEN ?2='start_not_observed' AND EXISTS
+                  (SELECT 1 FROM journal WHERE id=routine_runs.task_id AND state='sent')
+                  THEN 'sent' ELSE ?2 END,detail=?3,
              result_token=CASE WHEN ?2='not_sent' THEN NULL ELSE result_token END
              WHERE id=?1 AND state='pending'",
             params![run, state, detail],
@@ -1163,7 +1165,7 @@ impl History {
         routine: &Routine,
         agent: &crate::core::Terminal,
         track: bool,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<(i64, Option<String>), StoreError> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let entry: i64 = tx.query_row(
@@ -1185,7 +1187,7 @@ impl History {
             params![run,entry,track,routine.id], |row| row.get(0),
         )?;
         tx.commit()?;
-        Ok(token)
+        Ok((entry, token))
     }
 }
 
@@ -1253,6 +1255,12 @@ pub fn publish_result(
     tx.execute(
         "UPDATE routine_runs SET result_id=?2,result_state=?3,result_token=NULL WHERE id=?1",
         params![run, result, outcome.state()],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
+         SELECT r.task_id,?2 FROM routine_runs r JOIN journal t ON t.id=r.task_id
+         WHERE r.id=?1 AND t.state IN ('pending','start_not_observed')",
+        params![run,result],
     )?;
     if let Some((id, revision)) = page {
         tx.execute(

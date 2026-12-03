@@ -808,7 +808,7 @@ async fn deliver(w: &Workspace, item: &Routine, run: i64, event: Option<&str>, p
         .filter(|command| {
             source.len() + item.task.len() + suffix.len() + command.len() + 450 <= 16_384
         });
-    let Ok(token) = w
+    let Ok((task_id, token)) = w
         .history
         .prepare_routine_task(run, item, &agent, command.is_some())
     else {
@@ -821,7 +821,7 @@ async fn deliver(w: &Workspace, item: &Routine, run: i64, event: Option<&str>, p
         _ => String::new(),
     };
     let prompt = format!("{source}\n{report}\n{}{suffix}", item.task);
-    let outcome = w.send_to_agent_waiting(&agent, prompt, None, crate::warm::Wait::Background { queued: false }).await;
+    let outcome = w.send_to_agent_waiting(&agent, prompt, None, Some(task_id), crate::warm::Wait::Background { queued: false }).await;
     let (state, journal, detail) = match &outcome {
         Ok(sent) if sent.started == Some(false) => (
             "start_not_observed",

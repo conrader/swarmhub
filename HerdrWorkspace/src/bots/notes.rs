@@ -211,7 +211,7 @@ pub(crate) fn handoff(
         ""
     };
     format!(
-        "{MESSAGE_LEAD} {from}, {PASSED_ON} hand-off #{id}\n{text}\n\
+        "FIRST run: {cmd} bot accept {id}\n{MESSAGE_LEAD} {from}, {PASSED_ON} hand-off #{id}\n{text}\n\
          ({from} asks you to take this work over. {} Within {} run: {cmd} bot accept {id} (or: {cmd} bot decline {id} \"WHY\"). Accept work you can carry out. For a failed prerequisite, check the configured routes and attempt an in-scope fix. After a fix, retry the original task and verify it. Once accepted, report the result to {from} with: {cmd} bot reply {id} \"RESULT\".{person} If you must ask {from} something first, use: {cmd} bot ask \"{from}\" \"QUESTION\".)",
         unseen(),
         span(set.handoff_accept_seconds)

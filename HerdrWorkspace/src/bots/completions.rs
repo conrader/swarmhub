@@ -313,8 +313,9 @@ pub(crate) fn reconcile(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
         "UPDATE job_deliveries SET state=?2,blocker=?3,
            retry_ms=?4+CASE WHEN ?2='offered' THEN ?5 ELSE (?5 << retry_exponent) END,
            retry_exponent=CASE WHEN ?2='offered' THEN 0 ELSE min(retry_exponent+1,?6) END
-         WHERE outbox=?1 AND state='offered'
-           AND EXISTS (SELECT 1 FROM bot_outbox WHERE id=?1 AND state='typing')",
+         WHERE outbox=?1 AND (state='offered' OR (state='uncertain' AND ?2='offered'))
+           AND EXISTS (SELECT 1 FROM bot_outbox WHERE id=?1 AND
+               (state='typing' OR (state='failed' AND ?2='offered')))",
         params![outbox, state, blocker, ctx.now, RETRY_MS, MAX_RETRY_EXPONENT],
     )?;
     // Later probes may add blockers without overwriting the recorded outcome or an ACK.

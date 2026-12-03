@@ -418,7 +418,38 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
     }
 }
 
-/// Follow only terminals holding queued outcomes. Core signals a change on subscription
+/// Refresh a short lease on the delivered handoff only while its own launch is working
+/// on that task. A missed poll or workspace restart cannot grant the whole grace period.
+pub(super) fn observe_handoff(
+    ctx: &super::Ctx<'_>,
+    bot: &str,
+    working_launch: Option<&str>,
+) -> rusqlite::Result<()> {
+    ctx.db.execute(
+        "DELETE FROM bot_handoff_busy WHERE message IN
+        (SELECT id FROM bot_messages WHERE receiver=?1 AND state='open')",
+        [bot],
+    )?;
+    if let Some(key) = working_launch {
+        ctx.db.execute(
+            "INSERT INTO bot_handoff_busy(message,until_ms)
+             SELECT m.id,min(m.delivered_ms+600000,?3+10000)
+             FROM bot_messages m JOIN bot_outbox o ON o.message=m.id AND o.cause='message'
+             JOIN journal t ON t.id=o.task JOIN journal l ON l.launch_key=?2
+             WHERE m.receiver=?1 AND m.kind='handoff' AND m.state='open' AND m.delivered_ms<=?3
+               AND t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
+               AND min(m.delivered_ms+600000,?3+10000)>m.deadline_ms
+               AND NOT EXISTS (SELECT 1 FROM journal j WHERE j.core_id=t.core_id AND j.address=t.address
+                   AND j.created_ms=t.created_ms AND j.id>t.id AND
+                   ((j.kind='task' AND j.state!='not_sent') OR (j.kind='reply' AND j.answers_task IS NULL)))
+               AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND NOT sleeping)",
+            params![bot,key,ctx.now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Follow terminals holding queued outcomes or delivered handoffs. Core signals a change on subscription
 /// too, closing the gap between the status read and subscribing. The clock also polls
 /// for older Cores and lost connections. No database lock is held across a Core call.
 pub(crate) async fn observe_turns(
@@ -428,7 +459,8 @@ pub(crate) async fn observe_turns(
         "SELECT DISTINCT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot
          WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
            OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
-           AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged')",
+           AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged')
+         UNION SELECT receiver FROM bot_messages WHERE kind='handoff' AND state='open' AND delivered_ms IS NOT NULL",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut watching = BTreeSet::new();
     if !targets.is_empty() {
@@ -446,12 +478,15 @@ pub(crate) async fn observe_turns(
                 Some(a) => match (a.status.as_ref().map(|s| s.state.as_str()),
                     a.launch_key().and_then(|key| w.approvals.waits_on(key).ok())) {
                     (Some("blocked"), _) | (_, Some(true)) => Turn::Prompt,
-                    (Some("working"), Some(false)) => Turn::Working,
+                    (Some("working" | "running"), Some(false)) => Turn::Working,
                     (Some("idle" | "done"), Some(false)) => Turn::Ready,
                     _ => Turn::Unknown,
                 },
             };
-            super::write(&w.history, |ctx| update_turn(ctx, &target, turn))?;
+            super::write(&w.history, |ctx| {
+                observe_handoff(ctx, &target, agent.filter(|_| turn == Turn::Working).and_then(Terminal::launch_key))?;
+                update_turn(ctx, &target, turn)
+            })?;
             if matches!(turn, Turn::Working | Turn::Prompt) && hello.as_ref().is_ok_and(|h| h.supports("events.subscribe"))
                 && let Some(agent) = agent
             {
@@ -964,6 +999,14 @@ fn compact_notes(bot: &Bot, auto: crate::bot_agent_settings::Autonomy, needs_ins
     if needs_instructions { notes::instructed(&bot.instructions, &notes) } else { notes }
 }
 
+fn outbox_with_notes(notes: String, request: &str) -> String {
+    if !notes.is_empty() && request.starts_with("FIRST run: ") {
+        format!("{request}\n\n{}", notes.trim_end())
+    } else {
+        notes + request
+    }
+}
+
 // Keep the full request inline whenever possible. A tight first-task envelope can instead
 // reference the same durable row, readable only by the launch to which the desk assigns it.
 fn first_outbox_task(history: &crate::History, key: &str, prefix: String, request: &str,
@@ -971,12 +1014,14 @@ fn first_outbox_task(history: &crate::History, key: &str, prefix: String, reques
     -> Result<Option<(String, bool)>, crate::StoreError>
 {
     if crate::core::validate_task(request).is_err() { return Ok(None); }
-    let text = prefix + request;
+    let text = outbox_with_notes(prefix, request);
     if warm::task_fits(history, key, &text)? { return Ok(Some((text, true))); }
     let notes = compact();
-    let text = format!("{notes}{request}");
+    let text = outbox_with_notes(notes.clone(), request);
     if warm::task_fits(history, key, &text)? { return Ok(Some((text, false))); }
-    let reference = format!("{notes}Read the full task with MCP bot_delivery_read (id {outbox}) or `{} bot delivery-read {outbox}` before acting.", super::command());
+    let first = request.split_once('\n').filter(|(line,_)| line.starts_with("FIRST run: "))
+        .map_or(String::new(), |(line,_)| format!("{line}\n"));
+    let reference = format!("{first}{notes}Read the full task with MCP bot_delivery_read (id {outbox}) or `{} bot delivery-read {outbox}` before acting.", super::command());
     Ok(warm::task_fits(history, key, &reference)?.then_some((reference, false)))
 }
 
@@ -1105,7 +1150,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             Err(_) => return Outcome::Later,
         }
     } else {
-        prefix + &request
+        outbox_with_notes(prefix, &request)
     };
     if crate::core::validate_task(&text).is_err() {
         return Outcome::Failed("it does not fit into one task.".into());
