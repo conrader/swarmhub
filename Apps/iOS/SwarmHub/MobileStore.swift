@@ -115,7 +115,8 @@ import SwiftUI
                 missions = Dictionary(all.map { ($0.bot, $0) }, uniquingKeysWith: { $1 })
             }
             // An older workspace has no layout: the list is then newest first, as the Mac shows it unarranged.
-            if let read = try? await arrangement { layout = read }
+            // A layout that can't be read this time keeps the one on screen.
+            do { layout = try await arrangement } catch {}
             if let read = try? await agents {
                 workspace = read
                 helperLists = await Self.helpers(of: bots, in: read, api: api)
