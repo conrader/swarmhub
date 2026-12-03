@@ -40,7 +40,19 @@ struct ChatGoal: Codable, Equatable {
     var initialAttachments: [ChatAttachment]?
     var objective: String
     let destination: Destination
-    var state = State.queued
+    var state = State.queued {
+        didSet {
+            if oldValue != state { waitingSince = state == .waiting ? .now : nil }
+        }
+    }
+    // Older saved goals acquire a start time when the app first observes them waiting.
+    var waitingSince: Date?
+    static let waitWarningInterval: TimeInterval = 2 * 60 * 60
+
+    func hasLongWait(at date: Date) -> Bool {
+        guard state == .waiting, let waitingSince else { return false }
+        return date.timeIntervalSince(waitingSince) > Self.waitWarningInterval
+    }
     struct SpendReading: Codable, Equatable {
         let core: String
         let agent: HerdrClient.AgentRef
@@ -410,9 +422,22 @@ struct ChatGoal: Codable, Equatable {
 
     /// Takes over what the workspace says about its goal.
     mutating func apply(_ server: HerdrClient.ServerGoal) {
+        let sameWait = state == .waiting && serverGoal == server.id && iteration == server.iteration
+        let observedSince = sameWait ? waitingSince : nil
         serverGoal = server.id
         objective = server.objective
         state = State(rawValue: server.state) ?? state
+        if state == .waiting {
+            if let since = server.waitingSinceMs, since > 0 {
+                waitingSince = Date(timeIntervalSince1970: Double(since) / 1000)
+            } else if let observedSince {
+                waitingSince = observedSince
+            } else if let updated = server.updatedMs, updated > 0 {
+                waitingSince = Date(timeIntervalSince1970: Double(updated) / 1000)
+            } else {
+                waitingSince = .now
+            }
+        }
         iteration = server.iteration
         stepLimit = server.stepLimit
         if let budget = server.budgetUsd { budgetUSD = budget }

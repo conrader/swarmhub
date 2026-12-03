@@ -16,14 +16,15 @@ struct MarkdownContent: View {
     var body: some View {
         let shownContent = message.content
         let source = text ?? shownContent
-        let blocks = renderedBlocks ?? TranscriptText(reply: source, segments: nil).parts[0]
+        let blocks = renderedBlocks ?? (text == nil && message.replyLayout.segments == nil
+            ? message.replyLayout.text.parts[0] : TranscriptText(reply: source, segments: nil).parts[0])
         VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { offset, rendered in
                 let block = rendered.card
                 let index = indexes.map { $0.indices.contains(offset) ? $0[offset] : -1 } ?? offset
                 switch block {
                 case .markdown(let text):
-                    ProseBlock(text: text, rendered: rendered.prose, replyID: message.id, helperMedia: helperMedia, published: helperMedia?.published ?? message.publishedResults,
+                    ProseBlock(text: text, rendered: rendered.prose, parsedLinks: rendered.links, replyID: message.id, helperMedia: helperMedia, published: helperMedia?.published ?? message.publishedResults,
                                localMedia: helperMedia.map { $0.server.kind == .local } ?? store.replyMediaIsOnThisMac(message, target: actionTarget),
                                linkedFiles: helperMedia == nil ? store.linkedFiles(message, target: actionTarget) : nil)
                 case .code(_, let body):
@@ -69,6 +70,7 @@ struct MarkdownContent: View {
 struct ProseBlock: View {
     let text: String
     var rendered: [TranscriptText.Prose]? = nil
+    var parsedLinks: TranscriptText.Links?
     var replyID: UUID?
     var helperMedia: HelperReplyMedia?
     var published: HerdrReplyResults?
@@ -92,7 +94,8 @@ struct ProseBlock: View {
     }
     var body: some View {
         let prose = blocks
-        let media = replyID == nil ? [] : ReplyMediaLink.links(in: prose)
+        let links = parsedLinks ?? TranscriptText.Links(text, prose: prose)
+        let media = replyID == nil ? [] : links.media
         let mediaID = media.isEmpty ? nil : (helperMedia?.replyID ?? replyID)
         VStack(alignment: .leading, spacing: 9) {
             MarkdownBlockContent(blocks: prose)
@@ -130,9 +133,9 @@ struct ProseBlock: View {
                 }
                 .accessibilityElement(children: .combine)
             }
-            let urls = ChatCardParser.bareURLs(in: text)
+            let urls = links.bare
             if !urls.isEmpty { LinkPillRow(urls: urls) }
-            ForEach(ChatCardParser.links(in: text), id: \.self) { link in
+            ForEach(links.all, id: \.self) { link in
                 if let url = URL(string: link), ["https", "http"].contains(url.scheme?.lowercased() ?? "") {
                     switch ChatMediaKind(filename: url.lastPathComponent) {
                     case .image: InlineImage(alt: url.lastPathComponent, url: link)
@@ -195,9 +198,8 @@ extension ProseBlock {
 struct UserMessageText: View {
     @Environment(\.transcriptRow) private var row
     @Environment(\.transcriptSelection) private var selection
-    let source: String
+    let projection: TranscriptText
     var body: some View {
-        let projection = TranscriptText(user: source)
         let _ = selection?.rendered(row, text: projection.string)
         let blocks = projection.parts[0]
         VStack(alignment: .leading, spacing: 9) {
@@ -337,36 +339,22 @@ private struct MarkdownTableCellLayout: Layout {
 }
 
 struct CodeBlock: View {
-    @State private var confirmation = 0
     let code: String
     let run: TranscriptText.Run
-    var copy: (String) -> Bool = { value in
-        NSPasteboard.general.clearContents()
-        return NSPasteboard.general.setString(value, forType: .string)
-    }
+
     var body: some View {
-        ScrollView(.horizontal) { TranscriptRunView(run: run, style: .code).font(.system(.callout, design: .monospaced)).padding(12).frame(maxWidth: .infinity, alignment: .leading) }
-            .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-            .overlay(alignment: .topTrailing) {
-                Button {
-                    if copy(code) {
-                        confirmation += 1
-                        if let target = NSApp.keyWindow {
-                            NSAccessibility.post(element: target, notification: .announcementRequested,
-                                                 userInfo: [.announcement: "Copied code", .priority: NSAccessibilityPriorityLevel.medium.rawValue])
-                        }
-                    }
-                } label: {
-                    Label(confirmation == 0 ? "Copy" : "Copied", systemImage: confirmation == 0 ? "doc.on.doc" : "checkmark")
-                        .frame(width: 64)
-                }.buttonStyle(.plain).font(.caption).padding(6).background(AppColor.raised, in: Capsule())
-                    .accessibilityLabel(confirmation == 0 ? "Copy code" : "Copied code")
-                    .task(id: confirmation) {
-                        guard confirmation != 0 else { return }
-                        do { try await Task.sleep(for: .seconds(1.5)); confirmation = 0 } catch { }
-                    }
+        HStack(alignment: .top, spacing: 0) {
+            ScrollView(.horizontal) {
+                TranscriptRunView(run: run, style: .code)
+                    .font(.system(.callout, design: .monospaced)).padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+            CopyButton(text: code, subject: "code", iconOnly: false)
+                .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
+                .fixedSize().frame(width: 76).padding(.top, 6)
+        }
+        .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1).allowsHitTesting(false) }
     }
 }
 
@@ -561,15 +549,13 @@ struct DraftCardView: View {
     let index: Int
     let draft: DraftCard
     let shownContent: String
-    let copy: (String) -> Void
     @State private var edits: DraftCard
     private var current: DraftCard {
         DraftCard.receipt(for: message, index: index, in: target.flatMap(store.actionConversation)?.1) ?? edits
     }
     @State private var isEditing = false
 
-    init(message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard, shownContent: String, copy: @escaping (String) -> Void = copyToPasteboard) {
-        self.copy = copy
+    init(message: ChatMessage, target: ConversationActionTarget?, index: Int, draft: DraftCard, shownContent: String) {
         self.message = message
         self.target = target
         self.index = index
@@ -639,7 +625,7 @@ struct DraftCardView: View {
                     Text(status).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Copy") { copy(current.copyText) }
+                CopyButton(text: current.copyText, subject: "draft", iconOnly: false)
                 Button(sendControl.buttonTitle, action: send)
                     .buttonStyle(NeutralPrimaryButtonStyle())
                     .disabled(!sendControl.canSend)
@@ -689,8 +675,6 @@ struct RemoteOrDataImage: View {
     private var placeholder: some View { RoundedRectangle(cornerRadius: 10).fill(AppColor.raised).frame(width: 220, height: 140).overlay(Image(systemName: "photo").foregroundStyle(.secondary)) }
 
 }
-
-func copyToPasteboard(_ value: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(value, forType: .string) }
 
 /// One option of a question a bot asks in its reply. The one that was picked is filled with the accent and ticked,
 /// and stays at full strength when the card can no longer be answered; the others step back. (The picked one was

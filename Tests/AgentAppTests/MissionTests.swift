@@ -48,6 +48,26 @@ private let missionJSON = """
     }
 }
 
+@MainActor @Test func sleepingMissionWarningRequiresBothSleepAndAnActiveMission() throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let active = try decodedMission(HerdrClient.ServerMission.self, missionJSON)
+    let bot = Bot(id: try #require(UUID(uuidString: active.bot)), name: "Scout", backend: .herdr)
+    store.bots = [bot]
+    let server = store.herdrServer(for: bot)
+    store.applySleepingBots([active.bot], on: server)
+    #expect(!store.sleepingWithActiveMission(bot))
+    store.applyServerMissions([active], server: server)
+    #expect(store.sleepingWithActiveMission(bot))
+    store.applySleepingBots([], on: server)
+    #expect(!store.sleepingWithActiveMission(bot))
+    store.applySleepingBots([active.bot], on: server)
+    for state in ["paused", "stopped"] {
+        let mission = try decodedMission(HerdrClient.ServerMission.self, missionJSON.replacingOccurrences(of: "active", with: state))
+        store.applyServerMissions([mission], server: server)
+        #expect(!store.sleepingWithActiveMission(bot))
+    }
+}
+
 @Test func missionRhythmsAndBudgetsReadAndParsePlainly() {
     #expect(MissionCopy.rhythms.map(MissionCopy.rhythm) == ["Every 30 minutes", "Every hour", "Every 2 hours", "Every 4 hours", "Every 8 hours", "Every 12 hours", "Every day"])
     #expect(MissionCopy.rhythm(172_800) == "Every 2 days" && MissionCopy.rhythm(900) == "Every 15 minutes")

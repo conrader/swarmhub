@@ -22,6 +22,23 @@ import Testing
     #expect(SteerCopy.hint == "Follow-ups go to the current turn. Check the receipt below your message.")
 }
 
+@Test func steeringBubbleTracksDeliveryReceipt() {
+    let row = ChatMessage(role: .user, content: "Change direction")
+    #expect(UserBubbleAppearance(row) == .standard)
+    for receipt in ["sent", "queued", "next"] {
+        row.metadata = [SteerKey.steer: receipt]
+        #expect(UserBubbleAppearance(row) == .pending)
+    }
+    row.metadata = [SteerKey.steer: "delivered"]
+    #expect(UserBubbleAppearance(row) == .standard && SteerCopy.caption(row) == "Delivered")
+    row.metadata = [SteerKey.steer: "failed"]
+    #expect(UserBubbleAppearance(row) == .unconfirmed)
+    row.metadata = [SteerKey.correction: "stopping"]
+    #expect(UserBubbleAppearance(row) == .pending)
+    row.metadata = [SteerKey.correction: "stopped"]
+    #expect(UserBubbleAppearance(row) == .standard)
+}
+
 // MARK: Steer, never stop (uxfix1)
 
 @MainActor @Test func withoutSteerAMessageWaitsAndGoesWhenTheAnswerEnds() async throws {

@@ -422,6 +422,10 @@ extension AppStore {
                 bot.goal?.wait(ChatGoal.interruptedDetail)
                 save()
             case .waiting:
+                if goal.waitingSince == nil {
+                    bot.goal?.waitingSince = now()
+                    save()
+                }
                 if bot.messages.reversed().contains(where: { checkReportedCompletion(in: bot, reply: $0) }) { save() }
             default: break
             }

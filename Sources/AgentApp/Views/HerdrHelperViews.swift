@@ -93,9 +93,10 @@ struct SidebarBotSessions<ParentRow: View>: View {
                     let server = store.herdrServer(for: bot)
                     let selection = HerdrHelperSelection.externalCodejob(botID: bot.id, host: row.id.host, job: row.job, server: server)
                     let target = LiveTerminal(host: row.id.host, job: row.job, botName: bot.name)
-                    let subtitle = row.job.label != nil
+                    let jobDetail = row.job.label != nil
                         ? (row.job.isWorking ? target.detail : row.job.description + " · " + row.id.host)
                         : target.detail
+                    let subtitle = "sb-codejob terminal · " + jobDetail
                     let isSelected = !store.showOnlyAttention && store.openHerdrHelper?.botID == bot.id
                         && store.openHerdrHelper?.helperID == selection.helperID
                     SidebarSessionRow(
@@ -271,7 +272,7 @@ struct HerdrHelperRow: View {
     nonisolated static func fragment(_ helper: HerdrClient.Helper) -> String {
         let state = helper.isLive && helper.status?.state == "blocked" ? "Waiting" : helper.statusLine
         let detail = rowDetail(helper)
-        return detail.isEmpty ? state : "\(state) · \(detail)"
+        return [state, detail, helper.runLine].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
@@ -298,7 +299,7 @@ private struct SidebarNativeThread: View {
         default: (icon, color) = ("stop.circle", .secondary)
         }
         let summary = thread.sidebarSummary.flatMap(HelperAssignment.readable) ?? detail
-        let subtitle = [thread.statusLine, summary].filter { !$0.isEmpty }.joined(separator: " · ")
+        let subtitle = [thread.statusLine, summary, thread.model ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
         return SidebarSessionRow(bot: bot, name: thread.name, detail: subtitle, selected: selected, target: row.target,
                                  folded: row.folded, toggleBranch: row.hasChildren ? { store.setNativeSessionFolded(!row.folded, target: row.id, for: bot) } : nil,
                                  accessibilityName: thread.provider.label + " agent " + thread.name + ", " + thread.statusLine,
@@ -978,7 +979,7 @@ struct ExternalCodejobView: View {
     var body: some View {
         let job = liveRow?.job ?? codejob.job
         let target = LiveTerminal(host: codejob.host, job: job, botName: bot.name)
-        let title = job.title + " · Helper of " + bot.name
+        let title = job.title + " · sb-codejob terminal for " + bot.name
         let statusText: String = {
             if liveRow == nil { return "Finished · " + target.detail }
             return job.isWorking ? "Working · " + target.detail : job.description + " · " + codejob.host

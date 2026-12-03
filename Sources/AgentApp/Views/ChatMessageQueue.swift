@@ -26,6 +26,7 @@ final class ChatTranscriptCache {
 /// Queue markers stay in the saved transcript for delivery and recovery. Present their reason once per conversation.
 struct ChatQueuePresentation {
     var transcript: [ChatMessage] = []
+    private(set) var byID: [UUID: ChatMessage] = [:]
     var waiting: [ChatMessage] = []
     var reason: String?
     private(set) var order: [UUID] = []
@@ -34,6 +35,7 @@ struct ChatQueuePresentation {
         transcript.reserveCapacity(messages.count)
         var previousWasWaiting = false
         for message in messages {
+            if byID[message.id] == nil { byID[message.id] = message }
             if previousWasWaiting, message.role == .system, message.metadata[TurnWaitCopy.key] == "line" {
                 if waiting.count == 1, message.content != TurnWaitCopy.behind {
                     reason = message.content

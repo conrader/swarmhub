@@ -5,12 +5,21 @@ import SwiftUI
 /// it (the card above the message box, the other bot's chat). Copy original copies the raw block, for a bug report.
 struct FoldedBlockLine: View {
     let line: SwarmhubSummary.Line
+    private var feedback = CopyFeedback()
+
+    init(line: SwarmhubSummary.Line) { self.line = line }
+
     var body: some View {
-        Label(line.summary, systemImage: line.symbol).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-            .accessibilityLabel(line.summary)
-            .contextMenu {
-                Button("Copy") { copyToPasteboard(line.summary) }
-                Button("Copy original") { copyToPasteboard("```swarmhub\n" + line.block + "\n```") }
-            }
+        HStack {
+            Label(line.summary, systemImage: line.symbol).lineLimit(1).truncationMode(.tail)
+                .accessibilityLabel(line.summary)
+            if feedback.copied { Label("Copied", systemImage: "checkmark").fixedSize() }
+        }
+        .font(.caption).foregroundStyle(.secondary)
+        .contextMenu {
+            Button("Copy") { feedback.copy(line.summary, announcement: "Copied summary") }
+            Button("Copy original") { feedback.copy("```swarmhub\n" + line.block + "\n```", announcement: "Copied original") }
+        }
+        .onDisappear { feedback.clear() }
     }
 }

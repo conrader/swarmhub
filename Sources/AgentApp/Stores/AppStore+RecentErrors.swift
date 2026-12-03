@@ -2,7 +2,7 @@ import Foundation
 
 struct DismissedError: Codable, Identifiable {
     enum Reason: String, Codable {
-        case terminal, stop, setup, agent, send, capacity, card, attachment, storage, connection, operation
+        case terminal, stop, setup, agent, send, decision, capacity, card, attachment, storage, connection, operation
 
         var explanation: String {
             switch self {
@@ -11,6 +11,7 @@ struct DismissedError: Codable, Identifiable {
             case .setup: "The requested agent or model was unavailable on this server."
             case .agent: "The agent reported a failure while preparing its reply."
             case .send: "The message could not be sent or its reply could not be completed."
+            case .decision: "The session was waiting for a decision."
             case .capacity: "All available reply slots were in use."
             case .card: "The answer card changed before the reply could be sent."
             case .attachment: "The attachment could not be prepared for this message."
@@ -30,6 +31,11 @@ struct DismissedError: Codable, Identifiable {
 extension AppStore {
     static let recentErrorsKey = "chat.dismissedErrors.v1"
     static let recentErrorLimit = 30
+
+    var blockedDecisionBot: Bot? {
+        guard let error = pendingError, error.reason == .decision else { return nil }
+        return bots.first { $0.id == error.botID }
+    }
 
     var recentErrors: [DismissedError] {
         guard let data = defaults.data(forKey: Self.recentErrorsKey),

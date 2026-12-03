@@ -31,7 +31,7 @@ private let listingJSON = """
     #expect(list.helpers[0].runLine == "some-model" && list.helpers[0].difficultyLine == "Easy task" && list.helpers[0].reply?.text == "follow-up ok" && list.helpers[1].runLine.isEmpty)
     #expect(list.helpers.map(\.statusLine) == ["Answered", "Working", "Answered", "Session ended"])
     #expect(list.helpers.map(\.isLive) == [true, true, false, false] && list.helpers.map(\.isWorking) == [false, true, false, false])
-    #expect(HerdrHelperRow.fragment(list.helpers[0]) == "Answered · follow-up ok" && HerdrHelperRow.fragment(list.helpers[1]) == "Working")
+    #expect(HerdrHelperRow.fragment(list.helpers[0]) == "Answered · follow-up ok · some-model" && HerdrHelperRow.fragment(list.helpers[1]) == "Working")
     #expect(HerdrHelpersSection.count(list) == "2 of 3 running")
     #expect(HerdrHelpersSection.count(HerdrClient.Helpers(core: "c", parent: list.parent, helpers: [list.helpers[1]])) == "1 running")
     let waiting = HerdrClient.Helper(address: "a", createdMs: 1, name: "n", state: "live", status: .init(state: "blocked"))
@@ -96,6 +96,13 @@ private let listingJSON = """
         """)
     #expect(archived.activeTurn == nil && archived.state == "answered")
     #expect(live.activeTurn == "second-turn" && live.state == "working")
+}
+
+@Test func sidebarHelperShowsModelAlongsideToolActivity() {
+    let helper = HerdrClient.Helper(address: "r", createdMs: 1, name: "checks", model: "gpt-6.2-sol",
+                                    modelLabel: "gpt-6.2-sol", sidebarSummary: "Shell command",
+                                    state: "live", status: .init(state: "working"))
+    #expect(HerdrHelperRow.fragment(helper) == "Working · Shell command · gpt-6.2-sol")
 }
 
 @Test func sidebarDistinguishesCurrentWorkFromAnEarlierReply() {

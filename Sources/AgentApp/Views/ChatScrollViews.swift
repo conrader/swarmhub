@@ -13,12 +13,15 @@ import SwiftUI
     private var walkthroughStart: UUID?
     private var restoringArchive: String?
     private var order: [UUID] = []
+    // Mount a few actual rows around the opening anchor first. Short messages can
+    // fill out the page after measurement. Tall Markdown rows need few neighbours.
+    private var fittingOpeningPage = false
     private var settled = false
     private var waitingForRow: UUID?
     private var visible = ChatVisibleRows()
     private weak var model: ChatScrollModel?
 
-    func show(_ id: UUID, order: [UUID], model: ChatScrollModel) {
+    func show(_ id: UUID, order: [UUID], model: ChatScrollModel, fitOpeningPage: Bool = false) {
         if conversation != id {
             self.order = order
             walkthroughStart = nil
@@ -27,7 +30,8 @@ import SwiftUI
             restoringArchive = model.archivePositions[id]
             let saved = model.positions[id].flatMap { order.firstIndex(of: $0) }
             destination = saved.map { .row(order[$0], .top) } ?? .latest
-            range = page(around: saved ?? order.count)
+            fittingOpeningPage = fitOpeningPage && restoringArchive == nil
+            range = page(around: saved ?? order.count, size: fittingOpeningPage ? 4 : Self.pageSize)
         } else if self.order != order {
             let oldCount = range.count
             let first = range.first.map { self.order[$0] }
@@ -38,10 +42,10 @@ import SwiftUI
         }
     }
 
-    private func page(around index: Int) -> Range<Int> {
+    private func page(around index: Int, size: Int = ChatViewport.pageSize) -> Range<Int> {
         let first = walkthroughStart.flatMap { order.firstIndex(of: $0) } ?? 0
-        let start = max(first, min(index - Self.pageSize / 2, order.count - Self.pageSize))
-        return start..<min(order.count, start + Self.pageSize)
+        let start = max(first, min(index - size / 2, order.count - size))
+        return start..<min(order.count, start + size)
     }
 
     var hasEarlier: Bool { range.lowerBound > 0 }
@@ -127,6 +131,7 @@ import SwiftUI
     private func move(to target: Destination, range: Range<Int>, archive: GrokHistoryPage? = nil) {
         objectWillChange.send()
         restoringArchive = nil
+        fittingOpeningPage = false
         settled = false
         waitingForRow = nil
         if self.range != range || archivePage?.key != archive?.key { visible = ChatVisibleRows() }
@@ -163,6 +168,7 @@ import SwiftUI
     func measured(_ frames: ChatVisibleRows, follow: Bool = true) {
         let previous = visible
         visible = frames
+        if fitOpeningPage(to: frames) { return }
         if let waitingForRow, frames.height > 0, frames.rows[waitingForRow] != nil {
             self.waitingForRow = nil
             objectWillChange.send()
@@ -172,6 +178,30 @@ import SwiftUI
                   frames.tailMovedOutOfView(since: previous) {
             latest()
         } else if settled { report() }
+    }
+
+    private func fitOpeningPage(to frames: ChatVisibleRows) -> Bool {
+        guard fittingOpeningPage, frames.height > 0, let first = range.first, let last = range.last,
+              let top = frames.rows[order[first]], let bottom = frames.rows[order[last]] else { return false }
+        let anchor: Int
+        let minY: CGFloat
+        if case .row(let id, _) = destination, let index = order.firstIndex(of: id), let row = frames.rows[id] {
+            anchor = index
+            minY = hasLater ? row.minY : top.minY
+        } else {
+            anchor = order.count
+            minY = top.minY
+        }
+        let available = bottom.maxY - minY
+        guard available < frames.height * 1.25, range.count < min(order.count, Self.pageSize) else {
+            fittingOpeningPage = false
+            return false
+        }
+        objectWillChange.send()
+        range = page(around: anchor, size: min(Self.pageSize, range.count * 2))
+        settled = false
+        revision += 1
+        return true
     }
 
     private func report() {
