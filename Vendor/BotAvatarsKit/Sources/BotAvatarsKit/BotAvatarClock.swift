@@ -11,7 +11,8 @@ import AppKit // TORVLI: (a) NSScreen.displayLink
 /// redraws in one pass. The link stops while nobody is subscribed.
 @Observable
 public final class BotAvatarClock {
-    public static let shared = BotAvatarClock()
+    // TORVLI: (e) nonisolated(unsafe), so the kit also compiles inside a Swift 6 target (SwarmHub for iPhone).
+    nonisolated(unsafe) public static let shared = BotAvatarClock()
 
     /// Bumped once per display frame; a view that reads it redraws each frame.
     public private(set) var frame = 0
@@ -103,7 +104,8 @@ private final class LinkProxy: NSObject {
 /// from its own drag while `interactive`; `.botAvatarPointer()` on a larger
 /// view sets it from a drag anywhere over that view.
 public final class BotAvatarPointer {
-    public static let shared = BotAvatarPointer()
+    // TORVLI: (e) as for BotAvatarClock.shared.
+    nonisolated(unsafe) public static let shared = BotAvatarPointer()
     public var location: CGPoint? = nil
     private init() {}
 }
