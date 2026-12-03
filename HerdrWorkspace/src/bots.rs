@@ -110,6 +110,9 @@ pub(crate) struct Settings {
     pub stuck_waiting_goal_seconds: u64,
     /// The fallback IANA time zone when the workspace person has no saved zone.
     pub timezone: String,
+    /// The model a bot or helper of each program starts on when it has none of its own. Key: the program kind
+    /// ("codex", "claude", "gemini", "opencode", "antigravity").
+    pub default_models: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -133,6 +136,7 @@ impl Default for Settings {
             auto_rotate_idle_seconds: 7200,
             stuck_waiting_goal_seconds: 7200,
             timezone: configured_server_timezone().unwrap_or_else(|| "UTC".to_owned()),
+            default_models: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -201,6 +205,16 @@ impl Settings {
         }
         if self.timezone.parse::<chrono_tz::Tz>().is_err() {
             return Some("timezone must be an IANA time zone such as Europe/Warsaw.".into());
+        }
+        for (kind, model) in &self.default_models {
+            if crate::runtimes::ModelAgent::from_tag(kind).is_none() {
+                return Some(format!("default_models has no program {kind:?}."));
+            }
+            if model.is_empty() || model.chars().count() > 64 || model.chars().any(char::is_whitespace) {
+                return Some(format!(
+                    "default_models {kind} must be a model of at most 64 characters without spaces."
+                ));
+            }
         }
         None
     }
@@ -805,6 +819,23 @@ pub(crate) mod testing {
         )
     }
 
+    /// A codex template and a catalogue whose models are `gpt-6.1-sol` then `gpt-6.2-sol`.
+    pub(crate) fn codex_catalog(history: &History) -> (crate::core::Template, crate::runtimes::Catalog) {
+        std::fs::write(
+            history.file().with_file_name("runtime-catalog.json"),
+            r#"{"swarmhub-codex":{"harness":"Codex","models":[
+                {"id":"gpt-6.1-sol","label":"6.1","provider":"OpenAI"},
+                {"id":"gpt-6.2-sol","label":"6.2","provider":"OpenAI"}]}}"#,
+        )
+        .unwrap();
+        let template = serde_json::from_value(serde_json::json!({
+            "name":"swarmhub-codex","description":"","error":null,
+            "command":"/usr/bin/swarmhub-herdr run-codex"
+        }))
+        .unwrap();
+        (template, crate::runtimes::Catalog::load(history.file()))
+    }
+
     pub(crate) fn bot(history: &History, name: &str) -> Bot {
         one(&history.db().unwrap(), &id_of(name)).unwrap().unwrap()
     }
@@ -1006,6 +1037,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(of_launch(&db, "helperkey").unwrap(), Who::Helper);
+    }
+
+    #[test]
+    fn settings_reject_a_model_with_spaces() {
+        let with = |kind: &str, model: &str| Settings {
+            default_models: [(kind.to_owned(), model.to_owned())].into(),
+            ..Settings::default()
+        };
+        assert!(with("codex", "gpt-6.2-sol").problem().is_none());
+        assert!(with("codex", "gpt 6").problem().unwrap().contains("default_models"));
+        assert!(with("codex", &"x".repeat(65)).problem().unwrap().contains("default_models"));
+        assert!(with("codex", "").problem().is_some() && with("nope", "x").problem().is_some());
     }
 
     #[test]

@@ -37,7 +37,19 @@ impl ModelAgent {
         }
     }
 
-    fn tag(self) -> &'static str {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::OpenCode,
+        Self::Gemini,
+        Self::Antigravity,
+    ];
+
+    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|agent| agent.tag() == tag)
+    }
+
+    pub(crate) fn tag(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
@@ -369,6 +381,14 @@ impl Catalog {
             // A custom template explicitly declares that its entrypoint consumes the chosen ID.
             Some(ModelTransport::Environment) => Some(ModelTarget::Environment),
             None => model_agent(&template.command).map(ModelTarget::Builtin),
+        }
+    }
+
+    /// The program kind of a template as the fleet default models name it ("codex", "claude", ...).
+    pub(crate) fn kind(&self, template: &Template) -> Option<&'static str> {
+        match self.model_target(template)? {
+            ModelTarget::Builtin(agent) => Some(agent.tag()),
+            ModelTarget::Environment => None,
         }
     }
 

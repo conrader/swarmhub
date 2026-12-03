@@ -50,7 +50,12 @@ pub(crate) struct Candidate {
 }
 
 impl Candidate {
-    pub(crate) fn resolve(bot: &Bot, templates: &[Template], catalog: &Catalog) -> Option<Self> {
+    pub(crate) fn resolve(
+        bot: &Bot,
+        templates: &[Template],
+        catalog: &Catalog,
+        defaults: &std::collections::BTreeMap<String, String>,
+    ) -> Option<Self> {
         let template = bots::desk::bot_template(bot, templates, catalog)?;
         if !matches!(
             catalog.model_target(template),
@@ -58,7 +63,7 @@ impl Candidate {
         ) {
             return None;
         }
-        let model = bots::desk::bot_model(bot, template, catalog);
+        let model = bots::desk::bot_model(bot, template, catalog, defaults);
         if model
             .as_deref()
             .is_some_and(|m| !ModelAgent::Claude.accepts(m))
@@ -109,8 +114,13 @@ impl Advice {
             let candidate = async {
                 let templates = w.core.templates().await.ok()?;
                 let bot = bots::one(&*w.history.db().ok()?, id).ok()??;
-                let candidate =
-                    Candidate::resolve(&bot, &templates, &Catalog::load(w.history.file()))?;
+                let defaults = bots::Settings::load(&*w.history.db().ok()?).ok()?.default_models;
+                let candidate = Candidate::resolve(
+                    &bot,
+                    &templates,
+                    &Catalog::load(w.history.file()),
+                    &defaults,
+                )?;
                 Some((candidate, bot.instructions))
             }
             .await;

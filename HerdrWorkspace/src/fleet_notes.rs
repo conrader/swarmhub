@@ -1,5 +1,6 @@
 //! Fleet notes: short facts every bot sees on its next turn, once per change.
 
+use crate::runtimes::ModelAgent;
 use rusqlite::{Connection, OptionalExtension, params};
 
 const RENDER_LIMIT: usize = 2048;
@@ -12,10 +13,45 @@ pub(crate) struct Note {
     pub(crate) updated_ms: i64,
 }
 
+/// Keys of the notes the workspace writes itself. Nobody can set or clear them, and they do not count toward
+/// the cap on stored notes.
+const SYNTHETIC: [&str; 1] = ["models"];
+
+/// The notes the workspace derives from its own state, to be merged with the stored ones.
+fn synthetic(db: &Connection) -> rusqlite::Result<Vec<Note>> {
+    let mut notes = Vec::new();
+    let defaults = crate::bots::Settings::load(db)?.default_models;
+    if !defaults.is_empty() {
+        let body = defaults
+            .iter()
+            .map(|(kind, model)| {
+                let name = ModelAgent::from_tag(kind).map_or_else(|| kind.clone(), |agent| agent.name().to_owned());
+                format!("{name} {model}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let changed: Option<i64> = db
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='default_models_ms'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        notes.push(Note {
+            key: "models".into(),
+            text: format!("Default models: {body}"),
+            author: "workspace".into(),
+            updated_ms: changed.unwrap_or(0),
+        });
+    }
+    Ok(notes)
+}
+
+/// The stored notes and the synthetic ones, by key.
 pub(crate) fn list(db: &Connection) -> rusqlite::Result<Vec<Note>> {
     let mut statement =
         db.prepare("SELECT key,text,author,updated_ms FROM fleet_notes ORDER BY key")?;
-    statement
+    let mut notes = statement
         .query_map([], |row| {
             Ok(Note {
                 key: row.get(0)?,
@@ -24,7 +60,10 @@ pub(crate) fn list(db: &Connection) -> rusqlite::Result<Vec<Note>> {
                 updated_ms: row.get(3)?,
             })
         })?
-        .collect()
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    notes.extend(synthetic(db)?);
+    notes.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(notes)
 }
 
 /// Why a note was not saved: the sentence the person or the bot reads.
@@ -35,6 +74,7 @@ const BAD_KEY: &str = "A fleet note key is 1 to 32 lowercase letters, digits or 
 const BAD_TEXT: &str = "A fleet note is one line of at most 300 characters.";
 const FULL: &str = "There are already 20 fleet notes; clear one first.";
 const STORAGE: &str = "The workspace could not save the fleet note. Check the workspace server.";
+const RESERVED: &str = "That fleet note key belongs to the workspace and cannot be set.";
 const LIMIT: i64 = 20;
 
 fn refuse<T>(_: T) -> Refusal {
@@ -63,6 +103,9 @@ pub(crate) fn set(
         || text.contains("[/SwarmHub")
     {
         return Err(Refusal(BAD_TEXT.into()));
+    }
+    if SYNTHETIC.contains(&key) {
+        return Err(Refusal(RESERVED.into()));
     }
     let current: Option<String> = db
         .query_row("SELECT text FROM fleet_notes WHERE key=?1", [key], |row| row.get(0))
@@ -215,6 +258,34 @@ mod tests {
         }
         set(&db, "good-key", &"x".repeat(300), "t", 5).unwrap();
         assert_eq!(list(&db).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn default_models_show_as_a_fleet_note_when_changed() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        assert_eq!(changed_for(&db, "L1", 0).unwrap(), None);
+        let mut settings = crate::bots::Settings::load(&db).unwrap();
+        settings.default_models.insert("codex".into(), "gpt-6.2-sol".into());
+        settings.default_models.insert("claude".into(), "opus".into());
+        settings.save(&db).unwrap();
+        db.execute(
+            "INSERT INTO bot_state(key,value) VALUES('default_models_ms','500')",
+            [],
+        )
+        .unwrap();
+        let line = changed_for(&db, "L1", 0).unwrap().unwrap();
+        assert!(line.contains("models: Default models: Claude Code opus, Codex gpt-6.2-sol"), "{line}");
+        assert_eq!(changed_for(&db, "L1", 0).unwrap(), None);
+        // A later change shows again; the synthetic note is not writable and takes no room.
+        settings.default_models.insert("codex".into(), "gpt-6.3".into());
+        settings.save(&db).unwrap();
+        db.execute("UPDATE bot_state SET value='600' WHERE key='default_models_ms'", []).unwrap();
+        assert!(changed_for(&db, "L1", 0).unwrap().unwrap().contains("Codex gpt-6.3"));
+        assert_eq!(refused(&db, "models", "mine"), RESERVED);
+        for index in 0..20 {
+            set(&db, &format!("k{index}"), "a", "t", 5).unwrap();
+        }
     }
 
     #[test]

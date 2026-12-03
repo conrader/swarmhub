@@ -797,6 +797,13 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
             return Ok(Err(problem));
         }
         set.save(ctx.db)?;
+        if set.default_models != ctx.set.default_models {
+            ctx.db.execute(
+                "INSERT INTO bot_state(key,value) VALUES('default_models_ms',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [ctx.now],
+            )?;
+        }
         let zone = crate::person_profile::zone(ctx.db, set.zone())?;
         crate::person_profile::rezone(ctx.db, ctx.now, ctx.zone, zone)?;
         Ok(Ok(set))

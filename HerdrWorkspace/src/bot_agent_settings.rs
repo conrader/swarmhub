@@ -240,10 +240,11 @@ async fn choices(
         && let Ok(templates) = w.core.templates().await
     {
         let catalog = Catalog::load(w.history.file());
+        let defaults = bots::Settings::load(&*w.history.db()?).map_err(StoreError::from)?.default_models;
         options.extend(
             eligible
                 .iter()
-                .filter_map(|b| Candidate::resolve(b, &templates, &catalog)),
+                .filter_map(|b| Candidate::resolve(b, &templates, &catalog, &defaults)),
         );
     }
     settings.reviewer_bots = Some(options);
@@ -345,7 +346,7 @@ async fn save(
                 params![bot, edit.command_reviewer.name()]),
             Edit::BotReviewer(edit) => {
                 if bots::one(&tx, &edit.reviewer_bot_id).map_err(StoreError::from)?
-                    .and_then(|b| Candidate::resolve(&b, &templates, &Catalog::load(w.history.file()))).is_none() {
+                    .and_then(|b| Candidate::resolve(&b, &templates, &Catalog::load(w.history.file()), &bots::Settings::load(&tx).ok()?.default_models)).is_none() {
                     return Err(Failure::Input("This bot is unavailable as a Claude reviewer on this workspace.").into());
                 }
                 tx.execute("INSERT INTO bot_agent_settings(bot,reviewer_bot_id,auto_mode) VALUES(?1,?2,1)

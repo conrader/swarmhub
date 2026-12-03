@@ -564,10 +564,12 @@ fn resolve_on_demand_tier(
             model: choice.model.clone(),
         });
     }
+    let defaults = crate::bots::Settings::load(db).ok()?.default_models;
     let pick_for_template = |template: &core::Template, wanted_model: Option<&str>| -> Option<Tier> {
         let model = wanted_model
             .filter(|m| !m.is_empty() && *m != "@provider-default")
             .map(str::to_owned)
+            .or_else(|| crate::bots::desk::fleet_default(template, catalog, &defaults))
             .or_else(|| {
                 catalog
                     .models(template)
@@ -583,7 +585,7 @@ fn resolve_on_demand_tier(
     if let Ok(crate::bots::Who::Bot(bot)) = crate::bots::of_launch(db, key)
         && let Some(template) = crate::bots::desk::bot_template(&bot, templates, catalog)
     {
-        let model = crate::bots::desk::bot_model(&bot, template, catalog);
+        let model = crate::bots::desk::bot_model(&bot, template, catalog, &defaults);
         if let Some(tier) = pick_for_template(template, model.as_deref()) {
             return Some(tier);
         }
@@ -952,6 +954,22 @@ pub(crate) async fn listing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_fallback_uses_the_fleet_default() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (template, catalog) = crate::bots::testing::codex_catalog(&history);
+        let db = history.db().unwrap();
+        let templates = [template];
+        let tier = |db: &rusqlite::Connection| {
+            resolve_on_demand_tier(db, "no-such-launch", None, &templates, &catalog).unwrap()
+        };
+        assert_eq!(tier(&db).model, "gpt-6.1-sol");
+        let mut set = crate::bots::Settings::load(&db).unwrap();
+        set.default_models.insert("codex".into(), "gpt-6.2-sol".into());
+        set.save(&db).unwrap();
+        assert_eq!(tier(&db).model, "gpt-6.2-sol");
+    }
 
     #[test]
     fn names_folders_and_requests_are_checked() {

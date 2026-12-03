@@ -13,6 +13,7 @@
 
 use super::{
     Ask, Bot, Who,
+    Settings,
     cli::NOT_A_BOT,
     completions::{self, Blocker},
     goals, notes, plans, rules,
@@ -906,12 +907,32 @@ pub(crate) fn configured_template<'a>(
     }
 }
 
-pub(crate) fn bot_model(bot: &Bot, template: &crate::core::Template, catalog: &crate::runtimes::Catalog) -> Option<String> {
-    // A bot with no model of its own starts on the first one the server lists, as in the app.
+/// The fleet's default model for this template's program, when there is one the program accepts.
+pub(crate) fn fleet_default(
+    template: &crate::core::Template,
+    catalog: &crate::runtimes::Catalog,
+    defaults: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let (target, _) = catalog.models(template)?;
+    defaults
+        .get(catalog.kind(template)?)
+        .filter(|model| target.accepts(model))
+        .cloned()
+}
+
+pub(crate) fn bot_model(
+    bot: &Bot,
+    template: &crate::core::Template,
+    catalog: &crate::runtimes::Catalog,
+    defaults: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    // A bot with no model of its own starts on the fleet's default for its program, then on the first model
+    // the server lists, as in the app.
     match catalog.models(template) {
         Some(_) if bot.model == "@provider-default" => None,
         Some(_) if !bot.model.is_empty() => Some(bot.model.clone()),
-        Some((_, offered)) => offered.first().map(|model| model.id.clone()),
+        Some((_, offered)) => fleet_default(template, catalog, defaults)
+            .or_else(|| offered.first().map(|model| model.id.clone())),
         None => None,
     }
 }
@@ -922,7 +943,11 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     let template = bot_template(bot, &templates, &catalog)
         .ok_or_else(|| format!("Herdr has no template {:?} to start its agent from.", bot.template))?;
-    let model_id = bot_model(bot, template, &catalog);
+    let defaults = {
+        let db = w.history.db().map_err(|_| STORAGE)?;
+        Settings::load(&db).map_err(|_| STORAGE)?.default_models
+    };
+    let model_id = bot_model(bot, template, &catalog, &defaults);
     let (profile, name, projects) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
         let profiles: Vec<(i64, String)> = db
@@ -1515,6 +1540,28 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
 mod tests {
     use super::*;
     use crate::bots::{Settings, plans::When, testing};
+
+    #[test]
+    fn bot_without_a_model_uses_the_fleet_default() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let (template, catalog) = testing::codex_catalog(&history);
+        let bot = testing::bot(&history, "Main");
+        let none = Default::default();
+        let defaults = [("codex".to_owned(), "gpt-6.2-sol".to_owned())].into();
+        assert_eq!(bot_model(&bot, &template, &catalog, &none).as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(bot_model(&bot, &template, &catalog, &defaults).as_deref(), Some("gpt-6.2-sol"));
+        let provider = Bot { model: "@provider-default".into(), ..bot };
+        assert_eq!(bot_model(&provider, &template, &catalog, &defaults), None);
+    }
+
+    #[test]
+    fn a_bots_own_model_beats_the_fleet_default() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let (template, catalog) = testing::codex_catalog(&history);
+        let bot = Bot { model: "gpt-6.1-sol".into(), ..testing::bot(&history, "Main") };
+        let defaults = [("codex".to_owned(), "gpt-6.2-sol".to_owned())].into();
+        assert_eq!(bot_model(&bot, &template, &catalog, &defaults).as_deref(), Some("gpt-6.1-sol"));
+    }
 
     #[test]
     fn delayed_direct_replies_reach_chat_once_without_replaying_the_task() {
