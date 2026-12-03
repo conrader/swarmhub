@@ -824,7 +824,14 @@ struct WorkspaceQuery {
 
 async fn workspace_state(State(w): State<Workspace>, Query(query): Query<WorkspaceQuery>) -> Result<Json<serde_json::Value>, ApiError> {
     let hello = w.core.identify().await?;
-    let (agents, templates) = tokio::try_join!(w.core.agents(), w.core.templates())?;
+    let (mut agents, templates) = tokio::try_join!(w.core.agents(), w.core.templates())?;
+    for agent in &mut agents {
+        if antigravity_agent::artifact_footer(agent)
+            && let Some(updated) = antigravity_agent::recover_footer_if_free(&w, agent).await
+        {
+            *agent = updated;
+        }
+    }
     let catalog = runtimes::Catalog::load(w.history.file());
     let templates = runtimes::beta_last(
         templates
@@ -1067,16 +1074,22 @@ async fn launch_agent(
     };
     // The agent of a registered bot reads the workspace's notes for bots with its first task (`bots`).
     let bot_note = bots::launch_note_for(&w, &body.name, &connected_ais)?;
+    let folder = core::bot_workspace(body.workspace_id.as_deref(), &body.name)
+        .map_err(|_| Failure::Input("Could not prepare this bot’s private workspace folder."))?;
+    let carry = match (&bot_note, &folder) {
+        (Some((id, _)), Some(folder)) if body.workspace_id.as_ref().is_none_or(|owner| owner.eq_ignore_ascii_case(id)) =>
+            bots::rotation::stage_handoff(&*w.history.db()?, id, folder)?,
+        _ => None,
+    };
     let hints: Vec<&str> = body
         .collect_results
         .then_some(warm::RESULTS_HINT)
         .into_iter()
         .chain(project_hint.as_deref())
+        .chain(carry.as_ref().map(|(_, hint)| hint.as_str()))
         .chain(bot_note.as_ref().map(|(_, note)| note.as_str()))
         .chain(w.vault.as_ref().map(|_| vault::NOTE))
         .collect();
-    let folder = core::bot_workspace(body.workspace_id.as_deref(), &body.name)
-        .map_err(|_| Failure::Input("Could not prepare this bot’s private workspace folder."))?;
     if let Some(folder) = &folder
         && serde_json::from_str::<serde_json::Value>(&runtime)
             .ok()
@@ -1224,7 +1237,7 @@ async fn launch_agent(
     } else {
         None
     };
-    if let Some((directory, _)) = staged {
+    for (directory, _) in staged.into_iter().chain(carry) {
         // The agent will read these paths after launch, including when a reply is disconnected.
         let _ = directory.keep();
     }
@@ -1407,28 +1420,33 @@ async fn send_with_files(
     send_message(w, id, created, body, files).await
 }
 
-/// Serialize the availability check and reservation with sends to this terminal.
-async fn task_turn(w: &Workspace, address: &str, created: u64) -> tokio::sync::OwnedMutexGuard<()> {
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, Mutex, Weak},
-    };
-    type Key = (PathBuf, String, u64);
-    type Gate = tokio::sync::Mutex<()>;
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TerminalAccess {
+    Task,
+    Interactive,
+}
+
+/// One gate per terminal incarnation. The task gate serializes sends and helper admission.
+/// Interactive attachments share a separate gate so normal sends still respect Core's input queue.
+fn terminal_gate(w: &Workspace, address: &str, created: u64, access: TerminalAccess)
+    -> std::sync::Arc<tokio::sync::RwLock<()>>
+{
+    use std::{collections::BTreeMap, sync::{Arc, Mutex, Weak}};
+    type Key = (PathBuf, String, u64, TerminalAccess);
+    type Gate = tokio::sync::RwLock<()>;
     static TURNS: Mutex<BTreeMap<Key, Weak<Gate>>> = Mutex::new(BTreeMap::new());
-    let gate = {
-        let mut turns = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        turns.retain(|_, gate| gate.strong_count() != 0);
-        let slot = turns
-            .entry((w.history.file().to_owned(), address.to_owned(), created))
-            .or_default();
-        slot.upgrade().unwrap_or_else(|| {
-            let gate = Arc::new(Gate::new(()));
-            *slot = Arc::downgrade(&gate);
-            gate
-        })
-    };
-    gate.lock_owned().await
+    let mut gates = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() != 0);
+    let slot = gates.entry((w.history.file().to_owned(), address.to_owned(), created, access)).or_default();
+    slot.upgrade().unwrap_or_else(|| {
+        let gate = Arc::new(Gate::new(()));
+        *slot = Arc::downgrade(&gate);
+        gate
+    })
+}
+
+async fn task_turn(w: &Workspace, address: &str, created: u64) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    terminal_gate(w, address, created, TerminalAccess::Task).write_owned().await
 }
 
 async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, text: &str, files: &[groups::Upload]) -> Result<String, ApiError> {
@@ -2092,21 +2110,29 @@ async fn end_if_idle(
         None => unused,
         _ => false,
     };
-    let parents = helpers::parents(&w.history, &hello.core.id, &agents)?;
+    if !idle || (request.unused_only && !unused) {
+        return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
+    }
+    check_rollover(&w, &hello.core.id, &agents, agent, key)?;
+    Ok(Json(w.core.end(agent).await?))
+}
+
+fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &core::Terminal, key: &str) -> Result<(), ApiError> {
+    let parents = helpers::parents(&w.history, core, agents)?;
     let helper_busy = agents.iter().filter(|a| a.state == "live").any(|a| {
         a.launch_key().and_then(|key| parents.get(key)).and_then(Option::as_ref)
-            .is_some_and(|p| p.address == id && p.created_ms == created)
+            .is_some_and(|p| p.address == agent.address && p.created_ms == agent.created_ms)
             && !a.status.as_ref().is_some_and(|s| matches!(s.state.as_str(), "idle" | "done"))
     });
-    if !idle || helper_busy || (request.unused_only && !unused) || w.approvals.waits_on(key)? {
+    if helper_busy || w.approvals.waits_on(key)? {
         return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
     }
     let pending: bool = w.history.db()?.query_row(
         "SELECT EXISTS(SELECT 1 FROM journal WHERE core_id=? AND address=? AND created_ms=? AND kind='task' AND state='pending')",
-        rusqlite::params![request.expected_core, id, created], |row| row.get(0)
+        rusqlite::params![core, agent.address, agent.created_ms], |row| row.get(0)
     ).map_err(StoreError::from)?;
     if pending { return Err(ApiError::Conflict("The existing session has a pending delivery.")); }
-    Ok(Json(w.core.end(agent).await?))
+    Ok(())
 }
 
 async fn end(

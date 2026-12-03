@@ -84,7 +84,7 @@ impl View {
         }
         if let Some(activity) = drafts.helper_activity(&self.launch_key, self.task_at_ms)? {
             if activity.running && self.status_word() != Some("working") {
-                self.status = Some(core::Status { state: "working".into(), kind: None });
+                self.status = Some(core::Status { state: "working".into(), ..Default::default() });
             }
             if self.working() { self.sidebar_summary = Some(activity.label); }
         }
@@ -382,12 +382,7 @@ pub(super) fn views(
             sidebar_summary: None,
             started_ms: row.get(6)?,
             state,
-            status: terminal
-                .and_then(|terminal| terminal.status.as_ref())
-                .map(|status| core::Status {
-                    state: status.state.clone(),
-                    kind: status.kind.clone(),
-                }),
+            status: terminal.and_then(|terminal| terminal.status.clone()),
             reason: terminal.and_then(|terminal| terminal.reason.clone()),
             answered,
             reply: reply.map(|(reply, _)| reply),

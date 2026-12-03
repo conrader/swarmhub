@@ -451,6 +451,9 @@ async fn send_prompt(
         }
         return Ok(delivery);
     }
+    if crate::antigravity_agent::artifact_footer(agent) {
+        crate::antigravity_agent::recover_footer(w, agent).await;
+    }
     let typed = crate::person_profile::prompt(&w.history, agent.display_name(), prompt.clone())?;
     let settling_until = warm_launch.map(|_| Instant::now() + Duration::from_secs(10));
     loop {
