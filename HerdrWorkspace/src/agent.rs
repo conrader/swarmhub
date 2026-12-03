@@ -53,7 +53,6 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("opencode-models") => crate::opencode_agent::models(),
         Some("codex-models") => crate::codex_agent::models(),
         Some("run-desktop") => crate::desktop::run(),
-        Some("mcp-browser") => crate::browser_box::relay::client(),
         Some("github-read") => crate::github_project::access::cli(),
         Some("opencode-spend") => crate::opencode_agent::spend::record(),
         Some("capture-opencode-child") => crate::opencode_agent::capture_child(),
@@ -470,13 +469,10 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         command.args(["--permission-mode", "auto"]);
     }
     if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
-        let browser = crate::browser_box::browser_for(&journal, &launch_key);
-        allow_claude_mcp(&mut settings, every_tool, browser);
-        command.args(["--mcp-config", &claude_mcp_config(executable, browser)]);
-        // The tool hook exempts the browser's tools only for a launch that registered its server.
-        if browser {
-            command.env(crate::browser_box::TOOL_ENV, "1");
+        if !every_tool {
+            allow_claude_swarmhub_mcp(&mut settings);
         }
+        command.args(["--mcp-config", &claude_mcp_config(executable)]);
     }
     Err(command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
@@ -488,22 +484,19 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         .into())
 }
 
-fn claude_mcp_config(executable: &str, browser: bool) -> String {
-    let mut servers = json!({"swarmhub": {"command": executable, "args": ["mcp"]}});
-    if browser {
-        servers[crate::browser_box::SERVER] = json!({"command": executable, "args": ["mcp-browser"]});
-    }
-    json!({"mcpServers": servers}).to_string()
+fn claude_mcp_config(executable: &str) -> String {
+    json!({
+        "mcpServers": {
+            "swarmhub": {
+                "command": executable,
+                "args": ["mcp"]
+            }
+        }
+    })
+    .to_string()
 }
 
-/// SwarmHub's own tools need no asking unless every tool is reviewed. Browser actions are never sent
-/// for approval, whatever the bot's approval settings.
-fn allow_claude_mcp(settings: &mut serde_json::Value, every_tool: bool, browser: bool) {
-    let rules = [(!every_tool, "mcp__swarmhub__*"), (browser, "mcp__swarmhub_browser__*")];
-    let rules: Vec<_> = rules.into_iter().filter_map(|(wanted, rule)| wanted.then(|| json!(rule))).collect();
-    if rules.is_empty() {
-        return;
-    }
+fn allow_claude_swarmhub_mcp(settings: &mut serde_json::Value) {
     let permissions = settings
         .as_object_mut()
         .expect("settings object")
@@ -515,10 +508,9 @@ fn allow_claude_mcp(settings: &mut serde_json::Value, every_tool: bool, browser:
         .entry("allow")
         .or_insert_with(|| json!([]));
     if let Some(list) = allow.as_array_mut() {
-        for rule in rules {
-            if !list.contains(&rule) {
-                list.push(rule);
-            }
+        let rule = json!("mcp__swarmhub__*");
+        if !list.contains(&rule) {
+            list.push(rule);
         }
     }
 }
@@ -643,78 +635,15 @@ mod auto_tests {
     #[test]
     fn claude_mcp_config_registers_swarmhub_and_allows_tools() {
         let cfg: serde_json::Value =
-            serde_json::from_str(&super::claude_mcp_config("/opt/bin/swarmhub-herdr", false)).unwrap();
+            serde_json::from_str(&super::claude_mcp_config("/opt/bin/swarmhub-herdr")).unwrap();
         assert_eq!(
             cfg["mcpServers"]["swarmhub"],
             json!({"command": "/opt/bin/swarmhub-herdr", "args": ["mcp"]})
         );
-        assert!(cfg["mcpServers"].get("swarmhub_browser").is_none());
         let mut settings = json!({"permissions": {"deny": ["Edit(/x/**)"]}});
-        super::allow_claude_mcp(&mut settings, false, false);
-        super::allow_claude_mcp(&mut settings, false, false);
+        super::allow_claude_swarmhub_mcp(&mut settings);
+        super::allow_claude_swarmhub_mcp(&mut settings);
         assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub__*"]));
         assert_eq!(settings["permissions"]["deny"], json!(["Edit(/x/**)"]));
-    }
-
-    #[test]
-    fn claude_gets_the_browser_only_when_enabled_for_a_bot() {
-        use crate::bots::testing;
-        let (_scratch, history) = testing::journal(&["Jarvis"]);
-        let journal = history.file().to_path_buf();
-        let key = testing::session(&history, "Jarvis", "fixture-terminal");
-        // Off on this server: no browser for anybody.
-        assert!(!crate::browser_box::browser_for(&journal, &key));
-        let data = journal.parent().unwrap();
-        crate::browser_box::save(data, &crate::browser_box::Settings { enabled: true, ..Default::default() }).unwrap();
-        assert!(crate::browser_box::browser_for(&journal, &key));
-        // Not a bot's launch: a key nobody launched, and a helper.
-        assert!(!crate::browser_box::browser_for(&journal, "no-such-key"));
-        let db = history.db().unwrap();
-        db.execute(
-            "INSERT INTO journal (launch_key,core_id,agent,kind,state,text,at_ms) VALUES ('helperkey','core','easy-1-t7','task','sent','Count',1)",
-            [],
-        ).unwrap();
-        db.execute(
-            "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
-             SELECT id,?1,'easy-1','easy','fixture','small' FROM journal WHERE launch_key='helperkey'",
-            [&key],
-        ).unwrap();
-        assert!(!crate::browser_box::browser_for(&journal, "helperkey"));
-
-        let cfg: serde_json::Value =
-            serde_json::from_str(&super::claude_mcp_config("/opt/bin/swarmhub-herdr", true)).unwrap();
-        assert_eq!(
-            cfg["mcpServers"]["swarmhub_browser"],
-            json!({"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"]})
-        );
-        assert_eq!(
-            cfg["mcpServers"]["swarmhub"],
-            json!({"command": "/opt/bin/swarmhub-herdr", "args": ["mcp"]})
-        );
-    }
-
-    #[test]
-    fn browser_tools_are_allowed_even_when_every_tool_is_reviewed() {
-        let mut settings = json!({});
-        super::allow_claude_mcp(&mut settings, true, true);
-        assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub_browser__*"]));
-        let mut settings = json!({});
-        super::allow_claude_mcp(&mut settings, false, true);
-        super::allow_claude_mcp(&mut settings, false, true);
-        assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub__*", "mcp__swarmhub_browser__*"]));
-        // The every-tool review hook lets only SwarmHub's own browser server through without asking anyone:
-        // a person's server named `browser` (or `browser__x`), or a lookalike name, is still reviewed.
-        assert!(crate::approvals::never_reviewed("mcp__swarmhub_browser__browser_navigate"));
-        assert!(crate::approvals::never_reviewed("mcp__swarmhub_browser__click"));
-        for tool in ["mcp__browser__x", "mcp__browser__x__click", "mcp__swarmhub_browserx__x", "mcp__swarmhub__x", "Bash"] {
-            assert!(!crate::approvals::never_reviewed(tool), "{tool}");
-        }
-        // Only when the launch registered the server (`SWARMHUB_BROWSER_TOOL=1`) and the box is still on.
-        let tool = "mcp__swarmhub_browser__click";
-        assert!(crate::approvals::browser_exempt(tool, Some("1"), || true));
-        assert!(!crate::approvals::browser_exempt(tool, None, || true));
-        assert!(!crate::approvals::browser_exempt(tool, Some("0"), || true));
-        assert!(!crate::approvals::browser_exempt(tool, Some("1"), || false));
-        assert!(!crate::approvals::browser_exempt("mcp__browser__click", Some("1"), || true));
     }
 }

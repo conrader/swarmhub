@@ -208,25 +208,17 @@ async fn sync(State(w): State<Workspace>, bytes: Bytes) -> Response {
                     Err(why) => return Ok(Err(format!("{} ({why})", bot.id))),
                 }
             }
-            let mut removed = Vec::new();
             if wanted.replace {
                 for bot in super::all(ctx.db)? {
                     if !kept.contains(&bot.id) {
                         forget(ctx, &bot)?;
-                        removed.push(bot.id);
                     }
                 }
             }
-            Ok(Ok((directory(ctx.db)?, removed)))
+            Ok(Ok(directory(ctx.db)?))
         })
         .map_err(storage)?
         .map_err(|why| invalid(&format!("This bot could not be saved: {why}")))?;
-        let (saved, removed) = saved;
-        // The removal has committed: a removed bot's browser box, network and profile go with it.
-        for bot in removed {
-            let w = w.clone();
-            tokio::spawn(async move { crate::browser_box::stop(&w, &bot, true).await });
-        }
         desk::kick();
         Ok(Json(saved).into_response())
     })())
@@ -266,13 +258,9 @@ fn for_bot<T>(
 
 async fn remove(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     answered((|| {
-        let bot = for_bot(&w, &id, |ctx, bot| forget(ctx, bot).map(|()| bot.id.clone()))?;
-        // The removal has committed: the bot's browser box, network and profile go with it.
-        let removed = w.clone();
-        let gone = bot.clone();
-        tokio::spawn(async move { crate::browser_box::stop(&removed, &gone, true).await });
+        for_bot(&w, &id, forget)?;
         desk::kick();
-        Ok(Json(json!({"removed":bot})).into_response())
+        Ok(Json(json!({"removed":id.to_ascii_lowercase()})).into_response())
     })())
 }
 

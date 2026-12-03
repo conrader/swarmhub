@@ -469,7 +469,6 @@ async fn gapplan_02_int_http_job_status_returns_completion_or_not_found() {
         github_project: None,
         vault: None,
         slack: None,
-        browser_boxes: Default::default(),
         port,
         token: token.clone(),
     });
@@ -868,7 +867,6 @@ mod job_delivery {
             github_project: None,
             vault: None,
             slack: None,
-            browser_boxes: Default::default(),
             port: 41053,
             token: AUTH.into(),
         }
