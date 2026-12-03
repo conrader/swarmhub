@@ -94,6 +94,9 @@ struct BotRow: View {
         let main = store.herdrMainBotLabel(bot)
         // Sample bots say so instead of showing their canned last message.
         let fragment = { (now: Date) in
+            // A bot on a quota fallback says on what, and until when.
+            if !answering, store.herdrPrompts[bot.id] == nil, !bot.isUnread, (drafts.texts[bot.id] ?? "").isEmpty,
+               let line = store.herdrFallbackLine(for: bot, now: now) { return line }
             // An agent that waits at a question says so, whatever its last message was.
             if let cap = bot.sessionCapCents, !answering, store.herdrPrompts[bot.id] == nil, !bot.isUnread, (drafts.texts[bot.id] ?? "").isEmpty {
                 if let amount = store.herdrPresence(for: bot)?.usage?.opencodeCostUsd, amount.isFinite, amount > 0 {

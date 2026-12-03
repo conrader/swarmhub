@@ -65,4 +65,77 @@ struct HerdrFleetNotesTests {
         #expect(HerdrDefaultModelsDraft.validationMessage(program: "codex", model: "") == nil)
         #expect(HerdrClient.defaultModelsBody(["codex": "gpt-6"])["default_models"] as? [String: String] == ["codex": "gpt-6"])
     }
+
+    // MARK: Quota fallback (Task 10)
+
+    @Test func theDirectoryDecodesAQuotaFallbackAndOlderServersHaveNone() throws {
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let json = Data(#"{"bots":[{"id":"a","name":"A","fallback":true,"quotaFallback":{"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":1700000000000,"provider":"Antigravity"}},{"id":"b","fallback":false,"quotaFallback":null},{"id":"c","quotaFallback":{"to":null,"until":5,"provider":"Codex"}}],"main":"a"}"#.utf8)
+        let bots = try decoder.decode(HerdrTeamDirectory.self, from: json).bots
+        #expect(bots[0].quotaFallback == HerdrQuotaFallback(to: .init(template: "swarmhub-codex", model: "gpt-6.2-sol"), until: 1_700_000_000_000, provider: "Antigravity"))
+        #expect(bots[0].fallback == true)
+        #expect(bots[1].quotaFallback == nil && bots[1].fallback == false)
+        #expect(bots[2].quotaFallback?.to == nil)
+        let older = try decoder.decode(HerdrTeamDirectory.self, from: Data(#"{"bots":[{"id":"a","name":"A"}]}"#.utf8))
+        #expect(older.bots[0].quotaFallback == nil && older.bots[0].fallback == nil)
+    }
+
+    @Test func theFallbackLineHasTheExactWords() throws {
+        let zone = try #require(TimeZone(identifier: "Europe/Warsaw"))
+        let now = Date(timeIntervalSince1970: 1_700_000_000) // 23:13 in Warsaw
+        let until = Int64((now.timeIntervalSince1970 + 3 * 3600) * 1000) // 02:13 the next day
+        let codex = HerdrQuotaFallback(to: .init(template: "swarmhub-codex", model: "gpt-6.2-sol"), until: until, provider: "Antigravity")
+        #expect(codex.line(templateLabel: "Codex", now: now, timeZone: zone) == "On gpt-6.2-sol until Antigravity's quota resets (02:13)")
+        // A template without a model is named by its program.
+        let bare = HerdrQuotaFallback(to: .init(template: "swarmhub-claude", model: ""), until: until, provider: "Codex")
+        #expect(bare.line(templateLabel: "Claude", now: now, timeZone: zone) == "On Claude until Codex's quota resets (02:13)")
+        #expect(bare.line(templateLabel: nil, now: now, timeZone: zone) == "On swarmhub-claude until Codex's quota resets (02:13)")
+        // More than a day away, or no time at all: no time rather than a wrong one.
+        let far = HerdrQuotaFallback(to: codex.to, until: until + 22 * 3_600_000, provider: "Antigravity")
+        #expect(far.line(templateLabel: nil, now: now, timeZone: zone) == "On gpt-6.2-sol until Antigravity's quota resets")
+        let none = HerdrQuotaFallback(to: codex.to, until: nil, provider: "Antigravity")
+        #expect(none.line(templateLabel: nil, now: now, timeZone: zone) == "On gpt-6.2-sol until Antigravity's quota resets")
+        // A bot that waits (every fallback out) is on no model.
+        #expect(HerdrQuotaFallback(to: nil, until: until, provider: "Codex").line(templateLabel: nil, now: now, timeZone: zone) == nil)
+    }
+
+    @Test func theModelChangeDetectorIgnoresAnAgentLaunchedByAFallback() {
+        // The bot is set to Antigravity; its fallback agent runs on Codex.
+        #expect(AppStore.herdrReplacesAgent(onFallback: false, autoPending: false, staleAuto: false, target: "swarmhub-antigravity", running: "swarmhub-codex", modelPending: false))
+        #expect(!AppStore.herdrReplacesAgent(onFallback: true, autoPending: false, staleAuto: false, target: "swarmhub-antigravity", running: "swarmhub-codex", modelPending: false))
+        #expect(!AppStore.herdrReplacesAgent(onFallback: true, autoPending: true, staleAuto: true, target: "swarmhub-antigravity", running: "swarmhub-codex", modelPending: true))
+        #expect(!AppStore.herdrReplacesAgent(onFallback: false, autoPending: false, staleAuto: false, target: "swarmhub-codex", running: "swarmhub-codex", modelPending: false))
+    }
+
+    @Test func fallbackModelsReadFromSettingsAndHideOnOlderServers() throws {
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let newer = try decoder.decode(HerdrBotSettings.self, from: Data(#"{"settings":{"default_models":{},"fallback_models":[{"template":"swarmhub-codex","model":"gpt-6.2-sol"}]},"bounds":{}}"#.utf8))
+        #expect(newer.settings.fallbackModels == [HerdrFallbackModel(template: "swarmhub-codex", model: "gpt-6.2-sol")])
+        let older = try decoder.decode(HerdrBotSettings.self, from: Data(#"{"settings":{"ask_seconds":600},"bounds":{}}"#.utf8))
+        #expect(older.settings.fallbackModels == nil)
+        let body = HerdrClient.fallbackModelsBody([HerdrFallbackModel(template: "swarmhub-codex", model: "gpt-6.2-sol")])
+        #expect(body.keys.sorted() == ["fallback_models"])
+        #expect(body["fallback_models"] as? [[String: String]] == [["template": "swarmhub-codex", "model": "gpt-6.2-sol"]])
+    }
+
+    @Test func fallbackModelsDraftKeepsOrderAndGetsTheServersSentences() {
+        var draft = HerdrFallbackModelsDraft([HerdrFallbackModel(template: "swarmhub-codex", model: "gpt-6.2-sol")])
+        draft.add(template: "swarmhub-claude")
+        draft.entries[1].model = " opus-5 "
+        draft.move(from: 1, to: 0)
+        #expect(draft.models == [HerdrFallbackModel(template: "swarmhub-claude", model: "opus-5"), HerdrFallbackModel(template: "swarmhub-codex", model: "gpt-6.2-sol")])
+        #expect(draft.validationMessage == nil)
+        draft.entries[0].model = "opus 5"
+        #expect(draft.validationMessage == "fallback_models swarmhub-claude must be a model of at most 64 characters without spaces.")
+        draft.entries[0].model = ""
+        #expect(draft.validationMessage == "fallback_models swarmhub-claude must be a model of at most 64 characters without spaces.")
+        draft.remove(at: 0)
+        #expect(draft.validationMessage == nil)
+        draft.entries[0].template = "Bad Name"
+        #expect(draft.validationMessage == "fallback_models has no template \"Bad Name\".")
+        var full = HerdrFallbackModelsDraft(Array(repeating: HerdrFallbackModel(template: "swarmhub-codex", model: "m"), count: 8))
+        #expect(!full.canAdd)
+        full.add(template: "swarmhub-codex")
+        #expect(full.entries.count == 8)
+    }
 }

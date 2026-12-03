@@ -73,6 +73,15 @@ extension AppStore {
         }
     }
 
+    /// The model-change detector: the bot's running agent is ended and a new one started on the bot's choice (its chat
+    /// carried over) when a switch is pending or the agent runs another template. Never for an agent that a quota
+    /// fallback started (`AppStore+HerdrQuotaFallback.swift`).
+    nonisolated static func herdrReplacesAgent(onFallback: Bool, autoPending: Bool, staleAuto: Bool, target: String,
+                                               running: String?, modelPending: Bool) -> Bool {
+        guard !onFallback else { return false }
+        return autoPending || staleAuto || (target != running && (running != nil || modelPending))
+    }
+
     /// Called inside the direct turn, after an outstanding warm start and before either history or user input.
     /// Reconcile the live session as well as newly changed choices: older app versions only saved the preference.
     func prepareDirectModel(bot: Bot, server: HerdrServer, template: String?, model: String, in current: HerdrClient.Workspace,
@@ -107,9 +116,14 @@ extension AppStore {
                 guard let target = HerdrAgentReading.template(own: template, shared: nil, in: current.templates.filter { $0.error == nil }).template else {
                     throw HerdrClient.Failure.noTemplate
                 }
-                var replace = autoPending || staleAuto || (target.name != agent.template && (agent.template != nil || modelPending))
+                // An agent the server started for a quota fallback runs on the fallback's program and model on
+                // purpose: it is neither replaced nor carried over from, and the server takes the bot back itself.
+                let onFallback = await herdrRunsQuotaFallback(bot, client: client)
+                try checkChoice()
+                var replace = Self.herdrReplacesAgent(onFallback: onFallback, autoPending: autoPending, staleAuto: staleAuto,
+                                                      target: target.name, running: agent.template, modelPending: modelPending)
                 var liveModel: HerdrClient.Template.Model?
-                if !replace, target.takesModel, modelPending || !model.isEmpty {
+                if !replace, !onFallback, target.takesModel, modelPending || !model.isEmpty {
                     guard let reading = await refreshHerdrAgentReading(for: bot, requireFresh: true), reading.session == agent.ref, reading.core == current.core else {
                         throw BackendError.unavailable("The running agent changed while checking its model. Please retry the message.")
                     }

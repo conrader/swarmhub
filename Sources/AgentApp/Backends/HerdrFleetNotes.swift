@@ -19,10 +19,13 @@ struct FleetNote: Codable, Sendable, Equatable, Identifiable {
 
 struct HerdrFleetNotes: Decodable, Sendable, Equatable { let notes: [FleetNote] }
 
-/// What `GET /api/bots/settings` answers, as far as the app reads it. `defaultModels` is nil on a server that has
-/// no such setting.
+/// What `GET /api/bots/settings` answers, as far as the app reads it. `defaultModels` and `fallbackModels` are nil
+/// on a server that has no such setting.
 struct HerdrBotSettings: Decodable, Sendable, Equatable {
-    struct Settings: Decodable, Sendable, Equatable { var defaultModels: [String: String]? = nil }
+    struct Settings: Decodable, Sendable, Equatable {
+        var defaultModels: [String: String]? = nil
+        var fallbackModels: [HerdrFallbackModel]? = nil
+    }
     var settings: Settings
 }
 

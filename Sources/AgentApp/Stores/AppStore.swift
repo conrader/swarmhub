@@ -117,6 +117,12 @@ import UserNotifications
     /// panel and the chat header show it by name.
     var herdrReadingUpdated: [UUID: ContinuousClock.Instant] = [:]
     @Published var herdrAgentReadings: [UUID: HerdrAgentReading] = [:]
+    /// Each Herdr bot's quota fallback while it lasts, and whether the bot uses one at all, as its server's bot
+    /// directory last said (`AppStore+HerdrQuotaFallback.swift`). A server without the fallback fills neither.
+    @Published var herdrQuotaFallbacks: [UUID: HerdrQuotaFallback] = [:]
+    @Published var herdrFallbackFlags: [UUID: Bool] = [:]
+    /// The program name of each template, by server, for a fallback that names a template without a model.
+    var herdrTemplateLabels: [String: [String: String]] = [:]
     /// Whether each Herdr bot's agent is running, and ready for a message or still starting (`AppStore+HerdrWarm.swift`):
     /// the chat header says it. `herdrWarming`: the starts ahead of time that are on their way, by bot; a message to
     /// such a bot waits for its start. `herdrNoWarmStarts`: the servers and agent programs that refused such a start.

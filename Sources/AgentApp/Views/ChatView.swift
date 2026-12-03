@@ -115,6 +115,11 @@ struct ChatView: View {
                         .disabled(store.sleepChanges.contains(bot.id))
                 }.font(.callout).padding(.horizontal).padding(.vertical, 6)
             }
+            if let line = store.herdrFallbackLine(for: bot, now: .now) {
+                Label(line, systemImage: "arrow.triangle.branch").font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 6)
+                    .accessibilityIdentifier("chat.quotaFallback")
+            }
             let hasStatusPanel = bot.goal != nil || bot.sampleProfile != nil
             ScrollViewReader { proxy in
                 ScrollView {

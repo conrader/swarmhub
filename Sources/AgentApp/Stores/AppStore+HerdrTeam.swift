@@ -102,6 +102,7 @@ extension AppStore {
         do {
             guard try await ensureTeam(server), let client = try? herdrClient(for: server) else { return }
             try await importTeamHistory(client, server: server)
+            await refreshQuotaFallbacks(client, server: server)
             if teamErrors[server.id] != nil { teamErrors[server.id] = nil }
         } catch {
             let reason = error.localizedDescription

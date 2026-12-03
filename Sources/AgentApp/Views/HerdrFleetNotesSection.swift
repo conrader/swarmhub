@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// Settings → Advanced → Servers and keys → Helpers, under each Herdr server: its fleet notes (short facts every bot
-/// sees on its next turn) and the default model per agent program. An older server without the notes route shows
-/// no notes block, and one without the `default_models` setting shows no model rows; neither is an error.
+/// sees on its next turn), the default model per agent program, and the fallback list a bot moves to when its
+/// provider is out of quota. An older server without the notes route shows no notes block, and one without the
+/// `default_models` or `fallback_models` setting shows no such rows; none of that is an error.
 struct HerdrFleetNotesSection: View {
     @EnvironmentObject private var store: AppStore
     let server: HerdrServer
@@ -10,6 +11,10 @@ struct HerdrFleetNotesSection: View {
     @State private var notes: [FleetNote]?
     @State private var defaults: HerdrDefaultModelsDraft?
     @State private var savedDefaults = HerdrDefaultModelsDraft()
+    @State private var fallbacks: HerdrFallbackModelsDraft?
+    @State private var savedFallbacks = HerdrFallbackModelsDraft()
+    @State private var templates: [HerdrClient.Template] = []
+    @State private var fallbacksNote = ""
     @State private var newKey = ""; @State private var newText = ""
     @State private var failure = ""; @State private var defaultsNote = ""; @State private var busy = false
 
@@ -23,6 +28,7 @@ struct HerdrFleetNotesSection: View {
         VStack(alignment: .leading, spacing: 22) {
             if let notes { notesBlock(notes) }
             if defaults != nil { modelsBlock }
+            if fallbacks != nil { fallbacksBlock }
         }
         .task(id: server.id) { if store.launchWorkEnabled { await load() } }
     }
@@ -80,13 +86,73 @@ struct HerdrFleetNotesSection: View {
         }
     }
 
+    private var fallbacksBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            GroupHeading(title: "Fallback when a provider is out of quota",
+                         detail: "A bot whose provider says its quota is used up works on the first of these whose provider is not out too, until the quota resets. Its own model stays as set. Turn it off per bot in the bot’s settings.")
+            ForEach(Array((fallbacks?.entries ?? []).enumerated()), id: \.element.id) { index, entry in
+                let model = Binding(get: { fallbacks?.entry(at: index)?.model ?? "" }, set: { if fallbacks?.entries.indices.contains(index) == true { fallbacks?.entries[index].model = $0 } })
+                HStack {
+                    Text("\(index + 1).").monospacedDigit().foregroundStyle(.secondary).frame(width: 22, alignment: .trailing)
+                    templatePicker(index: index, current: entry.template).frame(width: 190)
+                    TextField("Model id", text: model).textFieldStyle(.roundedBorder).accessibilityLabel("Fallback \(index + 1) model")
+                    Button { fallbacks?.move(from: index, to: index - 1) } label: { Image(systemName: "arrow.up") }
+                        .buttonStyle(.borderless).disabled(index == 0).accessibilityLabel("Move fallback \(index + 1) up")
+                    Button { fallbacks?.move(from: index, to: index + 1) } label: { Image(systemName: "arrow.down") }
+                        .buttonStyle(.borderless).disabled(index == (fallbacks?.entries.count ?? 0) - 1).accessibilityLabel("Move fallback \(index + 1) down")
+                    Button(role: .destructive) { fallbacks?.remove(at: index) } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless).accessibilityLabel("Remove fallback \(index + 1)")
+                }
+            }
+            if fallbacks?.entries.isEmpty == true { Text("No fallback: a bot out of quota waits until its quota resets.").font(.callout).foregroundStyle(.secondary) }
+            let problem = fallbacks?.validationMessage
+            HStack(spacing: 10) {
+                Button("Add fallback") { fallbacks?.add(template: templates.first?.name ?? "swarmhub-codex") }.disabled(busy || fallbacks?.canAdd != true)
+                Button("Save") { saveFallbacks() }.buttonStyle(.appleProminent).disabled(busy || fallbacks == savedFallbacks || problem != nil)
+                if fallbacks != savedFallbacks { Button("Revert") { fallbacks = savedFallbacks; fallbacksNote = "" }.disabled(busy) }
+                Text(problem ?? fallbacksNote).font(.callout).foregroundStyle(.secondary)
+            }.controlSize(.large)
+        }
+    }
+
+    /// The server's programs by name; a template the server no longer offers stays listed so it can be seen and changed.
+    @ViewBuilder private func templatePicker(index: Int, current: String) -> some View {
+        let selection = Binding(get: { fallbacks?.entry(at: index)?.template ?? current }, set: { if fallbacks?.entries.indices.contains(index) == true { fallbacks?.entries[index].template = $0 } })
+        if templates.isEmpty {
+            TextField("Template", text: selection).textFieldStyle(.roundedBorder).accessibilityLabel("Fallback \(index + 1) program")
+        } else {
+            Picker("Fallback \(index + 1) program", selection: selection) {
+                ForEach(templates, id: \.name) { Text($0.pickerLabel).tag($0.name) }
+                if !templates.contains(where: { $0.name == current }) { Text(current).tag(current) }
+            }.labelsHidden()
+        }
+    }
+
     private func load() async {
         guard let client = try? store.herdrClient(for: server) else { return }
         // An older server answers 404 (or something else we cannot read): the block is simply not shown.
         notes = try? await client.fleetNotes()
-        if let models = try? await client.botSettings().settings.defaultModels {
+        let settings = try? await client.botSettings().settings
+        if let models = settings?.defaultModels {
             defaults = HerdrDefaultModelsDraft(models); savedDefaults = defaults ?? savedDefaults
         } else { defaults = nil }
+        if let list = settings?.fallbackModels {
+            templates = (try? await client.workspace().templates.filter { $0.error == nil }) ?? []
+            fallbacks = HerdrFallbackModelsDraft(list); savedFallbacks = fallbacks ?? savedFallbacks
+        } else { fallbacks = nil }
+    }
+
+    private func saveFallbacks() {
+        guard let sending = fallbacks?.models else { return }
+        busy = true; fallbacksNote = ""
+        Task {
+            do {
+                let saved = try await store.herdrClient(for: server).saveFallbackModels(sending)
+                fallbacks = HerdrFallbackModelsDraft(saved.settings.fallbackModels ?? sending); savedFallbacks = fallbacks ?? savedFallbacks
+                fallbacksNote = "Saved. It applies the next time a provider is out of quota."
+            } catch { fallbacksNote = error.localizedDescription }
+            busy = false
+        }
     }
 
     private func save(key: String, text: String?) {
