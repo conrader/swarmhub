@@ -132,13 +132,13 @@ import SwiftUI
         return .init(row: id, offset: view.offset + index)
     }
 
-    @discardableResult func begin(_ view: TranscriptTextView, event: NSEvent) -> Bool {
+    func begin(_ view: TranscriptTextView, event: NSEvent) {
         let location = event.locationInWindow
-        guard let reader, let window = reader.window, view.window === window else { return false }
+        guard let reader, let window = reader.window, view.window === window else { return }
         let point = point(in: view, at: location)
         let url = view.link(at: location)
         // A visible link can still be clicked while its row is missing from the selection index.
-        guard point != nil || url != nil else { return false }
+        guard point != nil || url != nil else { return }
         stopTracking()
         window.makeFirstResponder(reader)
         range = point.map { .init(anchor: $0, head: $0) }
@@ -149,7 +149,6 @@ import SwiftUI
             activateLink = { [open = view.openLink] in open(url) }
         }
         repaint()
-        return true
     }
 
     func drag(to location: CGPoint) {

@@ -163,7 +163,7 @@ final class TranscriptTextView: NSTextView {
             super.mouseDown(with: event)
             return
         }
-        if !selection.begin(self, event: event) { super.mouseDown(with: event) }
+        selection.begin(self, event: event)
     }
 
     override func clicked(onLink link: Any, at charIndex: Int) {
