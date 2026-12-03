@@ -66,7 +66,7 @@ extension AppStore {
         guard let client = try? herdrClient(for: server), let current = try? await client.workspace(), let core = current.core else { return nil }
         var found: [UUID: HerdrAgentLaunch] = [:]
         for bot in herdrBots(on: server) {
-            guard let agent = client.liveAgent(named: HerdrBackend.agentName(botName: bot.name, botID: bot.id), in: current) else { continue }
+            guard let agent = client.liveAgent(named: bot.herdrAgentName, in: current) else { continue }
             found[bot.id] = HerdrAgentLaunch(server: server.id, core: core, address: agent.address, createdMs: agent.createdMs)
         }
         return found
@@ -83,7 +83,7 @@ extension AppStore {
     func recoverVaultSession(for bot: Bot, server: HerdrServer, core: String, target: HerdrClient.AgentRef) async throws {
         let client = try herdrClient(for: server)
         let workspace = try await client.workspace()
-        let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+        let name = bot.herdrAgentName
         guard bots.contains(bot), !bot.isDemo, !bot.isReadOnlyArchive, herdrServer(for: bot) == server,
               workspace.core == core, let agent = client.liveAgent(named: name, in: workspace),
               agent.ref == target, agent.parent == nil, agent.vaultSessionStale == true, agent.isIdleForRollover,

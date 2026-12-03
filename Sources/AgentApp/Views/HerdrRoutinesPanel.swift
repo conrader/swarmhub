@@ -46,7 +46,7 @@ struct HerdrRoutinesPanel: View {
         }
     }
 
-    private var agentName: String { HerdrBackend.agentName(botName: bot.name, botID: bot.id) }
+    private var agentName: String { bot.herdrAgentName }
     private var visibleRoutines: [Routine] { routinesForBot(routines ?? [], agentName: agentName, sessions: sessions, owner: bot.id) }
     private var busy: Bool { loading || changing }
     private var liveTarget: HerdrClient.AgentRef? { bot.isReadOnlyArchive ? nil : sessions?.liveTarget }

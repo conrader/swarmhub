@@ -11,6 +11,10 @@ import SwiftUI
         return NSWorkspace.shared.open(url)
     }
 
+    static func action(probe: String? = nil) -> OpenURLAction {
+        OpenURLAction { url in open(url, probe: probe) ? .handled : .discarded }
+    }
+
     static func revealInFinder(_ url: URL) {
         if TestRunGuard.refuses("reveal \(url.path)") { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -23,6 +27,11 @@ import SwiftUI
 }
 
 extension View {
+    /// Install at window roots so SwiftUI links and actions captured by AppKit share the guarded opener.
+    func openingExternalLinks(probe: String? = nil) -> some View {
+        environment(\.openURL, ExternalLink.action(probe: probe))
+    }
+
     /// A reply handles its own media links inside the window. Other links keep the enclosing view's policy.
     func previewReplyLinks(_ preview: @escaping (URL) -> Bool) -> some View {
         transformEnvironment(\.openURL) { action in

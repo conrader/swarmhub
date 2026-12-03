@@ -398,7 +398,7 @@ extension AppStore {
                     }
                     for (bot, change) in current where stillApplies(bot, change) {
                         guard modelSwitchPending(bot) else { fresh.append(bot.id); continue }
-                        let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+                        let name = bot.herdrAgentName
                         let agent = client.liveAgent(named: name, in: workspace)
                         let running = agent.map { [bot.id: HerdrAgentLaunch(server: server.id, core: core, address: $0.address, createdMs: $0.createdMs)] } ?? [:]
                         armHerdrCarryOver(for: [bot], running: running)

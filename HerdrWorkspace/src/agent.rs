@@ -43,6 +43,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("run-codex") => crate::codex_agent::launch(),
         Some("run-opencode") => crate::opencode_agent::launch(),
         Some("run-antigravity") => crate::antigravity_agent::launch(),
+        Some("antigravity-session") => crate::antigravity_agent::session_hook(),
         Some("antigravity-reply") => crate::antigravity_agent::capture(),
         Some("run-gemini") => crate::gemini_agent::launch(),
         Some("gemini-hook") => {

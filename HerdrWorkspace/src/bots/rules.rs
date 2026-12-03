@@ -88,7 +88,8 @@ pub(crate) struct Message {
 }
 
 const MESSAGE: &str =
-    "id,work,kind,sender,receiver,text,about,state,via,sent_ms,delivered_ms,deadline_ms,ended_ms";
+    "id,work,kind,sender,receiver,text,about,state,via,sent_ms,delivered_ms,
+     max(deadline_ms,coalesce((SELECT until_ms FROM bot_handoff_busy WHERE message=bot_messages.id),0)),ended_ms";
 
 fn read_message(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -796,6 +797,12 @@ pub(crate) fn close(
             )));
         }
     }
+    if about.kind == "handoff" {
+        let owner = if about.state == "open" { &about.sender } else { &about.receiver };
+        if &work.owner != owner {
+            return ended("was reassigned");
+        }
+    }
     // A delayed acknowledgement can arrive between the delivery deadline and the next clock tick.
     if about.state == "open" && about.delivered_ms.is_none() {
         let overdue = ctx.db.query_row(
@@ -922,7 +929,8 @@ fn end_unanswered(ctx: &Ctx<'_>, about: &Message, why: Option<&str>) -> rusqlite
     let limit = if about.kind == "ask" {
         ctx.set.ask_seconds
     } else {
-        ctx.set.handoff_accept_seconds
+        about.deadline_ms.zip(about.delivered_ms)
+            .map_or(ctx.set.handoff_accept_seconds, |(end, start)| (end - start).max(0) as u64 / 1000)
     };
     let line = match (why, about.kind.as_str()) {
         (Some(why), _) => format!("{from}'s {kind} #{} did not reach {to}: {why}", about.id),
@@ -976,7 +984,8 @@ pub(crate) fn expire(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let due: Vec<Message> = ctx
         .db
         .prepare_cached(&format!(
-            "SELECT {MESSAGE} FROM bot_messages WHERE state='open' AND deadline_ms IS NOT NULL AND deadline_ms<=?1 ORDER BY id"
+            "SELECT {MESSAGE} FROM bot_messages WHERE state='open' AND deadline_ms IS NOT NULL AND deadline_ms<=?1
+             AND NOT EXISTS (SELECT 1 FROM bot_handoff_busy WHERE message=bot_messages.id AND until_ms>?1) ORDER BY id"
         ))?
         .query_map([ctx.now], read_message)?
         .collect::<Result<_, _>>()?;
@@ -986,23 +995,37 @@ pub(crate) fn expire(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     Ok(due.len())
 }
 
+/// A failed transport attempt ends any busy grace and retains its own retry clock.
+pub(super) fn retry_unavailable(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
+    ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=?2+5000,
+        give_up_ms=coalesce((SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=?1),give_up_ms)
+        WHERE id=?1 AND state='pending'", params![id,ctx.now])?;
+    ctx.db.execute("DELETE FROM bot_outbox_busy WHERE outbox=?1 AND EXISTS
+        (SELECT 1 FROM bot_outbox WHERE id=?1 AND state='pending')", [id])?;
+    Ok(())
+}
+
 /// Resolve the same durable outbox ID from its exact journal attempt. Only proof of
 /// non-delivery allows a new attempt. A crash with no result is ambiguous.
 pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
     let result: Option<(Option<String>,i64)> = ctx.db.query_row(
         "SELECT j.state,o.give_up_ms FROM bot_outbox o LEFT JOIN journal j ON j.id=o.task
          WHERE o.id=? AND o.cause IN ('message','outcome','checkin')
-           AND (o.state='typing' OR (o.state='failed' AND o.delivery_receipt='uncertain' AND j.state='sent'))",
+           AND (o.state='typing' OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain' AND j.state='sent'))",
         [id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((state, deadline)) = result else { return Ok(false); };
     match state.as_deref() {
-        Some("not_sent") if ctx.now < deadline => {
-            ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL,delivery_receipt='unsent',retry_after_ms=? WHERE id=?",
-                params![ctx.now+5_000,id])?;
-            return Ok(true);
-        }
         Some("not_sent") => {
-            untyped(ctx,id,"its delivery deadline passed.")?;
+            let reachable: bool = ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM bot_outbox_busy b
+                JOIN bot_outbox o ON o.id=b.outbox WHERE o.id=? AND b.refused_task=o.task)", [id], |r| r.get(0))?;
+            ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL,delivery_receipt='unsent',
+                retry_after_ms=?2+5000 WHERE id=?1", params![id, ctx.now])?;
+            if !reachable { retry_unavailable(ctx, id)?; }
+            if ctx.db.query_row("SELECT give_up_ms<=?2 FROM bot_outbox WHERE id=?1", params![id,ctx.now], |r| r.get(0))? {
+                expire_pending(ctx, id)?;
+                return Ok(false);
+            }
+            return Ok(true);
         }
         Some("sent") => typed(ctx,id)?,
         _ => {
@@ -1094,13 +1117,21 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
 
 /// Gives up what has waited too long to be typed.
 pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+    // A job remains in the completion inbox until acknowledged and can be
+    // offered to a later launch. Bound its FIFO slot independently of that
+    // durable lifecycle. Never retire an offer while its send is in flight.
+    let jobs = ctx.db.execute("UPDATE bot_outbox AS o SET state='failed',
+        detail='The delivery window ended. The job remains in the completion inbox.'
+        FROM job_deliveries d WHERE d.outbox=o.id AND d.state IN ('pending','uncertain')
+        AND o.state IN ('pending','typing') AND o.give_up_ms<=?1
+        AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)", [ctx.now])?;
     // The journal can settle after the transport returns or the workspace restarts.
     // Read it before expiring an attempt or running the check-in's answer timer.
     let settled = ctx.db.prepare_cached(
         "SELECT o.id FROM bot_outbox o JOIN journal j ON j.id=o.task
          WHERE o.cause IN ('message','outcome','checkin')
            AND ((o.state='typing' AND j.state IN ('sent','not_sent'))
-             OR (o.state='failed' AND o.delivery_receipt='uncertain' AND j.state='sent'))
+             OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain' AND j.state='sent'))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
     for id in settled { reconcile_delivery(ctx, id)?; }
@@ -1123,16 +1154,27 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .query_map([ctx.now], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     for id in &late {
-        untyped(
-            ctx,
-            *id,
-            &format!(
-                "its agent could not be reached within {}.",
-                notes::span(ctx.set.deliver_seconds)
-            ),
-        )?;
+        expire_pending(ctx, *id)?;
     }
-    Ok(uncertain + late.len())
+    Ok(jobs + uncertain + late.len())
+}
+
+fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
+    let (window_ms, woke, reason): (i64, bool, Option<String>) = ctx.db.query_row(
+        "SELECT o.give_up_ms-coalesce(w.wake_ms,o.created_ms), w.wake_ms IS NOT NULL, b.reason
+         FROM bot_outbox o LEFT JOIN bot_outbox_wake w ON w.outbox=o.id
+         LEFT JOIN bot_outbox_busy b ON b.outbox=o.id WHERE o.id=?1",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut window = notes::span(window_ms.max(0) as u64 / 1000);
+    if woke { window.push_str(" after wake"); }
+    let why = match reason.as_deref() {
+        Some("working") => format!("its agent was busy when the delivery window ended ({window})."),
+        Some("prompt") => format!("its agent was waiting at a prompt when the delivery window ended ({window})."),
+        Some("ready") => format!("the delivery window ended ({window}) while it was queued after a busy turn."),
+        _ => format!("its agent could not be reached within {window}."),
+    };
+    untyped(ctx, id, &why)
 }
 
 /// Takes `bot` out of every exchange it is part of: the person stopped it, turned its messages off, or removed
@@ -2481,6 +2523,141 @@ mod tests {
         deliver(&history, T0 + 800_000, &short);
         assert_eq!(testing::at(&history, T0 + 830_000, &short, expire), 1);
         assert_eq!(state(&history, third), "expired");
+    }
+
+    #[test]
+    fn handoff_wrapper_starts_with_accept() {
+        let (_dir, history) = testing::journal(&["A", "B"]);
+        let set = Settings::default();
+        let id = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Audit").unwrap();
+        let text = &deliver(&history, T0, &set)[0].2;
+        assert_eq!(
+            text.lines().next(),
+            Some(format!("FIRST run: swarmhub-herdr bot accept {id}").as_str())
+        );
+        let warm = crate::warm::first_outbox_message(text, "Standing instructions", &["Launch hint"]).unwrap();
+        assert_eq!(warm.lines().next(), text.lines().next());
+        assert!(warm.contains("Standing instructions") && warm.contains("Audit"));
+        assert!(text.contains("bot decline") && text.contains("bot reply"));
+    }
+
+    #[test]
+    fn handoff_grace_requires_current_work_and_ends_at_ten_minutes() {
+        for (observed, until) in [(true, 600_000), (false, 300_000)] {
+            let (_dir, history) = testing::journal(&["A", "B"]);
+            let set = Settings::default();
+            let key = testing::session(&history, "B", "t1");
+            let id = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Audit").unwrap();
+            type_into(&history, "B", &key, "t1", T0, &set);
+            for age in [299_999, 300_000, 599_999, 600_000] {
+                testing::at(&history, T0 + age, &set, |ctx| {
+                    super::super::desk::observe_handoff(ctx, "b-id", observed.then_some(key.as_str()))?;
+                    expire(ctx)
+                });
+                assert_eq!(
+                    state(&history, id),
+                    if age < until { "open" } else { "expired" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn handoff_reply_accepts_once_and_rejects_stale_owners() {
+        for scenario in [
+            "pending",
+            "delivered",
+            "busy",
+            "declined",
+            "stopped",
+            "expired",
+            "reassigned",
+            "delegated",
+        ] {
+            let (_dir, history) = testing::journal(&["A", "B", "C"]);
+            let set = Settings::default();
+            let key = testing::session(&history, "B", "t1");
+            let id = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Audit").unwrap();
+            if scenario != "pending" {
+                type_into(&history, "B", &key, "t1", T0, &set);
+            }
+            match scenario {
+                "busy" => {
+                    testing::at(&history, T0 + 300_000, &set, |ctx| {
+                        super::super::desk::observe_handoff(ctx, "b-id", Some(&key))
+                    });
+                }
+                "declined" => {
+                    closed(
+                        &history,
+                        T0 + 1,
+                        &set,
+                        "B",
+                        id,
+                        Closing::Decline("Unavailable"),
+                    )
+                    .unwrap();
+                }
+                "stopped" => {
+                    let bot = testing::bot(&history, "B");
+                    testing::at(&history, T0 + 1, &set, |ctx| stop(ctx, &bot, Why::Person));
+                }
+                "expired" => {
+                    testing::at(&history, T0 + 300_000, &set, expire);
+                }
+                "reassigned" | "delegated" => {
+                    if scenario == "delegated" {
+                        closed(&history, T0 + 1, &set, "B", id, Closing::Accept).unwrap();
+                    }
+                    history
+                        .db()
+                        .unwrap()
+                        .execute("UPDATE bot_work SET owner='c-id'", [])
+                        .unwrap();
+                }
+                _ => {}
+            }
+            let at = if scenario == "busy" {
+                T0 + 300_001
+            } else {
+                T0 + 3000
+            };
+            let live = matches!(scenario, "pending" | "delivered" | "busy");
+            assert_eq!(
+                closed(&history, at, &set, "B", id, Closing::Reply("Done")).is_ok(),
+                live,
+                "{scenario}"
+            );
+            assert!(closed(&history, at + 1, &set, "B", id, Closing::Reply("Again")).is_err());
+            assert_eq!(
+                count(
+                    &history,
+                    "SELECT count(*) FROM bot_messages WHERE kind='reply'"
+                ),
+                i64::from(live)
+            );
+            if live {
+                assert_eq!(state(&history, id), "answered");
+                assert_eq!(
+                    count(
+                        &history,
+                        "SELECT count(*) FROM bot_messages WHERE kind='accept'"
+                    ),
+                    1
+                );
+                assert_eq!(
+                    count(&history, "SELECT count(*) FROM bot_work WHERE owner='b-id'"),
+                    1
+                );
+                assert_eq!(
+                    count(
+                        &history,
+                        "SELECT count(*) FROM bot_outbox WHERE cause='outcome'"
+                    ),
+                    1
+                );
+            }
+        }
     }
 
     #[test]

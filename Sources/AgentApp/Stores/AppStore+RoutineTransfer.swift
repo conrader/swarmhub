@@ -82,11 +82,11 @@ extension AppStore {
         var receipts: [RoutineMoveReceipt] = []
         var claimed = Set<Int64>()
         let candidates = bots.filter { $0.backend == .herdr && herdrServer(for: $0) == record.source }.map { bot in
-            let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+            let name = bot.herdrAgentName
             return (bot.id, name, HerdrRoutineSessions(agentName: name, workspace: workspace, profiles: profiles))
         }
         for change in record.changes {
-            let name = HerdrBackend.agentName(botName: change.name, botID: change.botID)
+            guard let name = candidates.first(where: { $0.0 == change.botID })?.1 else { throw HerdrMoveError.selectionChanged }
             let owned = try routines.filter { item in
                 if let owner = item.ownerBot { return owner == change.botID }
                 let matches = candidates.filter { $0.2.contains(item) || HerdrRoutineSessions.matches(item.agent, $0.1) }
@@ -100,7 +100,7 @@ extension AppStore {
                 throw BackendError.unavailable("Update both workspace bridges before moving routines.")
             }
             guard !herdrBots(on: record.destination).contains(where: { peer in
-                let peerName = HerdrBackend.agentName(botName: peer.name, botID: peer.id)
+                let peerName = peer.herdrAgentName
                 return peer.id != change.botID && HerdrRoutineSessions.matches(peerName, name)
             }) else {
                 throw BackendError.unavailable("A destination bot has a matching session identifier. Its routines could not be safely bound.")

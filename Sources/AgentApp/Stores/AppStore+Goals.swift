@@ -337,7 +337,7 @@ extension AppStore {
         let server = herdrServer(for: bot)
         return .init(serverID: server.id, connection: server.kind, address: server.address,
                      sshHost: server.sshHost, sshUser: server.sshUser,
-                     agent: HerdrBackend.agentName(botName: bot.name, botID: bot.id), sessionID: turnSessionID(in: bot, bot: bot))
+                     agent: bot.herdrAgentName, sessionID: turnSessionID(in: bot, bot: bot))
     }
 
     func goalDestinationMatches(_ bot: Bot) -> Bool {

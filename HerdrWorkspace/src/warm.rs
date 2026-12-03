@@ -166,6 +166,19 @@ pub(crate) fn first_message(
     Ok(noted.unwrap_or(plain))
 }
 
+/// Keep the action on the first physical line even when a warm launch wraps
+/// its standing instructions and task in JSON.
+pub(crate) fn first_outbox_message(task: &str, instructions: &str, hints: &[&str]) -> Result<String, Failure> {
+    if let Some((accept, body)) = task.split_once('\n').filter(|(line,_)| line.starts_with("FIRST run: ")) {
+        let body = first_message(body, instructions, hints)?;
+        let prompt = format!("{accept}\n{body}");
+        core::validate_task(&prompt)?;
+        Ok(prompt)
+    } else {
+        first_message(task, instructions, hints)
+    }
+}
+
 fn with_hints(task: &str, instructions: &str, hints: &[&str]) -> Result<String, Failure> {
     if hints.is_empty() {
         return crate::profiles::launch_message(task, instructions);
@@ -288,7 +301,7 @@ pub(crate) fn task_fits(history: &History, key: &str, task: &str) -> Result<bool
     }
     let Some(waiting) = waiting(history, key)? else { return Ok(true); };
     let hints: Vec<_> = waiting.hints.iter().map(String::as_str).collect();
-    Ok(first_message(task, &waiting.instructions, &hints)
+    Ok(first_outbox_message(task, &waiting.instructions, &hints)
         .is_ok_and(|message| core::validate_task(&message).is_ok()))
 }
 
@@ -392,29 +405,34 @@ pub(crate) async fn send(
     agent: &Terminal,
     prompt: String,
     group: Option<crate::group_preview::Binding>,
+    record: Option<i64>,
     wait: Wait,
 ) -> Result<Delivery, Failure> {
     let Some(key) = agent.launch_key() else {
-        return send_prompt(w, agent, prompt, group, None, wait).await;
+        return send_prompt(w, agent, prompt, group, None, record, wait).await;
     };
     let lookup =
         |_| Failure::Input("The workspace could not read this session. The task was not sent.");
     if waiting(&w.history, key).map_err(lookup)?.is_none() {
-        return send_prompt(w, agent, prompt, group, None, wait).await;
+        return send_prompt(w, agent, prompt, group, None, record, wait).await;
     }
     let gate = gate(key);
     let _one = gate.lock().await;
     // Another task may have been the first while this one waited its turn.
     let Some(waiting) = waiting(&w.history, key).map_err(lookup)? else {
-        return send_prompt(w, agent, prompt, group, None, wait).await;
+        return send_prompt(w, agent, prompt, group, None, record, wait).await;
     };
     core::validate_task(&prompt)?;
     let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();
-    let prompt = first_message(&prompt, &waiting.instructions, &hints)?;
+    let prompt = if matches!(wait, Wait::Outbox { .. }) {
+        first_outbox_message(&prompt, &waiting.instructions, &hints)?
+    } else {
+        first_message(&prompt, &waiting.instructions, &hints)?
+    };
     let agent = ready(w, agent, wait).await?;
     // From here on the agent may have been written to, so it is never ended for being idle.
     mark(&w.history, waiting.launch, "tried_ms").map_err(lookup)?;
-    send_prompt(w, &agent, prompt, group, Some(waiting.launch), wait).await
+    send_prompt(w, &agent, prompt, group, Some(waiting.launch), record, wait).await
 }
 
 async fn send_prompt(
@@ -423,6 +441,7 @@ async fn send_prompt(
     prompt: String,
     group: Option<crate::group_preview::Binding>,
     warm_launch: Option<i64>,
+    record: Option<i64>,
     wait: Wait,
 ) -> Result<Delivery, Failure> {
     if agent.uses_opencode_api() {
@@ -436,14 +455,21 @@ async fn send_prompt(
     let settling_until = warm_launch.map(|_| Instant::now() + Duration::from_secs(10));
     loop {
         wait.check_delivery(&w.history, agent)?;
+        let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, record, &typed);
         match w.core.send(agent, &typed).await {
             Ok(sent) => {
-                let outcome = w.core.recover_send(agent, &typed, &prompt, sent, |has_input| {
+                let observed = || probe.as_ref().is_some_and(|p| p.observed(&w.history));
+                let mut outcome = w.core.recover_send(agent, &typed, &prompt, sent, observed, |has_input| {
                     // Outbox attempts may have reached the agent. Only press Enter on
                     // a still-authorized attempt. Never paste its message a second time.
                     wait.check_delivery(&w.history, agent).is_ok() && (!matches!(wait, Wait::Outbox { .. }) || (has_input
                         && agent.launch_key().is_some_and(|key| matches!(w.approvals.waits_on(key), Ok(false)))))
                 }).await;
+                if let Ok(delivery) = &mut outcome
+                    && delivery.started == Some(false) && observed()
+                {
+                    delivery.started = Some(true);
+                }
                 if let Some(launch) = warm_launch
                     && outcome.as_ref().is_ok_and(|delivery| delivery.started != Some(false))
                 {
@@ -466,7 +492,7 @@ async fn send_prompt(
 
 /// Sends a guarded completion, with the same first-message envelope used for a warm launch.
 pub(crate) async fn send_completion(
-    w: &Workspace, core: &str, agent: &Terminal, key: &str, prompt: String,
+    w: &Workspace, core: &str, agent: &Terminal, key: &str, record: i64, prompt: String,
 ) -> Result<Delivery, Failure> {
     let gate = gate(key);
     let _one = gate.lock().await;
@@ -489,7 +515,11 @@ pub(crate) async fn send_completion(
         prompt
     };
     let prompt = crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
-    let delivery = w.core.send_completion(core, agent, prompt).await?;
+    let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, Some(record), &prompt);
+    let mut delivery = w.core.send_completion(core, agent, prompt).await?;
+    if delivery.started == Some(false) && probe.is_some_and(|p| p.observed(&w.history)) {
+        delivery.started = Some(true);
+    }
     if let Some(waiting) = waiting
         && delivery.started != Some(false)
     {

@@ -181,12 +181,12 @@ struct HerdrBackend: AgentBackend {
         return own.isEmpty ? told : own + "\n\n" + told
     }
 
-    init(client: HerdrClient, botName: String, botID: UUID, template: String?, model: String? = nil, instructions: String? = nil) {
+    init(client: HerdrClient, botName: String, botID: UUID, agentName: String? = nil, template: String?, model: String? = nil, instructions: String? = nil) {
         self.botID = botID
         self.client = client; self.template = template?.isEmpty == false ? template : nil
         self.model = model?.isEmpty == false ? model : nil
         self.instructions = instructions == Bot.defaultPersona ? nil : instructions
-        agentName = Self.agentName(botName: botName, botID: botID)
+        self.agentName = agentName ?? Self.agentName(botName: botName, botID: botID)
     }
 
     /// The bridge's name for a bot's agent: readable, and ending in the start of the bot's id.

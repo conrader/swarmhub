@@ -148,7 +148,7 @@ extension AppStore {
             removeSampleBots()
             selectedBot = mainBot; selectedGroup = nil; rememberSelection(bot: mainBot)
             // The chat the wizard ends in says once that the first reply takes longer, when it has to start an agent.
-            herdrLanding = offer.startsAgent(named: HerdrBackend.agentName(botName: mainBot.name, botID: mainBot.id)) ? (mainBot.id, mainBot.messages.count) : nil
+            herdrLanding = offer.startsAgent(named: mainBot.herdrAgentName) ? (mainBot.id, mainBot.messages.count) : nil
             FirstRun.record(.done, in: defaults)
             objectWillChange.send()
             try saveThrowing()

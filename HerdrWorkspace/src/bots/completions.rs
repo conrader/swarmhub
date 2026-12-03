@@ -228,7 +228,7 @@ pub(crate) enum Blocker {
 }
 
 impl Blocker {
-    fn text(self) -> &'static str {
+    pub(super) fn text(self) -> &'static str {
         match self {
             Self::Removed => "Owner was removed.",
             Self::Paused => "Owner has paused incoming messages.",
@@ -313,8 +313,9 @@ pub(crate) fn reconcile(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
         "UPDATE job_deliveries SET state=?2,blocker=?3,
            retry_ms=?4+CASE WHEN ?2='offered' THEN ?5 ELSE (?5 << retry_exponent) END,
            retry_exponent=CASE WHEN ?2='offered' THEN 0 ELSE min(retry_exponent+1,?6) END
-         WHERE outbox=?1 AND state='offered'
-           AND EXISTS (SELECT 1 FROM bot_outbox WHERE id=?1 AND state='typing')",
+         WHERE outbox=?1 AND (state='offered' OR (state='uncertain' AND ?2='offered'))
+           AND EXISTS (SELECT 1 FROM bot_outbox WHERE id=?1 AND
+               (state='typing' OR (state='failed' AND ?2='offered')))",
         params![outbox, state, blocker, ctx.now, RETRY_MS, MAX_RETRY_EXPONENT],
     )?;
     // Later probes may add blockers without overwriting the recorded outcome or an ACK.
@@ -359,6 +360,7 @@ pub(crate) fn reserve(
         "SELECT EXISTS (
            SELECT 1 FROM job_deliveries d JOIN bot_outbox o ON o.id=d.outbox
            WHERE d.outbox=?1 AND o.bot=?2 AND d.state!='acknowledged' AND d.retry_ms<=?3
+             AND NOT EXISTS (SELECT 1 FROM bot_outbox_undelivered older WHERE older.bot=o.bot AND older.id<o.id)
              AND NOT EXISTS (
                SELECT 1 FROM job_delivery_offers f JOIN journal j ON j.id=f.task
                WHERE f.outbox=d.outbox AND (j.state='pending' OR (f.launch=?4 AND j.state!='not_sent'))

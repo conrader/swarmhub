@@ -254,9 +254,10 @@ pub(crate) fn start_serving(w: Workspace) {
     tokio::spawn(super::ci::serve(w.history.clone()));
     let clock = w.clone();
     tokio::spawn(async move {
+        let mut subscriptions = BTreeMap::new();
         loop {
             let _ = tokio::time::timeout(TICK, WAKE.notified()).await;
-            tick(&clock).await;
+            tick(&clock, &mut subscriptions).await;
         }
     });
     tokio::spawn(async move {
@@ -309,10 +310,11 @@ pub(crate) fn recover_outbox(history: &crate::History) {
 }
 
 /// One look: replies, clocks, then the outbox.
-async fn tick(w: &Workspace) {
+async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>) {
     w.parks.retry_reconciliation(&w.history).await;
     if super::any(&w.history) {
         let _ = read_replies(w);
+        let _ = observe_turns(w, subscriptions).await;
         let _ = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
@@ -330,6 +332,181 @@ async fn tick(w: &Workspace) {
         });
     }
     drain(w);
+}
+
+const BUSY_WINDOW_MS: i64 = 30 * 60 * 1_000;
+
+/// Release only delays imposed by a turn. Keep the saved deadline until the
+/// attempt succeeds or transport fails, so a long turn can finish after 10m.
+fn ready_after_busy(ctx: &super::Ctx<'_>, bot: &str, before: Option<i64>) -> rusqlite::Result<()> {
+    ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=0 WHERE bot=?1 AND state='pending'
+        AND (?2 IS NULL OR id<?2) AND retry_after_ms!=0 AND id IN
+        (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')",
+        params![bot, before])?;
+    ctx.db.execute("UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?3 WHERE outbox IN
+        (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending' AND (?2 IS NULL OR id<?2))",
+        params![bot, before, ctx.now])?;
+    Ok(())
+}
+
+/// An exchange reply can join its caller's turn. A background outcome needs a
+/// new turn, and FIFO also holds asks and other deliveries queued behind it.
+fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
+    let first: Option<i64> = ctx.db.query_row(
+        "SELECT min(o.id) FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
+         WHERE o.bot=?1 AND o.state='pending' AND o.cause='outcome' AND o.message IS NULL
+           AND (d.outbox IS NULL OR (d.state='pending' AND d.blocker=?2))",
+        params![bot, Blocker::Busy.text()], |r| r.get(0),
+    )?;
+    ready_after_busy(ctx, bot, first)?;
+    let Some(first) = first else { return Ok(()); };
+    ctx.db.execute(
+        "INSERT OR IGNORE INTO bot_outbox_busy(outbox,original_deadline_ms,last_live_ms)
+         SELECT id,give_up_ms,?2 FROM bot_outbox o WHERE bot=?1 AND state='pending' AND id>=?3
+           AND give_up_ms>?2 AND retry_after_ms<=?2
+           AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id
+               AND (d.state!='pending' OR d.blocker IS NOT ?4))
+           AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)",
+        params![bot, ctx.now, first, Blocker::Busy.text()],
+    )?;
+    ctx.db.execute("UPDATE bot_outbox_busy SET reason='working',last_live_ms=?3 WHERE outbox IN
+        (SELECT id FROM bot_outbox WHERE bot=?1 AND id>=?2 AND state='pending')",
+        params![bot, first, ctx.now])?;
+    ctx.db.execute(
+        "UPDATE bot_outbox AS o SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),retry_after_ms=?2+5000
+         FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.id>=?4 AND o.state='pending'
+           AND (o.give_up_ms!=max(b.original_deadline_ms,o.created_ms+?3) OR o.retry_after_ms<=?2)",
+        params![bot, ctx.now, BUSY_WINDOW_MS, first],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn { Working, Ready, Prompt, Offline, Unknown }
+
+fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Result<()> {
+    match turn {
+        Turn::Working => defer_busy(ctx, target),
+        Turn::Ready => {
+            ctx.db.execute("UPDATE job_deliveries SET retry_ms=0,blocker=NULL
+                WHERE state!='acknowledged' AND blocker=?2 AND outbox IN
+                (SELECT o.id FROM bot_outbox o JOIN bot_outbox_busy b ON b.outbox=o.id
+                 WHERE o.bot=?1 AND o.state='pending' AND b.reason='working')",
+                params![target, Blocker::Busy.text()])?;
+            ready_after_busy(ctx, target, None)?;
+            Ok(())
+        }
+        Turn::Prompt => {
+            // A prompt is reachable. Keep previously earned time without granting a new extension.
+            ctx.db.execute("UPDATE bot_outbox_busy SET reason='prompt',last_live_ms=?2 WHERE outbox IN
+                (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')", params![target, ctx.now])?;
+            Ok(())
+        }
+        Turn::Offline | Turn::Unknown => {
+            // A missing launch is affirmative evidence. Allow one short recheck for
+            // an inconclusive Core read after a recently observed healthy turn.
+            let cutoff = if turn == Turn::Offline { i64::MAX } else { ctx.now - 5000 };
+            ctx.db.execute("UPDATE bot_outbox AS o SET give_up_ms=b.original_deadline_ms
+                FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
+                AND b.last_live_ms<=?2", params![target, cutoff])?;
+            ctx.db.execute("DELETE FROM bot_outbox_busy WHERE last_live_ms<=?2 AND outbox IN
+                (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')", params![target, cutoff])?;
+            ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=?2+2000 WHERE bot=?1 AND state='pending'
+                AND retry_after_ms<=?2 AND id IN (SELECT outbox FROM bot_outbox_busy)", params![target, ctx.now])?;
+            Ok(())
+        }
+    }
+}
+
+/// Refresh a short lease on the delivered handoff only while its own launch is working
+/// on that task. A missed poll or workspace restart cannot grant the whole grace period.
+pub(super) fn observe_handoff(
+    ctx: &super::Ctx<'_>,
+    bot: &str,
+    working_launch: Option<&str>,
+) -> rusqlite::Result<()> {
+    ctx.db.execute(
+        "DELETE FROM bot_handoff_busy WHERE message IN
+        (SELECT id FROM bot_messages WHERE receiver=?1 AND state='open')",
+        [bot],
+    )?;
+    if let Some(key) = working_launch {
+        ctx.db.execute(
+            "INSERT INTO bot_handoff_busy(message,until_ms)
+             SELECT m.id,min(m.delivered_ms+600000,?3+10000)
+             FROM bot_messages m JOIN bot_outbox o ON o.message=m.id AND o.cause='message'
+             JOIN journal t ON t.id=o.task JOIN journal l ON l.launch_key=?2
+             WHERE m.receiver=?1 AND m.kind='handoff' AND m.state='open' AND m.delivered_ms<=?3
+               AND t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
+               AND min(m.delivered_ms+600000,?3+10000)>m.deadline_ms
+               AND NOT EXISTS (SELECT 1 FROM journal j WHERE j.core_id=t.core_id AND j.address=t.address
+                   AND j.created_ms=t.created_ms AND j.id>t.id AND
+                   ((j.kind='task' AND j.state!='not_sent') OR (j.kind='reply' AND j.answers_task IS NULL)))
+               AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND NOT sleeping)",
+            params![bot,key,ctx.now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Follow terminals holding queued outcomes or delivered handoffs. Core signals a change on subscription
+/// too, closing the gap between the status read and subscribing. The clock also polls
+/// for older Cores and lost connections. No database lock is held across a Core call.
+pub(crate) async fn observe_turns(
+    w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
+) -> Result<(), crate::StoreError> {
+    let targets: Vec<String> = w.history.db()?.prepare_cached(
+        "SELECT DISTINCT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot
+         WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
+           OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
+           AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged')
+         UNION SELECT receiver FROM bot_messages WHERE kind='handoff' AND state='open' AND delivered_ms IS NOT NULL",
+    )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut watching = BTreeSet::new();
+    if !targets.is_empty() {
+        let (hello, agents) = tokio::join!(w.core.identify(), w.core.agents());
+        for target in targets {
+            let bot = super::one(&*w.history.db()?, &target)?;
+            let agent = match (&hello, &agents, bot) {
+                (Ok(hello), Ok(agents), Some(bot)) => agent_of(&w.history, &hello.core.id, agents, &bot)
+                    .map(|index| &agents[index]),
+                _ => None,
+            };
+            let turn = match agent {
+                None if hello.is_err() || agents.is_err() => Turn::Unknown,
+                None => Turn::Offline,
+                Some(a) => match (a.status.as_ref().map(|s| s.state.as_str()),
+                    a.launch_key().and_then(|key| w.approvals.waits_on(key).ok())) {
+                    (Some("blocked"), _) | (_, Some(true)) => Turn::Prompt,
+                    (Some("working" | "running"), Some(false)) => Turn::Working,
+                    (Some("idle" | "done"), Some(false)) => Turn::Ready,
+                    _ => Turn::Unknown,
+                },
+            };
+            super::write(&w.history, |ctx| {
+                observe_handoff(ctx, &target, agent.filter(|_| turn == Turn::Working).and_then(Terminal::launch_key))?;
+                update_turn(ctx, &target, turn)
+            })?;
+            if matches!(turn, Turn::Working | Turn::Prompt) && hello.as_ref().is_ok_and(|h| h.supports("events.subscribe"))
+                && let Some(agent) = agent
+            {
+                watching.insert(agent.address.clone());
+                if subscriptions.get(&agent.address).is_none_or(|task| task.is_finished()) {
+                    let core = w.core.clone();
+                    let filter = serde_json::json!({"terminal":agent.address});
+                    subscriptions.insert(agent.address.clone(), tokio::spawn(async move {
+                        core.follow(filter, &WAKE).await;
+                    }));
+                }
+            }
+        }
+    }
+    subscriptions.retain(|address, task| {
+        if watching.contains(address) { return true; }
+        task.abort();
+        false
+    });
+    Ok(())
 }
 
 /// Reads the replies saved since the last look. An agent's hook saves a reply straight into the journal, also
@@ -429,7 +606,7 @@ fn sync_direct_followups(db: &rusqlite::Connection) -> rusqlite::Result<()> {
 struct Waiting {
     mission: Option<i64>,
     completion: bool,
-    helper_followup: bool,
+    background_outcome: bool,
     recoverable: bool,
     id: i64,
     bot: String,
@@ -452,9 +629,11 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     let waiting: Vec<Waiting> = db
         .prepare_cached(
             "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
-                    EXISTS(SELECT 1 FROM helper_followups f WHERE f.outbox=o.id),o.mission
+                    o.cause='outcome' AND o.message IS NULL,o.mission
              FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
              WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
+               AND NOT EXISTS (
+                 SELECT 1 FROM bot_outbox_undelivered older WHERE older.bot=o.bot AND older.id<o.id)
                AND ((d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
                 OR (d.state!='acknowledged' AND d.retry_ms<=?1))
              ORDER BY CASE WHEN d.outbox IS NULL THEN o.created_ms ELSE d.retry_ms END, o.id LIMIT 200",
@@ -467,7 +646,7 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     text: row.get(2)?,
                     completion: row.get(3)?,
                     recoverable: row.get(4)?,
-                    helper_followup: row.get(5)?,
+                    background_outcome: row.get(5)?,
                     mission: row.get(6)?,
                 })
             })?
@@ -493,15 +672,13 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     false
                 } else {
                     let outcome = deliver(&w, &item).await;
-                    if item.recoverable && matches!(outcome, Outcome::Later) {
-                        let _ = super::write(&w.history, |ctx| ctx.db.execute(
-                            "UPDATE bot_outbox SET retry_after_ms=? WHERE id=? AND state='pending'",
-                            params![ctx.now+5_000,item.id]).map(|_| ()));
+                    if matches!(outcome, Outcome::Later) {
+                        let _ = super::write(&w.history, |ctx| rules::retry_unavailable(ctx, item.id));
                     }
                     if let Outcome::Failed(why) = &outcome {
                         let _ = super::write(&w.history, |ctx| rules::untyped(ctx, item.id, why));
                     }
-                    !matches!(outcome, Outcome::Later)
+                    !matches!(outcome, Outcome::Later | Outcome::Deferred)
                 };
                 BUSY.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -516,6 +693,8 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
 
 enum Outcome {
     Typed,
+    /// This attempt already recorded its reason and retry clock.
+    Deferred,
     /// Not now: the agent shows a prompt, or Core is away. The row stays, and its own time limit ends the wait.
     Later,
     Failed(String),
@@ -820,6 +999,14 @@ fn compact_notes(bot: &Bot, auto: crate::bot_agent_settings::Autonomy, needs_ins
     if needs_instructions { notes::instructed(&bot.instructions, &notes) } else { notes }
 }
 
+fn outbox_with_notes(notes: String, request: &str) -> String {
+    if !notes.is_empty() && request.starts_with("FIRST run: ") {
+        format!("{request}\n\n{}", notes.trim_end())
+    } else {
+        notes + request
+    }
+}
+
 // Keep the full request inline whenever possible. A tight first-task envelope can instead
 // reference the same durable row, readable only by the launch to which the desk assigns it.
 fn first_outbox_task(history: &crate::History, key: &str, prefix: String, request: &str,
@@ -827,12 +1014,14 @@ fn first_outbox_task(history: &crate::History, key: &str, prefix: String, reques
     -> Result<Option<(String, bool)>, crate::StoreError>
 {
     if crate::core::validate_task(request).is_err() { return Ok(None); }
-    let text = prefix + request;
+    let text = outbox_with_notes(prefix, request);
     if warm::task_fits(history, key, &text)? { return Ok(Some((text, true))); }
     let notes = compact();
-    let text = format!("{notes}{request}");
+    let text = outbox_with_notes(notes.clone(), request);
     if warm::task_fits(history, key, &text)? { return Ok(Some((text, false))); }
-    let reference = format!("{notes}Read the full task with MCP bot_delivery_read (id {outbox}) or `{} bot delivery-read {outbox}` before acting.", super::command());
+    let first = request.split_once('\n').filter(|(line,_)| line.starts_with("FIRST run: "))
+        .map_or(String::new(), |(line,_)| format!("{line}\n"));
+    let reference = format!("{first}{notes}Read the full task with MCP bot_delivery_read (id {outbox}) or `{} bot delivery-read {outbox}` before acting.", super::command());
     Ok(warm::task_fits(history, key, &reference)?.then_some((reference, false)))
 }
 
@@ -867,12 +1056,20 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     };
     // A pending desk review can precede the terminal's blocked status.
     let Some(launch) = agent.launch_key() else { return Outcome::Later; };
-    if agent.status.as_ref().is_some_and(|status| {
-        status.state == "blocked" || (item.helper_followup && status.state == "working")
-    })
+    if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
         || w.approvals.waits_on(launch).unwrap_or(true)
     {
-        return Outcome::Later;
+        let _ = super::write(&w.history, |ctx| {
+            update_turn(ctx, &item.bot, Turn::Prompt)?;
+            ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=?2+5000 WHERE id=?1 AND state='pending'",
+                params![item.id, ctx.now])?;
+            Ok(())
+        });
+        return Outcome::Deferred;
+    }
+    if item.background_outcome && agent.status.as_ref().is_some_and(|s| s.state == "working") {
+        let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
+        return Outcome::Deferred;
     }
     let key = launch.to_owned();
     // An agent that started before its bot was registered has not read the notes: they go in front, once.
@@ -953,7 +1150,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             Err(_) => return Outcome::Later,
         }
     } else {
-        prefix + &request
+        outbox_with_notes(prefix, &request)
     };
     if crate::core::validate_task(&text).is_err() {
         return Outcome::Failed("it does not fit into one task.".into());
@@ -966,7 +1163,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     };
     let claimed = w.history.db().is_ok_and(|db| {
         db.execute(
-            "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)",
+            "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND retry_after_ms<=?3
+               AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
+               AND NOT EXISTS (SELECT 1 FROM bot_outbox_undelivered older WHERE older.bot=bot_outbox.bot AND older.id<?1)",
             params![item.id, record,now(),item.recoverable],
         ) == Ok(1)
     });
@@ -975,7 +1174,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let _ = w.history.finish(
             record,
             crate::history::State::NotSent,
-            Some("The exchange this belonged to was ended."),
+            Some("The queued delivery was no longer ready to send."),
             None,
         );
         return Outcome::Typed;
@@ -989,7 +1188,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if item.recoverable {
         let settled = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));
         if sent.as_ref().is_ok_and(|receipt| receipt.started != Some(false)) && sent_full_notes { let _ = super::noted(&w.history,&bot.id,&key); }
-        return if matches!(settled,Ok(true)) { Outcome::Later } else { Outcome::Typed };
+        return if matches!(settled,Ok(true)) { Outcome::Deferred } else { Outcome::Typed };
     }
     match sent {
         Ok(_) => {

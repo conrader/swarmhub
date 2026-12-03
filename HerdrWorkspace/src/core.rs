@@ -821,10 +821,15 @@ impl Core {
         prompt: &str,
         probe: &str,
         sent: TerminalSend,
+        observed: impl Fn() -> bool,
         allow_write: impl Fn(bool) -> bool,
     ) -> Result<Delivery, Failure> {
         let TerminalSend { mut delivery, turn } = sent;
         if delivery.started != Some(false) || agent.uses_opencode_api() {
+            return Ok(delivery);
+        }
+        if observed() {
+            delivery.started = Some(true);
             return Ok(delivery);
         }
         let until = Instant::now() + Duration::from_secs(3);
@@ -858,6 +863,10 @@ impl Core {
         let Some(current) = self.still_waiting(agent, turn, &mut delivery).await else {
             return Ok(delivery);
         };
+        if observed() {
+            delivery.started = Some(true);
+            return Ok(delivery);
+        }
         if !allow_write(has_input) {
             return Ok(delivery);
         }
@@ -1329,7 +1338,7 @@ mod tests {
         let delivery = CONNECTIONS
             .scope(connect, async {
                 let sent = core.send(&agent, &typed).await.unwrap();
-                core.recover_send(&agent, &typed, PROMPT, sent, allow_write).await.unwrap()
+                core.recover_send(&agent, &typed, PROMPT, sent, || false, allow_write).await.unwrap()
             })
             .await;
         let calls = server.await.unwrap();

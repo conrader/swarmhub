@@ -54,7 +54,7 @@ import SwiftUI
     }
     @SceneBuilder private var normalScenes: some Scene {
         WindowGroup(AppConstants.name, id: ContentView.windowID) {
-            ContentView(workspaceColorScheme: AppTheme.colorScheme(for: snapshotAppearance ?? appearance))
+            ContentView(workspaceColorScheme: AppTheme.colorScheme(for: snapshotAppearance ?? appearance)).openingExternalLinks()
                 .environmentObject(store)
                 .defaultAppStorage(store.defaults)
                 .frame(minWidth: ChromeMetrics.minimumWidth, minHeight: 500)
@@ -64,17 +64,17 @@ import SwiftUI
             .commands { AppCommands(store: store, updater: updater) }
         WindowGroup("Live terminals", for: TerminalBrowserRequest.self) { $request in
             if let request {
-                WorkspaceTerminals(request: request).environmentObject(store)
+                WorkspaceTerminals(request: request).openingExternalLinks().environmentObject(store)
                     .defaultAppStorage(store.defaults)
                     .preferredColorScheme(AppTheme.colorScheme(for: snapshotAppearance ?? appearance))
             }
         }.defaultSize(width: 740, height: 480)
         Window("Keyboard Shortcuts", id: KeyboardShortcutsView.windowID) {
-            KeyboardShortcutsView()
+            KeyboardShortcutsView().openingExternalLinks()
                 .preferredColorScheme(AppTheme.colorScheme(for: appearance))
         }.windowResizability(.contentSize)
         Window(SetupCopy.windowTitle, id: SetupView.windowID) {
-            SetupView()
+            SetupView().openingExternalLinks()
                 .environmentObject(store)
                 .defaultAppStorage(store.defaults)
                 .preferredColorScheme(AppTheme.colorScheme(for: appearance))
@@ -82,7 +82,7 @@ import SwiftUI
         }.defaultSize(width: SetupView.size.width, height: SetupView.size.height)
             .windowResizability(.contentMinSize)
         Settings {
-            SettingsView()
+            SettingsView().openingExternalLinks()
                 .environmentObject(store)
                 .environmentObject(updater)
                 .defaultAppStorage(store.defaults)

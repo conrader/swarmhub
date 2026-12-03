@@ -57,7 +57,7 @@ struct HerdrTerminalSheet: View {
                 let connection = try store.herdrClient(for: server)
                 if let target {
                     let workspace = try await connection.workspace()
-                    let current = connection.liveAgent(named: HerdrBackend.agentName(botName: bot.name, botID: bot.id), in: workspace)
+                    let current = connection.liveAgent(named: bot.herdrAgentName, in: workspace)
                     guard target.record.matches(server: server.id, core: workspace.core, agent: current?.ref),
                           workspace.templates.first(where: { $0.name == current?.template })?.modelAgent == target.program,
                           current?.status?.state != "working", current?.status?.state != "blocked" else {

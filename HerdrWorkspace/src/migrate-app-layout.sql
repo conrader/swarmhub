@@ -9,5 +9,5 @@ CREATE TABLE IF NOT EXISTS app_layout (
 );
 -- The newest line of a bot's conversation, for the phone's bot list.
 CREATE INDEX IF NOT EXISTS journal_conversation_by_agent ON journal(agent, id) WHERE kind IN ('task', 'reply');
-PRAGMA user_version=99;
+PRAGMA user_version = 102;
 COMMIT;

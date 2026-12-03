@@ -135,7 +135,7 @@ impl Workspace {
         group: Option<group_preview::Binding>,
     ) -> Result<core::Delivery, Failure> {
         let _turn = task_turn(self, &agent.address, agent.created_ms).await;
-        self.send_to_agent_waiting(agent, prompt, group, warm::Wait::Background { queued: false }).await
+        self.send_to_agent_waiting(agent, prompt, group, None, warm::Wait::Background { queued: false }).await
     }
 
     /// `wait`: who waits if the agent was started ahead of its first task and is not ready yet (`warm`).
@@ -144,9 +144,10 @@ impl Workspace {
         agent: &core::Terminal,
         prompt: String,
         group: Option<group_preview::Binding>,
+        record: Option<i64>,
         wait: warm::Wait,
     ) -> Result<core::Delivery, Failure> {
-        warm::send(self, agent, prompt, group, wait).await
+        warm::send(self, agent, prompt, group, record, wait).await
     }
 
     async fn send_opencode(&self, agent: &core::Terminal, prompt: String, group: Option<group_preview::Binding>,
@@ -761,6 +762,12 @@ fn delivery_failure(error: &Failure) -> (DeliveryState, Option<&str>) {
 
 fn record_failure(history: &History, record: i64, error: &Failure) -> Result<(), StoreError> {
     let (state, detail) = delivery_failure(error);
+    // Persist a reachable refusal before publishing not_sent. Reconciliation may
+    // run on the next clock tick or after a restart, without the typed Core error.
+    if matches!(error, Failure::Rejected(kind, _) if matches!(kind.as_str(), "status_mismatch" | "blocked")) {
+        history.db()?.execute("UPDATE bot_outbox_busy SET refused_task=?1 WHERE outbox IN
+            (SELECT id FROM bot_outbox WHERE task=?1 AND state='typing')", [record])?;
+    }
     history.finish(record, state, detail, None)
 }
 
@@ -1690,7 +1697,7 @@ async fn type_recorded_task(
     prompt: String,
     wait: warm::Wait,
 ) -> Result<core::Delivery, Failure> {
-    let outcome = w.send_to_agent_waiting(agent, prompt, None, wait).await;
+    let outcome = w.send_to_agent_waiting(agent, prompt, None, Some(record), wait).await;
     finish_task(&w.history, record, outcome)
 }
 
@@ -1700,13 +1707,16 @@ fn finish_task(
     outcome: Result<core::Delivery, Failure>,
 ) -> Result<core::Delivery, Failure> {
     match outcome {
-        Ok(delivery) => {
+        Ok(mut delivery) => {
             let state = if delivery.started == Some(false) {
                 DeliveryState::StartNotObserved
             } else {
                 DeliveryState::Sent
             };
-            history.finish(record, state, None, None).map_err(|_| Failure::Uncertain)?;
+            let saved = history.finish_state(record, state, None, None).map_err(|_| Failure::Uncertain)?;
+            if delivery.started == Some(false) && saved == "sent" {
+                delivery.started = Some(true);
+            }
             Ok(delivery)
         }
         Err(error) => {
@@ -1772,7 +1782,7 @@ async fn deliver_completion(
     }) else {
         return;
     };
-    let outcome = warm::send_completion(w, core, current, key, text.to_owned()).await;
+    let outcome = warm::send_completion(w, core, current, key, record, text.to_owned()).await;
     let state = match outcome {
         Ok(delivery) if delivery.started == Some(false) => DeliveryState::StartNotObserved,
         Ok(_) => DeliveryState::Sent,
