@@ -361,6 +361,9 @@ enum TurnWaitCopy {
     static let modelSwitch = "waitingForModelSwitch"
     static let steerRefused = "currentTurnSteerRefused"
     static let busyCore = "waitingForCore"
+    /// When the message first started its turn (seconds since 1970), kept while it waits so its reply row, made again
+    /// later, says that time and never reads later than the messages sent while it waited.
+    static let turnStarted = "turnStartedAt"
     static let busyAddress = "waitingForAgent"
     static let busyCreated = "waitingForLaunch"
     static func clearDestination(of bubble: ChatMessage) {

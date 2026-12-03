@@ -332,6 +332,9 @@ extension AppStore {
            assistant.content.isEmpty, assistant.deliveryReceipt == nil,
            let assistantIndex = bot.messages.firstIndex(where: { $0 === assistant }) {
             bot.messages.remove(at: assistantIndex)
+            if user.metadata[TurnWaitCopy.turnStarted] == nil {
+                user.metadata[TurnWaitCopy.turnStarted] = String(assistant.createdAt.timeIntervalSince1970)
+            }
             if case .error(let busy as HerdrClient.BusySession) = end {
                 user.metadata[TurnWaitCopy.modelSwitch] = busy.waitingForModelSwitch ? "1" : nil
                 user.metadata[TurnWaitCopy.busyCore] = busy.core

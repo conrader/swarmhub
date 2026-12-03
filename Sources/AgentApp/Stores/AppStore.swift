@@ -550,7 +550,9 @@ import UserNotifications
         let files: [HerdrClient.TaskFile]
         do { files = herdr ? try user.attachments.map(attachmentEncoder.taskFile(for:)) : [] }
         catch { presentError(error.localizedDescription, reason: .attachment, bot: bot); return false }
-        let assistant = ChatMessage(role: .assistant, content: "", createdAt: now(), isStreaming: true, metadata: [TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
+        // A message that already started a turn and then waited for its bot keeps that turn's time.
+        let started = user.metadata.removeValue(forKey: TurnWaitCopy.turnStarted).flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:))
+        let assistant = ChatMessage(role: .assistant, content: "", createdAt: started ?? now(), isStreaming: true, metadata: [TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
         if let index = conversation.messages.firstIndex(where: { $0 === user }) { conversation.messages.insert(assistant, at: index + 1) } else { conversation.messages.append(assistant) }
         let turn = beginTurn(in: conversation, bot: bot, assistant: assistant)
         turn.awaitingSteerCapability = (activeBackend as? HerdrBackend)?.steers == true
