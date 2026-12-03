@@ -630,6 +630,42 @@ struct Waiting {
     id: i64,
     bot: String,
     text: String,
+    /// Notices waiting right behind this one that go into the same task, one section each (oldest first).
+    merged: Vec<Merged>,
+}
+
+/// A notice typed as a section of another's task.
+struct Merged {
+    id: i64,
+    text: String,
+    /// A job or helper outcome: it needs a turn of its own and is not typed into a working agent.
+    outcome: bool,
+}
+
+/// Which waiting rows are notices that share one task: job wakes, helper follow-ups and SwarmHub notes. Messages,
+/// their outcomes, check-ins, completions, and steps of goals and missions each keep a turn of their own.
+const MERGES: &str = "o.cause IN ('outcome','note') AND o.message IS NULL AND o.work IS NULL AND o.goal IS NULL
+    AND o.mission IS NULL AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)";
+/// Between the sections of a merged task.
+const SECTION: &str = "\n\n---\n\n";
+
+/// The notices queued right behind `carrier` that can share its task: the run of mergeable rows that are ready
+/// to type, up to the first row that is not (FIFO order stays as it was).
+fn mergeable_behind(db: &rusqlite::Connection, bot: &str, carrier: i64) -> rusqlite::Result<Vec<Merged>> {
+    let rows = db
+        .prepare_cached(&format!(
+            "SELECT o.id,o.text,o.cause='outcome',
+                    {MERGES} AND o.state='pending' AND o.give_up_ms>?3 AND o.retry_after_ms<=?3
+                    AND coalesce(f.cancelled,0)=0 AND (o.cause='note' OR b.takes_messages OR f.task IS NOT NULL)
+             FROM bot_outbox_undelivered u JOIN bot_outbox o ON o.id=u.id JOIN bots b ON b.id=o.bot
+             LEFT JOIN helper_followups f ON f.outbox=o.id
+             WHERE u.bot=?1 AND u.id>?2 ORDER BY u.id LIMIT 64"
+        ))?
+        .query_map(params![bot, carrier, now()], |row| {
+            Ok((Merged { id: row.get(0)?, text: row.get(1)?, outcome: row.get(2)? }, row.get::<_, bool>(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().map_while(|(row, merges)| merges.then_some(row)).collect())
 }
 
 /// A deferred row this old no longer waits for another task: it is delivered on its own.
@@ -703,9 +739,9 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
         db = reopened;
     }
     let waiting: Vec<Waiting> = db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
-                    o.cause='outcome' AND o.message IS NULL,o.mission
+                    o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES}
              FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
              WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
                AND NOT EXISTS (
@@ -713,10 +749,10 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                AND ((d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
                 OR (d.state!='acknowledged' AND d.retry_ms<=?1))
              ORDER BY CASE WHEN d.outbox IS NULL THEN o.created_ms ELSE d.retry_ms END, o.id LIMIT 200",
-        )
+        ))
         .and_then(|mut rows| {
             rows.query_map([now()], |row| {
-                Ok(Waiting {
+                Ok((Waiting {
                     id: row.get(0)?,
                     bot: row.get(1)?,
                     text: row.get(2)?,
@@ -724,8 +760,15 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     recoverable: row.get(4)?,
                     background_outcome: row.get(5)?,
                     mission: row.get(6)?,
-                })
+                    merged: Vec::new(),
+                }, row.get::<_, bool>(7)?))
             })?
+            .map(|row| row.map(|(mut item, merges)| {
+                if merges && !item.completion {
+                    item.merged = mergeable_behind(&db, &item.bot, item.id).unwrap_or_default();
+                }
+                item
+            }))
             .collect()
         })
         .unwrap_or_default();
@@ -1170,7 +1213,8 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         });
         return Outcome::Deferred;
     }
-    if item.background_outcome && agent.status.as_ref().is_some_and(|s| s.state == "working") {
+    let working = agent.status.as_ref().is_some_and(|s| s.state == "working");
+    if item.background_outcome && working {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
         return Outcome::Deferred;
     }
@@ -1259,6 +1303,36 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if crate::core::validate_task(&text).is_err() {
         return Outcome::Failed("it does not fit into one task.".into());
     }
+    // Notices queued behind this one become sections of the same task, oldest first, as many as fit. An outcome
+    // is not typed into a working agent: it and everything behind it wait for a turn of their own.
+    let room = crate::core::MAX_TASK_BYTES.saturating_sub(text.len());
+    let mut merging: Vec<&Merged> = Vec::new();
+    let mut extra = 0;
+    for row in item.merged.iter().take_while(|row| !(working && row.outcome)) {
+        extra += SECTION.len() + row.text.len();
+        if extra > room {
+            break;
+        }
+        merging.push(row);
+    }
+    while !merging.is_empty() {
+        let sections = std::iter::once(request.as_str())
+            .chain(merging.iter().map(|row| row.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(SECTION);
+        match compose(&sections) {
+            // Every section is typed inline (`delivery-read` shows only the carrier), and merging never costs the
+            // agent its full standing notes.
+            Ok(Some((task, whole))) if task.contains(&sections) && (whole || !full)
+                && crate::core::validate_task(&task).is_ok() => {
+                (text, full, request) = (task, whole, sections);
+                break;
+            }
+            Ok(_) => { merging.pop(); }
+            Err(_) => return Outcome::Later,
+        }
+    }
+    let merging: Vec<(i64, &str)> = merging.into_iter().map(|row| (row.id, row.text.as_str())).collect();
     // Quiet tells and notices ride in front, oldest first, as many as fit into the task.
     let deferred = w.history.db().ok().and_then(|db| take_deferred(&db, &bot.id).ok()).unwrap_or_default();
     let room = crate::core::MAX_TASK_BYTES.saturating_sub(text.len());
@@ -1296,9 +1370,11 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let claimed = w.history.db().is_ok_and(|db| {
         db.execute(
             "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND retry_after_ms<=?3
+               AND (?5 IS NULL OR text=?5)
                AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
                AND NOT EXISTS (SELECT 1 FROM bot_outbox_undelivered older WHERE older.bot=bot_outbox.bot AND older.id<?1)",
-            params![item.id, record,now(),item.recoverable],
+            // A main note that took new flags since it was read is read again (a mission's request was resized).
+            params![item.id, record,now(),item.recoverable,item.mission.is_none().then_some(&item.text)],
         ) == Ok(1)
     });
     if !claimed {
@@ -1317,6 +1393,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         warm::Wait::Background { queued: true }
     };
     let sent = crate::deliver_task_waiting(w.clone(), agent, record, text, wait).await;
+    if sent.is_ok() && !merging.is_empty() {
+        let _ = super::write(&w.history, |ctx| rules::merged(ctx, &merging, item.id, record));
+    }
     if sent.is_ok() && !riding.is_empty() {
         let _ = super::write(&w.history, |ctx| rules::rode(ctx, &riding, item.id, record));
     }

@@ -1155,9 +1155,7 @@ pub(crate) fn typed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
 /// journal confirms the task was sent. Anything less leaves them deferred, to ride again: a repeat is better
 /// than a tell that is lost.
 pub(crate) fn rode(ctx: &Ctx<'_>, rows: &[i64], carrier: i64, task: i64) -> rusqlite::Result<()> {
-    let sent: bool = ctx.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM journal WHERE id=?1 AND state='sent')", [task], |row| row.get(0))?;
-    if !sent {
+    if !task_sent(ctx, task)? {
         return Ok(());
     }
     for row in rows {
@@ -1170,6 +1168,29 @@ pub(crate) fn rode(ctx: &Ctx<'_>, rows: &[i64], carrier: i64, task: i64) -> rusq
         }
     }
     Ok(())
+}
+
+/// Notices typed as sections of `carrier`'s task are typed with that task, once the journal confirms it was sent.
+/// A row that is no longer waiting, or whose text changed meanwhile (a main note took new flags), is left as it
+/// is and typed on its own: a repeat is better than a notice that is lost.
+pub(crate) fn merged(ctx: &Ctx<'_>, rows: &[(i64, &str)], carrier: i64, task: i64) -> rusqlite::Result<()> {
+    if !task_sent(ctx, task)? {
+        return Ok(());
+    }
+    for (row, text) in rows {
+        if ctx.db.execute(
+            "INSERT INTO bot_outbox_rides(outbox,carrier,task)
+             SELECT id,?2,?3 FROM bot_outbox WHERE id=?1 AND state='pending' AND text=?4",
+            params![row, carrier, task, text],
+        )? == 1 {
+            typed(ctx, *row)?;
+        }
+    }
+    Ok(())
+}
+
+fn task_sent(ctx: &Ctx<'_>, task: i64) -> rusqlite::Result<bool> {
+    ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM journal WHERE id=?1 AND state='sent')", [task], |row| row.get(0))
 }
 
 /// The text of an outbox row could not be typed. An ask or a hand-off ends as not answered, and its sender is

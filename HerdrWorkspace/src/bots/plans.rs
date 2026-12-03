@@ -973,29 +973,54 @@ pub(crate) fn note_main(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     if ctx.now - last < seconds(ctx.set.initiative_seconds) {
         return Ok(0);
     }
+    // A note that still waits to be typed takes the new lines, up to its five, instead of costing another turn.
+    let waiting: Option<(i64, Vec<String>)> = ctx
+        .db
+        .query_row(
+            "SELECT id,text FROM bot_outbox WHERE bot=?1 AND cause='note' AND state='pending'
+               AND goal IS NULL AND mission IS NULL AND substr(text,1,length(?2))=?2
+             ORDER BY id DESC LIMIT 1",
+            params![main.id, notes::MAIN_LEAD],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .and_then(|(id, text)| notes::main_note_lines(&text).map(|lines| (id, lines)))
+        .filter(|(_, lines)| lines.len() < FLAGS_PER_NOTE);
+    let room = FLAGS_PER_NOTE - waiting.as_ref().map_or(0, |(_, lines)| lines.len());
     let flags: Vec<(i64, String)> = ctx
         .db
         .prepare_cached(
             "SELECT id,text FROM bot_flags WHERE told_ms IS NULL AND at_ms>?1 ORDER BY id LIMIT ?2",
         )?
         .query_map(
-            params![ctx.now - FLAG_AGE_MS, FLAGS_PER_NOTE as i64],
+            params![ctx.now - FLAG_AGE_MS, room as i64],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?
         .collect::<Result<_, _>>()?;
     if flags.is_empty() {
         return Ok(0);
     }
-    let lines: Vec<String> = flags.iter().map(|(_, text)| text.clone()).collect();
-    post(
-        ctx,
-        Post {
-            bot: &main.id,
-            text: &notes::main_note(&lines),
-            cause: "note",
-            ..Post::default()
-        },
-    )?;
+    let new = flags.iter().map(|(_, text)| text.clone());
+    match waiting {
+        Some((id, mut lines)) => {
+            lines.extend(new);
+            ctx.db.execute(
+                "UPDATE bot_outbox SET text=?2 WHERE id=?1 AND state='pending'",
+                params![id, notes::main_note(&lines)],
+            )?;
+        }
+        None => {
+            post(
+                ctx,
+                Post {
+                    bot: &main.id,
+                    text: &notes::main_note(&new.collect::<Vec<_>>()),
+                    cause: "note",
+                    ..Post::default()
+                },
+            )?;
+        }
+    }
     for (id, _) in &flags {
         ctx.db.execute(
             "UPDATE bot_flags SET told_ms=?2 WHERE id=?1",
@@ -2271,6 +2296,8 @@ mod tests {
                 .contains("Triage this alert under the standing approvals.")
         );
         // At most one note in five minutes: what is flagged meanwhile waits and goes out together.
+        // (The first note was typed meanwhile: a note still waiting would take the new lines instead.)
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='typed' WHERE id=?1", [waiting[0].0]).unwrap();
         testing::at(&history, NOON + 2_000, &set, |ctx| {
             flag(
                 ctx,
@@ -2289,7 +2316,7 @@ mod tests {
             0,
             "told once"
         );
-        assert_eq!(outbox(&history).len(), 2);
+        assert_eq!(outbox(&history).len(), 1, "a second note, behind the typed one");
 
         // "Takes initiative" off: the main bot is told nothing, and old news is not told later.
         crate::bots::register(
@@ -2355,5 +2382,44 @@ mod tests {
             testing::at(&history, NOON + 210 * MINUTE, &set, note_main),
             0
         );
+    }
+
+    #[test]
+    fn a_waiting_main_note_absorbs_new_flags() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = utc();
+        let lines = |range: std::ops::Range<usize>| {
+            range.map(|n| format!("Problem {n} needs a look.")).collect::<Vec<_>>()
+        };
+        let raise = |at: i64, range: std::ops::Range<usize>| {
+            testing::at(&history, at, &set, |ctx| {
+                for (n, line) in range.clone().zip(lines(range.clone())) {
+                    flag(ctx, "machine", &format!("machine:{n}"), &line)?;
+                }
+                Ok(())
+            })
+        };
+        raise(NOON, 0..2);
+        assert_eq!(testing::at(&history, NOON + 1_000, &set, note_main), 2);
+        // Three more while the first note still waits: they join it, and no second row is posted.
+        raise(NOON + 2_000, 2..5);
+        assert_eq!(testing::at(&history, NOON + 5 * MINUTE + 1_000, &set, note_main), 3);
+        let waiting = outbox(&history);
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].3, notes::main_note(&lines(0..5)));
+        // The note holds five flags at most: the sixth starts a new note.
+        raise(NOON + 6 * MINUTE, 5..6);
+        assert_eq!(testing::at(&history, NOON + 11 * MINUTE + 2_000, &set, note_main), 1);
+        let waiting = outbox(&history);
+        assert_eq!(waiting.len(), 2, "{waiting:?}");
+        assert_eq!(waiting[0].3, notes::main_note(&lines(0..5)));
+        assert_eq!(waiting[1].3, notes::main_note(&lines(5..6)));
+        // A note already on its way is not changed: the next flag gets a note of its own.
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='typed' WHERE id=?1", [waiting[1].0]).unwrap();
+        raise(NOON + 12 * MINUTE, 6..7);
+        assert_eq!(testing::at(&history, NOON + 17 * MINUTE + 3_000, &set, note_main), 1);
+        let waiting = outbox(&history);
+        assert_eq!(waiting.len(), 2, "{waiting:?}");
+        assert_eq!(waiting[1].3, notes::main_note(&lines(6..7)));
     }
 }

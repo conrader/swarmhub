@@ -347,6 +347,8 @@ pub(crate) fn promise(cmd: &str, id: i64, what: &str, due_ms: i64, zone: chrono_
     )
 }
 
+const MAIN_NOTE_END: &str = "(Look into this first when looking only reads: a terminal, a status, a log. Do not ask whether you may look. Triage this alert under the standing approvals. Report the verified outcome or the specific decision still needed.)";
+
 pub(crate) fn main_note(lines: &[String]) -> String {
     let mut note = format!("{MAIN_LEAD} The person did not write this.\n");
     for line in lines {
@@ -354,8 +356,19 @@ pub(crate) fn main_note(lines: &[String]) -> String {
         note.push_str(line);
         note.push('\n');
     }
-    note.push_str("(Look into this first when looking only reads: a terminal, a status, a log. Do not ask whether you may look. Triage this alert under the standing approvals. Report the verified outcome or the specific decision still needed.)");
+    note.push_str(MAIN_NOTE_END);
     note
+}
+
+/// The lines of a note `main_note` wrote, or `None` for any other text (also one whose lines it cannot tell apart).
+pub(crate) fn main_note_lines(note: &str) -> Option<Vec<String>> {
+    let body = note
+        .strip_prefix(MAIN_LEAD)?
+        .strip_prefix(" The person did not write this.\n")?
+        .strip_suffix(MAIN_NOTE_END)?;
+    body.split_terminator('\n')
+        .map(|line| line.strip_prefix("- ").map(str::to_owned))
+        .collect()
 }
 
 /// Whether a reply to a recurring check-in says that there is nothing to tell.
