@@ -1,8 +1,5 @@
 import Foundation
-#if canImport(BotAvatarsKit)
-// SwarmHub for iPhone compiles the kit into the app itself (Apps/iOS), so there is no module to import there.
 @preconcurrency import BotAvatarsKit
-#endif
 
 /// Grok shape word → the BotAvatarsKit body drawn for it. The word stays the stored truth; the body is resolved at
 /// render. Where the kit has no matching body the nearest one is used and flagged `approximate`:
