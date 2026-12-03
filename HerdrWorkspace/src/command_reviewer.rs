@@ -113,7 +113,11 @@ impl Advice {
         if let Some(id) = self.bot_id.as_ref() {
             let candidate = async {
                 let templates = w.core.templates().await.ok()?;
-                let bot = bots::one(&*w.history.db().ok()?, id).ok()??;
+                // A reviewer bot on a quota fallback reviews on the fallback's model, or not at all.
+                let bot = {
+                    let db = w.history.db().ok()?;
+                    bots::quota_fallback::launch_as(&db, &bots::one(&db, id).ok()??)
+                };
                 let defaults = bots::Settings::load(&*w.history.db().ok()?).ok()?.default_models;
                 let candidate = Candidate::resolve(
                     &bot,

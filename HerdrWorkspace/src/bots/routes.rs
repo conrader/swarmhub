@@ -226,6 +226,7 @@ fn forget(ctx: &super::Ctx<'_>, bot: &Bot) -> rusqlite::Result<()> {
         "UPDATE bots SET removed_ms=?2,main=0 WHERE id=?1",
         rusqlite::params![bot.id, ctx.now],
     )?;
+    super::quota_fallback::forget(ctx.db, &bot.id)?;
     Ok(())
 }
 
@@ -985,6 +986,21 @@ mod tests {
     use super::*;
     use crate::bots::{plans::When, testing};
     use rusqlite::params;
+
+    #[test]
+    fn removing_a_bot_forgets_its_quota_fallback() {
+        let (_scratch, history) = testing::journal(&["Main", "Gem"]);
+        let gem = testing::bot(&history, "Gem");
+        crate::bots::register(&history.db().unwrap(), &Registration { id: gem.id.clone(), fallback: Some(false), ..Registration::default() }, 2_000)
+            .unwrap()
+            .unwrap();
+        history.db().unwrap().execute("INSERT INTO bot_state(key,value) VALUES('quota_fallback:gem-id','{}')", []).unwrap();
+        crate::bots::write(&history, |ctx| forget(ctx, &gem)).unwrap();
+        let left: i64 = history.db().unwrap().query_row(
+            "SELECT (SELECT count(*) FROM bot_fallback_off)+(SELECT count(*) FROM bot_state WHERE key LIKE 'quota_fallback:%')",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
 
     #[test]
     fn saving_default_models_stamps_the_change_once() {

@@ -349,35 +349,8 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             plans::note_main(ctx)?;
             Ok(())
         });
-        let back = super::write(&w.history, super::quota_fallback::due_back).unwrap_or_default();
-        end_for_quota(w, &back).await;
     }
     drain(w);
-}
-
-/// Ends the fallback agents of bots that went back to their own model, so the next delivery starts each one
-/// on its saved template and model.
-async fn end_for_quota(w: &Workspace, bots: &[String]) {
-    if bots.is_empty() {
-        return;
-    }
-    let (Ok(hello), Ok(agents)) = (w.core.identify().await, w.core.agents().await) else {
-        return;
-    };
-    let mut ending: Vec<usize> = Vec::new();
-    for id in bots {
-        if let Ok(Some(bot)) = w.history.db().map(|db| super::one(&db, id)).unwrap_or(Ok(None))
-            && let Some(index) = agent_of(&w.history, &hello.core.id, &agents, &bot)
-        {
-            ending.push(index);
-        }
-    }
-    ending.sort_unstable();
-    ending.dedup();
-    for index in ending {
-        let _ = w.core.end(&agents[index]).await;
-    }
-    kick();
 }
 
 const BUSY_WINDOW_MS: i64 = 30 * 60 * 1_000;
@@ -1118,19 +1091,31 @@ pub(crate) fn bot_model(
     }
 }
 
+/// The template and model a new agent of `bot` starts on: during a quota fallback the fallback's
+/// (`quota_fallback::active`), else the bot's own as `bot_template` and `bot_model` resolve them.
+pub(crate) fn launch_template_model<'a>(
+    db: &rusqlite::Connection,
+    bot: &Bot,
+    templates: &'a [crate::core::Template],
+    catalog: &crate::runtimes::Catalog,
+    defaults: &std::collections::BTreeMap<String, String>,
+) -> Result<(&'a crate::core::Template, Option<String>), String> {
+    let bot = super::quota_fallback::launch_as(db, bot);
+    let template = bot_template(&bot, templates, catalog)
+        .ok_or_else(|| format!("Herdr has no template {:?} to start its agent from.", bot.template))?;
+    Ok((template, bot_model(&bot, template, catalog, defaults)))
+}
+
 /// Starts a bot using its saved profile, registered model, instructions and projects.
 async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result<Terminal, String> {
-    // During a quota fallback the agent starts on the fallback's template and model; the saved ones stay.
-    let bot = &super::quota_fallback::launch_as(&*w.history.db().map_err(|_| STORAGE)?, bot);
     let templates = w.core.templates().await.map_err(crate::helpers::explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
-    let template = bot_template(bot, &templates, &catalog)
-        .ok_or_else(|| format!("Herdr has no template {:?} to start its agent from.", bot.template))?;
-    let defaults = {
+    // During a quota fallback the agent starts on the fallback's template and model; the saved ones stay.
+    let (template, model_id) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
-        Settings::load(&db).map_err(|_| STORAGE)?.default_models
+        let defaults = Settings::load(&db).map_err(|_| STORAGE)?.default_models;
+        launch_template_model(&db, bot, &templates, &catalog, &defaults)?
     };
-    let model_id = bot_model(bot, template, &catalog, &defaults);
     let (profile, name, projects) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
         let profiles: Vec<(i64, String)> = db
@@ -1583,7 +1568,7 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
                     .template
                     .clone()
                     .unwrap_or_else(|| super::quota_fallback::launch_as(&db, &bot).template);
-                if let Some(event) = super::quota_fallback::quota_event(&template, &status.msg, at) {
+                if let Some(event) = super::quota_fallback::status_event(&db, &template, &status.msg, at) {
                     quota_errors.push((idx, *bot, key.to_owned(), event, status.msg.clone()));
                 }
             }
@@ -1722,6 +1707,29 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             let _ = w.core.end(&agents[idx]).await;
             kick();
         }
+    }
+    // Bots whose quota wait is over go back to their own model once idle: their fallback agent is ended, and the
+    // next delivery starts the saved one. An agent that works or waits at a prompt keeps its bot where it is.
+    let working: Vec<String> = w.history.db().ok().map(|db| {
+        agents.iter()
+            .filter(|agent| agent.require_live().is_ok()
+                && agent.status.as_ref().is_some_and(|status| matches!(status.state.as_str(), "working" | "running" | "blocked")))
+            .filter_map(|agent| match super::of_launch(&db, agent.launch_key()?) {
+                Ok(Who::Bot(bot)) => Some(bot.id),
+                _ => None,
+            })
+            .collect()
+    }).unwrap_or_default();
+    let back = super::write(&w.history, |ctx| super::quota_fallback::due_back(ctx, &working)).unwrap_or_default();
+    for id in &back {
+        if let Ok(Some(bot)) = w.history.db().map(|db| super::one(&db, id)).unwrap_or(Ok(None))
+            && let Some(index) = agent_of(&w.history, &hello.core.id, &agents, &bot)
+        {
+            let _ = w.core.end(&agents[index]).await;
+        }
+    }
+    if !back.is_empty() {
+        kick();
     }
 
     // Recover Gemini CLI sessions stuck working after a cancelled/refused turn, or detect mid-session expired auth.

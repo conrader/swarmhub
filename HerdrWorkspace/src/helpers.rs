@@ -634,9 +634,8 @@ fn on_demand_candidates(
         fit(templates, catalog, &candidate).ok().map(|_| candidate)
     };
     if let Ok(crate::bots::Who::Bot(bot)) = crate::bots::of_launch(db, key)
-        && let Some(template) = crate::bots::desk::bot_template(&bot, templates, catalog)
+        && let Ok((template, model)) = crate::bots::desk::launch_template_model(db, &bot, templates, catalog, defaults)
     {
-        let model = crate::bots::desk::bot_model(&bot, template, catalog, defaults);
         candidates.extend(pick_for_template(template, model.as_deref()));
     }
     if let Some(default_template) = crate::bots::desk::configured_template("", templates, catalog) {
@@ -1061,6 +1060,23 @@ mod tests {
         assert_eq!(*with_quota(&db, &codex_tier, &policy, &templates, &catalog), Tier { template: "swarmhub-claude".into(), model: "opus".into() });
         db.execute("DELETE FROM bot_state WHERE key='quota_out:Codex'", []).unwrap();
         assert_eq!(*with_quota(&db, &codex_tier, &policy, &templates, &catalog), codex_tier);
+    }
+
+    #[test]
+    fn a_bots_helper_follows_its_quota_fallback() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let key = crate::bots::testing::session(&history, "Main", "t1");
+        let bot = crate::bots::testing::bot(&history, "Main");
+        let now = crate::history::now();
+        let event = crate::bots::quota_fallback::QuotaEvent { provider: "Antigravity".into(), until_ms: now + 3_600_000, stated: false };
+        let set = crate::bots::Settings::default();
+        crate::bots::testing::at(&history, now, &set, |ctx| {
+            crate::bots::quota_fallback::on_quota(ctx, &bot, Some(&key), &event, "RESOURCE_EXHAUSTED")
+        });
+        let db = history.db().unwrap();
+        let tier = resolve_on_demand_tier(&db, &key, None, &[codex], &catalog).unwrap();
+        assert_eq!(tier, Tier { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() });
     }
 
     #[test]

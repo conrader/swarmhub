@@ -1,8 +1,10 @@
 //! Quota fallback: a bot whose provider says its quota or usage limit is used up keeps working on the fleet's
 //! fallback model, with the chat so far, until the quota resets; then it goes back.
 //!
-//! - Detection is `quota_event` alone: one table of wordings per program. Anything else (a sign-in error, a
-//!   crash that mentions a limit) is not a quota event and never switches a bot.
+//! - Detection is `quota_event`: one table of wordings per program, read from an agent's `error` status. Anything
+//!   else (a sign-in error, a crash that mentions a limit) is not a quota event and never switches a bot.
+//!   `status_event` also counts an `error` status whose provider has a usage reading at 100 % (`ai_quota`). A
+//!   bot's reply is its answer and is never read for quota errors. Each agent's error counts once.
 //! - A switch is not an edit: the bot's saved template and model stay. `bot_state` `quota_fallback:<bot>`
 //!   records `{from, to, since_ms, until_ms, reason, strikes, …}` and a launch during the fallback uses `to`.
 //! - `bot_state` `quota_out:<provider>` remembers until when a provider said it is out; with a Codex reading
@@ -23,6 +25,8 @@ const REPEAT_MS: i64 = 60 * MINUTE_MS;
 const SWITCH_GAP_MS: i64 = 10 * MINUTE_MS;
 /// Going back waits for this long without a turn.
 const IDLE_MS: i64 = 10 * MINUTE_MS;
+/// A typed task without a reply this young is a turn still going on.
+const LONG_TURN_MS: i64 = 2 * 60 * MINUTE_MS;
 /// The carry-over a new agent reads with its first task.
 pub(crate) const CARRY_LIMIT: usize = 8 * 1024;
 
@@ -30,6 +34,8 @@ pub(crate) const CARRY_LIMIT: usize = 8 * 1024;
 pub(crate) struct QuotaEvent {
     pub(crate) provider: String,
     pub(crate) until_ms: i64,
+    /// The provider said when it resets.
+    pub(crate) stated: bool,
 }
 
 /// What a template's program is, by the template's name (`swarmhub-codex` or `codex`).
@@ -119,9 +125,23 @@ pub(crate) fn quota_event(template: &str, text: &str, now_ms: i64) -> Option<Quo
     if !table(agent).iter().any(|wording| lower.contains(wording)) && !too_many_requests(&lower) {
         return None;
     }
-    let until_ms = reset_at(text, now_ms).filter(|until| *until > now_ms).unwrap_or(now_ms + DEFAULT_MS);
-    Some(QuotaEvent { provider: provider(template)?.to_owned(), until_ms })
+    let reset = reset_at(text, now_ms).filter(|until| *until > now_ms);
+    let until_ms = reset.unwrap_or(now_ms.saturating_add(DEFAULT_MS)).min(now_ms.saturating_add(MAX_MS));
+    Some(QuotaEvent { provider: provider(template)?.to_owned(), until_ms, stated: reset.is_some() })
 }
+
+/// An agent in `error` status: the quota event its message names, or, when the message says nothing we know,
+/// a saved usage reading at 100 % for its provider (until that window resets).
+pub(crate) fn status_event(db: &Connection, template: &str, msg: &str, now_ms: i64) -> Option<QuotaEvent> {
+    quota_event(template, msg, now_ms).or_else(|| {
+        let name = provider(template)?;
+        let (_, until) = crate::ai_quota::exhausted(db, now_ms).ok()?.into_iter().find(|(out, _)| out == name)?;
+        Some(QuotaEvent { provider: name.to_owned(), until_ms: until.min(now_ms.saturating_add(MAX_MS)), stated: true })
+    })
+}
+
+/// A reset further away than this is not believed: the default wait applies.
+const SANE_MS: i64 = 30 * 24 * 60 * MINUTE_MS;
 
 /// When the message says the limit resets: a Unix time after `|` (Claude), a span ("in 2h 13m", "after 45
 /// minutes") or a clock time ("resets 3pm (Europe/Warsaw)", "try again at 15:05").
@@ -130,27 +150,39 @@ fn reset_at(text: &str, now_ms: i64) -> Option<i64> {
         && tail.len() == 10
         && tail.bytes().all(|b| b.is_ascii_digit())
     {
-        return tail.parse::<i64>().ok().map(|seconds| seconds * 1_000);
+        return tail
+            .parse::<i64>()
+            .ok()
+            .and_then(|seconds| seconds.checked_mul(1_000))
+            .filter(|at| *at > now_ms && *at - now_ms <= SANE_MS);
     }
+    // Every position is found in, and sliced from, the lowercase text; the original is read only for a zone's
+    // name, whose case matters.
     let lower = text.to_lowercase();
     for lead in ["try again in ", "retry in ", "resets in ", "reset in ", "reset after ", "resets after ",
         "retry after ", "available in ", "again in "] {
         if let Some(at) = lower.find(lead)
             && let Some(span) = span_ms(&lower[at + lead.len()..])
         {
-            return Some(now_ms + span);
+            return now_ms.checked_add(span);
         }
     }
-    // Positions found in the lowercase text hold in the original only when lowercasing kept every length.
-    let source = if lower.len() == text.len() { text } else { lower.as_str() };
     for lead in ["resets at ", "reset at ", "try again at ", "available at ", "resets "] {
         if let Some(at) = lower.find(lead)
-            && let Some(until) = clock_at(&source[at + lead.len()..], now_ms)
+            && let Some(until) = clock_at(&lower[at + lead.len()..], named_zone(text), now_ms)
         {
             return Some(until);
         }
     }
     None
+}
+
+/// The first "(Area/City)" in the text that names a time zone.
+fn named_zone(text: &str) -> Option<chrono_tz::Tz> {
+    text.split('(')
+        .skip(1)
+        .filter_map(|part| part.split_once(')'))
+        .find_map(|(name, _)| name.trim().parse().ok())
 }
 
 /// "2h13m", "2 hours 13 minutes", "45 minutes", "13.5s": the span at the start of `text`.
@@ -176,12 +208,12 @@ fn span_ms(text: &str) -> Option<i64> {
         rest = after[unit_len..].trim_start_matches([' ', ',']);
         rest = rest.strip_prefix("and ").unwrap_or(rest);
     }
-    (total >= 1_000.0).then_some(total as i64)
+    (total.is_finite() && (1_000.0..=SANE_MS as f64).contains(&total)).then_some(total as i64)
 }
 
-/// "3pm", "3:05 PM", "15:05", optionally "(Europe/Warsaw)" after it: the next such time after `now_ms`, in
-/// that zone, else the server's.
-fn clock_at(text: &str, now_ms: i64) -> Option<i64> {
+/// "3pm", "3:05 PM", "15:05" at the start of `text`: the next such time after `now_ms`, in `zone`, else the
+/// server's.
+fn clock_at(text: &str, zone: Option<chrono_tz::Tz>, now_ms: i64) -> Option<i64> {
     use chrono::{NaiveTime, TimeZone};
     let text = text.trim_start();
     let end = text.find(|c: char| !(c.is_ascii_digit() || c == ':')).unwrap_or(text.len());
@@ -199,10 +231,7 @@ fn clock_at(text: &str, now_ms: i64) -> Option<i64> {
     } else {
         return None;
     };
-    let zone: chrono_tz::Tz = text[end..]
-        .split_once('(')
-        .and_then(|(_, tail)| tail.split_once(')'))
-        .and_then(|(name, _)| name.trim().parse().ok())
+    let zone: chrono_tz::Tz = zone
         .or_else(|| super::configured_server_timezone().and_then(|name| name.parse().ok()))
         .unwrap_or(chrono_tz::UTC);
     let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
@@ -304,13 +333,52 @@ pub(crate) fn view(db: &Connection, bot: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({"to": record.to, "until": record.until_ms, "provider": record.provider}))
 }
 
-fn mark_out(db: &Connection, provider: &str, until_ms: i64) -> rusqlite::Result<()> {
+/// Records until when a provider is out of quota, at most a day ahead. A guessed time (the provider stated
+/// none) never moves a mark that still holds, so an error seen again and again cannot keep it out forever.
+fn mark_out(db: &Connection, provider: &str, until_ms: i64, now: i64, stated: bool) -> rusqlite::Result<()> {
+    let until = until_ms.min(now.saturating_add(MAX_MS));
     db.execute(
         "INSERT INTO bot_state(key,value) VALUES(?1,?2)
-         ON CONFLICT(key) DO UPDATE SET value=CASE WHEN CAST(excluded.value AS INTEGER)>CAST(value AS INTEGER)
-           THEN excluded.value ELSE value END",
-        params![format!("quota_out:{provider}"), until_ms.to_string()],
+         ON CONFLICT(key) DO UPDATE SET value=CASE
+           WHEN CAST(value AS INTEGER)<=?3 THEN excluded.value
+           WHEN ?4 AND CAST(excluded.value AS INTEGER)>CAST(value AS INTEGER) THEN excluded.value
+           ELSE value END",
+        params![format!("quota_out:{provider}"), until.to_string(), now, stated],
     )?;
+    Ok(())
+}
+
+/// Rows of a bot that waits for its quota: they do not expire meanwhile (`rules::give_up`).
+pub(crate) const HELD_ROW: &str = "EXISTS (SELECT 1 FROM bot_state q WHERE q.key='quota_fallback:'||bot_outbox.bot
+    AND json_extract(q.value,'$.to') IS NULL AND json_extract(q.value,'$.back_ms') IS NULL)";
+
+fn seen_key(bot: &str) -> String {
+    format!("quota_seen:{bot}")
+}
+
+/// Each agent's quota error counts once, however often its status is looked at.
+fn seen(db: &Connection, bot: &str, launch: Option<&str>) -> rusqlite::Result<bool> {
+    let Some(launch) = launch else { return Ok(false) };
+    let last: Option<String> = db
+        .query_row("SELECT value FROM bot_state WHERE key=?1", [seen_key(bot)], |row| row.get(0))
+        .optional()?;
+    Ok(last.as_deref() == Some(launch))
+}
+
+fn remember(db: &Connection, bot: &str, launch: Option<&str>) -> rusqlite::Result<()> {
+    if let Some(launch) = launch {
+        db.execute(
+            "INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![seen_key(bot), launch],
+        )?;
+    }
+    Ok(())
+}
+
+/// A removed bot leaves nothing behind.
+pub(crate) fn forget(db: &Connection, bot: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM bot_state WHERE key IN (?1,?2)", params![key(bot), seen_key(bot)])?;
+    db.execute("DELETE FROM bot_fallback_off WHERE bot=?1", [bot])?;
     Ok(())
 }
 
@@ -357,11 +425,29 @@ pub(crate) fn on_quota(
     event: &QuotaEvent,
     reason: &str,
 ) -> rusqlite::Result<Decision> {
+    if seen(ctx.db, &bot.id, launch)? {
+        return Ok(if bot.fallback { Decision::Held } else { Decision::LeftAlone });
+    }
+    let (decision, settled) = decide(ctx, bot, launch, event, reason)?;
+    // A switch the 10-minute limit held back is tried again on a later look at the same agent.
+    if settled {
+        remember(ctx.db, &bot.id, launch)?;
+    }
+    Ok(decision)
+}
+
+fn decide(
+    ctx: &Ctx<'_>,
+    bot: &Bot,
+    launch: Option<&str>,
+    event: &QuotaEvent,
+    reason: &str,
+) -> rusqlite::Result<(Decision, bool)> {
     let now = ctx.now;
     let record = load(ctx.db, &bot.id)?;
     if !bot.fallback {
-        mark_out(ctx.db, &event.provider, event.until_ms)?;
-        return Ok(Decision::LeftAlone);
+        mark_out(ctx.db, &event.provider, event.until_ms, now, event.stated)?;
+        return Ok((Decision::LeftAlone, true));
     }
     let live = record.as_ref().filter(|record| record.back_ms.is_none());
     let fallback_ran_out = live
@@ -370,22 +456,22 @@ pub(crate) fn on_quota(
     let waiting = live.is_some_and(|record| record.to.is_none());
     if live.is_some() && !fallback_ran_out && !waiting {
         // The agent the bot left still reports its own provider's error.
-        mark_out(ctx.db, &event.provider, event.until_ms)?;
-        return Ok(Decision::Held);
+        mark_out(ctx.db, &event.provider, event.until_ms, now, event.stated)?;
+        return Ok((Decision::Held, true));
     }
     if record.as_ref().is_some_and(|record| record.to.is_some() && now - record.switched_ms < SWITCH_GAP_MS) {
-        mark_out(ctx.db, &event.provider, event.until_ms)?;
-        return Ok(Decision::Held);
+        mark_out(ctx.db, &event.provider, event.until_ms, now, event.stated)?;
+        return Ok((Decision::Held, false));
     }
     let mut next = match (live, &record) {
         (Some(live), _) => {
-            mark_out(ctx.db, &event.provider, event.until_ms)?;
+            mark_out(ctx.db, &event.provider, event.until_ms, now, event.stated)?;
             live.clone()
         }
         (None, Some(back)) if back.back_ms.is_some_and(|at| now - at < REPEAT_MS) && back.provider == event.provider => {
             let span = back.span_ms.max(DEFAULT_MS).saturating_mul(2).min(MAX_MS);
             let until = (now + span).max(event.until_ms);
-            mark_out(ctx.db, &event.provider, until)?;
+            mark_out(ctx.db, &event.provider, until, now, true)?;
             Fallback {
                 since_ms: now,
                 until_ms: until,
@@ -400,7 +486,7 @@ pub(crate) fn on_quota(
             }
         }
         _ => {
-            mark_out(ctx.db, &event.provider, event.until_ms)?;
+            mark_out(ctx.db, &event.provider, event.until_ms, now, event.stated)?;
             Fallback {
                 from: Target { template: bot.template.clone(), model: bot.model.clone() },
                 to: None,
@@ -455,7 +541,7 @@ pub(crate) fn on_quota(
             next.stop_noticed = true;
         }
         store(ctx.db, &bot.id, &next)?;
-        return Ok(decision);
+        return Ok((decision, true));
     };
     next.to = Some(target.clone());
     next.switched_ms = now;
@@ -469,7 +555,7 @@ pub(crate) fn on_quota(
         notes::clock(next.until_ms, ctx.zone)
     );
     notice(ctx, &bot.id, &line)?;
-    Ok(Decision::Switched(target))
+    Ok((Decision::Switched(target), true))
 }
 
 fn listed(names: &[&str]) -> String {
@@ -505,6 +591,15 @@ fn notice(ctx: &Ctx<'_>, bot: &str, line: &str) -> rusqlite::Result<()> {
 fn requeue_failed(ctx: &Ctx<'_>, bot: &Bot, launch: Option<&str>) -> rusqlite::Result<Option<i64>> {
     let Some(launch) = launch else { return Ok(None) };
     let Some(task) = rules::newest_task(ctx.db, launch, None)? else { return Ok(None) };
+    // A task the agent answered did not fail: it is not typed again.
+    let answered: bool = ctx.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE kind='reply' AND reply_for=?1 AND id>?2)",
+        params![launch, task],
+        |row| row.get(0),
+    )?;
+    if answered {
+        return Ok(None);
+    }
     let carrier: Option<i64> = ctx
         .db
         .query_row("SELECT id FROM bot_outbox WHERE task=?1 AND bot=?2", params![task, bot.id], |row| row.get(0))
@@ -530,7 +625,7 @@ fn requeue_failed(ctx: &Ctx<'_>, bot: &Bot, launch: Option<&str>) -> rusqlite::R
                 "UPDATE bot_outbox SET state='pending',task=NULL,typed_ms=NULL,detail=NULL,retry_after_ms=0,
                    delivery_receipt=CASE WHEN cause IN ('message','outcome','checkin') THEN 'unsent' END,
                    give_up_ms=max(give_up_ms,?2+?3)
-                 WHERE id=?1 AND state IN ('typing','typed')
+                 WHERE id=?1 AND state IN ('typing','typed') AND outcome IS NULL
                    AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=bot_outbox.id)",
                 params![row, ctx.now, deliver],
             )?;
@@ -582,11 +677,12 @@ pub(crate) fn carry_over(db: &Connection, bot: &Bot, limit_bytes: usize) -> Stri
         }
         if kept.is_empty() && room > 64 {
             // The newest message alone is too long: its end is kept.
-            let mut from = entry.len() - room + 4;
+            let head = format!("{who}: …");
+            let mut from = entry.len() - (room - head.len());
             while !entry.is_char_boundary(from) {
                 from += 1;
             }
-            kept.push(format!("{who}: …{}", &entry[from + who.len() + 2..]));
+            kept.push(format!("{head}{}", entry[from..].trim_start()));
         }
         break;
     }
@@ -628,7 +724,7 @@ pub(crate) fn carried(db: &Connection, bot: &str) -> rusqlite::Result<()> {
 /// Bots whose wait is over and that are idle (nothing waiting or being typed, no turn in the last 10
 /// minutes) go back to their own model: the record is closed, and their next new agent reads the carry-over.
 /// A provider still out of quota (a later reading) moves `until` instead. Gives the bots that went back.
-pub(crate) fn due_back(ctx: &Ctx<'_>) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn due_back(ctx: &Ctx<'_>, working: &[String]) -> rusqlite::Result<Vec<String>> {
     let now = ctx.now;
     let records = ctx
         .db
@@ -658,15 +754,25 @@ pub(crate) fn due_back(ctx: &Ctx<'_>) -> rusqlite::Result<Vec<String>> {
             continue;
         }
         let waiting = record.to.is_none();
-        let busy: bool = ctx.db.query_row(
+        // Busy: its agent works or waits at a prompt, something waits to be typed, it had a turn in the last 10
+        // minutes, or a task typed in the last two hours has no reply yet (a long turn).
+        let busy: bool = working.contains(&bot.id) || ctx.db.query_row(
             "SELECT (?3 AND EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state IN ('pending','typing')))
-                 OR EXISTS(SELECT 1 FROM journal WHERE agent=?2 AND kind IN ('task','reply') AND at_ms>?4)",
-            params![bot.id, bot.agent_name, !waiting, now - IDLE_MS],
+                 OR EXISTS(SELECT 1 FROM journal WHERE agent=?2 AND kind IN ('task','reply') AND at_ms>?4)
+                 OR EXISTS(SELECT 1 FROM bot_outbox o JOIN journal t ON t.id=o.task
+                    WHERE o.bot=?1 AND o.state='typed' AND o.typed_ms>?5
+                      AND NOT EXISTS(SELECT 1 FROM journal r WHERE r.kind='reply' AND r.agent=t.agent AND r.id>t.id))",
+            params![bot.id, bot.agent_name, !waiting, now - IDLE_MS, now - LONG_TURN_MS],
             |row| row.get(0),
         )?;
         if busy {
             continue;
         }
+        // What waited while the bot was held gets a fresh delivery window.
+        ctx.db.execute(
+            "UPDATE bot_outbox SET give_up_ms=max(give_up_ms,?2+?3) WHERE bot=?1 AND state='pending'",
+            params![bot.id, now, rules::seconds(ctx.set.deliver_seconds)],
+        )?;
         record.back_ms = Some(now);
         record.carry = true;
         record.stop_noticed = false;
@@ -693,7 +799,7 @@ mod tests {
         let incident = r#"Error: {"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#;
         assert_eq!(
             event("swarmhub-antigravity", incident),
-            QuotaEvent { provider: "Antigravity".into(), until_ms: NOW + 60 * MINUTE_MS }
+            QuotaEvent { provider: "Antigravity".into(), until_ms: NOW + 60 * MINUTE_MS, stated: false }
         );
         let capacity = "You have exhausted your capacity on this model. Your quota will reset after 2h13m.";
         assert_eq!(event("swarmhub-gemini", capacity).until_ms, NOW + (2 * 60 + 13) * MINUTE_MS);
@@ -715,7 +821,7 @@ mod tests {
     #[test]
     fn codex_rate_limit_is_a_quota_event() {
         let limit = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again in 1 hour 30 minutes.";
-        assert_eq!(event("swarmhub-codex", limit), QuotaEvent { provider: "Codex".into(), until_ms: NOW + 90 * MINUTE_MS });
+        assert_eq!(event("swarmhub-codex", limit), QuotaEvent { provider: "Codex".into(), until_ms: NOW + 90 * MINUTE_MS, stated: true });
         assert_eq!(event("swarmhub-codex", "stream error: Rate limit reached for gpt-6.2-sol. Please try again in 20s.").until_ms, NOW + 20_000);
         assert_eq!(event("swarmhub-opencode", "insufficient_quota: You exceeded your current quota").provider, "OpenCode");
     }
@@ -790,11 +896,25 @@ mod tests {
         }
 
         fn quota(&self, now: i64, template: &str) -> Decision {
+            self.quota_with(now, template, &self.key)
+        }
+
+        /// A quota error reported by the agent of `launch`.
+        fn quota_with(&self, now: i64, template: &str, launch: &str) -> Decision {
             let bot = self.bot();
             let event = quota_event(template, "RESOURCE_EXHAUSTED: quota exceeded", now)
                 .or_else(|| quota_event(template, "usage limit reached", now))
                 .unwrap();
-            self.at(now, |ctx| on_quota(ctx, &bot, Some(&self.key), &event, "RESOURCE_EXHAUSTED"))
+            self.at(now, |ctx| on_quota(ctx, &bot, Some(launch), &event, "RESOURCE_EXHAUSTED"))
+        }
+
+        /// The bots that go back now, none of whose agents is working.
+        fn back(&self, now: i64) -> Vec<String> {
+            self.at(now, |ctx| due_back(ctx, &[]))
+        }
+
+        fn reply(&self, text: &str) {
+            crate::history::publish_reply(self.history.file(), &self.key, "Agent", text, None).unwrap();
         }
 
         fn notices(&self) -> Vec<String> {
@@ -881,12 +1001,12 @@ mod tests {
         let until = NOW + 60 * MINUTE_MS;
         let db = f.db();
         db.execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
-        assert!(f.at(until - 1, due_back).is_empty(), "not before until");
-        assert_eq!(f.at(until + 1, due_back), [f.bot().id]);
+        assert!(f.back(until - 1).is_empty(), "not before until");
+        assert_eq!(f.back(until + 1), [f.bot().id]);
         assert_eq!(active(&db, &f.bot().id), None);
         assert_eq!(launch_as(&db, &f.bot()).template, "swarmhub-antigravity");
         assert!(load(&db, &f.bot().id).unwrap().unwrap().carry, "the saved model's agent reads the carry-over too");
-        assert!(f.at(until + 2, due_back).is_empty(), "once");
+        assert!(f.back(until + 2).is_empty(), "once");
     }
 
     #[test]
@@ -900,12 +1020,13 @@ mod tests {
             params![f.bot().id, until],
         )
         .unwrap();
-        assert!(f.at(until + 1, due_back).is_empty(), "a row waits for the fallback");
+        assert!(f.back(until + 1).is_empty(), "a row waits for the fallback");
         db.execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
         f.typed("A turn on the fallback", until - 5 * MINUTE_MS);
         db.execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
-        assert!(f.at(until + 1, due_back).is_empty(), "a turn less than 10 minutes ago");
-        assert_eq!(f.at(until + 5 * MINUTE_MS + 1, due_back), [f.bot().id]);
+        f.reply("Done on the fallback.");
+        assert!(f.back(until + 1).is_empty(), "a turn less than 10 minutes ago");
+        assert_eq!(f.back(until + 5 * MINUTE_MS + 1), [f.bot().id]);
     }
 
     #[test]
@@ -915,13 +1036,13 @@ mod tests {
         let mut now = NOW;
         let mut expected = 60 * MINUTE_MS;
         for strike in 1..=7 {
-            assert!(matches!(f.quota(now, "swarmhub-antigravity"), Decision::Switched(_)), "strike {strike}");
+            assert!(matches!(f.quota_with(now, "swarmhub-antigravity", &format!("strike-{strike}")), Decision::Switched(_)), "strike {strike}");
             let record = active(&db, &f.bot().id).unwrap();
             assert_eq!((record.strikes, record.until_ms - now), (strike, expected), "strike {strike}");
             db.execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
             db.execute("DELETE FROM bot_state WHERE key LIKE 'quota_out:%'", []).unwrap();
             now = record.until_ms + 1;
-            assert_eq!(f.at(now, due_back).len(), 1);
+            assert_eq!(f.back(now).len(), 1);
             now += 30 * MINUTE_MS;
             expected = (expected * 2).min(24 * 60 * MINUTE_MS);
         }
@@ -929,7 +1050,7 @@ mod tests {
         db.execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
         db.execute("DELETE FROM bot_state WHERE key LIKE 'quota_out:%'", []).unwrap();
         now += 31 * MINUTE_MS;
-        f.quota(now, "swarmhub-antigravity");
+        f.quota_with(now, "swarmhub-antigravity", "later");
         assert_eq!(active(&db, &f.bot().id).unwrap().strikes, 1);
     }
 
@@ -937,7 +1058,7 @@ mod tests {
     fn every_fallback_out_of_quota_stops_with_one_notice() {
         let f = Fixture::new();
         let db = f.db();
-        mark_out(&db, "Codex", NOW + 30 * MINUTE_MS).unwrap();
+        mark_out(&db, "Codex", NOW + 30 * MINUTE_MS, NOW, true).unwrap();
         assert_eq!(f.quota(NOW, "swarmhub-antigravity"), Decision::Stopped);
         assert!(held(&db, &f.bot().id) && active(&db, &f.bot().id).is_none());
         assert_eq!(launch_as(&db, &f.bot()).template, "swarmhub-antigravity", "no relaunch on a fallback");
@@ -956,11 +1077,11 @@ mod tests {
         f.set.fallback_models.push(FallbackModel { template: "swarmhub-claude".into(), model: "sonnet".into() });
         assert!(matches!(f.quota(NOW, "swarmhub-antigravity"), Decision::Switched(_)));
         // The fallback runs out five minutes later: no second switch yet.
-        assert_eq!(f.quota(NOW + 5 * MINUTE_MS, "swarmhub-codex"), Decision::Held);
+        assert_eq!(f.quota_with(NOW + 5 * MINUTE_MS, "swarmhub-codex", "codex-launch"), Decision::Held);
         let db = f.db();
         assert_eq!(active(&db, &f.bot().id).unwrap().to.unwrap().template, "swarmhub-codex");
         assert_eq!(
-            f.quota(NOW + 11 * MINUTE_MS, "swarmhub-codex"),
+            f.quota_with(NOW + 11 * MINUTE_MS, "swarmhub-codex", "codex-launch"),
             Decision::Switched(Target { template: "swarmhub-claude".into(), model: "sonnet".into() })
         );
         let record = active(&db, &f.bot().id).unwrap();
@@ -982,6 +1103,129 @@ mod tests {
         let state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?1", [row], |r| r.get(0)).unwrap();
         assert_eq!(state, "typed");
         assert_eq!(out_of_quota(&db, NOW).unwrap(), [("Antigravity".to_owned(), NOW + 60 * MINUTE_MS)], "others still skip it");
+    }
+
+    #[test]
+    fn a_multibyte_carry_over_is_cut_on_a_character() {
+        let f = Fixture::new();
+        // Both kinds of entry: their prefixes ("To you: ", "You: ") differ in length by an odd number of bytes.
+        f.typed(&"ą".repeat(5_000), NOW);
+        let carry = carry_over(&f.db(), &f.bot(), CARRY_LIMIT);
+        assert!(carry.len() <= CARRY_LIMIT && carry.contains("ąąą"));
+        f.reply(&"ą".repeat(5_000));
+        let carry = carry_over(&f.db(), &f.bot(), CARRY_LIMIT);
+        assert!(carry.len() <= CARRY_LIMIT, "{}", carry.len());
+        assert!(carry.contains("ąąą") && carry.len() > CARRY_LIMIT / 2, "the newest message's end is kept");
+    }
+
+    #[test]
+    fn going_back_waits_for_a_long_turn_on_the_fallback() {
+        let f = Fixture::new();
+        f.quota(NOW, "swarmhub-antigravity");
+        let until = NOW + 60 * MINUTE_MS;
+        f.db().execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
+        f.typed("A long job on the fallback", NOW + 5 * MINUTE_MS);
+        assert!(f.back(until + 1).is_empty(), "the typed task has no reply yet");
+        f.reply("The long job is done.");
+        let bot = f.bot().id;
+        assert!(f.at(until + 1, |ctx| due_back(ctx, std::slice::from_ref(&bot))).is_empty(), "its agent is working");
+        assert_eq!(f.back(until + 2), [bot]);
+    }
+
+    #[test]
+    fn a_lasting_error_does_not_keep_its_provider_out() {
+        let f = Fixture::new();
+        let db = f.db();
+        let registration = super::super::Registration { id: f.bot().id, fallback: Some(false), ..Default::default() };
+        super::super::register(&db, &registration, 2_000).unwrap().unwrap();
+        let out = || out_of_quota(&f.db(), NOW).unwrap();
+        f.quota_with(NOW, "swarmhub-antigravity", "l1");
+        assert_eq!(out(), [("Antigravity".to_owned(), NOW + 60 * MINUTE_MS)]);
+        // The same agent still shows its error on every look: counted once.
+        f.quota_with(NOW + 30 * MINUTE_MS, "swarmhub-antigravity", "l1");
+        // Another agent's error without a reset time does not move the mark either.
+        f.quota_with(NOW + 40 * MINUTE_MS, "swarmhub-antigravity", "l2");
+        assert_eq!(out(), [("Antigravity".to_owned(), NOW + 60 * MINUTE_MS)]);
+        // A reset time the provider states does.
+        let stated = quota_event("swarmhub-antigravity", "RESOURCE_EXHAUSTED. Your quota will reset after 3h.", NOW).unwrap();
+        let bot = f.bot();
+        f.at(NOW, |ctx| on_quota(ctx, &bot, Some("l3"), &stated, "x"));
+        assert_eq!(out(), [("Antigravity".to_owned(), NOW + 180 * MINUTE_MS)]);
+    }
+
+    #[test]
+    fn an_answered_task_is_not_typed_again() {
+        let f = Fixture::new();
+        let row = f.typed("A task it finished", NOW - 2_000);
+        f.reply("Finished.");
+        assert!(matches!(f.quota(NOW, "swarmhub-antigravity"), Decision::Switched(_)));
+        let db = f.db();
+        let state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?1", [row], |r| r.get(0)).unwrap();
+        assert_eq!(state, "typed");
+        let pending: i64 = db.query_row("SELECT count(*) FROM bot_outbox WHERE state='pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 0, "nothing is typed again");
+    }
+
+    #[test]
+    fn rows_wait_while_the_bot_is_held_and_go_after_it_goes_back() {
+        let f = Fixture::new();
+        let db = f.db();
+        mark_out(&db, "Codex", NOW + 30 * MINUTE_MS, NOW, true).unwrap();
+        let row = f.typed("The task that failed", NOW - 1_000);
+        assert_eq!(f.quota(NOW, "swarmhub-antigravity"), Decision::Stopped);
+        let bot = f.bot().id;
+        let later = f.at(NOW + 10 * MINUTE_MS, |ctx| {
+            rules::post(ctx, rules::Post { bot: &bot, text: "A new task", cause: "notice", ..rules::Post::default() })
+        });
+        let two_hours = NOW + 120 * MINUTE_MS;
+        f.at(two_hours, rules::give_up);
+        let failed: i64 = db.query_row("SELECT count(*) FROM bot_outbox WHERE state='failed'", [], |r| r.get(0)).unwrap();
+        assert_eq!(failed, 0, "nothing expires while the bot is held");
+        assert_eq!(f.back(two_hours), [bot.clone()]);
+        for id in [row, later] {
+            let (state, give_up): (String, i64) = db
+                .query_row("SELECT state,give_up_ms FROM bot_outbox WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(state, "pending");
+            assert!(give_up > two_hours, "a fresh delivery window after going back");
+        }
+    }
+
+    #[test]
+    fn a_lowercase_that_changes_length_keeps_the_reset_time() {
+        let at = event("swarmhub-claude", "İİİ: You've hit your limit · resets at 10pm (Europe/Warsaw)");
+        assert_eq!(at.until_ms, 1_900_011_600_000);
+        let span = event("swarmhub-codex", "İ usage limit; try again in 2 hours");
+        assert_eq!(span.until_ms, NOW + 120 * MINUTE_MS);
+    }
+
+    #[test]
+    fn a_reset_is_at_most_a_day_away() {
+        assert_eq!(event("swarmhub-codex", "usage limit; try again in 3 days").until_ms, NOW + 24 * 60 * MINUTE_MS);
+        assert_eq!(event("swarmhub-codex", "usage limit; try again in 99999999999999999999 hours").until_ms, NOW + 60 * MINUTE_MS);
+        assert_eq!(event("swarmhub-claude", "Claude AI usage limit reached|9999999999").until_ms, NOW + 60 * MINUTE_MS);
+        let f = Fixture::new();
+        mark_out(&f.db(), "Codex", i64::MAX, NOW, true).unwrap();
+        assert_eq!(out_of_quota(&f.db(), NOW).unwrap(), [("Codex".to_owned(), NOW + 24 * 60 * MINUTE_MS)]);
+    }
+
+    #[test]
+    fn an_error_status_with_a_full_quota_reading_is_a_quota_event() {
+        let f = Fixture::new();
+        let db = f.db();
+        assert_eq!(status_event(&db, "swarmhub-codex", "Error: stream disconnected", NOW), None);
+        crate::ai_quota::save_codex(
+            f.history.file(),
+            &f.key,
+            &serde_json::json!({"accountId":"A","rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":100,"resetsAt":1_900_005_000}}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            status_event(&db, "swarmhub-codex", "Error: stream disconnected", NOW),
+            Some(QuotaEvent { provider: "Codex".into(), until_ms: 1_900_005_000_000, stated: true })
+        );
+        assert_eq!(status_event(&db, "swarmhub-antigravity", "Error: stream disconnected", NOW), None, "no reading for it");
+        assert_eq!(status_event(&db, "swarmhub-antigravity", "RESOURCE_EXHAUSTED", NOW).unwrap().provider, "Antigravity");
     }
 
     #[test]
