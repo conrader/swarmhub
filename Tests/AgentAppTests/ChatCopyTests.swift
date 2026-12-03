@@ -10,8 +10,14 @@ import Testing
                             }) async throws {
         // The regular suite captures the AppKit item without touching the user's clipboard.
         // Set SWARM_CHAT_SYSTEM_PASTEBOARD=1 to round-trip through the macOS pasteboard server.
-        let board = ProcessInfo.processInfo.environment["SWARM_CHAT_SYSTEM_PASTEBOARD"] == "1"
-            ? NSPasteboard.withUniqueName() : nil
+        let board: NSPasteboard?
+        if ProcessInfo.processInfo.environment["SWARM_CHAT_SYSTEM_PASTEBOARD"] == "1" {
+            // AppKit can return nil across its nonnull Objective-C API in an SSH-only session.
+            let named: NSPasteboard? = NSPasteboard.withUniqueName()
+            board = try #require(named, "The macOS pasteboard service requires a logged-in desktop")
+        } else {
+            board = nil
+        }
         defer { board?.releaseGlobally() }
         var written: NSPasteboardItem?
         let writer: @MainActor (NSPasteboardItem) -> Bool = { item in
@@ -40,7 +46,10 @@ import Testing
             try click(button, host)
             try await waitUntil(timeout: .seconds(2)) { written != nil }
             try #require(written?.string(forType: .string) == expected, "The button must write its plain text")
-            if let board { try #require(board.string(forType: .string) == expected, "macOS pasteboard round-trip") }
+            if let board {
+                let reader: NSPasteboard? = NSPasteboard(name: board.name)
+                try #require(reader?.string(forType: .string) == expected, "macOS pasteboard round-trip")
+            }
             try await waitForButton(confirmation)
             let visible = try await mountedText(host)
             #expect(visible.contains("Copied"), "Rendered text: \(visible)")
