@@ -352,6 +352,17 @@ extension AppStore {
 }
 
 /// P39 6: the line under a message that waits for a free turn.
+extension AppStore {
+    /// The line on a direct message that waits because its bot is busy with work the app did not start, counted from
+    /// when the message first started its turn; nil for any other message, and once its turn starts again.
+    func busyWaitLine(for message: ChatMessage, now: Date) -> String? {
+        guard message.isQueuedUserMessage, message.metadata[TurnWaitCopy.busyCore] != nil,
+              let started = message.metadata[TurnWaitCopy.turnStarted].flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:)),
+              let bot = conversation(containing: message.id) as? Bot else { return nil }
+        return "Waiting for \(bot.name) to finish what it's doing · " + ActivityCopy.duration(now.timeIntervalSince(started))
+    }
+}
+
 enum TurnWaitCopy {
     static let initialDraftClaim = "initialDraftWaitID"
     static let recipients = "queuedRecipientIDs"

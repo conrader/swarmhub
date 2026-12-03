@@ -105,6 +105,13 @@ struct MessageView: View {
                         }
                     }
                 } else { content }
+                // A message waiting for its busy bot says so on its own row, with how long it has waited.
+                if store.busyWaitLine(for: message, now: store.now()) != nil {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(store.busyWaitLine(for: message, now: context.date) ?? "")
+                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
                 if message.role == .system, let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer) }
                 if let bot = reviewBot, message.role == .assistant {
                     if let review = bot.sampleReview, review.belongs(to: message) {

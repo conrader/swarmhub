@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -239,6 +241,19 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         #expect(!bot.messages.contains { $0.role == .assistant }, "the empty row goes while the message waits")
         #expect(bridge.steered.all.isEmpty, "a message with files does not join the bot's current task")
 
+        // The waiting message's own row says what it waits for, and for how long.
+        let waiting = try #require(bot.messages.first { $0.content == "look" })
+        #expect(store.busyWaitLine(for: waiting, now: started.addingTimeInterval(5)) == "Waiting for \(bot.name) to finish what it's doing · 5 s")
+        #expect(store.busyWaitLine(for: waiting, now: started.addingTimeInterval(16 * 60)) == "Waiting for \(bot.name) to finish what it's doing · 16 m 0 s")
+
+        let host = NSHostingView(rootView: MessageView(message: waiting).environmentObject(store).defaultAppStorage(store.defaults)
+            .environment(\.colorScheme, .dark).frame(width: 640, height: 160))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 160), styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false; window.contentView = host; host.frame = window.contentLayoutRect
+        let rendered = try await mountedText(host)
+        window.contentView = nil; window.close()
+        #expect(rendered.contains("Waiting for \(bot.name) to finish"), "Rendered: \(rendered)")
+
         store.now = { started.addingTimeInterval(16 * 60) }
         #expect(store.send(text: "and moment later"))
         bridge.ready()
@@ -249,6 +264,7 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         let reply = bot.messages[index + 1]
         #expect(reply.role == .assistant && reply.metadata[TurnKey.forUser] == user.id.uuidString)
         #expect(reply.createdAt == started)
+        #expect(store.busyWaitLine(for: user, now: started.addingTimeInterval(17 * 60)) == nil, "gone once the turn restarts")
         await backend.emit(.token("Seen"), .completed); await backend.end()
         try await backend.calls.wait { $0.contains("send:and moment later") }
         await backend.emit(.token("Ok"), .completed); await backend.end()
