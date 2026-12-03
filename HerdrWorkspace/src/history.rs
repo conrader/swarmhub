@@ -881,6 +881,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-sleep.sql"),
         include_str!("migrate-bot-fyi-events.sql"),
         include_str!("migrate-fleet-reliability.sql"),
+        include_str!("migrate-outbox-busy.sql"),
     ]
 }
 

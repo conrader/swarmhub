@@ -975,6 +975,122 @@ mod job_delivery {
         bots::answer(w, Ok("core".into()), key, ask).await
     }
 
+    fn queue_outcome(db: &Connection, bot: &str, text: &str, created: i64) -> i64 {
+        db.query_row("INSERT INTO bot_outbox(bot,cause,text,created_ms,give_up_ms)
+            VALUES(?1,'outcome',?2,?3,?3+600000) RETURNING id",
+            rusqlite::params![bot,text,created], |r| r.get(0)).unwrap()
+    }
+
+    async fn observe(w: &Workspace) {
+        desk::observe_turns(w, &mut Default::default()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_fifo_head_wakes_first_and_other_targets_drain() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let other = "other-bot";
+        bots::register(&db, &bots::Registration {
+            id: other.into(), name: Some(other.into()), ..Default::default()
+        }, 1).unwrap().unwrap();
+        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        let independent = session(&w.history, other, "t2", 2, "idle");
+        core.agents(vec![agent.clone(), independent.clone()]);
+        let created = history::now();
+        let head = queue_outcome(&db, OWNER, "older outcome", created);
+        observe(&w).await;
+        assert!(db.query_row("SELECT retry_after_ms FROM bot_outbox WHERE id=?", [head],
+            |r| r.get::<_, i64>(0)).unwrap() > history::now());
+        queue_outcome(&db, OWNER, "newer outcome", created + 1);
+        queue_outcome(&db, other, "independent outcome", created + 1);
+        // Even a ready agent cannot take the newer row while its head is backing off.
+        agent["status"]["state"] = json!("done");
+        core.agents(vec![agent, independent]);
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1);
+        assert!(core.writes()[0]["text"].as_str().unwrap().contains("independent outcome"));
+        observe(&w).await;
+        assert_eq!(db.query_row("SELECT retry_after_ms FROM bot_outbox WHERE id=?", [head],
+            |r| r.get::<_,i64>(0)).unwrap(), 0);
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 2);
+        assert!(core.writes()[1]["text"].as_str().unwrap().contains("older outcome"));
+        let mut agents = core.state.lock().unwrap().agents.clone();
+        agents[0]["status"]["state"] = json!("idle");
+        core.agents(agents);
+        drain(&w).await;
+        assert!(core.writes()[2]["text"].as_str().unwrap().contains("newer outcome"));
+    }
+
+    #[tokio::test]
+    async fn busy_outcome_delivers_after_ten_minutes_and_expires_at_thirty() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent.clone()]);
+        let created = history::now();
+        let head = queue_outcome(&db, OWNER, "long turn", created);
+        let tail = queue_outcome(&db, OWNER, "next turn", created + 1);
+        observe(&w).await;
+        // Move the persisted timestamps back together to simulate a 19-minute turn.
+        db.execute("UPDATE bot_outbox SET created_ms=created_ms-1140000,give_up_ms=give_up_ms-1140000", []).unwrap();
+        db.execute("UPDATE bot_outbox_busy SET original_deadline_ms=original_deadline_ms-1140000", []).unwrap();
+        assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
+        agent["status"]["state"] = json!("idle");
+        core.agents(vec![agent]);
+        observe(&w).await;
+        drain(&w).await;
+        assert_eq!(db.query_row("SELECT state FROM bot_outbox WHERE id=?", [head], |r| r.get::<_, String>(0)).unwrap(), "typed");
+        observe(&w).await; // Core began the next turn when it accepted the head.
+        let deadline: i64 = db.query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?", [tail], |r| r.get(0)).unwrap();
+        assert_eq!(deadline, created + 1 - 1140000 + 30 * 60 * 1000);
+        let settings = bots::Settings::default();
+        assert_eq!(bots::testing::at(&w.history, deadline - 1, &settings, bots::rules::give_up), 0);
+        assert_eq!(bots::testing::at(&w.history, deadline, &settings, bots::rules::give_up), 1);
+        let notice: String = db.query_row("SELECT text FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
+        assert!(notice.contains("its agent stayed busy for 30 minutes."));
+    }
+
+    #[tokio::test]
+    async fn offline_outcome_keeps_transport_backoff_and_ten_minute_notice() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent.clone()]);
+        let created = history::now();
+        let head = queue_outcome(&db, OWNER, "previously busy", created);
+        observe(&w).await;
+        core.agents(vec![]); // Lost the live launch. Its old busy observation is stale.
+        observe(&w).await;
+        let fresh = queue_outcome(&db, OWNER, "always offline", created + 1);
+        drop(core);
+        db.execute("UPDATE bot_outbox SET retry_after_ms=0 WHERE id=?", [head]).unwrap();
+        drain(&w).await;
+        let retry = || db.query_row("SELECT retry_after_ms FROM bot_outbox WHERE id=?", [head], |r| r.get::<_, i64>(0)).unwrap();
+        let backoff = retry();
+        assert!(backoff > history::now());
+        fs::remove_file(&w.core.0).unwrap();
+        let core = FakeCore::start(&w.core.0);
+        let mut idle = agent;
+        idle["status"]["state"] = json!("idle");
+        core.agents(vec![idle]);
+        observe(&w).await;
+        drain(&w).await;
+        assert_eq!(retry(), backoff);
+        assert!(core.writes().is_empty());
+        let settings = bots::Settings::default();
+        assert_eq!(bots::testing::at(&w.history, created + 599_999, &settings, bots::rules::give_up), 0);
+        assert_eq!(bots::testing::at(&w.history, created + 600_000, &settings, bots::rules::give_up), 1);
+        assert_eq!(bots::testing::at(&w.history, created + 600_001, &settings, bots::rules::give_up), 1);
+        for id in [head, fresh] {
+            let why: String = db.query_row("SELECT detail FROM bot_outbox WHERE id=?", [id], |r| r.get(0)).unwrap();
+            assert_eq!(why, "its agent could not be reached within 10 minutes.");
+        }
+        let count: i64 = db.query_row("SELECT count(*) FROM bot_history WHERE code='undelivered'
+            AND text LIKE '%its agent could not be reached within 10 minutes.%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+    }
+
     #[tokio::test]
     async fn gapplan_03_int_busy_owner_and_provider_prompt_defer_until_idle() {
         let (_temp, w, core) = new_fixture();

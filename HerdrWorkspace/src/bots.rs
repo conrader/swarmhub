@@ -546,8 +546,11 @@ pub(crate) fn register(
         crate::routines::skip_sleeping_interval(db, &bot, at)?;
         // Pending work held by sleep gets a normal delivery window when its recipient returns.
         let window = rules::seconds(Settings::load(db)?.deliver_seconds);
-        db.execute("UPDATE bot_outbox SET give_up_ms=max(give_up_ms,?2)
+        db.execute("UPDATE bot_outbox SET give_up_ms=max(coalesce(
+            (SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=bot_outbox.id),give_up_ms),?2)
             WHERE bot=?1 AND state='pending'", params![bot.id, at.saturating_add(window)])?;
+        db.execute("DELETE FROM bot_outbox_busy WHERE outbox IN
+            (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')", [&bot.id])?;
     }
     if bot.sleeping || !bot.takes_initiative { missions::hold_untyped(db, &bot.id)?; }
     let change = Change {

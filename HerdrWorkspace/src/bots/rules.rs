@@ -986,6 +986,16 @@ pub(crate) fn expire(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     Ok(due.len())
 }
 
+/// A failed transport attempt ends any busy grace and retains its own retry clock.
+pub(super) fn retry_unavailable(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
+    ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=?2+5000,
+        give_up_ms=coalesce((SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=?1),give_up_ms)
+        WHERE id=?1 AND state='pending'", params![id,ctx.now])?;
+    ctx.db.execute("DELETE FROM bot_outbox_busy WHERE outbox=?1 AND EXISTS
+        (SELECT 1 FROM bot_outbox WHERE id=?1 AND state='pending')", [id])?;
+    Ok(())
+}
+
 /// Resolve the same durable outbox ID from its exact journal attempt. Only proof of
 /// non-delivery allows a new attempt. A crash with no result is ambiguous.
 pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
@@ -996,13 +1006,14 @@ pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<boo
         [id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     let Some((state, deadline)) = result else { return Ok(false); };
     match state.as_deref() {
-        Some("not_sent") if ctx.now < deadline => {
-            ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL,delivery_receipt='unsent',retry_after_ms=? WHERE id=?",
-                params![ctx.now+5_000,id])?;
-            return Ok(true);
-        }
         Some("not_sent") => {
-            untyped(ctx,id,"its delivery deadline passed.")?;
+            ctx.db.execute("UPDATE bot_outbox SET state='pending',task=NULL,delivery_receipt='unsent' WHERE id=?", [id])?;
+            retry_unavailable(ctx, id)?;
+            if ctx.db.query_row("SELECT give_up_ms<=?2 FROM bot_outbox WHERE id=?1", params![id,ctx.now], |r| r.get(0))? {
+                expire_pending(ctx, id)?;
+                return Ok(false);
+            }
+            return Ok(true);
         }
         Some("sent") => typed(ctx,id)?,
         _ => {
@@ -1123,16 +1134,23 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .query_map([ctx.now], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
     for id in &late {
-        untyped(
-            ctx,
-            *id,
-            &format!(
-                "its agent could not be reached within {}.",
-                notes::span(ctx.set.deliver_seconds)
-            ),
-        )?;
+        expire_pending(ctx, *id)?;
     }
     Ok(uncertain + late.len())
+}
+
+fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
+    let (window_ms, busy): (i64, bool) = ctx.db.query_row(
+        "SELECT give_up_ms-created_ms, EXISTS(SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id)
+         FROM bot_outbox o WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let window = notes::span(window_ms.max(0) as u64 / 1000);
+    let why = if busy {
+        format!("its agent stayed busy for {window}.")
+    } else {
+        format!("its agent could not be reached within {window}.")
+    };
+    untyped(ctx, id, &why)
 }
 
 /// Takes `bot` out of every exchange it is part of: the person stopped it, turned its messages off, or removed
