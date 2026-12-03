@@ -616,11 +616,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "bot_tell",
-            "description": "Inform another bot about something; no answer is expected. It reaches the bot with its next turn unless alert is set.",
+            "description": "Inform another bot about something; no answer is expected. It reaches the bot with its next turn unless alert is set. Use to \"*\" to tell every other bot that takes messages and is awake.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "to": { "type": "string", "description": "Exact name of the target bot." },
+                    "to": { "type": "string", "description": "Exact name of the target bot, or \"*\" for every other bot that takes messages and is awake." },
                     "text": { "type": "string", "description": "Information to share." },
                     "informational": { "type": "boolean", "default": false, "description": "Kept for compatibility: every tell without alert already waits for the recipient's next turn. Incompatible with alert." },
                     "alert": { "type": "boolean", "default": false, "description": "Wake the recipient and request a notification." },

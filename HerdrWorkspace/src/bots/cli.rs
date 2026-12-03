@@ -11,6 +11,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot list                     who you can write to, and what is open
   swarmhub-herdr bot ask NAME TEXT            you need an answer; it comes later as a message to you
   swarmhub-herdr bot tell [--fyi | --alert] [--event-id KEY] NAME TEXT
+  swarmhub-herdr bot tell --all [--alert] [--event-id KEY] TEXT   every other bot that takes messages and is awake
       A tell waits for the recipient's next turn (--fyi is the default); --alert wakes it now.
       An event ID deduplicates FYI retries for any recipient.
   swarmhub-herdr bot handoff NAME TEXT        it takes the work over and reports back when done
@@ -447,10 +448,12 @@ fn parse(
         ("bot", kind @ ("ask" | "tell" | "handoff" | "hand-off")) => {
             let mut options = TellOptions::default();
             let mut rest = rest;
+            let mut everyone = false;
             while kind == "tell" && rest.first().is_some_and(|s| s.starts_with("--")) {
                 match rest {
                     ["--fyi", tail @ ..] => { options.informational = true; rest = tail; }
                     ["--alert", tail @ ..] => { options.alert = true; rest = tail; }
+                    ["--all", tail @ ..] => { everyone = true; rest = tail; }
                     ["--event-id", key, tail @ ..] if options.event_id.is_none() => {
                         options.event_id = Some((*key).into());
                         rest = tail;
@@ -460,14 +463,17 @@ fn parse(
                 }
             }
             options.validate()?;
-            let to = rest
-                .first()
-                .ok_or_else(|| format!("Name the bot to write to.\n{USAGE}"))?;
+            let to = if everyone {
+                "*"
+            } else {
+                rest.first().ok_or_else(|| format!("Name the bot to write to.\n{USAGE}"))?
+            };
+            let words = if everyone { rest } else { &rest[1..] };
             Ask::Send {
                 options,
                 kind: kind.replace('-', ""),
-                to: (*to).to_owned(),
-                text: text(&rest[1..], "Write what to send.")?,
+                to: to.to_owned(),
+                text: text(words, "Write what to send.")?,
             }
         }
         ("bot", "reply" | "report" | "answer") => Ask::Reply {
@@ -663,6 +669,7 @@ mod tests {
         assert!(options.informational && !options.alert);
         assert_eq!(options.event_id.as_deref(), Some("build:1"));
         assert!(matches!(ask("bot", "tell --alert B help"), Ask::Send { options, .. } if options.alert));
+        assert!(matches!(ask("bot", "tell --all standup moved"), Ask::Send { to, text, .. } if to == "*" && text == "standup moved"));
         for line in ["tell --alert --fyi B x", "tell --event-id key B x",
                      "tell --fyi --event-id bad/key B x", "tell --fyi --event-id"] {
             assert!(parsed("bot", line).is_err());
