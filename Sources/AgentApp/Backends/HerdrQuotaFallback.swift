@@ -2,7 +2,8 @@ import Foundation
 
 /// A bot whose provider is out of quota works on the fleet's fallback model until the quota resets
 /// (`HerdrWorkspace/src/bots/quota_fallback.rs`). The server's bot directory (`GET /api/bots`) carries it per bot as
-/// `quotaFallback` while it lasts; `to` is null while the bot waits because every fallback is out as well.
+/// `quota_fallback` while it lasts (snake case, as the history feed and every other field; decoded with
+/// `.convertFromSnakeCase`); `to` is null while the bot waits because every fallback is out as well.
 struct HerdrQuotaFallback: Decodable, Sendable, Equatable {
     struct Target: Decodable, Sendable, Equatable { let template: String; let model: String }
     let to: Target?

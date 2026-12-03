@@ -120,7 +120,7 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         view["promises"] = promised.into();
         view["open_exchanges"] = waiting.into();
         view["warnings"] = json!(warnings.iter().filter(|w| w.bot == bot.id).collect::<Vec<_>>());
-        view["quotaFallback"] = super::quota_fallback::view(db, &bot.id).unwrap_or(Value::Null);
+        view["quota_fallback"] = super::quota_fallback::view(db, &bot.id).unwrap_or(Value::Null);
         listed.push(view);
     }
     Ok(json!({
@@ -1059,6 +1059,11 @@ mod tests {
         assert_eq!(of(&main.id), json!({"bot":main.id,"fallback":true,
             "quota_fallback":{"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":5_000,"provider":"Antigravity"}}));
         assert_eq!(of(&gem.id), json!({"bot":gem.id,"fallback":false,"quota_fallback":null}));
+        // The directory spells it as its other fields are spelled, as the feed does.
+        let listed = directory(&db).unwrap();
+        let main_row = listed["bots"].as_array().unwrap().iter().find(|bot| bot["id"] == main.id.as_str()).unwrap();
+        assert!(main_row.get("quotaFallback").is_none(), "{main_row}");
+        assert_eq!(main_row["quota_fallback"], of(&main.id)["quota_fallback"]);
     }
 
     #[test]

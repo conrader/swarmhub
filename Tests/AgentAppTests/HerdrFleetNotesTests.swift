@@ -70,7 +70,7 @@ struct HerdrFleetNotesTests {
 
     @Test func theDirectoryDecodesAQuotaFallbackAndOlderServersHaveNone() throws {
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let json = Data(#"{"bots":[{"id":"a","name":"A","fallback":true,"quotaFallback":{"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":1700000000000,"provider":"Antigravity"}},{"id":"b","fallback":false,"quotaFallback":null},{"id":"c","quotaFallback":{"to":null,"until":5,"provider":"Codex"}}],"main":"a"}"#.utf8)
+        let json = Data(#"{"bots":[{"id":"a","name":"A","fallback":true,"quota_fallback":{"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":1700000000000,"provider":"Antigravity"}},{"id":"b","fallback":false,"quota_fallback":null},{"id":"c","quota_fallback":{"to":null,"until":5,"provider":"Codex"}}],"main":"a"}"#.utf8)
         let bots = try decoder.decode(HerdrTeamDirectory.self, from: json).bots
         #expect(bots[0].quotaFallback == HerdrQuotaFallback(to: .init(template: "swarmhub-codex", model: "gpt-6.2-sol"), until: 1_700_000_000_000, provider: "Antigravity"))
         #expect(bots[0].fallback == true)
@@ -78,6 +78,9 @@ struct HerdrFleetNotesTests {
         #expect(bots[2].quotaFallback?.to == nil)
         let older = try decoder.decode(HerdrTeamDirectory.self, from: Data(#"{"bots":[{"id":"a","name":"A"}]}"#.utf8))
         #expect(older.bots[0].quotaFallback == nil && older.bots[0].fallback == nil)
+        // A server built before the directory took the feed's spelling still decodes.
+        let camel = try decoder.decode(HerdrTeamDirectory.self, from: Data(#"{"bots":[{"id":"a","quotaFallback":{"to":null,"until":5,"provider":"Codex"}}]}"#.utf8))
+        #expect(camel.bots[0].quotaFallback?.provider == "Codex")
     }
 
     @Test func theFallbackLineHasTheExactWords() throws {
