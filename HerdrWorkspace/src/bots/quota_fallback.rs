@@ -759,8 +759,9 @@ pub(crate) fn due_back(ctx: &Ctx<'_>, working: &[String]) -> rusqlite::Result<Ve
         if record.until_ms > now {
             continue;
         }
+        // A reading can name a weekly reset: the bot is looked at again within a day.
         if let Some((_, until)) = out.iter().find(|(name, _)| *name == record.provider) {
-            record.until_ms = *until;
+            record.until_ms = (*until).min(now + MAX_MS);
             store(ctx.db, &bot_id, &record)?;
             continue;
         }
@@ -1277,6 +1278,25 @@ mod tests {
         let f = Fixture::new();
         mark_out(&f.db(), "Codex", i64::MAX, NOW, true).unwrap();
         assert_eq!(out_of_quota(&f.db(), NOW).unwrap(), [("Codex".to_owned(), NOW + 24 * 60 * MINUTE_MS)]);
+    }
+
+    #[test]
+    fn a_weekly_codex_reading_holds_a_bot_at_most_a_day_at_a_time() {
+        let f = Fixture::new();
+        let bot = f.bot();
+        let codex = QuotaEvent { provider: "Codex".into(), until_ms: NOW + MINUTE_MS, stated: true };
+        f.at(NOW, |ctx| on_quota(ctx, &bot, Some(&f.key), &codex, "usage limit"));
+        let week = NOW / 1_000 + 7 * 24 * 3_600;
+        crate::ai_quota::save_codex(
+            f.history.file(),
+            &f.key,
+            &serde_json::json!({"accountId":"A","rateLimitsByLimitId":{"codex":{"secondary":{"usedPercent":100,"resetsAt":week}}}}),
+        )
+        .unwrap();
+        let later = NOW + 2 * MINUTE_MS;
+        assert!(f.back(later).is_empty(), "Codex is still out");
+        let until = load(&f.db(), &bot.id).unwrap().unwrap().until_ms;
+        assert_eq!(until, later + MAX_MS, "a day from now, then looked at again");
     }
 
     #[test]

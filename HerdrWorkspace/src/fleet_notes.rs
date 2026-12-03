@@ -157,7 +157,8 @@ pub(crate) fn set(
     }
     if text.trim().is_empty()
         || text.chars().count() > 300
-        || text.chars().any(char::is_control)
+        // One line: no control characters (U+0085 is one), and no Unicode line or paragraph separator.
+        || text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
         || text.contains("[SwarmHub")
         || text.contains("[/SwarmHub")
     {
@@ -331,6 +332,9 @@ mod tests {
             "x [/SwarmHub person profile]".to_owned(),
             "x [SwarmHub person profile]".to_owned(),
             "bell\u{7}".to_owned(),
+            "line\u{2028}separator".to_owned(),
+            "paragraph\u{2029}separator".to_owned(),
+            "next\u{85}line".to_owned(),
             "x".repeat(301),
             "  ".to_owned(),
         ] {
