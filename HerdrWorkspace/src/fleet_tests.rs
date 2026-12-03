@@ -1075,6 +1075,70 @@ mod job_delivery {
     }
 
     #[tokio::test]
+    async fn busy_after_long_sleep_keeps_wake_window() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let bot = bots::one(&db, OWNER).unwrap().unwrap();
+        let wake = history::now();
+        let created = wake - 45 * 60_000;
+        let settings = bots::Settings::default();
+        bots::testing::set_sleeping(&db, &bot, true, created).unwrap();
+        let head = queue_outcome(&db, OWNER, "older sleeping outcome", created);
+        let tail = queue_outcome(&db, OWNER, "newer sleeping outcome", created + 1);
+        assert_eq!(bots::testing::at(&w.history, wake - 1, &settings, bots::rules::give_up), 0);
+
+        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent.clone()]);
+        bots::testing::set_sleeping(&db, &bot, false, wake).unwrap();
+        observe(&w).await;
+        let deadline = wake + 10 * 60_000;
+        for id in [head, tail] {
+            let held: i64 = db.query_row("SELECT give_up_ms FROM bot_outbox o
+                JOIN bot_outbox_busy b ON b.outbox=o.id WHERE o.id=? AND b.reason='working'",
+                [id], |r| r.get(0)).unwrap();
+            assert_eq!(held, deadline);
+        }
+        assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
+        agent["status"]["state"] = json!("done");
+        core.agents(vec![agent]);
+        observe(&w).await;
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1);
+        assert!(core.writes()[0]["text"].as_str().unwrap().contains("older sleeping outcome"));
+
+        observe(&w).await; // The head started a new turn, so the tail waits again.
+        assert_eq!(bots::testing::at(&w.history, deadline - 1, &settings, bots::rules::give_up), 0);
+        assert_eq!(bots::testing::at(&w.history, deadline, &settings, bots::rules::give_up), 1);
+        let detail: String = db.query_row("SELECT detail FROM bot_outbox WHERE id=?", [tail], |r| r.get(0)).unwrap();
+        assert_eq!(detail, "its agent was busy when the delivery window ended (10 minutes after wake).");
+    }
+
+    #[tokio::test]
+    async fn busy_at_minute_35_keeps_custom_hour_deadline() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let settings = bots::Settings { deliver_seconds: 3600, ..Default::default() };
+        let created = history::now() - 35 * 60_000;
+        let id = bots::testing::at(&w.history, created, &settings, |ctx| {
+            bots::rules::post(ctx, bots::rules::Post {
+                bot: OWNER, cause: "outcome", text: "custom window", ..Default::default()
+            })
+        });
+        observe(&w).await; // Offline before the first busy observation.
+        core.agents(vec![session(&w.history, OWNER, "t1", 1, "working")]);
+        observe(&w).await;
+        let held: i64 = db.query_row("SELECT give_up_ms FROM bot_outbox o
+            JOIN bot_outbox_busy b ON b.outbox=o.id WHERE o.id=? AND b.reason='working'",
+            [id], |r| r.get(0)).unwrap();
+        let deadline = created + 60 * 60_000;
+        assert_eq!(held, deadline);
+        assert_eq!(bots::testing::at(&w.history, deadline - 1, &settings, bots::rules::give_up), 0);
+        assert_eq!(bots::testing::at(&w.history, deadline, &settings, bots::rules::give_up), 1);
+        let detail: String = db.query_row("SELECT detail FROM bot_outbox WHERE id=?", [id], |r| r.get(0)).unwrap();
+        assert_eq!(detail, "its agent was busy when the delivery window ended (1 hour).");
+    }
+
+    #[tokio::test]
     async fn offline_outcome_keeps_transport_backoff_and_ten_minute_notice() {
         let (_temp, w, core) = new_fixture();
         let db = history::connection(w.history.file()).unwrap();
@@ -1177,21 +1241,30 @@ mod job_delivery {
     }
 
     #[test]
-    fn fifo_migration_reopens_v98_with_existing_backoff() {
+    fn fifo_migration_preserves_backoff_and_fleet_schema() {
         let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("v98.sqlite3");
-        let db = Connection::open(&file).unwrap();
         let migrations = history::migrations();
-        for script in &migrations[..98] { db.execute_batch(script).unwrap(); }
-        let id = queue_outcome(&db, OWNER, "existing", 123);
-        db.execute("UPDATE bot_outbox SET retry_after_ms=567 WHERE id=?", [id]).unwrap();
-        for _ in 0..2 { db.execute_batch(migrations[98]).unwrap(); }
-        drop(db);
-        let db = Connection::open(file).unwrap();
-        assert_eq!(schema(&db), 99);
-        assert_eq!(db.query_row("SELECT give_up_ms,retry_after_ms FROM bot_outbox
-            JOIN bot_outbox_undelivered USING(id) WHERE id=?", [id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))
-            .unwrap(), (600123, 567));
+        for version in [97, 98, 99] {
+            let file = temp.path().join(format!("v{version}.sqlite3"));
+            let db = Connection::open(&file).unwrap();
+            for script in &migrations[..version] { db.execute_batch(script).unwrap(); }
+            assert_eq!(schema(&db), version);
+            let id = queue_outcome(&db, OWNER, "existing", 123);
+            db.execute("UPDATE bot_outbox SET retry_after_ms=567 WHERE id=?", [id]).unwrap();
+            drop(db);
+            for _ in 0..2 {
+                let db = Connection::open(&file).unwrap();
+                history::migrate(&db, None).unwrap();
+                assert_eq!(schema(&db), migrations.len());
+                db.prepare("SELECT t.log_cursor,g.format_retried,m.format_retried
+                    FROM triggers t,bot_goals g,bot_missions m").unwrap();
+                db.execute_batch(migrations[99]).unwrap(); // v100 is safe to reapply.
+                let delivery = db.query_row("SELECT give_up_ms,retry_after_ms FROM bot_outbox
+                    JOIN bot_outbox_undelivered USING(id) WHERE id=?", [id],
+                    |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?))).unwrap();
+                assert_eq!(delivery, (600123, 567));
+            }
+        }
     }
 
     #[tokio::test]

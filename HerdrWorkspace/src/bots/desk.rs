@@ -373,9 +373,9 @@ fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
         (SELECT id FROM bot_outbox WHERE bot=?1 AND id>=?2 AND state='pending')",
         params![bot, first, ctx.now])?;
     ctx.db.execute(
-        "UPDATE bot_outbox SET give_up_ms=created_ms+?3,retry_after_ms=?2+5000
-         WHERE bot=?1 AND id>=?4 AND state='pending' AND id IN (SELECT outbox FROM bot_outbox_busy)
-           AND (give_up_ms!=created_ms+?3 OR retry_after_ms<=?2)",
+        "UPDATE bot_outbox AS o SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),retry_after_ms=?2+5000
+         FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.id>=?4 AND o.state='pending'
+           AND (o.give_up_ms!=max(b.original_deadline_ms,o.created_ms+?3) OR o.retry_after_ms<=?2)",
         params![bot, ctx.now, BUSY_WINDOW_MS, first],
     )?;
     Ok(())

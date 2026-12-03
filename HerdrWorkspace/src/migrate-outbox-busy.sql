@@ -1,4 +1,9 @@
 BEGIN IMMEDIATE;
+-- Sleep resets the start of the delivery window, even if the agent wakes offline.
+CREATE TABLE IF NOT EXISTS bot_outbox_wake (
+    outbox INTEGER PRIMARY KEY REFERENCES bot_outbox(id) ON DELETE CASCADE,
+    wake_ms INTEGER NOT NULL
+);
 -- Only outcomes granted extra time have a row. Preserve each original deadline
 -- (including custom delivery settings) across restarts and transport failures.
 CREATE TABLE IF NOT EXISTS bot_outbox_busy (
@@ -17,6 +22,9 @@ CREATE VIEW IF NOT EXISTS bot_outbox_undelivered AS
     AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged');
 CREATE TRIGGER IF NOT EXISTS bot_outbox_busy_settled AFTER UPDATE OF state ON bot_outbox
     WHEN NEW.state IN ('typed','failed','dropped')
-    BEGIN DELETE FROM bot_outbox_busy WHERE outbox=NEW.id; END;
+    BEGIN
+        DELETE FROM bot_outbox_busy WHERE outbox=NEW.id;
+        DELETE FROM bot_outbox_wake WHERE outbox=NEW.id;
+    END;
 PRAGMA user_version=100;
 COMMIT;

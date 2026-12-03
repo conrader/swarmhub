@@ -546,6 +546,9 @@ pub(crate) fn register(
         crate::routines::skip_sleeping_interval(db, &bot, at)?;
         // Pending work held by sleep gets a normal delivery window when its recipient returns.
         let window = rules::seconds(Settings::load(db)?.deliver_seconds);
+        db.execute("INSERT INTO bot_outbox_wake(outbox,wake_ms)
+            SELECT id,?2 FROM bot_outbox WHERE bot=?1 AND state='pending'
+            ON CONFLICT(outbox) DO UPDATE SET wake_ms=excluded.wake_ms", params![bot.id, at])?;
         db.execute("UPDATE bot_outbox SET give_up_ms=max(coalesce(
             (SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=bot_outbox.id),give_up_ms),?2)
             WHERE bot=?1 AND state='pending'", params![bot.id, at.saturating_add(window)])?;

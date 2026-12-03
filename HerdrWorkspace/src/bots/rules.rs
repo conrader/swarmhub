@@ -1151,11 +1151,14 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
 }
 
 fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
-    let (window_ms, reason): (i64, Option<String>) = ctx.db.query_row(
-        "SELECT give_up_ms-created_ms, (SELECT reason FROM bot_outbox_busy WHERE outbox=o.id)
-         FROM bot_outbox o WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)),
+    let (window_ms, woke, reason): (i64, bool, Option<String>) = ctx.db.query_row(
+        "SELECT o.give_up_ms-coalesce(w.wake_ms,o.created_ms), w.wake_ms IS NOT NULL, b.reason
+         FROM bot_outbox o LEFT JOIN bot_outbox_wake w ON w.outbox=o.id
+         LEFT JOIN bot_outbox_busy b ON b.outbox=o.id WHERE o.id=?1",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let window = notes::span(window_ms.max(0) as u64 / 1000);
+    let mut window = notes::span(window_ms.max(0) as u64 / 1000);
+    if woke { window.push_str(" after wake"); }
     let why = match reason.as_deref() {
         Some("working") => format!("its agent was busy when the delivery window ended ({window})."),
         Some("prompt") => format!("its agent was waiting at a prompt when the delivery window ended ({window})."),
