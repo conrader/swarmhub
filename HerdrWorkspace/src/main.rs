@@ -810,8 +810,8 @@ impl<'a> AgentView<'a> {
 
 #[derive(Default, Deserialize)]
 struct WorkspaceQuery {
-    /// Include saved helper parents for the session sidebar.
-    #[serde(default)]
+    /// Include saved helper parents for the session sidebar. Older clients use the deprecated alias.
+    #[serde(default, alias = "codejobs")]
     helper_parents: bool,
 }
 
@@ -865,6 +865,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
     roster["ai_quota"] = json!(ai_quota::readings(&*w.history.db()?, &hello.core.id).map_err(StoreError::from)?);
+    roster["helper_parents_query"] = json!(true);
     if let Some((session_parents, archived_helper_parents)) = session_parents {
         roster["helper_session_parents"] = json!(session_parents);
         roster["archived_helper_parents"] = json!(archived_helper_parents);

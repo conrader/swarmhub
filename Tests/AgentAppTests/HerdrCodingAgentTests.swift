@@ -31,7 +31,8 @@ import Testing
         #expect(!store.hasActiveCodingAgent(bot) && !store.isWorking(bot))
     }
 
-    @Test func workspaceDiscoversUnselectedHelpersAndTracksTheBotsOwnSession() async throws {
+    @Test(arguments: ["0.2.58", "0.2.59"])
+    func workspaceDiscoversUnselectedHelpersAndTracksTheBotsOwnSession(version: String) async throws {
         let store = makeStore()
         let open = Bot(name: "Open", backend: .herdr), background = Bot(name: "Background", backend: .herdr)
         let ownAgent = Bot(name: "Independent", backend: .herdr), remote = Bot(name: "Remote", backend: .herdr)
@@ -51,23 +52,37 @@ import Testing
         let http = MockHTTPProtocol.serve { request in
             switch request.url?.path {
             case "/api/workspace":
-                guard request.url?.query == "helper_parents=true" else { return (400, [:]) }
                 let reads = MockHTTPProtocol.recorded(request.url?.host ?? "").filter { $0.url?.path == "/api/workspace" }.count
                 var agents: [[String: Any]] = [["address": "open", "created_ms": 3, "name": openName, "state": "live"]]
-                if reads == 1 {
+                if reads <= 2 {
                     agents += [
                         ["address": "parent", "created_ms": 1, "name": backgroundName, "state": "live"],
                         ["address": "child", "created_ms": 2, "name": "helper", "state": "live", "parent": ["address": "parent", "created_ms": 1]],
                         ["address": "own", "created_ms": 4, "name": ownName, "state": "live", "status": ["state": "working"]]
                     ]
                 }
-                return (200, ["core": "fixture", "templates": [], "agents": agents,
-                              "bridge": ["version": "0.2.59", "api": 3, "api_min": 1],
-                              "unknown_extension": ["unused": ["wire", 59]]])
+                var roster: [String: Any] = ["core": "fixture", "templates": [], "agents": agents, "helper_results": true,
+                                             "bridge": ["version": version, "api": 3, "api_min": 1],
+                                             "unknown_extension": ["unused": ["wire", 59]]]
+                // Both shipped bridges answer an unknown workspace query with 200 and omit the parent arrays.
+                if request.url?.query == "codejobs=true" {
+                    roster["helper_session_parents"] = reads == 2 ? [["address": "own", "created_ms": 4]] : []
+                    roster["archived_helper_parents"] = reads == 2 ? [
+                        ["core": "fixture", "agent": backgroundName, "session": ["address": "former", "created_ms": 8], "revision": 1]
+                    ] : []
+                }
+                return (200, roster)
             case "/api/agents/parent/1/helpers":
                 return (200, ["core": "fixture", "parent": ["address": "parent", "created_ms": 1], "helpers": [
                     ["address": "child", "created_ms": 2, "name": "Build Scout", "state": "live", "status": ["state": "working"]]
                 ]])
+            case "/api/agents/own/4/helpers":
+                return (200, ["core": "fixture", "parent": ["address": "own", "created_ms": 4], "helpers": [],
+                              "recent_sessions": [["address": "saved", "created_ms": 5, "name": "Saved helper", "state": "finished"]]])
+            case "/api/agents/former/8/helpers":
+                guard request.url?.query == "core=fixture" else { return (404, [:]) }
+                return (200, ["core": "fixture", "parent": ["address": "former", "created_ms": 8], "helpers": [],
+                              "recent_sessions": [["address": "archived", "created_ms": 9, "name": "Archived helper", "state": "finished"]]])
             default: return (404, [:])
             }
         }
@@ -77,6 +92,9 @@ import Testing
 
         #expect(store.selectedBot === open)
         #expect(store.herdrHelpers[background.id]?.helpers.map(\.ref) == [helper.ref])
+        #expect(store.herdrHelpers[ownAgent.id]?.recentSessions?.map(\.address) == ["saved"])
+        let archive = HerdrHelperParent(botID: background.id, archive: .init(core: "fixture", session: .init(address: "former", createdMs: 8)))
+        #expect(store.herdrHelpers[archive]?.recentSessions?.map(\.address) == ["archived"])
         #expect(store.hasActiveCodingAgent(background) && store.isWorking(background))
         #expect(store.herdrHelperOverview.rows.first?.bot === background)
         #expect(!store.herdrHelperOverview.unavailable.contains { $0.id == serverID }, "an older bridge still supplies native helpers")
@@ -99,10 +117,47 @@ import Testing
         #expect(store.herdrHelpers[background.id] == nil && !store.isWorking(background))
         #expect(store.herdrTerminalSession(for: ownAgent) == nil && !store.isWorking(ownAgent))
         #expect(store.herdrHelperWatch() == [serverID: false, other.id: false])
-        #expect(MockHTTPProtocol.recorded(http.host).compactMap { $0.url?.path } == ["/api/workspace", "/api/agents/parent/1/helpers", "/api/workspace", "/api/workspace"])
+        let requests = MockHTTPProtocol.recorded(http.host)
+        #expect(requests.compactMap { $0.url?.path } == [
+            "/api/workspace", "/api/workspace", "/api/agents/parent/1/helpers", "/api/agents/own/4/helpers",
+            "/api/agents/former/8/helpers", "/api/workspace", "/api/workspace"
+        ])
+        #expect(requests.filter { $0.url?.path == "/api/workspace" }.compactMap { $0.url?.query } == [
+            "helper_parents=true", "codejobs=true", "codejobs=true", "codejobs=true"
+        ])
 
         store.bots = [sample]
         #expect(store.herdrHelperWatch().isEmpty)
+    }
+
+    @Test func nativeEmptyRostersNeedNoFallbackAndExpireWhileWaitingForAnotherRead() async throws {
+        let store = makeStore()
+        let bot = Bot(name: "Direct", backend: .herdr)
+        store.bots = [bot]
+        let http = MockHTTPProtocol.serve { _ in
+            (200, ["core": "fixture", "templates": [], "agents": [], "helper_parents_query": true,
+                   "helper_session_parents": [], "archived_helper_parents": []])
+        }
+        let server = HerdrServer(id: store.herdrServer(for: bot).id, name: "Fixture", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+        await store.refreshHerdrHelpers(on: server.id)
+        #expect(store.herdrHelperOverview.confirmedEmpty)
+
+        let observed = try #require(store.helperRosterObserved[server.id])
+        store.expireHerdrHelperRosters(watching: [server.id: false], at: observed + .seconds(24))
+        #expect(store.herdrHelperOverview.confirmedEmpty)
+        store.expireHerdrHelperRosters(watching: [server.id: false], at: observed + .seconds(25))
+        #expect(!store.herdrHelperOverview.confirmedEmpty && store.herdrHelperOverview.checking == [server])
+
+        // A bridge upgraded in place can clear the existing preference on its first reply to the alias.
+        store.legacyHelperParentServers.insert(server)
+        await store.refreshHerdrHelpers(on: server.id)
+        #expect(store.herdrHelperOverview.confirmedEmpty && store.legacyHelperParentServers.isEmpty)
+        await store.refreshHerdrHelpers(on: server.id)
+        #expect(MockHTTPProtocol.recorded(http.host).compactMap { $0.url?.query } == [
+            "helper_parents=true", "codejobs=true", "helper_parents=true"
+        ])
     }
 
     @Test func sidebarWatchesConnectedSSHAndDisconnectedSSHUsesChatActivity() {
@@ -236,10 +291,11 @@ import Testing
                         ["address": "child", "created_ms": 2, "name": "child", "state": "live", "parent": ["address": "p", "created_ms": 1]],
                         ["address": "g", "created_ms": 3, "name": groupName, "state": "live"],
                         ["address": "team", "created_ms": 4, "name": "team", "state": "live", "parent": ["address": "g", "created_ms": 3]]
-                    ]])
+                    ], "helper_session_parents": [], "archived_helper_parents": []])
                 case 2: return (0, URLError(.cannotConnectToHost))
                 case 3: return (401, [:])
-                default: return (200, ["core": "r", "templates": [], "agents": []])
+                default: return (200, ["core": "r", "templates": [], "agents": [],
+                                       "helper_session_parents": [], "archived_helper_parents": []])
                 }
             }
             if request.url?.path == "/api/agents/p/1/helpers" {

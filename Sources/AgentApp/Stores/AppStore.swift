@@ -80,6 +80,8 @@ import UserNotifications
     @Published var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]; @Published var openHerdrHelper: HerdrHelperSelection?
     @Published var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] = [:]
     @Published var helperRosters: [String: HerdrHelperRoster] = [:]
+    var helperRosterObserved: [String: ContinuousClock.Instant] = [:]
+    var legacyHelperParentServers: Set<HerdrServer> = []
     @Published var helperGroupNames: [HerdrHelperParent: String] = [:]
     var archivedHelperRevisions: [HerdrHelperParent: Int64] = [:]
     var helperListingFailures: [HerdrHelperParent: Int] = [:]

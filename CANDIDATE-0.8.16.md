@@ -23,6 +23,7 @@ The post-review candidate is on `candidate/v0816-postreview`, based on the nativ
 | Early RC | `816b9f35` | Includes the existing Overview/helper work at `50112cb4` and follow-up work at `fbf58027` |
 | Pinned Main ownership | `c0f3f2fa` | First-stage merge `d8200950` |
 | Transcript selection | `8fe3b7d6` | First-stage merge `5376e859`, including the original selection ancestry |
+| Detached activity | `c6b98dff` | First-stage merge `a8619dab` and private fixture directory correction `6163326b`. This integration was removed in `4660e218`. |
 | Large roster | `b29c9b66` | First-stage merge `c7476cf5` and B1/B2 correction `e6619067` |
 | Corrected transcript order | `df172621` | Includes `3ff51c46`. Merge `6e79117b` joins it to the first-stage tip `e6619067` |
 | Combined review fixes | `92e6ae9f` | Participant limit, fixtures, integration and compatibility changes |

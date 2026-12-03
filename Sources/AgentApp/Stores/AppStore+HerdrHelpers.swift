@@ -389,9 +389,7 @@ extension AppStore {
             while !Task.isCancelled, let store = self {
                 let servers = store.herdrServers
                 let watch = store.herdrHelperWatch(servers: servers, sshIsOpen: store.herdrTunnels.isOpen)
-                // A newly watched server needs a fresh roster before confirming an empty overview.
-                let watchedRosters = store.helperRosters.filter { watch[$0.key] != nil }
-                if watchedRosters != store.helperRosters { store.helperRosters = watchedRosters }
+                store.expireHerdrHelperRosters(watching: watch, at: clock.now)
                 last = last.filter { watch[$0.key] != nil }
                 for (server, busy) in watch where reading[server] == nil {
                     guard last[server].map({ clock.now - $0 >= (busy ? often : seldom) }) ?? true else { continue }
@@ -408,22 +406,44 @@ extension AppStore {
 
     /// How many reads of a server may fail in a row before its bots' helpers are taken off the screen.
     static let herdrHelperFailureLimit = 5
+    private static let helperRosterLifetime: Duration = .seconds(25)
+
+    /// An empty roster can confirm inactivity only while fresh. This also runs during a stalled refresh.
+    func expireHerdrHelperRosters(watching watch: [String: Bool], at now: ContinuousClock.Instant) {
+        helperRosterObserved = helperRosterObserved.filter { watch[$0.key] != nil }
+        let fresh = helperRosters.filter { id, roster in
+            guard watch[id] != nil else { return false }
+            if case .available = roster, let observed = helperRosterObserved[id] {
+                return now - observed < Self.helperRosterLifetime
+            }
+            return true
+        }
+        if fresh != helperRosters { helperRosters = fresh }
+    }
 
     private enum HelperPollResult: Sendable { case success(HerdrClient.Helpers?), unavailable }
 
     /// One roster finds direct and group sessions. Only parents with children need a helper listing.
     func refreshHerdrHelpers(on serverID: String) async {
         guard let server = herdrServer(id: serverID) else { return }
+        let started = ContinuousClock.now
         let previousPresence = herdrAgentPresence, previousHelpers = herdrHelpers, previousReads = herdrHelperReads
         let client = try? herdrClient(for: server)
-        let workspace: HerdrClient.Workspace?
+        let read: (workspace: HerdrClient.Workspace, prefersLegacy: Bool)?
         var needsLogin = false
-        do { workspace = try await client?.workspace(includingHelperParents: true) }
+        do {
+            read = try await client?.workspaceWithHelperParents(preferLegacy: legacyHelperParentServers.contains(server))
+        }
         catch {
-            workspace = nil
+            read = nil
             needsLogin = server.kind == .ssh && HerdrTunnel.offersPassword(error)
         }
         guard !Task.isCancelled, herdrServer(id: serverID) == server else { return }
+        if let read {
+            if read.prefersLegacy { legacyHelperParentServers.insert(server) }
+            else { legacyHelperParentServers.remove(server) }
+        }
+        let workspace = read?.workspace
         let request = needsLogin && !herdrTunnels.isOpen(serverID) ? server : nil
         if sshLoginRequests[serverID] != request { sshLoginRequests[serverID] = request }
         if let workspace {
@@ -588,7 +608,7 @@ extension AppStore {
             let count = workspace.agents.filter { $0.isLive && $0.parent.map { !known.contains($0) } == true }.count
             roster = .available(unattributed: count)
         } else { roster = .unavailable }
-        if helperRosters[serverID] != roster { helperRosters[serverID] = roster }
+        recordHerdrHelperRoster(roster, on: serverID, started: started)
 
         // A stream may take ownership while a sibling listing request is in flight.
         for (parent, result) in results where bound.contains(parent.botID) && !streamOwnsHerdrHelpers(parent)
@@ -625,6 +645,16 @@ extension AppStore {
         if found != herdrHelpers { herdrHelpers = found }
         if reads != herdrHelperReads { herdrHelperReads = reads }
         if let workspace, let client { await collectPromotedReplies(on: server, workspace: workspace, client: client) }
+    }
+
+    private func recordHerdrHelperRoster(_ roster: HerdrHelperRoster, on serverID: String, started: ContinuousClock.Instant) {
+        guard helperRosterObserved[serverID].map({ $0 <= started }) ?? true else { return }
+        helperRosterObserved[serverID] = started
+        // A delayed reply cannot renew an observation from before the stall.
+        let next: HerdrHelperRoster?
+        if case .available = roster, ContinuousClock.now - started >= Self.helperRosterLifetime { next = nil }
+        else { next = roster }
+        if helperRosters[serverID] != next { helperRosters[serverID] = next }
     }
 
     /// Share a few concurrent reads over the existing connection when a Mac first discovers old sessions.

@@ -36,6 +36,7 @@ extension AppStore {
     }
 
     func saveHerdrServers(_ servers: [HerdrServer]) {
+        legacyHelperParentServers.formIntersection(servers)
         defaults.set(HerdrServerList.json(servers), forKey: HerdrServer.listKey); objectWillChange.send()
     }
 

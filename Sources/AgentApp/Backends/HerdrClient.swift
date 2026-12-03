@@ -140,8 +140,10 @@ struct HerdrClient: Sendable {
         var workspaceRoot: String? = nil
         var endIfIdle: Bool? = nil
         var helperResults: Bool? = nil
+        var helperParentsQuery: Bool? = nil
         var helperSessionParents: [AgentRef]? = nil
         var archivedHelperParents: [ArchivedHelperParent]? = nil
+        var includesHelperParents: Bool { helperSessionParents != nil && archivedHelperParents != nil }
         /// Addresses a phone may use for this server (`SWARMHUB_REMOTE_HOSTS`), for the pairing QR code.
         var remoteHosts: [String]? = nil
         /// The AI accounts' usage limits this server's agents reported (`AIQuota`); nil from an older server.
@@ -319,8 +321,24 @@ struct HerdrClient: Sendable {
 
     // MARK: Requests
 
-    func workspace(includingHelperParents: Bool = false) async throws -> Workspace {
-        try await get(includingHelperParents ? "/api/workspace?helper_parents=true" : "/api/workspace")
+    func workspace() async throws -> Workspace { try await get("/api/workspace") }
+
+    func workspaceWithHelperParents(preferLegacy: Bool) async throws -> (workspace: Workspace, prefersLegacy: Bool) {
+        let nativePath = "/api/workspace?helper_parents=true"
+        let legacyPath = "/api/workspace?codejobs=true"
+        if preferLegacy {
+            let legacy: Workspace = try await get(legacyPath)
+            if legacy.includesHelperParents {
+                // The current bridge advertises the native query even when answering its alias.
+                return (legacy, legacy.helperParentsQuery != true)
+            }
+            return (try await get(nativePath), false)
+        }
+        let native: Workspace = try await get(nativePath)
+        if native.includesHelperParents { return (native, false) }
+        // A successful older roster silently ignores the native query and omits both arrays.
+        let legacy: Workspace = try await get(legacyPath)
+        return (legacy, legacy.includesHelperParents && legacy.helperParentsQuery != true)
     }
     func profiles() async throws -> [Profile] { try await get("/api/profiles") }
 

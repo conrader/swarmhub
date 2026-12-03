@@ -1789,7 +1789,7 @@ def smoke(hc, bridge, chrome=None):
                                             "auto_changed_ms": None, "command_reviewer": "off",
                                             "reviewer_bot_id": None, "reviewer_bots": [],
                                             "document_read_only": False, "session_cap_cents": None,
-                                            "autonomy": None}
+                                            "autonomy": None, "guarded_autonomy": True}
                     assert request(url, {"choice": chosen, "existing_agents": ["group-legacy"]})["choice"] == chosen
                     request(url, {"choice": {"template": "missing", "model": "x"}}, status=422)
                     assert request(url)["choice"] == chosen
@@ -1891,6 +1891,11 @@ def smoke(hc, bridge, chrome=None):
                     identity = lambda h: (h["name"], h["address"], h["created_ms"])
                     assert {identity(h) for h in archived} == {identity(first_helper), identity(second_helper)}
                     roster = request("/api/workspace?helper_parents=true")
+                    legacy_roster = request("/api/workspace?codejobs=true")
+                    assert legacy_roster["helper_parents_query"] is True
+                    assert legacy_roster.keys() == roster.keys()
+                    assert legacy_roster["helper_session_parents"] == roster["helper_session_parents"]
+                    assert legacy_roster["archived_helper_parents"] == roster["archived_helper_parents"]
                     assert {"address": direct["address"], "created_ms": direct["created_ms"]} in roster["helper_session_parents"]
                     assert "Launch model=chat-model" in request(f"/api/agents/{direct['address']}/{direct['created_ms']}/output")["text"]
                     parent_ref = {"address": direct["address"], "created_ms": direct["created_ms"]}
@@ -1901,6 +1906,7 @@ def smoke(hc, bridge, chrome=None):
                         return next((item for item in current["archived_helper_parents"] if item["session"] == parent_ref), None)
                     archived_owner = until(ended_parent)
                     assert archived_owner["agent"] == "direct" and archived_owner["core"] == roster["core"]
+                    assert archived_owner in request("/api/workspace?codejobs=true")["archived_helper_parents"]
                     saved = request(route + "?core=" + urllib.parse.quote(roster["core"]))
                     assert {identity(h) for h in saved["recent_sessions"] + ([saved["last_result"]] if saved.get("last_result") else [])} == {identity(first_helper), identity(second_helper)}
                     request(route + "?core=unrelated", status=404)
@@ -1912,6 +1918,11 @@ def smoke(hc, bridge, chrome=None):
                 request("/api/agents", {}, status=403, origin="http://external.test")
                 state = request("/api/workspace")
                 assert state["version"] and state["agents"] == [] and state["attachments"]
+                assert "helper_session_parents" not in state and "archived_helper_parents" not in state
+                for selector in ("helper_parents", "codejobs"):
+                    empty = request(f"/api/workspace?{selector}=true")
+                    assert empty["helper_parents_query"] is True
+                    assert empty["helper_session_parents"] == empty["archived_helper_parents"] == []
                 assert state["terminal_attach"]
                 foreign = http.client.HTTPConnection("127.0.0.1", int(base.rsplit(":", 1)[1]), timeout=8)
                 try:
