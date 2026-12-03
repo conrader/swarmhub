@@ -348,9 +348,16 @@ fn mark_out(db: &Connection, provider: &str, until_ms: i64, now: i64, stated: bo
     Ok(())
 }
 
-/// Rows of a bot that waits for its quota: they do not expire meanwhile (`rules::give_up`).
-pub(crate) const HELD_ROW: &str = "EXISTS (SELECT 1 FROM bot_state q WHERE q.key='quota_fallback:'||bot_outbox.bot
-    AND json_extract(q.value,'$.to') IS NULL AND json_extract(q.value,'$.back_ms') IS NULL)";
+/// Rows of a bot that waits for its quota, or whose next switch the 10-minute limit holds back (its agent stopped
+/// on a quota error, and nothing is typed into it meanwhile): they do not expire meanwhile (`rules::give_up`).
+/// `?1` is the time now.
+pub(crate) fn held_row() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM bot_state q WHERE q.key='quota_fallback:'||bot_outbox.bot
+           AND json_extract(q.value,'$.back_ms') IS NULL
+           AND (json_extract(q.value,'$.to') IS NULL OR json_extract(q.value,'$.switched_ms')>?1-{SWITCH_GAP_MS}))"
+    )
+}
 
 fn seen_key(bot: &str) -> String {
     format!("quota_seen:{bot}")
@@ -1231,6 +1238,27 @@ mod tests {
             assert_eq!(state, "pending");
             assert!(give_up > two_hours, "a fresh delivery window after going back");
         }
+    }
+
+    #[test]
+    fn rows_do_not_expire_while_a_held_back_switch_waits() {
+        let f = Fixture::new();
+        let db = f.db();
+        assert!(matches!(f.quota(NOW, "swarmhub-antigravity"), Decision::Switched(_)));
+        // The fallback runs out too within ten minutes: the next switch is held back.
+        let fresh = testing::session(&f.history, "Gem", "t8");
+        assert_eq!(f.quota_with(NOW + MINUTE_MS, "swarmhub-codex", &fresh), Decision::Held);
+        let bot = f.bot().id;
+        let row = f.at(NOW + MINUTE_MS, |ctx| {
+            rules::post(ctx, rules::Post { bot: &bot, text: "A new task", cause: "notice", ..rules::Post::default() })
+        });
+        db.execute("UPDATE bot_outbox SET give_up_ms=?2 WHERE id=?1", params![row, NOW + 2 * MINUTE_MS]).unwrap();
+        f.at(NOW + 5 * MINUTE_MS, rules::give_up);
+        let state = || -> String { db.query_row("SELECT state FROM bot_outbox WHERE id=?1", [row], |r| r.get(0)).unwrap() };
+        assert_eq!(state(), "pending", "nothing expires while the switch is held back");
+        // Past the gap the switch is no longer held back, and an old row expires as usual.
+        f.at(NOW + SWITCH_GAP_MS + MINUTE_MS, rules::give_up);
+        assert_eq!(state(), "failed");
     }
 
     #[test]

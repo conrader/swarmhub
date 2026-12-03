@@ -884,6 +884,13 @@ fn explain(error: ApiError) -> String {
 }
 
 /// Where the running agent of `bot` is among Core's terminals: one this workspace started, under the bot's name.
+/// The quota error a bot's agent stopped on, when its status is one.
+fn quota_error(db: &rusqlite::Connection, bot: &Bot, agent: &Terminal, at: i64) -> Option<super::quota_fallback::QuotaEvent> {
+    let status = agent.status.as_ref().filter(|status| status.state == "error")?;
+    let template = agent.template.clone().unwrap_or_else(|| super::quota_fallback::launch_as(db, bot).template);
+    super::quota_fallback::status_event(db, &template, &status.msg, at)
+}
+
 pub(crate) fn agent_of(history: &crate::history::History, core_id: &str, agents: &[Terminal], bot: &Bot) -> Option<usize> {
     let db = history.db().ok()?;
     agents.iter().position(|agent| {
@@ -1272,6 +1279,11 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     } else { agent };
     // A pending desk review can precede the terminal's blocked status.
     let Some(launch) = agent.launch_key() else { return Outcome::Later; };
+    // Its agent stopped on a quota error, and the switch to a fallback is still to come (one watch tick, or up to
+    // ten minutes while the switch is held back): a task typed now would be lost with that agent.
+    if bot.fallback && w.history.db().is_ok_and(|db| quota_error(&db, &bot, &agent, now()).is_some()) {
+        return Outcome::Later;
+    }
     if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
         || w.approvals.waits_on(launch).unwrap_or(true)
     {
@@ -1563,14 +1575,9 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             // A bot's agent stopped on its provider's quota error.
             if let Some(status) = agent.status.as_ref().filter(|status| status.state == "error")
                 && let Ok(Who::Bot(bot)) = super::of_launch(&db, key)
+                && let Some(event) = quota_error(&db, &bot, agent, at)
             {
-                let template = agent
-                    .template
-                    .clone()
-                    .unwrap_or_else(|| super::quota_fallback::launch_as(&db, &bot).template);
-                if let Some(event) = super::quota_fallback::status_event(&db, &template, &status.msg, at) {
-                    quota_errors.push((idx, *bot, key.to_owned(), event, status.msg.clone()));
-                }
+                quota_errors.push((idx, *bot, key.to_owned(), event, status.msg.clone()));
             }
             if crate::gemini_agent::status::known(w.history.file(), key)
                 && let Some(status) = agent.status.as_ref()
