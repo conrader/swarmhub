@@ -137,7 +137,11 @@ private func fence(_ fields: String) -> String {
     store.bots.append(peer)
     store.applySleepingBots([], on: server)
     store.setCanManageBots(main, true)
-    _ = NSApplication.shared
+    let app = NSApplication.shared
+    let enhanced = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+    let previous = app.accessibilityAttributeValue(enhanced)
+    app.accessibilitySetValue(true, forAttribute: enhanced)
+    defer { app.accessibilitySetValue(previous ?? false, forAttribute: enhanced) }
     let size = CGSize(width: 720, height: 150)
     let host = NSHostingView(rootView: HerdrSleepRequestCard(manager: main).environmentObject(store)
         .environment(\.colorScheme, .light)
@@ -154,12 +158,12 @@ private func fence(_ fields: String) -> String {
         let before = try await mountedText(host)
         #expect(before.contains("Research") && before.contains("Dismiss"))
         #expect(calls.all == (sleeping ? [] : [true]))
-        try clickMountedButton(sleeping ? "Put to sleep" : "Wake up", in: host)
+        try await press(sleeping ? "Put to sleep" : "Wake up", in: host)
         try await waitUntil { !store.herdrSleepRecords(for: main).isEmpty }
         let after = try await mountedText(host)
         #expect(after.contains("Undo") && after.contains("Done") && !after.contains("Dismiss"))
         #expect(store.isSleeping(peer) == sleeping)
-        try clickMountedButton("Done", in: host)
+        try await press("Done", in: host)
         try await waitUntil { store.herdrSleepRecords(for: main).isEmpty }
     }
     #expect(calls.all == [true, false])

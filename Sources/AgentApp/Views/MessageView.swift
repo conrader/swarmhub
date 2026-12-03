@@ -1,5 +1,23 @@
 import SwiftUI
 
+enum UserBubbleAppearance {
+    case standard, pending, unconfirmed
+
+    init(_ message: ChatMessage) {
+        if message.isQueuedUserMessage { self = .pending; return }
+        switch message.metadata[SteerKey.correction] {
+        case "stopping": self = .pending; return
+        case "stopped", "followup": self = .standard; return
+        default: break
+        }
+        switch message.metadata[SteerKey.steer] {
+        case "sent", "queued", "next": self = .pending
+        case nil, "delivered", "server", "sentNext", "goalContext": self = .standard
+        default: self = .unconfirmed
+        }
+    }
+}
+
 struct MessageView: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
@@ -149,7 +167,9 @@ struct MessageView: View {
         HStack(spacing: 4) {
             Button { showingReactions.toggle() } label: { Image(systemName: "face.smiling") }.accessibilityLabel("Add reaction").help("Tapback")
             Button(action: reply) { Image(systemName: "arrowshape.turn.up.left") }.accessibilityLabel("Reply to message").help("Reply")
-            if message.role == .assistant && message.presentation == .text { Button { copyToPasteboard(SwarmhubBlock.visibleText(message.finalText)) } label: { Image(systemName: "doc.on.doc") }.accessibilityLabel("Copy reply").help("Copy reply") }
+            if message.role == .assistant && message.presentation == .text {
+                CopyButton(text: SwarmhubBlock.visibleText(message.finalText), subject: "reply")
+            }
         }.buttonStyle(MessageActionStyle())
             .popover(isPresented: $showingReactions) {
                 HStack { ForEach(Self.tapbacks, id: \.self) { emoji in Button(emoji) { store.toggleReaction(emoji, on: message); showingReactions = false }.buttonStyle(.plain).padding(4).background(message.reactions.contains(emoji) ? AnyShapeStyle(TintShapeStyle().opacity(0.3)) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
@@ -197,15 +217,17 @@ struct MessageView: View {
             if !message.content.isEmpty {
                 let bubble = UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 10,
                                                     bottomTrailingRadius: 3, topTrailingRadius: 10)
-                let steering = message.isSteer || message.isCorrection
-                MessageBubbleLayout { UserMessageText(source: message.content) }
+                let appearance = UserBubbleAppearance(message)
+                MessageBubbleLayout { UserMessageText(projection: message.userText) }
                     .font(.body).lineSpacing(3)
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(steering ? AnyShapeStyle(AppColor.card) : userBubbleFill, in: bubble)
+                    .background(appearance == .standard ? userBubbleFill : AnyShapeStyle(AppColor.card), in: bubble)
                     .background(AppColor.chat, in: bubble)
                     .overlay {
-                        if steering {
+                        if appearance == .pending {
                             bubble.strokeBorder(AppColor.separator, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                        } else if appearance == .unconfirmed {
+                            bubble.strokeBorder(AppColor.separator, lineWidth: 1)
                         } else {
                             bubble.strokeBorder(.tint.opacity(0.24), lineWidth: 1)
                         }
@@ -245,9 +267,9 @@ struct MessageActionStyle: ButtonStyle {
         @State private var hovering = false
         var body: some View {
             configuration.label.font(.system(size: 12, weight: .medium)).foregroundStyle(hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(AppColor.mark))
-                .frame(width: 22, height: 22)
-                .background(Circle().fill(Color.primary.opacity(configuration.isPressed ? 0.16 : hovering ? 0.09 : 0)))
-                .contentShape(Circle()).onHover { hovering = $0 }
+                .frame(minWidth: 22).frame(height: 22)
+                .background(Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.16 : hovering ? 0.09 : 0)))
+                .contentShape(Capsule()).onHover { hovering = $0 }
         }
     }
 }
@@ -262,10 +284,9 @@ extension AppStore {
         case .system: return message.content
         case .user:
             if message.metadata[GoalKey.attempt] != nil { return message.content }
-            return TranscriptText(user: message.content).string
+            return message.userText.string
         case .assistant:
-            let segments = ReplyLayout.segments(content: message.content, activity: message.activity)
-            return TranscriptText(reply: message.content, segments: segments).string
+            return message.replyLayout.text.string
         }
     }
 }

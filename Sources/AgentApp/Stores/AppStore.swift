@@ -482,7 +482,7 @@ import UserNotifications
             return steer(user, bot: bot, turn: turn)
         }
         if herdrWaits(bot).waits {
-            presentError("The session is waiting for a decision. This follow-up could not be delivered.", reason: .send, bot: bot)
+            presentError("Open the live terminal or use the approval card if one is shown. After answering, send your message again.", reason: .decision, bot: bot)
             return false
         }
         let full = turnCapacityProblem(for: [bot])

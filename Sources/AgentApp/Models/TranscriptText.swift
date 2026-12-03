@@ -12,9 +12,22 @@ struct TranscriptText {
         case list([(depth: Int, marker: Run, text: Run)])
         case table([[Run]])
     }
+    struct Links {
+        let bare: [String]
+        let all: [String]
+        let media: [ReplyMediaLink]
+
+        init(_ text: String, prose: [Prose]) {
+            bare = ChatCardParser.bareURLs(in: text)
+            all = ChatCardParser.links(in: text)
+            media = ReplyMediaLink.links(in: prose)
+        }
+    }
+
     struct Block {
         let card: ChatBlock
         var prose: [Prose] = []
+        var links: Links?
         var run: Run?
     }
 
@@ -24,10 +37,10 @@ struct TranscriptText {
 
     init() {}
 
-    init(reply: String, segments: [ReplySegment]?) {
+    init(reply: String, segments: [ReplySegment]?, includeLinks: Bool = false) {
         for segment in segments ?? [.text(reply)] {
             guard case let .text(source) = segment else { parts.append([]); continue }
-            addPart(ChatCardParser.parseVisibleReply(source))
+            addPart(ChatCardParser.parseVisibleReply(source), includeLinks: includeLinks)
         }
     }
 
@@ -35,12 +48,14 @@ struct TranscriptText {
         addPart(ChatCardParser.parse(user, includingTildeFences: true, interpretCards: false))
     }
 
-    private mutating func addPart(_ cards: [ChatBlock]) {
+    private mutating func addPart(_ cards: [ChatBlock], includeLinks: Bool = false) {
         var blocks: [Block] = []
         for card in cards {
             var block = Block(card: card)
             switch card {
-            case .markdown(let text): block.prose = prose(text)
+            case .markdown(let text):
+                block.prose = prose(text)
+                if includeLinks { block.links = Links(text, prose: block.prose) }
             case .code(_, let code): block.run = append(AttributedString(code.trimmingCharacters(in: .newlines)))
             case .choices(let prompt, _), .multiChoices(let prompt, _):
                 if !prompt.isEmpty { block.run = append(AttributedString(prompt)) }

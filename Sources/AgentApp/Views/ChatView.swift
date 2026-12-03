@@ -28,7 +28,7 @@ struct ChatView: View {
     var body: some View {
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
-        let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll)
+        let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, fitOpeningPage: true)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
         let page = shown[viewport.range]
         let pageIDs = Set(page.map(\.id))
@@ -103,7 +103,10 @@ struct ChatView: View {
                 // The bot's own colour, as a soft wash behind its name: each chat is recognisably its bot's.
                 .background(LinearGradient(colors: [bot.tint.opacity(0.13), bot.tint.opacity(0.03)], startPoint: .leading, endPoint: .trailing)).background(AppColor.chat)
             Rectangle().fill(AppColor.separator).frame(height: 0.5)
-            if store.isSleeping(bot) {
+            if store.sleepingWithActiveMission(bot) {
+                SleepingMissionWarning(bot: bot)
+                    .padding(.horizontal).padding(.vertical, 6)
+            } else if store.isSleeping(bot) {
                 HStack {
                     Label("Sleeping · Autonomous activity and peer messages are paused. Direct messages still work.", systemImage: "moon.zzz.fill")
                         .foregroundStyle(.secondary)
@@ -131,7 +134,7 @@ struct ChatView: View {
                         let openers = Self.openers(page)
                         if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
                         ForEach(page) { message in
-                            MessageView(message: message, repliedMessage: message.replyToID.flatMap { id in bot.messages.first { $0.id == id } },
+                            MessageView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
                                         actionTarget: .bot(botID: bot.id), reply: { store.replyTo = message }, author: author(of: message, openers: openers),
                                         reviewBot: bot, proposals: inlineRequests[message.id] ?? []).id(message.id).chatRow(message.id)
                                 .selectableMessage(message.id, in: selection)

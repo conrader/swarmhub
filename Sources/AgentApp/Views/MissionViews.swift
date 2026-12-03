@@ -1,5 +1,20 @@
 import SwiftUI
 
+struct SleepingMissionWarning: View {
+    @EnvironmentObject private var store: AppStore
+    let bot: Bot
+
+    var body: some View {
+        HStack {
+            Label("This bot is sleeping while its mission is active.", systemImage: "moon.zzz.fill")
+                .foregroundStyle(AppColor.caution)
+            Spacer(minLength: 4)
+            Button("Wake") { store.setSleeping(false, for: bot) }
+                .disabled(store.sleepChanges.contains(bot.id))
+        }.font(.callout).controlSize(.small)
+    }
+}
+
 /// The bot’s mission summary in the Details overview.
 struct MissionStatusView: View {
     @EnvironmentObject private var store: AppStore
