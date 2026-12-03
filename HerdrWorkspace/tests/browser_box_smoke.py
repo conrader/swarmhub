@@ -13,7 +13,7 @@ networks, volumes, the temp root, its Core and bridge) is removed at the end; th
 """
 
 import base64
-import hashlib
+import re
 import json
 import os
 from pathlib import Path
@@ -241,11 +241,16 @@ def main(hc, bridge):
     suffix = secrets.token_hex(3)
     bot, other_bot = f"smoke-{suffix}", f"smoke-{suffix}-b"
     data = root / "workspace"
-    workspace = hashlib.sha256(os.fsencode(data.resolve())).hexdigest()
+    identity = data / ".browser-box-workspace-id"
+
+    def workspace_id():
+        value = identity.read_text().strip()
+        assert re.fullmatch(r"[a-f0-9]{64}", value), "invalid private workspace identity"
+        return value
+
     def name(role, owner=bot):
-        return f"swarmhub-browser-{role}-{workspace}-{owner}"
-    box, door, network, volume = (name(role) for role in ("box", "door", "net", "profile"))
-    ours = [name(role, b) for b in (bot, other_bot) for role in ("box", "door")]
+        return f"swarmhub-browser-{role}-{workspace_id()}-{owner}"
+
     image = os.environ.get("SWARMHUB_SMOKE_IMAGE")
     if image:
         # Translate only the dev image argument, keeping the installed image intact.
@@ -317,7 +322,7 @@ def main(hc, bridge):
 
         def containers():
             out = docker("ps", "-a", "--filter", "name=swarmhub-browser-", "--format", "{{.Names}}").stdout
-            return set(out.split()) & set(ours)
+            return set(out.split()) & {name(role, b) for b in (bot, other_bot) for role in ("box", "door")}
 
         def volume_exists(name):
             return docker("volume", "inspect", name).returncode == 0
@@ -374,6 +379,9 @@ def main(hc, bridge):
             assert not error and "Example Domain" in text, text[:800]
             return f"{len(names)} tools"
         check("2 mcp-browser: initialize, tools/list, navigate example.com, snapshot", tool)
+
+        box, door, network, volume = (name(role) for role in ("box", "door", "net", "profile"))
+        print(f"Fixture workspace label {workspace_id()}", flush=True)
 
         # 3. Watching, and one person in control at a time.
         def watching():
@@ -526,7 +534,7 @@ def main(hc, bridge):
             run(hc, "server", "stop", env=core_env, timeout=20)
         # Verify ownership before removing even the randomly named fixture resources.
         leftovers = []
-        for b in (bot, other_bot):
+        for b in ((bot, other_bot) if identity.exists() else ()):
             for role, kind in (("box","container"), ("door","container"), ("net","network"), ("profile","volume")):
                 obj = name(role, b)
                 inspected = run(runtime, kind, "inspect", obj)
@@ -534,7 +542,7 @@ def main(hc, bridge):
                     obj_info = json.loads(inspected.stdout)[0]
                     labels = (obj_info["Config"] if kind == "container" else obj_info)["Labels"]
                     if (labels.get("io.swarmhub.browser.workspace"), labels.get("io.swarmhub.browser.bot"),
-                        labels.get("io.swarmhub.browser.role")) == (workspace, b, role):
+                        labels.get("io.swarmhub.browser.role")) == (workspace_id(), b, role):
                         args = ["-f"] if kind == "container" else []
                         run(runtime, kind, "rm", *args, obj_info.get("Id", obj), timeout=180, check_ok=True)
                 probe = run(runtime, kind, "inspect", obj)

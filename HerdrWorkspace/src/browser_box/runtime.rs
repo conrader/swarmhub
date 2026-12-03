@@ -454,12 +454,13 @@ mod tests {
     }
 
     fn owner() -> Owner {
-        Owner::new(Path::new("."), "ana").unwrap()
+        Owner::new(tempfile::tempdir().unwrap().path(), "ana").unwrap()
     }
 
     #[test]
     fn box_runs_sealed() {
-        let a = strs(&rt(Kind::Docker).create_box(&owner(), IMG));
+        let owner = owner();
+        let a = strs(&rt(Kind::Docker).create_box(&owner, IMG));
         for flag in [
             "--read-only",
             "--cap-drop",
@@ -469,7 +470,7 @@ mod tests {
             "--cpus",
             "2",
             "--network",
-            &owner().network_name(),
+            &owner.network_name(),
         ] {
             assert!(a.iter().any(|x| x == flag), "missing {flag}");
         }
@@ -505,10 +506,11 @@ mod tests {
 
     #[test]
     fn door_passes_deny_list_and_connects_with_alias() {
+        let owner = owner();
         let deny = vec!["192.168.1.5".to_string(), "10.0.0.2".to_string()];
-        let a = strs(&rt(Kind::Docker).create_door(&owner(), IMG, &deny));
+        let a = strs(&rt(Kind::Docker).create_door(&owner, IMG, &deny));
         assert!(has_pair(&a, "-e", "SWARMHUB_DENY_ADDRESSES=192.168.1.5,10.0.0.2"));
-        let c = strs(&rt(Kind::Docker).connect_door(&owner()));
+        let c = strs(&rt(Kind::Docker).connect_door(&owner));
         assert_eq!(
             c,
             [
@@ -516,16 +518,17 @@ mod tests {
                 "connect",
                 "--alias",
                 "door",
-                &owner().network_name(),
-                &owner().door_name()
+                &owner.network_name(),
+                &owner.door_name()
             ]
         );
     }
 
     #[test]
     fn secrets_are_not_in_argv_at_all() {
+        let owner = owner();
         let s = secrets();
-        let a = strs(&rt(Kind::Docker).create_door(&owner(), IMG, &[]));
+        let a = strs(&rt(Kind::Docker).create_door(&owner, IMG, &[]));
         for secret in [&s.view, &s.control, &s.tool] {
             assert!(!a.iter().any(|x| x.contains(secret.as_str())));
         }
@@ -537,7 +540,7 @@ mod tests {
             let at = a.iter().position(|x| x == name).expect(name);
             assert_eq!(a[at - 1], "-e");
         }
-        let b = strs(&rt(Kind::Docker).create_box(&owner(), IMG));
+        let b = strs(&rt(Kind::Docker).create_box(&owner, IMG));
         assert!(!b.iter().any(|x| x.contains("SECRET")));
     }
 
@@ -579,10 +582,11 @@ mod tests {
 
     #[test]
     fn bot_ids_with_other_characters_are_refused() {
+        let data = tempfile::tempdir().unwrap();
         for bad in ["../x", "a b", "", "a/b", "a_b"] {
-            assert!(Owner::new(Path::new("."), bad).is_err());
+            assert!(Owner::new(data.path(), bad).is_err());
         }
-        assert!(Owner::new(Path::new("."), "3f2a-9c").is_ok());
+        assert!(Owner::new(data.path(), "3f2a-9c").is_ok());
     }
 
     #[tokio::test]

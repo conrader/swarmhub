@@ -1,21 +1,116 @@
-//! Docker object identity and inspection. Only a workspace's labeled objects can be
-//! reused or removed. Unlabeled development profiles stay under their original names.
+//! Docker object identity and inspection. The workspace ID travels with its data.
+//! Development volumes without these labels and IDs require explicit operator migration.
 use super::{NAME, Runtime, os, valid_bot};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet, ffi::OsString, os::unix::ffi::OsStrExt, path::Path, time::Duration,
+    collections::BTreeSet,
+    ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+    time::Duration,
 };
 
 const WORKSPACE: &str = "io.swarmhub.browser.workspace";
 const BOT: &str = "io.swarmhub.browser.bot";
 const ROLE: &str = "io.swarmhub.browser.role";
+const ID_FILE: &str = ".browser-box-workspace-id";
+
+fn read_workspace_id(path: &Path) -> io::Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.permissions().mode() & 0o444 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "workspace ID read permission is disabled",
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(io::Error::other("expected a regular workspace ID file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(65).read_to_end(&mut bytes)?;
+    if bytes.len() != 64
+        || !bytes
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    {
+        return Err(io::Error::other(
+            "expected exactly 64 lowercase hex characters",
+        ));
+    }
+    String::from_utf8(bytes).map_err(io::Error::other)
+}
 
 fn workspace(data: &Path) -> Result<String, String> {
-    let path = data
-        .canonicalize()
-        .map_err(|why| format!("Could not identify the browser workspace: {why}"))?;
-    Ok(format!("{:x}", Sha256::digest(path.as_os_str().as_bytes())))
+    let path = data.join(ID_FILE);
+    let error = |why: io::Error| {
+        format!(
+            "Could not use browser workspace ID {}: {why}",
+            path.display()
+        )
+    };
+    match read_workspace_id(&path) {
+        Ok(id) => return Ok(id),
+        Err(why) if why.kind() == io::ErrorKind::NotFound => {}
+        Err(why) => return Err(error(why)),
+    }
+
+    // Existing journal rows refer to Docker objects under the original ID. A new
+    // identity here could make their cleanup appear to succeed simply by finding nothing.
+    if super::super::cleanup::initialized(data)? {
+        let recorded: bool = crate::history::connection(&data.join("workspace.sqlite3"))
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM browser_box_cleanup)",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .map_err(|why| {
+                format!(
+                    "Could not check the browser cleanup journal before creating {ID_FILE}: {why}"
+                )
+            })?;
+        if recorded {
+            // Another initializer might have published the marker and begun a launch
+            // since our first read. Use its ID when present.
+            return read_workspace_id(&path).map_err(|why| {
+                if why.kind() == io::ErrorKind::NotFound {
+                    format!("The browser cleanup journal contains existing resources. Restore the original {ID_FILE} from backup before continuing.")
+                } else {
+                    error(why)
+                }
+            });
+        }
+    }
+
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "Could not generate a browser workspace ID.")?;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let mut draft = tempfile::NamedTempFile::new_in(data).map_err(error)?;
+    draft.write_all(id.as_bytes()).map_err(error)?;
+    draft.as_file().sync_all().map_err(error)?;
+    // Publish a complete, private file in one operation. All racing processes read the winner.
+    match draft.persist_noclobber(&path) {
+        Ok(_) => {
+            File::open(data)
+                .and_then(|dir| dir.sync_all())
+                .map_err(error)?;
+            Ok(id)
+        }
+        Err(why) if why.error.kind() == io::ErrorKind::AlreadyExists => {
+            read_workspace_id(&path).map_err(error)
+        }
+        Err(why) => Err(error(why.error)),
+    }
 }
 
 pub(crate) struct Owner {
@@ -311,6 +406,116 @@ impl Runtime {
 mod tests {
     use super::*;
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn concurrent_initialization_publishes_one_complete_private_id() {
+        use std::{os::unix::fs::PermissionsExt, sync::Barrier, thread};
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let gate = Barrier::new(8);
+        let ids = thread::scope(|scope| {
+            let callers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.wait();
+                        workspace(data).unwrap()
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let file = data.join(ID_FILE);
+        let stored = fs::read_to_string(&file).unwrap();
+        assert!(ids.iter().all(|id| id == &stored));
+        assert_eq!(stored.len(), 64);
+        assert!(
+            stored
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        );
+        assert_eq!(
+            fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn moved_workspaces_keep_their_identity_and_reinitialized_paths_get_a_fresh_one() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("workspace");
+        let moved = root.path().join("archived");
+        fs::create_dir(&original).unwrap();
+        let first = Owner::new(&original, "ana").unwrap();
+        fs::rename(&original, &moved).unwrap();
+        assert_eq!(
+            first.box_name(),
+            Owner::new(&moved, "ana").unwrap().box_name()
+        );
+        fs::create_dir(&original).unwrap();
+        assert_ne!(
+            first.box_name(),
+            Owner::new(&original, "ana").unwrap().box_name()
+        );
+    }
+
+    #[test]
+    fn a_missing_identity_with_recorded_resources_requires_restoring_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let db = rusqlite::Connection::open(data.join("workspace.sqlite3")).unwrap();
+        // A pre-feature workspace database has no cleanup table.
+        let id = workspace(data).unwrap();
+        db.execute_batch(include_str!("../migrate-browser-box-cleanup.sql"))
+            .unwrap();
+        db.execute(
+            "INSERT INTO browser_box_cleanup(bot, daemon) VALUES('ana','fixture')",
+            [],
+        )
+        .unwrap();
+        let file = data.join(ID_FILE);
+        fs::remove_file(&file).unwrap();
+        assert!(
+            workspace(data)
+                .unwrap_err()
+                .contains("Restore the original")
+        );
+        assert!(!file.exists());
+        fs::write(file, &id).unwrap();
+        assert_eq!(workspace(data).unwrap(), id);
+    }
+
+    #[test]
+    fn malformed_or_inaccessible_existing_identity_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(ID_FILE);
+        for bad in [
+            vec![],
+            vec![b'a'; 63],
+            vec![b'A'; 64],
+            vec![b'a'; 65],
+            vec![0xff; 64],
+        ] {
+            fs::write(&file, &bad).unwrap();
+            assert!(workspace(dir.path()).is_err());
+            assert_eq!(fs::read(&file).unwrap(), bad);
+        }
+        fs::write(&file, "a".repeat(64)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(workspace(dir.path()).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a".repeat(64));
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), &file).unwrap();
+        assert!(workspace(dir.path()).is_err());
+        assert!(file.is_symlink());
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(workspace(dir.path()).is_err());
+        assert!(file.is_dir());
+    }
 
     fn fake_object(dir: &Path, kind: &str, name: &str) -> PathBuf {
         dir.join("fake-docker").join(format!("{kind}-{name}.json"))

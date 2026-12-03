@@ -102,7 +102,9 @@ const BUILD_FIRST: &str =
     "Build the image first: docker build -t local/swarmhub-browser:dev HerdrWorkspace/browser-box";
 /// How often a long image pull says it is still going.
 pub(crate) const PULL_NOTE: Duration = Duration::from_secs(30);
-const GATE_WAIT: Duration = Duration::from_secs(120);
+// Starts after Docker reports the box running. The entry point can spend 60 s on
+// Xvfb, 120 s resolving the door and 120 s on Chrome, before MCP answers.
+const GATE_WAIT: Duration = Duration::from_secs(360);
 const KNOCK_WAIT: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(15 * 60);
 pub(crate) const REMOVED: &str = "This bot was removed.";
@@ -663,6 +665,11 @@ impl Boxes {
         let set = settings(data);
         if row.is_none() && !set.enabled && set.runtime.is_none() {
             return Ok(());
+        }
+        if row.is_none() {
+            // An explicit stop can be the first call for this workspace. Establish
+            // identity before its first durable cleanup record is written.
+            runtime::Owner::new(data, bot)?;
         }
         // Persist intent even if the CLI has disappeared or the daemon is offline.
         let prior_daemon = row.as_ref().map(|r| &r.daemon).or(set.daemon.as_ref());
