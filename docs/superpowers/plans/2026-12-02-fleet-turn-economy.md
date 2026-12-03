@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Fleet-wide facts are written once and seen by every bot on its next turn; FYI tells, autonomy notices and reminders ride along with real work instead of waking bots; several waiting notices cost one turn; check-ins don't fire into a bot that is already busy.
+**Goal:** Fleet-wide facts are written once and seen by every bot on its next turn; FYI tells, autonomy notices and reminders ride along with real work instead of waking bots; several waiting notices cost one turn; check-ins don't fire into a bot that is already busy; a bot whose provider runs out of quota keeps working on a fallback model and goes back when the quota resets.
 
 **Architecture:** A new journal table `fleet_notes` rendered (changed-since-last-seen only) into the existing per-turn person-profile suffix (`person_profile::prompt`). Quiet delivery is a new `bot_outbox` state `deferred` that `desk::deliver` prepends to the next real task. `desk::drain` merges pending `outcome`/`note` rows per bot. App gets a Fleet notes section.
 
@@ -21,6 +21,7 @@
 - Main bot standing-note line, exact: `For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or "{cmd} bot fleet-note set KEY TEXT") instead of telling each bot.`
 - Check-in guidance replacing the sentence at `notes.rs:133-137` keeps its commands and adds: `Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job.`
 - Check-in postpone window: **10 minutes**.
+- Quota fallback: default `fallback_models = [{"template":"swarmhub-codex","model":"gpt-6.2-sol"}]`; carry-over ≤ **8 KB**; default retry **60 minutes** when the provider gives no reset time, doubled on a repeat within the hour, max **24 h**; at most **one switch per bot per 10 minutes**. The bot's saved model is never changed by a fallback. Person notice text: `{bot} is on {to} until {from_provider}'s quota resets ({time}).` and, when every fallback is out, `{bot} can't work: {providers} are out of quota until {time}.`
 - Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - Tests: `cd HerdrWorkspace && PATH=$HOME/.cargo/bin:$PATH cargo test --bin swarmhub-herdr <filter>`; known pre-existing failure `final_status_command_survives_history_refresh_without_a_ninth_delivery`. Swift: `swift build`, `swift test --filter <name>` from the repo root.
 
@@ -31,6 +32,7 @@
 3. Fleet notes text with newlines, `[/SwarmHub person profile]` or control characters: rejected on write, never breaks the prompt block — test in Task 2.
 4. Five job wakes for one bot within seconds: one turn containing five sections, all five rows marked typed together; a failed typing leaves all five pending — test in Task 7.
 5. A recurring check-in when the bot had a turn 2 minutes ago: postponed by the gap, not dropped, and fires later — test in Task 6.
+6. A sign-in error or crash that mentions "limit" in passing must not count as a quota event; and the fallback provider running out too must stop, not ping-pong — tests in Task 9.
 
 ---
 
@@ -171,3 +173,46 @@
 - [ ] **Step 3: Implement** the client calls and the section (follow `HerdrHelperPolicySection.swift` for layout, loading and error display).
 - [ ] **Step 4: Run** `swift build && swift test --filter HerdrFleetNotesTests` — PASS.
 - [ ] **Step 5: Commit** "App: Fleet notes and default models in server settings".
+
+### Task 9: Quota fallback (server)
+
+**Files:**
+- Create: `HerdrWorkspace/src/bots/quota_fallback.rs`
+- Modify: `HerdrWorkspace/src/bots.rs` (`Settings`: `fallback_models`, per-bot `fallback` flag), `HerdrWorkspace/src/bots/desk.rs` (agent error / failed turn path; relaunch; going back at idle), `HerdrWorkspace/src/helpers.rs` (skip providers out of quota), `HerdrWorkspace/src/ai_quota.rs` (Codex reading at 100% counts), `HerdrWorkspace/src/fleet_notes.rs` (synthetic `quota` note), the Needs Attention notice path
+
+**Interfaces:**
+- Consumes: Task 3 `bot_model`/`default_models`, Task 1 synthetic notes.
+- Produces:
+  - `pub(crate) fn quota_event(template: &str, text: &str, now_ms: i64) -> Option<QuotaEvent>` with `QuotaEvent { provider: String, until_ms: i64 }` — one pattern table per template; returns None for anything that is not a quota/usage-limit message.
+  - `bot_state` key `quota_fallback:<bot id>` → JSON `{from, to, since_ms, until_ms, reason, strikes}`; `pub(crate) fn active(db, bot) -> Option<Fallback>`; `pub(crate) fn out_of_quota(db, now) -> Vec<(String /*provider*/, i64 /*until*/)>`.
+  - `bot_model` consults `active()` first, so a launch during a fallback uses `to`.
+  - `pub(crate) fn carry_over(db, bot, limit_bytes: usize) -> String` from the bot's history (newest kept).
+  - Workspace/bots JSON gains `quotaFallback: {to, until}` per bot for the app.
+
+- [ ] **Step 1: Failing tests:**
+  - `gemini_resource_exhausted_is_a_quota_event`, `claude_usage_limit_with_reset_time_sets_until`, `codex_rate_limit_is_a_quota_event`, `a_sign_in_error_is_not_a_quota_event` ("You are not logged into Antigravity"), `a_crash_mentioning_limit_is_not_a_quota_event`.
+  - `a_quota_error_relaunches_on_the_fallback_with_carry_over_and_redelivers_the_failed_task` (saved model unchanged; the failed outbox row back to pending; first task contains the carry-over then the task).
+  - `the_bot_goes_back_after_until_when_idle` and `goes_back_waits_while_busy`.
+  - `a_repeat_within_the_hour_doubles_until_up_to_24h`.
+  - `every_fallback_out_of_quota_stops_with_one_notice` (no relaunch loop; exactly one person notice).
+  - `at_most_one_switch_per_bot_per_ten_minutes`, `a_bot_with_fallback_off_is_left_alone`, `helpers_skip_a_provider_out_of_quota`, `the_main_bot_sees_a_quota_fleet_note`.
+- [ ] **Step 2: Run** `cargo test --bin swarmhub-herdr quota_fallback bots::desk helpers:: fleet_notes` — FAIL.
+- [ ] **Step 3: Implement.** Keep detection in `quota_event` only; desk calls it on an agent `error` status and on a failed turn's error text.
+- [ ] **Step 4: Run** the same plus the full `cargo test --bin swarmhub-herdr` — PASS except the known failure.
+- [ ] **Step 5: Commit** "A bot whose provider is out of quota keeps working on the fallback model".
+
+### Task 10: Mac app — quota fallback shown and configured
+
+**Files:**
+- Modify: the Fleet notes / default models section from Task 8, the bot row and chat header views, `HerdrClient` decoding of `quotaFallback`
+- Test: `Tests/AgentAppTests/HerdrFleetNotesTests.swift`
+
+**Interfaces:**
+- Consumes: Task 9 JSON (`quotaFallback`), settings `fallback_models`, per-bot `fallback`.
+- Produces: a "Fallback when a provider is out of quota" ordered list (program + model) under Default models; per bot a "Use the fallback" toggle in its settings; on the bot row and chat header the line `On {model} until {provider}'s quota resets ({HH:mm})`. The app must not treat a running fallback agent as a model change of its own (no carry-over, no settings write).
+
+- [ ] **Step 1: Failing tests:** decode `quotaFallback`; `fallbackLine` formats the exact text; the model-change detector ignores an agent launched by a fallback.
+- [ ] **Step 2: Run** `swift test --filter HerdrFleetNotesTests` — FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `swift build && swift test --filter HerdrFleetNotesTests` — PASS.
+- [ ] **Step 5: Commit** "App: shows and configures the quota fallback".

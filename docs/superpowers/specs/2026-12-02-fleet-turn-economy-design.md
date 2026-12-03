@@ -29,6 +29,9 @@ traffic rides along with real work; notices waiting for one bot cost one turn, n
    later rather than dropped). The bot guidance stops recommending check-ins for jobs and helpers that notify on finish.
 6. **Merged notices.** Several waiting job/helper/SwarmHub notices for one bot are typed as one turn with sections.
    Main-bot problem notes merge into a note still waiting instead of adding another.
+7. **Quota fallback** (added by Konrad 2026-12-03, after four Gemini bots stuck on an exhausted quota). When a bot's
+   provider says its quota or usage limit is used up, the bot keeps working on the next fallback model, with the
+   chat so far, until the quota resets; then it goes back. Nobody has to switch models by hand.
 
 ## Non-goals
 
@@ -99,6 +102,33 @@ traffic rides along with real work; notices waiting for one bot cost one turn, n
 - `note_main` appends new flags to a main-bot `note` row that is still pending instead of adding another.
 - Autonomy changes and "not sent"/open-ask reminders become deferred rows (they ride with the next turn), dropping
   "Answer with one short sentence".
+
+### Quota fallback
+- **Fleet fallback list** in bot settings: `fallback_models: [{template, model}]`, ordered, default
+  `[{swarmhub-codex, gpt-6.2-sol}]`; editable in the app next to the default models. A bot may opt out
+  (`fallback: false`), e.g. a bot that must stay on one provider.
+- **Detection.** A bot's agent is *out of quota* when its provider reports it: the agent's status turns `error` or a
+  turn ends with an error whose text matches that provider's quota/limit wording (Gemini/Antigravity
+  `RESOURCE_EXHAUSTED`, 429, "quota"; Claude "usage limit"; Codex "usage limit"/"rate limit" or a Codex quota reading
+  at 100%; OpenCode by its provider's message). Patterns live in one table per template, with a test per pattern.
+  The reset time is taken from the message or the quota reading when it gives one; otherwise "retry in 60 minutes".
+  An unrelated error (sign-in, crash) is **not** a quota event and never triggers a switch.
+- **Switch, not edit.** The bot's saved model is not changed (so the Mac app's settings sync can't fight it). The
+  server records `bot_state` `quota_fallback:<bot>` = `{from: template+model, to: template+model, since, until,
+  reason}` and launches the bot's agent on the first fallback whose provider is not itself out of quota. The new agent's
+  first task carries a bounded **carry-over** of the chat so far (last messages from the bot's history, ≤ 8 KB, oldest
+  dropped first) and then the task that failed, which is put back to pending — so nothing the person sent is lost.
+- **Going back.** After `until`, at the bot's next idle moment (no pending/typing row, no turn in the last 10 min),
+  the server checks the provider (a quota reading where one exists, otherwise one trial turn is not spent: it simply
+  relaunches on the saved model with the same carry-over) and clears the record. A second quota error within the
+  hour sends it straight back to the fallback with `until` doubled (max 24 h).
+- **Helpers** launched while a provider is out of quota skip it and use the next entry of the helper policy or the
+  fleet fallback.
+- **Limits.** At most one switch per bot per 10 minutes; if every fallback is out of quota too, the bot stops trying,
+  and one notice goes to the person: "<bot> can't work: <providers> are out of quota until <time>."
+- **Visible.** The app shows on the bot's row and header "On Codex gpt-6.2-sol until Gemini's quota resets (14:00)";
+  the person gets one Needs Attention notice per switch (not per bot turn); the main bot gets a `quota` fleet note
+  listing providers out of quota and until when, so it doesn't assign work to them.
 
 ## Left to the builder
 
