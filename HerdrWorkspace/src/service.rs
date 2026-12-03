@@ -1083,7 +1083,7 @@ struct Asked {
 }
 
 fn asked(arguments: impl Iterator<Item = OsString>) -> Result<Asked, Stop> {
-    const USAGE: &str = "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM [--port N] [--label NAME] [--answer-first-time] [--undo] [--json]";
+    const USAGE: &str = "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status [--port N] [--label NAME] [--answer-first-time] [--undo] [--allow-rootful] [--json]";
     let mut asked = Asked {
         json: false,
         answer: false,
@@ -1407,6 +1407,8 @@ async fn remove(places: &Places, asked: &Asked) -> Result<Value, Stop> {
     if was_loaded {
         did.push("Stopped the SwarmHub service.".into());
     }
+    // With the bridge gone nothing would stop its browser boxes: they stop now.
+    did.extend(browser_boxes_on_remove(&places.data, &search_folders(&places.home)).await);
     // What the agent programs were told to trust on SwarmHub's word is taken back.
     did.extend(crate::first_time::undo(&places.data));
     if fs::remove_file(&job).is_ok() {
@@ -1440,6 +1442,15 @@ async fn remove(places: &Places, asked: &Asked) -> Result<Value, Stop> {
             "Herdr Core, which other apps may use.",
         ],
     }))
+}
+
+/// The line `service remove` says about browser boxes, if there were any to stop.
+async fn browser_boxes_on_remove(data: &Path, folders: &[PathBuf]) -> Option<String> {
+    match crate::browser_box::stop_all(data, folders).await {
+        Ok(0) => None,
+        Ok(count) => Some(format!("Stopped {count} browser box containers; bots keep their browser profiles.")),
+        Err(why) => Some(why),
+    }
 }
 
 fn print(json: bool, result: Result<Value, Stop>) -> Result<(), Failed> {
@@ -1650,8 +1661,11 @@ pub(crate) fn routes() -> axum::Router<crate::Workspace> {
 pub(crate) async fn cli() -> Result<(), Failed> {
     let mut arguments = env::args_os().skip(2);
     let verb = arguments.next().unwrap_or_default();
-    let program = (verb == "add-ai").then(|| arguments.next()).flatten();
     let json = env::args_os().any(|argument| argument == "--json");
+    if verb == "browser" {
+        return browser_cli(arguments.map(|a| a.to_string_lossy().into_owned()).collect(), json).await;
+    }
+    let program = (verb == "add-ai").then(|| arguments.next()).flatten();
     let asked = match asked(arguments) {
         Ok(asked) => asked,
         Err(stop) => return print(json, Err(stop)),
@@ -1676,10 +1690,49 @@ pub(crate) async fn cli() -> Result<(), Failed> {
             Ok(json!({"first_time": said, "did": did_lines(&said)}))
         }
         _ => Err(Stop::failed(
-            "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM [--port N] [--label NAME] [--answer-first-time] [--undo] [--json]",
+            "Usage: swarmhub-herdr service status|install|run|remove|prepare|add-ai PROGRAM|browser enable|disable|status [--port N] [--label NAME] [--answer-first-time] [--undo] [--allow-rootful] [--json]",
         )),
     };
     print(json, result)
+}
+
+const BROWSER_USAGE: &str = "Usage: swarmhub-herdr service browser enable [--allow-rootful] | disable | status [--json]";
+
+/// `service browser ...` from the command line: progress lines of `enable` go to stdout, or to stderr under `--json`.
+async fn browser_cli(args: Vec<String>, json: bool) -> Result<(), Failed> {
+    let places = match Places::from_env() {
+        Ok(places) => places,
+        Err(stop) => return print(json, Err(stop)),
+    };
+    let folders = search_folders(&places.home);
+    let mut say = |line: &str| if json { eprintln!("{line}") } else { println!("{line}") };
+    let result = browser(&places, &folders, crate::browser_box::IMAGE, &args, &mut say).await;
+    print(json, result)
+}
+
+/// The `browser` verbs, against the runtime found in `folders`. `args` are the words after `browser`.
+async fn browser(
+    places: &Places,
+    folders: &[PathBuf],
+    image: &str,
+    args: &[String],
+    say: &mut (dyn FnMut(&str) + Send),
+) -> Result<Value, Stop> {
+    let mut words = args.iter().filter(|a| a.as_str() != "--json");
+    let verb = words.next().map(String::as_str).unwrap_or_default();
+    let flags: Vec<&String> = words.collect();
+    let allow_rootful = flags.iter().any(|f| f.as_str() == "--allow-rootful");
+    if flags.iter().any(|f| f.as_str() != "--allow-rootful") || (allow_rootful && verb != "enable") {
+        return Err(Stop::failed(BROWSER_USAGE));
+    }
+    let data = &places.data;
+    let said = match verb {
+        "status" => Ok(crate::browser_box::setup_status(data, folders, image).await),
+        "enable" => crate::browser_box::enable(data, folders, image, allow_rootful, say).await,
+        "disable" => crate::browser_box::disable(data, folders, image).await,
+        _ => return Err(Stop::failed(BROWSER_USAGE)),
+    };
+    said.map_err(Stop::failed)
 }
 
 /// `swarmhub-herdr service run`: gives this process everything the server reads from its environment, with Herdr
@@ -1959,6 +2012,148 @@ mod tests {
             data: root.join("state"),
             agents: root.join("agents"),
         }
+    }
+
+    /// A fake container CLI in `<root>/bin` that logs its argv to `<root>/log`; `body` is a shell `case` body.
+    fn fake_runtime(root: &Path, program: &str, body: &str) -> Vec<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        if program == "docker" {
+            return vec![crate::browser_box::lifecycle_tests::fake_cli(root, 1234, &format!("case \"$*\" in\n{body}\nesac"))];
+        }
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n{body}\nesac\nexit 0\n", root.join("log").display());
+        fs::write(bin.join(program), script).unwrap();
+        fs::set_permissions(bin.join(program), fs::Permissions::from_mode(0o755)).unwrap();
+        vec![bin]
+    }
+
+    fn log_of(root: &Path) -> String {
+        fs::read_to_string(root.join("log")).unwrap_or_default()
+    }
+
+    async fn browser_run(root: &Path, folders: &[PathBuf], image: &str, args: &[&str]) -> Result<Value, Stop> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        browser(&places(root), folders, image, &args, &mut |_| {}).await
+    }
+
+    const PUBLISHED: &str = "registry.example/swarmhub-browser@sha256:abc";
+
+    #[tokio::test]
+    async fn browser_status_names_what_to_install_when_no_runtime() {
+        let root = tempfile::tempdir().unwrap();
+        let nothing = [root.path().join("empty")];
+        let status = browser_run(root.path(), &nothing, PUBLISHED, &["status"]).await.unwrap();
+        assert_eq!(status["enabled"], false);
+        assert!(status["runtime"].is_null() && status["rootless"].is_null());
+        assert_eq!(status["image"], PUBLISHED);
+        assert!(status["install"].as_str().unwrap().contains("then run this again."));
+        let enable = browser_run(root.path(), &nothing, PUBLISHED, &["enable"]).await.err().unwrap();
+        assert_eq!(enable.message, status["install"].as_str().unwrap());
+    }
+
+    #[tokio::test]
+    async fn enable_refuses_rootful_docker_without_the_flag() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(root.path(), "docker", "*SecurityOptions*) printf 'fixture\\n[\"name=seccomp\"]\\n'; exit 0 ;;");
+        let refused = browser_run(root.path(), &folders, PUBLISHED, &["enable"]).await.err().unwrap();
+        assert!(refused.message.contains("This server's Docker runs as root, so turning on the browser box gives SwarmHub's account root-equivalent access to this server."));
+        assert!(!crate::browser_box::enabled(&root.path().join("state")));
+        assert!(!log_of(root.path()).contains("pull"));
+        // With the flag it goes through and remembers the answer.
+        let status = browser_run(root.path(), &folders, PUBLISHED, &["status"]).await.unwrap();
+        assert_eq!(status["rootless"], false);
+        let on = browser_run(root.path(), &folders, PUBLISHED, &["enable", "--allow-rootful"]).await.unwrap();
+        assert_eq!(on["enabled"], true);
+        assert_eq!(on["rootless"], false);
+        assert!(crate::browser_box::settings(&root.path().join("state")).rootful_ok);
+    }
+
+    #[tokio::test]
+    async fn status_does_not_claim_rootful_when_the_daemon_is_down() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(root.path(), "docker", "*SecurityOptions*) echo 'Cannot connect' >&2; exit 1 ;;");
+        let status = browser_run(root.path(), &folders, PUBLISHED, &["status"]).await.unwrap();
+        assert!(status["runtime"] == "docker" && status["rootless"].is_null());
+        let hint = status["isolates"].as_str().unwrap();
+        assert!(hint.contains("Start Docker") && hint.contains("socket"));
+        for args in [vec!["enable"], vec!["enable", "--allow-rootful"]] {
+            let refusal = browser_run(root.path(), &folders, PUBLISHED, &args).await.err().unwrap();
+            assert_eq!(refusal.message, hint);
+        }
+        let log = log_of(root.path());
+        assert!(!log.contains("image inspect") && !log.contains("pull "));
+    }
+
+    #[tokio::test]
+    async fn enable_refuses_podman_until_its_isolation_is_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(root.path(), "podman", "*Rootless*) echo true ;;\n*NetworkBackend*) echo netavark ;;");
+        let refused = browser_run(root.path(), &folders, PUBLISHED, &["enable"]).await.err().unwrap();
+        assert_eq!(refused.message, "Podman's isolation is not verified yet; use Docker (rootless preferred).");
+        assert!(!crate::browser_box::enabled(&root.path().join("state")));
+        assert!(!log_of(root.path()).contains("pull"));
+        let status = browser_run(root.path(), &folders, PUBLISHED, &["status"]).await.unwrap();
+        assert_eq!(status["isolates"], "Podman's isolation is not verified yet; use Docker (rootless preferred).");
+    }
+
+    #[tokio::test]
+    async fn enable_with_a_local_image_asks_for_a_build_instead_of_pulling() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(root.path(), "docker", "*SecurityOptions*) printf 'fixture\\n[\"name=rootless\"]\\n'; exit 0 ;;\n*inspect*) echo 'No such image' >&2; exit 1 ;;");
+        let refused = browser_run(root.path(), &folders, "local/swarmhub-browser:dev", &["enable"]).await.err().unwrap();
+        assert!(refused.message.starts_with("Build the image first: docker build -t local/swarmhub-browser:dev"));
+        assert!(!log_of(root.path()).contains("pull"));
+        assert!(!crate::browser_box::enabled(&root.path().join("state")));
+    }
+
+    #[tokio::test]
+    async fn registry_refusal_distinguishes_a_missing_image_from_a_failed_pull() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(root.path(), "docker",
+            "\"image inspect\"*) echo 'No such image' >&2; exit 1 ;;\npull*) echo 'registry access denied' >&2; exit 1 ;;");
+        let refused = browser_run(root.path(), &folders, PUBLISHED, &["enable", "--allow-rootful"]).await.err().unwrap();
+        assert_eq!(refused.message, "Could not pull the browser image from the registry: registry access denied");
+        assert!(!crate::browser_box::enabled(&root.path().join("state")));
+    }
+
+    async fn seed_browser_pair(root: &Path, folders: &[PathBuf]) {
+        use crate::browser_box::runtime::{self, Owner};
+        let runtime = runtime::find(folders).await.unwrap();
+        let owner = Owner::new(&places(root).data, "ab").unwrap();
+        runtime.prepare_resources(&owner).await.unwrap();
+        runtime.exec(runtime.create_box(&owner, PUBLISHED)).await.unwrap();
+        runtime.exec(runtime.create_door(&owner, PUBLISHED, &[])).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disable_keeps_volumes() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(root.path(), "docker", "");
+        browser_run(root.path(), &folders, PUBLISHED, &["enable", "--allow-rootful"]).await.unwrap();
+        seed_browser_pair(root.path(), &folders).await;
+        let off = browser_run(root.path(), &folders, PUBLISHED, &["disable"]).await.unwrap();
+        assert_eq!(off["enabled"], false);
+        assert!(off["did"][0].as_str().unwrap().starts_with("Browser boxes stopped."));
+        let log = log_of(root.path());
+        assert_eq!(log.lines().filter(|l| l.starts_with("stop ")).count(), 2, "{log}");
+        assert!(!log.contains("volume rm"), "{log}");
+        assert!(!crate::browser_box::enabled(&root.path().join("state")));
+    }
+
+    #[tokio::test]
+    async fn service_remove_stops_browser_boxes_and_keeps_their_volumes() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(root.path(), "docker", "");
+        assert_eq!(browser_boxes_on_remove(&places(root.path()).data, &folders).await, None);
+        assert_eq!(log_of(root.path()), "");
+        browser_run(root.path(), &folders, PUBLISHED, &["enable", "--allow-rootful"]).await.unwrap();
+        seed_browser_pair(root.path(), &folders).await;
+        let said = browser_boxes_on_remove(&places(root.path()).data, &folders).await;
+        assert_eq!(said.as_deref(), Some("Stopped 2 browser box containers; bots keep their browser profiles."));
+        let log = log_of(root.path());
+        assert_eq!(log.lines().filter(|l| l.starts_with("stop ")).count(), 2, "{log}");
+        assert!(!log.contains("volume rm"), "{log}");
     }
 
     #[test]
