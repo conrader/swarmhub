@@ -543,7 +543,7 @@ private final class SlowClock: @unchecked Sendable {
     store.open(bot)
     await store.syncTeam(server)
     #expect(bot.unreadCount == 0 && MockHTTPProtocol.recorded(http.host).contains { $0.url?.path == readPath })
-    let registrations = MockHTTPProtocol.recorded(http.host).filter { $0.httpMethod == "POST" && $0.url?.path == "/api/bots" }
+    let registrations = MockHTTPProtocol.recorded(http.host).filter { $0.url?.path == "/api/bots" }
     #expect(registrations.count == 1)
     let data = try #require(registrations.first?.bodyData)
     let body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])

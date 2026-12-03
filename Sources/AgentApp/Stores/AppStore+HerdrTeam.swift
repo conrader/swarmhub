@@ -102,7 +102,6 @@ extension AppStore {
         do {
             guard try await ensureTeam(server), let client = try? herdrClient(for: server) else { return }
             try await importTeamHistory(client, server: server)
-            await refreshQuotaFallbacks(client, server: server)
             if teamErrors[server.id] != nil { teamErrors[server.id] = nil }
         } catch {
             let reason = error.localizedDescription
@@ -223,6 +222,7 @@ extension AppStore {
             if revision == sleepRevision[server.id, default: 0] { applySleepingBots(page.sleepingBots, on: server) }
             if let goals = page.goals { applyServerGoals(goals, server: server) }
             if let missions = page.missions { applyServerMissions(missions, server: server) }
+            if let fallbacks = page.quotaFallbacks { await applyQuotaFallbacks(fallbacks, on: server, client: client) }
             var changed = false, held = false, goalCheck = false
             let before = cursor
             for item in page.items {

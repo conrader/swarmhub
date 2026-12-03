@@ -138,4 +138,71 @@ struct HerdrFleetNotesTests {
         full.add(template: "swarmhub-codex")
         #expect(full.entries.count == 8)
     }
+
+    @Test func aResetAlreadyPastDropsTheTime() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let past = HerdrQuotaFallback(to: .init(template: "swarmhub-codex", model: "gpt-6.2-sol"), until: 1_699_999_000_000, provider: "Claude")
+        #expect(past.line(templateLabel: nil, now: now) == "On gpt-6.2-sol until Claude's quota resets")
+    }
+
+    /// The shape `POST /api/bots/{id}` answers (`routes::update`: `{"bot": Bot}`, the Bot serialized as is).
+    @Test func theBotUpdateAnswerCarriesTheFallbackFlag() throws {
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let json = Data(#"{"bot":{"id":"b-1","name":"Gem","agent_name":"gem","main":false,"template":"swarmhub-antigravity","model":"g","instructions":"","projects":[],"may_message":true,"takes_messages":true,"takes_initiative":true,"sleeping":false,"notifications":true,"fallback":false,"read_through":0,"created_ms":1,"updated_ms":2}}"#.utf8)
+        let answer = try decoder.decode(HerdrClient.QuotaFallbackAnswer.self, from: json)
+        #expect(answer.bot.id == "b-1" && answer.bot.fallback == false)
+        let older = try decoder.decode(HerdrClient.QuotaFallbackAnswer.self, from: Data(#"{"bot":{"id":"b-1","name":"Gem"}}"#.utf8))
+        #expect(older.bot.fallback == nil)
+    }
+
+    @MainActor @Test func aReadingShowsOnTheBotsLine() {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let gem = Bot(name: "Gem", backend: .herdr), other = Bot(name: "Other", backend: .herdr)
+        store.bots = [gem, other]
+        let server = store.herdrServer(for: gem)
+        store.herdrTemplateLabels[server.id] = ["swarmhub-claude": "Claude"]
+        let until = Int64((Date().timeIntervalSince1970 + 3600) * 1000)
+        store.applyQuotaFallbacks([HerdrQuotaFallbackEntry(bot: gem.id.uuidString.lowercased(), fallback: true,
+                                                           quotaFallback: .init(to: .init(template: "swarmhub-claude", model: ""), until: until, provider: "Antigravity")),
+                                   HerdrQuotaFallbackEntry(bot: other.id.uuidString.lowercased(), fallback: false, quotaFallback: nil)], on: server)
+        #expect(store.herdrFallbackLine(for: gem, now: Date())?.hasPrefix("On Claude until Antigravity's quota resets (") == true)
+        #expect(store.herdrFallbackLine(for: other, now: Date()) == nil)
+        #expect(store.usesQuotaFallback(gem) == true && store.usesQuotaFallback(other) == false)
+        // The reading ends: the line goes.
+        store.applyQuotaFallbacks([], on: server)
+        #expect(store.herdrFallbackLine(for: gem, now: Date()) == nil && store.usesQuotaFallback(gem) == nil)
+    }
+
+    @MainActor @Test func thePollFillsTheFallbackFromTheHistoryFeed() async throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let bot = Bot(name: "Gem", backend: .herdr)
+        let id = bot.id.uuidString.lowercased()
+        let feedHasFallbacks = LockedFlag(true)
+        let http = MockHTTPProtocol.serve { request in
+            switch request.url?.path {
+            case "/api/workspace": return (200, ["core": "c", "agents": [], "templates": []])
+            case "/api/bots": return (200, ["bots": []])
+            case "/api/bots/history":
+                var page: [String: Any] = ["items": [], "more": false]
+                if feedHasFallbacks.value {
+                    page["quota_fallbacks"] = [["bot": id, "fallback": true,
+                                                "quota_fallback": ["to": ["template": "swarmhub-codex", "model": "gpt-6.2-sol"], "until": NSNull(), "provider": "Antigravity"]]]
+                }
+                return (200, page)
+            default: return (404, [:])
+            }
+        }
+        let server = HerdrServer(id: HerdrServer.defaultID, name: "Test", kind: .address, address: "http://\(http.host)")
+        store.saveHerdrServer(server, token: "fixture")
+        store.herdrClientSetup = { $0.session = http.session }
+        store.bots = [bot]
+        await store.syncTeam(server)
+        #expect(store.herdrFallbackLine(for: bot, now: Date()) == "On gpt-6.2-sol until Antigravity's quota resets")
+        #expect(store.usesQuotaFallback(bot) == true)
+        #expect(!MockHTTPProtocol.recorded(http.host).contains { $0.httpMethod == "GET" && $0.url?.path == "/api/bots" }, "the poll reads no directory")
+        // An older server's feed has no such field: the reading is left as it was.
+        feedHasFallbacks.value = false
+        await store.syncTeam(server)
+        #expect(store.usesQuotaFallback(bot) == true)
+    }
 }

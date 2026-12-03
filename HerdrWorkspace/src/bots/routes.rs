@@ -385,8 +385,21 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         let missions = missions::latest_all(&db, crate::history::now()).map_err(storage)?;
         let sleeping: Vec<String> = db.prepare_cached("SELECT id FROM bots WHERE sleeping AND removed_ms IS NULL")
             .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect()).map_err(storage)?;
-        Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping})).into_response())
+        let fallbacks = quota_fallbacks(&db).map_err(storage)?;
+        Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,"quota_fallbacks":fallbacks}))
+            .into_response())
     })())
+}
+
+/// Each bot's quota fallback setting and the fallback it is on (null when none), for the feed the app polls.
+fn quota_fallbacks(db: &rusqlite::Connection) -> rusqlite::Result<Vec<Value>> {
+    Ok(super::all(db)?
+        .into_iter()
+        .map(|bot| {
+            let on = super::quota_fallback::view(db, &bot.id).unwrap_or(Value::Null);
+            json!({"bot":bot.id,"fallback":bot.fallback,"quota_fallback":on})
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -986,6 +999,24 @@ mod tests {
     use super::*;
     use crate::bots::{plans::When, testing};
     use rusqlite::params;
+
+    #[test]
+    fn the_history_feed_carries_each_bots_quota_fallback() {
+        let (_scratch, history) = testing::journal(&["Main", "Gem"]);
+        let gem = testing::bot(&history, "Gem");
+        let main = testing::bot(&history, "Main");
+        crate::bots::register(&history.db().unwrap(), &Registration { id: gem.id.clone(), fallback: Some(false), ..Registration::default() }, 2_000)
+            .unwrap()
+            .unwrap();
+        let record = json!({"from":{"template":"swarmhub-antigravity","model":"g"},"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},
+            "provider":"Antigravity","since_ms":1,"until_ms":5_000,"reason":"429","strikes":1});
+        history.db().unwrap().execute("INSERT INTO bot_state(key,value) VALUES(?1,?2)", params![format!("quota_fallback:{}", main.id), record.to_string()]).unwrap();
+        let listed = quota_fallbacks(&history.db().unwrap()).unwrap();
+        let of = |id: &str| listed.iter().find(|entry| entry["bot"] == id).cloned().unwrap();
+        assert_eq!(of(&main.id), json!({"bot":main.id,"fallback":true,
+            "quota_fallback":{"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":5_000,"provider":"Antigravity"}}));
+        assert_eq!(of(&gem.id), json!({"bot":gem.id,"fallback":false,"quota_fallback":null}));
+    }
 
     #[test]
     fn removing_a_bot_forgets_its_quota_fallback() {

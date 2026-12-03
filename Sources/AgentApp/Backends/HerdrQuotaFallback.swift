@@ -11,18 +11,26 @@ struct HerdrQuotaFallback: Decodable, Sendable, Equatable {
     let provider: String
 
     /// `On {model} until {provider}'s quota resets ({HH:mm})`, the time in this Mac's zone on a 24-hour clock. A time
-    /// more than a day away, or none, is left out rather than shown wrong. nil while the bot is on no fallback model.
+    /// more than a day away, one already past (the server takes the bot back once it is idle), or none is left out
+    /// rather than shown wrong. nil while the bot is on no fallback model.
     func line(templateLabel: String?, now: Date, timeZone: TimeZone = .current) -> String? {
         guard let to else { return nil }
         let model = to.model.isEmpty ? (templateLabel ?? to.template) : to.model
         let text = "On \(model) until \(provider)'s quota resets"
         guard let until else { return text }
         let at = Date(timeIntervalSince1970: Double(until) / 1_000)
-        guard at.timeIntervalSince(now) <= 24 * 3600 else { return text }
+        guard at > now, at.timeIntervalSince(now) <= 24 * 3600 else { return text }
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = timeZone
         let parts = calendar.dateComponents([.hour, .minute], from: at)
         return text + String(format: " (%02d:%02d)", parts.hour ?? 0, parts.minute ?? 0)
     }
+}
+
+/// One bot's quota fallback as the history feed the app polls carries it (`quota_fallbacks`).
+struct HerdrQuotaFallbackEntry: Decodable, Sendable, Equatable {
+    let bot: String
+    var fallback: Bool? = nil
+    var quotaFallback: HerdrQuotaFallback? = nil
 }
 
 /// The bot directory as far as the quota fallback reads it. A server from before the fallback sends neither field.
@@ -34,18 +42,22 @@ struct HerdrTeamDirectory: Decodable, Sendable, Equatable {
         var quotaFallback: HerdrQuotaFallback? = nil
     }
     let bots: [Member]
+    var entries: [HerdrQuotaFallbackEntry] { bots.map { HerdrQuotaFallbackEntry(bot: $0.id, fallback: $0.fallback, quotaFallback: $0.quotaFallback) } }
 }
 
 /// One entry of the fleet's fallback list: a template and the model it starts on (`fallback_models`).
 struct HerdrFallbackModel: Codable, Sendable, Equatable { var template: String; var model: String }
 
 extension HerdrClient {
-    func teamDirectory() async throws -> HerdrTeamDirectory { try await get("/api/bots") }
+    /// The whole directory: heavier than the feed the app polls, so read only to settle a decision, and briefly.
+    func teamDirectory(timeout: TimeInterval = Self.requestSeconds) async throws -> HerdrTeamDirectory { try await get("/api/bots", timeout: timeout) }
+
+    /// What `POST /api/bots/{id}` answers, as far as the fallback switch reads it.
+    struct QuotaFallbackAnswer: Decodable { struct Saved: Decodable { let id: String; let fallback: Bool? }; let bot: Saved }
 
     /// Turns one bot's fallback on or off; answers the value the server saved.
     func setQuotaFallback(_ enabled: Bool, for bot: UUID) async throws -> Bool {
-        struct Answer: Decodable { struct Saved: Decodable { let fallback: Bool? }; let bot: Saved }
-        let answer: Answer = try await post("/api/bots/\(bot.uuidString.lowercased())", ["fallback": enabled])
+        let answer: QuotaFallbackAnswer = try await post("/api/bots/\(bot.uuidString.lowercased())", ["fallback": enabled])
         guard let saved = answer.bot.fallback else { throw BackendError.unavailable("This server has no quota fallback.") }
         return saved
     }

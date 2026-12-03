@@ -42,6 +42,8 @@ extension HerdrClient {
         var goals: [ServerGoal]? = nil
         /// Every bot's newest mission, from a workspace that keeps missions. An older workspace sends none.
         var missions: [ServerMission]? = nil
+        /// Every bot's quota fallback setting and the fallback it is on, from a workspace that has one.
+        var quotaFallbacks: [HerdrQuotaFallbackEntry]? = nil
     }
 
     struct ServerSubtask: Decodable, Sendable, Equatable, Identifiable {

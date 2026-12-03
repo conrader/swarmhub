@@ -117,19 +117,25 @@ extension AppStore {
                     throw HerdrClient.Failure.noTemplate
                 }
                 // An agent the server started for a quota fallback runs on the fallback's program and model on
-                // purpose: it is neither replaced nor carried over from, and the server takes the bot back itself.
-                let onFallback = await herdrRunsQuotaFallback(bot, client: client)
-                try checkChoice()
+                // purpose: it is neither replaced nor carried over from, and the server takes the bot back itself. A
+                // switch the person made meanwhile stays pending and applies once the bot is back.
+                let onFallback = herdrQuotaFallback(for: bot) != nil
                 var replace = Self.herdrReplacesAgent(onFallback: onFallback, autoPending: autoPending, staleAuto: staleAuto,
                                                       target: target.name, running: agent.template, modelPending: modelPending)
+                if onFallback { return [grokHandoffSource(for: bot), herdrCarrySource(for: bot)].compactMap { $0 } }
                 var liveModel: HerdrClient.Template.Model?
-                if !replace, !onFallback, target.takesModel, modelPending || !model.isEmpty {
+                if !replace, target.takesModel, modelPending || !model.isEmpty {
                     guard let reading = await refreshHerdrAgentReading(for: bot, requireFresh: true), reading.session == agent.ref, reading.core == current.core else {
                         throw BackendError.unavailable("The running agent changed while checking its model. Please retry the message.")
                     }
                     liveModel = reading.model
                     if case .model(let active, _) = reading.running { replace = reading.model.map { $0.id != active } ?? modelPending }
                     else { replace = modelPending || (reading.running == .unstated && reading.model != nil) }
+                }
+                // The poll may not have seen a fallback that began since: settle it before ending anything.
+                if replace, await herdrQuotaFallbackBegan(bot, client: client) {
+                    try checkChoice()
+                    return [grokHandoffSource(for: bot), herdrCarrySource(for: bot)].compactMap { $0 }
                 }
                 if replace {
                     // Use the exact launch, never an agent found again by name after an asynchronous read.
