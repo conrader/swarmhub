@@ -21,27 +21,45 @@ const SYNTHETIC: [&str; 1] = ["models"];
 fn synthetic(db: &Connection) -> rusqlite::Result<Vec<Note>> {
     let mut notes = Vec::new();
     let defaults = crate::bots::Settings::load(db)?.default_models;
-    if !defaults.is_empty() {
-        let body = defaults
-            .iter()
-            .map(|(kind, model)| {
-                let name = ModelAgent::from_tag(kind).map_or_else(|| kind.clone(), |agent| agent.name().to_owned());
-                format!("{name} {model}")
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let changed: Option<i64> = db
-            .query_row(
-                "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='default_models_ms'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
+    let changed: Option<i64> = db
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='default_models_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Defaults with no recorded change time get one now, once, so the note is not "new" on every turn.
+    let changed = match changed {
+        Some(ms) => Some(ms),
+        None if !defaults.is_empty() => {
+            let ms = crate::history::now();
+            db.execute(
+                "INSERT OR IGNORE INTO bot_state(key,value) VALUES('default_models_ms',?1)",
+                [ms],
+            )?;
+            Some(ms)
+        }
+        None => None,
+    };
+    if let Some(updated_ms) = changed {
+        let body = if defaults.is_empty() {
+            "none set".to_owned()
+        } else {
+            defaults
+                .iter()
+                .map(|(kind, model)| {
+                    let name = ModelAgent::from_tag(kind)
+                        .map_or_else(|| kind.clone(), |agent| agent.name().to_owned());
+                    format!("{name} {model}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         notes.push(Note {
             key: "models".into(),
             text: format!("Default models: {body}"),
             author: "workspace".into(),
-            updated_ms: changed.unwrap_or(0),
+            updated_ms,
         });
     }
     Ok(notes)
@@ -61,6 +79,7 @@ pub(crate) fn list(db: &Connection) -> rusqlite::Result<Vec<Note>> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    notes.retain(|note| !SYNTHETIC.contains(&note.key.as_str()));
     notes.extend(synthetic(db)?);
     notes.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(notes)
@@ -286,6 +305,36 @@ mod tests {
         for index in 0..20 {
             set(&db, &format!("k{index}"), "a", "t", 5).unwrap();
         }
+    }
+
+    #[test]
+    fn cleared_defaults_are_announced_and_a_stored_models_note_is_hidden() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        put(&db, "models", "stored", 1);
+        assert!(list(&db).unwrap().is_empty());
+        let mut settings = crate::bots::Settings::load(&db).unwrap();
+        settings.default_models.insert("codex".into(), "gpt-6.2-sol".into());
+        settings.save(&db).unwrap();
+        db.execute("INSERT INTO bot_state(key,value) VALUES('default_models_ms','500')", []).unwrap();
+        assert!(changed_for(&db, "L1", 0).unwrap().unwrap().contains("Codex gpt-6.2-sol"));
+        settings.default_models.clear();
+        settings.save(&db).unwrap();
+        db.execute("UPDATE bot_state SET value='600' WHERE key='default_models_ms'", []).unwrap();
+        let line = changed_for(&db, "L1", 0).unwrap().unwrap();
+        assert!(line.contains("models: Default models: none set"), "{line}");
+        assert_eq!(list(&db).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn defaults_without_a_recorded_time_get_one_once() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        let mut settings = crate::bots::Settings::load(&db).unwrap();
+        settings.default_models.insert("codex".into(), "gpt-6.2-sol".into());
+        settings.save(&db).unwrap();
+        assert!(changed_for(&db, "L1", 0).unwrap().is_some());
+        assert_eq!(changed_for(&db, "L1", 0).unwrap(), None);
     }
 
     #[test]

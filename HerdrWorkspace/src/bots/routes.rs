@@ -986,6 +986,36 @@ mod tests {
     use rusqlite::params;
 
     #[test]
+    fn saving_default_models_stamps_the_change_once() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let stamp = || -> Option<i64> {
+            history
+                .db()
+                .unwrap()
+                .query_row("SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='default_models_ms'", [], |r| r.get(0))
+                .ok()
+        };
+        let notes = |launch: &str| crate::fleet_notes::changed_for(&history.db().unwrap(), launch, 0).unwrap();
+        assert_eq!(stamp(), None);
+        let before = crate::history::now();
+        save_settings(&history, br#"{"default_models":{"codex":"gpt-6.2-sol"}}"#).unwrap();
+        let first = stamp().unwrap();
+        assert!(first >= before && first <= crate::history::now());
+        assert!(notes("L1").unwrap().contains("Codex gpt-6.2-sol"));
+        // The identical map again changes nothing.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        save_settings(&history, br#"{"default_models":{"codex":"gpt-6.2-sol"},"timezone":"Europe/Warsaw"}"#).unwrap();
+        assert_eq!(stamp(), Some(first));
+        assert_eq!(notes("L1"), None);
+        // A changed map is seen once more.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        save_settings(&history, br#"{"default_models":{"codex":"gpt-6.3"}}"#).unwrap();
+        assert!(stamp().unwrap() > first);
+        assert!(notes("L1").unwrap().contains("Codex gpt-6.3"));
+        assert_eq!(notes("L1"), None);
+    }
+
+    #[test]
     fn route_round_trips_and_null_clears() {
         let (_scratch, history) = testing::journal(&["Main"]);
         let set = save_fleet_note(&history, br#"{"key":"model","text":"Use gpt-6.2-sol"}"#).unwrap();

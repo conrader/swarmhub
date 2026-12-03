@@ -564,7 +564,9 @@ fn resolve_on_demand_tier(
             model: choice.model.clone(),
         });
     }
-    let defaults = crate::bots::Settings::load(db).ok()?.default_models;
+    let defaults = crate::bots::Settings::load(db)
+        .map(|settings| settings.default_models)
+        .unwrap_or_default();
     let pick_for_template = |template: &core::Template, wanted_model: Option<&str>| -> Option<Tier> {
         let model = wanted_model
             .filter(|m| !m.is_empty() && *m != "@provider-default")
