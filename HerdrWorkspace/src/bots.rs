@@ -486,6 +486,9 @@ pub(crate) enum Refused {
     Invalid(String),
     /// A field the request changes was changed on the server since the app read the bot: the bot as it is now.
     Conflict(Box<Bot>),
+    /// A client that never read the bot (`base_revision` 0) sent a bot that was removed on the server: it stays
+    /// removed. The bot as it was.
+    Removed(Box<Bot>),
 }
 
 impl std::fmt::Display for Refused {
@@ -493,6 +496,7 @@ impl std::fmt::Display for Refused {
         match self {
             Refused::Invalid(why) => f.write_str(why),
             Refused::Conflict(bot) => write!(f, "{} was changed on the server since it was read.", bot.name),
+            Refused::Removed(bot) => write!(f, "{} was removed on the server.", bot.name),
         }
     }
 }
@@ -556,6 +560,15 @@ pub(crate) fn register(
         return Ok(Err(Refused::Invalid(ID_SHAPE.into())));
     }
     let before = one(db, &id)?;
+    if before.is_none() && wanted.base_revision == Some(0) {
+        let removed = db
+            .prepare_cached(&format!("SELECT {BOT} FROM bots WHERE id=?1 AND removed_ms IS NOT NULL"))?
+            .query_row([&id], read_bot)
+            .optional()?;
+        if let Some(removed) = removed {
+            return Ok(Err(Refused::Removed(Box::new(removed))));
+        }
+    }
     if let Some(before) = before.as_ref().filter(|before| conflicts(wanted, before)) {
         return Ok(Err(Refused::Conflict(Box::new(before.clone()))));
     }
@@ -1254,6 +1267,23 @@ mod tests {
         // The same values are no conflict, and a bot the server does not have is created.
         register(&db, &whole("infra-id", ""), 2_000).unwrap().unwrap();
         assert_eq!(register(&db, &whole("new-id", "Fresh"), 2_000).unwrap().unwrap().0.instructions, "Fresh");
+    }
+
+    #[test]
+    fn a_base_of_revision_zero_does_not_bring_back_a_bot_removed_on_the_server() {
+        let (_scratch, history) = testing::journal(&["Main", "Infra"]);
+        let db = history.db().unwrap();
+        db.execute("UPDATE bots SET removed_ms=3000 WHERE id='infra-id'", []).unwrap();
+        let unread = Registration { id: "infra-id".into(), name: Some("Infra".into()), base_revision: Some(0), ..Default::default() };
+        match register(&db, &unread, 4_000).unwrap() {
+            Err(Refused::Removed(bot)) => assert_eq!(bot.id, "infra-id"),
+            other => panic!("expected the bot to stay removed, got {other:?}"),
+        }
+        assert!(one(&db, "infra-id").unwrap().is_none());
+        // A registration without a base restores it, as before.
+        let restore = Registration { id: "infra-id".into(), name: Some("Infra".into()), ..Default::default() };
+        register(&db, &restore, 5_000).unwrap().unwrap();
+        assert!(one(&db, "infra-id").unwrap().is_some());
     }
 
     #[test]

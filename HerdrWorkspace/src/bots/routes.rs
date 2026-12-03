@@ -243,9 +243,14 @@ struct Sync {
 
 const SYNC_SHAPE: &str = "Send bots: a list of bots, each with an id and a name.";
 
-/// A bot whose request changed a field that was changed on the server too: the bot as the server has it now.
-fn conflict(bot: &Bot) -> Value {
-    json!({"id":bot.id,"conflict":true,"bot":bot})
+/// A bot whose request changed a field that was changed on the server too: the bot as the server has it now. Or,
+/// `removed`, a bot removed on the server that a client which never read it sent again.
+fn conflict(bot: &Bot, removed: bool) -> Value {
+    let mut answer = json!({"id":bot.id,"conflict":true,"bot":bot});
+    if removed {
+        answer["removed"] = true.into();
+    }
+    answer
 }
 
 async fn sync(State(w): State<Workspace>, bytes: Bytes) -> Response {
@@ -269,8 +274,9 @@ fn sync_bots(history: &crate::history::History, wanted: &Sync) -> Result<Value, 
                 Ok(bot) => kept.push(bot.id),
                 Err(Refused::Conflict(current)) => {
                     kept.push(current.id.clone());
-                    conflicts.push(conflict(&current));
+                    conflicts.push(conflict(&current, false));
                 }
+                Err(Refused::Removed(gone)) => conflicts.push(conflict(&gone, true)),
                 Err(Refused::Invalid(why)) => return Ok(Err(format!("{} ({why})", bot.id))),
             }
         }
@@ -311,7 +317,8 @@ fn update_bot(history: &crate::history::History, id: String, bytes: &[u8]) -> Re
     super::attempt(history, |ctx| save(ctx, &wanted))
         .map_err(storage)?
         .map_err(|refused| match refused {
-            Refused::Conflict(current) => (StatusCode::CONFLICT, Json(conflict(&current))),
+            Refused::Conflict(current) => (StatusCode::CONFLICT, Json(conflict(&current, false))),
+            Refused::Removed(gone) => (StatusCode::CONFLICT, Json(conflict(&gone, true))),
             Refused::Invalid(why) => invalid(&why),
         })
 }

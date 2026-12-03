@@ -131,18 +131,23 @@ nonisolated enum TeamSync {
     }
 
     /// The bot's own instructions in registered instructions: what comes before the notes marker, or (written by an
-    /// app from before the marker) before the first paragraph that opens like one of the notes; else all of it.
+    /// app from before the marker, whose notes include the choice cards note) before the first paragraph that opens
+    /// like one of the notes; else all of it.
     static func persona(of instructions: String) -> String {
         var cut = instructions.endIndex
         if instructions.hasPrefix(notesMarker) { cut = instructions.startIndex }
         else if let marker = instructions.range(of: "\n" + notesMarker) { cut = marker.lowerBound }
-        else {
-            for lead in noteLeads {
-                if instructions.hasPrefix(lead) { cut = instructions.startIndex; break }
-                if let found = instructions.range(of: "\n\n" + lead), found.lowerBound < cut { cut = found.lowerBound }
-            }
+        // An older app's notes block always holds the choice cards note: without it there is none, and the text is
+        // all the bot's own, even a paragraph that opens like a note.
+        else if let choices = start(of: HerdrBackend.choiceMarker, in: instructions) {
+            cut = noteLeads.compactMap { start(of: $0, in: instructions) }.filter { $0 <= choices }.min() ?? choices
         }
         return String(instructions[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Where the first paragraph opening with `lead` starts, at the start or after a blank line.
+    private static func start(of lead: String, in text: String) -> String.Index? {
+        text.hasPrefix(lead) ? text.startIndex : text.range(of: "\n\n" + lead)?.lowerBound
     }
 
     /// What the bot's settings say after a conflict.

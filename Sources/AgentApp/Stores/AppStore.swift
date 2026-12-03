@@ -93,7 +93,7 @@ import UserNotifications
     var teamLegacyServers: Set<String> = []
     /// What a bot's settings say about its sync with the server: an edit the person made while the server changed the
     /// same setting was kept (`TeamSync.keptNotice`), until the server takes it; or the bot was removed on the server.
-    @Published var teamSyncNotices: [UUID: String] = [:]
+    @Published var teamSyncNotices: [UUID: (text: String, at: Date)] = [:]
     @Published var sleepChanges: Set<UUID> = []
     @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]

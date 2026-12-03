@@ -132,7 +132,8 @@ extension HerdrClient {
     /// What `POST /api/bots` answers: the directory after the write, and each bot refused because a field it
     /// changes was changed on the server too, with the server's copy. An older server answers neither.
     struct TeamSyncAnswer: Decodable {
-        struct Conflict: Decodable { let id: String; let bot: TeamMember }
+        /// `removed`: a bot removed on the server, sent by a client that never read it; it stays removed.
+        struct Conflict: Decodable { let id: String; let bot: TeamMember; var removed: Bool? = nil }
         var bots: [TeamMember]? = nil
         var conflicts: [Conflict]? = nil
     }

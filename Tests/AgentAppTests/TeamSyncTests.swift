@@ -162,7 +162,7 @@ struct TeamSyncTests {
         let sent = written(1)
         #expect(Set(sent.keys) == ["id", "model", "base_revision", "base"])
         #expect(sent["model"] == "gpt-6.2-sol" && sent["base_revision"] == "2")
-        #expect(serverInstructions() == changed && store.teamSyncNotices[bot.id] == nil)
+        #expect(serverInstructions() == changed && store.teamSyncNotice(for: bot) == nil)
     }
 
     // MARK: The bot's own instructions, apart from the notes each Mac adds
@@ -274,13 +274,13 @@ struct TeamSyncTests {
         #expect(try await store.ensureTeam(server))
         #expect(writes.all.isEmpty, "a bot removed on the server is not registered again")
         #expect(store.bots.contains { $0 === bot })
-        #expect(store.teamSyncNotices[bot.id] == "Removed on the server: Builder")
+        #expect(store.teamSyncNotice(for: bot) == "Removed on the server: Builder")
         let reads = MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "GET" && $0.url?.path == "/api/bots" }.count
         #expect(try await store.ensureTeam(server))
         #expect(MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "GET" && $0.url?.path == "/api/bots" }.count == reads)
     }
 
-    @MainActor @Test func aKeptEditNoticeClearsOnceTheServerTakesTheEdit() async throws {
+    @MainActor @Test func aKeptEditNoticeStaysUntilDismissedOrADayHasPassed() async throws {
         let row = LockedValue<Data?>(nil)
         let (store, server, _) = store { request in
             switch (request.httpMethod, request.url?.path) {
@@ -309,6 +309,54 @@ struct TeamSyncTests {
         #expect(try await store.ensureTeam(server))
         #expect(store.herdrModel(for: bot) == "my-model")
         #expect(Self.object(row.current)?["model"] as? String == "my-model")
-        #expect(store.teamSyncNotices[bot.id] == nil, "the edit was taken, so the notice goes")
+        // Sent and taken, and still said: the person sees it until they dismiss it.
+        let kept = "Changed on the server too — kept yours (model)."
+        #expect(store.teamSyncNotice(for: bot) == kept)
+        #expect(try await store.ensureTeam(server))
+        #expect(store.teamSyncNotice(for: bot) == kept, "a later round does not clear it")
+        store.dismissTeamSyncNotice(for: bot)
+        #expect(store.teamSyncNotice(for: bot) == nil)
+        // Or a day passes.
+        store.showTeamSyncNotice(kept, for: bot)
+        let start = Date()
+        store.now = { start.addingTimeInterval(23 * 3600) }
+        #expect(store.teamSyncNotice(for: bot) == kept)
+        store.now = { start.addingTimeInterval(25 * 3600) }
+        #expect(store.teamSyncNotice(for: bot) == nil)
+    }
+
+    @Test func aPersonaThatOpensLikeANoteIsKeptWholeWithoutANotesBlock() {
+        let persona = "For a model change, ask Jarvis first.\n\nStanding operational approvals: none, ask the person."
+        #expect(TeamSync.persona(of: persona) == persona)
+        let paragraph = "You build things.\n\nFor a model change, ask Jarvis first."
+        #expect(TeamSync.persona(of: paragraph) == paragraph)
+        // With the notes block of an older app after it, the notes are cut off.
+        let older = TeamSync.persona(of: paragraph + "\n\n\(HerdrBackend.operationalMarker) x\n\n\(HerdrBackend.choiceMarker): y")
+        #expect(older.hasPrefix("You build things.") && !older.contains(HerdrBackend.operationalMarker) && !older.contains(HerdrBackend.choiceMarker))
+    }
+
+    @MainActor @Test func aBotRemovedOnTheServerThatThisMacNeverReadIsNotRestored() async throws {
+        let writes = AwaitableLog<Data>()
+        let bot = Bot(name: "Builder", persona: "Use model 6.1.", backend: .herdr)
+        let id = bot.id.uuidString.lowercased()
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (200, ["bots": []])
+            case ("POST", "/api/bots"):
+                if let data = request.bodyData { writes.append(data) }
+                return (200, ["bots": [], "conflicts": [["id": id, "conflict": true, "removed": true, "bot": ["id": id, "name": "Builder",
+                    "agent_name": "builder", "template": "", "model": "", "instructions": "Use model 6.1.", "projects": [],
+                    "main": false, "takes_messages": true, "takes_initiative": true, "notifications": true, "revision": 4]]]])
+            default: return (404, [:])
+            }
+        }
+        store.bots = [bot]
+        _ = try await store.ensureTeam(server)
+        #expect(writes.all.count == 1)
+        #expect(store.teamSyncNotice(for: bot) == "Removed on the server: Builder")
+        _ = try await store.ensureTeam(server)
+        #expect(writes.all.count == 1, "not sent again")
+        #expect(store.bots.contains { $0 === bot })
     }
 }

@@ -181,6 +181,18 @@ extension AppStore {
             // what a conflict refused to send again on the new base in the next round.
             var unsent = false
             if changes != nil, answer != nil {
+                // A bot removed on the server that this Mac sent without having read it stays removed there.
+                let gone = (answer?.conflicts ?? []).filter { $0.removed == true }
+                if !gone.isEmpty {
+                    var copies = TeamSync.copies(in: defaults, server: server.id)
+                    for conflict in gone {
+                        copies[conflict.id] = TeamSync.Copy(member: conflict.bot, removed: true)
+                        if let bot = local.first(where: { $0.id.uuidString.lowercased() == conflict.id }) {
+                            showTeamSyncNotice("Removed on the server: \(bot.name)", for: bot)
+                        }
+                    }
+                    TeamSync.save(copies, in: defaults, server: server.id)
+                }
                 if let bots = answer?.bots, bots.allSatisfy({ $0.revision != nil }) {
                     unsent = !absorbTeam(bots, complete: true, into: local, on: server, resolved: resolved).isEmpty
                 } else {
@@ -207,6 +219,18 @@ extension AppStore {
         teamRegistrations[server.id] = task
         return try await task.value
     }
+
+    /// What the bot's settings say about its sync with the server, for a day or until the person dismisses it.
+    func teamSyncNotice(for bot: Bot) -> String? {
+        guard let notice = teamSyncNotices[bot.id], now().timeIntervalSince(notice.at) < 24 * 3600 else { return nil }
+        return notice.text
+    }
+
+    func showTeamSyncNotice(_ text: String, for bot: Bot) {
+        if teamSyncNotices[bot.id]?.text != text || teamSyncNotice(for: bot) == nil { teamSyncNotices[bot.id] = (text, now()) }
+    }
+
+    func dismissTeamSyncNotice(for bot: Bot) { teamSyncNotices[bot.id] = nil }
 
     /// The bots as the app registers them. A model the person left to the app ("recommended", or the program's
     /// default) compares as what it was resolved to when it was sent (`TeamSync.localModel`).
@@ -273,9 +297,10 @@ extension AppStore {
             let copy = copies[id], their = theirs[id] ?? (complete ? nil : copy?.member)
             // Removed on the server since the app read it: not registered again, and the bot's settings say so.
             if let copy, their == nil || copy.removed == true && theirs[id] == nil {
-                if copy.removed != true { copies[id]?.removed = true }
-                let notice = "Removed on the server: \(bot.name)"
-                if teamSyncNotices[bot.id] != notice { teamSyncNotices[bot.id] = notice }
+                if copy.removed != true {
+                    copies[id]?.removed = true
+                    showTeamSyncNotice("Removed on the server: \(bot.name)", for: bot)
+                }
                 continue
             }
             let chosen = herdrModel(for: bot), leftToApp = chosen == HerdrModelChoice.recommended || chosen.isEmpty
@@ -284,9 +309,7 @@ extension AppStore {
             else if copy == nil, leftToApp, let their { mine.model = their.model }
             let plan = TeamSync.plan(local: mine, synced: copy?.member, server: their)
             let clashes = TeamSync.conflicts(local: mine, synced: copy?.member, server: their)
-            if !clashes.isEmpty { teamSyncNotices[bot.id] = TeamSync.keptNotice(clashes) }
-            // The server has the bot and the person's edit: nothing to say any more.
-            else if their != nil, plan.send == nil, teamSyncNotices[bot.id] != nil { teamSyncNotices[bot.id] = nil }
+            if !clashes.isEmpty { showTeamSyncNotice(TeamSync.keptNotice(clashes), for: bot) }
             if let adopt = plan.adopt { adoptTeamMember(adopt, over: mine, into: bot); changed = true }
             if let their {
                 // The person's choice stays theirs while the server runs the model it was resolved to.
