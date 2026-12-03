@@ -142,7 +142,14 @@ drives the browser in the box from outside.
   the package, nothing else. Bookmarks move only when the person ticks "Bookmarks". The app shows a plain warning first:
   the bot will be signed in to these sites and can read what its browser shows. Moving again adds sites; a site can be
   removed from the box later.
-- Moving from a non-Mac machine, or importing a passwords CSV exported from Chrome, are later additions.
+- **First version (0.8.151): importing a passwords CSV exported from Chrome** (Konrad, 2026-12-04: the agent must be
+  able to use the passwords from our Chrome). Desktop → Import passwords from Chrome export… reads the CSV into
+  memory, lists its sites with none ticked, shows the warning, and sends only the ticked sites' logins to
+  `POST /api/browser-boxes/{bot}/passwords`. The bridge stops the box (starting it once first when Chrome has not made
+  its password database yet) and writes them into the profile's `Login Data` from a one-off container of the box
+  image (no network, the profile volume only, logins on stdin), in Chrome's `basic` (`v10`) form. The box stays
+  stopped. Nothing is logged or kept; the app offers to move the CSV to the Trash afterwards. Cookies, bookmarks and
+  moving a profile straight from Chrome remain later additions, as does moving from a non-Mac machine.
 
 ### The Mac app
 

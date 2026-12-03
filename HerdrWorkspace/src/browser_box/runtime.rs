@@ -8,6 +8,9 @@ use std::{
     time::Duration,
 };
 
+/// The password import, run by `node -e` in a one-off container (`Runtime::import_logins`).
+const IMPORT_LOGINS: &str = include_str!("import_logins.js");
+
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 pub(crate) enum Kind {
     AppleContainer,
@@ -361,6 +364,32 @@ impl Runtime {
         args
     }
 
+    /// A one-off container from the box image that writes saved passwords into the bot's profile
+    /// (`import_logins.js`): only the profile volume, no network, the box's user, nothing added.
+    /// The logins go in on stdin, never in argv or the environment.
+    pub(crate) fn import_logins(&self, owner: &Owner, image: &str) -> Vec<OsString> {
+        let mut args = os(&[
+            "run",
+            "--rm",
+            "-i",
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:size=16m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "10001:10001",
+            "-v",
+        ]);
+        args.push(format!("{}:/profile", owner.volume_name()).into());
+        args.extend(os(&["--entrypoint", "node", image, "--no-warnings", "-e", IMPORT_LOGINS]));
+        args
+    }
+
     pub(crate) fn port_of_door(&self, owner: &Owner) -> Vec<OsString> {
         vec!["port".into(), owner.door_name().into(), "7000/tcp".into()]
     }
@@ -376,10 +405,25 @@ impl Runtime {
         args: Vec<OsString>,
         env: Vec<(OsString, OsString)>,
     ) -> Result<String, String> {
+        self.exec_full(args, env, None).await
+    }
+
+    /// Like `exec`, writing `input` to the command's stdin (used for the password import).
+    pub(crate) async fn exec_with_input(&self, args: Vec<OsString>, input: Vec<u8>) -> Result<String, String> {
+        self.exec_full(args, Vec::new(), Some(input)).await
+    }
+
+    async fn exec_full(
+        &self,
+        args: Vec<OsString>,
+        env: Vec<(OsString, OsString)>,
+        input: Option<Vec<u8>>,
+    ) -> Result<String, String> {
         let action = args.first().and_then(|a| a.to_str()).unwrap_or("");
         let limit = Duration::from_secs(match action {
             "pull" => 15 * 60,
             "create" | "start" => 300,
+            "run" => 120,
             "stop" | "rm" => 180,
             "network" | "volume" if args.get(1).is_some_and(|a| a != "inspect") => 120,
             _ => 30,
@@ -388,15 +432,26 @@ impl Runtime {
         if let Some(target) = &self.target {
             target.select(&mut command);
         }
-        let child = command
+        let mut child = command
             .args(&args)
             .envs(env)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| e.to_string())?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            use tokio::io::AsyncWriteExt;
+            // Written before waiting: the import reads all of stdin before it writes anything back.
+            tokio::time::timeout(limit, async {
+                stdin.write_all(&input).await?;
+                stdin.shutdown().await
+            })
+            .await
+            .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?
+            .map_err(|e| e.to_string())?;
+        }
         let out = tokio::time::timeout(limit, child.wait_with_output())
             .await
             .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?

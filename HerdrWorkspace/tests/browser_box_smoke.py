@@ -377,7 +377,7 @@ def main(hc, bridge):
             assert not error, text
             text, error = mcp.call("browser_snapshot")
             assert not error and "Example Domain" in text, text[:800]
-            return f"{len(names)} tools"
+            return f"{len(names)} tools: {' '.join(sorted(names))}"
         check("2 mcp-browser: initialize, tools/list, navigate example.com, snapshot", tool)
 
         box, door, network, volume = (name(role) for role in ("box", "door", "net", "profile"))
@@ -481,6 +481,40 @@ def main(hc, bridge):
             assert docker("exec", box, "cat", "/profile/smoke-marker").stdout.strip() == marker
             return "containers gone, profile content persisted, restarted on the next call"
         check("7 POST stop removes the containers, keeps the volume; next tool call restarts it", stop_and_restart)
+
+        # 7b. Passwords from a Chrome export are written into the box's Chrome while it is stopped,
+        # and Chrome fills them in for the agent afterwards.
+        def import_passwords():
+            known = "S3cret-" + secrets.token_hex(6)
+            login = {"url": "https://example.com/login", "username": "alice@example.com", "password": known}
+            done = request(f"/api/browser-boxes/{bot}/passwords", {"logins": [login]})
+            assert done == {"imported": 1, "added": 1, "updated": 0, "state": "stopped"}, done
+            assert not containers() & {box, door}, "the box still runs after the import"
+            again = request(f"/api/browser-boxes/{bot}/passwords", {"logins": [login]})
+            assert again["added"] == 0 and again["updated"] == 1, again
+            text, error = navigate("https://example.com", timeout=600)
+            assert not error, text
+            form = ('<form action="/login" method="post"><input id="u" name="username" autocomplete="username">'
+                    '<input id="p" type="password" name="password" autocomplete="current-password">'
+                    '<button>Sign in</button></form>')
+            # Only the agent's own tools: put a login form on the page, click its password field, read it.
+            text, error = mcp.call("browser_evaluate", {"function": "() => { document.body.innerHTML = "
+                                   + json.dumps(form) + "; return 'form'; }"})
+            assert not error, text
+            time.sleep(3)
+            snapshot = mcp.call("browser_snapshot")[0]
+            boxes = re.findall(r"textbox[^\n]*\[ref=(\w+)\]", snapshot)
+            assert len(boxes) == 2, snapshot[:800]
+            text, error = mcp.call("browser_click", {"element": "password field", "target": boxes[1]})
+            assert not error, text
+            time.sleep(1)
+            text, error = mcp.call("browser_evaluate", {"function": "() => document.getElementById('u').value + '|' + "
+                                   "(document.getElementById('p').value === " + json.dumps(known) + " ? 'filled' : 'empty')"})
+            assert not error and "alice@example.com|filled" in text, text[:800]
+            log.flush()
+            assert known.encode() not in (root / "bridge.log").read_bytes(), "the password reached the bridge log"
+            return "stopped box, written, Chrome autofilled the known login on the agent's page"
+        check("7b passwords import while stopped; Chrome fills them in for the agent", import_passwords)
 
         mcp.close()
         mcp = None
