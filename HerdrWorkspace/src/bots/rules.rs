@@ -404,13 +404,15 @@ pub(crate) struct Sent {
 #[derive(Debug)]
 pub(crate) enum SendRefusal {
     PairLimit { reason: String, work: i64, peer: String },
+    /// The sender is at its message limit.
+    Rate(String),
     Other(String),
 }
 
 impl SendRefusal {
     pub(crate) fn text(self) -> String {
         match self {
-            Self::PairLimit { reason, .. } | Self::Other(reason) => reason,
+            Self::PairLimit { reason, .. } | Self::Rate(reason) | Self::Other(reason) => reason,
         }
     }
 }
@@ -487,7 +489,7 @@ enum Group {
     Alone,
     /// A tell-everyone that has not created a row yet: the first row counts, the rest are free.
     Opening,
-    /// The rows after the first one, which are `about` it and not counted again.
+    /// The rows after the first one, which share its group and are not counted again.
     Following(i64),
 }
 
@@ -523,7 +525,7 @@ fn everyone(
                 }
             }
             Err(refusal) => {
-                if matches!(group, Group::Opening) && reached == 0 && is_rate(&refusal) {
+                if matches!(group, Group::Opening) && reached == 0 && matches!(refusal, SendRefusal::Rate(_)) {
                     return Ok(Err(refusal));
                 }
                 skipped.push(format!("\"{}\"", notes::line(&receiver.name)));
@@ -539,10 +541,6 @@ fn everyone(
         text.push_str(&format!(" Not sent to {}.", skipped.join(", ")));
     }
     Ok(Ok(Sent { id: first, text, created: true }))
-}
-
-fn is_rate(refusal: &SendRefusal) -> bool {
-    matches!(refusal, SendRefusal::Other(why) if why.contains("which is the limit, so nothing was sent"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,9 +645,9 @@ fn deliver(
             peer: receiver.id.clone(),
         }));
     }
-    // A tell-everyone is one message to the limit: its later rows point `about` at its first.
+    // A tell-everyone is one message to the limit: every row of it has its first row's id as group in bot_message_groups.
     let recent: u32 = ctx.db.query_row(
-        "SELECT count(DISTINCT coalesce(about,id)) FROM bot_messages WHERE sender=?1 AND kind IN ('ask','tell','handoff') AND sent_ms>?2",
+        "SELECT count(DISTINCT coalesce((SELECT group_id FROM bot_message_groups WHERE message=bot_messages.id),id)) FROM bot_messages WHERE sender=?1 AND kind IN ('ask','tell','handoff') AND sent_ms>?2",
         params![sender.id, ctx.now - seconds(ctx.set.window_seconds)],
         |row| row.get(0),
     )?;
@@ -663,18 +661,22 @@ fn deliver(
                 "{from}'s message to {name} was not sent: it has written to other bots {recent} times in the last {window}, which is the limit. {from} was told to bring it to you."
             ),
         )?;
-        return Ok(Err(SendRefusal::Other(format!(
+        return Ok(Err(SendRefusal::Rate(format!(
             "You have sent {recent} messages to other bots in the last {window}, which is the limit, so nothing was sent. Tell the person what you wanted to send."
         ))));
     }
 
     let state = if kind == Kind::Tell { "sent" } else { "open" };
     let id: i64 = ctx.db.query_row(
-        "INSERT INTO bot_messages (work,kind,sender,receiver,text,state,via,sent_ms,about) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) RETURNING id",
-        params![work.id, kind.name(), sender.id, receiver.id, text, state, via, ctx.now,
-            match group { Group::Following(first) => Some(first), _ => None }],
+        "INSERT INTO bot_messages (work,kind,sender,receiver,text,state,via,sent_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8) RETURNING id",
+        params![work.id, kind.name(), sender.id, receiver.id, text, state, via, ctx.now],
         |row| row.get(0),
     )?;
+    match group {
+        Group::Alone => {}
+        Group::Opening => { ctx.db.execute("INSERT INTO bot_message_groups(message,group_id) VALUES(?1,?1)", [id])?; }
+        Group::Following(first) => { ctx.db.execute("INSERT INTO bot_message_groups(message,group_id) VALUES(?1,?2)", params![id, first])?; }
+    }
     if !work.chain.contains(&receiver.id) {
         let mut chain = work.chain.clone();
         chain.push(receiver.id.clone());
@@ -1535,7 +1537,7 @@ pub(crate) fn on_reply(
                 entry(ctx, &bot.id, "notice", &reason, about, false, false)?;
                 capped_pairs.push((work, peer));
             }
-            Err(SendRefusal::Other(why)) => {
+            Err(SendRefusal::Rate(why) | SendRefusal::Other(why)) => {
                 let line = format!(
                     "{}'s message to {} was not sent. {why}",
                     notes::line(&bot.name),
@@ -2144,6 +2146,39 @@ mod tests {
             assert_eq!(sent(&history, T0, &set, "A", kind, "*", "x").unwrap_err(), "Only a tell can go to every bot.");
         }
         assert_eq!(count(&history, "SELECT count(*) FROM bot_messages"), 0);
+    }
+
+    #[test]
+    fn tell_everyone_names_the_bots_it_skipped() {
+        let (_dir, history) = testing::journal(&["A", "B", "C"]);
+        let set = Settings { pair_messages: 1, messages_per_window: 8, ..Settings::default() };
+        sent(&history, T0, &set, "A", Kind::Tell, "B", "private").unwrap();
+        let sender = testing::bot(&history, "A");
+        let said = testing::at(&history, T0 + 1, &set, |ctx|
+            send(ctx, &sender, None, Kind::Tell, "*", "all hands", "command"))
+            .map(|s| s.text).map_err(SendRefusal::text).unwrap();
+        assert!(said.contains("to 1 bots") && said.contains("Not sent to \"B\"."), "{said}");
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_messages WHERE receiver='c-id'"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_messages WHERE receiver='b-id'"), 1);
+    }
+
+    #[test]
+    fn tell_everyone_with_an_event_id_replays_without_a_second_rate_unit() {
+        use crate::bots::cli::TellOptions;
+        let (_dir, history) = testing::journal(&["A", "B", "C"]);
+        let sender = testing::bot(&history, "A");
+        let set = Settings { messages_per_window: 1, pair_messages: 8, ..Settings::default() };
+        let fyi = TellOptions { informational: true, event_id: Some("build:1".into()), ..Default::default() };
+        let all = |at: i64| testing::at(&history, at, &set, |ctx|
+            send_with_options(ctx, &sender, None, Kind::Tell, "*", "ready", "command", &fyi));
+        let first = all(T0).map(|s| s.text).unwrap();
+        assert!(first.contains("to 2 bots"));
+        assert_eq!(all(T0 + 1).map(|s| s.text).unwrap(), first);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_messages"), 2);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_fyi_events"), 2);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 2);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_messages WHERE about IS NOT NULL"), 0);
+        assert_eq!(count(&history, "SELECT count(DISTINCT group_id) FROM bot_message_groups"), 1);
     }
 
     #[test]
