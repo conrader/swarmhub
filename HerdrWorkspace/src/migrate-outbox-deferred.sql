@@ -7,6 +7,11 @@ PRAGMA writable_schema=ON;
 UPDATE sqlite_schema SET sql=replace(sql, '''failed'', ''dropped'')', '''failed'', ''dropped'', ''deferred'')')
  WHERE type='table' AND name='bot_outbox';
 PRAGMA writable_schema=RESET;
+-- An edit of sqlite_schema leaves the schema cookie alone, so connections open across the upgrade would keep
+-- the old CHECK. PRAGMA schema_version takes only a literal; creating and dropping a table always bumps it, and
+-- leaves nothing behind for a replay.
+CREATE TABLE IF NOT EXISTS migrate_104_schema_bump(x);
+DROP TABLE migrate_104_schema_bump;
 -- The task a deferred row rode with. `carrier` is the row the task was typed for, which alone keeps
 -- the task in bot_outbox, so a task still names one outbox row.
 CREATE TABLE IF NOT EXISTS bot_outbox_rides (
