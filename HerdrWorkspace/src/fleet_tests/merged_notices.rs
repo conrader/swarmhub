@@ -190,3 +190,77 @@ async fn deferred_tells_ride_in_front_of_merged_notices() {
     let carrier = f.row(rows[0]).1.unwrap();
     assert_eq!(f.row(rows[1]), ("typed".into(), Some(carrier)));
 }
+
+#[tokio::test]
+async fn a_quota_requeue_types_merged_wakes_again_as_notices_not_as_tells() {
+    let f = Fixture::new();
+    let sender = testing::bot(&f.w.history, "Sender");
+    bots::write(&f.w.history, |ctx| {
+        rules::send_with_options(ctx, &sender, None, Kind::Tell, "Infra", "The build server moved to build-2.", "test", &TellOptions::default())
+    }).unwrap().unwrap();
+    let rows: Vec<i64> = (0..2).map(|n| f.post("outcome", &wake(n))).collect();
+    f.drain().await;
+    assert_eq!(f.typed().len(), 1);
+    assert_eq!(f.row(rows[1]).0, "typed", "the second wake was merged");
+    // The agent reports a quota error before answering: the task and everything it carried go back.
+    let launch: String = f.w.history.db().unwrap()
+        .query_row("SELECT launch_key FROM journal WHERE launch_key IS NOT NULL ORDER BY id LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let bot = testing::bot(&f.w.history, "Infra");
+    let event = crate::bots::quota_fallback::QuotaEvent { provider: "Antigravity".into(), until_ms: i64::MAX / 2, stated: true };
+    bots::write(&f.w.history, |ctx| crate::bots::quota_fallback::on_quota(ctx, &bot, Some(&launch), &event, "quota")).unwrap();
+    for row in &rows {
+        assert_eq!(f.row(*row), ("pending".into(), None), "wake {row} is typed again as a notice");
+    }
+    // Let the bot work again on its own model, as after going back.
+    f.w.history.db().unwrap().execute("DELETE FROM bot_state WHERE key LIKE 'quota%'", []).unwrap();
+    // The old agent ended; the bot's next agent takes the work.
+    f.core.agents(vec![session(&f.w.history, INFRA, "t8", 43, "idle")]);
+    f.drain().await;
+    let typed = f.typed();
+    assert_eq!(typed.len(), 2, "{typed:?}");
+    let text = &typed[1];
+    let task = text.find("Your task:").expect("task header");
+    let wakes = text.find(&format!("{}{SECTION}{}", wake(0), wake(1))).expect("both wakes, in sections");
+    assert!(task < wakes, "the wakes are the task, not quiet messages: {text}");
+    if let Some(lead) = text.find("Messages from other bots") {
+        assert!(lead < task && !text[lead..task].contains("Job wake"), "{text}");
+    }
+    assert!(text[..task].contains("build-2"), "the tell rides again in front: {text}");
+}
+
+#[tokio::test]
+async fn completions_exchange_outcomes_goal_and_mission_notes_are_never_merged() {
+    // Each kind sits right behind a wake that could carry it: the wake goes alone.
+    for kind in ["completion", "exchange", "goal", "mission"] {
+        let f = Fixture::new();
+        let carrier = f.post("outcome", &wake(0));
+        let special = format!("[From SwarmHub] The {kind} row.");
+        let row = f.post(if kind == "goal" || kind == "mission" { "note" } else { "outcome" }, &special);
+        {
+            let db = f.w.history.db().unwrap();
+            db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            match kind {
+                // Its own delivery is not due yet: only whether the wake carries it is looked at.
+                "completion" => db.execute(
+                    "INSERT INTO job_deliveries(job_id,attempt,outbox,retry_ms) VALUES('job-x',1,?1,?2)",
+                    rusqlite::params![row, i64::MAX / 2],
+                ),
+                "exchange" => db.execute("UPDATE bot_outbox SET message=999 WHERE id=?1", [row]),
+                "goal" => db.execute("UPDATE bot_outbox SET goal=999 WHERE id=?1", [row]),
+                _ => db.execute("UPDATE bot_outbox SET mission=999 WHERE id=?1", [row]),
+            }
+            .unwrap();
+            db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        }
+        f.drain().await;
+        let typed = f.typed();
+        assert!(!typed.is_empty(), "{kind}: the wake is typed");
+        assert!(typed[0].contains(&wake(0)) && !typed[0].contains(&special), "{kind}: {}", typed[0]);
+        assert_eq!(f.row(carrier).0, "typed", "{kind}");
+        let rode: bool = f.w.history.db().unwrap()
+            .query_row("SELECT EXISTS(SELECT 1 FROM bot_outbox_rides WHERE outbox=?1)", [row], |r| r.get(0))
+            .unwrap();
+        assert!(!rode, "{kind}: never merged into another task");
+    }
+}

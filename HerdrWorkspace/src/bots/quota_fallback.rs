@@ -609,16 +609,20 @@ fn requeue_failed(ctx: &Ctx<'_>, bot: &Bot, launch: Option<&str>) -> rusqlite::R
         .prepare("SELECT outbox FROM bot_outbox_rides WHERE task=?1")?
         .query_map([task], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let deliver = rules::seconds(ctx.set.deliver_seconds);
+    // Rows go back by cause: merged job wakes and main-bot notes are typed again as themselves, and only quiet
+    // tells and SwarmHub notices ride again in front of a later task.
     for rider in riders.iter().filter(|rider| Some(**rider) != carrier) {
         ctx.db.execute(
-            "UPDATE bot_outbox SET state='deferred',typed_ms=NULL,
+            "UPDATE bot_outbox SET typed_ms=NULL,task=NULL,retry_after_ms=0,
+               state=CASE WHEN cause IN ('outcome','note') THEN 'pending' ELSE 'deferred' END,
+               give_up_ms=CASE WHEN cause IN ('outcome','note') THEN max(give_up_ms,?2+?3) ELSE give_up_ms END,
                delivery_receipt=CASE WHEN cause IN ('message','outcome','checkin') THEN 'unsent' END
              WHERE id=?1 AND state='typed'",
-            [rider],
+            params![rider, ctx.now, deliver],
         )?;
     }
     ctx.db.execute("DELETE FROM bot_outbox_rides WHERE task=?1", [task])?;
-    let deliver = rules::seconds(ctx.set.deliver_seconds);
     match carrier {
         Some(row) => {
             ctx.db.execute(
@@ -1151,6 +1155,44 @@ mod tests {
         let bot = f.bot();
         f.at(NOW, |ctx| on_quota(ctx, &bot, Some("l3"), &stated, "x"));
         assert_eq!(out(), [("Antigravity".to_owned(), NOW + 180 * MINUTE_MS)]);
+    }
+
+    #[test]
+    fn a_requeue_puts_merged_rows_back_by_cause() {
+        let f = Fixture::new();
+        let carrier = f.typed("[From SwarmHub] Job wake 0: the job job-0 succeeded (exit 0).", NOW - 1_000);
+        let db = f.db();
+        let task: i64 = db.query_row("SELECT task FROM bot_outbox WHERE id=?1", [carrier], |r| r.get(0)).unwrap();
+        let ride = |cause: &str, text: &str| -> i64 {
+            db.execute(
+                "INSERT INTO bot_outbox(bot,text,cause,state,created_ms,give_up_ms,typed_ms)
+                 VALUES(?1,?2,?3,'typed',?4,?4+600000,?4)",
+                params![f.bot().id, text, cause, NOW - 1_000],
+            )
+            .unwrap();
+            let row = db.last_insert_rowid();
+            db.execute("INSERT INTO bot_outbox_rides(outbox,carrier,task) VALUES(?1,?2,?3)", params![row, carrier, task])
+                .unwrap();
+            row
+        };
+        let wake = ride("outcome", "[From SwarmHub] Job wake 1: the job job-1 succeeded (exit 0).");
+        let note = ride("note", "[Main bot note] Look at the failing deploy.");
+        let tell = ride("message", "[Message from Main] The build server moved to build-2.");
+        let notice = ride("notice", "[From SwarmHub] A quiet notice.");
+        assert!(matches!(f.quota(NOW, "swarmhub-antigravity"), Decision::Switched(_)));
+        let state = |row: i64| -> (String, Option<i64>, i64) {
+            db.query_row("SELECT state,task,give_up_ms FROM bot_outbox WHERE id=?1", [row], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+        };
+        for row in [carrier, wake, note] {
+            let (state, task, give_up) = state(row);
+            assert_eq!((state.as_str(), task), ("pending", None), "row {row} is typed again as itself");
+            assert!(give_up > NOW, "row {row} gets a fresh delivery window");
+        }
+        assert_eq!(state(tell).0, "deferred", "a quiet tell rides again");
+        assert_eq!(state(notice).0, "deferred", "a quiet notice rides again");
     }
 
     #[test]
