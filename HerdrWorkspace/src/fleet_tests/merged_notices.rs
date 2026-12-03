@@ -282,5 +282,5 @@ async fn a_fleet_note_is_shown_again_when_the_turn_was_not_sent() {
     let launch: String = f.w.history.db().unwrap()
         .query_row("SELECT launch_key FROM journal WHERE launch_key IS NOT NULL ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(crate::fleet_notes::unseen(&f.w.history.db().unwrap(), &launch).unwrap(), None);
+    assert_eq!(crate::fleet_notes::unseen(&f.w.history.db().unwrap(), &launch, true).unwrap(), None);
 }

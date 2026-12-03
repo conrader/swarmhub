@@ -219,8 +219,9 @@ pub(crate) struct Seen {
 }
 
 /// The notes this launch has not seen since they last changed, as one line, and the position to record once
-/// that line reached the agent. Records nothing.
-pub(crate) fn unseen(db: &Connection, launch: &str) -> rusqlite::Result<Option<(String, Seen)>> {
+/// that line reached the agent. Records nothing. Only the main bot reads the `quota` note: it is the one that
+/// hands out work.
+pub(crate) fn unseen(db: &Connection, launch: &str, main: bool) -> rusqlite::Result<Option<(String, Seen)>> {
     let seen: Option<(i64, String)> = db
         .query_row(
             "SELECT seen_ms,seen_key FROM fleet_note_seen WHERE launch=?1",
@@ -229,6 +230,7 @@ pub(crate) fn unseen(db: &Connection, launch: &str) -> rusqlite::Result<Option<(
         )
         .optional()?;
     let mut notes = list(db)?;
+    notes.retain(|note| main || note.key != "quota");
     notes.sort_by(|a, b| (a.updated_ms, &a.key).cmp(&(b.updated_ms, &b.key)));
     let (changed, unchanged): (Vec<_>, Vec<_>) = notes
         .into_iter()
@@ -259,8 +261,8 @@ pub(crate) fn mark_seen(db: &Connection, seen: &Seen) -> rusqlite::Result<()> {
 
 /// `unseen`, recorded as seen at once: for tests that look at what a launch reads turn by turn.
 #[cfg(test)]
-pub(crate) fn changed_for(db: &Connection, launch: &str, _now: i64) -> rusqlite::Result<Option<String>> {
-    let Some((line, seen)) = unseen(db, launch)? else { return Ok(None) };
+pub(crate) fn changed_for(db: &Connection, launch: &str, main: bool) -> rusqlite::Result<Option<String>> {
+    let Some((line, seen)) = unseen(db, launch, main)? else { return Ok(None) };
     mark_seen(db, &seen)?;
     Ok(Some(line))
 }
@@ -342,7 +344,7 @@ mod tests {
     fn default_models_show_as_a_fleet_note_when_changed() {
         let (_scratch, history) = testing::journal(&["Main"]);
         let db = history.db().unwrap();
-        assert_eq!(changed_for(&db, "L1", 0).unwrap(), None);
+        assert_eq!(changed_for(&db, "L1", true).unwrap(), None);
         let mut settings = crate::bots::Settings::load(&db).unwrap();
         settings.default_models.insert("codex".into(), "gpt-6.2-sol".into());
         settings.default_models.insert("claude".into(), "opus".into());
@@ -352,14 +354,14 @@ mod tests {
             [],
         )
         .unwrap();
-        let line = changed_for(&db, "L1", 0).unwrap().unwrap();
+        let line = changed_for(&db, "L1", true).unwrap().unwrap();
         assert!(line.contains("models: Default models: Claude Code opus, Codex gpt-6.2-sol"), "{line}");
-        assert_eq!(changed_for(&db, "L1", 0).unwrap(), None);
+        assert_eq!(changed_for(&db, "L1", true).unwrap(), None);
         // A later change shows again; the synthetic note is not writable and takes no room.
         settings.default_models.insert("codex".into(), "gpt-6.3".into());
         settings.save(&db).unwrap();
         db.execute("UPDATE bot_state SET value='600' WHERE key='default_models_ms'", []).unwrap();
-        assert!(changed_for(&db, "L1", 0).unwrap().unwrap().contains("Codex gpt-6.3"));
+        assert!(changed_for(&db, "L1", true).unwrap().unwrap().contains("Codex gpt-6.3"));
         assert_eq!(refused(&db, "models", "mine"), RESERVED);
         for index in 0..20 {
             set(&db, &format!("k{index}"), "a", "t", 5).unwrap();
@@ -376,11 +378,11 @@ mod tests {
         settings.default_models.insert("codex".into(), "gpt-6.2-sol".into());
         settings.save(&db).unwrap();
         db.execute("INSERT INTO bot_state(key,value) VALUES('default_models_ms','500')", []).unwrap();
-        assert!(changed_for(&db, "L1", 0).unwrap().unwrap().contains("Codex gpt-6.2-sol"));
+        assert!(changed_for(&db, "L1", true).unwrap().unwrap().contains("Codex gpt-6.2-sol"));
         settings.default_models.clear();
         settings.save(&db).unwrap();
         db.execute("UPDATE bot_state SET value='600' WHERE key='default_models_ms'", []).unwrap();
-        let line = changed_for(&db, "L1", 0).unwrap().unwrap();
+        let line = changed_for(&db, "L1", true).unwrap().unwrap();
         assert!(line.contains("models: Default models: none set"), "{line}");
         assert_eq!(list(&db).unwrap().len(), 1);
     }
@@ -392,8 +394,8 @@ mod tests {
         let mut settings = crate::bots::Settings::load(&db).unwrap();
         settings.default_models.insert("codex".into(), "gpt-6.2-sol".into());
         settings.save(&db).unwrap();
-        assert!(changed_for(&db, "L1", 0).unwrap().is_some());
-        assert_eq!(changed_for(&db, "L1", 0).unwrap(), None);
+        assert!(changed_for(&db, "L1", true).unwrap().is_some());
+        assert_eq!(changed_for(&db, "L1", true).unwrap(), None);
     }
 
     #[test]
@@ -401,7 +403,7 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Main"]);
         let launch = testing::session(&history, "Main", "t1");
         let db = history.db().unwrap();
-        let line = |db: &Connection| changed_for(db, &launch, 0).unwrap();
+        let line = |db: &Connection| changed_for(db, &launch, true).unwrap();
         assert!(line(&db).is_none_or(|line| !line.contains("quota")), "nothing is out of quota");
         let until = crate::history::now() + 3_600_000;
         db.execute(
@@ -435,11 +437,11 @@ mod tests {
         let (_scratch, history) = testing::journal(&["Main"]);
         let db = history.db().unwrap();
         set(&db, "alpha", "one", "t", crate::history::now()).unwrap();
-        assert!(changed_for(&db, "L1", 0).unwrap().is_some());
+        assert!(changed_for(&db, "L1", true).unwrap().is_some());
         set(&db, "alpha", "one", "t", crate::history::now() + 5).unwrap();
-        assert_eq!(changed_for(&db, "L1", 0).unwrap(), None);
+        assert_eq!(changed_for(&db, "L1", true).unwrap(), None);
         set(&db, "alpha", "two", "t", crate::history::now() + 10).unwrap();
-        assert!(changed_for(&db, "L1", 0).unwrap().unwrap().contains("alpha: two"));
+        assert!(changed_for(&db, "L1", true).unwrap().unwrap().contains("alpha: two"));
     }
 
     #[test]
@@ -448,9 +450,9 @@ mod tests {
         let db = history.db().unwrap();
         put(&db, "alpha", "one", 10);
         put(&db, "beta", "two", 11);
-        let first = changed_for(&db, "L1", 100).unwrap().unwrap();
+        let first = changed_for(&db, "L1", true).unwrap().unwrap();
         assert!(first.contains("alpha: one") && first.contains("beta: two"));
-        assert_eq!(changed_for(&db, "L1", 101).unwrap(), None);
+        assert_eq!(changed_for(&db, "L1", true).unwrap(), None);
     }
 
     #[test]
@@ -459,9 +461,9 @@ mod tests {
         let db = history.db().unwrap();
         put(&db, "alpha", "one", 10);
         put(&db, "beta", "two", 11);
-        changed_for(&db, "L1", 100).unwrap();
+        changed_for(&db, "L1", true).unwrap();
         put(&db, "beta", "three", 200);
-        let again = changed_for(&db, "L1", 300).unwrap().unwrap();
+        let again = changed_for(&db, "L1", true).unwrap().unwrap();
         assert!(again.contains("beta: three") && !again.contains("alpha"));
         assert!(again.contains("(1 unchanged fleet notes"));
     }
@@ -473,7 +475,7 @@ mod tests {
         for index in 0..20 {
             put(&db, &format!("k{index:02}"), &"x".repeat(300), 10);
         }
-        let line = changed_for(&db, "L1", 100).unwrap().unwrap();
+        let line = changed_for(&db, "L1", true).unwrap().unwrap();
         assert!(line.len() <= 2048, "{}", line.len());
         let end = line.rfind(&"x".repeat(300)).unwrap() + 300;
         let (body, rest) = line.split_at(end);
@@ -488,18 +490,18 @@ mod tests {
         for index in 0..20 {
             put(&db, &format!("k{index:02}"), &"x".repeat(300), 10 + index);
         }
-        let first = changed_for(&db, "L1", 1000).unwrap().unwrap();
+        let first = changed_for(&db, "L1", true).unwrap().unwrap();
         assert!(first.contains("k00: ") && !first.contains("k19: "));
         let mut shown = first.matches("xxx").count() / 100;
         let mut turns = 1;
-        while let Some(next) = changed_for(&db, "L1", 1000).unwrap() {
+        while let Some(next) = changed_for(&db, "L1", true).unwrap() {
             shown += next.matches("xxx").count() / 100;
             turns += 1;
             assert!(turns < 10);
         }
         assert_eq!(shown, 20);
         assert!(turns >= 3);
-        assert_eq!(changed_for(&db, "L1", 1000).unwrap(), None);
+        assert_eq!(changed_for(&db, "L1", true).unwrap(), None);
     }
 
     #[test]
@@ -510,7 +512,7 @@ mod tests {
             put(&db, &format!("k{index:02}"), &"x".repeat(300), 10);
         }
         let mut keys = Vec::new();
-        while let Some(line) = changed_for(&db, "L1", 1000).unwrap() {
+        while let Some(line) = changed_for(&db, "L1", true).unwrap() {
             for index in 0..20 {
                 if line.contains(&format!("k{index:02}: ")) {
                     keys.push(index);
@@ -519,6 +521,6 @@ mod tests {
             assert!(keys.len() <= 20);
         }
         assert_eq!(keys, (0..20).collect::<Vec<_>>());
-        assert_eq!(changed_for(&db, "L1", 1000).unwrap(), None);
+        assert_eq!(changed_for(&db, "L1", true).unwrap(), None);
     }
 }

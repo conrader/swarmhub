@@ -390,7 +390,7 @@ pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<Pro
         // A bot with no journal launch yet still gets every note once, under its agent name.
         let launch = launch_of(&db, agent)?.unwrap_or_else(|| format!("agent:{agent}"));
         let mut seen = None;
-        if let Some((notes, position)) = crate::fleet_notes::unseen(&db, &launch)? {
+        if let Some((notes, position)) = crate::fleet_notes::unseen(&db, &launch, bot.main)? {
             line.push(' ');
             line.push_str(&notes);
             seen = Some(position);
@@ -908,6 +908,24 @@ mod tests {
         // A late confirmation of an older prompt does not move the position back.
         failed.shown.delivered(&history);
         assert!(!super::prompt(&history, &agent, "Task".into()).unwrap().text.contains("Fleet notes:"));
+    }
+
+    #[test]
+    fn only_the_main_bot_reads_the_quota_fleet_note() {
+        let (_scratch, history) = testing::journal(&["Main", "Worker"]);
+        let main = testing::bot(&history, "Main").agent_name;
+        let worker = testing::bot(&history, "Worker").agent_name;
+        history.db().unwrap().execute("INSERT INTO fleet_notes VALUES('deploy','Frozen until Friday','t',5)", []).unwrap();
+        let until = crate::history::now() + 3_600_000;
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO bot_state(key,value) VALUES('quota_out:Antigravity',?1)", [until.to_string()])
+            .unwrap();
+        let to_worker = prompt(&history, &worker, "Task".into()).unwrap();
+        assert!(to_worker.contains("deploy: Frozen until Friday") && !to_worker.contains("quota"), "{to_worker}");
+        let to_main = prompt(&history, &main, "Task".into()).unwrap();
+        assert!(to_main.contains("quota: Out of quota: Antigravity until "), "{to_main}");
     }
 
     #[test]

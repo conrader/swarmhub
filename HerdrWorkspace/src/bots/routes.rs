@@ -1116,7 +1116,7 @@ mod tests {
                 .query_row("SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='default_models_ms'", [], |r| r.get(0))
                 .ok()
         };
-        let notes = |launch: &str| crate::fleet_notes::changed_for(&history.db().unwrap(), launch, 0).unwrap();
+        let notes = |launch: &str| crate::fleet_notes::changed_for(&history.db().unwrap(), launch, true).unwrap();
         assert_eq!(stamp(), None);
         let before = crate::history::now();
         save_settings(&history, br#"{"default_models":{"codex":"gpt-6.2-sol"}}"#).unwrap();
