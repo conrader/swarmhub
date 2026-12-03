@@ -719,6 +719,60 @@ fn with_deferred(request: &str, texts: &[&str]) -> String {
     }
 }
 
+/// The deferred rows that ride in front of `request`, oldest first: as many as fit into `room` more bytes, then
+/// fewer until `accept` takes their composition. Gives the riding ids and what `accept` made of it, or nothing
+/// when no rider fits.
+fn fit_riders<T, E>(
+    deferred: &[(i64, String)],
+    request: &str,
+    room: usize,
+    mut accept: impl FnMut(&str) -> Result<Option<T>, E>,
+) -> Result<Option<(Vec<i64>, T)>, E> {
+    let mut riding: Vec<&(i64, String)> = Vec::new();
+    for row in deferred {
+        let mut texts: Vec<&str> = riding.iter().map(|(_, deferred)| deferred.as_str()).collect();
+        texts.push(&row.1);
+        if with_deferred(request, &texts).len().saturating_sub(request.len()) > room {
+            break;
+        }
+        riding.push(row);
+    }
+    while !riding.is_empty() {
+        let texts: Vec<&str> = riding.iter().map(|(_, deferred)| deferred.as_str()).collect();
+        if let Some(task) = accept(&with_deferred(request, &texts))? {
+            return Ok(Some((riding.into_iter().map(|(id, _)| *id).collect(), task)));
+        }
+        riding.pop();
+    }
+    Ok(None)
+}
+
+/// The person's message to a bot's agent is a turn of that bot: its quiet tells and notices ride in front, as
+/// they do with a desk task. Gives the text to type and the rows riding with it. An agent of no bot, or a bot
+/// with nothing waiting, types `prompt` as it is.
+pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Terminal, prompt: String) -> (String, Vec<i64>) {
+    let deferred = history.db().ok().and_then(|db| {
+        let key = agent.launch_key()?;
+        let Ok(Who::Bot(bot)) = super::of_launch(&db, key) else { return None };
+        take_deferred(&db, &bot.id).ok()
+    }).unwrap_or_default();
+    let room = crate::core::MAX_TASK_BYTES.saturating_sub(prompt.len());
+    let fitted = fit_riders(&deferred, &prompt, room, |composed| {
+        Ok::<_, std::convert::Infallible>(crate::core::validate_task(composed).is_ok().then(|| composed.to_owned()))
+    });
+    match fitted {
+        Ok(Some((riding, text))) => (text, riding),
+        _ => (prompt, Vec::new()),
+    }
+}
+
+/// The rows that rode with the person's `task` are typed with it, once the journal confirms it was sent.
+pub(crate) fn person_rode(history: &crate::history::History, rows: &[i64], task: i64) {
+    if !rows.is_empty() {
+        let _ = super::write(history, |ctx| rules::rode(ctx, rows, None, task));
+    }
+}
+
 /// Starts typing the oldest waiting message of every bot that has none on its way.
 pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     let Ok(mut db) = w.history.db() else {
@@ -1336,30 +1390,23 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     // Quiet tells and notices ride in front, oldest first, as many as fit into the task.
     let deferred = w.history.db().ok().and_then(|db| take_deferred(&db, &bot.id).ok()).unwrap_or_default();
     let room = crate::core::MAX_TASK_BYTES.saturating_sub(text.len());
-    let mut riding: Vec<&(i64, String)> = Vec::new();
-    for row in &deferred {
-        let mut texts: Vec<&str> = riding.iter().map(|(_, deferred)| deferred.as_str()).collect();
-        texts.push(&row.1);
-        if with_deferred(&request, &texts).len().saturating_sub(request.len()) > room {
-            break;
-        }
-        riding.push(row);
-    }
-    while !riding.is_empty() {
-        let texts: Vec<&str> = riding.iter().map(|(_, deferred)| deferred.as_str()).collect();
-        match compose(&with_deferred(&request, &texts)) {
+    let fitted = fit_riders(&deferred, &request, room, |composed| {
+        Ok::<_, crate::StoreError>(match compose(composed)? {
             // A task too long to type inline is read with `delivery-read`, which shows only this row. Riders never
             // cost the agent its full standing notes.
-            Ok(Some((task, whole))) if task.contains(TASK_LEAD) && (whole || !full)
-                && crate::core::validate_task(&task).is_ok() => {
-                (text, full) = (task, whole);
-                break;
-            }
-            Ok(_) => { riding.pop(); }
-            Err(_) => return Outcome::Later,
+            Some((task, whole)) if task.contains(TASK_LEAD) && (whole || !full)
+                && crate::core::validate_task(&task).is_ok() => Some((task, whole)),
+            _ => None,
+        })
+    });
+    let riding: Vec<i64> = match fitted {
+        Ok(Some((riding, (task, whole)))) => {
+            (text, full) = (task, whole);
+            riding
         }
-    }
-    let riding: Vec<i64> = riding.into_iter().map(|(id, _)| *id).collect();
+        Ok(None) => Vec::new(),
+        Err(_) => return Outcome::Later,
+    };
     sent_full_notes &= full;
     let Ok((record, _)) = w
         .history
@@ -1397,7 +1444,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let _ = super::write(&w.history, |ctx| rules::merged(ctx, &merging, item.id, record));
     }
     if sent.is_ok() && !riding.is_empty() {
-        let _ = super::write(&w.history, |ctx| rules::rode(ctx, &riding, item.id, record));
+        let _ = super::write(&w.history, |ctx| rules::rode(ctx, &riding, Some(item.id), record));
     }
     if item.recoverable {
         let settled = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));

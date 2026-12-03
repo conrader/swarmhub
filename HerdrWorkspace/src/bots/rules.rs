@@ -1153,15 +1153,15 @@ pub(crate) fn typed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
 
 /// Deferred rows that went into the agent in front of `carrier`'s task are typed with that task, once the
 /// journal confirms the task was sent. Anything less leaves them deferred, to ride again: a repeat is better
-/// than a tell that is lost.
-pub(crate) fn rode(ctx: &Ctx<'_>, rows: &[i64], carrier: i64, task: i64) -> rusqlite::Result<()> {
+/// than a tell that is lost. A task the person wrote has no outbox row: each rider is then its own carrier.
+pub(crate) fn rode(ctx: &Ctx<'_>, rows: &[i64], carrier: Option<i64>, task: i64) -> rusqlite::Result<()> {
     if !task_sent(ctx, task)? {
         return Ok(());
     }
     for row in rows {
         if ctx.db.execute(
             "INSERT INTO bot_outbox_rides(outbox,carrier,task)
-             SELECT id,?2,?3 FROM bot_outbox WHERE id=?1 AND state='deferred'",
+             SELECT id,coalesce(?2,id),?3 FROM bot_outbox WHERE id=?1 AND state='deferred'",
             params![row, carrier, task],
         )? == 1 {
             typed(ctx, *row)?;

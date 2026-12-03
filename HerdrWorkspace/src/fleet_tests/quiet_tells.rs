@@ -1,6 +1,6 @@
 //! A tell without `alert` does not wake its receiver: it waits as a `deferred` outbox row and rides with the
 //! receiver's next task, or is delivered on its own once it is six hours old.
-use super::job_delivery::{FakeCore, session, workspace};
+use super::job_delivery::{FakeCore, session, terminal, workspace};
 use crate::{
     Workspace,
     bots::{self, cli::TellOptions, desk, rules::Kind, testing},
@@ -47,6 +47,25 @@ impl Fixture {
 
     fn typed(&self) -> Vec<String> {
         self.core.writes().iter().map(|write| write["text"].as_str().unwrap().to_owned()).collect()
+    }
+
+    /// The person writes into the agent at `address` (its chat's message box).
+    async fn person(&self, address: &str, created: u64, text: &str) -> bool {
+        let body = serde_json::from_value(serde_json::json!({"text": text})).unwrap();
+        crate::send_message(self.w.clone(), address.into(), created, body, vec![]).await.is_ok()
+    }
+
+    /// The text the person's chat shows for their newest message.
+    fn visible(&self) -> String {
+        self.w.history.db().unwrap()
+            .query_row("SELECT text FROM journal WHERE kind='task' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn newest_task(&self) -> i64 {
+        self.w.history.db().unwrap()
+            .query_row("SELECT max(id) FROM journal WHERE kind='task'", [], |r| r.get(0))
+            .unwrap()
     }
 
     fn outbox(&self, message: i64) -> (String, Option<i64>) {
@@ -283,3 +302,79 @@ fn the_deferred_state_is_accepted_after_every_migration() {
     assert!(db.execute("INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms) VALUES('b','message','t','bogus',1,2)", []).is_err());
 }
 
+
+#[tokio::test]
+async fn a_persons_message_carries_waiting_tells() {
+    let f = Fixture::new();
+    let first = f.tell("The build server moved to build-2.");
+    bots::autonomy_changed(&f.w, INFRA, crate::bot_agent_settings::Autonomy::Full).unwrap();
+    assert!(f.person("t7", 42, "Please deploy the site.").await);
+    let typed = f.typed();
+    assert_eq!(typed.len(), 1);
+    let text = &typed[0];
+    let tells = text.find("Messages from other bots (no reply needed):\n\n").expect("tells group");
+    let notices = text.find("SwarmHub notices (no reply needed):\n\n").expect("notices group");
+    let task = text.find("\n\n---\n\nYour task:\n\nPlease deploy the site.").expect("separator, then the message");
+    assert!(tells < text.find("build-2").unwrap() && text.find("build-2").unwrap() < notices && notices < task, "{text}");
+    assert!(text.starts_with("Messages from other bots"), "{text}");
+    // Both rows rode with the person's task, once it was sent.
+    let sent = f.newest_task();
+    assert_eq!(f.outbox(first), ("typed".into(), Some(sent)));
+    let db = f.w.history.db().unwrap();
+    let rest: i64 = db.query_row("SELECT count(*) FROM bot_outbox WHERE bot=?1 AND state='deferred'", [INFRA], |r| r.get(0)).unwrap();
+    assert_eq!(rest, 0);
+    let rode: i64 = db.query_row("SELECT count(*) FROM bot_outbox_rides WHERE task=?1", [sent], |r| r.get(0)).unwrap();
+    assert_eq!(rode, 2);
+    drop(db);
+    // Nothing rides twice.
+    assert!(f.person("t7", 42, "And the docs.").await);
+    assert!(!f.typed()[1].contains("Messages from other bots") && !f.typed()[1].contains("SwarmHub notices"));
+}
+
+#[tokio::test]
+async fn a_failed_person_send_keeps_tells_deferred() {
+    let f = Fixture::new();
+    let tell = f.tell("The build server moved to build-2.");
+    f.core.reject_next_send("blocked");
+    assert!(!f.person("t7", 42, "Please deploy the site.").await);
+    assert_eq!(f.outbox(tell), ("deferred".into(), None));
+    // The next turn still carries it.
+    assert!(f.person("t7", 42, "Please deploy the site.").await);
+    assert!(f.typed().last().unwrap().contains("build-2"));
+    assert_eq!(f.outbox(tell), ("typed".into(), Some(f.newest_task())));
+}
+
+#[tokio::test]
+async fn the_person_sees_only_their_own_words() {
+    let f = Fixture::new();
+    f.tell("The build server moved to build-2.");
+    assert!(f.person("t7", 42, "Please deploy the site.").await);
+    assert!(f.typed()[0].contains("build-2"));
+    assert_eq!(f.visible(), "Please deploy the site.");
+}
+
+#[tokio::test]
+async fn a_plain_agent_message_is_unchanged() {
+    // The same words typed with nothing waiting anywhere.
+    let quiet = Fixture::new();
+    quiet.core.agents(vec![terminal("plain", "plain-launch", "t8", 43, "idle")]);
+    assert!(quiet.person("t8", 43, "Please deploy the site.").await);
+    let alone = quiet.typed()[0].clone();
+    assert!(alone.contains("Please deploy the site.") && !alone.contains("Your task:"), "{alone}");
+
+    // An agent of no bot, while a bot has a tell waiting: typed byte for byte as before, and the tell waits.
+    let f = Fixture::new();
+    let tell = f.tell("The build server moved to build-2.");
+    f.core.agents(vec![
+        session(&f.w.history, INFRA, "t7", 42, "idle"),
+        terminal("plain", "plain-launch", "t8", 43, "idle"),
+    ]);
+    assert!(f.person("t8", 43, "Please deploy the site.").await);
+    assert_eq!(f.typed(), [alone.clone()]);
+    assert_eq!(f.outbox(tell), ("deferred".into(), None));
+
+    // A bot with nothing waiting: its message is typed as it always was.
+    let g = Fixture::new();
+    assert!(g.person("t7", 42, "Please deploy the site.").await);
+    assert!(!g.typed()[0].contains("Your task:") && g.typed()[0].contains("Please deploy the site."));
+}

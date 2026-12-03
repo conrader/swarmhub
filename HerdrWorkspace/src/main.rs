@@ -1664,6 +1664,8 @@ async fn send_message(
     if let (Some(instruction), Some(token)) = (instruction, token) {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
+    // The journal keeps the person's own words; a bot's agent is typed its waiting quiet tells in front of them.
+    let (prompt, riding) = bots::desk::with_person_riders(&w.history, &agent, prompt);
     let queued = warm::starting(&w.history, &agent);
     let action = tokio::spawn(async move {
         let _turn = task_turn(&w, &agent.address, agent.created_ms).await;
@@ -1672,7 +1674,11 @@ async fn send_message(
         } else {
             warm::Wait::Held
         };
-        type_recorded_task(&w, &agent, record, prompt, wait).await
+        let sent = type_recorded_task(&w, &agent, record, prompt, wait).await;
+        if sent.is_ok() {
+            bots::desk::person_rode(&w.history, &riding, record);
+        }
+        sent
     });
     if queued {
         return Ok((
