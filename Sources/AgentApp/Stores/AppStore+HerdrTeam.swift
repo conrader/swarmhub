@@ -251,7 +251,7 @@ extension AppStore {
             // independently of its JSON body limit; it saves them trimmed.
             let own = HerdrClient.plain(backend.instructions ?? "", bytes: HerdrClient.instructionsBytes - 2)
             let notes = HerdrClient.plain((backend.notes.map(\.note) + backend.rosters.map(\.note)).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
-            let instructions = HerdrClient.plain(TeamSync.instructions(persona: own, notes: notes), bytes: 12 * 1024)
+            let instructions = HerdrClient.plain(TeamSync.instructions(persona: own, notes: notes), bytes: TeamSync.instructionsLimit)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return HerdrClient.TeamMember(id: id, name: String(bot.name.prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines),
                 agentName: backend.agentName, template: backend.template ?? "",

@@ -97,16 +97,21 @@ nonisolated enum TeamSync {
             sent.instructions = local.instructions
             base.instructions = server.instructions
         }
-        let ours = notes(of: local.instructions), held = notes(of: server.instructions)
-        if sent.instructions == nil, ours != held, ours != notesSent {
-            sent.instructions = instructions(persona: theirs, notes: ours)
+        // What this Mac's notes under the server's persona come to, cut to the server's limit as `teamMembers` cuts
+        // its own: the server holds them when it holds that text, so a cut never makes the Mac send again.
+        let ours = notes(of: local.instructions)
+        let rewritten = HerdrClient.plain(instructions(persona: theirs, notes: ours), bytes: instructionsLimit)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let held = ours == notes(of: server.instructions) || rewritten == server.instructions
+        if sent.instructions == nil, !held, ours != notesSent {
+            sent.instructions = rewritten
             base.instructions = server.instructions
         }
         field(\.projects, \.projects); field(\.main, \.main)
         field(\.takesMessages, \.takesMessages); field(\.takesInitiative, \.takesInitiative)
         field(\.notifications, \.notifications)
         let send = sent == Fields() ? nil : PartialMember(id: local.id, fields: sent, baseRevision: server.revision, base: base)
-        return (adopt == local ? nil : adopt, send, ours == held ? ours : notesSent)
+        return (adopt == local ? nil : adopt, send, held ? ours : notesSent)
     }
 
     /// The fields both the person and the server changed, each to something else: the person's edit is kept.
@@ -126,6 +131,9 @@ nonisolated enum TeamSync {
     }
 
     // MARK: The bot's own instructions and the notes each Mac adds after them
+
+    /// The most a server takes as a bot's instructions, in bytes.
+    static let instructionsLimit = 12 * 1024
 
     /// The line between the bot's own instructions and the notes the app adds (`instructions(persona:notes:)`).
     static let notesMarker = "[SwarmHub notes from the app: the bot's own instructions end above this line]"

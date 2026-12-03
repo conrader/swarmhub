@@ -315,6 +315,21 @@ struct TeamSyncTests {
         #expect(TeamSync.conflicts(local: edited, synced: written, server: written).isEmpty)
     }
 
+    @Test func notesUnderALongServerPersonaFitAndAreSentOnce() throws {
+        // The server's persona leaves too little room for all of this Mac's notes: what is sent is cut to the
+        // server's limit, and once the server holds it, nothing is sent again.
+        let persona = String(repeating: "Build things. ", count: 700)
+        let notes = String(repeating: "About you: plenty. ", count: 300)
+        let server = member(persona: persona, notes: "Old.", revision: 5)
+        let local = member(persona: persona, notes: notes)
+        let send = try #require(TeamSync.plan(local: local, synced: server, server: server, notesSent: "Old.").send)
+        let sent = try #require(send.fields.instructions)
+        #expect(sent.utf8.count <= 12 * 1024 && TeamSync.persona(of: sent) == TeamSync.persona(of: server.instructions))
+        var taken = server; taken.instructions = sent; taken.revision = 6
+        let after = TeamSync.plan(local: local, synced: taken, server: taken, notesSent: "Old.")
+        #expect(after.send == nil && after.notesSent == TeamSync.notes(of: local.instructions))
+    }
+
     @Test func aNotesChangeSendsTheServersPersonaWithTheNewNotes() throws {
         // About you changed on this Mac; the persona did not. The server's persona was edited meanwhile.
         let synced = member(persona: "Use model 6.1.", notes: "About you: old.", revision: 4)
