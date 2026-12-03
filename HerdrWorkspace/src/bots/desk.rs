@@ -632,11 +632,38 @@ struct Waiting {
     text: String,
 }
 
+/// A deferred row this old no longer waits for another task: it is delivered on its own.
+const DEFERRED_MS: i64 = 6 * 60 * 60 * 1_000;
+const DEFERRED_LEAD: &str = "Messages from other bots (no reply needed):\n\n";
+const DEFERRED_END: &str = "\n\n---\n\n";
+
+/// The rows waiting for `bot`'s next task (quiet tells and notices), oldest first.
+pub(crate) fn take_deferred(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
+    db.prepare_cached("SELECT id,text FROM bot_outbox WHERE bot=?1 AND state='deferred' ORDER BY created_ms,id")?
+        .query_map([bot], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+/// `request` with the deferred texts in front. A hand-off's `FIRST run:` line stays the first line.
+fn with_deferred(request: &str, texts: &[&str]) -> String {
+    let block = format!("{DEFERRED_LEAD}{}{DEFERRED_END}", texts.join("\n\n"));
+    match request.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: ")) {
+        Some((first, rest)) => format!("{first}\n{block}{rest}"),
+        None => block + request,
+    }
+}
+
 /// Starts typing the oldest waiting message of every bot that has none on its way.
 pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     let Ok(mut db) = w.history.db() else {
         return Vec::new();
     };
+    // An old deferred row goes alone, with a fresh delivery window of its own.
+    let _ = db.execute(
+        "UPDATE bot_outbox SET state='pending',give_up_ms=?1+(give_up_ms-created_ms)
+         WHERE state='deferred' AND created_ms<=?1-?2",
+        params![now(), DEFERRED_MS],
+    );
     if completions::has_unstaged(&db).unwrap_or(false) {
         drop(db);
         let _ = super::write(&w.history, completions::stage_waiting);
@@ -1188,19 +1215,41 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             _ => return Outcome::Later,
         }
     }
-    let text = if unread {
-        match first_outbox_task(&w.history, &key, prefix, &request, item.id,
-                                || compact_notes(&bot, auto, needs_instructions, "team")) {
-            Ok(Some((task, full))) => { sent_full_notes &= full; task }
-            Ok(None) => return Outcome::Failed("it does not fit into one task.".into()),
-            Err(_) => return Outcome::Later,
-        }
+    let compose = |request: &str| if unread {
+        first_outbox_task(&w.history, &key, prefix.clone(), request, item.id,
+                          || compact_notes(&bot, auto, needs_instructions, "team"))
     } else {
-        outbox_with_notes(prefix, &request)
+        Ok(Some((outbox_with_notes(prefix.clone(), request), true)))
+    };
+    let (mut text, mut full) = match compose(&request) {
+        Ok(Some(task)) => task,
+        Ok(None) => return Outcome::Failed("it does not fit into one task.".into()),
+        Err(_) => return Outcome::Later,
     };
     if crate::core::validate_task(&text).is_err() {
         return Outcome::Failed("it does not fit into one task.".into());
     }
+    // Quiet tells and notices ride in front, oldest first, as many as fit into the task.
+    let deferred = w.history.db().ok().and_then(|db| take_deferred(&db, &bot.id).ok()).unwrap_or_default();
+    let room = crate::core::MAX_TASK_BYTES.saturating_sub(text.len() + DEFERRED_LEAD.len() + DEFERRED_END.len());
+    let mut used = 0;
+    let mut riding: Vec<&(i64, String)> = deferred.iter()
+        .take_while(|(_, deferred)| { used += deferred.len() + 2; used <= room + 2 })
+        .collect();
+    while !riding.is_empty() {
+        let texts: Vec<&str> = riding.iter().map(|(_, deferred)| deferred.as_str()).collect();
+        match compose(&with_deferred(&request, &texts)) {
+            // A task too long to type inline is read with `delivery-read`, which shows only this row.
+            Ok(Some((task, whole))) if task.contains(DEFERRED_LEAD) && crate::core::validate_task(&task).is_ok() => {
+                (text, full) = (task, whole);
+                break;
+            }
+            Ok(_) => { riding.pop(); }
+            Err(_) => return Outcome::Later,
+        }
+    }
+    let riding: Vec<i64> = riding.into_iter().map(|(id, _)| *id).collect();
+    sent_full_notes &= full;
     let Ok((record, _)) = w
         .history
         .start_task(&hello.core.id, &agent, &text, None, false, &[])
@@ -1231,6 +1280,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         warm::Wait::Background { queued: true }
     };
     let sent = crate::deliver_task_waiting(w.clone(), agent, record, text, wait).await;
+    if sent.is_ok() && !riding.is_empty() {
+        let _ = super::write(&w.history, |ctx| rules::rode(ctx, &riding, item.id, record));
+    }
     if item.recoverable {
         let settled = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));
         if sent.as_ref().is_ok_and(|receipt| receipt.started != Some(false)) && sent_full_notes { let _ = super::noted(&w.history,&bot.id,&key); }

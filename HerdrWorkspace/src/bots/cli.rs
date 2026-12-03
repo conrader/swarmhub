@@ -11,7 +11,8 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot list                     who you can write to, and what is open
   swarmhub-herdr bot ask NAME TEXT            you need an answer; it comes later as a message to you
   swarmhub-herdr bot tell [--fyi | --alert] [--event-id KEY] NAME TEXT
-      FYI skips waking pilot recipients. An event ID deduplicates FYI retries for any recipient.
+      A tell waits for the recipient's next turn (--fyi is the default); --alert wakes it now.
+      An event ID deduplicates FYI retries for any recipient.
   swarmhub-herdr bot handoff NAME TEXT        it takes the work over and reports back when done
   swarmhub-herdr bot reply ID TEXT            answer an ask, or report the result of a hand-off you accepted
   swarmhub-herdr bot final-status ID TEXT     record one final status for the work of a capped exchange

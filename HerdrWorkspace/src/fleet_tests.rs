@@ -798,6 +798,10 @@ mod job_delivery {
         pub(super) fn writes(&self) -> Vec<Value> {
             self.state.lock().unwrap().writes.clone()
         }
+
+        pub(super) fn reject_next_send(&self, kind: &'static str) {
+            self.state.lock().unwrap().reject_next_send = Some(kind);
+        }
     }
 
     impl CoreState {
@@ -2247,3 +2251,4 @@ mod outbound_delivery;
 mod team_registration;
 mod bot_final_status;
 mod fleet_stalls;
+mod quiet_tells;

@@ -1,0 +1,186 @@
+//! A tell without `alert` does not wake its receiver: it waits as a `deferred` outbox row and rides with the
+//! receiver's next task, or is delivered on its own once it is six hours old.
+use super::job_delivery::{FakeCore, session, workspace};
+use crate::{
+    Workspace,
+    bots::{self, cli::TellOptions, desk, rules::Kind, testing},
+};
+use rusqlite::params;
+
+const INFRA: &str = "infra-id";
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    w: Workspace,
+    core: FakeCore,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let (tmp, history) = testing::journal(&["Infra", "Sender"]);
+        let w = workspace(tmp.path(), history);
+        let core = FakeCore::start(&w.core.0);
+        core.agents(vec![session(&w.history, INFRA, "t7", 42, "idle")]);
+        Self { _tmp: tmp, w, core }
+    }
+
+    fn send(&self, kind: Kind, text: &str, options: &TellOptions) -> i64 {
+        let sender = testing::bot(&self.w.history, "Sender");
+        bots::write(&self.w.history, |ctx| {
+            bots::rules::send_with_options(ctx, &sender, None, kind, "Infra", text, "test", options)
+        })
+        .unwrap()
+        .unwrap()
+        .id
+    }
+
+    fn tell(&self, text: &str) -> i64 {
+        self.send(Kind::Tell, text, &TellOptions::default())
+    }
+
+    async fn drain(&self) {
+        for task in desk::drain(&self.w) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap().unwrap();
+        }
+    }
+
+    fn typed(&self) -> Vec<String> {
+        self.core.writes().iter().map(|write| write["text"].as_str().unwrap().to_owned()).collect()
+    }
+
+    fn outbox(&self, message: i64) -> (String, Option<i64>) {
+        self.w.history.db().unwrap().query_row(
+            "SELECT o.state,coalesce(o.task,r.task) FROM bot_outbox o LEFT JOIN bot_outbox_rides r ON r.outbox=o.id
+             WHERE o.message=?1",
+            [message],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_tell_waits_for_the_next_turn() {
+    let f = Fixture::new();
+    let tell = f.tell("The build server moved to build-2.");
+    assert_eq!(f.outbox(tell), ("deferred".into(), None));
+    f.drain().await;
+    assert!(f.typed().is_empty(), "a quiet tell types nothing: {:?}", f.typed());
+    assert_eq!(f.outbox(tell).0, "deferred");
+    // `--fyi` is the same as the default now.
+    let fyi = f.send(Kind::Tell, "Also: the cache was cleared.", &TellOptions { informational: true, ..Default::default() });
+    assert_eq!(f.outbox(fyi).0, "deferred");
+}
+
+#[tokio::test]
+async fn an_alert_tell_wakes_now() {
+    let f = Fixture::new();
+    let tell = f.send(Kind::Tell, "Production is down.", &TellOptions { alert: true, ..Default::default() });
+    assert_eq!(f.outbox(tell).0, "pending");
+    f.drain().await;
+    assert_eq!(f.typed().len(), 1);
+    assert!(f.typed()[0].contains("Production is down."));
+    assert!(!f.typed()[0].contains("Messages from other bots (no reply needed):"));
+}
+
+#[tokio::test]
+async fn deferred_tells_ride_with_the_next_task() {
+    let f = Fixture::new();
+    let first = f.tell("The build server moved to build-2.");
+    let second = f.tell("Use gpt-6.2-sol from now on.");
+    let ask = f.send(Kind::Ask, "Does the deploy pass?", &TellOptions::default());
+    f.drain().await;
+    let typed = f.typed();
+    assert_eq!(typed.len(), 1, "one task carries the ask and both tells");
+    let text = &typed[0];
+    let lead = text.find("Messages from other bots (no reply needed):\n\n").expect("deferred block");
+    let (one, two) = (text.find("build-2").unwrap(), text.find("gpt-6.2-sol").unwrap());
+    let end = text.find("\n\n---\n\n").unwrap();
+    let asked = text.find("Does the deploy pass?").unwrap();
+    assert!(lead < one && one < two && two < end && end < asked, "{text}");
+    let task = f.outbox(ask).1.expect("the ask was typed");
+    assert_eq!(f.outbox(ask).0, "typed");
+    for tell in [first, second] {
+        assert_eq!(f.outbox(tell), ("typed".into(), Some(task)));
+    }
+    let db = f.w.history.db().unwrap();
+    let delivered: i64 = db.query_row(
+        "SELECT count(*) FROM bot_messages WHERE id IN (?1,?2) AND delivered_ms IS NOT NULL",
+        params![first, second],
+        |r| r.get(0),
+    ).unwrap();
+    assert_eq!(delivered, 2);
+    drop(db);
+    // Nothing is left to type again.
+    f.drain().await;
+    assert_eq!(f.typed().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_typing_keeps_deferred_tells() {
+    let f = Fixture::new();
+    let tell = f.tell("The build server moved to build-2.");
+    let ask = f.send(Kind::Ask, "Does the deploy pass?", &TellOptions::default());
+    f.core.reject_next_send("blocked");
+    f.drain().await;
+    assert!(f.typed().is_empty());
+    assert_ne!(f.outbox(ask).0, "typed");
+    assert_eq!(f.outbox(tell), ("deferred".into(), None));
+}
+
+#[tokio::test]
+async fn deferred_tells_older_than_six_hours_are_delivered_alone() {
+    let f = Fixture::new();
+    let old = f.tell("The build server moved to build-2.");
+    let fresh = f.tell("Use gpt-6.2-sol from now on.");
+    let six_hours = 6 * 60 * 60 * 1000;
+    f.w.history.db().unwrap().execute(
+        "UPDATE bot_outbox SET created_ms=created_ms-?2-1,give_up_ms=give_up_ms-?2-1 WHERE message=?1",
+        params![old, six_hours],
+    ).unwrap();
+    f.drain().await;
+    let typed = f.typed();
+    assert_eq!(typed.len(), 1);
+    assert!(typed[0].contains("build-2"));
+    assert_eq!(f.outbox(old).0, "typed");
+    // Its turn is a task like any other: the younger tell rides in front of it.
+    let lead = typed[0].find("Messages from other bots (no reply needed):").unwrap();
+    assert!(lead < typed[0].find("gpt-6.2-sol").unwrap());
+    assert!(typed[0].find("gpt-6.2-sol").unwrap() < typed[0].find("build-2").unwrap());
+    assert_eq!(f.outbox(fresh), ("typed".into(), f.outbox(old).1));
+}
+
+#[tokio::test]
+async fn deferred_tells_that_do_not_fit_wait_for_a_later_task() {
+    let f = Fixture::new();
+    let tells: Vec<i64> = (0..5)
+        .map(|n| f.tell(&format!("Tell {n}: {}", "x".repeat(3_900))))
+        .collect();
+    f.send(Kind::Ask, "Does the deploy pass?", &TellOptions::default());
+    f.drain().await;
+    let typed = f.typed();
+    assert_eq!(typed.len(), 1);
+    assert!(typed[0].len() <= crate::core::MAX_TASK_BYTES);
+    assert!(typed[0].contains("Does the deploy pass?"));
+    let states: Vec<String> = tells.iter().map(|id| f.outbox(*id).0).collect();
+    let rode = states.iter().take_while(|state| *state == "typed").count();
+    assert!(rode >= 1 && rode < tells.len(), "{states:?}");
+    assert!(states[rode..].iter().all(|state| state == "deferred"), "oldest first: {states:?}");
+    for (n, state) in states.iter().enumerate() {
+        assert_eq!(typed[0].contains(&format!("Tell {n}:")), state == "typed");
+    }
+}
+
+#[tokio::test]
+async fn autonomy_change_does_not_wake() {
+    let f = Fixture::new();
+    bots::autonomy_changed(&f.w, INFRA, crate::bot_agent_settings::Autonomy::Full).unwrap();
+    let (state, text): (String, String) = f.w.history.db().unwrap().query_row(
+        "SELECT state,text FROM bot_outbox WHERE bot=?1 AND cause='notice'",
+        [INFRA],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap();
+    assert_eq!(state, "deferred");
+    assert!(!text.contains("Answer with one short sentence"), "{text}");
+    f.drain().await;
+    assert!(f.typed().is_empty());
+}

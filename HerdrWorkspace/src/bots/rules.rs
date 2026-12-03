@@ -199,12 +199,15 @@ pub(crate) struct Post<'a> {
     pub goal: Option<i64>,
     /// The mission this is a cycle of (`missions`).
     pub mission: Option<i64>,
+    /// It does not wake the bot: it rides with the bot's next task, or goes alone once it is six hours old.
+    pub deferred: bool,
 }
 
 pub(crate) fn post(ctx: &Ctx<'_>, post: Post<'_>) -> rusqlite::Result<i64> {
     ctx.db.query_row(
-        "INSERT INTO bot_outbox (bot,text,cause,message,work,checkin,promise,quiet,created_ms,give_up_ms,delivery_receipt,goal,mission)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CASE WHEN ?3 IN ('message','outcome','checkin') THEN 'unsent' END,?11,?12) RETURNING id",
+        "INSERT INTO bot_outbox (bot,text,cause,message,work,checkin,promise,quiet,created_ms,give_up_ms,delivery_receipt,goal,mission,state)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CASE WHEN ?3 IN ('message','outcome','checkin') THEN 'unsent' END,?11,?12,
+                 CASE WHEN ?13 THEN 'deferred' ELSE 'pending' END) RETURNING id",
         params![
             post.bot,
             post.text,
@@ -217,7 +220,8 @@ pub(crate) fn post(ctx: &Ctx<'_>, post: Post<'_>) -> rusqlite::Result<i64> {
             ctx.now,
             ctx.now + seconds(ctx.set.deliver_seconds),
             post.goal,
-            post.mission
+            post.mission,
+            post.deferred
         ],
         |row| row.get(0),
     )
@@ -603,29 +607,25 @@ pub(crate) fn send_with_options(
             params![sender.id, receiver.id, key, id, digest, ctx.now],
         )?;
     }
-    let silent = options.informational && ctx.db.query_row(
-        "SELECT value FROM bot_state WHERE key='silent_tell_recipients'", [], |r| r.get::<_, String>(0)
-    ).optional()?.and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
-        .is_some_and(|ids| ids.contains(&receiver.id));
-    if !silent {
-        let from_person = work.origin == "person";
-        let typed = match kind {
-            Kind::Ask => notes::ask(ctx.cmd, &sender.name, id, &text, ctx.set),
-            Kind::Tell => notes::tell(&sender.name, id, &text),
-            Kind::Handoff => notes::handoff(ctx.cmd, &sender.name, id, &text, ctx.set, from_person),
-        };
-        post(
-            ctx,
-            Post {
-                bot: &receiver.id,
-                text: &typed,
-                cause: "message",
-                message: Some(id),
-                work: Some(work.id),
-                ..Post::default()
-            },
-        )?;
-    }
+    let from_person = work.origin == "person";
+    let typed = match kind {
+        Kind::Ask => notes::ask(ctx.cmd, &sender.name, id, &text, ctx.set),
+        Kind::Tell => notes::tell(&sender.name, id, &text),
+        Kind::Handoff => notes::handoff(ctx.cmd, &sender.name, id, &text, ctx.set, from_person),
+    };
+    // A tell wakes its receiver only with `alert`; otherwise it rides with the receiver's next task.
+    post(
+        ctx,
+        Post {
+            bot: &receiver.id,
+            text: &typed,
+            cause: "message",
+            message: Some(id),
+            work: Some(work.id),
+            deferred: kind == Kind::Tell && !options.alert,
+            ..Post::default()
+        },
+    )?;
     let text = match kind {
         Kind::Ask => format!(
             "Sent ask #{id} to \"{name}\". Its answer comes to you later as a message, also when you are not working: do not wait or poll for it. Finish your reply now and say that you asked."
@@ -1058,6 +1058,27 @@ pub(crate) fn typed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Deferred rows that went into the agent in front of `carrier`'s task are typed with that task, once the
+/// journal confirms the task was sent. Anything less leaves them deferred, to ride again: a repeat is better
+/// than a tell that is lost.
+pub(crate) fn rode(ctx: &Ctx<'_>, rows: &[i64], carrier: i64, task: i64) -> rusqlite::Result<()> {
+    let sent: bool = ctx.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM journal WHERE id=?1 AND state='sent')", [task], |row| row.get(0))?;
+    if !sent {
+        return Ok(());
+    }
+    for row in rows {
+        if ctx.db.execute(
+            "INSERT INTO bot_outbox_rides(outbox,carrier,task)
+             SELECT id,?2,?3 FROM bot_outbox WHERE id=?1 AND state='deferred'",
+            params![row, carrier, task],
+        )? == 1 {
+            typed(ctx, *row)?;
+        }
+    }
+    Ok(())
+}
+
 /// The text of an outbox row could not be typed. An ask or a hand-off ends as not answered, and its sender is
 /// told why; anything else leaves a line for the person, so nothing is lost without a word.
 pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result<()> {
@@ -1200,7 +1221,7 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &Bot, why: Why) -> rusqlite::Result<usize
              WHERE w.state='open' AND (m.sender=?1 OR m.receiver=?1)
                AND (m.state IN ('open','accepted')
                     OR EXISTS (SELECT 1 FROM bot_outbox o
-                               WHERE o.work=m.work AND o.bot=?1 AND o.cause='message' AND o.state='pending'))
+                               WHERE o.work=m.work AND o.bot=?1 AND o.cause='message' AND o.state IN ('pending','deferred')))
              ORDER BY m.work",
         )?
         .query_map([&bot.id], |row| row.get(0))?
@@ -1215,7 +1236,7 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &Bot, why: Why) -> rusqlite::Result<usize
         )?;
         ctx.db.execute(
             // A message that was not typed yet is not typed. An answer that was already given still arrives.
-            "UPDATE bot_outbox SET state='dropped',detail=?2 WHERE work=?1 AND cause IN ('message','notice') AND state='pending'",
+            "UPDATE bot_outbox SET state='dropped',detail=?2 WHERE work=?1 AND cause IN ('message','notice') AND state IN ('pending','deferred')",
             params![work, ended_why],
         )?;
         let open: Vec<Message> = ctx
@@ -1442,6 +1463,7 @@ pub(crate) fn on_reply(
                             bot: &bot.id,
                             text: &notes::not_sent(&to, &why),
                             cause: "notice",
+                            deferred: true,
                             ..Post::default()
                         },
                     )?;
@@ -1512,6 +1534,7 @@ pub(crate) fn on_reply(
                 cause: "notice",
                 message: Some(id),
                 work: Some(about.work),
+                deferred: true,
                 ..Post::default()
             },
         )?;
@@ -1868,11 +1891,12 @@ mod tests {
     }
 
     /// Everything waiting to be typed, as (bot id, cause, text), and marks it typed at `now`.
+    /// Types everything waiting, including what would ride with a bot's next task.
     fn deliver(history: &History, now: i64, set: &Settings) -> Vec<(String, String, String)> {
         let pending: Vec<(i64, String, String, String)> = history
             .db()
             .unwrap()
-            .prepare("SELECT id,bot,cause,text FROM bot_outbox WHERE state='pending' ORDER BY id")
+            .prepare("SELECT id,bot,cause,text FROM bot_outbox WHERE state IN ('pending','deferred') ORDER BY id")
             .unwrap()
             .query_map([], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -1944,13 +1968,12 @@ mod tests {
     }
 
     #[test]
-    fn pilot_routing_and_idempotency() {
+    fn fyi_event_ids_deduplicate_quiet_tells() {
         use crate::bots::cli::TellOptions;
         let (_dir, history) = testing::journal(&["A", "B", "C"]);
         let sender = testing::bot(&history, "A");
         let set = Settings::default();
         let db = crate::history::connection(history.file()).unwrap();
-        db.execute("INSERT INTO bot_state VALUES('silent_tell_recipients','[\"b-id\"]')", []).unwrap();
         let send = |to: &str, body: &str, opts: &TellOptions| {
             testing::at(&history, T0, &set, |ctx|
                 send_with_options(ctx, &sender, None, Kind::Tell, to, body, "command", opts))
@@ -1962,7 +1985,7 @@ mod tests {
         assert!(send("B", "different", &fyi).unwrap_err().contains("conflict"));
         assert_eq!(count(&history, "SELECT count(*) FROM bot_messages WHERE state='sent'"), 1);
         assert_eq!(count(&history, "SELECT count(*) FROM bot_fyi_events"), 1);
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 0);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 1);
         let rows = entries(&db, &Lines {limit: 5, ..Default::default()}).unwrap();
         assert_eq!(rows.len(), 2);
         for row in rows {
@@ -1977,31 +2000,29 @@ mod tests {
         db.execute("UPDATE bots SET sleeping=0 WHERE id='b-id'", []).unwrap();
         let no_key = TellOptions { informational: true, ..Default::default() };
         assert_ne!(send("B", "status", &no_key).unwrap(), send("B", "status", &no_key).unwrap());
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 0);
-        let waking = send("C", "status", &fyi).unwrap();
-        assert_eq!(send("C", "status", &fyi), Ok(waking));
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 3);
+        // The same event ID is a different event for another recipient.
+        let other = send("C", "status", &fyi).unwrap();
+        assert_ne!(other, id);
+        assert_eq!(send("C", "status", &fyi), Ok(other));
         let alert = TellOptions { alert: true, ..Default::default() };
         send("B", "decision", &alert).unwrap();
-        send("B", "legacy", &Default::default()).unwrap();
+        send("B", "plain", &Default::default()).unwrap();
         assert_eq!(count(&history, "SELECT count(*) FROM bot_history WHERE notify=1 AND bot='b-id'"), 1);
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 3);
+        // Only the alert, the ask and the hand-off wake B.
         for kind in [Kind::Ask, Kind::Handoff] {
             sent(&history, T0+1, &set, "A", kind, "B", "action").unwrap();
         }
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 5);
-        db.execute("DELETE FROM bot_state WHERE key='silent_tell_recipients'", []).unwrap();
-        assert_eq!(send("B", "status", &fyi), Ok(id));
-        send("B", "after rollback", &no_key).unwrap();
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 6);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='b-id' AND state='pending'"), 3);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 5);
     }
 
     #[test]
-    fn pilot_respects_delivery_controls() {
+    fn quiet_tells_respect_delivery_controls() {
         let (_dir, history) = testing::journal(&["A", "B"]);
         let sender = testing::bot(&history, "A");
         let set = Settings { messages_per_window: 1, ..Settings::default() };
         let db = crate::history::connection(history.file()).unwrap();
-        db.execute("INSERT INTO bot_state VALUES('silent_tell_recipients','[\"b-id\"]')", []).unwrap();
         let fyi = super::super::cli::TellOptions { informational: true, ..Default::default() };
         let send = || testing::at(&history, T0, &set, |ctx|
             send_with_options(ctx, &sender, None, Kind::Tell, "B", "news", "command", &fyi)).map_err(SendRefusal::text);
@@ -2013,7 +2034,7 @@ mod tests {
         assert!(send().is_ok());
         assert!(send().unwrap_err().contains("limit"));
         assert_eq!(count(&history, "SELECT count(*) FROM bot_messages"), 1);
-        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox"), 0);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE state='deferred'"), 1);
     }
 
     #[test]
@@ -3703,11 +3724,12 @@ mod tests {
             "FYI",
         )
         .unwrap();
+        // Once six hours old, a tell goes on its own.
         let outbox: i64 = history
             .db()
             .unwrap()
             .query_row(
-                "SELECT id FROM bot_outbox WHERE message=?1",
+                "UPDATE bot_outbox SET state='pending' WHERE message=?1 RETURNING id",
                 [tell],
                 |row| row.get(0),
             )
@@ -3737,7 +3759,8 @@ mod tests {
         );
     }
 
-    /// Types what waits for `bot` as a task of its session, and gives the journal row.
+    /// Types what waits for `bot` as a task of its session, and gives the journal row. A deferred row is typed
+    /// as if it went alone, after anything pending.
     fn type_into(
         history: &History,
         name: &str,
@@ -3753,7 +3776,7 @@ mod tests {
             "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
         })).unwrap();
         let (outbox, text): (i64, String) = history.db().unwrap().query_row(
-            "SELECT id,text FROM bot_outbox WHERE bot=?1 AND state='pending' ORDER BY id LIMIT 1", [&bot.id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            "SELECT id,text FROM bot_outbox WHERE bot=?1 AND state IN ('pending','deferred') ORDER BY state='deferred',id LIMIT 1", [&bot.id], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
         let (task, _) = history
             .start_task("core", &terminal, &text, None, false, &[])
             .unwrap();
@@ -3904,7 +3927,7 @@ mod tests {
             .db()
             .unwrap()
             .query_row(
-                "SELECT cause,text FROM bot_outbox WHERE bot='infra-id' AND state='pending'",
+                "SELECT cause,text FROM bot_outbox WHERE bot='infra-id' AND state='deferred'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -4277,7 +4300,7 @@ mod tests {
             .db()
             .unwrap()
             .query_row(
-                "SELECT id,cause,text FROM bot_outbox WHERE bot='jarvis-id' AND state='pending'",
+                "SELECT id,cause,text FROM bot_outbox WHERE bot='jarvis-id' AND state='deferred'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -4291,7 +4314,7 @@ mod tests {
         assert_eq!(
             count(
                 &history,
-                "SELECT count(*) FROM bot_outbox WHERE bot='jarvis-id' AND state='pending'"
+                "SELECT count(*) FROM bot_outbox WHERE bot='jarvis-id' AND state IN ('pending','deferred')"
             ),
             0
         );

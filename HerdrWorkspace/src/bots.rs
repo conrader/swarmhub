@@ -643,7 +643,8 @@ pub(crate) fn launch_note_for(
     )))
 }
 
-/// The person changed how much a bot asks. Its running agent read the earlier notes, so it is told now.
+/// The person changed how much a bot asks. Its running agent read the earlier notes, so it is told with its
+/// next task: the change does not start a turn of its own.
 pub(crate) fn autonomy_changed(
     w: &crate::Workspace,
     bot: &str,
@@ -653,13 +654,11 @@ pub(crate) fn autonomy_changed(
         if one(ctx.db, bot)?.is_some() {
             rules::post(
                 ctx,
-                rules::Post { bot, text: &notes::autonomy_changed(level), cause: "notice", ..rules::Post::default() },
+                rules::Post { bot, text: &notes::autonomy_changed(level), cause: "notice", deferred: true, ..rules::Post::default() },
             )?;
         }
         Ok(())
-    })?;
-    desk::kick();
-    Ok(())
+    })
 }
 
 /// Whether any bot is registered. Without one the workspace does nothing here.

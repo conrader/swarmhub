@@ -79,7 +79,7 @@ pub(crate) fn approvals(level: Autonomy) -> String {
 /// What a bot whose level the person just changed is told at once: a session keeps the notes it started with.
 pub(crate) fn autonomy_changed(level: Autonomy) -> String {
     format!(
-        "{SERVER_LEAD} The person changed how much you ask before you act. These replace the earlier notes about asking, from now on:\n{}{}(The person did not write this now. Answer with one short sentence that says what changes.)",
+        "{SERVER_LEAD} The person changed how much you ask before you act. These replace the earlier notes about asking, from now on:\n{}{}(The person did not write this now.)",
         asking(level),
         approvals(level)
     )
@@ -123,7 +123,7 @@ pub(crate) fn standing(
              {cmd} bot tell NAME \"TEXT\"     FYI; no answer comes\n  \
              {cmd} bot handoff NAME \"TEXT\"  delegate work; it reports back when done\n  \
              {cmd} helper start --difficulty easy|medium|hard \"TASK\"  run parallel/background work as a visible helper (not detached shell scripts) so live steps & steering show in the sidebar (pair with `helper after NAME \"NEXT\"`)\n  \
-             The other bot knows nothing of this conversation: include all context. The person reads both chats. A bot message says how to answer it.\n"
+             The other bot knows nothing of this conversation: include all context. The person reads both chats. A bot message says how to answer it. Never answer a tell (FYI) — not even to say \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
@@ -192,7 +192,7 @@ pub(crate) fn tell(from: &str, id: i64, text: &str) -> String {
     let from = line(from);
     format!(
         "{MESSAGE_LEAD} {from}, {PASSED_ON} tell #{id}\n{text}\n\
-         (For your information: {from} expects no answer, so do not write back to it. {})",
+         (For your information: {from} expects no answer, so do not write back to it. {}) No reply needed.",
         unseen()
     )
 }
@@ -504,6 +504,18 @@ mod tests {
         };
         let note = standing(&all[1], &[all[0].clone(), all[1].clone(), closed], "x", false, Autonomy::Careful, &[], "");
         assert!(note.contains("\"Jarvis\"") && !note.contains("\"Shop\""));
+    }
+
+    #[test]
+    fn tell_text_says_no_reply_needed() {
+        let told = tell("Infra", 7, "The build server moved.");
+        assert!(told.contains("The build server moved."));
+        assert!(told.ends_with("No reply needed."), "{told}");
+        let (_scratch, history) = testing::journal(&["Manager", "Writer"]);
+        let all = super::super::all(&history.db().unwrap()).unwrap();
+        let note = standing(&all[1], &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        assert!(note.contains("Never answer a tell (FYI) — not even to say \"noted\"."), "{note}");
+        assert!(!autonomy_changed(Autonomy::Full).contains("Answer with one short sentence"));
     }
 
     #[test]
