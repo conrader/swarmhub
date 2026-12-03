@@ -1534,7 +1534,7 @@ pub(crate) fn on_reply(
                 cause: "notice",
                 message: Some(id),
                 work: Some(about.work),
-                deferred: true,
+                // It concerns an ask, and asks wake: deferred, it would arrive after the ask lapsed.
                 ..Post::default()
             },
         )?;
@@ -3927,7 +3927,7 @@ mod tests {
             .db()
             .unwrap()
             .query_row(
-                "SELECT cause,text FROM bot_outbox WHERE bot='infra-id' AND state='deferred'",
+                "SELECT cause,text FROM bot_outbox WHERE bot='infra-id' AND state='pending'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )

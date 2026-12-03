@@ -635,7 +635,9 @@ struct Waiting {
 /// A deferred row this old no longer waits for another task: it is delivered on its own.
 const DEFERRED_MS: i64 = 6 * 60 * 60 * 1_000;
 const DEFERRED_LEAD: &str = "Messages from other bots (no reply needed):\n\n";
+const NOTICES_LEAD: &str = "SwarmHub notices (no reply needed):\n\n";
 const DEFERRED_END: &str = "\n\n---\n\n";
+const TASK_LEAD: &str = "Your task:\n\n";
 
 /// The rows waiting for `bot`'s next task (quiet tells and notices), oldest first.
 pub(crate) fn take_deferred(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
@@ -644,9 +646,37 @@ pub(crate) fn take_deferred(db: &rusqlite::Connection, bot: &str) -> rusqlite::R
         .collect()
 }
 
-/// `request` with the deferred texts in front. A hand-off's `FIRST run:` line stays the first line.
+/// A rider's text cannot pose as the layout around it: a separator line or a line that reads like a lead
+/// (`FIRST run:`, a group header, the task header) is defused.
+fn defused(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let bare = line.trim();
+            if bare == "---" {
+                "- - -".to_owned()
+            } else if ["FIRST run:", DEFERRED_LEAD.trim_end(), NOTICES_LEAD.trim_end(), TASK_LEAD.trim_end()]
+                .iter()
+                .any(|lead| bare.starts_with(lead))
+            {
+                format!("> {line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `request` with the deferred texts in front: tells from bots, then SwarmHub's own notices (empty groups are
+/// left out), then the task under its own header. A hand-off's `FIRST run:` line stays the first line.
 fn with_deferred(request: &str, texts: &[&str]) -> String {
-    let block = format!("{DEFERRED_LEAD}{}{DEFERRED_END}", texts.join("\n\n"));
+    let (notices, tells): (Vec<&str>, Vec<&str>) =
+        texts.iter().partition(|text| text.starts_with(notes::SERVER_LEAD));
+    let group = |lead: &str, texts: Vec<&str>| {
+        (!texts.is_empty()).then(|| format!("{lead}{}", texts.iter().map(|t| defused(t)).collect::<Vec<_>>().join("\n\n")))
+    };
+    let groups: Vec<String> = [group(DEFERRED_LEAD, tells), group(NOTICES_LEAD, notices)].into_iter().flatten().collect();
+    let block = format!("{}{DEFERRED_END}{TASK_LEAD}", groups.join("\n\n"));
     match request.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: ")) {
         Some((first, rest)) => format!("{first}\n{block}{rest}"),
         None => block + request,
@@ -1231,16 +1261,23 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     }
     // Quiet tells and notices ride in front, oldest first, as many as fit into the task.
     let deferred = w.history.db().ok().and_then(|db| take_deferred(&db, &bot.id).ok()).unwrap_or_default();
-    let room = crate::core::MAX_TASK_BYTES.saturating_sub(text.len() + DEFERRED_LEAD.len() + DEFERRED_END.len());
-    let mut used = 0;
-    let mut riding: Vec<&(i64, String)> = deferred.iter()
-        .take_while(|(_, deferred)| { used += deferred.len() + 2; used <= room + 2 })
-        .collect();
+    let room = crate::core::MAX_TASK_BYTES.saturating_sub(text.len());
+    let mut riding: Vec<&(i64, String)> = Vec::new();
+    for row in &deferred {
+        let mut texts: Vec<&str> = riding.iter().map(|(_, deferred)| deferred.as_str()).collect();
+        texts.push(&row.1);
+        if with_deferred(&request, &texts).len().saturating_sub(request.len()) > room {
+            break;
+        }
+        riding.push(row);
+    }
     while !riding.is_empty() {
         let texts: Vec<&str> = riding.iter().map(|(_, deferred)| deferred.as_str()).collect();
         match compose(&with_deferred(&request, &texts)) {
-            // A task too long to type inline is read with `delivery-read`, which shows only this row.
-            Ok(Some((task, whole))) if task.contains(DEFERRED_LEAD) && crate::core::validate_task(&task).is_ok() => {
+            // A task too long to type inline is read with `delivery-read`, which shows only this row. Riders never
+            // cost the agent its full standing notes.
+            Ok(Some((task, whole))) if task.contains(TASK_LEAD) && (whole || !full)
+                && crate::core::validate_task(&task).is_ok() => {
                 (text, full) = (task, whole);
                 break;
             }
