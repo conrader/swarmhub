@@ -84,6 +84,8 @@ private struct NativeRun: NSViewRepresentable {
         view.drawsBackground = false
         view.isEditable = false
         view.isSelectable = true
+        view.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                   .cursor: NSCursor.pointingHand]
         view.textContainerInset = .zero
         view.textContainer?.lineFragmentPadding = 0
         view.textContainer?.widthTracksTextView = true
@@ -133,7 +135,7 @@ private struct NativeRun: NSViewRepresentable {
 
 final class TranscriptTextView: NSTextView {
     weak var selection: TranscriptSelection?
-    var openLink: OpenURLAction?
+    var openLink = ExternalLink.action()
     var row: TranscriptRowID?
     var offset = 0
     var style: TranscriptFont?
@@ -161,7 +163,12 @@ final class TranscriptTextView: NSTextView {
             super.mouseDown(with: event)
             return
         }
-        selection.begin(self, event: event)
+        if !selection.begin(self, event: event) { super.mouseDown(with: event) }
+    }
+
+    override func clicked(onLink link: Any, at charIndex: Int) {
+        if let url = link as? URL { openLink(url) }
+        else if let string = link as? String, let url = URL(string: string) { openLink(url) }
     }
 
     override func copy(_ sender: Any?) {

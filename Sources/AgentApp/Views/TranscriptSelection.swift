@@ -132,19 +132,20 @@ import SwiftUI
         return .init(row: id, offset: view.offset + index)
     }
 
-    func begin(_ view: TranscriptTextView, event: NSEvent) {
+    @discardableResult func begin(_ view: TranscriptTextView, event: NSEvent) -> Bool {
         let location = event.locationInWindow
-        guard let reader, let window = reader.window, view.window === window, let point = point(in: view, at: location) else { return }
+        guard let reader, let window = reader.window, view.window === window, let point = point(in: view, at: location) else { return false }
         stopTracking()
         window.makeFirstResponder(reader)
         range = .init(anchor: point, head: point)
         rememberEndpoints()
         pointer = location
         down = location
-        if let url = view.link(at: location), let open = view.openLink {
-            activateLink = { open(url) }
+        if let url = view.link(at: location) {
+            activateLink = { [open = view.openLink] in open(url) }
         }
         repaint()
+        return true
     }
 
     func drag(to location: CGPoint) {
