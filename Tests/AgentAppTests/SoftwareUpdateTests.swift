@@ -50,6 +50,7 @@ private let restarting: [HerdrServerUpdate.Event] = [answered, .checked(check("0
     let info = try #require(NSDictionary(contentsOf: repoRoot.appending(path: "Resources/Info.plist")))
     let key = try #require(info["SUPublicEDKey"] as? String)
     #expect(Data(base64Encoded: key)?.count == 32 && source.contains("None => \"\(key)\""), "the server trusts the key the app's own updates are signed with")
+    #expect(info["SUFeedURL"] as? String == WorkspaceRelease.feed + "appcast.xml", "the app's own updates are read from the same release as the servers'")
     #expect(source.contains("\"\(WorkspaceRelease.feed)\"") && source.contains("\"\(WorkspaceRelease.assets)\"") && source.contains("\"\(WorkspaceRelease.manifestName)\""))
 }
 
@@ -280,6 +281,9 @@ private struct SignedRelease {
     }
     #expect(try release().programURL(for: "x86_64-linux").absoluteString == "\(WorkspaceRelease.assets)v0.7.1/swarmhub-herdr-0.2.1-x86_64-linux")
     #expect(throws: WorkspaceRelease.Failure.noProgram("aarch64-macos")) { try release().programURL(for: "aarch64-macos") }
+    // The newest manifest is read from the fixed `updates` release, and new programs are served from it too.
+    #expect(WorkspaceRelease.feed == "https://github.com/conrader/swarmhub/releases/download/updates/")
+    #expect(try release(base: "\(WorkspaceRelease.assets)updates/").programURL(for: "x86_64-linux").absoluteString == "https://github.com/conrader/swarmhub/releases/download/updates/swarmhub-herdr-0.2.1-x86_64-linux")
     for base in ["https://example.com/", "\(WorkspaceRelease.assets)../../other/", "\(WorkspaceRelease.assets)v0.7.1", ""] {
         #expect(throws: WorkspaceRelease.Failure.elsewhere, "\(base)") { try release(base: base).programURL(for: "x86_64-linux") }
     }
