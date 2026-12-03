@@ -6,6 +6,7 @@ mod ai_quota;
 mod ai_sign_in;
 mod agent;
 mod alerts;
+mod app_layout;
 mod appearance;
 mod approval_rules;
 mod command_reviewer;
@@ -409,6 +410,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(profiles::routes())
         .merge(pwa::routes())
         .merge(appearance::routes())
+        .merge(app_layout::routes())
         .merge(portable_profiles::routes())
         .merge(drive_access::routes())
         .merge(roster_sections::routes())
@@ -507,7 +509,7 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
             && terminal::forwarded_resource(request.uri().path(), request.headers()));
     if !forwarded
         && (!local_host(request.headers(), state.port)
-            || (request.method() == axum::http::Method::POST
+            || (matches!(*request.method(), axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::DELETE | axum::http::Method::PATCH)
                 && !local_hook
                 && !same_origin(request.headers(), state.port)))
     {

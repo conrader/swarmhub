@@ -116,6 +116,7 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         view["checkins"] = planned.into();
         view["promises"] = promised.into();
         view["open_exchanges"] = waiting.into();
+        view["last"] = last_line(db, bot)?;
         listed.push(view);
     }
     Ok(json!({
@@ -124,6 +125,41 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         "settings": Settings::load(db)?,
         "command": super::command(),
     }))
+}
+
+/// A conversation line kept for the list is cut to this many characters.
+const LAST_CHARS: usize = 600;
+
+/// The newest line of the bot's conversation for the phone's list: what its agent was told or answered, or the
+/// workspace's newest line in its history, whichever is later. A first task loses the standing instructions
+/// before the person's words. Null for a bot with neither.
+fn last_line(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result<Value> {
+    use rusqlite::OptionalExtension;
+    let said: Option<(String, String, String, i64)> = db
+        .prepare_cached(
+            "SELECT kind,state,text,at_ms FROM journal WHERE agent=?1 AND kind IN ('task','reply') ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([&bot.agent_name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .optional()?;
+    let noted: Option<(String, String, i64)> = db
+        .prepare_cached("SELECT kind,text,at_ms FROM bot_history WHERE bot=?1 ORDER BY id DESC LIMIT 1")?
+        .query_row([&bot.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    let (kind, state, text, at) = match (said, noted) {
+        (Some(said), Some((kind, text, at))) if at > said.3 => (kind, String::new(), text, at),
+        (Some(said), _) => said,
+        (None, Some((kind, text, at))) => (kind, String::new(), text, at),
+        (None, None) => return Ok(Value::Null),
+    };
+    let text = match text.find("\n\nMy first message:\n") {
+        Some(at) if kind == "task" => &text[at + "\n\nMy first message:\n".len()..],
+        _ => text.as_str(),
+    };
+    let mut cut: String = text.chars().take(LAST_CHARS).collect();
+    if cut.len() < text.len() {
+        cut.push('…');
+    }
+    Ok(json!({"kind": kind, "state": state, "text": cut, "at_ms": at}))
 }
 
 async fn list(State(w): State<Workspace>) -> Response {
@@ -929,6 +965,46 @@ mod tests {
     use super::*;
     use crate::bots::{plans::When, testing};
     use rusqlite::params;
+
+    #[test]
+    fn the_directory_carries_each_bots_newest_conversation_line_for_the_phone() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra", "Quiet"]);
+        let db = history.db().unwrap();
+        let agent = |name: &str| super::super::one(&db, &testing::id_of(name)).unwrap().unwrap().agent_name;
+        let said = |name: &str, kind: &str, text: &str, at: i64| {
+            db.execute(
+                "INSERT INTO journal (core_id,agent,kind,state,text,at_ms) VALUES ('core',?1,?2,'sent',?3,?4)",
+                params![agent(name), kind, text, at],
+            )
+            .unwrap();
+        };
+        said("Jarvis", "task", "Standing instructions for this whole conversation:\nBe brief.\n\nMy first message:\nHello", 10);
+        said("Infra", "task", "Free some disk", 10);
+        said("Infra", "reply", &"x".repeat(LAST_CHARS + 5), 20);
+        db.execute(
+            "INSERT INTO bot_history (bot,kind,text,at_ms) VALUES (?1,'notice','Goal completed.',30)",
+            [testing::id_of("Jarvis")],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO bot_history (bot,kind,text,at_ms) VALUES (?1,'notice','Older notice.',5)",
+            [testing::id_of("Infra")],
+        )
+        .unwrap();
+        let listed = directory(&db).unwrap();
+        let last = |name: &str| {
+            listed["bots"].as_array().unwrap().iter().find(|bot| bot["name"] == name).unwrap()["last"].clone()
+        };
+        assert_eq!(last("Jarvis"), json!({"kind":"notice","state":"","text":"Goal completed.","at_ms":30}), "the later of the two");
+        let infra = last("Infra");
+        assert_eq!((infra["kind"].as_str(), infra["at_ms"].as_i64()), (Some("reply"), Some(20)));
+        assert_eq!(infra["text"].as_str().unwrap().chars().count(), LAST_CHARS + 1, "cut, with an ellipsis");
+        assert_eq!(last("Quiet"), Value::Null);
+        db.execute("DELETE FROM bot_history", []).unwrap();
+        let listed = directory(&db).unwrap();
+        let jarvis = listed["bots"].as_array().unwrap().iter().find(|bot| bot["name"] == "Jarvis").unwrap()["last"].clone();
+        assert_eq!(jarvis["text"], "Hello", "a first task without the standing instructions");
+    }
 
     #[test]
     fn a_new_bot_starts_with_its_mission_and_a_known_bot_keeps_its_own() {
