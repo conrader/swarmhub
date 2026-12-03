@@ -15,7 +15,7 @@ pub(crate) struct Note {
 
 /// Keys of the notes the workspace writes itself. Nobody can set or clear them, and they do not count toward
 /// the cap on stored notes.
-const SYNTHETIC: [&str; 1] = ["models"];
+const SYNTHETIC: [&str; 2] = ["models", "quota"];
 
 /// The notes the workspace derives from its own state, to be merged with the stored ones.
 fn synthetic(db: &Connection) -> rusqlite::Result<Vec<Note>> {
@@ -62,7 +62,47 @@ fn synthetic(db: &Connection) -> rusqlite::Result<Vec<Note>> {
             updated_ms,
         });
     }
+    notes.extend(quota(db)?);
     Ok(notes)
+}
+
+/// The providers out of quota and until when, so the main bot does not give work to bots on them. Its time
+/// changes only when its text does; once none is out it says so.
+fn quota(db: &Connection) -> rusqlite::Result<Option<Note>> {
+    let now = crate::history::now();
+    let out = crate::bots::quota_fallback::out_of_quota(db, now)?;
+    let stored: Option<(String, i64)> = db
+        .query_row("SELECT value FROM bot_state WHERE key='quota_note'", [], |row| row.get::<_, String>(0))
+        .optional()?
+        .and_then(|json| serde_json::from_str(&json).ok());
+    let text = if out.is_empty() {
+        if stored.is_none() {
+            return Ok(None);
+        }
+        "No provider is out of quota.".to_owned()
+    } else {
+        let zone = crate::person_profile::zone(db, crate::bots::Settings::load(db)?.zone())?;
+        let list = out
+            .iter()
+            .map(|(provider, until)| format!("{provider} until {}", crate::bots::notes::clock(*until, zone)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("Out of quota: {list}. Bots on these providers work on a fallback model or wait; don't give them work that needs their own model until then.")
+    };
+    let updated_ms = match stored {
+        Some((seen, ms)) if seen == text => ms,
+        // A change is always later than what a session saw before it.
+        earlier => {
+            let ms = earlier.map_or(now, |(_, ms)| now.max(ms + 1));
+            db.execute(
+                "INSERT INTO bot_state(key,value) VALUES('quota_note',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [serde_json::to_string(&(&text, ms)).unwrap_or_default()],
+            )?;
+            ms
+        }
+    };
+    Ok(Some(Note { key: "quota".into(), text, author: "workspace".into(), updated_ms }))
 }
 
 /// The stored notes and the synthetic ones, by key.
@@ -335,6 +375,27 @@ mod tests {
         settings.save(&db).unwrap();
         assert!(changed_for(&db, "L1", 0).unwrap().is_some());
         assert_eq!(changed_for(&db, "L1", 0).unwrap(), None);
+    }
+
+    #[test]
+    fn the_main_bot_sees_a_quota_fleet_note() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let launch = testing::session(&history, "Main", "t1");
+        let db = history.db().unwrap();
+        let line = |db: &Connection| changed_for(db, &launch, 0).unwrap();
+        assert!(line(&db).is_none_or(|line| !line.contains("quota")), "nothing is out of quota");
+        let until = crate::history::now() + 3_600_000;
+        db.execute(
+            "INSERT INTO bot_state(key,value) VALUES('quota_out:Antigravity',?1)",
+            [until.to_string()],
+        )
+        .unwrap();
+        let seen = line(&db).unwrap();
+        assert!(seen.contains("quota: Out of quota: Antigravity until "), "{seen}");
+        assert!(line(&db).is_none(), "shown once while it does not change");
+        db.execute("UPDATE bot_state SET value='1' WHERE key='quota_out:Antigravity'", []).unwrap();
+        assert!(line(&db).unwrap().contains("quota: No provider is out of quota."));
+        assert!(set(&db, "quota", "mine", "t", 1).is_err(), "the key belongs to the workspace");
     }
 
     #[test]

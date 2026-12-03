@@ -556,22 +556,71 @@ fn resolve_on_demand_tier(
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
 ) -> Option<Tier> {
+    let settings = crate::bots::Settings::load(db).unwrap_or_default();
+    let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).unwrap_or_default();
+    let candidates = on_demand_candidates(db, key, preferred, templates, catalog, &settings.default_models);
+    // A provider out of quota is skipped for the next candidate, then the fleet's fallback list.
+    candidates
+        .iter()
+        .chain(&with_quota_fallbacks(&[], &settings))
+        .find(|tier| !crate::bots::quota_fallback::is_out(&out, &tier.template) && fit(templates, catalog, tier).is_ok())
+        .or_else(|| candidates.first())
+        .cloned()
+}
+
+/// The fleet's quota fallback models after `tiers`, as helper tiers.
+fn with_quota_fallbacks(tiers: &[Tier], settings: &crate::bots::Settings) -> Vec<Tier> {
+    tiers
+        .iter()
+        .cloned()
+        .chain(settings.fallback_models.iter().map(|entry| Tier {
+            template: entry.template.clone(),
+            model: entry.model.clone(),
+        }))
+        .collect()
+}
+
+/// The tier to start a helper on: `tier`, unless its provider is out of quota; then the policy's other tiers
+/// and the fleet's fallback list, in order, the first that has quota and that Herdr can start.
+fn with_quota<'a>(
+    db: &rusqlite::Connection,
+    tier: &'a Tier,
+    policy: &Policy,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> std::borrow::Cow<'a, Tier> {
+    let out = crate::bots::quota_fallback::out_of_quota(db, crate::history::now()).unwrap_or_default();
+    if !crate::bots::quota_fallback::is_out(&out, &tier.template) {
+        return std::borrow::Cow::Borrowed(tier);
+    }
+    let settings = crate::bots::Settings::load(db).unwrap_or_default();
+    let others: Vec<Tier> = policy.tiers().map(|(_, tier)| tier.clone()).collect();
+    with_quota_fallbacks(&others, &settings)
+        .into_iter()
+        .find(|next| !crate::bots::quota_fallback::is_out(&out, &next.template) && fit(templates, catalog, next).is_ok())
+        .map_or(std::borrow::Cow::Borrowed(tier), std::borrow::Cow::Owned)
+}
+
+/// The tiers an on-demand helper may start on, best first, each one Herdr can start.
+fn on_demand_candidates(
+    db: &rusqlite::Connection,
+    key: &str,
+    preferred: Option<&Tier>,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    defaults: &std::collections::BTreeMap<String, String>,
+) -> Vec<Tier> {
+    let mut candidates = Vec::new();
     if let Some(choice) = preferred
         && fit(templates, catalog, choice).is_ok()
     {
-        return Some(Tier {
-            template: choice.template.clone(),
-            model: choice.model.clone(),
-        });
+        candidates.push(choice.clone());
     }
-    let defaults = crate::bots::Settings::load(db)
-        .map(|settings| settings.default_models)
-        .unwrap_or_default();
     let pick_for_template = |template: &core::Template, wanted_model: Option<&str>| -> Option<Tier> {
         let model = wanted_model
             .filter(|m| !m.is_empty() && *m != "@provider-default")
             .map(str::to_owned)
-            .or_else(|| crate::bots::desk::fleet_default(template, catalog, &defaults))
+            .or_else(|| crate::bots::desk::fleet_default(template, catalog, defaults))
             .or_else(|| {
                 catalog
                     .models(template)
@@ -587,13 +636,13 @@ fn resolve_on_demand_tier(
     if let Ok(crate::bots::Who::Bot(bot)) = crate::bots::of_launch(db, key)
         && let Some(template) = crate::bots::desk::bot_template(&bot, templates, catalog)
     {
-        let model = crate::bots::desk::bot_model(&bot, template, catalog, &defaults);
-        if let Some(tier) = pick_for_template(template, model.as_deref()) {
-            return Some(tier);
-        }
+        let model = crate::bots::desk::bot_model(&bot, template, catalog, defaults);
+        candidates.extend(pick_for_template(template, model.as_deref()));
     }
-    let default_template = crate::bots::desk::configured_template("", templates, catalog)?;
-    pick_for_template(default_template, None)
+    if let Some(default_template) = crate::bots::desk::configured_template("", templates, catalog) {
+        candidates.extend(pick_for_template(default_template, None));
+    }
+    candidates
 }
 
 async fn start(
@@ -641,7 +690,14 @@ async fn start(
         Err(Unusable::Invalid) => return Err(Unusable::Invalid.for_agent().to_owned()),
     };
     let default = policy.tier(difficulty)?;
-    let tier = settings.choice.as_ref().unwrap_or(default);
+    let tier = with_quota(
+        &*stored(w.history.db())?,
+        settings.choice.as_ref().unwrap_or(default),
+        &policy,
+        &templates,
+        &catalog,
+    );
+    let tier = tier.as_ref();
     let task = task.trim().to_owned();
     if task.len() > TASK_LIMIT || core::validate_task(&task).is_err() {
         return Err("Give the helper a task of up to 12 KB of plain text.".into());
@@ -971,6 +1027,40 @@ mod tests {
         set.default_models.insert("codex".into(), "gpt-6.2-sol".into());
         set.save(&db).unwrap();
         assert_eq!(tier(&db).model, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn helpers_skip_a_provider_out_of_quota() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let claude: core::Template = serde_json::from_value(serde_json::json!({
+            "name":"swarmhub-claude","description":"","error":null,"command":"/usr/bin/swarmhub-herdr run-claude"
+        }))
+        .unwrap();
+        let db = history.db().unwrap();
+        let templates = [codex, claude];
+        let codex_tier = Tier { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() };
+        let tier = |db: &rusqlite::Connection| {
+            resolve_on_demand_tier(db, "no-such-launch", Some(&codex_tier), &templates, &catalog).unwrap()
+        };
+        assert_eq!(tier(&db), codex_tier);
+        db.execute(
+            "INSERT INTO bot_state(key,value) VALUES('quota_out:Codex',?1)",
+            [(crate::history::now() + 3_600_000).to_string()],
+        )
+        .unwrap();
+        let mut set = crate::bots::Settings::load(&db).unwrap();
+        set.fallback_models = vec![
+            crate::bots::FallbackModel { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() },
+            crate::bots::FallbackModel { template: "swarmhub-claude".into(), model: "sonnet".into() },
+        ];
+        set.save(&db).unwrap();
+        assert_eq!(tier(&db), Tier { template: "swarmhub-claude".into(), model: "sonnet".into() });
+        // A policy's tier out of quota gives way to its next tier.
+        let policy = Policy::on_demand_default(Tier { template: "swarmhub-claude".into(), model: "opus".into() });
+        assert_eq!(*with_quota(&db, &codex_tier, &policy, &templates, &catalog), Tier { template: "swarmhub-claude".into(), model: "opus".into() });
+        db.execute("DELETE FROM bot_state WHERE key='quota_out:Codex'", []).unwrap();
+        assert_eq!(*with_quota(&db, &codex_tier, &policy, &templates, &catalog), codex_tier);
     }
 
     #[test]

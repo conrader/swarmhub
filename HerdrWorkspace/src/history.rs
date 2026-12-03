@@ -885,6 +885,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-fleet-notes.sql"),
         include_str!("migrate-outbox-deferred.sql"),
         include_str!("migrate-tell-groups.sql"),
+        include_str!("migrate-quota-fallback.sql"),
     ]
 }
 

@@ -33,6 +33,7 @@ pub(crate) mod missions;
 pub(crate) mod mcp;
 pub(crate) mod notes;
 pub(crate) mod plans;
+pub(crate) mod quota_fallback;
 mod routes;
 pub(crate) mod rules;
 pub(crate) mod subtasks;
@@ -113,6 +114,16 @@ pub(crate) struct Settings {
     /// The model a bot or helper of each program starts on when it has none of its own. Key: the program kind
     /// ("codex", "claude", "gemini", "opencode", "antigravity").
     pub default_models: std::collections::BTreeMap<String, String>,
+    /// Where a bot goes when its provider says its quota is used up, in order (`quota_fallback`).
+    pub fallback_models: Vec<FallbackModel>,
+}
+
+/// One entry of the fleet's quota fallback list: a template and the model it starts on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FallbackModel {
+    pub template: String,
+    pub model: String,
 }
 
 impl Default for Settings {
@@ -137,6 +148,10 @@ impl Default for Settings {
             stuck_waiting_goal_seconds: 7200,
             timezone: configured_server_timezone().unwrap_or_else(|| "UTC".to_owned()),
             default_models: std::collections::BTreeMap::new(),
+            fallback_models: vec![FallbackModel {
+                template: "swarmhub-codex".into(),
+                model: "gpt-6.2-sol".into(),
+            }],
         }
     }
 }
@@ -216,6 +231,20 @@ impl Settings {
                 ));
             }
         }
+        if self.fallback_models.len() > 8 {
+            return Some("fallback_models may list at most 8 models.".into());
+        }
+        for entry in &self.fallback_models {
+            if entry.template.len() > 32 || !crate::core::valid_name(&entry.template) {
+                return Some(format!("fallback_models has no template {:?}.", entry.template));
+            }
+            if entry.model.is_empty() || entry.model.chars().count() > 64 || entry.model.chars().any(char::is_whitespace) {
+                return Some(format!(
+                    "fallback_models {} must be a model of at most 64 characters without spaces.",
+                    entry.template
+                ));
+            }
+        }
         None
     }
 
@@ -253,6 +282,8 @@ pub(crate) struct Bot {
     pub sleeping: bool,
     /// History entries for it may raise a notification.
     pub notifications: bool,
+    /// When its provider is out of quota it works on the fleet's fallback model (`quota_fallback`).
+    pub fallback: bool,
     #[serde(skip)]
     pub noted_launch: Option<String>,
     pub read_through: i64,
@@ -260,7 +291,7 @@ pub(crate) struct Bot {
     pub updated_ms: i64,
 }
 
-const BOT: &str = "id,name,agent_name,main,template,model,instructions,projects,may_message,takes_messages,takes_initiative,notifications,noted_launch,read_through,created_ms,updated_ms,sleeping";
+const BOT: &str = "id,name,agent_name,main,template,model,instructions,projects,may_message,takes_messages,takes_initiative,notifications,noted_launch,read_through,created_ms,updated_ms,sleeping,NOT EXISTS(SELECT 1 FROM bot_fallback_off WHERE bot=bots.id)";
 
 fn read_bot(row: &Row<'_>) -> rusqlite::Result<Bot> {
     Ok(Bot {
@@ -281,6 +312,7 @@ fn read_bot(row: &Row<'_>) -> rusqlite::Result<Bot> {
         created_ms: row.get(14)?,
         updated_ms: row.get(15)?,
         sleeping: row.get(16)?,
+        fallback: row.get(17)?,
     })
 }
 
@@ -410,6 +442,8 @@ pub(crate) struct Registration {
     #[serde(default)]
     pub sleeping: Option<bool>,
     pub notifications: Option<bool>,
+    #[serde(default)]
+    pub fallback: Option<bool>,
     /// The mission a new bot starts with (`missions`). Ignored for a bot the server already has.
     #[serde(default)]
     pub mission: Option<String>,
@@ -522,6 +556,7 @@ pub(crate) fn register(
             before.as_ref().map(|b| b.notifications),
             true,
         ),
+        fallback: flag(wanted.fallback, before.as_ref().map(|b| b.fallback), true),
         noted_launch: before.as_ref().and_then(|b| b.noted_launch.clone()),
         read_through: before.as_ref().map_or(0, |b| b.read_through),
         created_ms: before.as_ref().map_or(at, |b| b.created_ms),
@@ -541,6 +576,11 @@ pub(crate) fn register(
             "UPDATE bots SET main=0,updated_ms=?2 WHERE main=1 AND id!=?1",
             params![bot.id, at],
         )?;
+    }
+    if bot.fallback {
+        db.execute("DELETE FROM bot_fallback_off WHERE bot=?1", [&bot.id])?;
+    } else {
+        db.execute("INSERT OR IGNORE INTO bot_fallback_off(bot) VALUES(?1)", [&bot.id])?;
     }
     let bot = db.query_row(
         &format!("INSERT INTO bots (id,name,agent_name,main,template,model,instructions,projects,may_message,

@@ -120,6 +120,7 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         view["promises"] = promised.into();
         view["open_exchanges"] = waiting.into();
         view["warnings"] = json!(warnings.iter().filter(|w| w.bot == bot.id).collect::<Vec<_>>());
+        view["quotaFallback"] = super::quota_fallback::view(db, &bot.id).unwrap_or(Value::Null);
         listed.push(view);
     }
     Ok(json!({

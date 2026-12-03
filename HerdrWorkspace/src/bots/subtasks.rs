@@ -1312,6 +1312,7 @@ mod tests {
             takes_initiative: Some(true),
             notifications: Some(true),
             sleeping: None,
+            fallback: None,
             mission: None,
         };
         testing::at(history, T0, &Settings::default(), |ctx| {

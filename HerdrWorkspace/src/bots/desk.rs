@@ -349,8 +349,35 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             plans::note_main(ctx)?;
             Ok(())
         });
+        let back = super::write(&w.history, super::quota_fallback::due_back).unwrap_or_default();
+        end_for_quota(w, &back).await;
     }
     drain(w);
+}
+
+/// Ends the fallback agents of bots that went back to their own model, so the next delivery starts each one
+/// on its saved template and model.
+async fn end_for_quota(w: &Workspace, bots: &[String]) {
+    if bots.is_empty() {
+        return;
+    }
+    let (Ok(hello), Ok(agents)) = (w.core.identify().await, w.core.agents().await) else {
+        return;
+    };
+    let mut ending: Vec<usize> = Vec::new();
+    for id in bots {
+        if let Ok(Some(bot)) = w.history.db().map(|db| super::one(&db, id)).unwrap_or(Ok(None))
+            && let Some(index) = agent_of(&w.history, &hello.core.id, &agents, &bot)
+        {
+            ending.push(index);
+        }
+    }
+    ending.sort_unstable();
+    ending.dedup();
+    for index in ending {
+        let _ = w.core.end(&agents[index]).await;
+    }
+    kick();
 }
 
 const BUSY_WINDOW_MS: i64 = 30 * 60 * 1_000;
@@ -530,7 +557,8 @@ pub(crate) async fn observe_turns(
 
 /// Reads the replies saved since the last look. An agent's hook saves a reply straight into the journal, also
 /// while the workspace is stopped, so they are found by their place in the journal and none is read twice.
-fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreError> {
+/// A reply is the bot's answer, never a quota signal: a quota error is read from the agent's error status.
+pub(crate) fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreError> {
     let behind: bool = w.history.db()?.query_row(
         "SELECT coalesce((SELECT max(id) FROM journal),0) >
                 min(coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='reply_cursor'),0),
@@ -584,7 +612,6 @@ fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreError> {
         Ok(())
     })
 }
-
 /// Independently catch up old and new follow-ups without replaying bot commands or outbox actions.
 fn sync_direct_followups(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     let cursor: i64 = db.query_row(
@@ -1093,6 +1120,8 @@ pub(crate) fn bot_model(
 
 /// Starts a bot using its saved profile, registered model, instructions and projects.
 async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result<Terminal, String> {
+    // During a quota fallback the agent starts on the fallback's template and model; the saved ones stay.
+    let bot = &super::quota_fallback::launch_as(&*w.history.db().map_err(|_| STORAGE)?, bot);
     let templates = w.core.templates().await.map_err(crate::helpers::explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     let template = bot_template(bot, &templates, &catalog)
@@ -1230,6 +1259,8 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         _ => return Outcome::Later,
     };
     if bot.sleeping { return Outcome::Later; }
+    // Its provider and every fallback are out of quota: it waits for the quota to reset.
+    if w.history.db().is_ok_and(|db| super::quota_fallback::held(&db, &bot.id)) { return Outcome::Later; }
     if item.mission.is_some() && !bot.takes_initiative {
         let _ = super::write(&w.history, |ctx| super::missions::hold_untyped(ctx.db, &bot.id));
         return Outcome::Later;
@@ -1343,6 +1374,14 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             _ => return Outcome::Later,
         }
     }
+    // A new agent of a bot that switched models for a quota reads the chat so far first.
+    let carry = w.history.db().ok().and_then(|db| {
+        let room = crate::core::MAX_TASK_BYTES.saturating_sub(prefix.len() + request.len() + 1_024);
+        super::quota_fallback::carry_for(&db, &bot, &key, room)
+    });
+    if let Some(carry) = &carry {
+        request = super::quota_fallback::with_carry(carry, &request);
+    }
     let compose = |request: &str| if unread {
         first_outbox_task(&w.history, &key, prefix.clone(), request, item.id,
                           || compact_notes(&bot, auto, needs_instructions, "team"))
@@ -1440,6 +1479,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         warm::Wait::Background { queued: true }
     };
     let sent = crate::deliver_task_waiting(w.clone(), agent, record, text, wait).await;
+    if sent.is_ok() && carry.is_some() {
+        let _ = w.history.db().map(|db| super::quota_fallback::carried(&db, &bot.id));
+    }
     if sent.is_ok() && !merging.is_empty() {
         let _ = super::write(&w.history, |ctx| rules::merged(ctx, &merging, item.id, record));
     }
@@ -1502,6 +1544,7 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     let at = now();
     let mut flags: Vec<(&str, String, String)> = Vec::new();
     let mut gemini_probes: Vec<(usize, String, Option<(String, bool)>)> = Vec::new();
+    let mut quota_errors: Vec<(usize, Bot, String, super::quota_fallback::QuotaEvent, String)> = Vec::new();
     {
         let Ok(db) = w.history.db() else {
             return;
@@ -1532,6 +1575,18 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else {
                 continue;
             };
+            // A bot's agent stopped on its provider's quota error.
+            if let Some(status) = agent.status.as_ref().filter(|status| status.state == "error")
+                && let Ok(Who::Bot(bot)) = super::of_launch(&db, key)
+            {
+                let template = agent
+                    .template
+                    .clone()
+                    .unwrap_or_else(|| super::quota_fallback::launch_as(&db, &bot).template);
+                if let Some(event) = super::quota_fallback::quota_event(&template, &status.msg, at) {
+                    quota_errors.push((idx, *bot, key.to_owned(), event, status.msg.clone()));
+                }
+            }
             if crate::gemini_agent::status::known(w.history.file(), key)
                 && let Some(status) = agent.status.as_ref()
                 && (status.state == "working"
@@ -1656,6 +1711,16 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
                 "UPDATE bot_state SET value=?1 WHERE key='helper_cursor'",
                 [passed.to_string()],
             );
+        }
+    }
+
+    for (idx, bot, key, event, reason) in quota_errors {
+        let decision = super::write(&w.history, |ctx| {
+            super::quota_fallback::on_quota(ctx, &bot, Some(&key), &event, &reason)
+        });
+        if matches!(decision, Ok(super::quota_fallback::Decision::Switched(_) | super::quota_fallback::Decision::Stopped)) {
+            let _ = w.core.end(&agents[idx]).await;
+            kick();
         }
     }
 
