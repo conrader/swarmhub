@@ -366,9 +366,9 @@ pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<Str
             line.push(' ');
             line.push_str(bots::notes::SLEEP_NOTE);
         }
-        if let Some(launch) = launch_of(&db, agent)?
-            && let Some(notes) = crate::fleet_notes::changed_for(&db, &launch, now())?
-        {
+        // A bot with no journal launch yet still gets every note once, under its agent name.
+        let launch = launch_of(&db, agent)?.unwrap_or_else(|| format!("agent:{agent}"));
+        if let Some(notes) = crate::fleet_notes::changed_for(&db, &launch, now())? {
             line.push(' ');
             line.push_str(&notes);
         }
@@ -875,5 +875,18 @@ mod tests {
         let context = block.rsplit_once("profile] ").unwrap().1;
         assert!(context.len() > 3_400 && context.len() <= 4096, "{}", context.len());
         assert!(validate_prompt(&block).is_ok());
+    }
+
+    #[test]
+    fn a_bot_without_a_launch_still_gets_notes_once() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let agent = testing::bot(&history, "Main").agent_name;
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO fleet_notes VALUES('a','Hello','t',5)", [])
+            .unwrap();
+        assert!(prompt(&history, &agent, "T".into()).unwrap().contains("Fleet notes: a: Hello."));
+        assert!(!prompt(&history, &agent, "T".into()).unwrap().contains("Fleet notes:"));
     }
 }

@@ -41,19 +41,35 @@ pub(crate) fn changed_for(
             |row| row.get(0),
         )
         .optional()?;
-    let notes = list(db)?;
+    let mut notes = list(db)?;
+    notes.sort_by(|a, b| (a.updated_ms, &a.key).cmp(&(b.updated_ms, &b.key)));
     let (changed, unchanged): (Vec<_>, Vec<_>) = notes
         .into_iter()
         .partition(|note| seen.is_none_or(|seen| note.updated_ms > seen));
     if changed.is_empty() {
         return Ok(None);
     }
+    let (line, shown) = render(&changed, unchanged.len());
+    // Oldest first: what the cap omitted is newer than what was shown, so it
+    // stays "changed" for the next turn. Notes sharing the first omitted
+    // note's timestamp are shown again rather than lost.
+    let mut seen_ms = now;
+    if let Some(next) = changed.get(shown) {
+        let last = changed[shown - 1].updated_ms;
+        seen_ms = if next.updated_ms > last {
+            last
+        } else if changed[0].updated_ms < next.updated_ms {
+            next.updated_ms - 1
+        } else {
+            last // every shown note ties with the omitted ones: no way to progress
+        };
+    }
     db.execute(
         "INSERT INTO fleet_note_seen(launch,seen_ms) VALUES(?1,?2)
          ON CONFLICT(launch) DO UPDATE SET seen_ms=excluded.seen_ms",
-        params![launch, now],
+        params![launch, seen_ms],
     )?;
-    Ok(Some(render(&changed, unchanged.len())))
+    Ok(Some(line))
 }
 
 fn remark(unchanged: usize, omitted: usize) -> String {
@@ -71,7 +87,7 @@ fn remark(unchanged: usize, omitted: usize) -> String {
     }
 }
 
-fn render(changed: &[Note], unchanged: usize) -> String {
+fn render(changed: &[Note], unchanged: usize) -> (String, usize) {
     for shown in (1..=changed.len()).rev() {
         let body = changed[..shown]
             .iter()
@@ -83,11 +99,11 @@ fn render(changed: &[Note], unchanged: usize) -> String {
             remark(unchanged, changed.len() - shown)
         );
         if line.len() <= RENDER_LIMIT {
-            return line;
+            return (line, shown);
         }
     }
     // Even one note is too long for the budget: say that notes exist.
-    format!("Fleet notes:{}", remark(unchanged, changed.len()))
+    (format!("Fleet notes:{}", remark(unchanged, changed.len())), changed.len())
 }
 
 #[cfg(test)]
@@ -141,5 +157,26 @@ mod tests {
         let (body, rest) = line.split_at(end);
         assert!(body.starts_with("Fleet notes: k00: "));
         assert!(rest.starts_with(". (") && rest.contains("more changed notes not shown"));
+    }
+
+    #[test]
+    fn omitted_notes_come_on_the_next_turn() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        for index in 0..20 {
+            put(&db, &format!("k{index:02}"), &"x".repeat(300), 10 + index);
+        }
+        let first = changed_for(&db, "L1", 1000).unwrap().unwrap();
+        assert!(first.contains("k00: ") && !first.contains("k19: "));
+        let mut shown = first.matches("xxx").count() / 100;
+        let mut turns = 1;
+        while let Some(next) = changed_for(&db, "L1", 1000).unwrap() {
+            shown += next.matches("xxx").count() / 100;
+            turns += 1;
+            assert!(turns < 10);
+        }
+        assert_eq!(shown, 20);
+        assert!(turns >= 3);
+        assert_eq!(changed_for(&db, "L1", 1000).unwrap(), None);
     }
 }
