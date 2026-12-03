@@ -24,6 +24,7 @@ mod drive_files;
 mod drive_oauth;
 mod email_drafts;
 mod events;
+mod fleet_notes;
 mod fleet_policy;
 #[cfg(test)]
 mod fleet_tests;

@@ -17,7 +17,7 @@ const CONTEXT_START: &str = "[SwarmHub person profile]";
 const CONTEXT_END: &str = "[/SwarmHub person profile]";
 const CONTEXT_FOOTER: &str =
     " Use this time zone for local times. Keep the location private. [/SwarmHub person profile]";
-const CONTEXT_LIMIT: usize = 1536;
+const CONTEXT_LIMIT: usize = 4096;
 const HISTORY_LIMIT: i64 = 20;
 const INVALID: &str = "Enter an IANA time zone and a valid location.";
 
@@ -332,6 +332,16 @@ fn context_line(profile: &Profile, zone: Tz, at: DateTime<Utc>) -> String {
     format!("The user's time zone is {zone} (currently UTC{offset}){place}.")
 }
 
+/// The newest launch of this agent, by the key the desk delivers under.
+fn launch_of(db: &Connection, agent: &str) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "SELECT launch_key FROM journal WHERE agent=?1 AND launch_key IS NOT NULL ORDER BY id DESC LIMIT 1",
+        [agent],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 /// The injected line is for the live prompt only. Keep saved task text and API
 /// errors independent of the person's location.
 pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<String, Failure> {
@@ -355,6 +365,12 @@ pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<Str
         if bot.sleeping {
             line.push(' ');
             line.push_str(bots::notes::SLEEP_NOTE);
+        }
+        if let Some(launch) = launch_of(&db, agent)?
+            && let Some(notes) = crate::fleet_notes::changed_for(&db, &launch, now())?
+        {
+            line.push(' ');
+            line.push_str(&notes);
         }
         Ok(Some(line))
     })()
@@ -827,5 +843,37 @@ mod tests {
         assert!(
             validate_prompt(&delivered.replace("currently", &"x".repeat(CONTEXT_LIMIT))).is_err()
         );
+    }
+
+    #[test]
+    fn prompt_includes_changed_fleet_notes_once() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let agent = testing::bot(&history, "Main").agent_name;
+        history.start_launch("core", &agent, "Go", None, "{}", "").unwrap().unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO fleet_notes VALUES('deploy','Frozen until Friday','t',5)", [])
+            .unwrap();
+        let first = prompt(&history, &agent, "Task".into()).unwrap();
+        assert!(first.contains("Fleet notes: deploy: Frozen until Friday."));
+        assert!(validate_prompt(&first).is_ok());
+        let second = prompt(&history, &agent, "Task".into()).unwrap();
+        assert!(!second.contains("Fleet notes:"));
+    }
+
+    #[test]
+    fn validate_prompt_accepts_a_long_profile_block() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let agent = testing::bot(&history, "Main").agent_name;
+        let delivered = prompt(&history, &agent, "x".repeat(16_384)).unwrap();
+        let (task, _) = delivered.rsplit_once("\n\n[SwarmHub person profile] ").unwrap();
+        let filler = "y".repeat(3_500 - 200);
+        let block = format!(
+            "{task}\n\n[SwarmHub person profile] The user's time zone is UTC (currently UTC+0). Fleet notes: a: {filler}.{CONTEXT_FOOTER}"
+        );
+        let context = block.rsplit_once("profile] ").unwrap().1;
+        assert!(context.len() > 3_400 && context.len() <= 4096, "{}", context.len());
+        assert!(validate_prompt(&block).is_ok());
     }
 }
