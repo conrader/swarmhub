@@ -150,25 +150,54 @@ async fn deferred_tells_older_than_six_hours_are_delivered_alone() {
     assert_eq!(f.outbox(fresh), ("typed".into(), f.outbox(old).1));
 }
 
-#[tokio::test]
-async fn deferred_tells_that_do_not_fit_wait_for_a_later_task() {
+/// The task as Core checks it: the typed text without the person-profile block that every prompt gets after
+/// the task (`person_profile::validate_prompt` allows that block beyond the task cap).
+fn task_part(typed: &str) -> &str {
+    assert!(crate::person_profile::validate_prompt(typed).is_ok(), "Core would refuse {} bytes", typed.len());
+    typed.rsplit_once("\n\n[SwarmHub person profile] ").map_or(typed, |(task, _)| task)
+}
+
+/// A big tell, then a second sized so the whole task is exactly `MAX_TASK_BYTES + over` bytes, then a small
+/// third. Gives the typed text and the three outbox states.
+async fn fill_to_the_cap(over: usize) -> (String, Vec<String>) {
+    // The same ask, typed alone into a fresh fixture, measures the task without riders.
+    let alone = Fixture::new();
+    alone.send(Kind::Ask, "Does the deploy pass?", &TellOptions::default());
+    alone.drain().await;
+    let base = task_part(&alone.typed()[0]).len();
+
     let f = Fixture::new();
-    let tells: Vec<i64> = (0..5)
-        .map(|n| f.tell(&format!("Tell {n}: {}", "x".repeat(3_700))))
-        .collect();
+    let body = |n: usize, size: usize| format!("Tell {n}: {}", "x".repeat(size));
+    let mut tells = vec![f.tell(&body(0, 3_950))];
+    let rendered = |id: i64, text: &str| bots::notes::tell("Sender", id, text).len();
+    let fixed = "Messages from other bots (no reply needed):\n\n".len() + "\n\n---\n\n".len() + "Your task:\n\n".len();
+    // The second tell is message 2; its body grows the rendered text byte for byte.
+    let used = base + fixed + rendered(1, &body(0, 3_950)) + 2 + rendered(2, &body(1, 0));
+    let size = (crate::core::MAX_TASK_BYTES + over).checked_sub(used).expect("room for a second tell");
+    assert!(size + "Tell 1: ".len() <= 4_000, "a tell holds up to 4000 characters: {size}");
+    tells.push(f.tell(&body(1, size)));
+    tells.push(f.tell("Tell 2: small"));
     f.send(Kind::Ask, "Does the deploy pass?", &TellOptions::default());
     f.drain().await;
     let typed = f.typed();
     assert_eq!(typed.len(), 1);
-    assert!(typed[0].len() <= crate::core::MAX_TASK_BYTES);
-    assert!(typed[0].contains("Does the deploy pass?"));
-    let states: Vec<String> = tells.iter().map(|id| f.outbox(*id).0).collect();
-    let rode = states.iter().take_while(|state| *state == "typed").count();
-    assert!(rode >= 1 && rode < tells.len(), "{states:?}");
-    assert!(states[rode..].iter().all(|state| state == "deferred"), "oldest first: {states:?}");
-    for (n, state) in states.iter().enumerate() {
-        assert_eq!(typed[0].contains(&format!("Tell {n}:")), state == "typed");
-    }
+    (typed[0].clone(), tells.iter().map(|id| f.outbox(*id).0).collect())
+}
+
+#[tokio::test]
+async fn deferred_tells_that_do_not_fit_wait_for_a_later_task() {
+    // Exactly at the cap: the first two ride, the third does not fit and waits.
+    let (typed, states) = fill_to_the_cap(0).await;
+    let task = task_part(&typed);
+    assert_eq!(task.len(), crate::core::MAX_TASK_BYTES, "the composition fills the cap exactly");
+    assert!(task.ends_with("Unanswered, it lapses 10 minutes from now.)") && task.contains("Does the deploy pass?"));
+    assert_eq!(states, ["typed", "typed", "deferred"]);
+    assert!(typed.contains("Tell 1:") && !typed.contains("Tell 2:"));
+    // One byte over: the second tell waits too, and so does the third behind it (oldest first).
+    let (typed, states) = fill_to_the_cap(1).await;
+    assert!(task_part(&typed).len() <= crate::core::MAX_TASK_BYTES);
+    assert_eq!(states, ["typed", "deferred", "deferred"]);
+    assert!(typed.contains("Tell 0:") && !typed.contains("Tell 1:") && !typed.contains("Tell 2:"));
 }
 
 #[tokio::test]
@@ -253,3 +282,4 @@ fn the_deferred_state_is_accepted_after_every_migration() {
     assert_eq!(count, 3);
     assert!(db.execute("INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms) VALUES('b','message','t','bogus',1,2)", []).is_err());
 }
+
