@@ -441,22 +441,20 @@ impl History {
         detail: Option<&str>,
         terminal: Option<&Terminal>,
     ) -> Result<(), StoreError> {
-        let changed = self.db()?.execute(
-            "UPDATE journal SET state = ?2, detail = ?3,
+        self.finish_state(id, state, detail, terminal).map(|_| ())
+    }
+
+    pub(crate) fn finish_state(
+        &self, id: i64, state: State, detail: Option<&str>, terminal: Option<&Terminal>,
+    ) -> Result<String, StoreError> {
+        Ok(self.db()?.query_row(
+            "UPDATE journal SET state = CASE WHEN ?2='start_not_observed' AND EXISTS
+                (SELECT 1 FROM task_reply_receipts WHERE task=?1) THEN 'sent' ELSE ?2 END, detail = ?3,
                address = coalesce(?4, address), created_ms = coalesce(?5, created_ms)
-             WHERE id = ?1 AND state = 'pending'",
-            params![
-                id,
-                state.as_str(),
-                detail,
-                terminal.map(|t| &t.address),
-                terminal.map(|t| t.created_ms)
-            ],
-        )?;
-        if changed != 1 {
-            return Err(StoreError);
-        }
-        Ok(())
+             WHERE id = ?1 AND state = 'pending' RETURNING state",
+            params![id, state.as_str(), detail, terminal.map(|t| &t.address), terminal.map(|t| t.created_ms)],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn recover_launch(&self, core_id: &str, agent: &Terminal) -> Result<(), StoreError> {
@@ -882,6 +880,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-fyi-events.sql"),
         include_str!("migrate-fleet-reliability.sql"),
         include_str!("migrate-outbox-busy.sql"),
+        include_str!("migrate-handoff-turn-receipts.sql"),
     ]
 }
 

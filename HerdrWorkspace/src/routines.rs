@@ -1163,7 +1163,7 @@ impl History {
         routine: &Routine,
         agent: &crate::core::Terminal,
         track: bool,
-    ) -> Result<Option<String>, StoreError> {
+    ) -> Result<(i64, Option<String>), StoreError> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let entry: i64 = tx.query_row(
@@ -1185,7 +1185,7 @@ impl History {
             params![run,entry,track,routine.id], |row| row.get(0),
         )?;
         tx.commit()?;
-        Ok(token)
+        Ok((entry, token))
     }
 }
 

@@ -1,7 +1,9 @@
 //! Antigravity's terminal reports its status to Core. Its workspace Stop hook identifies the
 //! transcript and completed conversation so the final model response can also reach the chat.
 use crate::{agent, history, session_usage::{Change, SessionUsage}};
+use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -195,7 +197,7 @@ fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
         Err(e) => return Err(e.into()),
     };
-    let definition = json!({"Stop":[{"type":"command","command":format!("{} antigravity-reply", agent::shell_quote(exe)), "timeout":agent::REPLY_HOOK_SECONDS}]});
+    let definition = json!({"UserPromptSubmit":[{"type":"command","command":format!("{} antigravity-session", agent::shell_quote(exe)), "timeout":5}], "Stop":[{"type":"command","command":format!("{} antigravity-reply", agent::shell_quote(exe)), "timeout":agent::REPLY_HOOK_SECONDS}]});
     if hooks.get(HOOK) == Some(&definition) {
         return Ok(());
     }
@@ -205,6 +207,280 @@ fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
     tmp.flush()?;
     tmp.persist(path)?;
     Ok(())
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Session {
+    conversation_id: String,
+    workspace_paths: Vec<PathBuf>,
+    #[serde(default, alias = "userPrompt")]
+    prompt: Option<String>,
+}
+
+impl Session {
+    fn belongs_to(&self, folder: &Path) -> bool {
+        valid_id(&self.conversation_id)
+            && crate::gemini_agent::bridge_made(folder)
+            && folder.canonicalize().is_ok_and(|real| {
+                self.workspace_paths
+                    .iter()
+                    .any(|p| p.canonicalize().is_ok_and(|path| path == real))
+            })
+    }
+}
+
+/// A new conversation has no Stop/usage snapshot yet. Bind only the session
+/// supplied by the hook running inside this launch's own marked workspace.
+pub fn session_hook() -> Result<(), Error> {
+    // Start telemetry is optional. A busy database must not veto a user prompt.
+    let _ = record_session_hook();
+    println!("{{}}");
+    Ok(())
+}
+
+fn record_session_hook() -> Result<(), Error> {
+    if let Ok((db, launch)) = agent::session()
+        && let Some(folder) = env::var_os(WORKSPACE)
+        && let Ok(raw) = agent::read_input(1024 * 1024)
+        && let Ok(session) = serde_json::from_str::<Session>(&raw)
+        && session.belongs_to(Path::new(&folder))
+    {
+        let cursor = env::var_os("HOME")
+            .and_then(|home| baseline(Path::new(&home), &session.conversation_id));
+        let mut connection = history::connection(&db)?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO antigravity_sessions(launch,conversation) SELECT id,?2 FROM journal WHERE launch_key=?1
+             ON CONFLICT(launch) DO UPDATE SET conversation=excluded.conversation",
+            params![launch,session.conversation_id],
+        )?;
+        if let (Some(prompt), Some(cursor)) = (&session.prompt, cursor) {
+            // New sessions have no pre-dispatch transcript cursor. The submit hook
+            // identifies the exact input even when its timestamp rounds down.
+            tx.execute(
+                "UPDATE antigravity_dispatches SET conversation=?2,after_step=?5
+                 WHERE launch=?1 AND conversation IS NULL AND prompt_hash=?3 AND dispatched_ms>=?4-135000
+                   AND task IN (SELECT id FROM journal WHERE state='pending')",
+                params![launch,session.conversation_id,format!("{:x}",Sha256::digest(prompt)),history::now(),cursor],
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+const START_LIMIT: u64 = 128 * 1024;
+
+fn transcript_path(home: &Path, id: &str) -> Option<PathBuf> {
+    if !valid_id(id) {
+        return None;
+    }
+    Some(
+        home.join(".gemini/antigravity-cli/brain")
+            .canonicalize()
+            .ok()?
+            .join(id)
+            .join(LOGS)
+            .join("transcript.jsonl"),
+    )
+}
+
+fn compact_path(home: &Path, id: &str) -> Option<PathBuf> {
+    let path = transcript_path(home, id)?;
+    (path.canonicalize().ok().as_ref() == Some(&path)).then_some(path)
+}
+
+fn baseline(home: &Path, id: &str) -> Option<i64> {
+    let path = transcript_path(home, id)?;
+    match path.canonicalize() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(-1),
+        Ok(real) if real == path => (),
+        _ => return None,
+    }
+    let log = Transcript::read(&path, START_LIMIT).ok()??;
+    if log.bytes.is_empty() {
+        return Some(-1);
+    }
+    let last = log.lines().rev().find(|line| !line.is_empty())?;
+    serde_json::from_slice::<Value>(last).ok()?["step_index"].as_i64()
+}
+
+struct Input {
+    index: i64,
+    at_ms: i64,
+    hash: String,
+}
+
+fn user_input(step: &Value) -> Option<Input> {
+    if step["type"] != "USER_INPUT" || step["source"] != "USER_EXPLICIT" || step["status"] != "DONE"
+    {
+        return None;
+    }
+    let raw = step["content"].as_str()?;
+    // The compact transcript may truncate later settings while retaining the
+    // entire user request. A clipped request cannot match the dispatch hash.
+    let text = if let Some(request) = raw.strip_prefix("<USER_REQUEST>\n") {
+        request.rsplit_once("\n</USER_REQUEST>")?.0
+    } else {
+        raw
+    };
+    let at = chrono::DateTime::parse_from_rfc3339(step["created_at"].as_str()?).ok()?;
+    Some(Input {
+        index: step["step_index"].as_i64().filter(|n| *n >= 0)?,
+        at_ms: at.timestamp_millis(),
+        hash: format!("{:x}", Sha256::digest(text)),
+    })
+}
+
+/// Newest input on or before a specific model step. An unreadable intervening
+/// record could be another user turn, so it breaks the chain of evidence.
+fn input_step(log: &Transcript, end: i64) -> Option<Value> {
+    for line in log.lines().rev().filter(|l| !l.is_empty()) {
+        let step: Value = serde_json::from_slice(line).ok()?;
+        if step["step_index"].as_i64()? > end {
+            continue;
+        }
+        if step["type"].as_str()? == "USER_INPUT" {
+            return Some(step);
+        }
+    }
+    None
+}
+
+fn turn_input(log: &Transcript, end: i64, compact: &Path) -> Option<Input> {
+    let step = input_step(log, end)?;
+    if !step["truncated_fields"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|f| f == "content"))
+    {
+        return user_input(&step);
+    }
+    let full = compact.with_file_name("transcript_full.jsonl");
+    if full.canonicalize().ok().as_ref() != Some(&full) {
+        return None;
+    }
+    let full_log = Transcript::read(&full, REPLY_LIMIT).ok()??;
+    let index = step["step_index"].as_i64()?;
+    let full_step = input_step(&full_log, index)?;
+    if full_step["step_index"] != index
+        || full_step["created_at"] != step["created_at"]
+        || full_step["truncated_fields"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|v| v == "content"))
+    {
+        return None;
+    }
+    user_input(&full_step)
+}
+
+pub(crate) struct Dispatch {
+    launch: String,
+    conversation: Option<String>,
+    home: PathBuf,
+    task: Option<i64>,
+    after_step: Option<i64>,
+    at_ms: i64,
+    hash: String,
+}
+
+impl Dispatch {
+    pub(crate) fn begin(
+        history: &history::History,
+        agent: &crate::core::Terminal,
+        task: Option<i64>,
+        prompt: &str,
+    ) -> Option<Self> {
+        Self::begin_at(
+            history,
+            agent.launch_key()?,
+            task,
+            prompt,
+            PathBuf::from(env::var_os("HOME")?),
+        )
+    }
+
+    fn begin_at(
+        history: &history::History,
+        key: &str,
+        task: Option<i64>,
+        prompt: &str,
+        home: PathBuf,
+    ) -> Option<Self> {
+        let db = history.db().ok()?;
+        let conversation: Option<String> = db
+            .query_row(
+                "SELECT coalesce(s.conversation,l.usage_thread) FROM journal l
+             LEFT JOIN antigravity_sessions s ON s.launch=l.id
+             WHERE l.launch_key=? AND json_extract(CASE WHEN json_valid(l.launch_runtime)
+                THEN l.launch_runtime END,'$.harness')='Antigravity CLI'",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()??;
+        drop(db);
+        let after_step = conversation.as_deref().and_then(|id| baseline(&home, id));
+        let hash = format!("{:x}", Sha256::digest(prompt));
+        let at_ms = history::now();
+        if let Some(task) = task {
+            history.db().ok()?.execute(
+                "INSERT OR REPLACE INTO antigravity_dispatches(task,launch,conversation,dispatched_ms,after_step,prompt_hash)
+                 VALUES (?,?,?,?,?,?)", params![task,key,conversation,at_ms,after_step,hash],
+            ).ok()?;
+        }
+        Some(Self {
+            launch: key.into(),
+            conversation,
+            home,
+            task,
+            after_step,
+            at_ms,
+            hash,
+        })
+    }
+
+    pub(crate) fn observed(&self, history: &history::History) -> bool {
+        let bound = history.db().ok().and_then(|db| db.query_row(
+            "SELECT coalesce(s.conversation,l.usage_thread) FROM journal l LEFT JOIN antigravity_sessions s ON s.launch=l.id
+             WHERE l.launch_key=?", [&self.launch], |r| r.get::<_,Option<String>>(0),
+        ).ok().flatten());
+        let Some(id) = bound.filter(|id| self.conversation.as_ref().is_none_or(|old| old == id))
+        else {
+            return false;
+        };
+        let Some(path) = compact_path(&self.home, &id) else {
+            return false;
+        };
+        let Some(log) = Transcript::read(&path, START_LIMIT).ok().flatten() else {
+            return false;
+        };
+        // Require a complete appended record. The provider timestamps to seconds.
+        if !log.bytes.ends_with(b"\n") {
+            return false;
+        }
+        let after_step = self.after_step.or_else(|| history.db().ok()?.query_row(
+            "SELECT after_step FROM antigravity_dispatches WHERE task=? AND launch=? AND conversation=? AND dispatched_ms=?",
+            params![self.task,self.launch,id,self.at_ms], |r| r.get::<_,Option<i64>>(0),
+        ).optional().ok().flatten().flatten());
+        turn_input(&log, i64::MAX, &path).is_some_and(|input| {
+            input.hash == self.hash
+                && input.at_ms <= history::now()
+                && input.at_ms >= self.at_ms - 999
+                && after_step.map_or(input.at_ms >= self.at_ms, |n| input.index > n)
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -260,7 +536,7 @@ fn capture_stop(
         return Ok(());
     }
     let id = stop.conversation_id;
-    if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+    if !valid_id(&id) {
         return Ok(());
     }
     let reported = stop
@@ -323,10 +599,25 @@ fn capture_stop(
     let (session, turn) = usage_log.map(|log| log.usage(found.index)).unwrap_or_default();
     let mut conn = history::connection(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM journal WHERE reply_for=? AND event_key=?)",
+        params![launch,key], |r| r.get(0))?;
     if !history::publish_reply_on(&tx, launch, "Antigravity CLI", &found.text, Some(&key))
         .map_err(|_| "Could not save the reply.")?
     {
         return Err("Unknown bot launch.".into());
+    }
+    if !existing && let Some(input) = usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, &expected_real)) {
+        // A Stop can precede the transport result or be replayed days later. Bind
+        // only a unique dispatch of this exact input in this launch and time window.
+        tx.execute(
+            "INSERT OR IGNORE INTO task_reply_receipts(task,reply)
+             SELECT min(d.task),r.id FROM antigravity_dispatches d JOIN journal r ON r.reply_for=d.launch
+             WHERE d.launch=?1 AND r.event_key=?2 AND d.prompt_hash=?3 AND (d.conversation IS NULL OR d.conversation=?4)
+               AND d.dispatched_ms BETWEEN ?5-135000 AND ?5+999
+               AND ((d.after_step IS NULL AND d.dispatched_ms<=?5) OR d.after_step<?6)
+             HAVING count(*)=1",
+            params![launch,key,input.hash,id,input.at_ms,input.index],
+        )?;
     }
     if let Some(report) = turn {
         tx.execute("UPDATE journal SET usage_thread=?3, session_usage=?4 WHERE reply_for=?1 AND event_key=?2",
@@ -458,6 +749,183 @@ fn final_step<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<FinalStep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CONVERSATION: &str = "00000000-0000-0000-0000-000000000001";
+    const OTHER: &str = "00000000-0000-0000-0000-000000000002";
+
+    fn dispatch_fixture() -> (tempfile::TempDir, history::History, i64, Dispatch, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = history::History::open_at(&tmp.path().join("db")).unwrap();
+        let (launch, key) = db
+            .start_launch(
+                "core",
+                "bot",
+                "Audit",
+                None,
+                r#"{"harness":"Antigravity CLI"}"#,
+                "",
+            )
+            .unwrap()
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "UPDATE journal SET usage_thread=? WHERE id=?",
+                params![CONVERSATION, launch],
+            )
+            .unwrap();
+        let terminal =
+            serde_json::from_value(json!({"address":"t1","state":"live","created_ms":1})).unwrap();
+        db.finish(launch, history::State::Sent, None, Some(&terminal))
+            .unwrap();
+        let (task, _) = db
+            .start_task("core", &terminal, "Audit", None, false, &[])
+            .unwrap();
+        let dir = tmp
+            .path()
+            .join(".gemini/antigravity-cli/brain")
+            .join(CONVERSATION)
+            .join(LOGS);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        fs::write(&file, b"{\"step_index\":4,\"type\":\"CHECKPOINT\"}\n").unwrap();
+        let probe = Dispatch::begin_at(&db, &key, Some(task), "Audit", tmp.path().to_owned()).unwrap();
+        (tmp, db, task, probe, file)
+    }
+
+    fn input_line(prompt: &str, step: i64, at: i64) -> String {
+        json!({"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":step,
+            "created_at":chrono::DateTime::from_timestamp_millis(at).unwrap().to_rfc3339(),
+            "content":format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<SETTINGS_CHANGE/>")})
+        .to_string()
+            + "\n"
+    }
+
+    #[tokio::test]
+    async fn transcript_input_confirms_send_before_screen_recovery() {
+        let (_tmp, db, task, probe, file) = dispatch_fixture();
+        fs::write(&file, input_line("Audit", 5, probe.at_ms)).unwrap();
+        let agent =
+            serde_json::from_value(json!({"address":"t1","state":"live","created_ms":1})).unwrap();
+        let sent = serde_json::from_value(json!({"started":false,"status":"idle"})).unwrap();
+        let core = crate::core::Core(PathBuf::new()); // No screen or RPC connection.
+        let result = core
+            .recover_send(
+                &agent,
+                "Audit",
+                "Audit",
+                sent,
+                || probe.observed(&db),
+                |_| panic!("duplicate write"),
+            )
+            .await;
+        assert_eq!(
+            crate::finish_task(&db, task, result).unwrap().started,
+            Some(true)
+        );
+        assert_eq!(
+            db.db()
+                .unwrap()
+                .query_row("SELECT state FROM journal WHERE id=?", [task], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "sent"
+        );
+    }
+
+    #[test]
+    fn transcript_probe_rejects_stale_unrelated_and_incomplete_input() {
+        let (_tmp, db, _, probe, file) = dispatch_fixture();
+        let good = input_line("Audit", 5, probe.at_ms);
+        for bad in [
+            input_line("Other", 5, probe.at_ms),
+            input_line("Audit", 4, probe.at_ms),
+            input_line("Audit", 5, probe.at_ms - 5000),
+            good.trim_end().into(),
+            format!("{good}{{bad\n"),
+        ] {
+            fs::write(&file, bad).unwrap();
+            assert!(!probe.observed(&db));
+        }
+        fs::remove_file(&file).unwrap();
+        assert!(!probe.observed(&db));
+        fs::write(&file, &good).unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "UPDATE journal SET usage_thread=? WHERE launch_key=?",
+                params![OTHER, probe.launch],
+            )
+            .unwrap();
+        assert!(!probe.observed(&db));
+    }
+
+    #[test]
+    fn stop_reconciles_exact_dispatch_once_in_either_commit_order() {
+        for (finish_first, initial, expected) in [
+            (true, history::State::StartNotObserved, "sent"),
+            (false, history::State::StartNotObserved, "sent"),
+            (true, history::State::NotSent, "not_sent"),
+        ] {
+            let (tmp, db, task, probe, file) = dispatch_fixture();
+            let workspace = tmp.path().join("bot");
+            fs::create_dir(&workspace).unwrap();
+            fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+            let (other, _) = db
+                .start_launch("core", "other", "Audit", None, "{}", "")
+                .unwrap()
+                .unwrap();
+            db.finish(other, history::State::StartNotObserved, None, None)
+                .unwrap();
+            let model = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":6,"content":"Finished."});
+            fs::write(
+                &file,
+                format!("{}{model}\n", input_line("Audit", 5, probe.at_ms)),
+            )
+            .unwrap();
+            let hook = json!({"workspacePaths":[workspace],"conversationId":CONVERSATION,"transcriptPath":file,
+                "terminationReason":"model_stop"}).to_string();
+            let stop =
+                || capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &hook).unwrap();
+            db.db().unwrap().execute("INSERT INTO bot_outbox(bot,text,cause,state,created_ms,give_up_ms,task,delivery_receipt)
+                VALUES ('bot','Audit','outcome','typing',0,?1,?2,'uncertain')",params![i64::MAX, task]).unwrap();
+            if !finish_first {
+                stop();
+            }
+            db.finish(task, initial, None, None).unwrap();
+            stop();
+            stop();
+            if expected == "sent" {
+                crate::bots::write(&db, crate::bots::rules::give_up).unwrap();
+                assert_eq!(
+                    db.db()
+                        .unwrap()
+                        .query_row(
+                            "SELECT delivery_receipt FROM bot_outbox WHERE task=?",
+                            [task],
+                            |r| r.get::<_, String>(0)
+                        )
+                        .unwrap(),
+                    "acknowledged"
+                );
+            }
+            let db = db.db().unwrap();
+            let state = |id| {
+                db.query_row("SELECT state FROM journal WHERE id=?", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap()
+            };
+            assert_eq!(state(task), expected);
+            assert_eq!(state(other), "start_not_observed");
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM journal WHERE kind='reply'", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn saves_only_the_current_final_model_text() {
