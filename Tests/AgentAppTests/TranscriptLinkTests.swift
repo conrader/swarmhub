@@ -5,7 +5,7 @@ import Testing
 
 @MainActor struct TranscriptLinkTests {
     private let pull = "https://github.com/conrader/swarmhub/pull/389"
-    private let tokenPage = "https://github.com/settings/tokens/new?scopes=write:packages,read:packages&description=serwerDMT-ghcr-browser-box"
+    private let tokenPage = "https://github.com/settings/tokens/new?scopes=write:packages,read:packages&description=example-host-ghcr-browser-box"
 
     private func mounted<Content: View>(_ markdown: String,
                                         target: (AppStore, ChatMessage) -> ConversationActionTarget? = { _, _ in nil },
