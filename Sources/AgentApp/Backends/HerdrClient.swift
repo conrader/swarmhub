@@ -645,12 +645,17 @@ struct HerdrClient: Sendable {
 
     /// Adds `text` to the turn `agent` is working on now, whoever started it: a check-in, a mission cycle, another bot.
     /// Throws when that turn ended or cannot take it; the caller then keeps the message queued.
-    func steerCurrentTurn(of agent: Agent, core: String, text: String) async throws {
+    /// `files` go the way a normal turn's do: the server stages them in the agent's terminal and lists their paths
+    /// after the text. Only for a server whose Core stages files (`Workspace.attachments`).
+    func steerCurrentTurn(of agent: Agent, core: String, text: String, files: [TaskFile] = []) async throws {
         struct Receipt: Decodable { let delivered: Bool }
-        try Self.validateMessage(text)
-        let body = ["text": Self.plain(text, bytes: Int.max), "expected_core": core, "reference": "current"]
+        let value = text.isEmpty && !files.isEmpty ? "Read the attached files." : text
+        try Self.validateMessage(value)
+        try TaskFile.validate(files)
+        let body = ["text": Self.plain(value, bytes: Int.max), "expected_core": core, "reference": "current"]
+        let path = "/api/agents/\(agent.address)/\(agent.createdMs)/steer"
         do {
-            let receipt: Receipt = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/steer", body)
+            let receipt: Receipt = files.isEmpty ? try await post(path, body) : try await postFileTask(path + "/with-files", body, files: files)
             guard receipt.delivered else { throw Failure.unconfirmedDelivery }
         } catch Failure.http(let code, _) where code >= 500 { throw Failure.unconfirmedDelivery }
     }
