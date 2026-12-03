@@ -137,7 +137,7 @@ extension AppStore {
         let workspace: HerdrClient.Workspace
         do {
             sourceClient = try herdrClient(for: source)
-            workspace = try await sourceClient.workspace(includingCodejobs: true)
+            workspace = try await sourceClient.workspace()
         } catch {
             try Task.checkCancellation()
             throw HerdrMoveSourceUnavailable(server: source, underlying: error)
@@ -165,7 +165,7 @@ extension AppStore {
         let changes = targets.compactMap { bot -> HerdrServerMoveRecord.Change? in
             let agentNames = herdrExistingAgentNames(for: bot)
             let agents = moveAgents(named: agentNames, in: workspace)
-            if bot.goal?.state.active == true || workspace.codejobActivity?.hosts?.contains(where: { $0.jobs.contains { $0.owner == bot.id } }) == true {
+            if bot.goal?.state.active == true {
                 skipped.append(bot.name)
                 return nil
             }

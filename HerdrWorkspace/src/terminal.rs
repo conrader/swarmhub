@@ -37,8 +37,6 @@ pub fn routes() -> Router<Workspace> {
         .route("/attach/{id}/{created}", get(upgrade))
         .route("/terminal-preview", get(|| async { axum::response::Html(include_str!("../web/terminal-preview.html")) }))
         .route("/terminal-preview.js", get(|| async { js(include_str!("../web/terminal-preview.js")) }))
-        .route("/job-log", get(|| async { axum::response::Html(include_str!("../web/job-log.html")) }))
-        .route("/job-log.js", get(|| async { js(include_str!("../web/job-log.js")) }))
         .route(
             "/chat-model.js",
             get(|| async { js(include_str!("../web/chat-model.js")) }),
@@ -97,7 +95,7 @@ pub(super) fn forwarded_resource(path: &str, headers: &HeaderMap) -> bool {
     if path.starts_with("/attach/") {
         return headers.get(header::ORIGIN).is_some_and(|v| v == format!("http://{host}").as_str());
     }
-    matches!(path, "/terminal-preview" | "/terminal-preview.js" | "/job-log" | "/job-log.js" | "/chat-terminal" | "/terminal.js" | "/chat-model.js"
+    matches!(path, "/terminal-preview" | "/terminal-preview.js" | "/chat-terminal" | "/terminal.js" | "/chat-model.js"
         | "/vendor/xterm.js" | "/vendor/xterm.css" | "/vendor/addon-fit.js")
 }
 
@@ -108,7 +106,7 @@ fn forwarded_terminal_accepts_its_assets_and_same_origin_attach() {
     headers.insert(header::HOST, "127.0.0.1:49152".parse().unwrap());
     assert!(forwarded_resource("/chat-terminal", &headers));
     assert!(forwarded_resource("/vendor/xterm.js", &headers));
-    assert!(forwarded_resource("/job-log", &headers) && forwarded_resource("/job-log.js", &headers));
+    assert!(forwarded_resource("/terminal-preview", &headers) && forwarded_resource("/terminal-preview.js", &headers));
     assert!(!forwarded_resource("/api/agents/t1/5/geometry", &headers));
     headers.insert("x-swarmhub-terminal-preview", "1".parse().unwrap());
     assert!(forwarded_resource("/api/agents/t1/5/geometry", &headers));

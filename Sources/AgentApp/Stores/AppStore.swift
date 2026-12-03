@@ -91,7 +91,6 @@ import UserNotifications
     @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]
     @Published var teamErrors: [String: String] = [:]
-    @Published var herdrCodejobReads: [String: HerdrCodejobRead] = [:]
     /// Each server's AI usage-limit readings, from its workspace feed.
     @Published var herdrAIQuotas: [String: [AIQuota.Row]] = [:]
     /// Each Herdr bot's newest mission, as its workspace last reported it (`AppStore+Missions.swift`).

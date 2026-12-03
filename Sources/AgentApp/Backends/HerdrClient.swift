@@ -130,7 +130,6 @@ struct HerdrClient: Sendable {
     struct Workspace: Decodable, Sendable {
         let core: String?; let version: String?; let agents: [Agent]; let templates: [Template]
         var terminalPreview: Bool? = nil
-        var codejobActivity: CodejobActivity? = nil
         /// What the workspace server says it is (`HerdrUpdates.swift`); `version` above is Herdr Core's. A server
         /// from before it said so sends none.
         var bridge: HerdrBridgeInfo? = nil
@@ -143,8 +142,6 @@ struct HerdrClient: Sendable {
         var helperResults: Bool? = nil
         var helperSessionParents: [AgentRef]? = nil
         var archivedHelperParents: [ArchivedHelperParent]? = nil
-        /// The server draws a detached worker's log as a terminal (`/job-log`); nil from 0.2.54 and older.
-        var jobLog: Bool? = nil
         /// Addresses a phone may use for this server (`SWARMHUB_REMOTE_HOSTS`), for the pairing QR code.
         var remoteHosts: [String]? = nil
         /// The AI accounts' usage limits this server's agents reported (`AIQuota`); nil from an older server.
@@ -322,9 +319,8 @@ struct HerdrClient: Sendable {
 
     // MARK: Requests
 
-    func workspace(includingCodejobs: Bool = false, endedCodejobs: Bool = false) async throws -> Workspace {
-        try await get(!includingCodejobs ? "/api/workspace"
-            : endedCodejobs ? "/api/workspace?codejobs=true&codejob_ended=true" : "/api/workspace?codejobs=true")
+    func workspace(includingHelperParents: Bool = false) async throws -> Workspace {
+        try await get(includingHelperParents ? "/api/workspace?helper_parents=true" : "/api/workspace")
     }
     func profiles() async throws -> [Profile] { try await get("/api/profiles") }
 

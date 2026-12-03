@@ -1890,14 +1890,14 @@ def smoke(hc, bridge, chrome=None):
                     archived = until(saved_sessions)
                     identity = lambda h: (h["name"], h["address"], h["created_ms"])
                     assert {identity(h) for h in archived} == {identity(first_helper), identity(second_helper)}
-                    roster = request("/api/workspace?codejobs=true")
+                    roster = request("/api/workspace?helper_parents=true")
                     assert {"address": direct["address"], "created_ms": direct["created_ms"]} in roster["helper_session_parents"]
                     assert "Launch model=chat-model" in request(f"/api/agents/{direct['address']}/{direct['created_ms']}/output")["text"]
                     parent_ref = {"address": direct["address"], "created_ms": direct["created_ms"]}
                     assert all(item["session"] != parent_ref for item in roster["archived_helper_parents"])
                     request(f"/api/agents/{direct['address']}/{direct['created_ms']}/end", {})
                     def ended_parent():
-                        current = request("/api/workspace?codejobs=true")
+                        current = request("/api/workspace?helper_parents=true")
                         return next((item for item in current["archived_helper_parents"] if item["session"] == parent_ref), None)
                     archived_owner = until(ended_parent)
                     assert archived_owner["agent"] == "direct" and archived_owner["core"] == roster["core"]

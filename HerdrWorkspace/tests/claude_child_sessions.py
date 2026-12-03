@@ -288,7 +288,7 @@ class ChildScenario:
             assert archived["details"]["reply"] == NEXT_REPLY and PARENT not in archived["transcript"]
             assert all(text in archived["transcript"] for text in (CHILD, NEXT_REPLY, "Read", "Child workspace fixture"))
             until(lambda: any(p["session"] == {"address": bot["address"], "created_ms": bot["created_ms"]}
-                              for p in request("/api/workspace?codejobs=true").get("archived_helper_parents", [])))
+                              for p in request("/api/workspace?helper_parents=true").get("archived_helper_parents", [])))
             print("Resumed the same Claude helper, observed its new assignment while working and read both runs after closing the parent.")
 
 
