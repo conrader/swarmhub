@@ -110,12 +110,17 @@ extension AppStore {
                 var replace = autoPending || staleAuto || (target.name != agent.template && (agent.template != nil || modelPending))
                 var liveModel: HerdrClient.Template.Model?
                 if !replace, target.takesModel, modelPending || !model.isEmpty {
-                    guard let reading = await refreshHerdrAgentReading(for: bot, requireFresh: true), reading.session == agent.ref, reading.core == current.core else {
-                        throw BackendError.unavailable("The running agent changed while checking its model. Please retry the message.")
+                    if let reading = await refreshHerdrAgentReading(for: bot, requireFresh: true), reading.session == agent.ref, reading.core == current.core {
+                        liveModel = reading.model
+                        if case .model(let active, _) = reading.running { replace = reading.model.map { $0.id != active } ?? modelPending }
+                        else { replace = modelPending || (reading.running == .unstated && reading.model != nil) }
+                    } else {
+                        // No reading of this session (the server could not be read, or the agent was relaunched meanwhile):
+                        // the message still goes. A pending switch goes through the checked replacement below, which
+                        // reads the workspace again; otherwise the running agent takes it.
+                        try checkChoice()
+                        replace = modelPending
                     }
-                    liveModel = reading.model
-                    if case .model(let active, _) = reading.running { replace = reading.model.map { $0.id != active } ?? modelPending }
-                    else { replace = modelPending || (reading.running == .unstated && reading.model != nil) }
                 }
                 if replace {
                     // Use the exact launch, never an agent found again by name after an asynchronous read.

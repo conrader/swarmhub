@@ -187,20 +187,6 @@ import UserNotifications
         if let intake = composerIntakes.removeValue(forKey: conversationID) { intake.discard(store: self) }
     }
 
-    func confirmHerdrAttachments(_ bots: [Bot]) async -> Bool {
-        let servers = Set(bots.filter { $0.backend == .herdr && !$0.isReadOnlyArchive }.map { herdrServer(for: $0).id })
-        do {
-            for id in servers {
-                guard let server = herdrServer(id: id), try await herdrClient(for: server).workspace().attachments == true else {
-                    throw BackendError.unavailable("This host cannot receive attachments. Update its workspace and Herdr Core, then try again.")
-                }
-            }
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
-        }
-    }
     /// Where each chat was left and whether it is away from the newest message.
     let chatScroll = ChatScrollModel()
     let keyStore: any KeyStore; let defaults: UserDefaults

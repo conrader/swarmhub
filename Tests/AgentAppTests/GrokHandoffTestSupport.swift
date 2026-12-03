@@ -47,6 +47,8 @@ final class HandoffBridge: @unchecked Sendable {
     /// What the server says it can do, the status every agent reports, and what an agent replies to a task.
     /// Set before the first request.
     var attachments = true, launchAttachments = true, codexSteer = false
+    /// The template's agent program when it starts on a chosen model (`Template.modelAgent`); it then offers `gpt-x`.
+    var modelAgent: String? = nil
     var agentState: String? = nil
     var answers: @Sendable (String) -> String? = { _ in "ok" }
     /// The agent names this server refuses to start.
@@ -158,7 +160,8 @@ final class HandoffBridge: @unchecked Sendable {
         let pieces = path.split(separator: "/").map(String.init)
         return lock.withLock { () -> (Int, Any) in
             if method == "GET", path == "/api/workspace" {
-                let template: [String: Any] = ["name": "tpl-one", "description": "", "error": NSNull(), "runtime": ["harness": codexSteer ? "Codex" : "Agent One", "provider": NSNull(), "model": NSNull()]]
+                var template: [String: Any] = ["name": "tpl-one", "description": "", "error": NSNull(), "runtime": ["harness": codexSteer ? "Codex" : "Agent One", "provider": NSNull(), "model": NSNull()]]
+                if let modelAgent { template["model_agent"] = modelAgent; template["models"] = [["id": "gpt-x", "label": "GPT X"]] }
                 let workspace: [String: Any] = ["core": "c", "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
                                                 "codex_turn_steer": codexSteer, "bot_workspaces": true, "agents": agents, "templates": [template]]
                 return (200, workspace)
