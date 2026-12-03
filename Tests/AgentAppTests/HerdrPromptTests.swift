@@ -216,6 +216,45 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         #expect(first.calls.all == ["send:First", "send:Second"])
     }
 
+    /// An image message finds its bot busy with work the app did not start. It cannot join that work (files do not go
+    /// into a turn in progress), so it waits, and its reply row is made again when the bot is free. That row said the
+    /// time it was made again (23:06 above messages from 22:51), not when the message started its turn (22:50).
+    @Test func aReplyRowMadeAgainAfterABusyWaitKeepsTheTimeItsTurnStarted() async throws {
+        let backend = ScriptedTurnBackend(steerless: true)
+        let (store, bot) = steerStore(backend)
+        let bridge = PromptBridge(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id))
+        bridge.takesCurrentSteer()
+        let served = bridge.session()
+        store.saveHerdrServer(.init(id: HerdrServer.defaultID, name: "Studio", kind: .address, address: served.address), token: "t")
+        store.herdrClientSetup = { $0.session = served.session }
+        bridge.move()
+        let started = Date(timeIntervalSince1970: 1_000_000)
+        store.now = { started }
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
+        let image = try #require(store.prepareAttachment(imageData: png, name: "Pasted image.png"))
+        #expect(store.send(text: "look", attachments: [image]))
+        try await backend.calls.wait { $0 == ["send:look"] }
+        await backend.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9)))
+        try await waitUntil { store.hasWaitingTurn(in: bot) && !store.anyTurnRunning }
+        #expect(!bot.messages.contains { $0.role == .assistant }, "the empty row goes while the message waits")
+        #expect(bridge.steered.all.isEmpty, "a message with files does not join the bot's current task")
+
+        store.now = { started.addingTimeInterval(16 * 60) }
+        #expect(store.send(text: "and moment later"))
+        bridge.ready()
+        store.sendQueuedNextMessage()
+        try await backend.calls.wait { $0 == ["send:look", "send:look"] }
+        let user = try #require(bot.messages.first { $0.content == "look" })
+        let index = try #require(bot.messages.firstIndex { $0 === user })
+        let reply = bot.messages[index + 1]
+        #expect(reply.role == .assistant && reply.metadata[TurnKey.forUser] == user.id.uuidString)
+        #expect(reply.createdAt == started)
+        await backend.emit(.token("Seen"), .completed); await backend.end()
+        try await backend.calls.wait { $0.contains("send:and moment later") }
+        await backend.emit(.token("Ok"), .completed); await backend.end()
+        try await waitUntil { !store.anyTurnRunning && !store.hasWaitingTurn(in: bot) }
+    }
+
     private func queueServerMessage(withFollower: Bool = false, response: @escaping @Sendable (Int) -> (Int, Any)) async throws
         -> (AppStore, Bot, ScriptedTurnBackend, PromptBridge) {
         let backend = ScriptedTurnBackend(steerless: true)

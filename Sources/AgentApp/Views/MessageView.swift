@@ -78,9 +78,9 @@ struct MessageView: View {
                             }
                             Text(author?.name ?? "Removed bot").font(.caption.weight(.semibold))
                                 .foregroundStyle(author?.tintInk ?? .primary).lineLimit(1)
-                            Text(message.createdAt, format: timestampFormat)
+                            Text(shownDate, format: timestampFormat)
                                 .font(.caption.monospacedDigit()).foregroundStyle(AppColor.secondaryText)
-                                .fixedSize().help(message.createdAt.formatted(date: .complete, time: .standard))
+                                .fixedSize().help(shownDate.formatted(date: .complete, time: .standard))
                         }.accessibilityElement(children: .combine)
                         Spacer(minLength: 4)
                         if offersActions { actions }
@@ -147,8 +147,12 @@ struct MessageView: View {
 
     private var showsHeading: Bool { message.role == .assistant && (author != nil || showsRemovedAuthor) }
 
+    /// A reply that continued after the person's follow-ups sits below them, so it shows when it continued, not when
+    /// its turn started.
+    private var shownDate: Date { message.continuedAt ?? message.createdAt }
+
     private var timestampFormat: Date.FormatStyle {
-        Calendar.current.isDateInToday(message.createdAt) ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day().hour().minute()
+        Calendar.current.isDateInToday(shownDate) ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day().hour().minute()
     }
 
     private var offersActions: Bool {

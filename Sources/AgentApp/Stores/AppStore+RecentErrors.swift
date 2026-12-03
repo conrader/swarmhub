@@ -48,6 +48,13 @@ extension AppStore {
         pendingError = DismissedError(id: UUID(), date: now(), botID: bot?.id, reason: reason)
     }
 
+    /// Adds to the recent errors list without an alert, for a failure the chat already shows on a message's row.
+    func recordError(reason: DismissedError.Reason, bot: Bot? = nil) {
+        guard persistenceEnabled else { return }
+        let entry = DismissedError(id: UUID(), date: now(), botID: bot?.id, reason: reason)
+        defaults.set(try? JSONEncoder().encode([entry] + Array(recentErrors.prefix(Self.recentErrorLimit - 1))), forKey: Self.recentErrorsKey)
+    }
+
     func dismissError() {
         guard let message = errorMessage else { return }
         let reason: DismissedError.Reason

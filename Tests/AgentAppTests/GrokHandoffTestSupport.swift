@@ -44,9 +44,12 @@ final class HandoffBridge: @unchecked Sendable {
     private var agents: [[String: Any]] = [], rows: [String: [[String: Any]]] = [:], posts: [Sent] = [], started = 0, historyReads = 0
     private var refusals: [String] = [], waiting: [String] = []
     private var autoModes: [String: Bool] = [:]
+    private var log: [String] = []
     /// What the server says it can do, the status every agent reports, and what an agent replies to a task.
     /// Set before the first request.
     var attachments = true, launchAttachments = true, codexSteer = false
+    /// The template's agent program when it starts on a chosen model (`Template.modelAgent`); it then offers `gpt-x`.
+    var modelAgent: String? = nil
     var agentState: String? = nil
     var answers: @Sendable (String) -> String? = { _ in "ok" }
     /// The agent names this server refuses to start.
@@ -62,6 +65,8 @@ final class HandoffBridge: @unchecked Sendable {
     var holds: @Sendable (String) -> Bool = { _ in false }
 
     var sent: [Sent] { lock.withLock { posts } }
+    /// Every request, as "METHOD /path", in order.
+    var requests: [String] { lock.withLock { log } }
     /// What the server refused, in order: the agent's name for a launch, the route for a request with files.
     var refused: [String] { lock.withLock { refusals } }
 
@@ -157,8 +162,13 @@ final class HandoffBridge: @unchecked Sendable {
         let method = request.httpMethod ?? "GET", path = request.url?.path ?? ""
         let pieces = path.split(separator: "/").map(String.init)
         return lock.withLock { () -> (Int, Any) in
+            log.append(method + " " + path)
+            if method == "POST", path.hasPrefix("/api/runtime-models/") { return (200, ["models": [["id": "gpt-x", "label": "GPT X"]]]) }
             if method == "GET", path == "/api/workspace" {
-                let template: [String: Any] = ["name": "tpl-one", "description": "", "error": NSNull(), "runtime": ["harness": codexSteer ? "Codex" : "Agent One", "provider": NSNull(), "model": NSNull()]]
+                var template: [String: Any] = ["name": "tpl-one", "description": "", "error": NSNull(), "runtime": ["harness": codexSteer ? "Codex" : "Agent One", "provider": NSNull(), "model": NSNull()]]
+                if let modelAgent {
+                    template["model_agent"] = modelAgent; template["models"] = [["id": "gpt-x", "label": "GPT X"]]; template["discover_models"] = true
+                }
                 let workspace: [String: Any] = ["core": "c", "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
                                                 "codex_turn_steer": codexSteer, "bot_workspaces": true, "agents": agents, "templates": [template]]
                 return (200, workspace)

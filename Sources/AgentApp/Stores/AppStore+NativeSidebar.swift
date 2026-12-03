@@ -271,7 +271,7 @@ extension AppStore {
         }
     }
 
-    private func scheduleFinishedHelperAutoHide(at deadline: Date, now current: Date) {
+    func scheduleFinishedHelperAutoHide(at deadline: Date, now current: Date) {
         guard launchWorkEnabled else { return }
         if let existing = turns.finishedHelperHideDeadline, existing <= deadline, turns.finishedHelperHideTask != nil { return }
         turns.finishedHelperHideTask?.cancel()

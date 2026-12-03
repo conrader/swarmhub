@@ -220,9 +220,9 @@ extension AppStore {
     }
 
     /// The one place that decides what the end of a turn means: stamps the row, writes a persisted warning line for every
-    /// failure and sets `errorMessage`. Never deletes a row.
+    /// failure and records it in the recent errors list (no alert: the row says it). Never deletes a row.
     @discardableResult func finishTurn(_ end: TurnEnd, assistant: ChatMessage, bot: Bot, in conversation: any Conversation,
-                                       alertPrefix: String = "", warn: Bool = true, alert: Bool = true) -> TurnOutcome {
+                                       warn: Bool = true, alert: Bool = true) -> TurnOutcome {
         assistant.isStreaming = false
         // The live "first tool" status ends with the turn.
         assistant.metadata["status"] = nil; assistant.metadata[TurnKey.reconnecting] = nil; assistant.metadata[TurnKey.agent] = nil
@@ -237,9 +237,10 @@ extension AppStore {
         switch end {
         case .error(HerdrClient.Failure.signInRequired(let agent, let program)):
             showSignIn(for: bot, in: conversation as? GroupChat, agent: agent, program: program)
-        case .failedByAgent(let text) where alert: presentError(alertPrefix + text, reason: .agent, bot: bot)
-        // A dropped or timed-out connection is the row's footer and warning line, never the alert.
-        case .error(let error) where alert && !TransientNetwork.isTransient(error): presentError(alertPrefix + error.localizedDescription, reason: .send, bot: bot)
+        // A turn's failure belongs to its row: the footer (with Retry when it never left the Mac) and the warning line
+        // below say it. It is kept in the recent errors list, never shown as an alert.
+        case .failedByAgent where alert: recordError(reason: .agent, bot: bot)
+        case .error(let error) where alert && !TransientNetwork.isTransient(error): recordError(reason: .send, bot: bot)
         default: break
         }
         if warn, let reason = outcome.reason {
@@ -331,6 +332,9 @@ extension AppStore {
            assistant.content.isEmpty, assistant.deliveryReceipt == nil,
            let assistantIndex = bot.messages.firstIndex(where: { $0 === assistant }) {
             bot.messages.remove(at: assistantIndex)
+            if user.metadata[TurnWaitCopy.turnStarted] == nil {
+                user.metadata[TurnWaitCopy.turnStarted] = String(assistant.createdAt.timeIntervalSince1970)
+            }
             if case .error(let busy as HerdrClient.BusySession) = end {
                 user.metadata[TurnWaitCopy.modelSwitch] = busy.waitingForModelSwitch ? "1" : nil
                 user.metadata[TurnWaitCopy.busyCore] = busy.core
