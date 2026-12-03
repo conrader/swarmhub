@@ -1035,6 +1035,14 @@ mod job_delivery {
         // Move the persisted timestamps back together to simulate a 19-minute turn.
         db.execute("UPDATE bot_outbox SET created_ms=created_ms-1140000,give_up_ms=give_up_ms-1140000", []).unwrap();
         db.execute("UPDATE bot_outbox_busy SET original_deadline_ms=original_deadline_ms-1140000", []).unwrap();
+        let unavailable = w.core.0.with_extension("unavailable");
+        fs::rename(&w.core.0, &unavailable).unwrap();
+        observe(&w).await; // One inconclusive poll after a live observation.
+        fs::rename(unavailable, &w.core.0).unwrap();
+        assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
+        agent["status"]["state"] = json!("blocked");
+        core.agents(vec![agent.clone()]);
+        observe(&w).await; // A reachable prompt retains the previously earned window.
         assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
         agent["status"]["state"] = json!("idle");
         core.agents(vec![agent]);
@@ -1048,7 +1056,7 @@ mod job_delivery {
         assert_eq!(bots::testing::at(&w.history, deadline - 1, &settings, bots::rules::give_up), 0);
         assert_eq!(bots::testing::at(&w.history, deadline, &settings, bots::rules::give_up), 1);
         let notice: String = db.query_row("SELECT text FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
-        assert!(notice.contains("its agent stayed busy for 30 minutes."));
+        assert!(notice.contains("its agent was busy when the delivery window ended (30 minutes)."));
     }
 
     #[tokio::test]
@@ -1089,6 +1097,86 @@ mod job_delivery {
         let count: i64 = db.query_row("SELECT count(*) FROM bot_history WHERE code='undelivered'
             AND text LIKE '%its agent could not be reached within 10 minutes.%'", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 2);
+    }
+
+    fn queue_ask(w: &Workspace) -> i64 {
+        let db = history::connection(w.history.file()).unwrap();
+        let (sender, _) = bots::register(&db, &bots::Registration {
+            id: "sender".into(), name: Some("Sender".into()), ..Default::default()
+        }, 1).unwrap().unwrap();
+        bots::write(&w.history, |ctx| bots::rules::send(ctx, &sender, None,
+            bots::rules::Kind::Ask, OWNER, "Does this ask reach you?", "test")).unwrap().unwrap().id
+    }
+
+    #[tokio::test]
+    async fn ask_behind_busy_outcome_keeps_its_place_and_answer_window() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent.clone()]);
+        queue_outcome(&db, OWNER, "helper outcome", history::now());
+        let ask = queue_ask(&w);
+        observe(&w).await;
+        db.execute("UPDATE bot_outbox SET created_ms=created_ms-1140000,give_up_ms=give_up_ms-1140000", []).unwrap();
+        db.execute("UPDATE bot_outbox_busy SET original_deadline_ms=original_deadline_ms-1140000", []).unwrap();
+        assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
+        agent["status"]["state"] = json!("done");
+        core.agents(vec![agent]);
+        observe(&w).await;
+        drain(&w).await;
+        assert!(core.writes()[0]["text"].as_str().unwrap().contains("helper outcome"));
+        observe(&w).await;
+        drain(&w).await; // An ask at the head can join the turn started by the outcome.
+        assert!(core.writes()[1]["text"].as_str().unwrap().contains("Does this ask reach you?"));
+        let window: i64 = db.query_row("SELECT deadline_ms-delivered_ms FROM bot_messages WHERE id=?",
+            [ask], |r| r.get(0)).unwrap();
+        assert_eq!(window, 600_000);
+    }
+
+    #[tokio::test]
+    async fn stalled_completion_releases_fifo_at_cutoff_and_remains_recoverable() {
+        let (_temp, w, core) = new_fixture();
+        let mut db = history::connection(w.history.file()).unwrap();
+        let agent = session(&w.history, OWNER, "t1", 1, "idle");
+        core.agents(vec![agent.clone()]);
+        core.state.lock().unwrap().unsupported = true;
+        let job = new_job(&mut db, "old-core", &jobs_fixture::success());
+        drain(&w).await;
+        assert_eq!(state(&w.history, &job).0, "pending");
+        queue_ask(&w);
+        drain(&w).await;
+        assert!(core.writes().is_empty());
+        db.execute("UPDATE bot_outbox SET give_up_ms=? WHERE id IN (SELECT outbox FROM job_deliveries)",
+            [history::now()]).unwrap();
+        bots::write(&w.history, bots::rules::give_up).unwrap();
+        drain(&w).await;
+        assert!(core.writes()[0]["text"].as_str().unwrap().contains("Does this ask reach you?"));
+        let inbox = command(&w, &agent, Ask::CompletionInbox { id: Some(event_id(&job)) }).await.unwrap();
+        assert!(inbox.contains(&job));
+        core.state.lock().unwrap().unsupported = false;
+        core.agents(vec![agent]);
+        ready(&w.history);
+        drain(&w).await;
+        assert_eq!(state(&w.history, &job).0, "offered");
+        assert!(core.writes()[1]["text"].as_str().unwrap().contains(&event_id(&job)));
+    }
+
+    #[test]
+    fn fifo_migration_reopens_v98_with_existing_backoff() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("v98.sqlite3");
+        let db = Connection::open(&file).unwrap();
+        let migrations = history::migrations();
+        for script in &migrations[..98] { db.execute_batch(script).unwrap(); }
+        let id = queue_outcome(&db, OWNER, "existing", 123);
+        db.execute("UPDATE bot_outbox SET retry_after_ms=567 WHERE id=?", [id]).unwrap();
+        for _ in 0..2 { db.execute_batch(migrations[98]).unwrap(); }
+        drop(db);
+        let db = Connection::open(file).unwrap();
+        assert_eq!(schema(&db), 99);
+        assert_eq!(db.query_row("SELECT give_up_ms,retry_after_ms FROM bot_outbox
+            JOIN bot_outbox_undelivered USING(id) WHERE id=?", [id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))
+            .unwrap(), (600123, 567));
     }
 
     #[tokio::test]

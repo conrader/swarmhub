@@ -1105,6 +1105,14 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
 
 /// Gives up what has waited too long to be typed.
 pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+    // A job remains in the completion inbox until acknowledged and can be
+    // offered to a later launch. Bound its FIFO slot independently of that
+    // durable lifecycle. Never retire an offer while its send is in flight.
+    let jobs = ctx.db.execute("UPDATE bot_outbox AS o SET state='failed',
+        detail='The delivery window ended. The job remains in the completion inbox.'
+        FROM job_deliveries d WHERE d.outbox=o.id AND d.state IN ('pending','uncertain')
+        AND o.state IN ('pending','typing') AND o.give_up_ms<=?1
+        AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)", [ctx.now])?;
     // The journal can settle after the transport returns or the workspace restarts.
     // Read it before expiring an attempt or running the check-in's answer timer.
     let settled = ctx.db.prepare_cached(
@@ -1136,19 +1144,20 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     for id in &late {
         expire_pending(ctx, *id)?;
     }
-    Ok(uncertain + late.len())
+    Ok(jobs + uncertain + late.len())
 }
 
 fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
-    let (window_ms, busy): (i64, bool) = ctx.db.query_row(
-        "SELECT give_up_ms-created_ms, EXISTS(SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id)
+    let (window_ms, reason): (i64, Option<String>) = ctx.db.query_row(
+        "SELECT give_up_ms-created_ms, (SELECT reason FROM bot_outbox_busy WHERE outbox=o.id)
          FROM bot_outbox o WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let window = notes::span(window_ms.max(0) as u64 / 1000);
-    let why = if busy {
-        format!("its agent stayed busy for {window}.")
-    } else {
-        format!("its agent could not be reached within {window}.")
+    let why = match reason.as_deref() {
+        Some("working") => format!("its agent was busy when the delivery window ended ({window})."),
+        Some("prompt") => format!("its agent was waiting at a prompt when the delivery window ended ({window})."),
+        Some("ready") => format!("the delivery window ended ({window}) while it was queued after a busy turn."),
+        _ => format!("its agent could not be reached within {window}."),
     };
     untyped(ctx, id, &why)
 }

@@ -336,47 +336,81 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
 
 const BUSY_WINDOW_MS: i64 = 30 * 60 * 1_000;
 
+/// Release only delays imposed by a turn. Keep the saved deadline until the
+/// attempt succeeds or transport fails, so a long turn can finish after 10m.
+fn ready_after_busy(ctx: &super::Ctx<'_>, bot: &str, before: Option<i64>) -> rusqlite::Result<()> {
+    ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=0 WHERE bot=?1 AND state='pending'
+        AND (?2 IS NULL OR id<?2) AND retry_after_ms!=0 AND id IN (SELECT outbox FROM bot_outbox_busy)",
+        params![bot, before])?;
+    ctx.db.execute("UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?3 WHERE outbox IN
+        (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending' AND (?2 IS NULL OR id<?2))",
+        params![bot, before, ctx.now])?;
+    Ok(())
+}
+
 /// An exchange reply can join its caller's turn. A background outcome needs a
-/// new turn, and FIFO also holds any later replies behind it.
+/// new turn, and FIFO also holds asks and other deliveries queued behind it.
 fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
-    ctx.db.execute(
-        "INSERT OR IGNORE INTO bot_outbox_busy(outbox,original_deadline_ms)
-         SELECT id,give_up_ms FROM bot_outbox o WHERE bot=?1 AND state='pending' AND cause='outcome'
-           AND o.id >= (SELECT min(first.id) FROM bot_outbox first WHERE first.bot=?1
-               AND first.cause='outcome' AND first.message IS NULL AND first.state='pending'
-               AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=first.id AND d.state='acknowledged'))
-           AND give_up_ms>?2 AND retry_after_ms<=?2
-           AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)
-           AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)",
-        params![bot, ctx.now],
+    let first: Option<i64> = ctx.db.query_row(
+        "SELECT min(o.id) FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
+         WHERE o.bot=?1 AND o.state='pending' AND o.cause='outcome' AND o.message IS NULL
+           AND (d.outbox IS NULL OR (d.state='pending' AND d.blocker=?2))",
+        params![bot, Blocker::Busy.text()], |r| r.get(0),
     )?;
+    ready_after_busy(ctx, bot, first)?;
+    let Some(first) = first else { return Ok(()); };
+    ctx.db.execute(
+        "INSERT OR IGNORE INTO bot_outbox_busy(outbox,original_deadline_ms,last_live_ms)
+         SELECT id,give_up_ms,?2 FROM bot_outbox o WHERE bot=?1 AND state='pending' AND id>=?3
+           AND give_up_ms>?2 AND retry_after_ms<=?2
+           AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id
+               AND (d.state!='pending' OR d.blocker IS NOT ?4))
+           AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)",
+        params![bot, ctx.now, first, Blocker::Busy.text()],
+    )?;
+    ctx.db.execute("UPDATE bot_outbox_busy SET reason='working',last_live_ms=?3 WHERE outbox IN
+        (SELECT id FROM bot_outbox WHERE bot=?1 AND id>=?2 AND state='pending')",
+        params![bot, first, ctx.now])?;
     ctx.db.execute(
         "UPDATE bot_outbox SET give_up_ms=created_ms+?3,retry_after_ms=?2+5000
-         WHERE bot=?1 AND state='pending' AND id IN (SELECT outbox FROM bot_outbox_busy)
+         WHERE bot=?1 AND id>=?4 AND state='pending' AND id IN (SELECT outbox FROM bot_outbox_busy)
            AND (give_up_ms!=created_ms+?3 OR retry_after_ms<=?2)",
-        params![bot, ctx.now, BUSY_WINDOW_MS],
+        params![bot, ctx.now, BUSY_WINDOW_MS, first],
     )?;
     Ok(())
 }
 
-fn update_turn(ctx: &super::Ctx<'_>, target: &str, status: Option<&str>) -> rusqlite::Result<()> {
-    match status {
-        Some("working") => defer_busy(ctx, target),
-        Some("idle" | "done") => {
-            ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=0 WHERE bot=?1 AND state='pending'
-                AND retry_after_ms!=0 AND id IN (SELECT outbox FROM bot_outbox_busy)", [target])?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn { Working, Ready, Prompt, Offline, Unknown }
+
+fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Result<()> {
+    match turn {
+        Turn::Working => defer_busy(ctx, target),
+        Turn::Ready => {
+            ready_after_busy(ctx, target, None)?;
             ctx.db.execute("UPDATE job_deliveries SET retry_ms=0,blocker=NULL
                 WHERE state!='acknowledged' AND blocker=?2 AND outbox IN
                 (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')",
                 params![target, Blocker::Busy.text()])?;
             Ok(())
         }
-        _ => {
-            // A previous healthy turn cannot keep an offline recipient alive.
+        Turn::Prompt => {
+            // A prompt is reachable. Keep previously earned time without granting a new extension.
+            ctx.db.execute("UPDATE bot_outbox_busy SET reason='prompt',last_live_ms=?2 WHERE outbox IN
+                (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')", params![target, ctx.now])?;
+            Ok(())
+        }
+        Turn::Offline | Turn::Unknown => {
+            // A missing launch is affirmative evidence. Allow one short recheck for
+            // an inconclusive Core read after a recently observed healthy turn.
+            let cutoff = if turn == Turn::Offline { i64::MAX } else { ctx.now - 5000 };
             ctx.db.execute("UPDATE bot_outbox AS o SET give_up_ms=b.original_deadline_ms
-                FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'", [target])?;
-            ctx.db.execute("DELETE FROM bot_outbox_busy WHERE outbox IN
-                (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')", [target])?;
+                FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
+                AND b.last_live_ms<=?2", params![target, cutoff])?;
+            ctx.db.execute("DELETE FROM bot_outbox_busy WHERE last_live_ms<=?2 AND outbox IN
+                (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')", params![target, cutoff])?;
+            ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=?2+2000 WHERE bot=?1 AND state='pending'
+                AND retry_after_ms<=?2 AND id IN (SELECT outbox FROM bot_outbox_busy)", params![target, ctx.now])?;
             Ok(())
         }
     }
@@ -390,8 +424,8 @@ pub(crate) async fn observe_turns(
 ) -> Result<(), crate::StoreError> {
     let targets: Vec<String> = w.history.db()?.prepare_cached(
         "SELECT DISTINCT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot
-         WHERE o.state='pending' AND o.cause='outcome' AND NOT b.sleeping
-           AND (o.message IS NULL OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
+         WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
+           OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged')",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut watching = BTreeSet::new();
@@ -404,11 +438,19 @@ pub(crate) async fn observe_turns(
                     .map(|index| &agents[index]),
                 _ => None,
             };
-            let status = agent.filter(|a| a.launch_key().is_some_and(|key|
-                matches!(w.approvals.waits_on(key), Ok(false))))
-                .and_then(|a| a.status.as_ref()).map(|s| s.state.as_str());
-            super::write(&w.history, |ctx| update_turn(ctx, &target, status))?;
-            if status == Some("working") && hello.as_ref().is_ok_and(|h| h.supports("events.subscribe"))
+            let turn = match agent {
+                None if hello.is_err() || agents.is_err() => Turn::Unknown,
+                None => Turn::Offline,
+                Some(a) => match (a.status.as_ref().map(|s| s.state.as_str()),
+                    a.launch_key().and_then(|key| w.approvals.waits_on(key).ok())) {
+                    (Some("blocked"), _) | (_, Some(true)) => Turn::Prompt,
+                    (Some("working"), Some(false)) => Turn::Working,
+                    (Some("idle" | "done"), Some(false)) => Turn::Ready,
+                    _ => Turn::Unknown,
+                },
+            };
+            super::write(&w.history, |ctx| update_turn(ctx, &target, turn))?;
+            if matches!(turn, Turn::Working | Turn::Prompt) && hello.as_ref().is_ok_and(|h| h.supports("events.subscribe"))
                 && let Some(agent) = agent
             {
                 watching.insert(agent.address.clone());
@@ -970,7 +1012,13 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
         || w.approvals.waits_on(launch).unwrap_or(true)
     {
-        return Outcome::Later;
+        let _ = super::write(&w.history, |ctx| {
+            update_turn(ctx, &item.bot, Turn::Prompt)?;
+            ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=?2+5000 WHERE id=?1 AND state='pending'",
+                params![item.id, ctx.now])?;
+            Ok(())
+        });
+        return Outcome::Deferred;
     }
     if item.background_outcome && agent.status.as_ref().is_some_and(|s| s.state == "working") {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
