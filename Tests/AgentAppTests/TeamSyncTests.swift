@@ -165,6 +165,83 @@ struct TeamSyncTests {
         #expect(serverInstructions() == changed && store.teamSyncNotice(for: bot) == nil)
     }
 
+    @MainActor @Test func aChangedAboutYouReachesTheServerOnceUnderItsPersona() async throws {
+        let row = LockedValue<Data?>(nil)
+        let writes = AwaitableLog<Data>()
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (200, ["bots": Self.object(row.current).map { [$0] } ?? []])
+            case ("POST", "/api/bots"):
+                guard let sent = (Self.object(request.bodyData)?["bots"] as? [[String: Any]])?.first,
+                      let data = try? JSONSerialization.data(withJSONObject: sent) else { return (422, [:]) }
+                writes.append(data)
+                var bot = Self.object(row.current) ?? ["revision": 0]
+                for (key, value) in sent where key != "base_revision" && key != "base" { bot[key] = value }
+                bot["revision"] = (bot["revision"] as? Int ?? 0) + 1
+                _ = row.swap(try? JSONSerialization.data(withJSONObject: bot))
+                return (200, ["bots": [bot]])
+            default: return (404, [:])
+            }
+        }
+        let bot = Bot(name: "Builder", persona: "Use model 6.1.", backend: .herdr)
+        let id = bot.id.uuidString.lowercased()
+        store.bots = [bot]
+        #expect(try await store.ensureTeam(server))
+        #expect(writes.all.count == 1)
+        // Edited on the server.
+        var edited = try #require(Self.object(row.current))
+        edited["instructions"] = (edited["instructions"] as? String ?? "").replacingOccurrences(of: "6.1", with: "6.2")
+        edited["revision"] = (edited["revision"] as? Int ?? 0) + 1
+        _ = row.swap(try JSONSerialization.data(withJSONObject: edited))
+        store.teamFeedRevisions[server.id] = [id: Int64(edited["revision"] as? Int ?? 0)]
+        // About you changes on this Mac.
+        store.aboutYou = "Goes by Sam."
+        #expect(try await store.ensureTeam(server))
+        try #require(writes.all.count == 2)
+        let sent = try #require(Self.object(writes.all[1]))
+        #expect(Set(sent.keys) == ["id", "instructions", "base_revision", "base"])
+        let instructions = try #require(sent["instructions"] as? String)
+        #expect(TeamSync.persona(of: instructions) == "Use model 6.2." && instructions.contains("Goes by Sam."))
+        #expect(bot.persona == "Use model 6.2.")
+        // Nothing changed since: nothing is sent again.
+        #expect(try await store.ensureTeam(server))
+        #expect(try await store.ensureTeam(server))
+        #expect(writes.all.count == 2)
+    }
+
+    @MainActor @Test func aBotRemovedOnTheServerInAnEarlierBatchIsNotSentAgain() async throws {
+        let posts = AwaitableLog<Data>()
+        let bots = (0..<25).map { Bot(name: "Bot \($0)", persona: "Build things carefully. " + String(repeating: "word ", count: 1_300), backend: .herdr) }
+        let first = bots[0].id.uuidString.lowercased()
+        let (store, server, _) = store { request in
+            switch (request.httpMethod, request.url?.path) {
+            case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
+            case ("GET", "/api/bots"): return (200, ["bots": []])
+            case ("POST", "/api/bots"):
+                guard let data = request.bodyData else { return (422, [:]) }
+                posts.append(data)
+                let ids = ((Self.object(data)?["bots"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
+                // The first bot was removed on the server: its batch says so, the later one does not.
+                guard ids.contains(first) else { return (200, ["bots": []]) }
+                return (200, ["bots": [], "conflicts": [["id": first, "conflict": true, "removed": true, "bot": ["id": first, "name": "Bot 0",
+                    "agent_name": "bot-0", "template": "", "model": "", "instructions": "x", "projects": [], "main": false,
+                    "takes_messages": true, "takes_initiative": true, "notifications": true, "revision": 4]]]])
+            default: return (404, [:])
+            }
+        }
+        store.bots = bots
+        _ = try await store.ensureTeam(server)
+        let firstRound = posts.all.count
+        #expect(firstRound >= 2, "the bots go in more than one batch")
+        _ = try await store.ensureTeam(server)
+        let resent = posts.all.dropFirst(firstRound).contains { data in
+            ((Self.object(data)?["bots"] as? [[String: Any]]) ?? []).contains { $0["id"] as? String == first }
+        }
+        #expect(!resent, "a bot removed on the server is not sent again")
+        #expect(store.teamSyncNotice(for: bots[0]) == "Removed on the server: Bot 0")
+    }
+
     // MARK: The bot's own instructions, apart from the notes each Mac adds
 
     private func member(persona: String, notes: String, revision: Int64? = nil) -> Member {
@@ -175,7 +252,8 @@ struct TeamSyncTests {
         let synced = member(persona: "Use model 6.1.", notes: "Choice cards for the person: old wording.", revision: 4)
         let server = member(persona: "Use model 6.2.", notes: "Choice cards for the person: another Mac's wording.", revision: 5)
         let local = member(persona: "Use model 6.1.", notes: "Choice cards for the person: this Mac's wording.")
-        let plan = TeamSync.plan(local: local, synced: synced, server: server)
+        // This Mac sent its notes before: another Mac's notes on the server are no change of this Mac's.
+        let plan = TeamSync.plan(local: local, synced: synced, server: server, notesSent: "Choice cards for the person: this Mac's wording.")
         #expect(plan.send == nil)
         let adopted = try #require(plan.adopt)
         #expect(TeamSync.persona(of: adopted.instructions) == "Use model 6.2.")
@@ -190,28 +268,71 @@ struct TeamSyncTests {
         #expect(TeamSync.persona(of: "Just a persona.\n\nWith two paragraphs.") == "Just a persona.\n\nWith two paragraphs.")
         let local = member(persona: "Use model 6.1.", notes: "\(HerdrBackend.choiceMarker): new wording.")
         let plan = TeamSync.plan(local: local, synced: nil, server: member(instructions: old, revision: 9))
-        #expect(plan.send == nil)
         #expect(TeamSync.persona(of: try #require(plan.adopt).instructions) == "Use model 6.2.")
-        // The same persona under an old notes block is no edit: nothing to adopt, nothing to send.
+        // The server's persona is kept; this Mac's notes, never sent from it, go after it once.
+        let rewritten = TeamSync.instructions(persona: "Use model 6.2.", notes: "\(HerdrBackend.choiceMarker): new wording.")
+        #expect(plan.send?.fields == TeamSync.Fields(instructions: rewritten))
+        #expect(plan.send?.base == TeamSync.Fields(instructions: old) && plan.send?.baseRevision == 9)
+        // The same persona under an old notes block is no edit of it: nothing to adopt, only the notes go.
         let same = TeamSync.plan(local: member(persona: "Use model 6.2.", notes: "x"), synced: nil, server: member(instructions: old, revision: 9))
-        #expect(same.adopt == nil && same.send == nil)
+        #expect(same.adopt == nil && same.send?.fields == TeamSync.Fields(instructions: TeamSync.instructions(persona: "Use model 6.2.", notes: "x")))
     }
 
-    @Test func twoMacsWithDifferentNotesConvergeAfterOneRound() {
-        // Mac A wrote the bot with its notes; Mac B has the same persona under other notes.
-        let written = member(persona: "Build things.", notes: "Notes of Mac A.", revision: 3)
-        let macB = member(persona: "Build things.", notes: "Notes of Mac B.")
-        let first = TeamSync.plan(local: macB, synced: nil, server: written)
-        #expect(first.send == nil)
-        // From then on Mac B's synced copy is the server's: neither side writes again.
-        let next = TeamSync.plan(local: macB, synced: written, server: written)
-        #expect(next.adopt == nil && next.send == nil)
-        let macA = member(persona: "Build things.", notes: "Notes of Mac A.")
-        #expect(TeamSync.plan(local: macA, synced: written, server: written).send == nil)
+    @Test func twoMacsWithDifferentNotesConverge() {
+        // Mac A wrote the bot with its notes; Mac B has the same persona under other notes and never sent them.
+        var server = member(persona: "Build things.", notes: "Notes of Mac A.", revision: 3)
+        var notes = ["Notes of Mac A.", "Notes of Mac B."]
+        var copies: [TeamSync.Copy?] = [TeamSync.Copy(member: server, notesSent: "Notes of Mac A."), nil]
+        var writes: [Int] = []
+        // One round of a Mac, as `absorbTeam` does it: plan, send, then read the server's answer back.
+        func round(_ mac: Int) {
+            let local = member(persona: "Build things.", notes: notes[mac])
+            let plan = TeamSync.plan(local: local, synced: copies[mac]?.member, server: server, notesSent: copies[mac]?.notesSent)
+            copies[mac] = TeamSync.Copy(member: server, notesSent: plan.notesSent)
+            guard let send = plan.send else { return }
+            #expect(send.base?.instructions == server.instructions && send.baseRevision == server.revision)
+            writes.append(mac)
+            server.instructions = send.fields.instructions ?? server.instructions
+            server.revision = (server.revision ?? 0) + 1
+            let answer = TeamSync.plan(local: local, synced: copies[mac]?.member, server: server, notesSent: copies[mac]?.notesSent)
+            #expect(answer.send == nil && answer.adopt == nil)
+            copies[mac] = TeamSync.Copy(member: server, notesSent: answer.notesSent)
+        }
+        for _ in 0..<4 { round(0); round(1) }
+        // Mac B sends its notes once. Mac A's notes did not change since it sent them, so it does not answer.
+        #expect(writes == [1])
+        #expect(TeamSync.notes(of: server.instructions) == "Notes of Mac B.")
+        #expect(TeamSync.persona(of: server.instructions) == "Build things.")
+        // Mac A's notes change (an app update, About you): it sends once, and Mac B does not answer.
+        notes[0] = "New notes of Mac A."
+        for _ in 0..<4 { round(0); round(1) }
+        #expect(writes == [1, 0])
+        #expect(TeamSync.notes(of: server.instructions) == "New notes of Mac A.")
         // An edit to the persona sends the persona with this Mac's notes.
+        let written = server
         let edited = member(persona: "Build better things.", notes: "Notes of Mac B.")
-        #expect(TeamSync.plan(local: edited, synced: written, server: written).send?.fields.instructions == edited.instructions)
+        #expect(TeamSync.plan(local: edited, synced: written, server: written, notesSent: "Notes of Mac B.").send?.fields.instructions == edited.instructions)
         #expect(TeamSync.conflicts(local: edited, synced: written, server: written).isEmpty)
+    }
+
+    @Test func aNotesChangeSendsTheServersPersonaWithTheNewNotes() throws {
+        // About you changed on this Mac; the persona did not. The server's persona was edited meanwhile.
+        let synced = member(persona: "Use model 6.1.", notes: "About you: old.", revision: 4)
+        let server = member(persona: "Use model 6.2.", notes: "About you: old.", revision: 5)
+        let local = member(persona: "Use model 6.1.", notes: "About you: new.")
+        let plan = TeamSync.plan(local: local, synced: synced, server: server, notesSent: "About you: old.")
+        let send = try #require(plan.send)
+        #expect(send.fields == TeamSync.Fields(instructions: TeamSync.instructions(persona: "Use model 6.2.", notes: "About you: new.")))
+        #expect(send.baseRevision == 5 && send.base == TeamSync.Fields(instructions: server.instructions))
+        #expect(TeamSync.persona(of: try #require(plan.adopt).instructions) == "Use model 6.2.", "the server's persona is adopted, not overwritten")
+        #expect(TeamSync.conflicts(local: local, synced: synced, server: server).isEmpty)
+        #expect(plan.notesSent == "About you: old.", "recorded once the server has them")
+        // Unchanged notes send nothing, whatever notes the server holds.
+        let adopted = member(persona: "Use model 6.2.", notes: "About you: new.")
+        #expect(TeamSync.plan(local: adopted, synced: server, server: server, notesSent: "About you: new.").send == nil)
+        // The server has them: recorded as sent.
+        let taken = member(persona: "Use model 6.2.", notes: "About you: new.", revision: 6)
+        #expect(TeamSync.plan(local: adopted, synced: taken, server: taken, notesSent: "About you: old.").notesSent == "About you: new.")
     }
 
     // MARK: The app's writes when it cannot read the server, and a bot removed there
@@ -248,31 +369,38 @@ struct TeamSyncTests {
 
     @MainActor @Test func aBotRemovedOnTheServerIsNotRegisteredAgainAndIsShown() async throws {
         let listed = LockedValue(true)
+        let instructions = LockedValue("Use model 6.1.")
         let writes = AwaitableLog<Data>()
         let bot = Bot(name: "Builder", persona: "Use model 6.1.", backend: .herdr)
         let id = bot.id.uuidString.lowercased()
+        let row: @Sendable (Int) -> [String: Any] = { revision in
+            ["id": id, "name": "Builder", "agent_name": "builder", "template": "", "model": "", "instructions": instructions.current,
+             "projects": [], "main": false, "takes_messages": true, "takes_initiative": true, "notifications": true, "revision": revision]
+        }
         let (store, server, host) = store { request in
             switch (request.httpMethod, request.url?.path) {
             case (_, "/api/workspace"): return (200, ["core": "c", "agents": [], "templates": []])
-            case ("GET", "/api/bots"):
-                return (200, ["bots": listed.current ? [["id": id, "name": "Builder", "agent_name": "builder", "template": "",
-                    "model": "", "instructions": "Use model 6.1.", "projects": [], "main": false, "takes_messages": true,
-                    "takes_initiative": true, "notifications": true, "revision": 3]] : []])
+            case ("GET", "/api/bots"): return (200, ["bots": listed.current ? [row(3 + writes.all.count)] : []])
             case ("POST", "/api/bots"):
                 if let data = request.bodyData { writes.append(data) }
-                return (200, [:])
+                // The first round writes this Mac's notes under the server's persona, once.
+                if let sent = (Self.object(request.bodyData)?["bots"] as? [[String: Any]])?.first?["instructions"] as? String {
+                    _ = instructions.swap(sent)
+                }
+                return (200, ["bots": listed.current ? [row(3 + writes.all.count)] : []])
             default: return (404, [:])
             }
         }
         store.bots = [bot]
         #expect(try await store.ensureTeam(server))
         #expect(TeamSync.copies(in: store.defaults, server: server.id)[id] != nil)
+        #expect(writes.all.count == 1 && TeamSync.persona(of: instructions.current) == "Use model 6.1.")
         // Removed on the server: the next read does not list it.
         _ = listed.swap(false)
         store.teamFeedRevisions[server.id] = [:]
         #expect(try await store.ensureTeam(server))
         #expect(try await store.ensureTeam(server))
-        #expect(writes.all.isEmpty, "a bot removed on the server is not registered again")
+        #expect(writes.all.count == 1, "a bot removed on the server is not registered again")
         #expect(store.bots.contains { $0 === bot })
         #expect(store.teamSyncNotice(for: bot) == "Removed on the server: Builder")
         let reads = MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "GET" && $0.url?.path == "/api/bots" }.count

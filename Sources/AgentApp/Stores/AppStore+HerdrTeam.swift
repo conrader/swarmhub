@@ -146,6 +146,8 @@ extension AppStore {
             if let changes { (batches, resolved) = try await teamBatches(changes, client: client) }
             else { batches = try await teamBatches(members, client: client) }
             var answer: HerdrClient.TeamSyncAnswer?
+            // Each batch answers for its own bots: a bot refused in an earlier batch is not in the last answer.
+            var conflicts: [HerdrClient.TeamSyncAnswer.Conflict] = []
             for (index, batch) in batches.enumerated() {
                 // On a lost response the bridge may have committed. Remember which local IDs
                 // might need explicit removal, without enabling coordinated chat for them yet.
@@ -154,7 +156,10 @@ extension AppStore {
                     outstanding.formUnion(added)
                     savePendingMembers(outstanding, key: pendingKey)
                 }
-                do { answer = try await client.registerTeam(batch) }
+                do {
+                    answer = try await client.registerTeam(batch)
+                    conflicts += answer?.conflicts ?? []
+                }
                 catch let failure as HerdrClient.Failure {
                     if case .http(404, _) = failure, index == 0, owned.isEmpty, !defaults.bool(forKey: partialKey) {
                         // A lost first response left uncertain IDs. No batch was acknowledged,
@@ -182,7 +187,7 @@ extension AppStore {
             var unsent = false
             if changes != nil, answer != nil {
                 // A bot removed on the server that this Mac sent without having read it stays removed there.
-                let gone = (answer?.conflicts ?? []).filter { $0.removed == true }
+                let gone = conflicts.filter { $0.removed == true }
                 if !gone.isEmpty {
                     var copies = TeamSync.copies(in: defaults, server: server.id)
                     for conflict in gone {
@@ -307,7 +312,7 @@ extension AppStore {
             if let sent = resolved[id], sent.from == chosen { mine.model = sent.to }
             // Never read before: the model the server runs is what the person's choice was resolved to.
             else if copy == nil, leftToApp, let their { mine.model = their.model }
-            let plan = TeamSync.plan(local: mine, synced: copy?.member, server: their)
+            let plan = TeamSync.plan(local: mine, synced: copy?.member, server: their, notesSent: copy?.notesSent)
             let clashes = TeamSync.conflicts(local: mine, synced: copy?.member, server: their)
             if !clashes.isEmpty { showTeamSyncNotice(TeamSync.keptNotice(clashes), for: bot) }
             if let adopt = plan.adopt { adoptTeamMember(adopt, over: mine, into: bot); changed = true }
@@ -315,7 +320,7 @@ extension AppStore {
                 // The person's choice stays theirs while the server runs the model it was resolved to.
                 let resolution = leftToApp && mine.model != chosen && mine.model == their.model
                     && (plan.adopt.map { $0.model == mine.model } ?? true)
-                copies[id] = TeamSync.Copy(member: their, modelFrom: resolution ? chosen : nil)
+                copies[id] = TeamSync.Copy(member: their, modelFrom: resolution ? chosen : nil, notesSent: plan.notesSent)
             }
             if var send = plan.send {
                 // Never read from the server (it could not be read): revision 0 is older than every bot it has, so

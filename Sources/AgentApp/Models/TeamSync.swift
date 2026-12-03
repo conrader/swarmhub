@@ -57,13 +57,24 @@ nonisolated enum TeamSync {
         var modelFrom: String? = nil
         /// The server no longer lists the bot: it was removed there. The app does not register it again.
         var removed: Bool? = nil
+        /// The notes part of the instructions (`notes(of:)`) this Mac last saw the server take from it; nil when not
+        /// known (a copy from before it was kept).
+        var notesSent: String? = nil
     }
 
     /// `local`: the bot as the app has it now; `synced`: the copy last read from the server (nil when never);
-    /// `server`: the server's copy now (nil when the server does not have the bot). `adopt` is `local` with what the
-    /// server changed and the person did not (nil when nothing); `send` is what the person changed (nil when nothing).
-    static func plan(local: Member, synced: Member?, server: Member?) -> (adopt: Member?, send: PartialMember?) {
-        guard let server else { return (nil, whole(local)) }
+    /// `server`: the server's copy now (nil when the server does not have the bot); `notesSent`: the notes this Mac
+    /// last saw the server take from it (`Copy.notesSent`). `adopt` is `local` with what the server changed and the
+    /// person did not (nil when nothing); `send` is what the person changed (nil when nothing); `notesSent` is what to
+    /// keep in the copy.
+    ///
+    /// The notes after the bot's own instructions are each Mac's own (About you, the helper note, choice cards). When
+    /// this Mac's notes changed since it last sent them, it sends them under the server's persona, on the server's
+    /// copy: that rewrites only its own part and never a persona edited on the server. A Mac sends only when its own
+    /// notes change, so two Macs with different notes do not answer each other: the last one written stands.
+    static func plan(local: Member, synced: Member?, server: Member?, notesSent: String? = nil)
+        -> (adopt: Member?, send: PartialMember?, notesSent: String?) {
+        guard let server else { return (nil, whole(local), notesSent) }
         // Never read before (an app from before revisions): the person changed nothing the app knows of, so the
         // server's copy stands.
         let synced = synced ?? local
@@ -86,11 +97,16 @@ nonisolated enum TeamSync {
             sent.instructions = local.instructions
             base.instructions = server.instructions
         }
+        let ours = notes(of: local.instructions), held = notes(of: server.instructions)
+        if sent.instructions == nil, ours != held, ours != notesSent {
+            sent.instructions = instructions(persona: theirs, notes: ours)
+            base.instructions = server.instructions
+        }
         field(\.projects, \.projects); field(\.main, \.main)
         field(\.takesMessages, \.takesMessages); field(\.takesInitiative, \.takesInitiative)
         field(\.notifications, \.notifications)
         let send = sent == Fields() ? nil : PartialMember(id: local.id, fields: sent, baseRevision: server.revision, base: base)
-        return (adopt == local ? nil : adopt, send)
+        return (adopt == local ? nil : adopt, send, ours == held ? ours : notesSent)
     }
 
     /// The fields both the person and the server changed, each to something else: the person's edit is kept.
@@ -143,6 +159,15 @@ nonisolated enum TeamSync {
             cut = noteLeads.compactMap { start(of: $0, in: instructions) }.filter { $0 <= choices }.min() ?? choices
         }
         return String(instructions[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// This Mac's notes in registered instructions: what comes after the notes marker; empty without one.
+    static func notes(of instructions: String) -> String {
+        let marker: Range<String.Index>?
+        if instructions.hasPrefix(notesMarker) { marker = instructions.range(of: notesMarker) }
+        else { marker = instructions.range(of: "\n" + notesMarker) }
+        guard let marker else { return "" }
+        return String(instructions[marker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Where the first paragraph opening with `lead` starts, at the start or after a blank line.
