@@ -70,6 +70,8 @@ pub(crate) struct Trigger {
     #[serde(skip)]
     pub etag: Option<String>,
     #[serde(skip)]
+    log_cursor: Option<String>,
+    #[serde(skip)]
     pub webhook_secret_hash: Option<String>,
 }
 
@@ -109,7 +111,7 @@ pub(crate) struct CreateTrigger {
     pub webhook_secret: Option<String>,
 }
 
-const TRIGGER_COLS: &str = "id,name,owner_bot,source_kind,config_json,remediation_scope,enabled,poll_interval_secs,cooldown_secs,max_consecutive_failures,daily_action_cap,consecutive_failures,circuit_open,circuit_reason,etag,last_checked_ms,last_fired_ms,webhook_secret_hash,created_ms,updated_ms";
+const TRIGGER_COLS: &str = "id,name,owner_bot,source_kind,config_json,remediation_scope,enabled,poll_interval_secs,cooldown_secs,max_consecutive_failures,daily_action_cap,consecutive_failures,circuit_open,circuit_reason,etag,last_checked_ms,last_fired_ms,webhook_secret_hash,created_ms,updated_ms,log_cursor";
 
 fn read_trigger(db: &Connection, row: &Row<'_>) -> rusqlite::Result<Trigger> {
     let owner_bot: String = row.get(2)?;
@@ -133,6 +135,7 @@ fn read_trigger(db: &Connection, row: &Row<'_>) -> rusqlite::Result<Trigger> {
         circuit_open: circuit_open != 0,
         circuit_reason: row.get(13)?,
         etag: row.get(14)?,
+        log_cursor: row.get(20)?,
         last_checked_ms: row.get(15)?,
         last_fired_ms: row.get(16)?,
         webhook_secret_hash: row.get(17)?,
@@ -832,29 +835,7 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
                 });
             }
             "health_probe" => {
-                let Ok(cfg) = serde_json::from_value::<health::HealthProbeConfig>(source_config(&trigger.config)) else {
-                    continue;
-                };
-                let result = health::run_probe(client, &cfg).await;
-                let _ = bots::write(&w.history, |ctx| {
-                    if !awake(ctx.db)? { return Ok(()); }
-                    ctx.db.execute(
-                        "UPDATE triggers SET last_checked_ms=?2,next_check_ms=?3 WHERE id=?1",
-                        params![trigger.id, ctx.now, next_ms],
-                    )?;
-                    if let health::ProbeResult::Unhealthy {
-                        dedupe_key,
-                        severity,
-                        summary,
-                        payload,
-                    } = &result
-                        && let Some((_, true)) =
-                            fire_event(ctx, trigger.id, dedupe_key, severity, summary, payload)?
-                    {
-                        woke = true;
-                    }
-                    Ok(())
-                });
+                woke |= poll_health(&w.history, client, &trigger, next_ms).await;
             }
             "page_watch" => {
                 let Ok(cfg) = serde_json::from_value::<page_watch::PageWatchConfig>(source_config(&trigger.config)) else {
@@ -910,6 +891,29 @@ async fn poll_due_once(w: &Workspace, client: &reqwest::Client) {
     if woke {
         bots::desk::kick();
     }
+}
+
+async fn poll_health(history: &crate::history::History, client: &reqwest::Client, trigger: &Trigger, next_ms: i64) -> bool {
+    let Ok(cfg) = serde_json::from_value::<health::HealthProbeConfig>(source_config(&trigger.config)) else {
+        return false;
+    };
+    let (result, cursor) = health::run_probe(client, &cfg, trigger.log_cursor.as_deref()).await;
+    bots::write(history, |ctx| {
+        if bots::one(ctx.db, &trigger.owner_bot)?.is_some_and(|bot| bot.sleeping) { return Ok(false); }
+        // Commit the cursor with its event. A concurrent poll that already consumed
+        // these bytes wins, and a failed event write leaves them for the next poll.
+        if ctx.db.execute(
+            "UPDATE triggers SET last_checked_ms=?2,next_check_ms=?3,log_cursor=coalesce(?4,log_cursor)
+             WHERE id=?1 AND enabled AND NOT circuit_open AND log_cursor IS ?5",
+            params![trigger.id, ctx.now, next_ms, cursor, trigger.log_cursor],
+        )? == 0 { return Ok(false); }
+        match result {
+            health::ProbeResult::Unhealthy { dedupe_key, severity, summary, payload } => {
+                Ok(fire_event(ctx, trigger.id, &dedupe_key, severity, &summary, &payload)?.is_some_and(|(_, woke)| woke))
+            }
+            health::ProbeResult::Healthy => Ok(false),
+        }
+    }).unwrap_or(false)
 }
 
 /// Reads a trigger's saved secret from the Vault, or says plainly why it cannot.
@@ -1232,6 +1236,51 @@ mod tests {
     use crate::bots::{Settings, testing};
 
     const T0: i64 = 1_763_400_000_000;
+
+    #[tokio::test]
+    async fn log_cursor_survives_polls_appends_truncation_and_rotation() {
+        use std::{fs, io::Write};
+        let (scratch, history) = testing::journal(&["Infra"]);
+        let path = scratch.path().join("alerts.log");
+        fs::write(&path, "alert outside tail\nok\nalert initial\n").unwrap();
+        let db = crate::history::connection(history.file()).unwrap();
+        let (trigger, _) = create(&db, &CreateTrigger {
+            name: "Alerts".into(), owner_bot: "Infra".into(), source_kind: "health_probe".into(),
+            config_json: json!({"probe":"log_spike","path":path,"pattern":"alert","tail_lines":2,"threshold":1}).to_string(),
+            remediation_scope: None, poll_interval_secs: None, cooldown_secs: None,
+            max_consecutive_failures: None, daily_action_cap: None, webhook_secret: None,
+        }, T0).unwrap().unwrap();
+        let client = reqwest::Client::new();
+        let poll = async || {
+            // Reload the persisted trigger on every tick, as after a restart.
+            let loaded = one(&history.db().unwrap(), trigger.id).unwrap().unwrap();
+            poll_health(&history, &client, &loaded, T0).await;
+            events(&db, trigger.id, 100).unwrap()
+        };
+        let initial = poll().await;
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].payload["count"], 1);
+        // A second poll that took its snapshot before the first finished cannot consume it twice.
+        poll_health(&history, &client, &trigger, T0).await;
+        assert_eq!(poll().await.len(), 1);
+        let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writer.write_all(b"noise\naL").unwrap();
+        assert_eq!(poll().await.len(), 1);
+        writer.write_all(b"ErT").unwrap();
+        assert_eq!(poll().await.len(), 1);
+        writer.write_all(b"\n").unwrap();
+        assert_eq!(poll().await.len(), 2);
+        assert_eq!(poll().await.len(), 2);
+        fs::write(&path, "alert short\n").unwrap();
+        assert_eq!(poll().await.len(), 3);
+        #[cfg(unix)]
+        {
+            fs::rename(&path, scratch.path().join("alerts.old")).unwrap();
+            fs::write(&path, "ALERT replacement file is longer\n").unwrap();
+            assert_eq!(poll().await.len(), 4);
+            assert_eq!(poll().await.len(), 4);
+        }
+    }
 
     #[test]
     fn trigger_deduplication_circuit_breaker_and_reset_work_end_to_end() {

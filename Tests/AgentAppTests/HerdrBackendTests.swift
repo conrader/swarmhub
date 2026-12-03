@@ -18,6 +18,19 @@ import Testing
     #expect(HerdrClient.suffix(of: "ada-lovelace-1a2b3c") == HerdrClient.suffix(of: "renamed-1a2b3c"))
 }
 
+@Test func herdrAgentIdentitySurvivesRenameAndStoreReload() throws {
+    let bot = Bot(name: "Infra", backend: .herdr)
+    let original = bot.herdrAgentName
+    let encoded = try JSONEncoder().encode(bot)
+    var legacy = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    legacy.removeValue(forKey: "herdrAgentName")
+    let restored = try JSONDecoder().decode(Bot.self, from: JSONSerialization.data(withJSONObject: legacy))
+    restored.name = "Ops"
+    let renamed = try JSONDecoder().decode(Bot.self, from: JSONEncoder().encode(restored))
+    #expect(renamed.name == "Ops")
+    #expect(renamed.herdrAgentName == original)
+}
+
 @Test(arguments: [false, true], ["stopped", "exited", "still_working", "unknown", "legacy"])
 func herdrStopFindsTheRightAgentWhileDeliveryIsStillSending(inGroup: Bool, outcome: String) async throws {
     let id = UUID()

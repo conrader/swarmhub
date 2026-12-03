@@ -442,10 +442,11 @@ pub(crate) fn register(
     if !plain(&template, 32) || !plain(&model, 160) || !plain(&instructions, 12 * 1024) {
         return Ok(Err(TEXT_SHAPE.into()));
     }
-    let agent = match (&wanted.agent_name, &before) {
-        (Some(agent), _) => agent.trim().to_owned(),
-        // A rename keeps the agent's name: the running agent is still this bot's.
-        (None, Some(before)) => before.agent_name.clone(),
+    // A registration can restore a removed ID or come from an older app that
+    // sends a new slug on rename. The runtime keeps its original journal identity.
+    let agent = match (&before, &wanted.agent_name) {
+        (Some(existing), _) => existing.agent_name.clone(),
+        (None, Some(agent)) => agent.trim().to_owned(),
         (None, None) => agent_name(&name, &id),
     };
     if !crate::core::valid_name(&agent) {
@@ -513,15 +514,15 @@ pub(crate) fn register(
             params![bot.id, at],
         )?;
     }
-    db.execute(
-        "INSERT INTO bots (id,name,agent_name,main,template,model,instructions,projects,may_message,
+    let bot = db.query_row(
+        &format!("INSERT INTO bots (id,name,agent_name,main,template,model,instructions,projects,may_message,
                            takes_messages,takes_initiative,notifications,created_ms,updated_ms,removed_ms,sleeping)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15)
-         ON CONFLICT(id) DO UPDATE SET name=excluded.name,agent_name=excluded.agent_name,main=excluded.main,
+         ON CONFLICT(id) DO UPDATE SET name=excluded.name,main=excluded.main,
            template=excluded.template,model=excluded.model,instructions=excluded.instructions,
            projects=excluded.projects,may_message=excluded.may_message,takes_messages=excluded.takes_messages,
            takes_initiative=excluded.takes_initiative,notifications=excluded.notifications,
-           updated_ms=excluded.updated_ms,removed_ms=NULL,sleeping=excluded.sleeping",
+           updated_ms=excluded.updated_ms,removed_ms=NULL,sleeping=excluded.sleeping RETURNING {BOT}"),
         params![
             bot.id,
             bot.name,
@@ -539,6 +540,7 @@ pub(crate) fn register(
             at,
             bot.sleeping
         ],
+        read_bot,
     )?;
     if !bot.sleeping && before.as_ref().is_some_and(|b| b.sleeping) {
         crate::routines::skip_sleeping_interval(db, &bot, at)?;
@@ -843,6 +845,34 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renaming_a_bot_preserves_its_registered_agent_and_journal() {
+        let (_scratch, history) = testing::journal(&["Infra"]);
+        let key = testing::session(&history, "Infra", "t1");
+        let db = crate::history::connection(history.file()).unwrap();
+        let original = testing::bot(&history, "Infra");
+        let rename = Registration {
+            id: original.id.clone(), name: Some("Ops".into()),
+            agent_name: Some(agent_name("Ops", &original.id)), ..Default::default()
+        };
+        let (saved, _) = register(&db, &rename, 2_000).unwrap().unwrap();
+        assert_eq!(saved.name, "Ops");
+        assert_eq!(saved.agent_name, original.agent_name);
+        let joined: String = db.query_row("SELECT b.name FROM bots b JOIN journal j ON b.agent_name=j.agent
+            WHERE j.launch_key=?1", [&key], |r| r.get(0)).unwrap();
+        assert_eq!(joined, "Ops");
+        // A pre-upgrade journal can already have a different slug. The recorded
+        // direct launch still identifies its telemetry without guessing by suffix.
+        noted(&history, &original.id, &key).unwrap();
+        db.execute(r#"UPDATE journal SET agent='legacy-infra',session_usage='{"cost_usd":2.5}' WHERE launch_key=?1"#, [&key]).unwrap();
+        let bot = one(&db, &original.id).unwrap().unwrap();
+        assert_eq!(goals::current_session_spend_usd(&db, &bot), Some(2.5));
+        db.execute("UPDATE bots SET removed_ms=3000 WHERE id=?1", [&original.id]).unwrap();
+        let (restored, _) = register(&db, &rename, 4_000).unwrap().unwrap();
+        assert_eq!(restored.agent_name, original.agent_name);
+        assert_eq!(one(&db, &original.id).unwrap().unwrap(), restored);
+    }
 
     #[test]
     fn a_bot_is_registered_once_and_an_agent_is_found_by_its_name_or_the_end_of_it() {

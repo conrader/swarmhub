@@ -152,6 +152,8 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
 }
 
 final class Bot: ObservableObject, Identifiable, Codable, Hashable {
+    /// The direct session keeps its creation-time identity across display renames.
+    let herdrAgentName: String
     let id: UUID; @Published var name: String; @Published var title: String; @Published var botDescription: String
     @Published var persona: String; @Published var backend: BackendKind; @Published var unreadCount: Int
     @Published var avatarName: BotAvatarName
@@ -191,6 +193,7 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     let transcriptCache = ChatTranscriptCache()
     let mediaIndex = ChatMediaIndex()
     init(id: UUID = UUID(), name: String, title: String = "", description: String = "", persona: String = Bot.defaultPersona, backend: BackendKind = .mock, avatarName: BotAvatarName? = nil, unreadCount: Int = 0, isHidden: Bool = false, notificationsEnabled: Bool = true, messages: [ChatMessage] = [], sessionID: String? = nil, isDemo: Bool = false) {
+        herdrAgentName = HerdrBackend.agentName(botName: name, botID: id)
         self.id = id; self.name = name; self.title = title; botDescription = description; self.persona = persona; self.backend = backend
         self.avatarName = avatarName ?? .faceCoral; self.unreadCount = unreadCount; self.isHidden = isHidden; self.notificationsEnabled = notificationsEnabled
         self.sessionID = sessionID; self.isDemo = isDemo; accentColor = nil; grokSourceID = nil; grokHistoryCount = 0; archivedMembers = nil
@@ -207,12 +210,15 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     var outboundPersona: String { grokSourceID == nil ? persona : SecretFilter.redacted(persona, replacement: GrokRedactor.marker) }
     static func ==(lhs: Bot, rhs: Bot) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
-    enum CodingKeys: CodingKey { case id, name, title, botDescription, persona, backend, avatarName, unreadCount, isHidden, notificationsEnabled, sessionID, isDemo, sampleRole, sampleModel, sampleDecision, sampleWalkthrough, accentColor, grokSourceID, grokHistoryCount, archivedMembers, manualUnread, createdAt, messages, avatarMark, canManageBots, retiredBackend, offersReleaseNotesExample, goal, promotedHelper, pendingRoleReviews, requiresToolReview, sessionCapCents, documentReadOnly }
+    enum CodingKeys: CodingKey { case id, name, herdrAgentName, title, botDescription, persona, backend, avatarName, unreadCount, isHidden, notificationsEnabled, sessionID, isDemo, sampleRole, sampleModel, sampleDecision, sampleWalkthrough, accentColor, grokSourceID, grokHistoryCount, archivedMembers, manualUnread, createdAt, messages, avatarMark, canManageBots, retiredBackend, offersReleaseNotesExample, goal, promotedHelper, pendingRoleReviews, requiresToolReview, sessionCapCents, documentReadOnly }
     required init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self); id = try c.decode(UUID.self, forKey: .id)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let botID = try c.decode(UUID.self, forKey: .id)
+        id = botID
         let savedBackend = try c.decodeIfPresent(String.self, forKey: .backend)
         let fallbackName = savedBackend == "Hermes Agent" || savedBackend == "OpenClaw" ? savedBackend : nil
         let decodedName = try c.decodeIfPresent(String.self, forKey: .name) ?? fallbackName ?? "Bot"
+        herdrAgentName = try c.decodeIfPresent(String.self, forKey: .herdrAgentName) ?? HerdrBackend.agentName(botName: decodedName, botID: botID)
         name = decodedName
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Personal agent"; botDescription = try c.decodeIfPresent(String.self, forKey: .botDescription) ?? ""
         persona = try c.decodeIfPresent(String.self, forKey: .persona) ?? Bot.defaultPersona
@@ -259,6 +265,7 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self); try c.encode(id, forKey: .id); try c.encode(name, forKey: .name); try c.encode(title, forKey: .title)
+        try c.encode(herdrAgentName, forKey: .herdrAgentName)
         try c.encode(botDescription, forKey: .botDescription); try c.encode(persona, forKey: .persona); try c.encode(backend, forKey: .backend); try c.encode(avatarName, forKey: .avatarName)
         try c.encode(unreadCount, forKey: .unreadCount); try c.encode(createdAt, forKey: .createdAt); try c.encode(messages, forKey: .messages)
         try c.encode(isHidden, forKey: .isHidden); try c.encode(notificationsEnabled, forKey: .notificationsEnabled)

@@ -61,8 +61,8 @@ enum Outcome {
     // A bot used to goals may write their words; a mission has no "complete".
     #[serde(alias = "complete")]
     Progress,
-    #[serde(alias = "failed")]
     NoProgress,
+    Failed,
     Blocked,
 }
 
@@ -174,6 +174,8 @@ pub(crate) struct Mission {
     #[serde(skip)]
     tries: i64,
     #[serde(skip)]
+    format_retried: bool,
+    #[serde(skip)]
     reporting: bool,
     #[serde(skip)]
     spend_day: Option<String>,
@@ -183,7 +185,7 @@ pub(crate) struct Mission {
     changed_ms: Option<i64>,
 }
 
-const MISSION: &str = "id,bot,objective,state,pause,interval_seconds,daily_budget_usd,cycle,next_ms,attempt,late_attempt,outbox,tries,reporting,stalls,missed,detail,next_step,spend_day,spent_today_usd,last_spend_usd,report_due_ms,changed_ms,created_ms,updated_ms";
+const MISSION: &str = "id,bot,objective,state,pause,interval_seconds,daily_budget_usd,cycle,next_ms,attempt,late_attempt,outbox,tries,reporting,stalls,missed,detail,next_step,spend_day,spent_today_usd,last_spend_usd,report_due_ms,changed_ms,created_ms,updated_ms,format_retried";
 
 fn read_mission(row: &Row<'_>) -> rusqlite::Result<Mission> {
     let attempt: Option<String> = row.get(9)?;
@@ -202,6 +204,7 @@ fn read_mission(row: &Row<'_>) -> rusqlite::Result<Mission> {
         attempt,
         late_attempt: row.get(10)?,
         outbox: row.get(11)?,
+        format_retried: row.get(25)?,
         tries: row.get(12)?,
         reporting: reporting != 0,
         stalls: row.get(14)?,
@@ -224,7 +227,7 @@ fn save(ctx: &Ctx<'_>, mission: &Mission) -> rusqlite::Result<()> {
         "UPDATE bot_missions SET objective=?2,state=?3,pause=?4,interval_seconds=?5,daily_budget_usd=?6,cycle=?7,
                 next_ms=?8,attempt=?9,late_attempt=?10,outbox=?11,tries=?12,reporting=?13,stalls=?14,missed=?15,
                 detail=?16,next_step=?17,spend_day=?18,spent_today_usd=?19,last_spend_usd=?20,report_due_ms=?21,
-                changed_ms=?22,updated_ms=?23 WHERE id=?1",
+                changed_ms=?22,updated_ms=?23,format_retried=?24 WHERE id=?1",
         params![
             mission.id,
             mission.objective,
@@ -248,7 +251,8 @@ fn save(ctx: &Ctx<'_>, mission: &Mission) -> rusqlite::Result<()> {
             mission.last_spend_usd,
             mission.report_due_ms,
             mission.changed_ms,
-            ctx.now
+            ctx.now,
+            mission.format_retried
         ],
     )?;
     Ok(())
@@ -421,6 +425,10 @@ pub(crate) enum Author<'a> {
 }
 
 impl Mission {
+    fn format_request(token: &str) -> String {
+        format!(r#"Reply with ONLY the one-line JSON report for this cycle ({{"cycle":"{token}","outcome":"…","did":"…"}}). Report the work already done."#)
+    }
+
     /// What is typed into the bot's agent for the cycle with this token.
     fn request(&self, ctx: &Ctx<'_>, bot: &Bot, token: &str, budget: usize) -> rusqlite::Result<String> {
         let db = ctx.db;
@@ -579,7 +587,9 @@ impl Mission {
         if let Some(learned) = report.learned.as_deref() {
             log(ctx, self, "learned", learned)?;
         }
+        let mut measured = false;
         for reading in report.metrics.iter().filter_map(Reading::cleaned).take(METRICS_PER_CYCLE) {
+            measured = true;
             ctx.db.execute(
                 "INSERT INTO bot_mission_metrics (mission,name,unit,value,cycle,at_ms) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![self.id, reading.name, reading.unit, reading.value, self.cycle, ctx.now],
@@ -597,7 +607,8 @@ impl Mission {
         let mut news = None;
         match report.outcome {
             Outcome::Progress => self.stalls = 0,
-            Outcome::NoProgress => self.stalls += 1,
+            Outcome::NoProgress if measured => self.stalls = 0,
+            Outcome::NoProgress | Outcome::Failed => self.stalls += 1,
             Outcome::Blocked => {
                 let question = report
                     .question
@@ -615,7 +626,7 @@ impl Mission {
                 news = Some((format!("{name} needs a decision for its mission: {question}"), !heard));
             }
         }
-        if self.stalls > 0 && self.stalls % STALL_TELL == 0 && report.outcome == Outcome::NoProgress {
+        if self.stalls > 0 && self.stalls % STALL_TELL == 0 && matches!(report.outcome, Outcome::NoProgress | Outcome::Failed) {
             let heard = tell_chief(
                 ctx,
                 &bot.id,
@@ -634,7 +645,11 @@ impl Mission {
 /// Resize the same queued cycle after the desk has measured the actual first-task prefix.
 pub(super) fn resize_request(ctx: &Ctx<'_>, bot: &Bot, id: i64, outbox: i64, budget: usize) -> rusqlite::Result<Option<String>> {
     let Some(mission) = one(ctx.db, id)?.filter(|m| m.outbox == Some(outbox)) else { return Ok(None) };
-    mission.attempt.as_deref().map(|token| mission.request(ctx, bot, token, budget)).transpose()
+    let Some(token) = mission.attempt.as_deref() else { return Ok(None) };
+    if mission.format_retried {
+        return Ok(Some(Mission::format_request(token)));
+    }
+    mission.request(ctx, bot, token, budget).map(Some)
 }
 
 fn settle_legacy_spend(db: &rusqlite::Connection, mission: &Mission, bot: &Bot, today: &str) -> rusqlite::Result<()> {
@@ -963,6 +978,7 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         mission.attempt = Some(attempt);
         mission.late_attempt = None;
         mission.outbox = Some(outbox);
+        mission.format_retried = false;
         mission.tries = 1;
         save(ctx, &mission)?;
         typed += 1;
@@ -1012,6 +1028,13 @@ pub(crate) fn settle(ctx: &Ctx<'_>, bot: &Bot, id: i64, outbox: i64, reply: &str
             mission.late_attempt = mission.attempt.take();
             mission.next_ms = ctx.now + mission.interval_seconds * 1_000;
         } else if mission.attempt.is_some() {
+            if !mission.format_retried && mission.state == "active" && bot.takes_initiative && !bot.sleeping {
+                let text = Mission::format_request(&expected);
+                mission.outbox = Some(post(ctx, Post { bot: &mission.bot, text: &text, cause: "note", mission: Some(id), ..Post::default() })?);
+                mission.format_retried = true;
+                save(ctx, &mission)?;
+                return Ok(Some(quiet(reply.to_owned())));
+            }
             mission.miss(ctx, "The reply did not say how the cycle went (no report line).")?;
         }
         mission.outbox = None;
@@ -1136,7 +1159,7 @@ pub(crate) fn overdue(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             "failed" | "dropped" if super::one(ctx.db, &mission.bot)?.is_some_and(|bot| !bot.takes_initiative) => {
                 hold_untyped(ctx.db, &mission.bot)?;
             }
-            "failed" | "dropped" if mission.tries < 2 && mission.state == "active" => {
+            "failed" | "dropped" if !mission.format_retried && mission.tries < 2 && mission.state == "active" => {
                 let outbox = post(
                     ctx,
                     Post { bot: &mission.bot, text: &text, cause: "note", mission: Some(mission.id), ..Post::default() },
@@ -1420,6 +1443,62 @@ mod tests {
         assert!(second.contains("- GitHub stars: 12 stars now; 12 at the start, 1 readings"), "{second}");
         let later = f.mission("Growth");
         assert_eq!((later.metrics.len(), later.metrics[0].latest, later.metrics[0].readings), (1, 15.0, 2));
+    }
+
+    #[test]
+    fn mission_format_retry_is_once_per_cycle_and_preserves_its_token() {
+        let f = Fixture::new(&["Growth"]);
+        person(&f, "Growth", "Check sources", Options::default());
+        let bot = f.bot("Growth");
+        for (now, success) in [(NOON, true), (NOON + 5 * HOUR, false)] {
+            assert_eq!(f.at(now, advance), 1);
+            let (_, token) = f.typed("Growth", now);
+            f.replies("Growth", now + MINUTE, "I checked the sources.");
+            let open = f.mission("Growth");
+            assert!(open.running);
+            assert_eq!(open.missed, 0);
+            assert_eq!(f.at(now + MINUTE, advance), 0);
+            let (nudge, same_token) = f.typed("Growth", now + MINUTE);
+            assert!(nudge.starts_with("Reply with ONLY"));
+            assert_eq!(same_token, token);
+            let resized = f.at(now, |ctx| resize_request(ctx, &bot, open.id, open.outbox.unwrap(), MIN_REQUEST_BYTES));
+            assert_eq!(resized, Some(nudge));
+            let report = format!(r#"{{"cycle":"{token}","outcome":"progress","did":"Checked sources"}}"#);
+            f.replies("Growth", now + 2 * MINUTE, if success { &report } else { "Still no report." });
+            let settled = f.mission("Growth");
+            assert!(!settled.running);
+            assert_eq!(settled.missed, i64::from(!success));
+            assert_eq!(settled.cycle, if success { 1 } else { 2 });
+            let pending: i64 = f.history.db().unwrap().query_row(
+                "SELECT count(*) FROM bot_outbox WHERE mission=?1 AND state='pending'", [open.id], |r| r.get(0)
+            ).unwrap();
+            assert_eq!(pending, 0);
+        }
+    }
+
+    #[test]
+    fn monitoring_metrics_break_the_stall_streak_via_json_and_mcp() {
+        let f = Fixture::new(&["Growth"]);
+        let bot = f.bot("Growth");
+        person(&f, "Growth", "Monitor counts", Options::default());
+        let metrics = r#","metrics":[{"name":"checks","value":12}]"#;
+        for (n, tool) in [false, true].into_iter().enumerate() {
+            let now = NOON + n as i64 * 10 * HOUR;
+            f.cycle("Growth", now, "no_progress", "Nothing new", r#","metrics":[{"name":" ","value":0}]"#);
+            assert_eq!(f.mission("Growth").stalls, 1);
+            if tool {
+                assert_eq!(f.at(now + 5 * HOUR, advance), 1);
+                let (_, token) = f.typed("Growth", now + 5 * HOUR);
+                let report = format!(r#"{{"cycle":"{token}","outcome":"no_progress","did":"Measured"{metrics}}}"#);
+                f.at(now + 5 * HOUR, |ctx| report_direct(ctx, &bot, &report)).unwrap();
+                f.replies("Growth", now + 5 * HOUR + MINUTE, "Measured.");
+            } else {
+                f.cycle("Growth", now + 5 * HOUR, "no_progress", "Measured", metrics);
+            }
+            assert_eq!(f.mission("Growth").stalls, 0);
+        }
+        f.cycle("Growth", NOON + 20 * HOUR, "failed", "Check failed", metrics);
+        assert_eq!(f.mission("Growth").stalls, 1);
     }
 
     #[test]

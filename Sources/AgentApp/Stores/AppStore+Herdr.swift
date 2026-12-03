@@ -215,7 +215,7 @@ extension AppStore {
         var client = try herdrClient(for: liveServer)
         client.expectsDocumentReview = bot.documentReadOnly
         client.expectedSessionCapCents = bot.sessionCapCents
-        var backend = HerdrBackend(client: client, botName: bot.name, botID: bot.id, template: herdrTemplate(for: bot), model: herdrModel(for: bot), instructions: bot.outboundPersona)
+        var backend = HerdrBackend(client: client, botName: bot.name, botID: bot.id, agentName: bot.herdrAgentName, template: herdrTemplate(for: bot), model: herdrModel(for: bot), instructions: bot.outboundPersona)
         if launchWorkEnabled {
             let server = herdrServer(for: bot), id = bot.id
             backend.coordinate = { [weak self] in
@@ -317,7 +317,7 @@ extension AppStore {
         let model = herdrModel(for: bot)
         let presence = herdrAgentPresence[bot.id]
         let started = ContinuousClock.now
-        var reading = try? await client.agentReading(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id), ownTemplate: template,
+        var reading = try? await client.agentReading(agentName: bot.herdrAgentName, ownTemplate: template,
                                                      sharedTemplate: shared, ownModel: model)
         guard server == herdrServer(for: bot), model == herdrModel(for: bot),
               template == defaults.string(forKey: HerdrBackend.botTemplateKey(bot.id)),
