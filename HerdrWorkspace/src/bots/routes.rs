@@ -1,7 +1,7 @@
 //! Bots for the app: the directory it registers its bots in, each bot's history, check-ins and promises, the
 //! settings, and one stream of events for all bots. The README has the contract ("Bots on the server").
 
-use super::{Bot, Registration, Settings, desk, goals, missions, plans, rules};
+use super::{Bot, Refused, Registration, Settings, desk, goals, missions, plans, rules};
 use crate::{Workspace, history::StoreError};
 use axum::{
     Json, Router,
@@ -189,7 +189,7 @@ async fn set_fleet_note(State(w): State<Workspace>, bytes: Bytes) -> Response {
 }
 
 /// Saves a bot and ends what the change ends.
-fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<Bot, String>> {
+fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<Bot, Refused>> {
     let new = super::one(ctx.db, &wanted.id.to_ascii_lowercase())?.is_none();
     Ok(match super::register(ctx.db, wanted, ctx.now)? {
         Ok((bot, change)) => {
@@ -198,7 +198,9 @@ fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<
             }
             // A bot is created with its mission: the standing direction it works on from its first hour.
             match wanted.mission.as_deref().map(str::trim).filter(|mission| new && !mission.is_empty()) {
-                Some(mission) => missions::set(ctx, &bot, mission, &missions::Options::default(), missions::Author::Person)?.map(|_| bot),
+                Some(mission) => missions::set(ctx, &bot, mission, &missions::Options::default(), missions::Author::Person)?
+                    .map(|_| bot)
+                    .map_err(Refused::Invalid),
                 None => Ok(bot),
             }
         }
@@ -241,51 +243,77 @@ struct Sync {
 
 const SYNC_SHAPE: &str = "Send bots: a list of bots, each with an id and a name.";
 
+/// A bot whose request changed a field that was changed on the server too: the bot as the server has it now.
+fn conflict(bot: &Bot) -> Value {
+    json!({"id":bot.id,"conflict":true,"bot":bot})
+}
+
 async fn sync(State(w): State<Workspace>, bytes: Bytes) -> Response {
     answered((|| {
-        let wanted: Sync = body(&bytes, SYNC_SHAPE)?;
-        if wanted.bots.len() > 200 {
-            return Err(invalid("A server takes at most 200 bots."));
-        }
-        let saved = super::attempt(&w.history, |ctx| {
-            let mut kept = Vec::new();
-            for bot in &wanted.bots {
-                match save(ctx, bot)? {
-                    Ok(bot) => kept.push(bot.id),
-                    Err(why) => return Ok(Err(format!("{} ({why})", bot.id))),
-                }
-            }
-            if wanted.replace {
-                for bot in super::all(ctx.db)? {
-                    if !kept.contains(&bot.id) {
-                        forget(ctx, &bot)?;
-                    }
-                }
-            }
-            Ok(Ok(directory(ctx.db)?))
-        })
-        .map_err(storage)?
-        .map_err(|why| invalid(&format!("This bot could not be saved: {why}")))?;
+        let saved = sync_bots(&w.history, &body(&bytes, SYNC_SHAPE)?)?;
         desk::kick();
         Ok(Json(saved).into_response())
     })())
 }
 
+/// Saves the bots and answers the directory. A bot refused for a conflict (`base_revision`) is listed in
+/// `conflicts` and the others are saved; any other refusal saves none.
+fn sync_bots(history: &crate::history::History, wanted: &Sync) -> Result<Value, Refusal> {
+    if wanted.bots.len() > 200 {
+        return Err(invalid("A server takes at most 200 bots."));
+    }
+    super::attempt(history, |ctx| {
+        let (mut kept, mut conflicts) = (Vec::new(), Vec::new());
+        for bot in &wanted.bots {
+            match save(ctx, bot)? {
+                Ok(bot) => kept.push(bot.id),
+                Err(Refused::Conflict(current)) => {
+                    kept.push(current.id.clone());
+                    conflicts.push(conflict(&current));
+                }
+                Err(Refused::Invalid(why)) => return Ok(Err(format!("{} ({why})", bot.id))),
+            }
+        }
+        if wanted.replace {
+            for bot in super::all(ctx.db)? {
+                if !kept.contains(&bot.id) {
+                    forget(ctx, &bot)?;
+                }
+            }
+        }
+        let mut answer = directory(ctx.db)?;
+        if !conflicts.is_empty() {
+            answer["conflicts"] = conflicts.into();
+        }
+        Ok(Ok(answer))
+    })
+    .map_err(storage)?
+    .map_err(|why| invalid(&format!("This bot could not be saved: {why}")))
+}
+
 async fn update(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
     answered((|| {
-        let mut wanted: Value = body(&bytes, "Send the fields of the bot that change.")?;
-        if !wanted.is_object() {
-            return Err(invalid("Send the fields of the bot that change."));
-        }
-        wanted["id"] = id.into();
-        let wanted: Registration = serde_json::from_value(wanted)
-            .map_err(|_| invalid("Send the fields of the bot that change."))?;
-        let bot = super::attempt(&w.history, |ctx| save(ctx, &wanted))
-            .map_err(storage)?
-            .map_err(|why| invalid(&why))?;
+        let bot = update_bot(&w.history, id, &bytes)?;
         desk::kick();
         Ok(Json(json!({"bot":bot})).into_response())
     })())
+}
+
+/// Saves the fields of one bot. A conflict (`base_revision`) answers 409 with the bot as the server has it.
+fn update_bot(history: &crate::history::History, id: String, bytes: &[u8]) -> Result<Bot, Refusal> {
+    let mut wanted: Value = body(bytes, "Send the fields of the bot that change.")?;
+    if !wanted.is_object() {
+        return Err(invalid("Send the fields of the bot that change."));
+    }
+    wanted["id"] = id.into();
+    let wanted: Registration = serde_json::from_value(wanted)
+        .map_err(|_| invalid("Send the fields of the bot that change."))?;
+    super::attempt(history, |ctx| save(ctx, &wanted))
+        .map_err(storage)?
+        .map_err(|refused| match refused {
+            Refused::Conflict(current) => (StatusCode::CONFLICT, Json(conflict(&current))),
+            Refused::Invalid(why) => invalid(&why),
+        })
 }
 
 /// Runs `work` for the bot with this id, or answers that there is none.
@@ -386,9 +414,16 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         let sleeping: Vec<String> = db.prepare_cached("SELECT id FROM bots WHERE sleeping AND removed_ms IS NULL")
             .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect()).map_err(storage)?;
         let fallbacks = quota_fallbacks(&db).map_err(storage)?;
-        Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,"quota_fallbacks":fallbacks}))
+        let revisions = revisions(&db).map_err(storage)?;
+        Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
+                "quota_fallbacks":fallbacks,"bot_revisions":revisions}))
             .into_response())
     })())
+}
+
+/// Each bot's revision, so the app reads the directory again only after a bot was changed on the server.
+fn revisions(db: &rusqlite::Connection) -> rusqlite::Result<serde_json::Map<String, Value>> {
+    Ok(super::all(db)?.into_iter().map(|bot| (bot.id, bot.revision.into())).collect())
 }
 
 /// Each bot's quota fallback setting and the fallback it is on (null when none), for the feed the app polls.
@@ -1019,6 +1054,36 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_batch_saves_the_others_and_lists_the_conflict_and_one_bot_answers_409() {
+        let (_scratch, history) = testing::journal(&["Main", "Infra"]);
+        let db = crate::history::connection(history.file()).unwrap();
+        let read: Value = serde_json::to_value(directory(&db).unwrap()).unwrap();
+        let revision = |name: &str| read["bots"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()["revision"].as_i64().unwrap();
+        let (infra, main) = (revision("Infra"), revision("Main"));
+        assert_eq!(revisions(&db).unwrap()["infra-id"], infra);
+        db.execute("UPDATE bots SET instructions='Use gpt-6.2' WHERE id='infra-id'", []).unwrap();
+        let wanted: Sync = serde_json::from_value(json!({"bots":[
+            {"id":"infra-id","instructions":"Use gpt-6.1","base_revision":infra,"base":{"instructions":""}},
+            {"id":"main-id","model":"gpt-6.2-sol","base_revision":main,"base":{"model":""}}
+        ]})).unwrap();
+        let answer = sync_bots(&history, &wanted).unwrap();
+        assert_eq!(answer["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(answer["conflicts"][0]["id"], "infra-id");
+        assert_eq!(answer["conflicts"][0]["conflict"], true);
+        assert_eq!(answer["conflicts"][0]["bot"]["instructions"], "Use gpt-6.2");
+        let saved = |id: &str| crate::bots::one(&history.db().unwrap(), id).unwrap().unwrap();
+        assert_eq!((saved("infra-id").instructions.as_str(), saved("main-id").model.as_str()), ("Use gpt-6.2", "gpt-6.2-sol"));
+        let body = json!({"instructions":"Use gpt-6.1","base_revision":infra}).to_string();
+        let (status, Json(refused)) = update_bot(&history, "infra-id".into(), body.as_bytes()).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!((refused["id"].as_str(), refused["conflict"].as_bool()), (Some("infra-id"), Some(true)));
+        assert_eq!(refused["bot"]["revision"], saved("infra-id").revision);
+        // On the new base the edit is saved.
+        let body = json!({"instructions":"Use gpt-6.1","base_revision":saved("infra-id").revision}).to_string();
+        assert_eq!(update_bot(&history, "infra-id".into(), body.as_bytes()).unwrap().instructions, "Use gpt-6.1");
+    }
+
+    #[test]
     fn removing_a_bot_forgets_its_quota_fallback() {
         let (_scratch, history) = testing::journal(&["Main", "Gem"]);
         let gem = testing::bot(&history, "Gem");
@@ -1099,7 +1164,7 @@ mod tests {
         // The app syncs its bots again and again: the mission of a bot the server has is not set from there.
         created("growth-id", Some("Something else")).unwrap();
         assert_eq!(missions::latest(&history.db().unwrap(), &bot.id, 0).unwrap().unwrap().objective, "Make the app known");
-        assert!(created("other-id", Some(&"x".repeat(2_001))).unwrap_err().starts_with("Give the mission in plain text"));
+        assert!(created("other-id", Some(&"x".repeat(2_001))).unwrap_err().to_string().starts_with("Give the mission in plain text"));
         // Removing the bot ends its mission.
         crate::bots::write(&history, |ctx| forget(ctx, &bot)).unwrap();
         assert_eq!(missions::latest(&history.db().unwrap(), &bot.id, 0).unwrap().unwrap().state, "stopped");

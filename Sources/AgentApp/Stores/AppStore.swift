@@ -87,6 +87,13 @@ import UserNotifications
     var teamPolling: Task<Void, Never>?
     var teamRegistrations: [String: Task<Bool, Error>] = [:]
     var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]
+    /// Each server's bot revisions as its history feed last listed them (`TeamSync`).
+    var teamFeedRevisions: [String: [String: Int64]] = [:]
+    /// Servers without bot revisions: the app sends them every bot whole, as before.
+    var teamLegacyServers: Set<String> = []
+    /// A bot whose edit the person made while the server changed the same setting: the edit was kept, and its
+    /// settings say so (`TeamSync.keptNotice`).
+    @Published var teamKeptEdits: [UUID: String] = [:]
     @Published var sleepChanges: Set<UUID> = []
     @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]

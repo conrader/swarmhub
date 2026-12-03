@@ -289,9 +289,12 @@ pub(crate) struct Bot {
     pub read_through: i64,
     pub created_ms: i64,
     pub updated_ms: i64,
+    /// One more on every change to its settings, whoever made it (`migrate-bot-revision.sql`). The app sends the
+    /// revision it last read as `base_revision`, so a change made on the server is not overwritten by an old copy.
+    pub revision: i64,
 }
 
-const BOT: &str = "id,name,agent_name,main,template,model,instructions,projects,may_message,takes_messages,takes_initiative,notifications,noted_launch,read_through,created_ms,updated_ms,sleeping,NOT EXISTS(SELECT 1 FROM bot_fallback_off WHERE bot=bots.id)";
+const BOT: &str = "id,name,agent_name,main,template,model,instructions,projects,may_message,takes_messages,takes_initiative,notifications,noted_launch,read_through,created_ms,updated_ms,sleeping,NOT EXISTS(SELECT 1 FROM bot_fallback_off WHERE bot=bots.id),coalesce((SELECT revision FROM bot_revisions WHERE bot=bots.id),0)";
 
 fn read_bot(row: &Row<'_>) -> rusqlite::Result<Bot> {
     Ok(Bot {
@@ -313,6 +316,7 @@ fn read_bot(row: &Row<'_>) -> rusqlite::Result<Bot> {
         updated_ms: row.get(15)?,
         sleeping: row.get(16)?,
         fallback: row.get(17)?,
+        revision: row.get(18)?,
     })
 }
 
@@ -447,6 +451,79 @@ pub(crate) struct Registration {
     /// The mission a new bot starts with (`missions`). Ignored for a bot the server already has.
     #[serde(default)]
     pub mission: Option<String>,
+    /// The bot's revision when the app last read it. When the bot changed since, a field the request changes that
+    /// was changed on the server too is refused (`Refused::Conflict`); the others are saved. None: today's behaviour.
+    #[serde(default)]
+    pub base_revision: Option<i64>,
+    /// The values the request's fields had when the app last read the bot. Without one, a field sent on a stale
+    /// base is refused whenever it differs from the server's.
+    #[serde(default)]
+    pub base: Option<Base>,
+}
+
+/// The fields of a bot as the app last read them (`Registration::base`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Base {
+    pub name: Option<String>,
+    pub template: Option<String>,
+    pub model: Option<String>,
+    pub instructions: Option<String>,
+    pub projects: Option<Vec<i64>>,
+    pub main: Option<bool>,
+    pub may_message: Option<bool>,
+    pub takes_messages: Option<bool>,
+    pub takes_initiative: Option<bool>,
+    pub sleeping: Option<bool>,
+    pub notifications: Option<bool>,
+    pub fallback: Option<bool>,
+}
+
+/// Why a registration was not saved.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// The request is malformed: what to send instead.
+    Invalid(String),
+    /// A field the request changes was changed on the server since the app read the bot: the bot as it is now.
+    Conflict(Box<Bot>),
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Invalid(why) => f.write_str(why),
+            Refused::Conflict(bot) => write!(f, "{} was changed on the server since it was read.", bot.name),
+        }
+    }
+}
+
+/// A field the request changes on a stale base, that was also changed on the server since: compared with the
+/// request's base value when it gave one, otherwise any difference from the server's value counts.
+fn conflicts(wanted: &Registration, before: &Bot) -> bool {
+    if wanted.base_revision.is_none_or(|read| read >= before.revision) {
+        return false;
+    }
+    fn clash<T: PartialEq>(sent: Option<T>, base: Option<T>, current: T) -> bool {
+        sent.is_some_and(|sent| sent != current && base.is_none_or(|base| base != current))
+    }
+    fn text(value: &Option<String>) -> Option<&str> {
+        value.as_deref().map(str::trim)
+    }
+    let base = wanted.base.as_ref();
+    let base_text = |field: fn(&Base) -> &Option<String>| base.and_then(|b| text(field(b)));
+    let base_flag = |field: fn(&Base) -> Option<bool>| base.and_then(field);
+    clash(text(&wanted.name), base_text(|b| &b.name), before.name.as_str())
+        || clash(text(&wanted.template), base_text(|b| &b.template), before.template.as_str())
+        || clash(text(&wanted.model), base_text(|b| &b.model), before.model.as_str())
+        || clash(text(&wanted.instructions), base_text(|b| &b.instructions), before.instructions.as_str())
+        || clash(wanted.projects.as_ref(), base.and_then(|b| b.projects.as_ref()), &before.projects)
+        || clash(wanted.main, base_flag(|b| b.main), before.main)
+        || clash(wanted.may_message, base_flag(|b| b.may_message), before.may_message)
+        || clash(wanted.takes_messages, base_flag(|b| b.takes_messages), before.takes_messages)
+        || clash(wanted.takes_initiative, base_flag(|b| b.takes_initiative), before.takes_initiative)
+        || clash(wanted.sleeping, base_flag(|b| b.sleeping), before.sleeping)
+        || clash(wanted.notifications, base_flag(|b| b.notifications), before.notifications)
+        || clash(wanted.fallback, base_flag(|b| b.fallback), before.fallback)
 }
 
 pub(crate) const ID_SHAPE: &str =
@@ -473,19 +550,22 @@ pub(crate) fn register(
     db: &Connection,
     wanted: &Registration,
     at: i64,
-) -> rusqlite::Result<Result<(Bot, Change), String>> {
+) -> rusqlite::Result<Result<(Bot, Change), Refused>> {
     let id = wanted.id.to_ascii_lowercase();
     if !valid_id(&id) {
-        return Ok(Err(ID_SHAPE.into()));
+        return Ok(Err(Refused::Invalid(ID_SHAPE.into())));
     }
     let before = one(db, &id)?;
+    if let Some(before) = before.as_ref().filter(|before| conflicts(wanted, before)) {
+        return Ok(Err(Refused::Conflict(Box::new(before.clone()))));
+    }
     let name = match (wanted.name.as_deref().map(str::trim), &before) {
         (Some(name), _) => name.to_owned(),
         (None, Some(before)) => before.name.clone(),
-        (None, None) => return Ok(Err(NAME_SHAPE.into())),
+        (None, None) => return Ok(Err(Refused::Invalid(NAME_SHAPE.into()))),
     };
     if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
-        return Ok(Err(NAME_SHAPE.into()));
+        return Ok(Err(Refused::Invalid(NAME_SHAPE.into())));
     }
     let keep = |new: Option<&String>, old: Option<&String>| {
         new.or(old)
@@ -502,7 +582,7 @@ pub(crate) fn register(
         before.as_ref().map(|b| &b.instructions),
     );
     if !plain(&template, 32) || !plain(&model, 160) || !plain(&instructions, 12 * 1024) {
-        return Ok(Err(TEXT_SHAPE.into()));
+        return Ok(Err(Refused::Invalid(TEXT_SHAPE.into())));
     }
     // A registration can restore a removed ID or come from an older app that
     // sends a new slug on rename. The runtime keeps its original journal identity.
@@ -512,10 +592,10 @@ pub(crate) fn register(
         (None, None) => agent_name(&name, &id),
     };
     if !crate::core::valid_name(&agent) {
-        return Ok(Err(
+        return Ok(Err(Refused::Invalid(
             "agent_name must be 1 to 32 lowercase letters, digits, dots, dashes or underscores."
                 .into(),
-        ));
+        )));
     }
     let projects = wanted
         .projects
@@ -523,7 +603,7 @@ pub(crate) fn register(
         .or_else(|| before.as_ref().map(|b| b.projects.clone()))
         .unwrap_or_default();
     if projects.len() > 64 {
-        return Ok(Err("A bot can be given at most 64 projects.".into()));
+        return Ok(Err(Refused::Invalid("A bot can be given at most 64 projects.".into())));
     }
     let flag = |new: Option<bool>, old: Option<bool>, default: bool| new.or(old).unwrap_or(default);
     let bot = Bot {
@@ -561,6 +641,7 @@ pub(crate) fn register(
         read_through: before.as_ref().map_or(0, |b| b.read_through),
         created_ms: before.as_ref().map_or(at, |b| b.created_ms),
         updated_ms: at,
+        revision: before.as_ref().map_or(0, |b| b.revision),
     };
     if before.as_ref()
         == Some(&Bot {
@@ -582,15 +663,15 @@ pub(crate) fn register(
     } else {
         db.execute("INSERT OR IGNORE INTO bot_fallback_off(bot) VALUES(?1)", [&bot.id])?;
     }
-    let bot = db.query_row(
-        &format!("INSERT INTO bots (id,name,agent_name,main,template,model,instructions,projects,may_message,
+    db.execute(
+        "INSERT INTO bots (id,name,agent_name,main,template,model,instructions,projects,may_message,
                            takes_messages,takes_initiative,notifications,created_ms,updated_ms,removed_ms,sleeping)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15)
          ON CONFLICT(id) DO UPDATE SET name=excluded.name,main=excluded.main,
            template=excluded.template,model=excluded.model,instructions=excluded.instructions,
            projects=excluded.projects,may_message=excluded.may_message,takes_messages=excluded.takes_messages,
            takes_initiative=excluded.takes_initiative,notifications=excluded.notifications,
-           updated_ms=excluded.updated_ms,removed_ms=NULL,sleeping=excluded.sleeping RETURNING {BOT}"),
+           updated_ms=excluded.updated_ms,removed_ms=NULL,sleeping=excluded.sleeping",
         params![
             bot.id,
             bot.name,
@@ -608,8 +689,9 @@ pub(crate) fn register(
             at,
             bot.sleeping
         ],
-        read_bot,
     )?;
+    // Read back after the triggers that count the revision have run.
+    let bot = one(db, &bot.id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if !bot.sleeping && before.as_ref().is_some_and(|b| b.sleeping) {
         crate::routines::skip_sleeping_interval(db, &bot, at)?;
         // Pending work held by sleep gets a normal delivery window when its recipient returns.
@@ -1049,6 +1131,120 @@ mod tests {
         ] {
             assert!(register(&db, &refused, 4_000).unwrap().is_err());
         }
+    }
+
+    fn revision(db: &Connection, id: &str) -> i64 {
+        db.query_row("SELECT revision FROM bot_revisions WHERE bot=?1", [id], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn any_change_bumps_the_revision() {
+        let (_scratch, history) = testing::journal(&["Main", "Infra"]);
+        let db = crate::history::connection(history.file()).unwrap();
+        let first = revision(&db, "infra-id");
+        assert!(first > 0);
+        // The same registration again changes nothing.
+        register(&db, &Registration { id: "infra-id".into(), ..Default::default() }, 2_000).unwrap().unwrap();
+        assert_eq!(revision(&db, "infra-id"), first);
+        let changed = |db: &Connection, wanted: Registration| {
+            let before = revision(db, &wanted.id);
+            let (bot, _) = register(db, &wanted, 3_000).unwrap().unwrap();
+            assert_eq!(bot.revision, before + 1, "{wanted:?}");
+        };
+        changed(&db, Registration { id: "infra-id".into(), instructions: Some("Use gpt-6.2".into()), ..Default::default() });
+        changed(&db, Registration { id: "infra-id".into(), model: Some("gpt-6.2".into()), ..Default::default() });
+        changed(&db, Registration { id: "infra-id".into(), notifications: Some(false), ..Default::default() });
+        changed(&db, Registration { id: "infra-id".into(), fallback: Some(false), ..Default::default() });
+        // Whoever changes the row: a command line or a bot writes the table directly.
+        let before = revision(&db, "infra-id");
+        db.execute("UPDATE bots SET instructions='Use gpt-6.3' WHERE id='infra-id'", []).unwrap();
+        assert_eq!(revision(&db, "infra-id"), before + 1);
+        // The main role moving away is a change to the bot that loses it.
+        let main = revision(&db, "main-id");
+        changed(&db, Registration { id: "infra-id".into(), main: Some(true), ..Default::default() });
+        assert_eq!(revision(&db, "main-id"), main + 1);
+        // What is not a setting changes no revision: what the bot read, the agent it noted, its sleep.
+        let before = revision(&db, "infra-id");
+        noted(&history, "infra-id", "launch").unwrap();
+        db.execute("UPDATE bots SET read_through=9,sleeping=1,updated_ms=9 WHERE id='infra-id'", []).unwrap();
+        assert_eq!(revision(&db, "infra-id"), before);
+        // A bot that was removed and comes back is a change too.
+        db.execute("UPDATE bots SET removed_ms=4000 WHERE id='infra-id'", []).unwrap();
+        let back = Registration { id: "infra-id".into(), name: Some("Infra".into()), ..Default::default() };
+        assert_eq!(revision(&db, "infra-id"), before + 1);
+        register(&db, &back, 5_000).unwrap().unwrap();
+        // Restored, and with a new bot's defaults its quota fallback is on again: two changes.
+        assert_eq!(revision(&db, "infra-id"), before + 3);
+    }
+
+    /// The app read the bot at `read`, then the server changed its instructions.
+    fn changed_on_the_server(db: &Connection) -> i64 {
+        let read = revision(db, "infra-id");
+        db.execute("UPDATE bots SET instructions='Use gpt-6.2' WHERE id='infra-id'", []).unwrap();
+        read
+    }
+
+    #[test]
+    fn a_stale_base_that_touches_a_server_changed_field_is_refused() {
+        let (_scratch, history) = testing::journal(&["Main", "Infra"]);
+        let db = history.db().unwrap();
+        let read = changed_on_the_server(&db);
+        let with_base = Registration {
+            id: "infra-id".into(),
+            instructions: Some("Use gpt-6.1, edited".into()),
+            base_revision: Some(read),
+            base: Some(Base { instructions: Some(String::new()), ..Default::default() }),
+            ..Default::default()
+        };
+        let without_base = Registration {
+            id: "infra-id".into(),
+            instructions: Some("Use gpt-6.1, edited".into()),
+            base_revision: Some(read),
+            ..Default::default()
+        };
+        for wanted in [&with_base, &without_base] {
+            match register(&db, wanted, 2_000).unwrap() {
+                Err(Refused::Conflict(current)) => assert_eq!(current.instructions, "Use gpt-6.2"),
+                other => panic!("expected a conflict, got {other:?}"),
+            }
+        }
+        assert_eq!(one(&db, "infra-id").unwrap().unwrap().instructions, "Use gpt-6.2");
+        // Sending what the server already has is no conflict, and neither is a base that is not stale.
+        let same = Registration { id: "infra-id".into(), instructions: Some("Use gpt-6.2".into()), base_revision: Some(read), ..Default::default() };
+        register(&db, &same, 2_000).unwrap().unwrap();
+        let fresh = Registration {
+            id: "infra-id".into(),
+            instructions: Some("Mine".into()),
+            base_revision: Some(revision(&db, "infra-id")),
+            ..Default::default()
+        };
+        assert_eq!(register(&db, &fresh, 3_000).unwrap().unwrap().0.instructions, "Mine");
+    }
+
+    #[test]
+    fn a_stale_base_on_a_different_field_merges() {
+        let (_scratch, history) = testing::journal(&["Main", "Infra"]);
+        let db = history.db().unwrap();
+        let read = changed_on_the_server(&db);
+        let wanted = Registration {
+            id: "infra-id".into(),
+            model: Some("gpt-6.2-sol".into()),
+            base_revision: Some(read),
+            base: Some(Base { model: Some(String::new()), ..Default::default() }),
+            ..Default::default()
+        };
+        let (bot, _) = register(&db, &wanted, 2_000).unwrap().unwrap();
+        assert_eq!((bot.instructions.as_str(), bot.model.as_str()), ("Use gpt-6.2", "gpt-6.2-sol"));
+        assert!(bot.revision > read + 1);
+    }
+
+    #[test]
+    fn a_registration_without_base_behaves_as_today() {
+        let (_scratch, history) = testing::journal(&["Main", "Infra"]);
+        let db = history.db().unwrap();
+        changed_on_the_server(&db);
+        let wanted = Registration { id: "infra-id".into(), instructions: Some("Use gpt-6.1".into()), ..Default::default() };
+        assert_eq!(register(&db, &wanted, 2_000).unwrap().unwrap().0.instructions, "Use gpt-6.1");
     }
 
     #[test]

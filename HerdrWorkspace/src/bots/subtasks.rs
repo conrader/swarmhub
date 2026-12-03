@@ -1314,6 +1314,8 @@ mod tests {
             sleeping: None,
             fallback: None,
             mission: None,
+            base_revision: None,
+            base: None,
         };
         testing::at(history, T0, &Settings::default(), |ctx| {
             let (bot, _) = crate::bots::register(ctx.db, &reg, T0)?.unwrap();

@@ -181,7 +181,7 @@ struct HerdrFleetNotesTests {
         let http = MockHTTPProtocol.serve { request in
             switch request.url?.path {
             case "/api/workspace": return (200, ["core": "c", "agents": [], "templates": []])
-            case "/api/bots": return (200, ["bots": []])
+            case "/api/bots": return request.httpMethod == "POST" ? (200, [:]) : (200, ["bots": []])
             case "/api/bots/history":
                 var page: [String: Any] = ["items": [], "more": false]
                 if feedHasFallbacks.value {
@@ -199,10 +199,13 @@ struct HerdrFleetNotesTests {
         await store.syncTeam(server)
         #expect(store.herdrFallbackLine(for: bot, now: Date()) == "On gpt-6.2-sol until Antigravity's quota resets")
         #expect(store.usesQuotaFallback(bot) == true)
-        #expect(!MockHTTPProtocol.recorded(http.host).contains { $0.httpMethod == "GET" && $0.url?.path == "/api/bots" }, "the poll reads no directory")
+        // The directory is read only to register a bot the app has not seen there yet (`TeamSync`), never by the poll.
+        let directoryReads = { MockHTTPProtocol.recorded(http.host).filter { $0.httpMethod == "GET" && $0.url?.path == "/api/bots" }.count }
+        let registering = directoryReads()
         // An older server's feed has no such field: the reading is left as it was.
         feedHasFallbacks.value = false
         await store.syncTeam(server)
         #expect(store.usesQuotaFallback(bot) == true)
+        #expect(directoryReads() == registering, "the poll reads no directory")
     }
 }
