@@ -39,12 +39,16 @@ def workspace(feed, *, allow_missing=False):
 def workspace_from(feeds):
     """The published manifest and signature from the first feed that has them; None when none does (HTTP 404).
 
-    Any other failure stops: an outage must not look like "nothing published", or a release would drop the server update.
+    Only a feed with neither file is passed over. Any other failure stops: an outage must not look like "nothing
+    published", or a release would drop the server update, and half a pair (an upload cut short) must not make an
+    older feed's manifest look current.
     """
     for feed in feeds:
         pair = workspace(feed, allow_missing=True)
         if pair is not None:
             return pair
+        if read(feed.rstrip("/") + "/workspace-manifest.json.sig", allow_missing=True) is not None:
+            raise ValueError(f"{feed} has a workspace manifest signature without the manifest.")
     return None
 
 

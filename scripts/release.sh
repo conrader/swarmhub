@@ -135,19 +135,15 @@ fi
 
 # 5. What to upload. The update files go to `updates`, under version-named files (the zip and the programs), so
 # --clobber replaces only appcast.xml and the manifest; older files stay for clients mid-download (docs/updates.md has
-# the manual tidy-up). The zip goes before the appcast and the programs before the manifest that names them. The
-# manifest goes up carried over too: it is how the first release after the switch puts it into `updates`.
-UPDATE_FILES=("$ZIP")
-[[ ! -s "$MANIFEST" ]] || UPDATE_FILES+=("${PROGRAMS[@]}" "$MANIFEST" "$MANIFEST.sig")
-UPDATE_FILES+=("$ROOT_DIR/dist/appcast.xml")
+# the manual tidy-up). One `gh release upload` sends its files in parallel and deletes each old file just before its
+# replacement, so the order is kept by separate commands: the files that are named (zip, programs) first, then the
+# manifest and its signature, then the appcast that offers the zip. The manifest goes up carried over too: it is how
+# the first release after the switch puts it into `updates`.
+NAMED=("$ZIP")
+[[ ! -s "$MANIFEST" ]] || NAMED+=("${PROGRAMS[@]}")
 # The versioned release holds only what people download: the DMG, and the Linux server program when there is a new one.
 ASSETS=("$DMG")
 [[ -z "$LINUX_PROGRAM" ]] || ASSETS+=("$LINUX_PROGRAM")
-if [[ "$LEGACY" == yes ]]; then
-  # LEGACY: the files installs from before the switch read from the newest release (see LEGACY_FEED_LAST).
-  ASSETS+=("$ROOT_DIR/dist/appcast.xml")
-  [[ ! -s "$MANIFEST" ]] || ASSETS+=("$MANIFEST" "$MANIFEST.sig")
-fi
 echo
 echo "Ready: $VERSION (build $BUILD), signed by team $APP_TEAM, notarized, appcast and signatures checked."
 if [[ -s "$MANIFEST" ]]; then
@@ -160,18 +156,35 @@ if [[ -s "$MANIFEST" ]]; then
     esac
   done
 fi
-echo "Nothing was uploaded. To publish, push the commit and its tag, then run, in this order:"
+upload() {  # the printed command that uploads files to one release
+  local release="$1"; shift
+  printf '  gh release upload %s --repo %s --clobber' "$release" "$REPO"
+  printf ' \\\n    %q' "$@"
+  echo
+}
+echo "Nothing was uploaded. To publish, push the commit and its tag, then run these commands one after another:"
 echo
 echo "  # 1. The fixed release for update files, if it does not exist yet (never the latest one)."
 printf '  gh release view updates --repo %s >/dev/null 2>&1 || gh release create updates --repo %s --prerelease --latest=false --title %q --notes %q\n' "$REPO" "$REPO" "$UPDATES_TITLE" "$UPDATES_NOTES"
-echo "  # 2. The update files."
-printf '  gh release upload updates --repo %s --clobber' "$REPO"
-printf ' \\\n    %q' "${UPDATE_FILES[@]}"
-echo
+echo "  # 2. The update files: what the manifest and the appcast name, then the manifest, then the appcast."
+upload updates "${NAMED[@]}"
+[[ ! -s "$MANIFEST" ]] || upload updates "$MANIFEST" "$MANIFEST.sig"
+upload updates "$ROOT_DIR/dist/appcast.xml"
 echo "  # 3. The release people download from."
-printf '  gh release create %s --repo %s --latest --title %q --notes-file %q' "$TAG" "$REPO" "SwarmHub $VERSION" "$NOTES"
-printf ' \\\n    %q' "${ASSETS[@]}"
-echo
+if [[ "$LEGACY" == yes ]]; then
+  # LEGACY: installs from before the switch read appcast.xml and the manifest from the newest release (see
+  # LEGACY_FEED_LAST). The release becomes the newest only once it has them, so those installs never find it without.
+  printf '  gh release create %s --repo %s --latest=false --title %q --notes-file %q' "$TAG" "$REPO" "SwarmHub $VERSION" "$NOTES"
+  printf ' \\\n    %q' "${ASSETS[@]}"
+  echo
+  [[ ! -s "$MANIFEST" ]] || upload "$TAG" "$MANIFEST" "$MANIFEST.sig"
+  upload "$TAG" "$ROOT_DIR/dist/appcast.xml"
+  printf '  gh release edit %s --repo %s --latest\n' "$TAG" "$REPO"
+else
+  printf '  gh release create %s --repo %s --latest --title %q --notes-file %q' "$TAG" "$REPO" "SwarmHub $VERSION" "$NOTES"
+  printf ' \\\n    %q' "${ASSETS[@]}"
+  echo
+fi
 if [[ -s "$MANIFEST" ]]; then
   echo "After publishing, verify both updates from the release checkout:"
   echo "  python3 scripts/verify-published-update.py /Applications/SwarmHub.app/Contents/Info.plist --workspace-manifest dist/workspace-manifest.json"

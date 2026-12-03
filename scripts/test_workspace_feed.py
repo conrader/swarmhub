@@ -53,11 +53,19 @@ class WorkspaceFeedTests(unittest.TestCase):
         self.assertEqual(release_feed.UPDATES, "https://github.com/conrader/swarmhub/releases/download/updates")
         self.assertEqual(release_feed.LEGACY, "https://github.com/conrader/swarmhub/releases/latest/download")
         # The first release after the switch: `updates` has nothing yet, the newest release has the manifest.
-        with patch.object(release_feed, "urlopen", side_effect=[http_error(404), BytesIO(b"{}"), BytesIO(b"sig")]) as fetch:
+        with patch.object(release_feed, "urlopen", side_effect=[http_error(404), http_error(404), BytesIO(b"{}"), BytesIO(b"sig")]) as fetch:
             self.assertEqual(release_feed.workspace_from(feeds), (b"{}", b"sig"))
             self.assertEqual([call.args[0] for call in fetch.call_args_list],
-                             [release_feed.UPDATES + "/workspace-manifest.json", release_feed.LEGACY + "/workspace-manifest.json",
+                             [release_feed.UPDATES + "/workspace-manifest.json", release_feed.UPDATES + "/workspace-manifest.json.sig",
+                              release_feed.LEGACY + "/workspace-manifest.json",
                               release_feed.LEGACY + "/workspace-manifest.json.sig"])
+        # Half a pair in `updates` (an upload cut short) stops the release instead of carrying an older manifest over.
+        with patch.object(release_feed, "urlopen", side_effect=[http_error(404), BytesIO(b"sig")]):
+            with self.assertRaisesRegex(ValueError, "signature without"):
+                release_feed.workspace_from(feeds)
+        with patch.object(release_feed, "urlopen", side_effect=[BytesIO(b"{}"), http_error(404)]):
+            with self.assertRaises(HTTPError):
+                release_feed.workspace_from(feeds)
         # Once `updates` has it, the older place is not asked.
         with patch.object(release_feed, "urlopen", side_effect=[BytesIO(b"{}"), BytesIO(b"sig")]) as fetch:
             self.assertEqual(release_feed.workspace_from(feeds), (b"{}", b"sig"))
