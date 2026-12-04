@@ -84,6 +84,7 @@ const PROBE_SECONDS: u64 = 10;
 /// Docker Desktop answers nothing). The child is killed when the timeout drops it.
 async fn output_of(program: &Path, args: &[&str], target: Option<&DockerTarget>) -> Option<String> {
     let mut command = tokio::process::Command::new(program);
+    command.env_remove(crate::TOKEN_ENV);
     if let Some(target) = target {
         target.select(&mut command);
     }
@@ -429,6 +430,7 @@ impl Runtime {
             _ => 30,
         });
         let mut command = tokio::process::Command::new(&self.program);
+        command.env_remove(crate::TOKEN_ENV);
         if let Some(target) = &self.target {
             target.select(&mut command);
         }

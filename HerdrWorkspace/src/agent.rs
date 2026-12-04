@@ -490,7 +490,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     Err(command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
         .env(claude_control::ENABLED, "1")
-        .env_remove(crate::runtimes::MODEL_ENV)
+        .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
         .args(["--settings", &settings.to_string()])
         .args(args)
         .exec()

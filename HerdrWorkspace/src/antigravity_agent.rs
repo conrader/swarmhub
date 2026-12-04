@@ -37,7 +37,7 @@ pub(crate) fn agy_command(home: Option<&Path>) -> std::process::Command {
     };
     // Bypass interactive user shell wrappers (e.g. ~/bin/agy injecting --continue), because agy --continue resumes
     // the latest conversation globally across workspaces and would collide concurrent SwarmHub bots.
-    cmd.env("AGY_RAW", "1");
+    cmd.env("AGY_RAW", "1").env_remove(crate::TOKEN_ENV);
     cmd
 }
 
@@ -92,7 +92,7 @@ pub fn launch() -> Result<(), Error> {
         agy_command(home.as_deref())
             .args(args)
             .env(WORKSPACE, folder)
-            .env_remove(crate::runtimes::MODEL_ENV)
+            .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
             .exec()
             .into(),
     )

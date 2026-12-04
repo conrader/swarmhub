@@ -300,6 +300,7 @@ fn run_in(
     largest_file: Option<u64>,
 ) -> Result<Ran, Trouble> {
     let mut command = Command::new(program);
+    crate::no_token(&mut command);
     command
         .args(arguments)
         .current_dir(folder)
