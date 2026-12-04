@@ -74,6 +74,13 @@ final class HandoffBridge: @unchecked Sendable {
     var ackStatus = 200
     private var ackBodies: [[String: Any]] = []
     var acks: [[String: Any]] { lock.withLock { ackBodies } }
+    /// The suggested-message route: the line it returns (nil: none), the status it answers with, whether this server has it.
+    var suggestSentence: String? = nil
+    var suggestRoute = true
+    var suggestStatus = 200
+    private var suggestBodies: [[String: Any]] = []
+    /// The bodies the suggest route received, in order.
+    var suggests: [[String: Any]] { lock.withLock { suggestBodies } }
 
     var sent: [Sent] { lock.withLock { posts } }
     /// Every request, as "METHOD /path", in order.
@@ -195,6 +202,12 @@ final class HandoffBridge: @unchecked Sendable {
                 if ackDelay > .zero { Thread.sleep(forTimeInterval: Double(ackDelay.components.seconds) + Double(ackDelay.components.attoseconds) / 1e18) }
                 if ackStatus != 200 { return (ackStatus, ["error": "failed"]) }
                 return (200, ["sentence": ackSentence as Any? ?? NSNull()])
+            }
+            if method == "POST", suggestRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "suggest" {
+                let (body, _) = Self.parts(request)
+                suggestBodies.append(body)
+                if suggestStatus != 200 { return (suggestStatus, ["error": "failed"]) }
+                return (200, ["suggestion": suggestSentence as Any? ?? NSNull()])
             }
             if method == "GET", path == "/api/approvals" { return (200, ["pending": []]) }
             if method == "GET", path == "/api/profiles" { return (200, [Any]()) }

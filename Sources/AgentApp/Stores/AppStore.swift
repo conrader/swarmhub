@@ -217,6 +217,8 @@ import UserNotifications
     var sendRetrySleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     /// Unsent composer text per chat, read by the sidebar's "Draft:" line.
     let drafts = ComposerDrafts()
+    /// The suggested next message of each direct chat (`AppStore+Suggestion.swift`).
+    let suggestions = SuggestionCache()
     private var composerIntakes: [UUID: AttachmentIntake] = [:]
 
     func attachmentIntake(for conversationID: UUID) -> AttachmentIntake {

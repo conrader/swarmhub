@@ -176,7 +176,8 @@ struct ChatView: View {
             }
             .task(id: bot.id) { UISmokeProbe.renderedChats.insert(bot.id)
                 // The chat is on screen: its agent is started ahead of the first message when it has none.
-                if bot.backend == .herdr, store.launchWorkEnabled { Task { await store.refreshHerdrAgentReading(for: bot) }; await store.herdrChatShown(bot) } }
+                if bot.backend == .herdr, store.launchWorkEnabled { Task { await store.refreshHerdrAgentReading(for: bot) }; await store.herdrChatShown(bot) }
+                store.refreshSuggestion(for: bot, opened: true) }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 if bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
             }
