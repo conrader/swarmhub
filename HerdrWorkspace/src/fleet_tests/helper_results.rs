@@ -30,11 +30,12 @@ async fn an_unanswered_helper_leaves_its_last_output_as_its_answer_before_it_is_
     {
         let db = w.history.db().unwrap();
         db.execute(
-            "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(?1,?2,'audit','hard','fixture','small')",
+            "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES(?1,?2,'audit','medium','fixture','small')",
             params![launch, parent_key],
         )
         .unwrap();
-        // Its task went out 31 minutes ago, longer than the 30 minutes a helper may go without answering.
+        // Its task went out 31 minutes ago, longer than the 30 minutes a medium helper may go without answering
+        // (a hard one has 2 hours).
         db.execute(
             "UPDATE journal SET at_ms=?2 WHERE id=?1",
             params![launch, history::now() - 31 * 60_000],

@@ -164,6 +164,8 @@ pub(crate) struct Listing {
     stop_after_seconds: u64,
     /// Seconds after its latest task at which a helper that has not answered is stopped.
     stop_unanswered_after_seconds: u64,
+    /// The same for a hard helper.
+    stop_unanswered_hard_after_seconds: u64,
     /// Most recent answered assignment when its terminal has closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_result: Option<View>,
@@ -304,7 +306,8 @@ pub(crate) async fn stop_answered(w: &Workspace) {
     let (Ok(hello), Ok(agents)) = (w.core.identify().await, w.core.agents().await) else {
         return;
     };
-    let (answered, unanswered) = Policy::delays(w.history.file());
+    let answered = Policy::delays(w.history.file()).0;
+    let (unanswered, unanswered_hard) = Policy::unanswered(w.history.file());
     let before = |seconds: u64| {
         crate::history::now()
             .saturating_sub(i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX))
@@ -320,13 +323,13 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         &hello.core.id,
         &agents,
         before(answered),
-        before(unanswered),
+        (before(unanswered), before(unanswered_hard)),
     ) else {
         return;
     };
     for (helper, unanswered_task) in due {
-        if let Some(task) = unanswered_task {
-            save_last_output(w, helper, task, unanswered).await;
+        if let Some((task, hard)) = unanswered_task {
+            save_last_output(w, helper, task, if hard { unanswered_hard } else { unanswered }).await;
         }
         let _ = w.core.end(helper).await;
     }
@@ -552,7 +555,10 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
                 text: read_text(
                     helper,
                     screen.as_ref().map(|(lines, text)| (*lines, &**text)),
-                    Policy::delays(w.history.file()).1,
+                    {
+                        let (others, hard) = Policy::unanswered(w.history.file());
+                        if helper.hard() { hard } else { others }
+                    },
                 ),
                 working: helper.working(),
                 check: saved.as_ref().map(|(check, _)| check.clone()),
@@ -972,7 +978,7 @@ async fn start(
     crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
     let stays = format!(
         "It is stopped {} seconds after it answers unless you send it a follow-up first, or after {} seconds without an answer; an answer stays readable.",
-        policy.stop_after_seconds, policy.stop_unanswered_after_seconds
+        policy.stop_after_seconds, policy.unanswered_after(difficulty)
     );
     let w = w.clone();
     let launch = async move {
@@ -1179,7 +1185,9 @@ pub(crate) async fn listing(
         .max().map(|(_, index)| index);
     let last_result = latest.filter(|&i| !helpers[i].live()).map(|i| helpers.remove(i));
     let (helpers, recent_sessions) = helpers.into_iter().partition(View::live);
-    let (stop_after_seconds, stop_unanswered_after_seconds) = Policy::delays(w.history.file());
+    let stop_after_seconds = Policy::delays(w.history.file()).0;
+    let (stop_unanswered_after_seconds, stop_unanswered_hard_after_seconds) =
+        Policy::unanswered(w.history.file());
     let (gemini_threads, threads): (Vec<_>, Vec<_>) = threads.into_iter().partition(|row| row["runtime"] == "gemini");
     let (opencode_threads, threads): (Vec<_>, Vec<_>) = threads.into_iter().partition(|row| row["runtime"] == "opencode");
     let (claude_threads, codex_threads) = threads.into_iter().partition(|row| row["runtime"] == "claude");
@@ -1191,6 +1199,7 @@ pub(crate) async fn listing(
             .map(|policy| policy.max_running),
         stop_after_seconds,
         stop_unanswered_after_seconds,
+        stop_unanswered_hard_after_seconds,
         last_result,
         recent_sessions,
         codex_threads,
