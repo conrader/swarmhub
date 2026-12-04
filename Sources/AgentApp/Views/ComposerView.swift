@@ -173,14 +173,14 @@ struct ComposerView: View {
             }
     }
 
-    /// The draft, sized by a hidden copy of its text (wrapped lines included): one line fills a 28 pt slot with the line
-    /// centred, more lines grow it up to `ComposerMetrics.maxInput`, then the editor scrolls. The placeholder sits where
+    /// The draft, sized by a hidden copy of its text (wrapped lines included): two lines of height by default, the first line
+    /// at the top, more lines grow it up to `ComposerMetrics.maxInput`, then the editor scrolls. The placeholder sits where
     /// the first typed line does.
     private var input: some View {
         Text(ComposerMetrics.sizingText(text)).font(.body)
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, ComposerMetrics.linePadding)
             .padding(.vertical, ComposerMetrics.textInset).hidden()
-            .frame(minHeight: ComposerMetrics.control, maxHeight: ComposerMetrics.maxInput).fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: ComposerMetrics.minInput, maxHeight: ComposerMetrics.maxInput).fixedSize(horizontal: false, vertical: true)
             .overlay {
                 TextEditor(text: $text).focused($focused).font(.body).scrollContentBackground(.hidden)
                     .overlay(alignment: .topLeading) {
@@ -324,6 +324,9 @@ enum ComposerMetrics {
     /// Every control's slot, and the draft's height at one line.
     static let control: CGFloat = 28
     static let spacing: CGFloat = 7
+    /// The draft's height when empty or at one line: two text lines (a 16 pt body line each) plus the insets.
+    static let minLines: Int = 2
+    static let minInput: CGFloat = CGFloat(minLines) * 16 + 2 * textInset
     /// The draft's tallest size (about eight lines); beyond it the editor scrolls.
     static let maxInput: CGFloat = 140
     /// Space above the first line and below the last: (28 − a 16 pt body line) / 2.

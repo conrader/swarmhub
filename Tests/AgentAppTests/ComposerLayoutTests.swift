@@ -141,10 +141,10 @@ private let textTolerance: CGFloat = 2
         try expectRow(composer)
         try expectControlsCentred(composer)
         let input = try #require(composer.slots["composer_input"])
-        #expect(abs(input.height - ComposerMetrics.control) < 0.5, "one line fills one slot: \(input.height)")
-        let text = CGRect(x: input.minX, y: input.minY, width: input.width * 0.6, height: input.height)
-        let placeholder = try #require(composer.inkMidY(in: text), "the placeholder is drawn")
-        #expect(abs(placeholder - input.midY) <= textTolerance, "placeholder centred at \(placeholder), the row at \(input.midY)")
+        #expect(abs(input.height - ComposerMetrics.minInput) < 0.5, "empty draft is two lines tall: \(input.height)")
+        let text = CGRect(x: input.minX, y: input.minY, width: input.width * 0.6, height: ComposerMetrics.textInset + 16)
+        let placeholder = try #require(composer.inkMidY(in: text), "the placeholder is drawn on the first line")
+        #expect(abs(placeholder - (input.minY + ComposerMetrics.control / 2)) <= textTolerance, "placeholder at \(placeholder), first line band at \(input.minY + ComposerMetrics.control / 2)")
     }
 
     @Test func typedLineSitsWhereThePlaceholderDid() async throws {
@@ -153,11 +153,10 @@ private let textTolerance: CGFloat = 2
         try expectRow(typed)
         try expectControlsCentred(typed)
         let input = try #require(typed.slots["composer_input"])
-        #expect(abs(input.height - ComposerMetrics.control) < 0.5, "one typed line keeps one slot: \(input.height)")
-        let region = CGRect(x: input.minX, y: input.minY, width: input.width * 0.6, height: input.height)
+        #expect(abs(input.height - ComposerMetrics.minInput) < 0.5, "one typed line keeps two lines of height: \(input.height)")
+        let region = CGRect(x: input.minX, y: input.minY, width: input.width * 0.6, height: ComposerMetrics.textInset + 16)
         let line = try #require(typed.inkMidY(in: region), "the typed text is drawn")
         let placeholder = try #require(empty.inkMidY(in: region))
-        #expect(abs(line - input.midY) <= textTolerance, "typed line centred at \(line), the row at \(input.midY)")
         #expect(abs(line - placeholder) <= 1, "typed line at \(line), placeholder at \(placeholder)")
         #expect(typed.textViewHeight.map { $0 <= (typed.visibleHeight ?? 0) + 0.5 } ?? false, "no scrolling: \(String(describing: typed.textViewHeight)) in \(String(describing: typed.visibleHeight))")
     }
@@ -184,6 +183,12 @@ private let textTolerance: CGFloat = 2
         let input = try #require(composer.slots["composer_input"])
         #expect(abs(input.height - ComposerMetrics.maxInput) < 0.5, "capped: \(input.height)")
         #expect(composer.textViewHeight.map { $0 > (composer.visibleHeight ?? .infinity) } ?? false, "the editor scrolls the rest")
+    }
+
+    @Test func defaultHeightIsTwoLines() {
+        #expect(ComposerMetrics.minLines == 2)
+        #expect(ComposerMetrics.minInput == 2 * 16 + 2 * ComposerMetrics.textInset)
+        #expect(ComposerMetrics.minInput > ComposerMetrics.control && ComposerMetrics.minInput < ComposerMetrics.maxInput)
     }
 
     @Test func sizingTextKeepsEmptyAndTrailingLines() {
