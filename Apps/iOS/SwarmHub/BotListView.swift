@@ -75,7 +75,7 @@ struct BotListView: View {
         ForEach(bots) { bot in
             NavigationLink(value: BotRoute.bot(bot.id)) {
                 BotRow(bot: bot, main: bot.main || bot.id == store.mainBot, mission: store.missions[bot.id],
-                       look: store.look(of: bot), activity: store.activity(of: bot))
+                       avatar: store.avatar(of: bot), activity: store.activity(of: bot))
             }
             ForEach(store.helperRows(of: bot)) { helper in
                 if let session = helper.transcript {
@@ -141,12 +141,12 @@ struct BotRow: View {
     let bot: Bot
     let main: Bool
     let mission: Mission?
-    let look: PhoneLayout.Look?
+    let avatar: BotListModel.Avatar
     let activity: BotActivity
 
     var body: some View {
         HStack(spacing: 12) {
-            BotMark(bot: bot, look: look, size: 40, working: activity == .working)
+            BotMark(botID: bot.id, avatar: avatar, size: 40, working: activity != .idle)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text(bot.name).font(.headline).lineLimit(1)
@@ -224,28 +224,98 @@ struct HelperRowView: View {
     }
 }
 
-/// The bot's avatar as the Mac draws it: its mark through BotAvatarsKit, moving only while it works. A bot without
-/// a mark from the Mac (a classic avatar, or an older workspace) keeps the list's own mark.
+/// The bot's avatar exactly as the Mac sidebar draws it (`BotAvatar` there): its mark through the shared
+/// `AvatarMarkView`, looking towards the row, breathing and blinking while the list is on screen, working while the bot
+/// works and celebrating briefly when it finishes; a classic avatar as the Mac's picture or face, never moving.
+/// The motion rules are the Mac's (`AvatarMotion.mode`): Reduce Motion, Low Power Mode and a backgrounded app draw the
+/// still pose, which needs no clock. Live marks share the kit's one display link, which runs only while a live mark
+/// is on screen; a row that scrolls away leaves it.
 struct BotMark: View {
-    let bot: Bot
-    let look: PhoneLayout.Look?
+    let botID: String
+    let avatar: BotListModel.Avatar
     var size: CGFloat = 40
+    /// Answering, waiting at a question or approval, or running code: what the Mac counts as working in its sidebar.
     var working = false
-    @Environment(\.colorScheme) private var scheme
+    @ObservedObject private var activity = PhoneAvatarActivity.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var celebrating = false
+
+    private var still: Bool { reduceMotion || activity.lowPower }
 
     var body: some View {
-        if let mark = BotListModel.mark(look, botID: bot.id, dark: scheme == .dark) {
-            BotAvatar(type: mark.type, state: working ? .working : .default, size: Double(size), color: BotColor(mark.hex),
-                      brightness: 1, saturation: 1, paused: reduceMotion || !working, seed: mark.seed, shading: .flat, rim: 0,
-                      interactive: false)
-                .frame(width: size, height: size)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        } else {
-            AgentMark(color: BotRow.colour(for: bot.id), size: size)
+        let mode = AvatarMotion.mode(look: avatar.look, context: .list, isWorking: working, isHovered: false, reduceMotion: still,
+                                     preference: .byContext, isCelebrating: celebrating, canIdle: activity.active)
+        Group {
+            switch avatar.look {
+            case .mark(let shape, let colour):
+                AvatarMarkView(shape: shape, colour: colour, size: size, mode: mode, seed: avatar.seed, facing: .sidebar, context: .list)
+            case .classic(let name):
+                PhoneClassicAvatar(name: name)
+                    .modifier(ClassicAvatarFrame(size: size, accent: AvatarLook.accent(avatar.accent),
+                                                 raised: Color(.secondarySystemBackground), separator: Color(.separator)))
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay(alignment: .bottomTrailing) {
+            if still && working { Circle().fill(.green).frame(width: 7, height: 7).offset(x: 1, y: 1) }
+        }
+        .accessibilityHidden(true)
+        .onChange(of: working) { was, now in
+            // A finished turn, as the Mac reacts to a reply: once per cooldown, for the Mac's duration.
+            if was && !now && activity.completed(botID) { celebrating = true }
+        }
+        .task(id: celebrating) {
+            guard celebrating else { return }
+            try? await Task.sleep(for: .seconds(AvatarCompletions.duration))
+            celebrating = false
         }
     }
+}
+
+/// A classic avatar's picture: a flat face drawn in code, or one of the Mac's bundled pictures (`Resources/Avatars`).
+struct PhoneClassicAvatar: View {
+    let name: BotAvatarName
+
+    var body: some View {
+        if name.isFlatFace {
+            FlatBotFace(name: name)
+        } else if let image = Self.image(name.rawValue) {
+            Image(uiImage: image).resizable()
+        } else {
+            FlatBotFace(name: .faceCoral)
+        }
+    }
+
+    @MainActor private static var cache: [String: UIImage] = [:]
+    @MainActor static func image(_ name: String) -> UIImage? {
+        if let cached = cache[name] { return cached }
+        let url = Bundle.main.url(forResource: name, withExtension: "png")
+            ?? Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Avatars")
+        guard let url, let image = UIImage(contentsOfFile: url.path) else { return nil }
+        cache[name] = image
+        return image
+    }
+}
+
+/// Whether the phone's marks may move: the app is in front (`RootView` sets it from the scene phase), and Low Power
+/// Mode, which stills them as Reduce Motion does. Also the completion cooldown, shared by every row.
+@MainActor final class PhoneAvatarActivity: ObservableObject {
+    static let shared = PhoneAvatarActivity()
+    @Published var active = true
+    @Published private(set) var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var completions = AvatarCompletions()
+    private var observer: NSObjectProtocol?
+
+    private init() {
+        observer = NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                let next = ProcessInfo.processInfo.isLowPowerModeEnabled
+                if PhoneAvatarActivity.shared.lowPower != next { PhoneAvatarActivity.shared.lowPower = next }
+            }
+        }
+    }
+
+    func completed(_ botID: String, now: Date = .now) -> Bool { completions.completed(botID.lowercased(), now: now) }
 }
 
 /// What a helper was asked and answered, read-only.

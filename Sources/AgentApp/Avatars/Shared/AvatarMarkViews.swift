@@ -59,6 +59,8 @@ struct AvatarStillMark: View, Equatable {
 /// The live layer: Libraries.dev's original animation rig, flat shading and a content gaze target.
 /// While one exists the shared clock runs; it stops when the last one leaves.
 struct AvatarLiveMark: View, Equatable {
+    /// How many live views are on screen (the Mac's `--ui-smoke` reads it).
+    @MainActor static var liveViews = 0
     let type: BotAvatarType; let colourHex: String; let size: CGFloat; let seed: Double
     let facing: AvatarFacing; let playback: AvatarPlayback
 
@@ -68,8 +70,8 @@ struct AvatarLiveMark: View, Equatable {
                                 interactive: false, jump: playback.jump, gaze: facing.kitGaze, reaction: playback.reaction)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
-            .onAppear { UISmokeProbe.liveAvatarViews += 1 }
-            .onDisappear { UISmokeProbe.liveAvatarViews -= 1 }
+            .onAppear { Self.liveViews += 1 }
+            .onDisappear { Self.liveViews -= 1 }
     }
 }
 

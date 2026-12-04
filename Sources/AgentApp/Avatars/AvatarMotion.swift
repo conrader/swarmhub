@@ -2,44 +2,6 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// Where a mark is shown. Message authors and pickers stay still; visible conversational marks stay alive.
-enum AvatarMotionContext: String, Sendable { case still, list, focus, showcase }
-
-/// Settings → Appearance → Avatar motion.
-enum AvatarMotionPreference: String, CaseIterable, Identifiable, Sendable {
-    case byContext, calm, off
-    var id: String { rawValue }
-    var title: String {
-        switch self { case .byContext: "By context"; case .calm: "Calm everywhere"; case .off: "Off" }
-    }
-    var caption: String {
-        switch self {
-        case .byContext: "Gentle breathing and blinking while browsing, slower working motion, and occasional completion reactions. No random jumps."
-        case .calm: "Slower animation everywhere, with breathing and blinks, and no completion reactions."
-        case .off: "Marks never move."
-        }
-    }
-}
-
-/// Scenarios are selected from real activity; hover remains attentive without triggering a hop.
-enum AvatarMotionMode: String, CaseIterable, Sendable { case still, idle, hovered, working, waiting, celebrating }
-
-/// The avatar's relationship to its content, independent of animation and pointer position.
-enum AvatarFacing: String, CaseIterable, Sendable { case forward, left, right, down }
-
-enum AvatarMotion {
-    /// Accessibility wins, then approval, work, completion and hover. Idle never needs a pointer.
-    static func resolve(context: AvatarMotionContext, isWorking: Bool, isHovered: Bool, reduceMotion: Bool, preference: AvatarMotionPreference,
-                        isWaiting: Bool = false, isCelebrating: Bool = false) -> AvatarMotionMode {
-        if context == .still || reduceMotion || preference == .off { return .still }
-        if isWaiting { return .waiting }
-        if isWorking { return .working }
-        if isCelebrating && preference != .calm { return .celebrating }
-        if isHovered && preference != .calm { return .hovered }
-        return .idle
-    }
-}
-
 /// The persisted preference (the app's UserDefaults), observed by every mark; `probeOverride` lets `--ui-smoke` try
 /// Calm without touching the saved choice.
 @MainActor final class AvatarMotionSettings: ObservableObject {
@@ -87,12 +49,12 @@ enum AvatarMotion {
 /// Successful replies publish a short-lived, presentation-only reaction. Never saved to the bot or store.
 @MainActor final class AvatarReactions: ObservableObject {
     static let shared = AvatarReactions()
-    static let celebrationDuration: TimeInterval = 2
-    static let completionCooldown: TimeInterval = 15
+    static let celebrationDuration = AvatarCompletions.duration
+    static let completionCooldown = AvatarCompletions.cooldown
     @Published private(set) var completions: [UUID: Date] = [:]
+    private var rule = AvatarCompletions()
 
     func completed(_ bot: Bot, now: Date = .now) {
-        if let previous = completions[bot.id], now.timeIntervalSince(previous) < Self.completionCooldown { return }
-        completions[bot.id] = now
+        if rule.completed(bot.id.uuidString.lowercased(), now: now) { completions[bot.id] = now }
     }
 }

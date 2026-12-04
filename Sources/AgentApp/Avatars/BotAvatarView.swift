@@ -7,7 +7,7 @@ import SwiftUI
 struct BotAvatar: View {
     @ObservedObject var bot: Bot; var size: CGFloat = 38; var motion: AvatarMotionContext = .still
     var isWorking = false; var isHovered = false; var probe: String? = nil
-    var facing: AvatarFacing = .right; var isWaiting = false
+    var facing: AvatarFacing = .sidebar; var isWaiting = false
     var isSelected = false
     var hasActiveCodingAgent = false
     var showsCodingBadge = true
@@ -19,10 +19,9 @@ struct BotAvatar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var mode: AvatarMotionMode {
-        if case .classic = bot.avatarLook { return .still }
-        let resolved = AvatarMotion.resolve(context: motion, isWorking: isWorking || hasActiveCodingAgent, isHovered: isHovered, reduceMotion: reduceMotion,
-                                            preference: settings.effective, isWaiting: isWaiting, isCelebrating: isCelebrating)
-        return activity.canIdle ? resolved : .still
+        AvatarMotion.mode(look: bot.avatarLook, context: motion, isWorking: isWorking || hasActiveCodingAgent, isHovered: isHovered,
+                          reduceMotion: reduceMotion, preference: settings.effective, isWaiting: isWaiting, isCelebrating: isCelebrating,
+                          canIdle: activity.canIdle)
     }
 
     var body: some View {
@@ -34,10 +33,7 @@ struct BotAvatar: View {
                                facing: facing, context: motion, calm: settings.effective == .calm, isSelected: isSelected, fillHex: bot.sampleAvatarHex(for: colour))
             case .classic(let name):
                 AvatarImage(name: name)
-                    .scaledToFill().frame(width: size, height: size).clipShape(Circle())
-                    .background(AppColor.raised, in: Circle())
-                    .overlay(Circle().stroke(bot.accentColor.flatMap(Color.init(hex:)) ?? AppColor.separator, lineWidth: bot.accentColor == nil ? 0.75 : 1.5))
-                    .shadow(color: .black.opacity(0.18), radius: 1.5, y: 1)
+                    .modifier(ClassicAvatarFrame(size: size, accent: AvatarLook.accent(bot.accentColor), raised: AppColor.raised, separator: AppColor.separator))
             }
         }
         .overlay(alignment: .bottomLeading) {

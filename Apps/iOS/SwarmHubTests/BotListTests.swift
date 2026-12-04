@@ -132,15 +132,25 @@ private func ms(_ date: Date) -> Int64 { Int64(date.timeIntervalSince1970 * 1000
     #expect(BotListModel.preview(nil) == nil)
 }
 
-@Test func aMarkFromTheMacIsDrawnWithTheKitsBodyAndTheSwatch() {
-    let look = PhoneLayout.Look(avatarName: "faceSky", avatarMark: .init(shape: "gem", colour: "violet"), colour: nil)
-    let mark = BotListModel.mark(look, botID: "x")
-    #expect(mark?.type == .hexagon && mark?.hex == "#9159FE")
-    #expect(BotListModel.mark(PhoneLayout.Look(avatarName: "robot", avatarMark: nil, colour: "#FF0000"), botID: "x") == nil, "a classic avatar falls back")
-    #expect(BotListModel.mark(nil, botID: "x") == nil)
-    let odd = BotListModel.mark(PhoneLayout.Look(avatarName: nil, avatarMark: .init(shape: "nonsense", colour: "nonsense"), colour: nil), botID: "seed")
-    let derived = GrokDefaultLook.mark(for: "seed")
-    #expect(odd?.type == AvatarKitMap.body(for: derived.shape).type && odd?.hex == AvatarColour(rawValue: derived.colour)?.hex)
+@Test func everyBotHasTheMacsAvatarWithOrWithoutAStoredLook() {
+    let id = "6C1F0A52-8B0E-4A53-9A43-0D1D3B2F9E01"
+    let seed = id.lowercased()
+    let chosen = PhoneLayout.Look(avatarName: "faceSky", avatarMark: .init(shape: "gem", colour: "violet"), colour: nil)
+    #expect(BotListModel.avatar(chosen, botID: id) == .init(look: .mark(shape: "gem", colour: .violet), seed: seed, accent: nil))
+    let classic = PhoneLayout.Look(avatarName: "robot", avatarMark: nil, colour: "#FF0000")
+    #expect(BotListModel.avatar(classic, botID: id) == .init(look: .classic(.robot), seed: seed, accent: "#FF0000"))
+    let derived = GrokDefaultLook.mark(for: seed)
+    #expect(BotListModel.avatar(nil, botID: id).look == .mark(shape: derived.shape, colour: AvatarColour(rawValue: derived.colour)!),
+            "no layout: the mark the Mac gives a new bot, never a placeholder")
+    let imported = PhoneLayout.Look(avatarName: "faceCoral", avatarMark: .init(shape: "nonsense", colour: "nonsense"), colour: nil, avatarSeed: "AbC")
+    let grok = GrokDefaultLook.mark(for: "AbC")
+    #expect(BotListModel.avatar(imported, botID: id) == .init(look: .mark(shape: grok.shape, colour: AvatarColour(rawValue: grok.colour)!), seed: "AbC", accent: nil))
+}
+
+@Test func theLayoutCarriesAGrokImportsSeed() throws {
+    let json = #"{"bots":{"d":{"avatar_name":"faceSky","avatar_mark":{"shape":"blob","colour":"green"},"colour":null,"avatar_seed":"AbC"}}}"#
+    let layout = try PhoneLayout.decode(Data(json.utf8))
+    #expect(layout.bots["d"]?.avatarSeed == "AbC")
 }
 
 @Test func aBotWhoseCodeJobIsWorkingIsWorkingLikeOnTheMac() throws {

@@ -43,6 +43,7 @@ struct RootView: View {
             Text("This replaces the server this iPhone is connected to with \(store.pendingPairing?.address.host ?? "the one in the code").")
         }
         .task(id: phase) {
+            if PhoneAvatarActivity.shared.active != (phase == .active) { PhoneAvatarActivity.shared.active = phase == .active }
             guard phase == .active, store.connected else { return }
             // While the app is open, the list, missions and approvals stay current.
             while !Task.isCancelled {
