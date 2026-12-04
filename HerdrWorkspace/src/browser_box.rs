@@ -1731,7 +1731,8 @@ exec python3 -S '{fixture}' "$@"
         f.boxes.sweep(&f.data()).await;
         let log = &f.log()[before..];
         assert_eq!(log.iter().filter(|l| l.starts_with("stop ")).count(), 2, "{log:#?}");
-        assert!(!log.iter().any(|l| l.contains("bea")), "{log:#?}");
+        // Container names end in the bot; a bare "bea" also turns up inside the random hex hash.
+        assert!(!log.iter().any(|l| l.ends_with("-bea")), "{log:#?}");
         assert_eq!(f.boxes.state(&f.data(), "ana"), "stopped");
         assert_eq!(f.boxes.state(&f.data(), "bea"), "running");
         drop(watching);
