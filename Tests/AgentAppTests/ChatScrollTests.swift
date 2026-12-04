@@ -147,27 +147,102 @@ import Testing
     #expect(bot.messages.count == count)
 }
 
-@MainActor @Test func openingPageFitsActualRowsAroundSavedAnchor() {
-    let ids = (0..<80).map { _ in UUID() }
+@MainActor @Test func theOpeningPageHoldsTheRowsThatFillTheViewByTheirText() {
+    let short = (0..<80).map { ChatMessage(role: $0.isMultiple(of: 2) ? .user : .assistant, content: "line \($0)") }
+    let ids = short.map(\.id)
     let store = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
+    store.viewportHeight = 600
     store.restore([chat.uuidString: ids[37].uuidString])
-    viewport.show(chat, order: ids, model: store, fitOpeningPage: true)
-    func measure(height: CGFloat) {
+    viewport.show(chat, order: ids, model: store, rows: short)
+    // The saved row opens at the top: its page starts with it. Short rows: a whole page.
+    #expect(viewport.range == 37..<(37 + ChatViewport.pageSize))
+    #expect(viewport.destination == .row(ids[37], .top))
+    viewport.arrived(1)
+    #expect(store.positions[chat] == ids[37] && store.away[chat] == 1)
+
+    // Long replies: only the few that fill the view are laid out.
+    let long = (0..<80).map { ChatMessage(role: .assistant, content: String(repeating: "A paragraph of a long reply.\n", count: 40) + "\($0)") }
+    let newest = ChatViewport(), other = UUID()
+    newest.show(other, order: long.map(\.id), model: store, rows: long)
+    #expect(newest.range.upperBound == 80 && newest.range.count <= 2, "\(newest.range)")
+
+    // A row near the end fills the view upwards too, and the page ends with the newest.
+    let third = UUID(), end = ChatViewport()
+    store.restore([third.uuidString: ids[78].uuidString])
+    end.show(third, order: ids, model: store, rows: short)
+    #expect(end.range == (80 - ChatViewport.pageSize)..<80 && !end.hasLater)
+
+    // Rows shorter than estimated: the page grows below the row at the top, which does not move.
+    func measure(_ viewport: ChatViewport, height: CGFloat) {
         let frames = Dictionary(uniqueKeysWithValues: viewport.range.map { index in
             (ids[index], CGRect(x: 0, y: CGFloat(index - 37) * height, width: 400, height: height))
         })
-        viewport.measured(ChatVisibleRows(rows: frames, height: 600))
+        viewport.measured(ChatVisibleRows(rows: frames, start: 0, bottom: 0, height: 600))
     }
-    let first = viewport.range
-    #expect(first.count < ChatViewport.pageSize && first.contains(37))
-    measure(height: 40)
-    let expanded = viewport.range
-    #expect(expanded.count > first.count && expanded.contains(37))
-    measure(height: 400)
-    #expect(viewport.range == expanded && viewport.destination == .row(ids[37], .top))
-    viewport.arrived(1)
-    #expect(store.positions[chat] == ids[37] && store.away[chat] == 1)
-    #expect(viewport.destination == .row(ids[37], .top))
+    let few = (0..<80).map { ChatMessage(role: .assistant, content: String(repeating: "x\n", count: 30) + "\($0)") }
+    let grows = ChatViewport(), fourth = UUID()
+    store.restore([fourth.uuidString: few[37].id.uuidString])
+    grows.show(fourth, order: few.map(\.id), model: store, rows: few)
+    let opened = grows.range
+    #expect(opened.lowerBound == 37 && opened.count < ChatViewport.pageSize)
+    let frames = Dictionary(uniqueKeysWithValues: grows.range.map { (few[$0].id, CGRect(x: 0, y: CGFloat($0 - 37) * 20, width: 400, height: 20)) })
+    grows.measured(ChatVisibleRows(rows: frames, start: 0, bottom: 0, height: 600))
+    #expect(grows.range.lowerBound == 37 && grows.range.count > opened.count)
+    _ = measure
+}
+
+@MainActor @Test func aChatWithUnreadRepliesOpensAtTheEarliestOfThem() throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    var rows: [ChatMessage] = []
+    for n in 0..<10_000 { rows.append(ChatMessage(role: n.isMultiple(of: 2) ? .user : .assistant, content: "row \(n)")) }
+    // A silent reply is never counted unread, nor is the user's own message.
+    rows.append(ChatMessage(role: .assistant, content: "[SILENT]"))
+    let bot = Bot(name: "Long", backend: .mock, messages: rows), other = Bot(name: "Other", backend: .mock)
+    store.bots = [other, bot]
+    store.open(other, remember: false)
+    store.chatScroll.saw(bot.id, top: rows[100].id, atBottom: false)
+    bot.unreadCount = 2_500
+    store.open(bot, remember: false)
+    #expect(bot.unreadCount == 0)
+    let order = rows.filter { !$0.isSilent }.map(\.id)
+    let viewport = ChatViewport()
+    viewport.show(bot.id, order: order, model: store.chatScroll)
+    let anchor = 10_000 - 2 * 2_500 + 1
+    #expect(viewport.destination == .row(rows[anchor].id, .top), "unread wins over the saved position")
+    #expect(viewport.range.contains(anchor) && viewport.range.count <= ChatViewport.pageSize, "one page is mounted, not the transcript")
+    #expect(viewport.range.lowerBound == anchor, "the page starts with the row shown at the top")
+
+    // Opened once: the next time it opens where it was left.
+    store.open(other, remember: false)
+    store.open(bot, remember: false)
+    let again = ChatViewport()
+    again.show(bot.id, order: order, model: store.chatScroll)
+    #expect(again.destination == .row(rows[100].id, .top))
+
+    // Nothing unread and nothing saved: the newest.
+    store.chatScroll.toBottom(bot.id)
+    store.open(other, remember: false)
+    store.open(bot, remember: false)
+    let newest = ChatViewport()
+    newest.show(bot.id, order: order, model: store.chatScroll)
+    #expect(newest.destination == .latest && !newest.hasLater)
+
+    // Selecting the chat that is already on screen leaves it where it is.
+    bot.unreadCount = 1
+    store.open(bot, remember: false)
+    #expect(store.chatScroll.takeUnreadOpening(bot.id) == nil)
+}
+
+@MainActor @Test func earliestUnreadCountsOnlyShownReplies() {
+    let bot = Bot(name: "B", backend: .mock, messages: [
+        ChatMessage(role: .assistant, content: "a"), ChatMessage(role: .user, content: "q"),
+        ChatMessage(role: .assistant, content: "b"), ChatMessage(role: .assistant, content: "NO_REPLY"),
+        ChatMessage(role: .system, content: "note"), ChatMessage(role: .assistant, content: "c"),
+    ])
+    #expect(bot.earliestUnread(0) == nil)
+    #expect(bot.earliestUnread(1)?.id == bot.messages[5].id)
+    #expect(bot.earliestUnread(2)?.id == bot.messages[2].id)
+    #expect(bot.earliestUnread(9)?.id == bot.messages[0].id, "more unread than replies: the first reply")
 }
 
 @Test func transcriptProjectionsRefreshWhenMessageTextChanges() {
@@ -179,4 +254,43 @@ import Testing
     #expect(reply.replyLayout.text.parts.first?.first?.links?.bare == ["https://example.org/a"])
     reply.content = "Other words"
     #expect(reply.replyLayout.text.parts.first?.first?.links?.all == [])
+}
+
+@MainActor @Test func theEarliestUnreadSkipsRowsTheUnreadCountDoesNotCount() {
+    let first = ChatMessage(role: .assistant, content: "first unread", turnState: .finished)
+    let second = ChatMessage(role: .assistant, content: "second unread", turnState: .finished)
+    let bot = Bot(name: "B", backend: .mock, messages: [
+        ChatMessage(role: .assistant, content: "read before", turnState: .finished), first,
+        ChatMessage(role: .assistant, content: "Stopped half", turnState: .stopped), second,
+        ChatMessage(role: .assistant, content: "", isStreaming: true),
+    ])
+    #expect(bot.earliestUnread(2)?.id == first.id, "the streaming placeholder and the stopped reply are not unread replies")
+}
+
+@MainActor @Test func openingFromTheAttentionViewOpensTheSelectedChatAtItsUnread() {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let reply = ChatMessage(role: .assistant, content: "new")
+    let bot = Bot(name: "B", backend: .mock, messages: [ChatMessage(role: .user, content: "q"), reply, ChatMessage(role: .assistant, content: "newer")])
+    let group = GroupChat(name: "G", memberIDs: [bot.id])
+    group.messages = [ChatMessage(role: .assistant, content: "g1"), ChatMessage(role: .assistant, content: "g2")]
+    store.bots = [bot]; store.groups = [group]
+    store.open(bot, remember: false)
+    store.showOnlyAttention = true
+    bot.unreadCount = 2
+    store.open(bot, remember: false)
+    #expect(store.chatScroll.takeUnreadOpening(bot.id)?.id == reply.id, "the chat was off screen behind the attention view")
+    store.open(group, remember: false)
+    store.showOnlyAttention = true
+    group.unreadCount = 2
+    store.open(group, remember: false)
+    #expect(store.chatScroll.takeUnreadOpening(group.id)?.id == group.messages[0].id)
+}
+
+@MainActor @Test func anUnreadReplyThatIsNotShownOpensAtTheNearestEarlierRow() {
+    let rows = (0..<10).map { ChatMessage(role: .assistant, content: "row \($0)", createdAt: Date(timeIntervalSince1970: Double($0) * 10)) }
+    let hidden = ChatMessage(role: .assistant, content: "gone", createdAt: Date(timeIntervalSince1970: 55))
+    let model = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
+    model.opensUnread(chat, at: .init(hidden))
+    viewport.show(chat, order: rows.map(\.id), model: model, rows: rows)
+    #expect(viewport.destination == .row(rows[5].id, .top))
 }

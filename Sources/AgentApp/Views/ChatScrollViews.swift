@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Size the rows around the destination before scrolling. A lazy stack estimates the height
 /// of unmeasured rich-text rows, which can leave a restored offset outside the actual rows.
+/// A chat opens in place: its page is mounted and scrolled to its destination before the first frame is drawn.
 @MainActor final class ChatViewport: ObservableObject {
     static let pageSize = 24
     enum Destination: Equatable { case latest, row(UUID, UnitPoint), archive(String) }
@@ -13,27 +14,43 @@ import SwiftUI
     private var walkthroughStart: UUID?
     private var restoringArchive: String?
     private var order: [UUID] = []
-    // Mount a few actual rows around the opening anchor first. Short messages can
-    // fill out the page after measurement. Tall Markdown rows need few neighbours.
-    private var fittingOpeningPage = false
     private var needsOpen = true
+    /// The opening page is sized from estimated row heights; if the rows turn out shorter, it grows (rarely).
+    private var fitting = false
     private var settled = false
     private var waitingForRow: UUID?
+    private var unreadOpening: UUID?
+    /// The revision whose destination is already scrolled to, in the layout that measured it.
+    private var placed: Int?
+    private var proxy: ScrollViewProxy?
     private var visible = ChatVisibleRows()
     private weak var model: ChatScrollModel?
 
-    func show(_ id: UUID, order: [UUID], model: ChatScrollModel, fitOpeningPage: Bool = false) {
+    /// `rows`: the shown messages, in `order`; their text sizes the opening page.
+    func show(_ id: UUID, order: [UUID], model: ChatScrollModel, rows: [ChatMessage] = []) {
         if conversation != id {
             self.order = order
             walkthroughStart = nil
             self.model = model
             conversation = id
-            restoringArchive = model.archivePositions[id]
-            let saved = model.positions[id].flatMap { order.firstIndex(of: $0) }
+            // Unread replies open at the first of them; else the saved position, else the newest. Both are found by
+            // walking back from the newest row: unread replies and recent positions sit near the end of long chats.
+            // An unread reply that is not shown opens at the nearest earlier row.
+            let unread = model.takeUnreadOpening(id).flatMap { opening in
+                order.lastIndex(of: opening.id)
+                    ?? (rows.count == order.count ? rows.lastIndex { $0.transcriptDate <= opening.date } : nil)
+            }
+            unreadOpening = unread.map { order[$0] }
+            restoringArchive = unread == nil ? model.archivePositions[id] : nil
+            let saved = unread ?? model.positions[id].flatMap { order.lastIndex(of: $0) }
             destination = saved.map { .row(order[$0], .top) } ?? .latest
+            placed = nil
             needsOpen = true
-            fittingOpeningPage = fitOpeningPage && restoringArchive == nil
-            range = page(around: saved ?? order.count, size: fittingOpeningPage ? 4 : Self.pageSize)
+            // The rows that fill the view, laid out once and scrolled to in that same layout (placeInLayout): the
+            // first frame is in place. A row opens at the top, so its page starts with it; the newest ends the page.
+            fitting = restoringArchive == nil
+            range = fitting ? openingPage(at: saved, rows: rows, viewport: model.viewportHeight)
+                : page(around: saved ?? order.count)
         } else if self.order != order {
             let oldCount = range.count
             let first = range.first.map { self.order[$0] }
@@ -48,6 +65,39 @@ import SwiftUI
         let first = walkthroughStart.flatMap { order.firstIndex(of: $0) } ?? 0
         let start = max(first, min(index - size / 2, order.count - size))
         return start..<min(order.count, start + size)
+    }
+
+    /// Enough rows to fill the view one and a half times over by their estimated heights, at most a page: from the
+    /// row that opens at the top downwards (then upwards at the end of the chat), or upwards from the newest. Only
+    /// these rows are laid out; earlier ones join as the person scrolls up (scrollPastEdge).
+    private func openingPage(at index: Int?, rows: [ChatMessage], viewport: CGFloat) -> Range<Int> {
+        guard rows.count == order.count, !order.isEmpty else {
+            let start = index.map { max(0, min($0, order.count - Self.pageSize)) } ?? max(0, order.count - Self.pageSize)
+            return start..<min(order.count, start + Self.pageSize)
+        }
+        let target = viewport * 1.5
+        var lower = index ?? order.count, upper = lower, filled: CGFloat = 0
+        while upper < order.count, upper - lower < Self.pageSize, filled < target {
+            filled += Self.estimatedHeight(rows[upper]); upper += 1
+        }
+        while lower > 0, upper - lower < Self.pageSize, filled < target {
+            lower -= 1; filled += Self.estimatedHeight(rows[lower])
+        }
+        return lower..<upper
+    }
+
+    /// A low estimate of a row's height from its text: it errs towards more rows rather than a view left unfilled.
+    nonisolated static func estimatedHeight(_ message: ChatMessage) -> CGFloat {
+        var lines = 0
+        var length = 0
+        for byte in message.content.utf8 {
+            if byte == UInt8(ascii: "\n") {
+                lines += 1 + length / 110; length = 0
+                if lines > 200 { break }
+            } else { length += 1 }
+        }
+        lines += 1 + length / 110
+        return CGFloat(lines) * 15 + 16 + (message.attachments.isEmpty ? 0 : 120)
     }
 
     var hasEarlier: Bool { range.lowerBound > 0 }
@@ -134,7 +184,7 @@ import SwiftUI
         objectWillChange.send()
         restoringArchive = nil
         needsOpen = false
-        fittingOpeningPage = false
+        fitting = false
         settled = false
         waitingForRow = nil
         if self.range != range || archivePage?.key != archive?.key { visible = ChatVisibleRows() }
@@ -149,7 +199,8 @@ import SwiftUI
         await Task.yield()
         guard !Task.isCancelled, request == revision, restoringArchive == nil else { return }
         beginOpening()
-        switch destination {
+        // Placed in the layout that measured it: scrolling again would only repeat it a frame later.
+        if placed != request { switch destination {
         case .latest: proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
         case let .row(message, anchor):
             // SwiftUI can start the task before the destination row has joined the scroll view.
@@ -159,9 +210,14 @@ import SwiftUI
             }
             proxy.scrollTo(message, anchor: anchor)
         case let .archive(key): proxy.scrollTo(ChatScrollAnchor.imported(key), anchor: .center)
-        }
+        } }
         await Task.yield()
-        guard !Task.isCancelled, request == revision else { return }
+        guard !Task.isCancelled, request == revision, !settled else { return }
+        settle()
+    }
+
+    /// The opening scroll has been applied: what the view shows from here is the person's position.
+    private func settle() {
         settled = true
         if let conversation { model?.opened(conversation, top: nil, atBottom: destination == .latest) }
         // scrollTo takes effect in a subsequent layout. The old frames describe the previous position.
@@ -171,13 +227,16 @@ import SwiftUI
     private func beginOpening() {
         guard needsOpen, let conversation else { return }
         needsOpen = false
-        _ = model?.open(conversation, shown: order)
+        _ = model?.open(conversation, shown: order, unread: unreadOpening)
     }
 
     func measured(_ frames: ChatVisibleRows, follow: Bool = true) {
         let previous = visible
         visible = frames
-        if fitOpeningPage(to: frames) { return }
+        // Both in the same layout: a scroll already in place reports no new frames to grow the page on. Heights and
+        // distances between rows are what the fit reads, and the scroll does not change them.
+        let placedNow = placeInLayout(frames)
+        if fitOpeningPage(to: frames) || placedNow { return }
         if let waitingForRow, frames.height > 0, frames.rows[waitingForRow] != nil {
             self.waitingForRow = nil
             objectWillChange.send()
@@ -189,27 +248,58 @@ import SwiftUI
         } else if settled { report() }
     }
 
+    /// The estimate was high and the rows leave the view unfilled: the page grows, measured, and is scrolled to again.
+    /// Rows below a row opened at the top do not move it; rows above the newest move it until it is scrolled again.
     private func fitOpeningPage(to frames: ChatVisibleRows) -> Bool {
-        guard fittingOpeningPage, frames.height > 0, let first = range.first, let last = range.last,
+        guard fitting, frames.height > 0, let first = range.first, let last = range.last,
               let top = frames.rows[order[first]], let bottom = frames.rows[order[last]] else { return false }
-        let anchor: Int
-        let minY: CGFloat
-        if case .row(let id, _) = destination, let index = order.firstIndex(of: id), let row = frames.rows[id] {
-            anchor = index
-            minY = hasLater ? row.minY : top.minY
+        model?.viewportHeight = frames.height
+        let size = min(Self.pageSize, range.count * 2)
+        let grown: Range<Int>
+        if hasLater, case .row(let id, _) = destination {
+            guard let row = frames.rows[id] else { return false }
+            guard bottom.maxY - row.minY < frames.height else { fitting = false; return false }
+            grown = range.lowerBound..<min(order.count, range.lowerBound + size)
         } else {
-            anchor = order.count
-            minY = top.minY
+            guard bottom.maxY - top.minY < frames.height, range.lowerBound > 0 else { fitting = false; return false }
+            grown = max(0, range.upperBound - size)..<range.upperBound
         }
-        let available = bottom.maxY - minY
-        guard available < frames.height * 1.25, range.count < min(order.count, Self.pageSize) else {
-            fittingOpeningPage = false
-            return false
-        }
+        guard grown != range, range.count < Self.pageSize else { fitting = false; return false }
         objectWillChange.send()
-        range = page(around: anchor, size: min(Self.pageSize, range.count * 2))
+        range = grown
         settled = false
         revision += 1
+        return true
+    }
+
+    /// The scroll view this viewport positions; set while its content is built.
+    func attach(_ proxy: ScrollViewProxy) { self.proxy = proxy }
+
+    /// Scrolls to the destination in the layout that first measured its row, before that layout is drawn. The
+    /// opening task would otherwise scroll a frame later: the chat drew at the top of its page first, then moved.
+    private func placeInLayout(_ frames: ChatVisibleRows) -> Bool {
+        guard !settled, placed != revision, restoringArchive == nil, frames.height > 0, let proxy else { return false }
+        switch destination {
+        case .latest:
+            guard frames.bottom != nil else { return false }
+            proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+        case let .row(message, anchor):
+            guard frames.rows[message] != nil else { return false }
+            proxy.scrollTo(message, anchor: anchor)
+        case .archive: return false
+        }
+        placed = revision
+        // The opening task already ran and waits for this row: the scroll is done here, so the opening settles after
+        // it, as the task would have. A chat that fits the view does not scroll, and no later layout would settle it.
+        if waitingForRow != nil {
+            waitingForRow = nil
+            let request = revision
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, request == self.revision, !self.settled else { return }
+                self.settle()
+            }
+        }
         return true
     }
 
