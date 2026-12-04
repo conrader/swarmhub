@@ -189,19 +189,12 @@ struct InspectorWidthModel {
         guard dragging, !windowResizing, !squeezedByWindow else { return }
         InspectorWidth.save(width, to: defaults)
     }
-    /// The window grew back after squeezing the panel: it should return to the saved width.
-    func needsRestore(observed: CGFloat, dragging: Bool) -> Bool {
-        !dragging && abs(observed - InspectorWidth.load(from: defaults)) > 1
-    }
 }
 
 private struct RightColumn<Content: View, Panel: View>: View {
     @EnvironmentObject private var store: AppStore
-    /// Refreshed every time the panel opens or is restored, so it is never a stale copy of the saved width.
+    /// Refreshed every time the panel opens, so it is never a stale copy of the saved width.
     @State private var ideal: CGFloat?
-    /// Bumping this re-inserts the panel at the saved width (HSplitView only honours the ideal width at insertion).
-    @State private var epoch = 0
-    @State private var panelWidth: CGFloat = 0
     let isPresented: Bool
     let content: Content
     let panel: Panel
@@ -213,10 +206,8 @@ private struct RightColumn<Content: View, Panel: View>: View {
             if isPresented {
                 panel.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ideal ?? model.idealOnPresent(),
                             maxWidth: InspectorWidth.range.upperBound)
-                    .id(epoch)
                     .background(GeometryReader { proxy in
                         Color.clear.onChange(of: proxy.size.width) { _, width in
-                            panelWidth = width
                             var m = model
                             m.observe(width: width, dragging: dragging, windowResizing: NSApp.keyWindow?.inLiveResize ?? false,
                                       squeezedByWindow: width <= ChromeMetrics.infoWidth.min + 0.5)
@@ -224,13 +215,6 @@ private struct RightColumn<Content: View, Panel: View>: View {
                     })
             }
         }.ignoresSafeArea(.container, edges: .top)
-            .background(GeometryReader { proxy in
-                Color.clear.onChange(of: proxy.size.width) { old, new in
-                    guard isPresented, new > old, !dragging, model.needsRestore(observed: panelWidth, dragging: false),
-                          panelWidth < model.idealOnPresent() else { return }
-                    ideal = model.idealOnPresent(); epoch += 1
-                }
-            })
             .onAppear { ideal = model.idealOnPresent() }
             .onChange(of: isPresented) { _, now in if now { ideal = model.idealOnPresent() } }
     }

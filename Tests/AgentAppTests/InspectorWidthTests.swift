@@ -49,11 +49,11 @@ import Testing
     #expect(InspectorWidth.load(from: defaults) == 500)
 }
 
-@MainActor @Test func inspectorWidthReturnsWhenTheWindowGrowsBack() {
+@MainActor @Test func inspectorWidthWindowResizeNeverOverwritesTheSavedWidth() {
     let defaults = isolatedDefaults()
     InspectorWidth.save(500, to: defaults)
-    let model = InspectorWidthModel(defaults: defaults)
-    #expect(model.needsRestore(observed: 256, dragging: false))
-    #expect(!model.needsRestore(observed: 500, dragging: false))
-    #expect(!model.needsRestore(observed: 256, dragging: true))
+    var model = InspectorWidthModel(defaults: defaults)
+    for w in [480, 400, 300, 256, 300, 500] as [CGFloat] { model.observe(width: w, dragging: false, windowResizing: true) }
+    for w in [480, 256] as [CGFloat] { model.observe(width: w, dragging: false, windowResizing: false) }
+    #expect(InspectorWidth.load(from: defaults) == 500)
 }
