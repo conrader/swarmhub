@@ -115,6 +115,23 @@ fn executable(path: &Path) -> bool {
 
 const PROBE_SECONDS: u64 = 10;
 
+/// Spawns the command, retrying briefly while the program file is busy (ETXTBSY). Linux refuses to
+/// run a file that any process still holds open for writing; when a program was just written (an
+/// install or update, or a test fixture) and another thread forks at that moment, the fork's child
+/// holds the write handle until it execs. The condition clears within milliseconds.
+async fn spawn_retrying(command: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    let mut tries = 0;
+    loop {
+        match command.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Runs a short read-only query; None on any failure or if it takes over 10 s (a half-started
 /// Docker Desktop answers nothing). The child is killed when the timeout drops it.
 async fn output_of(program: &Path, args: &[&str], target: Option<&DockerTarget>) -> Option<String> {
@@ -123,14 +140,13 @@ async fn output_of(program: &Path, args: &[&str], target: Option<&DockerTarget>)
     if let Some(target) = target {
         target.select(&mut command);
     }
-    let child = command
+    let command = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+        .kill_on_drop(true);
+    let child = spawn_retrying(command).await.ok()?;
     let out = tokio::time::timeout(Duration::from_secs(PROBE_SECONDS), child.wait_with_output())
         .await
         .ok()?
@@ -473,15 +489,14 @@ impl Runtime {
         if let Some(target) = &self.target {
             target.select(&mut command);
         }
-        let mut child = command
+        let command = command
             .args(&args)
             .envs(env)
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+            .kill_on_drop(true);
+        let mut child = spawn_retrying(command).await.map_err(|e| e.to_string())?;
         if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
             use tokio::io::AsyncWriteExt;
             // Written before waiting: the import reads all of stdin before it writes anything back.
