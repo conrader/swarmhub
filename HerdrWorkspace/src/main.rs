@@ -846,12 +846,8 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         }
     }
     let catalog = runtimes::Catalog::load(w.history.file());
-    let templates = runtimes::beta_last(
-        templates
-            .into_iter()
-            .map(|template| catalog.choice(template))
-            .collect(),
-    );
+    // Gemini CLI is retired: no picker lists it (`runtimes::GEMINI`).
+    let templates = catalog.offered(templates);
     for agent in &agents {
         w.history.recover_launch(&hello.core.id, agent)?;
         w.history.link_profile(&hello.core.id, agent)?;
@@ -1028,6 +1024,9 @@ async fn launch_agent(
                 && core::valid_name(&template.name)
         })
         .ok_or(Failure::Input("Choose an available Herdr template."))?;
+    if catalog.retired(&template) {
+        return Err(Failure::Input(runtimes::GEMINI_RETIRED).into());
+    }
     let api_first_task = opencode_agent::first_task::OptIn::new(&template).is_some();
     if !api_first_task && opencode_agent::first_task::OptIn::requested(&template) {
         return Err(Failure::Input(runtimes::INVALID_API_TEMPLATE).into());

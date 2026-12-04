@@ -517,6 +517,8 @@ fn decide(
         .fallback_models
         .iter()
         .map(|model| Target { template: model.template.clone(), model: model.model.clone() })
+        // Gemini CLI is retired: a list saved before that never sends a bot there.
+        .filter(|target| !crate::runtimes::retired_name(&target.template))
         .find(|target| provider(&target.template) != Some(next.provider.as_str()) && !is_out(&out, &target.template));
     let failed = requeue_failed(ctx, bot, launch)?;
     if failed.is_some() {
@@ -710,8 +712,11 @@ pub(crate) fn carry_over(db: &Connection, bot: &Bot, limit_bytes: usize) -> Stri
 
 /// The carry-over for the first task of a new agent of a bot that switched or went back, when there is one to
 /// give: `launch` has had no task yet.
+/// A bot moved off the retired Gemini CLI carries its chat over the same way (`retired`).
 pub(crate) fn carry_for(db: &Connection, bot: &Bot, launch: &str, room: usize) -> Option<String> {
-    load(db, &bot.id).ok().flatten().filter(|record| record.carry)?;
+    if !super::retired::carry_pending(db, &bot.id) {
+        load(db, &bot.id).ok().flatten().filter(|record| record.carry)?;
+    }
     if rules::newest_task(db, launch, None).ok()?.is_some() {
         return None;
     }
@@ -725,6 +730,7 @@ pub(crate) fn with_carry(carry: &str, request: &str) -> String {
 
 /// The carry-over was typed.
 pub(crate) fn carried(db: &Connection, bot: &str) -> rusqlite::Result<()> {
+    super::retired::carried(db, bot)?;
     if let Some(mut record) = load(db, bot)? {
         record.carry = false;
         store(db, bot, &record)?;

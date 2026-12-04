@@ -55,7 +55,8 @@ struct HerdrAIRow: Equatable, Identifiable, Sendable {
         }
         var rows: [HerdrAIRow] = []
         var listed = Set<String>()
-        for program in programs ?? [] {
+        // Gemini CLI is retired: an older server still lists it, with its sign-in (`HerdrRetiredProgram`).
+        for program in programs ?? [] where program.id != "gemini" && !HerdrRetiredProgram.isRetired(name: program.template ?? "") {
             let template = program.template
             if let template { listed.insert(template) }
             if !program.installed {

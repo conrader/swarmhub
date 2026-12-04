@@ -182,6 +182,7 @@ struct HerdrModelPlan: Equatable, Sendable {
         let programs = templates.map(\.label)
         var fixed: HerdrClient.Template? = nil
         if let runtime = request.runtime {
+            if HerdrRetiredProgram.named(runtime) { return .failure(.retired) }
             guard let template = HerdrBotRequest.template(for: runtime, in: templates) else { return .failure(.noProgram(runtime, offered: programs)) }
             fixed = template
         }
@@ -256,6 +257,8 @@ enum HerdrModelRefusal: Error, Equatable, Sendable {
     case severalModels(String, candidates: [String])
     case whichProgram(String, programs: [String])
     case picksOwnModel(String)
+    /// The request names Gemini CLI, which is retired (`HerdrRetiredProgram`).
+    case retired
     case unreadable(String)
 
     /// A server that could not be read is not the request's fault: the request stays, to be applied later.
@@ -274,6 +277,7 @@ enum HerdrModelRefusal: Error, Equatable, Sendable {
         case .severalModels(let name, let candidates): return "“\(name)” matches several models: \(list(candidates)). Name one by its ID."
         case .whichProgram(let name, let programs): return "Not every bot runs an agent program that offers “\(name)”. Name the program to move them to: \(list(programs))."
         case .picksOwnModel(let program): return "\(program) picks its own model on this server, so no model can be set for it."
+        case .retired: return HerdrRetiredProgram.refusal
         case .unreadable(let why): return "The server could not be read: \(why)"
         }
     }

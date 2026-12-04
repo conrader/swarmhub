@@ -26,11 +26,12 @@ private func account(_ state: HerdrClient.RuntimeAccount.State, signIn: Bool? = 
     let offer = HerdrOffer(programs: [claude, codex, custom])
     let rows = HerdrAIRow.rows(programs: programs, offer: offer, accounts: [
         "swarmhub-claude": account(.signedIn), "swarmhub-codex": account(.signedOut), "my-agent": account(.unreported, signIn: nil)])
-    #expect(rows.map(\.id) == ["claude", "codex", "gemini", "opencode", "antigravity", "my-agent"], "the server's programs, then a template none of them is")
-    #expect(rows.map(\.state) == [.signedIn, .signedOut(canSignIn: true), .notInstalled(canInstall: true, how: "Get Gemini CLI."),
+    // An older server still lists the retired Gemini CLI: it gets no row, so no install or sign-in either.
+    #expect(rows.map(\.id) == ["claude", "codex", "opencode", "antigravity", "my-agent"], "the server's programs, then a template none of them is")
+    #expect(rows.map(\.state) == [.signedIn, .signedOut(canSignIn: true),
                                   .notInstalled(canInstall: false, how: "Get OpenCode."), .notAdded, .unknown(canSignIn: false)])
-    #expect(rows.map(\.usable) == [true, false, false, false, false, true])
-    #expect(rows[1].canSignIn && !rows[0].canSignIn && !rows[5].canSignIn)
+    #expect(rows.map(\.usable) == [true, false, false, false, true])
+    #expect(rows[1].canSignIn && !rows[0].canSignIn && !rows[4].canSignIn)
     // A server from before `/api/ais` and account status: a row per program it offers, which nothing can tell about.
     let older = HerdrAIRow.rows(programs: nil, offer: HerdrOffer(programs: [claude]), accounts: [:])
     #expect(older == [HerdrAIRow(id: "swarmhub-claude", name: "Claude Code", template: "swarmhub-claude", state: .unknown(canSignIn: false))])
@@ -78,7 +79,8 @@ private func account(_ state: HerdrClient.RuntimeAccount.State, signIn: Bool? = 
             return (200, ["programs": [
                 ["id": "claude", "name": "Claude", "installed": true, "template": "swarmhub-claude", "template_written": true, "how": "Install Claude Code."],
                 ["id": "codex", "name": "Codex", "installed": true, "template": "swarmhub-codex", "template_written": true, "how": "Install Codex."],
-                ["id": "gemini", "name": "Gemini", "installed": false, "template": "swarmhub-gemini", "template_written": false, "can_install": true, "how": "Install Gemini CLI."]]])
+                ["id": "gemini", "name": "Gemini", "installed": false, "template": "swarmhub-gemini", "template_written": false, "can_install": true, "how": "Install Gemini CLI."],
+                ["id": "antigravity", "name": "Gemini", "installed": false, "template": "swarmhub-antigravity", "template_written": false, "can_install": false, "how": "Install Antigravity CLI."]]])
         case "/api/runtime-account/swarmhub-claude": return (200, ["state": "signed_in", "billing": "Subscription · Max", "sign_in": true])
         case "/api/runtime-account/swarmhub-codex": return (200, ["state": "signed_out", "sign_in": true])
         default: return (404, ["error": "not found"])
@@ -88,6 +90,7 @@ private func account(_ state: HerdrClient.RuntimeAccount.State, signIn: Bool? = 
     store.herdrClientSetup = { $0.session = served.session }
     let server = HerdrServer(id: "box1", name: "Box", kind: .address, address: "http://\(served.host)")
     let rows = await store.readServerAIs(on: server, key: "k", offer: HerdrOffer(programs: [claude, codex]))
-    #expect(rows.map(\.state) == [.signedIn, .signedOut(canSignIn: true), .notInstalled(canInstall: true, how: "Install Gemini CLI.")])
-    #expect(!calls.read().contains("/api/runtime-account/swarmhub-gemini"), "an AI that is not installed has no account to read")
+    // An older server still lists the retired Gemini CLI: it gets no row.
+    #expect(rows.map(\.state) == [.signedIn, .signedOut(canSignIn: true), .notInstalled(canInstall: false, how: "Install Antigravity CLI.")])
+    #expect(!calls.read().contains("/api/runtime-account/swarmhub-antigravity"), "an AI that is not installed has no account to read")
 }

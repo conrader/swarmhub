@@ -114,7 +114,7 @@ extension AppStore {
                     return [grokHandoffSource(for: bot), herdrCarrySource(for: bot)].compactMap { $0 }
                 }
                 guard let target = HerdrAgentReading.template(own: template, shared: nil, in: current.templates.filter { $0.error == nil }).template else {
-                    throw HerdrClient.Failure.noTemplate
+                    throw HerdrRetiredProgram.missing(template, else: HerdrClient.Failure.noTemplate)
                 }
                 // An agent the server started for a quota fallback runs on the fallback's program and model on
                 // purpose: it is neither replaced nor carried over from, and the server takes the bot back itself. A
