@@ -1,13 +1,26 @@
 //! One-shot acknowledgement: the bot's own CLI, once, with no tools, in an empty directory.
-use crate::runtimes::{ModelAgent, ModelTarget};
+use crate::{
+    ApiError, Workspace, bots,
+    runtimes::{Catalog, ModelAgent, ModelTarget, model_discovery::Probe},
+};
+use axum::{
+    Json, Router,
+    extract::{Path as UrlPath, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::post,
+};
 use serde::Deserialize;
+use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Mutex,
     time::Duration,
 };
+use tokio::sync::Semaphore;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -188,7 +201,7 @@ fn secret(name: &str) -> bool {
     name.starts_with("SWARMHUB_") || name.starts_with("HC_")
 }
 
-/// The whole environment the child gets. Claude keeps the real HOME (its subscription sign-in lives there; its tools
+/// The whole environment the child gets (USER too: macOS Claude looks its keychain sign-in up by account name). Claude keeps the real HOME (its subscription sign-in lives there; its tools
 /// are off), and so does Antigravity (its sign-in location could not be confirmed; the cwd stays empty). Codex gets the temp dir as HOME and `codex_home` as CODEX_HOME.
 pub(crate) fn environment(
     runner: Runner,
@@ -202,7 +215,7 @@ pub(crate) fn environment(
     for (key, value) in inherited {
         let name = key.to_string_lossy();
         let keep = match name.as_ref() {
-            "PATH" | "LANG" => true,
+            "PATH" | "LANG" | "USER" => true,
             "HOME" => runner != Runner::Codex,
             _ => name.starts_with("LC_"),
         };
@@ -380,6 +393,127 @@ pub(crate) async fn run(
     timeout(limit, work).await.ok().flatten()
 }
 
+const LIMIT: Duration = Duration::from_secs(15);
+const CACHE_SIZE: usize = 256;
+static SLOTS: Semaphore = Semaphore::const_new(4);
+static CACHE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Cache::default);
+
+pub(crate) struct Resolved {
+    bot_id: String,
+    bot_name: String,
+    runner: Runner,
+    model: Option<String>,
+    env: BTreeMap<String, String>,
+}
+
+/// The sentences already given, by (bot, message): a retried request never runs the CLI twice. A failure is kept too.
+#[derive(Default)]
+pub(crate) struct Cache(Mutex<VecDeque<((String, String), Option<String>)>>);
+
+impl Cache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<((String, String), Option<String>)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn get(&self, key: &(String, String)) -> Option<Option<String>> {
+        self.lock().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+    fn put(&self, key: (String, String), value: Option<String>) {
+        let mut items = self.lock();
+        if items.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        items.push_back((key, value));
+        while items.len() > CACHE_SIZE {
+            items.pop_front();
+        }
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+pub(crate) async fn answer(
+    resolved: Option<Resolved>,
+    request: &Request,
+    cache: &Cache,
+    spawn: impl AsyncFnOnce(Resolved, String, String) -> Option<String>,
+) -> Option<String> {
+    let resolved = resolved?;
+    let key = (resolved.bot_id.clone(), request.message_id.clone());
+    if let Some(done) = cache.get(&key) {
+        return done;
+    }
+    let Ok(_slot) = SLOTS.try_acquire() else { return None };
+    let (system, stdin) = prompt(&resolved.bot_name, request);
+    let sentence = spawn(resolved, system, stdin).await;
+    cache.put(key, sentence.clone());
+    sentence
+}
+
+fn resolve(w: &Workspace, templates: &[crate::core::Template], id: &str) -> Result<Option<Resolved>, ApiError> {
+    let db = w.history.db()?;
+    let Some(bot) = bots::one(&db, id).map_err(crate::history::StoreError::from)? else {
+        return Err(ApiError::NotFound);
+    };
+    let bot = bots::quota_fallback::launch_as(&db, &bot);
+    let defaults = match bots::Settings::load(&db) {
+        Ok(s) => s.default_models,
+        Err(_) => return Ok(None),
+    };
+    let catalog = Catalog::load(w.history.file());
+    let Ok((template, model)) = bots::desk::launch_template_model(&db, &bot, templates, &catalog, &defaults) else {
+        return Ok(None);
+    };
+    let Some(runner) = Runner::for_target(catalog.model_target(template)) else { return Ok(None) };
+    let agent = match runner {
+        Runner::Claude => ModelAgent::Claude,
+        Runner::Codex => ModelAgent::Codex,
+        Runner::Antigravity => ModelAgent::Antigravity,
+    };
+    let Some(probe) = Probe::literal(template, agent) else { return Ok(None) };
+    let env = probe.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    Ok(Some(Resolved { bot_id: bot.id.clone(), bot_name: bot.name.clone(), runner, model, env }))
+}
+
+async fn acknowledge(
+    State(w): State<Workspace>,
+    UrlPath(id): UrlPath<String>,
+    Json(request): Json<Request>,
+) -> Result<Response, ApiError> {
+    if let Err(message) = request.validate() {
+        return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response());
+    }
+    // A bot that exists but cannot be resolved (no template, a runtime without a runner) simply has no sentence.
+    let resolved = match w.core.templates().await {
+        Ok(templates) => resolve(&w, &templates, &id)?,
+        Err(_) => {
+            let db = w.history.db()?;
+            if bots::one(&db, &id).map_err(crate::history::StoreError::from)?.is_none() {
+                return Err(ApiError::NotFound);
+            }
+            None
+        }
+    };
+    let sentence = answer(resolved, &request, &CACHE, async |r, system, stdin| {
+        let program = match r.runner {
+            Runner::Claude => crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN"),
+            Runner::Codex => crate::service::agent_command("codex", "SWARMHUB_CODEX_BIN"),
+            Runner::Antigravity => crate::service::agent_command("agy", "SWARMHUB_AGY_BIN"),
+        };
+        let env: BTreeMap<&str, &str> = r.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let out = Path::new("answer.txt");
+        let args = args(r.runner, r.model.as_deref(), &system, out);
+        run(program, r.runner, args, &env, &stdin, LIMIT).await
+    })
+    .await;
+    Ok(Json(json!({ "sentence": sentence })).into_response())
+}
+
+pub fn routes() -> Router<Workspace> {
+    Router::new().route("/api/bots/{id}/acknowledge", post(acknowledge))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,7 +599,7 @@ mod tests {
     #[test]
     fn environment_drops_inherited_vars_and_isolates_codex_home() {
         let inherited = [
-            ("PATH", "/bin"), ("LANG", "C"), ("LC_ALL", "C"), ("HOME", "/real"),
+            ("PATH", "/bin"), ("LANG", "C"), ("LC_ALL", "C"), ("HOME", "/real"), ("USER", "ada"),
             ("AWS_SECRET", "x"), ("SWARMHUB_TOKEN", "t"), ("HC_X", "c"), ("CODEX_HOME", "/real/.codex"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
@@ -485,6 +619,8 @@ mod tests {
         assert_eq!(get(&codex, "LC_ALL").as_deref(), Some("C"));
         let claude = environment(Runner::Claude, inherited, &carried, &BTreeMap::new(), temp, None);
         assert_eq!(get(&claude, "HOME").as_deref(), Some("/real"));
+        // Claude finds its macOS keychain sign-in by account name: without USER it says "Not logged in".
+        assert_eq!(get(&claude, "USER").as_deref(), Some("ada"));
         assert_eq!(get(&claude, "CODEX_HOME"), None);
     }
 
@@ -644,5 +780,78 @@ mod tests {
         let got = got.unwrap();
         assert!(!got.contains("SWARMHUB_") && !got.contains("HC_"), "{got}");
         assert!(got.contains("CODEX_HOME=/h"), "{got}");
+    }
+
+    /// The tests that go through `answer` share the module's slots; `busy_slots_answer_null` holds them all.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn resolved() -> Resolved {
+        Resolved { bot_id: "b".into(), bot_name: "Ada".into(), runner: Runner::Claude, model: None, env: BTreeMap::new() }
+    }
+    fn with_id(id: &str) -> Request {
+        Request { message_id: id.into(), ..request(0, Status::Queued) }
+    }
+
+    #[tokio::test]
+    async fn unsupported_runtime_answers_null_without_spawning() {
+        let _serial = SERIAL.lock().await;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let got = answer(None, &request(0, Status::Queued), &Cache::default(), async |_, _, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some("x".into())
+        })
+        .await;
+        assert_eq!((got, calls.into_inner()), (None, 0));
+    }
+
+    #[tokio::test]
+    async fn a_cached_message_is_not_run_twice() {
+        let _serial = SERIAL.lock().await;
+        let cache = Cache::default();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..2 {
+            let got = answer(Some(resolved()), &request(0, Status::Queued), &cache, async |_, _, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("On it.".into())
+            })
+            .await;
+            assert_eq!(got.as_deref(), Some("On it."));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A failed run is remembered too.
+        let other = with_id("123e4567-e89b-12d3-a456-426614174001");
+        for _ in 0..2 {
+            let got = answer(Some(resolved()), &other, &cache, async |_, _, _| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            })
+            .await;
+            assert_eq!(got, None);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cache_is_bounded() {
+        let _serial = SERIAL.lock().await;
+        let cache = Cache::default();
+        for i in 0..300 {
+            let r = with_id(&format!("123e4567-e89b-12d3-a456-{i:012}"));
+            answer(Some(resolved()), &r, &cache, async |_, _, _| Some("ok".into())).await;
+        }
+        assert!(cache.len() <= 256);
+    }
+
+    #[tokio::test]
+    async fn busy_slots_answer_null() {
+        let _serial = SERIAL.lock().await;
+        let _held = SLOTS.try_acquire_many(4).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let got = answer(Some(resolved()), &request(0, Status::Queued), &Cache::default(), async |_, _, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some("x".into())
+        })
+        .await;
+        assert_eq!((got, calls.into_inner()), (None, 0));
     }
 }

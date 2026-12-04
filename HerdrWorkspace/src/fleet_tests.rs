@@ -2344,6 +2344,7 @@ mod outbound_delivery;
 mod team_registration;
 mod bot_final_status;
 mod current_turn_files;
+mod acknowledge;
 mod fleet_stalls;
 mod quiet_tells;
 mod merged_notices;

@@ -386,6 +386,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(group_handoffs::routes())
         .merge(helpers::routes())
         .merge(bots::routes())
+        .merge(quick_ack::routes())
         .merge(triggers::routes())
         .merge(person_profile::routes())
         .merge(jobs::routes())
