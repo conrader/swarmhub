@@ -15,8 +15,6 @@ mod attention;
 mod bot_agent_settings;
 mod bots;
 mod browser_box;
-mod codejob_activity;
-mod codejob_wake;
 mod codex_agent;
 mod core;
 mod desktop;
@@ -306,8 +304,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     }
     helpers::start_serving(workspace.clone());
     browser_box::start_serving(workspace.clone());
-    codejob_wake::start(workspace.history.clone());
-    codejob_activity::start_wakes(workspace.core.clone(), workspace.history.clone());
     tokio::spawn(ci_push::deliver(workspace.history.clone()));
     tokio::spawn(alerts::deliver(workspace.history.clone()));
     bots::start_serving(workspace.clone());
@@ -438,7 +434,6 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(github_project::routes())
         .merge(vault::routes())
         .route("/api/workspace", get(workspace_state))
-        .route("/api/codejobs/{host}/{owner}/{job}/output", get(codejob_activity::log_tail))
         .route("/api/agents/{id}/{created}/geometry", get(terminal_geometry))
         .route("/api/agents", post(launch))
         .route(
@@ -833,11 +828,9 @@ impl<'a> AgentView<'a> {
 
 #[derive(Default, Deserialize)]
 struct WorkspaceQuery {
-    #[serde(default)]
-    codejobs: bool,
-    /// The app reads codejobs that ended in the last 15 minutes (older apps cannot decode them).
-    #[serde(default)]
-    codejob_ended: bool,
+    /// Include saved helper parents for the session sidebar. Older clients use the deprecated alias.
+    #[serde(default, alias = "codejobs")]
+    helper_parents: bool,
 }
 
 async fn workspace_state(State(w): State<Workspace>, Query(query): Query<WorkspaceQuery>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -862,7 +855,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         w.history.link_profile(&hello.core.id, agent)?;
     }
     let parents = helpers::parents(&w.history, &hello.core.id, &agents)?;
-    let session_parents = if query.codejobs {
+    let session_parents = if query.helper_parents {
         Some((helpers::session_parents(&w.history, &hello.core.id, &agents)?,
               helpers::archived_parents(&w.history, &hello.core.id, &agents)?))
     } else { None };
@@ -885,15 +878,15 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"job_log":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
     roster["ai_quota"] = json!(ai_quota::readings(&*w.history.db()?, &hello.core.id).map_err(StoreError::from)?);
+    roster["helper_parents_query"] = json!(true);
     if let Some((session_parents, archived_helper_parents)) = session_parents {
         roster["helper_session_parents"] = json!(session_parents);
         roster["archived_helper_parents"] = json!(archived_helper_parents);
-        roster["codejob_activity"] = json!(codejob_activity::snapshot(&w.core, &w.history, hello.supports("machine.exec"), query.codejob_ended).await);
     }
     Ok(Json(roster))
 }

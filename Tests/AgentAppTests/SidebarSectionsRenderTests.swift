@@ -101,7 +101,7 @@ func pinnedRowsCenterTheirOccupiedTiles(sidebarWidth: Int) throws {
     store.setSessionsExpanded(false, for: bot)
     let size = CGSize(width: SidebarMetrics.width.ideal - 2 * SidebarMetrics.listInset, height: SidebarMetrics.rowHeight)
     func fragmentInk(_ groups: [SidebarSessionGroup]) async throws -> IndexSet {
-        let view = SidebarBotSessions(bot: bot, groups: groups, workers: []) { inset in
+        let view = SidebarBotSessions(bot: bot, groups: groups) { inset in
             BotRow(bot: bot, drafts: store.drafts, selected: false, botToDelete: .constant(nil), headerInset: inset)
         }.environmentObject(store).frame(width: size.width, height: size.height).background(AppColor.sidebar)
         let data = try #require(await SnapshotRenderer.png(view, size: size, scale: 1, scheme: .dark))

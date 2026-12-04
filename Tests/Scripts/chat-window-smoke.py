@@ -1677,7 +1677,6 @@ def live_terminals(source_app, screenshots=None, appearance=None, library=None, 
     templates = [dict(name="next-cli", runtime=dict(harness="Claude Code")), dict(name="active-cli", runtime=dict(harness="Codex"))]
     for child, parent in [(1, 0), (3, 2), (4, 3)]:
         agents[child]["parent"] = {k: agents[parent][k] for k in ("address", "created_ms")}
-    job = "b" * 64
     token = str(uuid.uuid4())
     screens = []
     archives = []
@@ -1688,8 +1687,6 @@ def live_terminals(source_app, screenshots=None, appearance=None, library=None, 
     published = False
     downloads = []
     download_online = True
-    workers = [dict(host="test-host", complete=True, jobs=[
-        dict(job=job, owner=owner["id"], state="working", provider="codex")])]
 
     class Workspace(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -1700,7 +1697,7 @@ def live_terminals(source_app, screenshots=None, appearance=None, library=None, 
             if route == "/api/workspace":
                 # Core scopes the terminal name while the helpers endpoint returns the display name.
                 roster = [dict(a, name=a["name"] + "-" + a["parent"]["address"]) if a.get("parent") else a for a in agents]
-                reply = dict(core="qa", agents=roster, templates=templates, helper_results=True, archived_helper_parents=list(archives), helper_session_parents=[dict(address="terminal0", created_ms=100)], codejob_activity=workers)
+                reply = dict(core="qa", agents=roster, templates=templates, helper_results=True, archived_helper_parents=list(archives), helper_session_parents=[dict(address="terminal0", created_ms=100)])
             elif route == "/api/approvals":
                 reply = dict(pending=[])
             elif route == "/api/attention":
@@ -1964,8 +1961,7 @@ def live_terminals(source_app, screenshots=None, appearance=None, library=None, 
 
                 for title, route in [("Patch", "/api/agents/terminal0/100/output"),
                                      ("HelperQA", "/api/agents/terminal1/101/output"),
-                                     ("NestedQA", "/api/agents/terminal4/104/output"),
-                                     ("Patch · Codex working", "/api/codejobs/test-host/" + owner["id"] + "/" + job + "/output")]:
+                                     ("NestedQA", "/api/agents/terminal4/104/output")]:
                     choose("Preview " + title)
                     output(route, updates=2)
                     choose("All terminals")
@@ -1975,11 +1971,7 @@ def live_terminals(source_app, screenshots=None, appearance=None, library=None, 
                 press(window, "Preview terminal for PinnedQA")
                 output("/api/agents/pinned/110/output")
                 choose("Back to Details")
-                worker_label = "Codex working for Patch · test-host · " + job[:8]
-                press(window, worker_label)
-                output("/api/codejobs/test-host/" + owner["id"] + "/" + job + "/output")
-                choose("Back to Details")
-                wait_for("ReaderQA draft after pinned bot and detached worker previews",
+                wait_for("ReaderQA draft after pinned bot terminal preview",
                          lambda: any(attribute(e, "AXRole") == "AXTextArea" and attribute(e, "AXValue") == "Draft stays in ReaderQA"
                                      for e in descendants(window)))
                 press(window, "ReleaseQA", sidebar=True)
@@ -2044,16 +2036,6 @@ def live_terminals(source_app, screenshots=None, appearance=None, library=None, 
                 press(window, "Preview Patch in Details")
                 output("/api/agents/terminal0/100/output", updates=2)
                 choose("Back to Details")
-                def sidebar_worker():
-                    return any(label(b) == worker_label for b in buttons(window))
-                wait_for("detached worker beneath Patch", sidebar_worker)
-                press(window, "Sessions for Patch")
-                wait_for("worker hidden when Patch collapses", lambda: not sidebar_worker())
-                press(window, "Sessions for Patch")
-                wait_for("worker restored after expanding Patch", sidebar_worker)
-                press(window, worker_label)
-                output("/api/codejobs/test-host/" + owner["id"] + "/" + job + "/output")
-                choose("Back to Details")
                 def answered_button():
                     return next((b for b in buttons(window) if label(b).startswith("Helper AnsweredQA,")), None)
                 wait_for("answered helper in the same tree", answered_button)
@@ -2104,7 +2086,7 @@ def live_terminals(source_app, screenshots=None, appearance=None, library=None, 
                     wait_for("result from " + name, lambda: any(attribute(n, "AXValue") == "Result from " + name for n in descendants(window)))
                     press(window, back)
                 print("Verified saved direct and group helper results after parent replacement, Core replacement, and app relaunch.")
-                print("Verified pinned bot and detached worker previews preserve the current draft, live terminal identities, and two closed helpers after relaunch.")
+                print("Verified native terminal previews preserve the current draft and live terminal identities, and two closed helpers reappear after relaunch.")
         finally:
             server.shutdown()
 
@@ -2133,7 +2115,7 @@ def session_usage_overview(source_app):
                     self.send_error(503)
                     return
                 body = dict(core="qa", agents=agents + summary_session, templates=[dict(name="qa-template")],
-                            attachments=True, launch_attachments=True, codejob_activity=[])
+                            attachments=True, launch_attachments=True)
             elif route == "/api/profiles":
                 body = []
             elif route == "/api/history/qa/summary/300":
