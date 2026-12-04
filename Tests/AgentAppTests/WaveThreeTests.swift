@@ -224,7 +224,7 @@ import Testing
         coordinator.items = [.init(id: "sample", name: "Sample", isGroup: false, memberIDs: [],
                                    mark: GrokDefaultLook.mark(for: "sample"), cachedMessages: 0,
                                    newestCachedSeq: 0, hiddenInGrok: false, needsDescriptionEdit: true)]
-        try await withAccessibleBlock(GrokFoundStep(coordinator: coordinator, useExportFolder: {}).frame(height: 800), fixture: fixture) { host in
+        try await withAccessibleBlock(GrokFoundStep(coordinator: coordinator, useExportFolder: {}).frame(height: 600), fixture: fixture) { host in
             let copy = try await mountedText(host)
             #expect(copy.contains("Edit description") && copy.contains("First edit"))
             #expect(element("Edit description", in: host) != nil)
@@ -339,7 +339,7 @@ import Testing
         for bot in bots {
             store.herdrPromptBook.groupSignIns[group.id, default: [:]][bot.id] = .init(program: "Fixture", needsSignIn: true, since: .now)
         }
-        try await withAccessibleBlock(GroupChatView(group: group).frame(width: 980, height: 500), fixture: fixture, size: .init(width: 980, height: 500)) { host in
+        try await withAccessibleBlock(GroupChatView(group: group).frame(width: 980, height: 600), fixture: fixture, size: .init(width: 980, height: 600)) { host in
             let text = try await mountedText(host)
             #expect(text.contains("4 members need review"))
             let tray = try #require(element("Group reviews", in: host)?.accessibilityFrame?())
