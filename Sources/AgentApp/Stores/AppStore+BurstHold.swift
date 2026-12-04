@@ -76,7 +76,44 @@ extension AppStore {
     func flushBurst(for bot: Bot) {
         guard let burst = turns.bursts.removeValue(forKey: bot.id) else { return }
         burst.timer?.cancel()
-        sendHeldRows(burst.rows, bot: bot)
+        if let claim = foldableWaitingClaim(for: bot, joining: burst.rows) { fold(burst.rows, into: claim, bot: bot) } else { sendHeldRows(burst.rows, bot: bot) }
+    }
+
+    /// The bot's last waiting direct message, when it can still take more lines: it is a plain turn that nothing is
+    /// sending, steering or checking, and the merged text and files stay within what the server takes. A burst that
+    /// quotes another message never joins.
+    func foldableWaitingClaim(for bot: Bot, joining rows: [ChatMessage] = []) -> QueuedNextMessage? {
+        guard storeRestoreOffer == nil, rows.allSatisfy({ $0.replyToID == nil }),
+              let claim = turns.nextMessages.last(where: { $0.conversation === bot }),
+              claim.kind == .turn, !claim.restored, claim.bubble.role == .user,
+              claim.bubble.metadata[TurnWaitCopy.key] == "waiting", tracksPredecessor(of: claim.bubble, in: bot),
+              !claim.bubble.isDraftSend, !turns.inFlightSteers.contains(claim.bubble.id), !turns.checkingPromptQueues.contains(claim.id),
+              bot.messages.contains(where: { $0 === claim.bubble }) else { return nil }
+        let preview = ChatMessage(role: .user, content: mergedContent(claim.bubble, rows), metadata: claim.bubble.metadata, replyToID: claim.bubble.replyToID)
+        let files = claim.bubble.attachments + rows.flatMap(\.attachments)
+        guard (try? checkHerdrDraft(preview.modelText, attachments: files, bot: bot)) != nil else { return nil }
+        return claim
+    }
+
+    private func mergedContent(_ bubble: ChatMessage, _ rows: [ChatMessage]) -> String {
+        ([bubble.content] + rows.map(\.content)).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    /// The held lines join the waiting message instead of queueing one of their own.
+    private func fold(_ rows: [ChatMessage], into claim: QueuedNextMessage, bot: Bot) {
+        let held = Set(rows.map(\.id))
+        let bubble = claim.bubble
+        let before = (bubble.content, bubble.attachments)
+        bubble.content = mergedContent(bubble, rows)
+        bubble.attachments += rows.flatMap(\.attachments)
+        guard recordNextMessage(claim, .waiting) else {
+            // The ledger refused: the waiting message stays as it was and the lines go their own way.
+            (bubble.content, bubble.attachments) = before
+            sendHeldRows(rows, bot: bot); return
+        }
+        bot.messages.removeAll { held.contains($0.id) }
+        objectWillChange.send(); save()
+        didFlushBurst(bubble, rows: rows.count, bot: bot, outcome: .folded)
     }
 
     /// Lines held when the app quit were never sent: they go out once, as one message, when it starts again.

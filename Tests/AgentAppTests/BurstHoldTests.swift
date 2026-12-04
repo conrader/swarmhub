@@ -256,3 +256,69 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(!history.contains { $0.content.contains("held line") })
     store.turns.bursts[bot.id]?.timer?.cancel()
 }
+
+// A burst for a busy bot joins the message that already waits for it.
+
+/// A running answer (held by the server, no steering) and one message waiting behind it.
+@MainActor private func busyWithAWaitingMessage(_ bridge: HandoffBridge) async throws -> (store: AppStore, bot: Bot, waiting: ChatMessage) {
+    bridge.agentState = "working"
+    bridge.holds = { $0.hasSuffix("First question") }
+    let (store, bot) = try burstStore(bridge)
+    store.burstQuiet = .zero
+    #expect(store.send(text: "First question"))
+    try await waitUntil(timeout: .seconds(5)) { store.turn(in: bot) != nil && turnPosts(bridge).count == 1 }
+    #expect(store.send(text: "Second thing"))
+    let waiting = try #require(bot.messages.first { $0.content == "Second thing" })
+    try await waitUntil(timeout: .seconds(5)) { waiting.metadata[TurnWaitCopy.key] == "waiting" && !store.turns.nextMessages.isEmpty }
+    store.burstQuiet = .milliseconds(50)
+    return (store, bot, waiting)
+}
+
+@Test @MainActor func aBurstWhileTheBotIsBusyJoinsItsWaitingMessage() async throws {
+    let bridge = HandoffBridge()
+    let (store, bot, waiting) = try await busyWithAWaitingMessage(bridge)
+    #expect(store.send(text: "plus this"))
+    #expect(store.send(text: "and that"))
+    try await waitUntil(timeout: .seconds(10)) { waiting.content == "Second thing\nplus this\nand that" }
+    #expect(bot.messages.filter { $0.role == .user }.count == 2, "still one waiting row")
+    #expect(!bot.messages.contains { $0.metadata[QuickAckKey.held] != nil } && store.turns.bursts[bot.id] == nil)
+    #expect(store.turns.nextMessages.count == 1)
+    let record = try #require(try store.journal().records(NextMessageRecord.self, kind: AppStore.nextMessageKind).first { $0.anchorID == waiting.id })
+    #expect(record.text == waiting.content && record.state == .waiting)
+    bridge.liveNames.forEach { bridge.setState("idle", for: $0) }
+    bridge.release("Done.")
+    try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty && turnPosts(bridge).count == 2 }
+    #expect(bridge.sent.filter { $0.route.hasPrefix("message") }.count == 1)
+    #expect(bridge.sent.last?.text.contains("Second thing\nplus this\nand that") == true)
+}
+
+@Test @MainActor func aClaimBeingSteeredIsNotChanged() async throws {
+    let bridge = HandoffBridge()
+    let (store, bot, waiting) = try await busyWithAWaitingMessage(bridge)
+    store.turns.inFlightSteers.insert(waiting.id)
+    #expect(store.send(text: "plus this"))
+    store.flushBurst(for: bot)
+    #expect(waiting.content == "Second thing")
+    let own = try #require(bot.messages.first { $0.content == "plus this" })
+    #expect(own.metadata[TurnWaitCopy.key] == "waiting" && store.turns.nextMessages.count == 2)
+    store.turns.inFlightSteers.remove(waiting.id)
+    bridge.liveNames.forEach { bridge.setState("idle", for: $0) }
+    bridge.release("Done.")
+    try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty && store.turns.nextMessages.isEmpty }
+}
+
+@Test @MainActor func aClaimBeingCheckedIsNotChanged() async throws {
+    let bridge = HandoffBridge()
+    let (store, bot, waiting) = try await busyWithAWaitingMessage(bridge)
+    let claim = try #require(store.turns.nextMessages.first { $0.bubble === waiting })
+    store.turns.checkingPromptQueues.insert(claim.id)
+    #expect(store.send(text: "plus this"))
+    store.flushBurst(for: bot)
+    #expect(waiting.content == "Second thing")
+    let own = try #require(bot.messages.first { $0.content == "plus this" })
+    #expect(own.metadata[TurnWaitCopy.key] == "waiting" && store.turns.nextMessages.count == 2)
+    store.turns.checkingPromptQueues.remove(claim.id)
+    bridge.liveNames.forEach { bridge.setState("idle", for: $0) }
+    bridge.release("Done.")
+    try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty && store.turns.nextMessages.isEmpty }
+}
