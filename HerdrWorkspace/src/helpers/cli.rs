@@ -13,7 +13,8 @@ pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspa
   swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here] [--worktree[=BRANCH]] TASK
       TASK `-` reads standard input. --here starts it in this folder instead of the workspace's agent folder.
       --worktree starts it in its own git worktree of this folder's repository, on a new branch (BRANCH, or one named
-      after the helper); it is removed when the helper ends unless the branch has commits. Split independent work
+      after the helper). The helper makes it and removes it when it finishes cleanly without commits; after a stop
+      or timeout, or when it kept commits, you remove it once you have checked the branch. Split independent work
       into helpers started together, each with --worktree. Never use `git stash`: every worktree shares it.
   swarmhub-herdr helper managed KEY -           queue an enrolled fixture job from JSON on stdin
   swarmhub-herdr helper list

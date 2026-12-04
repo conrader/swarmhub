@@ -959,7 +959,7 @@ fn tool_definitions() -> Value {
                     "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." },
                     "worktree": {
                         "type": ["boolean", "string"],
-                        "description": "true, or a new branch name: start the helper in its own git worktree of your current folder's repository, on a new branch. It is removed when the helper ends unless the branch has commits."
+                        "description": "true, or a new branch name: start the helper in its own git worktree of your current folder's repository, on a new branch. The helper makes the worktree itself and removes it when it finishes cleanly without commits; after a stop or timeout, or when it kept commits, you remove it once you have checked the branch."
                     }
                 },
                 "required": ["task"],
