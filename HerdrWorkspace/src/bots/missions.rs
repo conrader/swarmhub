@@ -445,8 +445,7 @@ impl Mission {
                  This cycle: 1) answer open mission questions that are yours to decide with a tell to that bot, and collect the ones only the person can decide into one batch for him; \
                  2) for a mission that stalls, misses cycles or is paused, find out why and unblock or redirect its bot; \
                  3) settle overlap or conflict between missions, and set or change a bot's mission (MCP `mission_set` with `bot`) when the person's interest calls for it; \
-                 4) pass on what arrived (mail, WhatsApp, events, numbers) to the bot whose mission it serves; \
-                 5) keep the person's attention for the decisions only he can make.\n",
+                 4) pass on what arrived (mail, WhatsApp, events, numbers) to the bot whose mission it serves.\n",
             );
         } else {
             text.push_str(
@@ -460,7 +459,7 @@ impl Mission {
              End your reply with one JSON line for this cycle (or call the `mission_report` MCP tool):\n\
              {{\"cycle\":\"{token}\",\"outcome\":\"progress|no_progress|blocked\",\"did\":\"what you did and its concrete result\",\"next\":\"what the next cycle should start with\",\"learned\":\"optional: a fact or decision worth keeping\",\"question\":\"only when blocked: the one decision you need\",\"metrics\":[{{\"name\":\"GitHub stars\",\"value\":14,\"unit\":\"stars\"}}]}}\n\
              progress needs a concrete new result; requests, handoffs and status checks alone are no_progress. blocked means a decision is needed: ask once in `question` and still do other work. Report the numbers the mission is judged by in `metrics`, under the same names every cycle.\n\
-             Keep durable facts and decisions with MCP `mission_note`: a later session of yours remembers only what the journal holds. If the person's interest calls for a different direction, change the mission with `mission_set` and say why.\n{}",
+             Keep durable facts, decisions and rulings with MCP `mission_note`: a later session of yours remembers only what the journal holds.\n{}",
             super::notes::STILL_WAITING
         ));
         if self.stalls >= STALL_REVIEW {

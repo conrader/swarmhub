@@ -20,6 +20,10 @@
 //!
 //! The app parses the same lines (`ChoiceFallback` in `ChatCards.swift`); both accept the default as an option's
 //! text (any case) or its number, and a deadline of 1 minute to 7 days.
+//!
+//! Every card names the option its bot recommends in a `recommended:` line (an option's text or number), which the
+//! app marks. A card with a deadline and no `default:` line takes its recommended option as the default, but only
+//! one that `safe_default` accepts: otherwise the card simply stays open, as silence is not consent.
 
 use super::rules::{self, About, Post};
 use super::{Bot, Ctx};
@@ -90,13 +94,23 @@ fn option(line: &str) -> Option<&str> {
     (!rest.is_empty()).then_some(rest)
 }
 
-/// The `default:` or `deadline:` field a line holds, and its value.
+/// The `default:`, `deadline:` or `recommended:` field a line holds, and its value.
 fn field(line: &str) -> Option<(&'static str, &str)> {
     let (key, value) = line.split_once(':')?;
     match key.trim().to_lowercase().as_str() {
         "default" => Some(("default", value.trim())),
         "deadline" => Some(("deadline", value.trim())),
+        "recommended" => Some(("recommended", value.trim())),
         _ => None,
+    }
+}
+
+/// The option a `default:` or `recommended:` value names: its text (any case, quotes dropped) or its number.
+fn named<'a>(options: &[&'a str], value: &str) -> Option<&'a str> {
+    let wanted = value.trim_matches(|c| matches!(c, '"' | '“' | '”' | '\''));
+    match wanted.parse::<usize>() {
+        Ok(number) if (1..=options.len()).contains(&number) => Some(options[number - 1]),
+        _ => options.iter().copied().find(|option| option.to_lowercase() == wanted.to_lowercase()),
     }
 }
 
@@ -118,6 +132,8 @@ pub(crate) struct Asked {
     pub ordinal: i64,
     pub question: String,
     pub options: Vec<String>,
+    /// The option its `recommended:` line names, if any.
+    pub recommended: Option<String>,
     /// Its valid default and deadline in minutes, if any.
     pub default: Option<(String, i64)>,
 }
@@ -161,20 +177,18 @@ pub(crate) fn asked(text: &str) -> Vec<Asked> {
             .map(|line| line.trim())
             .filter(|line| !line.is_empty() && option(line).is_none())
             .collect();
-        let (mut chosen, mut minutes) = (None, None);
+        let (mut chosen, mut minutes, mut recommended, mut defaulted) = (None, None, None, false);
         for line in &prompt {
             match field(line) {
                 Some(("deadline", value)) => minutes = duration(value),
-                Some((_, value)) => {
-                    let wanted = value.trim_matches(|c| matches!(c, '"' | '“' | '”' | '\''));
-                    chosen = match wanted.parse::<usize>() {
-                        Ok(number) if (1..=options.len()).contains(&number) => Some(options[number - 1]),
-                        _ => options.iter().copied().find(|option| option.to_lowercase() == wanted.to_lowercase()),
-                    };
-                }
+                Some(("recommended", value)) => recommended = named(&options, value),
+                Some((_, value)) => (chosen, defaulted) = (named(&options, value), true),
                 None => {}
             }
         }
+        // With no `default:` line, the recommended option stands in, only when it may be sent without the person: a
+        // recommendation that needs their OK leaves the card open, and is not a refused default.
+        let chosen = if defaulted { chosen } else { recommended.filter(|option| safe_default(option)) };
         let default = match (chosen, minutes) {
             (Some(chosen), Some(minutes)) if (1..=MAX_MINUTES).contains(&minutes) => Some((chosen.to_owned(), minutes)),
             _ => None,
@@ -183,7 +197,7 @@ pub(crate) fn asked(text: &str) -> Vec<Asked> {
         let question = if asked.is_empty() { prose.trim().to_owned() } else { asked.join(" ") };
         let question = if question.is_empty() { format!("Choice {} ({})", this + 1, options.join(" / ")) } else { question };
         let options = options.iter().map(|option| (*option).to_owned()).collect();
-        found.push(Asked { ordinal: this, question, options, default });
+        found.push(Asked { ordinal: this, question, options, recommended: recommended.map(str::to_owned), default });
     }
     found
 }
@@ -522,6 +536,39 @@ mod tests {
         assert_eq!((duration("45"), duration("2 hours"), duration("soon"), duration("5x")), (Some(45), Some(120), None, None));
         assert_eq!((duration("99999999999999999h"), duration("99999999999999999999"), duration("9999999m"), duration("10081m")), (None, None, None, None));
         assert_eq!((span(45), span(120), span(150)), ("45 min".into(), "2 h".into(), "2 h 30 min".into()));
+    }
+
+    #[test]
+    fn a_cards_recommended_option_is_read_and_is_its_default_only_when_safe() {
+        // The recommendation names an option (its text, any case, or its number) and leaves the question.
+        let card = "```choices\nMerge #412 now?\n- Merge #412\n- Hold #412\nRecommended: hold #412\ndeadline: 45m\n```";
+        let read = &asked(card)[0];
+        assert_eq!(read.question, "Merge #412 now?");
+        assert_eq!(read.recommended.as_deref(), Some("Hold #412"));
+        // With a deadline and no `default:`, a safe recommended option is the default.
+        assert_eq!(read.default, Some(("Hold #412".into(), 45)));
+        assert_eq!(cards(card), vec![Card { ordinal: 0, question: "Merge #412 now?".into(), option: "Hold #412".into(), minutes: 45 }]);
+        // An explicit default wins over the recommendation.
+        let both = "```choices\nGo?\n- Merge #412\n- Hold\nrecommended: 1\ndefault: Hold\ndeadline: 5m\n```";
+        assert_eq!((asked(both)[0].recommended.as_deref(), cards(both)[0].option.as_str()), (Some("Merge #412"), "Hold"));
+        // A recommendation that needs the person's OK, or one with no deadline, is no default: the card stays open.
+        for open in [
+            "```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Merge #412\ndeadline: 45m\n```",
+            "```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Hold\n```",
+            "```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Maybe\ndeadline: 45m\n```",
+            // A `default:` that names no option is not replaced by a safe recommendation: when unsure, it stays open.
+            "```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Hold\ndefault: Maybe\ndeadline: 45m\n```",
+        ] {
+            assert!(cards(open).is_empty(), "{open}");
+            assert_eq!(asked(open)[0].question, "Go?", "{open}");
+        }
+        assert_eq!(asked("```choices\nGo?\n- A\n- B\nrecommended: Maybe\n```")[0].recommended, None);
+        // An unsafe recommendation is not a refused default: the bot asked for none, so it is told nothing.
+        let f = Fixture::new();
+        f.reply("```choices\nMerge #412?\n- Merge #412\n- Hold\nrecommended: Merge #412\ndeadline: 30m\n```", NOON);
+        assert!(f.states().is_empty() && f.outbox().is_empty());
+        f.reply(card, NOON + MINUTE);
+        assert_eq!(f.states(), ["waiting"]);
     }
 
     #[test]
