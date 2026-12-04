@@ -389,6 +389,8 @@ async fn the_person_gives_the_browser_to_another_bot_and_back() {
     assert_eq!(rig.get("/api/browser-box").await.1["bot"], json!(rig.bot));
     let (code, given) = rig.post("/api/browser-box/bot", json!({"bot": id_of("Shop")})).await;
     assert_eq!((code, given["bot"].clone()), (200, json!(id_of("Shop"))));
+    // The holder alone, without probing the runtime.
+    assert_eq!(rig.get("/api/browser-box/bot").await, (200, json!({"bot": id_of("Shop")})));
     assert_eq!(crate::browser_box::settings(&data).bot, Some(id_of("Shop")));
     // The old holder cannot open its desktop any more.
     let (code, refused) = rig.post(&format!("/api/browser-boxes/{}", rig.bot), json!({"control":false})).await;

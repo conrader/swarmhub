@@ -272,6 +272,14 @@ extension HerdrClient {
     }
 }
 
+/// Which bot of a server has the Browser Box.
+enum BrowserBoxHolder: Equatable, Sendable {
+    /// This bot (its id in lowercase); nil: nobody (the server has no main bot).
+    case bot(String?)
+    /// An older server: every bot has its own box.
+    case everyBot
+}
+
 // MARK: The server's switch
 
 extension HerdrClient {
@@ -288,8 +296,10 @@ extension HerdrClient {
         let image: String?
         /// What to install when no runtime was found, in the server's command-line words.
         let install: String?
-        /// The id of the one bot that has the browser; nil from an older server (then it is the main bot's).
+        /// The id of the one bot that has the browser (nil: no main bot).
         let bot: String?
+        /// Who has the browser; an older server, without `bot`, gives every bot a box.
+        let holder: BrowserBoxHolder
 
         private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install, bot }
 
@@ -301,6 +311,7 @@ extension HerdrClient {
             image = try c.decodeIfPresent(String.self, forKey: .image)
             install = try c.decodeIfPresent(String.self, forKey: .install)
             bot = try c.decodeIfPresent(String.self, forKey: .bot)
+            holder = c.contains(.bot) ? .bot(bot) : .everyBot
             // `isolates` is `true`, or the sentence saying why the box can't be kept apart.
             if (try? c.decodeIfPresent(Bool.self, forKey: .isolates)) == true {
                 isolationProblem = nil
@@ -328,6 +339,25 @@ extension HerdrClient {
 
         /// The install hint in the app's words (the server's ends with "then run this again").
         var installAdvice: String? { install.map(BrowserBox.inAppWords) }
+    }
+
+    /// `GET /api/browser-box/bot`: only who has the browser. A server without the route (it answers 404, or
+    /// 405 while only giving is there) is asked the full status instead; one without that either has no
+    /// one-browser rule: every bot has the Desktop tab, as before.
+    func browserBoxHolder() async throws -> BrowserBoxHolder {
+        let (data, status) = try await raw(request("/api/browser-box/bot", method: "GET", body: nil))
+        if status == 404 || status == 405 { return try await browserBoxServer()?.holder ?? .everyBot }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(HolderOnly.self, from: data).holder
+    }
+
+    private struct HolderOnly: Decodable {
+        let holder: BrowserBoxHolder
+        private enum Keys: String, CodingKey { case bot }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            holder = c.contains(.bot) ? .bot(try c.decodeIfPresent(String.self, forKey: .bot)) : .everyBot
+        }
     }
 
     /// nil when the server has no such route (older than workspace server 0.2.60).

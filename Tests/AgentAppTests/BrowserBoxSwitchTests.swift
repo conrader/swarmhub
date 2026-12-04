@@ -89,6 +89,26 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     }
 }
 
+@Test func whoHasTheBrowserAsksOnlyTheCheapRouteAndAnOlderServerMeansEveryBot() async throws {
+    // This server: only `/api/browser-box/bot`, never the status that probes the container runtime.
+    let (now, _) = client { request -> (Int, Any) in
+        request.url?.path == "/api/browser-box/bot" ? (200, ["bot": "ana"]) : (500, ["error": "probed"])
+    }
+    #expect(try await now.browserBoxHolder() == .bot("ana"))
+    let (nobody, _) = client { _ -> (Int, Any) in (200, ["bot": NSNull()]) }
+    #expect(try await nobody.browserBoxHolder() == .bot(nil))
+    // A server without the cheap route: its status, without `bot`, means every bot has a box.
+    let (older, _) = client { request -> (Int, Any) in
+        request.url?.path == "/api/browser-box" ? (200, rootlessDocker()) : (404, Data())
+    }
+    #expect(try await older.browserBoxHolder() == .everyBot)
+    let (oldest, _) = client { _ -> (Int, Any) in (404, Data()) }
+    #expect(try await oldest.browserBoxHolder() == .everyBot)
+    let status = try JSONDecoder().decode(HerdrClient.BrowserBoxServer.self,
+                                          from: JSONSerialization.data(withJSONObject: rootlessDocker().merging(["bot": NSNull()]) { $1 }))
+    #expect(status.holder == .bot(nil))
+}
+
 // MARK: Turning it on and off
 
 @Test @MainActor func rootfulDockerAsksFirstAndSendsAllowRootfulOnlyAfterConfirming() async throws {

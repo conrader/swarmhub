@@ -377,6 +377,8 @@ extension AppStore {
               !SilentReply.isSilent(SwarmhubBlock.visibleText(reply.finalText)) else { return }
         if !showsDirectChat(bot) { bot.unreadCount += 1 }
         AvatarReactions.shared.completed(bot)
+        // A browser given or taken from the command line comes with a notice the bot answers.
+        if bot.backend == .herdr { Task { await refreshBrowserBoxBot(for: bot) } }
         notifyIfNeeded(bot: bot, message: displayLine(reply))
     }
 

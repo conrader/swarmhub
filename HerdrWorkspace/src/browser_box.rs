@@ -1038,20 +1038,27 @@ pub(crate) fn present(history: crate::history::History, folder: PathBuf) -> Pres
     })
 }
 
-/// Whether the person wrote to the bot since a moment: a task for its agent that SwarmHub did not post
-/// itself (bot messages, check-ins and notes all go through `bot_outbox`).
+/// When the person last wrote to each agent (by its name), from the app's send route only (`person_wrote`).
+/// Kept in memory like a take-over itself (`desktop`), which is all it is asked about.
+static PERSON_WROTE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The person sent `agent` a message (`send_message`). Nothing else marks this: a routine's run, a launch,
+/// a bot's own message, a goal or plan step all write tasks too, and none of them is the person asking.
+pub(crate) fn person_wrote(agent: &str) {
+    if let Ok(mut wrote) = PERSON_WROTE.lock() {
+        wrote.insert(agent.to_owned(), crate::history::now());
+    }
+}
+
+/// Whether the person wrote to the bot since a moment (`person_wrote`).
 pub(crate) fn asked(history: crate::history::History) -> Asked {
     Arc::new(move |bot, since_ms| {
         let Ok(db) = history.db() else { return ("The bot".into(), false) };
         let Ok(Some(found)) = crate::bots::one(&db, bot) else { return ("The bot".into(), false) };
-        let wrote = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM journal t WHERE t.kind='task' AND t.agent=?1 AND t.at_ms>?2
-                   AND t.state!='not_sent' AND NOT EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task=t.id))",
-                rusqlite::params![found.agent_name, since_ms],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
+        let wrote = PERSON_WROTE
+            .lock()
+            .is_ok_and(|wrote| wrote.get(&found.agent_name).is_some_and(|at| *at >= since_ms));
         (found.name, wrote)
     })
 }
@@ -1132,6 +1139,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(SETTINGS_FILE), "not json").unwrap();
         assert!(!enabled(dir.path()));
+    }
+
+    #[test]
+    fn only_a_message_from_the_person_counts_as_asking() {
+        use crate::bots::testing;
+        let (_scratch, history) = testing::journal(&["Visor"]);
+        let launch = testing::session(&history, "Visor", "fixture-terminal");
+        let id = testing::id_of("Visor");
+        let asked = asked(history.clone());
+        let since = crate::history::now() - 1;
+        let db = history.db().unwrap();
+        let agent: String = db.query_row("SELECT agent FROM journal WHERE launch_key=?1", [&launch], |r| r.get(0)).unwrap();
+        // A launch row, a routine's run, a bot's own message (before and after its outbox row links it).
+        db.execute("UPDATE journal SET at_ms=?1 WHERE launch_key=?2", rusqlite::params![crate::history::now(), launch]).unwrap();
+        for text in ["Routine: check the inbox", "From Shop: done"] {
+            db.execute(
+                "INSERT INTO journal (core_id,agent,kind,state,text,at_ms) VALUES ('core',?1,'task','sent',?2,?3)",
+                rusqlite::params![agent, text, crate::history::now()],
+            ).unwrap();
+        }
+        let task: i64 = db.query_row("SELECT max(id) FROM journal", [], |r| r.get(0)).unwrap();
+        db.execute(
+            "INSERT INTO routine_runs (routine,kind,at_ms,state,task_id) SELECT id,'webhook',0,'sent',?1 FROM routines LIMIT 1",
+            [task],
+        ).unwrap();
+        drop(db);
+        assert_eq!(asked(&id, since), ("Visor".into(), false));
+        person_wrote(&agent);
+        assert_eq!(asked(&id, since), ("Visor".into(), true));
+        // Only since the take-over began.
+        assert!(!asked(&id, crate::history::now() + 1).1);
     }
 
     #[test]

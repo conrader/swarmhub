@@ -49,6 +49,21 @@ pub(crate) fn moved(ctx: &Ctx<'_>, before: Option<&str>) -> rusqlite::Result<()>
     Ok(())
 }
 
+/// A removed bot that had the browser: the stored choice goes, and the bot that has it now (the main bot)
+/// is told. `held` is who had it before the removal.
+pub(crate) fn removed(ctx: &Ctx<'_>, bot: &str, held: Option<&str>) -> rusqlite::Result<()> {
+    if held != Some(bot) {
+        return Ok(());
+    }
+    if crate::browser_box::settings(&data(ctx)).bot.as_deref() == Some(bot)
+        && let Err(why) = crate::browser_box::set_holder(&data(ctx), None)
+    {
+        // `holder` skips a removed bot anyway: the main bot has the browser either way.
+        eprintln!("Browser Box: could not clear the removed browser bot: {why}");
+    }
+    moved(ctx, held)
+}
+
 /// Gives the browser to `to` (`None`: back to the main bot), from the person or the main bot.
 pub(crate) fn give_to(ctx: &Ctx<'_>, to: Option<&Bot>) -> rusqlite::Result<Result<String, String>> {
     let before = holder_id(ctx)?;

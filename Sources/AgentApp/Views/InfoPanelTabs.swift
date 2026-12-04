@@ -24,18 +24,23 @@ extension AppStore {
     }
 
     /// Only one bot per server has the browser (and so the Desktop tab): the one the server names
-    /// (`GET /api/browser-box` → `bot`), else its main bot.
+    /// (`GET /api/browser-box/bot`); every bot on an older server, which gives each bot a box; the main bot
+    /// until the server has answered.
     func hasBrowserBox(_ bot: Bot) -> Bool {
-        if let holder = browserBoxBots[herdrServer(for: bot).id] { return holder == bot.id.uuidString.lowercased() }
-        return createsHerdrBots(bot)
+        switch browserBoxBots[herdrServer(for: bot).id] {
+        case .bot(let holder): holder == bot.id.uuidString.lowercased()
+        case .everyBot: true
+        case nil: createsHerdrBots(bot)
+        }
     }
 
-    /// Asks the bot's server which bot has the browser; an older server (or no answer) leaves it to the main bot.
+    /// Asks the bot's server which bot has the browser (a cheap route: no container runtime is asked). Also after
+    /// each of a bot's replies, so a browser given from the command line (whose notice the bot answers) shows.
     func refreshBrowserBoxBot(for bot: Bot) async {
         guard bot.backend == .herdr, bot.sampleProfile == nil else { return }
         let server = herdrServer(for: bot)
-        guard let client = try? herdrClient(for: server), let status = try? await client.browserBoxServer() else { return }
-        if browserBoxBots[server.id] != status.bot { browserBoxBots[server.id] = status.bot }
+        guard let client = try? herdrClient(for: server), let holder = try? await client.browserBoxHolder() else { return }
+        if browserBoxBots[server.id] != holder { browserBoxBots[server.id] = holder }
     }
 
     /// The tab the panel shows: the chosen one when this agent has it, else Overview (`infoTab` itself is left alone so

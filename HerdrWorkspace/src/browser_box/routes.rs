@@ -29,7 +29,7 @@ pub(crate) fn routes() -> Router<Workspace> {
             post(import_passwords).layer(DefaultBodyLimit::max(PASSWORDS_BODY)),
         )
         .route("/api/browser-box", get(server_status).post(server_set))
-        .route("/api/browser-box/bot", post(give))
+        .route("/api/browser-box/bot", get(holder).post(give))
 }
 
 /// `{"bot": ID}` gives the server's one browser to that bot; `{"bot": null}` gives it back to the main bot.
@@ -46,6 +46,11 @@ fn with_holder(w: &Workspace, mut value: serde_json::Value) -> serde_json::Value
         fields.insert("bot".into(), json!(holder.map(|bot| bot.id)));
     }
     value
+}
+
+/// Only who has the browser (`{"bot": ID or null}`): cheap, no runtime probe, for the app's Desktop tab.
+async fn holder(State(w): State<Workspace>) -> Json<serde_json::Value> {
+    Json(with_holder(&w, json!({})))
 }
 
 /// The person gives the browser to another bot, or back to the main bot (`bots::browser::give_to`).
