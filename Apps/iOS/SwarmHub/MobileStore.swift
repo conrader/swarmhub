@@ -247,6 +247,25 @@ import SwiftUI
         chats[bot.id] = chat
     }
 
+    /// The history line to mark read through: the newest line, never behind what the server already has.
+    nonisolated static func readMark(newest: Int?, of bot: Bot) -> Int { max(newest ?? bot.readThrough, bot.readThrough) }
+
+    /// Marks the bot's conversation read up to its newest line, without opening it.
+    func markRead(_ bot: Bot) async {
+        guard let api, bot.unread > 0 else { return }
+        do {
+            let newest = try await api.botHistory(bot: bot.id, limit: 1).items.last?.id
+            try await api.markRead(bot: bot.id, through: Self.readMark(newest: newest, of: bot))
+            if let index = bots.firstIndex(where: { $0.id == bot.id }) { bots[index].unread = 0 }
+        } catch {
+            problem = error.localizedDescription
+        }
+    }
+
+    func markAllRead() async {
+        for bot in bots where bot.unread > 0 { await markRead(bot) }
+    }
+
     func loadOlder(_ bot: Bot) async {
         guard let api, var chat = chats[bot.id], let session = chat.session, let before = chat.before else { return }
         do {
