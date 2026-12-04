@@ -177,25 +177,62 @@ enum InspectorWidth {
     }
 }
 
+/// Decides which observed panel widths are the person's choice. Window resizes, the panel being inserted, animations and a panel
+/// squeezed to its minimum by a narrow window all change the width without the person choosing it, so none of them are saved.
+struct InspectorWidthModel {
+    let defaults: UserDefaults
+    init(defaults: UserDefaults) { self.defaults = defaults }
+    /// Width to open the panel at: always the latest saved one, never a copy read earlier.
+    func idealOnPresent() -> CGFloat { InspectorWidth.load(from: defaults) }
+    mutating func panelClosed() {}
+    mutating func observe(width: CGFloat, dragging: Bool, windowResizing: Bool, squeezedByWindow: Bool = false) {
+        guard dragging, !windowResizing, !squeezedByWindow else { return }
+        InspectorWidth.save(width, to: defaults)
+    }
+    /// The window grew back after squeezing the panel: it should return to the saved width.
+    func needsRestore(observed: CGFloat, dragging: Bool) -> Bool {
+        !dragging && abs(observed - InspectorWidth.load(from: defaults)) > 1
+    }
+}
+
 private struct RightColumn<Content: View, Panel: View>: View {
     @EnvironmentObject private var store: AppStore
-    /// Read once per column, so dragging does not feed back into the ideal width.
+    /// Refreshed every time the panel opens or is restored, so it is never a stale copy of the saved width.
     @State private var ideal: CGFloat?
+    /// Bumping this re-inserts the panel at the saved width (HSplitView only honours the ideal width at insertion).
+    @State private var epoch = 0
+    @State private var panelWidth: CGFloat = 0
     let isPresented: Bool
     let content: Content
     let panel: Panel
+    private var model: InspectorWidthModel { InspectorWidthModel(defaults: store.defaults) }
+    private var dragging: Bool { NSEvent.pressedMouseButtons & 1 != 0 }
     var body: some View {
         HSplitView {
             content.layoutPriority(1)
             if isPresented {
-                panel.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ideal ?? InspectorWidth.load(from: store.defaults),
+                panel.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ideal ?? model.idealOnPresent(),
                             maxWidth: InspectorWidth.range.upperBound)
+                    .id(epoch)
                     .background(GeometryReader { proxy in
-                        Color.clear.onChange(of: proxy.size.width) { _, width in InspectorWidth.save(width, to: store.defaults) }
+                        Color.clear.onChange(of: proxy.size.width) { _, width in
+                            panelWidth = width
+                            var m = model
+                            m.observe(width: width, dragging: dragging, windowResizing: NSApp.keyWindow?.inLiveResize ?? false,
+                                      squeezedByWindow: width <= ChromeMetrics.infoWidth.min + 0.5)
+                        }
                     })
             }
         }.ignoresSafeArea(.container, edges: .top)
-            .onAppear { if ideal == nil { ideal = InspectorWidth.load(from: store.defaults) } }
+            .background(GeometryReader { proxy in
+                Color.clear.onChange(of: proxy.size.width) { old, new in
+                    guard isPresented, new > old, !dragging, model.needsRestore(observed: panelWidth, dragging: false),
+                          panelWidth < model.idealOnPresent() else { return }
+                    ideal = model.idealOnPresent(); epoch += 1
+                }
+            })
+            .onAppear { ideal = model.idealOnPresent() }
+            .onChange(of: isPresented) { _, now in if now { ideal = model.idealOnPresent() } }
     }
 }
 

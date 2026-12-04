@@ -20,3 +20,40 @@ import Testing
     InspectorWidth.save(10, to: defaults)
     #expect(InspectorWidth.load(from: defaults) == 256)
 }
+
+@MainActor @Test func inspectorWidthOnlySavesWidthsThePersonChose() {
+    let defaults = isolatedDefaults()
+    var model = InspectorWidthModel(defaults: defaults)
+    // A drag is saved.
+    model.observe(width: 420, dragging: true, windowResizing: false)
+    #expect(InspectorWidth.load(from: defaults) == 420)
+    // Window resize, insertion layout passes, animations: never saved.
+    model.observe(width: 300, dragging: false, windowResizing: false)
+    model.observe(width: 300, dragging: true, windowResizing: true)
+    model.observe(width: 256, dragging: false, windowResizing: false)
+    #expect(InspectorWidth.load(from: defaults) == 420)
+    // A drag that ends squeezed against the minimum because the window is narrow is not a choice either.
+    model.observe(width: 256, dragging: true, windowResizing: false, squeezedByWindow: true)
+    #expect(InspectorWidth.load(from: defaults) == 420)
+}
+
+@MainActor @Test func inspectorWidthReopenUsesTheLatestSavedWidth() {
+    let defaults = isolatedDefaults()
+    var model = InspectorWidthModel(defaults: defaults)
+    #expect(model.idealOnPresent() == ChromeMetrics.infoWidth.ideal)
+    model.observe(width: 500, dragging: true, windowResizing: false)
+    model.panelClosed()
+    #expect(model.idealOnPresent() == 500)
+    // Reinsertion at the stale/default width must not overwrite the choice.
+    model.observe(width: ChromeMetrics.infoWidth.ideal, dragging: false, windowResizing: false)
+    #expect(InspectorWidth.load(from: defaults) == 500)
+}
+
+@MainActor @Test func inspectorWidthReturnsWhenTheWindowGrowsBack() {
+    let defaults = isolatedDefaults()
+    InspectorWidth.save(500, to: defaults)
+    let model = InspectorWidthModel(defaults: defaults)
+    #expect(model.needsRestore(observed: 256, dragging: false))
+    #expect(!model.needsRestore(observed: 500, dragging: false))
+    #expect(!model.needsRestore(observed: 256, dragging: true))
+}
