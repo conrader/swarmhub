@@ -47,7 +47,8 @@ import Testing
     try await waitUntil { assistant.metadata["status"] == "empty chunk consumed" }
     #expect(assistant.lastTextAt == nil && store.workingLine(for: bot) == "Thinking…")
     let changes = LockedTrace()
-    let subscription = store.objectWillChange.sink { changes.add("change") }
+    // The bot's sidebar row observes the bot: a tool event publishes there, not store-wide.
+    let subscription = bot.objectWillChange.sink { changes.add("change") }
     await backend.emit(.tool(.init(phase: .started, name: "read_file")))
     try await waitUntil { assistant.activity?.current != nil }
     #expect(store.workingLine(for: bot)?.hasPrefix("Working…") == true)

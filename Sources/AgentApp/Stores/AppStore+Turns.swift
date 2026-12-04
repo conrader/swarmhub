@@ -60,6 +60,12 @@ extension AppStore {
         // What the agent's server says the turn is waiting for; it goes with the reply into each new part.
         var agentStatus: String?
         let bufferID = group == nil ? bot.id : assistant.id
+        // A token, tool or status event redraws the chat it changed (and, in a group, the member's sidebar row), not
+        // every view of the store; the reply row publishes its own properties.
+        func chatChanged() {
+            group?.objectWillChange.send()
+            bot.objectWillChange.send()
+        }
         let buffer = TurnTextBuffer { orderChanged in
             if let group { group.objectWillChange.send() } else { bot.objectWillChange.send() }
             if orderChanged { self.objectWillChange.send() }
@@ -80,7 +86,7 @@ extension AppStore {
             var continued = false
             let pending = turns.steers[assistant.id]?.bubbles.contains { $0.metadata[SteerKey.steer] == "delivered" } == true
             // Anything the server sends again ends a reconnect.
-            if case .status = event {} else if row.metadata[TurnKey.reconnecting] != nil { row.metadata[TurnKey.reconnecting] = nil; objectWillChange.send() }
+            if case .status = event {} else if row.metadata[TurnKey.reconnecting] != nil { row.metadata[TurnKey.reconnecting] = nil; chatChanged() }
             // Batch ordinary output. Reconcile receipts and cumulative snapshots only
             // after all text preceding the boundary has reached its transcript row.
             if !pending {
@@ -163,17 +169,19 @@ extension AppStore {
                     TurnReplyText.keepProseTogether(previous, row)
                 }
                 row.lastTextAt = row.content.isEmpty ? nil : now()
-                objectWillChange.send(); autosaveIfDue()
-            case .status(let value) where value == TurnErrorCopy.reconnecting: row.metadata[TurnKey.reconnecting] = "1"; objectWillChange.send()
+                chatChanged(); autosaveIfDue()
+            case .status(let value) where value == TurnErrorCopy.reconnecting: row.metadata[TurnKey.reconnecting] = "1"; chatChanged()
             case .status(let value) where HerdrTurnStatus(code: value) != nil:
                 agentStatus = value; row.metadata[TurnKey.agent] = value
-                // An agent that waits in its terminal is raised to the person, with what it asks.
+                // An agent that waits in its terminal is raised to the person, with what it asks. Whether it waits is
+                // store state other views read (`herdrWaits`): only a change of it redraws them all.
+                let waited = herdrWaits(bot, in: group).waits
                 herdrTurnStatus(HerdrTurnStatus(code: value), for: bot, in: group)
                 // Live guidance must target the user's active runtime turn.
                 if let slot = runningTurns.values.first(where: { $0.assistant === row }) {
                     await steerFollowsBackend(slot, bot: bot, status: HerdrTurnStatus(code: value))
                 }
-                objectWillChange.send()
+                if herdrWaits(bot, in: group).waits != waited { objectWillChange.send() } else { chatChanged() }
             case .status(let value): if row.content.isEmpty { row.metadata["status"] = value }
             case .tool(let tool):
                 if tool.name == "_thinking", tool.phase == .progress { row.lastTextAt = nil }
@@ -183,11 +191,11 @@ extension AppStore {
                 }) {
                     owner = part
                 } else { owner = row }
-                if owner === row, row.content.isEmpty, ToolActivity.isShown(tool.name) { row.metadata["status"] = tool.name }
+                if owner === row, row.content.isEmpty, ToolActivity.isShown(tool.name), row.metadata["status"] != tool.name { row.metadata["status"] = tool.name }
                 var activity = owner.activity ?? ToolActivity()
                 activity.apply(tool, at: now(), textOffset: owner.content.utf16.count)
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
-                if activity.total > 0 { owner.activity = activity; objectWillChange.send() }
+                if activity.total > 0 { owner.activity = activity; chatChanged() }
             case .accepted(let receipt):
                 if assistant.metadata[GoalKey.attempt] == nil {
                     assistant.deliveryReceipt = receipt
