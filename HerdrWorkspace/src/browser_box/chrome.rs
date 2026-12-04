@@ -8,7 +8,10 @@ pub(crate) mod routes;
 mod routes_tests;
 mod socket;
 
-use ring::rand::{SecureRandom, SystemRandom};
+use ring::{
+    constant_time::verify_slices_are_equal,
+    rand::{SecureRandom, SystemRandom},
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +20,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 
 /// The SwarmHub extension's id, pinned by the `key` in its manifest. Only its Origin may open the socket.
 // Task 7: replace with the id derived from the manifest `key`.
@@ -25,6 +28,8 @@ pub(crate) const EXTENSION_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 /// The extension's WebSocket; the one route `main::local_browser` lets through without the workspace token.
 pub(crate) const SOCKET_PATH: &str = "/api/browser-chrome/socket";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many extension sockets may be open at once before they authenticate.
+const HANDSHAKES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -134,6 +139,8 @@ pub(crate) struct Link {
     state: Mutex<State>,
     events: broadcast::Sender<Value>,
     pub(crate) codes: pairing::Codes,
+    /// One permit per socket that has not authenticated yet (`socket::upgrade`).
+    pub(super) handshakes: Arc<Semaphore>,
 }
 
 impl Default for Link {
@@ -142,6 +149,7 @@ impl Default for Link {
             state: Mutex::default(),
             events: broadcast::channel(4096).0,
             codes: pairing::Codes::default(),
+            handshakes: Arc::new(Semaphore::new(HANDSHAKES)),
         }
     }
 }
@@ -258,16 +266,21 @@ impl Link {
     /// The person's Allow or Deny; false when nothing waits under this id.
     pub(crate) fn answer_pairing(&self, id: &str, allow: bool) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state
-            .request
-            .as_ref()
-            .is_none_or(|(request, _)| request.id != id)
-        {
+        if state.request.as_ref().is_none_or(|(request, _)| {
+            verify_slices_are_equal(request.id.as_bytes(), id.as_bytes()).is_err()
+        }) {
             return false;
         }
         let (_, answer) = state.request.take().expect("checked above");
         let _ = answer.send(allow);
         true
+    }
+
+    /// Denies the waiting pairing, if any (unpair: an Allow after it must not pair).
+    pub(crate) fn deny_pairing(&self) {
+        if let Some((_, answer)) = self.state.lock().unwrap().request.take() {
+            let _ = answer.send(false);
+        }
     }
 
     pub(crate) fn pairing_request(&self) -> Option<PairingRequest> {

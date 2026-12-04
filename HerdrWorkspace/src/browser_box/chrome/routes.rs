@@ -114,6 +114,7 @@ async fn answer(
 /// Revokes the token and closes the extension's socket.
 async fn unpair(State(w): State<Workspace>) -> Result<Json<Value>, ApiError> {
     pairing::unpair(&*w.history.db()?).map_err(StoreError::from)?;
+    w.browser_boxes.chrome.deny_pairing();
     w.browser_boxes.chrome.kick();
     eprintln!("Browser Box: Chrome unpaired");
     Ok(Json(status_of(&w)?))

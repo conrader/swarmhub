@@ -569,28 +569,26 @@ async fn mode_route_sets_the_key() {
 }
 
 #[tokio::test]
-async fn call_times_out_and_drop_fails_pending() {
+async fn calls_go_over_the_socket() {
     let r = rig(&["ana"]).await;
     let token = r.paired_token();
     let mut socket = r.connected(&token).await;
     let link = r.w.browser_boxes.chrome.clone();
+    let call = |method: &'static str, params: Value| {
+        let link = link.clone();
+        tokio::spawn(async move { link.call(method, params).await })
+    };
 
     // Answered calls come back as their result or error.
-    let call = tokio::spawn({
-        let link = link.clone();
-        async move { link.call("listTabs", json!({})).await }
-    });
+    let listed = call("listTabs", json!({}));
     let asked = recv(&mut socket).await.unwrap();
     assert_eq!(
         (asked["method"].clone(), asked["params"].clone()),
         (json!("listTabs"), json!({}))
     );
     send(&mut socket, json!({"id":asked["id"],"result":[]})).await;
-    assert_eq!(call.await.unwrap(), Ok(json!([])));
-    let call = tokio::spawn({
-        let link = link.clone();
-        async move { link.call("attach", json!({"tabId":4})).await }
-    });
+    assert_eq!(listed.await.unwrap(), Ok(json!([])));
+    let attached = call("attach", json!({"tabId":4}));
     let asked = recv(&mut socket).await.unwrap();
     send(
         &mut socket,
@@ -598,45 +596,18 @@ async fn call_times_out_and_drop_fails_pending() {
     )
     .await;
     assert_eq!(
-        call.await.unwrap(),
+        attached.await.unwrap(),
         Err("This tab is not in the SwarmHub group.".into())
     );
 
-    tokio::time::pause();
-    let started = tokio::time::Instant::now();
-    let call = tokio::spawn({
-        let link = link.clone();
-        async move { link.call("listTabs", json!({})).await }
-    });
-    assert!(
-        recv_within(&mut socket, Duration::from_secs(300))
-            .await
-            .is_some()
-    );
-    assert!(call.await.unwrap().is_err());
-    assert!(
-        started.elapsed() >= Duration::from_secs(30),
-        "{:?}",
-        started.elapsed()
-    );
-
-    let started = tokio::time::Instant::now();
-    let call = tokio::spawn({
-        let link = link.clone();
-        async move { link.call("listTabs", json!({})).await }
-    });
-    assert!(
-        recv_within(&mut socket, Duration::from_secs(300))
-            .await
-            .is_some()
-    );
+    // The socket drops while a call waits: it fails at once, not after the timeout.
+    let pending = call("listTabs", json!({}));
+    assert!(recv(&mut socket).await.is_some());
     drop(socket);
-    assert_eq!(call.await.unwrap(), Err(DISCONNECTED.to_string()));
-    assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "{:?}",
-        started.elapsed()
-    );
+    let failed = tokio::time::timeout(WAIT, pending)
+        .await
+        .expect("fails before the timeout");
+    assert_eq!(failed.unwrap(), Err(DISCONNECTED.to_string()));
     assert!(!link.status().connected);
     assert_eq!(
         link.call("listTabs", json!({})).await,
@@ -644,28 +615,187 @@ async fn call_times_out_and_drop_fails_pending() {
     );
 }
 
-#[tokio::test]
+/// A fake extension on the `Link` itself (no sockets), so paused time is deterministic.
+#[tokio::test(start_paused = true)]
+async fn call_times_out_and_drop_fails_pending() {
+    let link = Arc::new(super::Link::default());
+    let (generation, mut out) = link.connect();
+    let call = |method: &'static str| {
+        let link = link.clone();
+        tokio::spawn(async move { link.call(method, json!({})).await })
+    };
+
+    let started = tokio::time::Instant::now();
+    let silent = call("listTabs");
+    assert!(out.recv().await.is_some());
+    assert_eq!(silent.await.unwrap(), Err(DISCONNECTED.to_string()));
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+
+    let started = tokio::time::Instant::now();
+    let pending = call("listTabs");
+    assert!(out.recv().await.is_some());
+    link.ended(generation);
+    assert_eq!(pending.await.unwrap(), Err(DISCONNECTED.to_string()));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(
+        link.call("listTabs", json!({})).await,
+        Err(super::NOT_CONNECTED.to_string())
+    );
+}
+
+/// The session loop (`socket::run`) over in-memory halves, with paused time.
+#[tokio::test(start_paused = true)]
 async fn silence_closes_after_sixty_seconds() {
-    let r = rig(&["ana"]).await;
-    let token = r.paired_token();
-    let mut socket = r.connected(&token).await;
-    let link = r.w.browser_boxes.chrome.clone();
-    tokio::time::pause();
+    use axum::extract::ws::Message as Frame;
+    let link = Arc::new(super::Link::default());
+    let (to_server, from_extension) =
+        tokio::sync::mpsc::unbounded_channel::<Result<Frame, axum::Error>>();
+    let (to_extension, mut from_server) = tokio::sync::mpsc::unbounded_channel::<Frame>();
+    let incoming = Box::pin(futures_util::stream::unfold(
+        from_extension,
+        |mut rx| async move { rx.recv().await.map(|frame| (frame, rx)) },
+    ));
+    let outgoing = Box::pin(futures_util::sink::unfold(
+        to_extension,
+        |tx, frame: Frame| async move {
+            tx.send(frame).map_err(|_| ())?;
+            Ok::<_, ()>(tx)
+        },
+    ));
+    let session = tokio::spawn(super::socket::run(
+        link.clone(),
+        incoming,
+        outgoing,
+        json!({"type":"welcome"}),
+    ));
+    assert!(matches!(from_server.recv().await, Some(Frame::Text(_))));
+    assert!(link.status().connected);
+
     tokio::time::sleep(Duration::from_secs(50)).await;
-    send(&mut socket, json!({"event":"ping"})).await;
+    to_server
+        .send(Ok(Frame::Text(json!({"event":"ping"}).to_string().into())))
+        .unwrap();
     tokio::time::sleep(Duration::from_secs(50)).await;
     assert!(link.status().connected, "a ping keeps the socket");
     let started = tokio::time::Instant::now();
-    assert_eq!(
-        recv_within(&mut socket, Duration::from_secs(600)).await,
-        None
-    );
-    assert!(
-        started.elapsed() <= Duration::from_secs(11),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(matches!(from_server.recv().await, Some(Frame::Close(_))));
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+    session.await.unwrap();
     assert!(!link.status().connected);
+}
+
+#[tokio::test]
+async fn unauthenticated_sockets_are_limited() {
+    let r = rig(&["ana"]).await;
+    let token = r.paired_token();
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        waiting.push(r.open().await);
+    }
+    assert_eq!(r.open_as(&extension(), None).await.err(), Some(503));
+    // A socket that authenticates lets go of its place.
+    send(
+        &mut waiting[0],
+        json!({"type":"hello","token":token,"version":"1.0.0"}),
+    )
+    .await;
+    assert_eq!(recv(&mut waiting[0]).await.unwrap()["type"], "welcome");
+    let mut next = r.open().await;
+    assert_eq!(r.open_as(&extension(), None).await.err(), Some(503));
+    // So does one that goes away.
+    drop(waiting.pop());
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut last = loop {
+        match r.open_as(&extension(), None).await {
+            Ok(socket) => break socket,
+            Err(503) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the place was never freed"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(other) => panic!("unexpected {other}"),
+        }
+    };
+    send(&mut next, json!({"type":"hi"})).await;
+    assert_eq!(recv(&mut next).await.unwrap()["type"], "refused");
+    send(&mut last, json!({"type":"hi"})).await;
+    assert_eq!(recv(&mut last).await.unwrap()["type"], "refused");
+}
+
+#[tokio::test]
+async fn a_large_first_message_is_refused() {
+    let r = rig(&["ana"]).await;
+    let token = r.paired_token();
+    let mut socket = r.open().await;
+    send(
+        &mut socket,
+        json!({"type":"hello","token":token,"version":"v".repeat(5000)}),
+    )
+    .await;
+    assert_eq!(recv(&mut socket).await.unwrap()["type"], "refused");
+    assert_eq!(recv(&mut socket).await, None);
+    assert_eq!(r.status().await["connected"], false);
+}
+
+#[tokio::test]
+async fn unpair_denies_a_waiting_pairing() {
+    let r = rig(&["ana"]).await;
+    let code = r.code().await;
+    let mut socket = r.open().await;
+    send(
+        &mut socket,
+        json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
+    )
+    .await;
+    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting"})));
+    let id = r.status().await["pairing_request"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(r.post("/api/browser-chrome/unpair", json!({})).await.0, 200);
+    assert_eq!(
+        r.post(
+            &format!("/api/browser-chrome/pairing/{id}"),
+            json!({"allow":true})
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(recv(&mut socket).await.unwrap()["type"], "refused");
+    assert_eq!(pairing::paired(&r.w.history.db().unwrap()).unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_holder_change_refuses_the_allowed_pairing() {
+    let r = rig(&["ana", "ben"]).await;
+    let code = r.code().await;
+    let mut socket = r.open().await;
+    send(
+        &mut socket,
+        json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
+    )
+    .await;
+    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting"})));
+    let id = r.status().await["pairing_request"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let data = r.w.history.file().parent().unwrap().to_path_buf();
+    crate::browser_box::set_holder(&data, Some(&id_of("ben")), "test").unwrap();
+    assert_eq!(
+        r.post(
+            &format!("/api/browser-chrome/pairing/{id}"),
+            json!({"allow":true})
+        )
+        .await
+        .0,
+        202
+    );
+    assert_eq!(recv(&mut socket).await.unwrap()["type"], "refused");
+    assert_eq!(pairing::paired(&r.w.history.db().unwrap()).unwrap(), None);
 }
 
 #[test]

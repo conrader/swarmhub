@@ -13,13 +13,16 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
-use tokio::time::Instant;
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
 /// The most one frame or message may carry.
 const MESSAGE_LIMIT: usize = 4 * 1024 * 1024;
+/// The most a first message (`hello` or `pair`) may carry.
+const FIRST_LIMIT: usize = 4 * 1024;
 const FIRST_MESSAGE: Duration = Duration::from_secs(10);
 /// The extension pings every 20 s; a socket silent this long is closed (a sleeping Mac).
 const SILENCE: Duration = Duration::from_secs(60);
@@ -31,6 +34,8 @@ pub(crate) const DENIED: &str = "The pairing was not allowed in the SwarmHub app
 const BAD_FIRST: &str = "The extension must say hello or pair first.";
 const BAD_MAC: &str = "The Mac's name must be 1 to 64 characters.";
 const NOT_SAVED: &str = "The pairing could not be saved on this server.";
+const HOLDER_CHANGED: &str =
+    "The browser moved to another bot while the pairing waited. Pair again in the SwarmHub app.";
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -60,10 +65,21 @@ pub(super) async fn upgrade(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // Sockets that have not authenticated yet are few at a time: the route is reachable from the public
+    // address, and a spoofed Origin is easy outside a browser.
+    let Ok(permit) = w
+        .browser_boxes
+        .chrome
+        .handshakes
+        .clone()
+        .try_acquire_owned()
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     websocket
         .max_message_size(MESSAGE_LIMIT)
         .max_frame_size(MESSAGE_LIMIT)
-        .on_upgrade(move |socket| session(w, socket))
+        .on_upgrade(move |socket| session(w, socket, permit))
 }
 
 /// The holder's id and name, if any bot has the browser.
@@ -98,12 +114,16 @@ async fn next_text(socket: &mut WebSocket) -> Option<String> {
     }
 }
 
-async fn session(w: Workspace, mut socket: WebSocket) {
+/// `permit` counts this socket among those not authenticated yet; it is let go at `welcome` or `waiting`.
+async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePermit) {
     let link = w.browser_boxes.chrome.clone();
     let Ok(Some(first)) = tokio::time::timeout(FIRST_MESSAGE, next_text(&mut socket)).await else {
         let _ = socket.send(Message::Close(None)).await;
         return;
     };
+    if first.len() > FIRST_LIMIT {
+        return refuse(socket, BAD_FIRST).await;
+    }
     let Ok(first) = serde_json::from_str::<First>(&first) else {
         return refuse(socket, BAD_FIRST).await;
     };
@@ -121,9 +141,12 @@ async fn session(w: Workspace, mut socket: WebSocket) {
             let Some((_, name)) = holder(&w) else {
                 return refuse(socket, &crate::browser_box::not_holder(None)).await;
             };
+            drop(permit);
+            let (sink, stream) = socket.split();
             run(
                 link,
-                socket,
+                stream,
+                sink,
                 json!({"type":"welcome","bot":name,"group":group_title(&name)}),
             )
             .await;
@@ -148,6 +171,7 @@ async fn session(w: Workspace, mut socket: WebSocket) {
             if !send(&mut socket, json!({"type":"waiting"})).await {
                 return link.cancel_pairing(&request);
             }
+            drop(permit);
             let wait = Duration::from_millis(u64::try_from(expiry - now).unwrap_or(0));
             let allowed = tokio::select! {
                 answer = tokio::time::timeout(wait, answer) => match answer {
@@ -167,6 +191,10 @@ async fn session(w: Workspace, mut socket: WebSocket) {
             if !allowed {
                 return refuse(socket, DENIED).await;
             }
+            // The person allowed pairing with this bot; it must still have the browser.
+            if holder(&w).is_none_or(|(now, _)| now != id) {
+                return refuse(socket, HOLDER_CHANGED).await;
+            }
             // Pairing again revokes the older token; `run` closes the older socket.
             let token = match w
                 .history
@@ -178,9 +206,11 @@ async fn session(w: Workspace, mut socket: WebSocket) {
                 Err(()) => return refuse(socket, NOT_SAVED).await,
             };
             eprintln!("Browser Box: Chrome on {mac} paired with {name}");
+            let (sink, stream) = socket.split();
             run(
                 link,
-                socket,
+                stream,
+                sink,
                 json!({"type":"paired","token":token,"bot":name,"group":group_title(&name)}),
             )
             .await;
@@ -189,16 +219,24 @@ async fn session(w: Workspace, mut socket: WebSocket) {
 }
 
 /// The authenticated session: calls out, answers and events in, closed when the extension goes silent, when
-/// a newer socket takes over, or on unpair.
-async fn run(link: Arc<Link>, mut socket: WebSocket, hello: Value) {
+/// a newer socket takes over, or on unpair. Generic over the socket's halves so a test can drive it in memory.
+pub(super) async fn run<I, O>(link: Arc<Link>, mut incoming: I, mut outgoing: O, hello: Value)
+where
+    I: Stream<Item = Result<Message, axum::Error>> + Unpin,
+    O: Sink<Message> + Unpin,
+{
     let (generation, mut out) = link.connect();
-    if !send(&mut socket, hello).await {
+    if outgoing
+        .send(Message::Text(hello.to_string().into()))
+        .await
+        .is_err()
+    {
         return link.ended(generation);
     }
     let mut deadline = Instant::now() + SILENCE;
     loop {
         tokio::select! {
-            message = socket.recv() => match message {
+            message = incoming.next() => match message {
                 Some(Ok(Message::Text(text))) => {
                     deadline = Instant::now() + SILENCE;
                     if let Ok(message) = serde_json::from_str::<Value>(&text) {
@@ -210,17 +248,17 @@ async fn run(link: Arc<Link>, mut socket: WebSocket, hello: Value) {
             },
             line = out.recv() => match line {
                 Some(line) => {
-                    if socket.send(Message::Text(line.into())).await.is_err() {
+                    if outgoing.send(Message::Text(line.into())).await.is_err() {
                         break;
                     }
                 }
                 None => {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = outgoing.send(Message::Close(None)).await;
                     break;
                 }
             },
             () = tokio::time::sleep_until(deadline) => {
-                let _ = socket.send(Message::Close(None)).await;
+                let _ = outgoing.send(Message::Close(None)).await;
                 break;
             }
         }
