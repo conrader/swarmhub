@@ -14,10 +14,12 @@ import Testing
         default: content = question
         }
         let url = temporaryStore(), botID = UUID(), sourceID = UUID()
+        // Asked within the last day, and the person has not written since: the card is still current
+        // (`ChoiceLifecycle`; a card the conversation moved past, or older than a day, takes no answer).
+        let asked = Date().timeIntervalSinceReferenceDate - 600
         let rows: [[String: Any]] = [
-            ["id": sourceID.uuidString, "role": "assistant", "content": content, "createdAt": 1],
-            ["id": UUID().uuidString, "role": "user", "content": "Yes", "createdAt": 2],
-            ["id": UUID().uuidString, "role": "assistant", "content": "Should I shorten the title?", "createdAt": 3],
+            ["id": sourceID.uuidString, "role": "assistant", "content": content, "createdAt": asked],
+            ["id": UUID().uuidString, "role": "assistant", "content": "Should I shorten the title?", "createdAt": asked + 1],
         ]
         let legacy: [[String: Any]] = [["id": botID.uuidString, "name": "Editor", "backend": "Mock", "messages": rows]]
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

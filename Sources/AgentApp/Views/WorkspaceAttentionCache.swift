@@ -30,6 +30,8 @@ struct WorkspaceAttentionSnapshot {
     private var notify: Task<Void, Never>?
     private(set) var builds = 0
     private var cardIndexes: [UUID: OpenCardIndex] = [:]
+    /// Whether each open choice has closed (`ChoiceLifecycle`), and what it was read from.
+    private var closedCards: [String: (stamp: String, closed: Bool)] = [:]
 
     init(store: AppStore) {
         self.store = store
@@ -66,7 +68,26 @@ struct WorkspaceAttentionSnapshot {
     }
 
     /// The cards in this chat that wait for the person, newest first. Cheap when nothing changed: see `OpenCardIndex`.
+    /// A choice that no longer holds (`ChoiceLifecycle`) never counts.
     func openCards(in chat: SidebarChat) -> [OpenCard] {
+        let revision: Int
+        switch chat {
+        case .bot(let bot): revision = bot.historyRevision
+        case .group(let group): revision = group.historyRevision
+        }
+        let minute = Int(store.now().timeIntervalSince1970 / 60)
+        return indexedCards(in: chat).filter { card in
+            guard card.kind.isChoice else { return true }
+            // Read again only when the chat, the card's row, the bot's sleep or the minute changed.
+            let stamp = store.choiceCardStamp(card, in: chat, revision: revision, minute: minute)
+            if let cached = closedCards[card.id], cached.stamp == stamp { return !cached.closed }
+            let closed = store.choiceCardClosed(card, in: chat)
+            closedCards[card.id] = (stamp, closed)
+            return !closed
+        }
+    }
+
+    private func indexedCards(in chat: SidebarChat) -> [OpenCard] {
         let index = cardIndexes[chat.id] ?? OpenCardIndex()
         cardIndexes[chat.id] = index
         switch chat {
