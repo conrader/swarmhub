@@ -32,6 +32,7 @@ extension AppStore {
             template.error == nil && HerdrProgramName.friendly(display: nil, program: template.runtime?.harness ?? template.modelAgent)?.lowercased() == program
         }
         let launched = workspace.core == native.core ? workspace.agents.first { $0.ref == native.owner }?.template : nil
+        if runtime == .gemini, matching.isEmpty { throw BackendError.unavailable(HerdrRetiredProgram.refusal) }
         guard let template = matching.first(where: { $0.name == launched })
                 ?? matching.first(where: { $0.name == herdrTemplate(for: parent) }) ?? matching.first else {
             throw BackendError.unavailable("Install or enable " + runtime.label + " on this workspace to promote this session.")
