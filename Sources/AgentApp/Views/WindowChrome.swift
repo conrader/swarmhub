@@ -160,15 +160,48 @@ struct ShowDetailsItem: View {
     }
 }
 
+/// The Details or Members column width: one app-wide setting, never per bot. Each chat kind (bot, group, helper, attention)
+/// builds its own split view, which opened at the default width again; the saved width seeds every one of them.
+enum InspectorWidth {
+    static let key = "inspector.width"
+    static let range: ClosedRange<CGFloat> = ChromeMetrics.infoWidth.min...max(ChromeMetrics.infoWidth.max, 680)
+    static func clamp(_ width: CGFloat) -> CGFloat { min(max(width, range.lowerBound), range.upperBound) }
+    static func load(from defaults: UserDefaults) -> CGFloat {
+        guard defaults.object(forKey: key) != nil else { return ChromeMetrics.infoWidth.ideal }
+        return clamp(CGFloat(defaults.double(forKey: key)))
+    }
+    static func save(_ width: CGFloat, to defaults: UserDefaults) {
+        guard width.isFinite, width > 0 else { return }
+        let clamped = Double(clamp(width))
+        if defaults.double(forKey: key) != clamped { defaults.set(clamped, forKey: key) }
+    }
+}
+
+private struct RightColumn<Content: View, Panel: View>: View {
+    @EnvironmentObject private var store: AppStore
+    /// Read once per column, so dragging does not feed back into the ideal width.
+    @State private var ideal: CGFloat?
+    let isPresented: Bool
+    let content: Content
+    let panel: Panel
+    var body: some View {
+        HSplitView {
+            content.layoutPriority(1)
+            if isPresented {
+                panel.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ideal ?? InspectorWidth.load(from: store.defaults),
+                            maxWidth: InspectorWidth.range.upperBound)
+                    .background(GeometryReader { proxy in
+                        Color.clear.onChange(of: proxy.size.width) { _, width in InspectorWidth.save(width, to: store.defaults) }
+                    })
+            }
+        }.ignoresSafeArea(.container, edges: .top)
+            .onAppear { if ideal == nil { ideal = InspectorWidth.load(from: store.defaults) } }
+    }
+}
+
 extension View {
     /// Keep the conversation mounted while the inspector opens, closes, swaps to a terminal, or changes bots.
     func rightColumn<Panel: View>(isPresented: Bool, expandable: Bool = false, @ViewBuilder panel: () -> Panel) -> some View {
-        HSplitView {
-            self.layoutPriority(1)
-            if isPresented {
-                panel().frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ChromeMetrics.infoWidth.ideal,
-                              maxWidth: max(ChromeMetrics.infoWidth.max, 680))
-            }
-        }.ignoresSafeArea(.container, edges: .top)
+        RightColumn(isPresented: isPresented, content: self, panel: panel())
     }
 }
