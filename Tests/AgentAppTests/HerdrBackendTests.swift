@@ -282,8 +282,8 @@ func busyDeliveryNeverPostsOnAnUnconfirmedSession(outcome: String) async throws 
     #expect(MockHTTPProtocol.recorded(host).allSatisfy { $0.httpMethod == "GET" })
 }
 
-@Test func terminalTurnSteerEnablesLiveSteeringForGeminiClaudeAndAntigravity() async throws {
-    for (harness, expectedSteerable) in [("Antigravity CLI", true), ("Claude Code", true), ("Gemini CLI", true), ("OpenCode", false)] {
+@Test func terminalTurnSteerEnablesLiveSteeringForClaudeAndAntigravityNotRetiredGemini() async throws {
+    for (harness, expectedSteerable) in [("Antigravity CLI", true), ("Claude Code", true), ("Gemini CLI", false), ("OpenCode", false)] {
         let id = UUID(), name = HerdrBackend.agentName(botName: "DMT", botID: id)
         let (host, session) = MockHTTPProtocol.serve { req in
             switch (req.httpMethod, req.url?.path) {
