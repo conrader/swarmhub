@@ -198,6 +198,15 @@ enum ChatCardParser {
     /// Optionally recognize tilde fences when inspecting prose without changing saved card indexes.
     /// The renderer can keep prose whitespace for line structure and list indentation.
     static func parse(_ text: String, includingTildeFences: Bool = false, preservingProseWhitespace: Bool = false, interpretCards: Bool = true) -> [ChatBlock] {
+        var settled = (lines: 0, blocks: 0)
+        return parse(text, includingTildeFences: includingTildeFences, preservingProseWhitespace: preservingProseWhitespace, interpretCards: interpretCards, settled: &settled)
+    }
+
+    /// `parse`, and where its blocks settle: the lines up to the last closed fence that more lines follow, and the
+    /// blocks they make. Nothing after those lines changes those blocks, and the lines after them parse alone to the
+    /// rest, so a reply still streaming need not parse them again (`ReplyRenderCache`).
+    static func parse(_ text: String, includingTildeFences: Bool = false, preservingProseWhitespace: Bool = false, interpretCards: Bool = true,
+                      settled: inout (lines: Int, blocks: Int)) -> [ChatBlock] {
         var blocks: [ChatBlock] = []; var prose: [String] = []
         let lines = text.components(separatedBy: "\n"); var index = 0
         func flush() {
@@ -215,6 +224,7 @@ enum ChatCardParser {
             let closed = index < lines.count
             index += 1
             blocks.append(interpretCards ? fencedBlock(language: fence.info, body: body, closed: closed) : .code(language: fence.info, body: body.joined(separator: "\n")))
+            if closed, index < lines.count { settled = (index, blocks.count) }
         }
         flush()
         return interpretCards ? markTrailingChoices(blocks, preservingWhitespace: preservingProseWhitespace) : blocks
@@ -392,10 +402,14 @@ enum ChatCardParser {
     static func links(in text: String) -> [String] {
         var seen: Set<String> = []; var result: [String] = []
         for case .markdown(let prose) in parse(text) {
-            let linked = linkPattern.matches(in: prose, range: NSRange(prose.startIndex..., in: prose)).compactMap { Range($0.range(at: 1), in: prose).map { String(prose[$0]) } }
-            for url in linked + bareURLs(in: prose) where seen.insert(url).inserted { result.append(url) }
+            for url in markdownLinks(in: prose) + bareURLs(in: prose) where seen.insert(url).inserted { result.append(url) }
         }
         return result
+    }
+
+    /// The http(s) targets of Markdown links in prose, in order, repeats kept. A link never spans lines.
+    static func markdownLinks(in prose: String) -> [String] {
+        linkPattern.matches(in: prose, range: NSRange(prose.startIndex..., in: prose)).compactMap { Range($0.range(at: 1), in: prose).map { String(prose[$0]) } }
     }
 
     /// "example.com/path…" for a pill label.

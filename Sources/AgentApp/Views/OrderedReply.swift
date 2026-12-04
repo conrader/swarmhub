@@ -5,12 +5,24 @@ struct RenderedReply {
     let segments: [ReplySegment]?
     let indexes: [[Int]]
     let text: TranscriptText
+    /// For each part of `text`, the swarmhub lines of its text (`SwarmhubSummary`), read once per render.
+    let summaries: [[SwarmhubSummary.Line]]
 
-    init(_ message: ChatMessage) {
-        inferredChoices = ChatChoiceInference.options(in: message.content)
-        segments = ReplyLayout.segments(content: message.content, activity: message.activity)
-        indexes = segments.map { ReplyLayout.blockIndexes($0, content: message.content) } ?? []
-        text = TranscriptText(reply: message.content, segments: segments, includeLinks: true)
+    /// `streaming`: the cache of a reply that is still streaming. Its render reuses what earlier renders already
+    /// rendered and renders only the text that changed, so a long reply costs about its new text per render, and it
+    /// infers no choices: a reply still being written is not yet asking anything. The render once streaming ends
+    /// is a full one.
+    init(content: String, activity: ToolActivity?, streaming cache: ReplyRenderCache? = nil) {
+        inferredChoices = cache == nil ? ChatChoiceInference.options(in: content) : nil
+        segments = ReplyLayout.segments(content: content, activity: activity)
+        indexes = segments.map { ReplyLayout.blockIndexes($0, content: content) } ?? []
+        text = TranscriptText(reply: content, segments: segments, includeLinks: true, cache: cache)
+        summaries = (segments ?? [.text(content)]).map { segment in
+            guard case .text(let source) = segment else { return [] }
+            guard let cache else { return SwarmhubSummary.lines(in: source) }
+            return SwarmhubSummary.lines(in: source, summary: cache.summary)
+        }
+        cache?.finishRender()
     }
 }
 
@@ -22,9 +34,13 @@ extension ChatMessage {
         return text
     }
 
+    /// Rendered once per change of the text, the steps or the streaming state. While the reply streams, each render
+    /// builds on the last (`ReplyRenderCache`); once it ends, the cache goes and the reply is rendered in full.
     var replyLayout: RenderedReply {
         if let renderedReply { return renderedReply }
-        let reply = RenderedReply(self)
+        if !isStreaming { renderCache = nil }
+        else if renderCache == nil { renderCache = ReplyRenderCache() }
+        let reply = RenderedReply(content: content, activity: activity, streaming: renderCache)
         renderedReply = reply
         return reply
     }
@@ -48,7 +64,7 @@ struct OrderedReply: View {
             let indexes = layout.indexes
             ForEach(Array(segments.enumerated()), id: \.offset) { position, segment in
                 switch segment {
-                case .text(let text): MarkdownContent(message: message, actionTarget: actionTarget, text: text, indexes: indexes[position], renderedBlocks: projection.parts[position])
+                case .text(let text): MarkdownContent(message: message, actionTarget: actionTarget, text: text, indexes: indexes[position], renderedBlocks: projection.parts[position], summaryLines: layout.summaries[position])
                 case .steps(let range): ActivityRow(message: message, expanded: stepsExpanded, range: range, live: position == segments.count - 1)
                 }
             }
@@ -56,7 +72,7 @@ struct OrderedReply: View {
             // Text arrived after the last steps: the live line moves below it.
             if case .text? = segments.last, message.isStreaming { ActivityRow(message: message, headerOnly: true) }
         } else {
-            MarkdownContent(message: message, actionTarget: actionTarget, renderedBlocks: projection.parts[0])
+            MarkdownContent(message: message, actionTarget: actionTarget, renderedBlocks: projection.parts[0], summaryLines: layout.summaries[0])
             if let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer, sampleAssessment: true) }
             // P29: one row while streaming and after, so an open row stays open when the turn ends.
             ActivityRow(message: message, expanded: stepsExpanded)
