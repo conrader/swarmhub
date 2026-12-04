@@ -109,6 +109,9 @@ pub(crate) enum Action {
         /// a private file, so an agent that may only write in its own folder can ask for a review too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
+        /// With `review`: the author's checkout as the agent saw it when it asked (`cli::fingerprint`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
     },
     After { name: String, step: String },
     List,
@@ -142,6 +145,10 @@ pub(crate) struct Reply {
     stderr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit: Option<i32>,
+    /// For a review helper that has answered: the fingerprint of the author's checkout when it started. The
+    /// command recomputes it where the author works and refuses the verdict if the checkout changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -424,11 +431,12 @@ async fn perform(
             cwd,
             review,
             diff,
+            fingerprint,
         } => {
-            let diff = match (review, diff) {
-                (true, Some(diff)) => Some(diff),
-                (true, None) => return Err(NO_DIFF.into()),
-                (false, _) => None,
+            let diff = match (review, diff, fingerprint) {
+                (true, Some(diff), Some(fingerprint)) if valid_fingerprint(&fingerprint) => Some((diff, fingerprint)),
+                (true, ..) => return Err(NO_DIFF.into()),
+                (false, ..) => None,
             };
             let wanted = (difficulty.as_str(), name, task, cwd);
             return start(w, request.launch, wanted, diff, defer).await;
@@ -543,6 +551,7 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
                     Policy::delays(w.history.file()).1,
                 ),
                 working: helper.working(),
+                check: stored(w.history.db()).ok().and_then(|db| saved_check(&db, &helper.launch_key)),
                 ..Reply::default()
             })
         }
@@ -706,39 +715,66 @@ fn on_demand_candidates(
     candidates
 }
 
-const NO_REVIEWER: &str = "No other AI provider is installed, within quota and known to differ from yours, so no review helper was started. Say so in your report; whether to merge before merging unreviewed is the person's decision, whatever your autonomy rules say.";
-const NO_DIFF: &str = "A review needs the diff: update swarmhub-herdr; this client sent no diff.";
+/// Why no review helper was started. The bot reports it: merging unreviewed is the person's decision.
+fn no_reviewer(author: Option<&str>, tool_review: bool) -> String {
+    let cause = if author.is_none() {
+        "SwarmHub could not tell which AI provider you run on, so it cannot pick a different one".to_owned()
+    } else if tool_review {
+        format!("every tool call of yours must be reviewed, which only a Claude helper supports, and no helper the person allowed is a Claude one on another provider than your {}", author.unwrap_or_default())
+    } else {
+        "no helper tier the person allowed for helpers is on another AI provider than yours with quota left".to_owned()
+    };
+    format!("No review helper was started: {cause}. Say so in your report; whether to merge unreviewed is the person's decision, whatever your autonomy rules say.")
+}
+const NO_DIFF: &str = "A review needs the diff and a checkout fingerprint: update swarmhub-herdr; this client sent no diff or fingerprint.";
 
-/// The tier for a review helper: the policy's easy tier, then each installed template's default model, the
-/// first on another provider than the author's (`author`, when known) that has quota and that Herdr can start.
+/// The tier for a review helper: the first of `allowed` (the policy's tiers, easy first, then the fleet's
+/// fallback models: what the person let helpers use) on another provider than the author's (`author`, when
+/// known) that has quota and that Herdr can start. A provider that is only installed is never used: the code
+/// would go to a vendor nobody chose.
 fn review_tier(
     author: Option<&str>,
-    easy: Option<&Tier>,
+    allowed: &[Tier],
     templates: &[core::Template],
     catalog: &crate::runtimes::Catalog,
-    defaults: &std::collections::BTreeMap<String, String>,
     out: &[(String, i64)],
+    tool_review: bool,
 ) -> Option<Tier> {
-    let other = |template: &str| {
-        let provider = crate::bots::quota_fallback::provider(template);
-        provider.is_some() && (author.is_some() && provider != author) && !crate::bots::quota_fallback::is_out(out, template)
-    };
-    let own_default = templates.iter().filter(|template| other(&template.name)).filter_map(|template| {
-        let model = crate::bots::desk::fleet_default(template, catalog, defaults)
-            .or_else(|| catalog.models(template).and_then(|(_, models)| models.first().map(|m| m.id.clone())))?;
-        Some(Tier { template: template.name.clone(), model })
-    });
-    easy.cloned()
-        .into_iter()
-        .chain(own_default)
-        .find(|tier| other(&tier.template) && fit(templates, catalog, tier).is_ok())
+    allowed.iter().find(|tier| {
+        let provider = crate::bots::quota_fallback::provider(&tier.template);
+        provider.is_some()
+            && author.is_some()
+            && provider != author
+            && !crate::bots::quota_fallback::is_out(out, &tier.template)
+            && fit(templates, catalog, tier).is_ok()
+            // A bot that reviews every tool call can only have a helper whose runtime supports that.
+            && (!tool_review
+                || templates.iter().any(|t| t.name == tier.template && crate::runtimes::supports_tool_review(&t.command)))
+    }).cloned()
+}
+
+fn check_key(helper_key: &str) -> String {
+    format!("review_check:{helper_key}")
+}
+
+fn valid_fingerprint(text: &str) -> bool {
+    (1..=300).contains(&text.len()) && text.chars().all(|c| !c.is_control())
+}
+
+fn save_check(db: &rusqlite::Connection, helper_key: &str, fingerprint: &str) -> rusqlite::Result<()> {
+    db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![check_key(helper_key), fingerprint])?;
+    Ok(())
+}
+
+fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<String> {
+    db.query_row("SELECT value FROM bot_state WHERE key=?1", [check_key(helper_key)], |row| row.get(0)).optional().ok().flatten()
 }
 
 async fn start(
     w: &Workspace,
     key: String,
     (difficulty, name, task, cwd): (&str, Option<String>, String, Option<String>),
-    review: Option<String>,
+    review: Option<(String, String)>,
     defer: bool,
 ) -> Result<(Reply, Option<Deferred>), String> {
     let core_id = registered(w, &key).await?;
@@ -791,7 +827,7 @@ async fn start(
     let tier = if review.is_some() {
         let db = stored(w.history.db())?;
         let out = crate::bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
-        let defaults = crate::bots::Settings::load(&db).unwrap_or_default().default_models;
+        let settings = crate::bots::Settings::load(&db).unwrap_or_default();
         let saved: Option<String> = db
             .query_row("SELECT launch_template FROM journal WHERE launch_key=?1", [&key], |row| row.get(0))
             .optional()
@@ -803,22 +839,25 @@ async fn start(
             _ => None,
         });
         let author = template.as_deref().and_then(crate::bots::quota_fallback::provider);
-        reviewer = review_tier(author, policy.tier(Difficulty::Easy).ok(), &templates, &catalog, &defaults, &out)
-            .ok_or(NO_REVIEWER)?;
+        let mut allowed: Vec<Tier> = policy.tier(Difficulty::Easy).ok().cloned().into_iter().collect();
+        allowed.extend(policy.tiers().map(|(_, tier)| tier.clone()));
+        allowed.extend(settings.fallback_models.iter().map(|m| Tier { template: m.template.clone(), model: m.model.clone() }));
+        reviewer = review_tier(author, &allowed, &templates, &catalog, &out, review_every_tool)
+            .ok_or_else(|| no_reviewer(author, review_every_tool))?;
         &reviewer
     } else {
         tier.as_ref()
     };
     // The brief names a private file the workspace writes once the helper is admitted.
-    let (task, review_file) = match review {
-        Some(diff) => {
+    let (task, review_file, review_check) = match review {
+        Some((diff, check)) => {
             if cwd.is_none() {
                 return Err("A review helper starts in the branch's folder: run `helper start --review` there.".into());
             }
             let (brief, file) = cli::ReviewFile::reserve(&cli::reviews_dir(w.history.file()), &task, &diff)?;
-            (brief, Some(file))
+            (brief, Some(file), Some(check))
         }
-        None => (task, None),
+        None => (task, None, None),
     };
     let task = task.trim().to_owned();
     if task.len() > TASK_LIMIT || core::validate_task(&task).is_err() {
@@ -927,6 +966,11 @@ async fn start(
         {
             let _ = w.history.finish(record, DeliveryState::NotSent, Some(&reason), None);
             return Err(reason);
+        }
+        if let Some(check) = &review_check
+            && let Ok(db) = w.history.db()
+        {
+            let _ = save_check(&db, &helper_key, check);
         }
         let journal = w
             .history
@@ -1201,28 +1245,52 @@ mod tests {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
         let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
         let templates = [codex];
-        let defaults = std::collections::BTreeMap::new();
-        let pick = |parent: Option<&str>, out: &[(String, i64)]| review_tier(parent, None, &templates, &catalog, &defaults, out);
-        // A Claude author gets Codex, on the catalogue's first model.
-        assert_eq!(pick(Some("Claude"), &[]), Some(Tier { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() }));
+        let codex_tier = Tier { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() };
+        let allowed = [codex_tier.clone()];
+        let pick = |parent: Option<&str>, allowed: &[Tier], out: &[(String, i64)]| review_tier(parent, allowed, &templates, &catalog, out, false);
+        assert_eq!(pick(Some("Claude"), &allowed, &[]), Some(codex_tier.clone()));
         // An author whose provider is unknown gets no review helper: it could be the same provider.
-        assert_eq!(pick(None, &[]), None);
+        assert_eq!(pick(None, &allowed, &[]), None);
         // The same provider as the author is never chosen, nor one out of quota.
-        assert_eq!(pick(Some("Codex"), &[]), None);
-        assert_eq!(pick(Some("Claude"), &[("Codex".into(), 1)]), None);
-        // The fleet's default model for the program wins over the first one.
-        let mut defaults = std::collections::BTreeMap::new();
-        defaults.insert("codex".to_owned(), "gpt-6.2-sol".to_owned());
-        let tier = review_tier(Some("Claude"), None, &templates, &catalog, &defaults, &[]).unwrap();
-        assert_eq!(tier.model, "gpt-6.2-sol");
-        // The policy's easy tier comes first when it is on another provider.
-        let easy = Tier { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() };
-        assert!(NO_REVIEWER.contains("before merging") && !NO_REVIEWER.contains("without"));
+        assert_eq!(pick(Some("Codex"), &allowed, &[]), None);
+        assert_eq!(pick(Some("Claude"), &allowed, &[("Codex".into(), 1)]), None);
+        // An installed provider the person did not allow for helpers is never picked.
+        assert_eq!(pick(Some("Claude"), &[], &[]), None);
+        let claude_only = [Tier { template: "swarmhub-claude".into(), model: "sonnet".into() }];
+        assert_eq!(pick(Some("Claude"), &claude_only, &[]), None);
+        // The first allowed tier on another provider wins, whatever else is installed.
+        let both = [claude_only[0].clone(), codex_tier.clone()];
+        assert_eq!(pick(Some("Claude"), &both, &[]), Some(codex_tier));
+        // A bot that must review every tool call can only have a Claude helper: a Codex tier is skipped.
+        assert_eq!(review_tier(Some("Claude"), &allowed, &templates, &catalog, &[], true), None);
+    }
+
+    #[test]
+    fn a_refused_review_names_its_real_cause() {
+        let unknown = no_reviewer(None, false);
+        assert!(unknown.contains("could not tell which AI provider you run on"), "{unknown}");
+        let tools = no_reviewer(Some("Claude"), true);
+        assert!(tools.contains("every tool call") && tools.contains("Claude"), "{tools}");
+        let none = no_reviewer(Some("Claude"), false);
+        assert!(none.contains("allowed for helpers") && none.contains("another AI provider"), "{none}");
+        for text in [&unknown, &tools, &none] {
+            assert!(text.contains("No review helper was started") && text.contains("person's decision"), "{text}");
+            assert!(!text.contains("whether to merge before merging") && !text.contains("without"), "{text}");
+        }
         assert!(NO_DIFF.contains("update swarmhub-herdr") && NO_DIFF.contains("sent no diff"));
-        let tier = review_tier(Some("Claude"), Some(&easy), &templates, &catalog, &defaults, &[]).unwrap();
-        assert_eq!(tier, easy);
-        let on_codex = review_tier(Some("Codex"), Some(&easy), &templates, &catalog, &defaults, &[]);
-        assert_eq!(on_codex, None);
+    }
+
+    #[test]
+    fn a_reviews_checkout_fingerprint_is_kept_with_the_helper_and_handed_back_on_read() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        assert_eq!(saved_check(&db, "helper-key"), None);
+        save_check(&db, "helper-key", "head=abc tree=def").unwrap();
+        assert_eq!(saved_check(&db, "helper-key").as_deref(), Some("head=abc tree=def"));
+        assert_eq!(saved_check(&db, "other-key"), None);
+        // Only a plain, short fingerprint is taken.
+        assert!(valid_fingerprint("head=abc ref=refs/heads/main tree=0f"));
+        assert!(!valid_fingerprint("") && !valid_fingerprint("a\nb") && !valid_fingerprint(&"x".repeat(400)));
     }
 
     #[test]

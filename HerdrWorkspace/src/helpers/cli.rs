@@ -155,6 +155,7 @@ fn parse(
                 cwd,
                 review: false,
                 diff: None,
+                fingerprint: None,
             })
         }
         "list" => {
@@ -339,6 +340,48 @@ fn git_diff(base: &str) -> Result<String, String> {
     Ok(diff)
 }
 
+fn git_output(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|_| "git is not available here")?;
+    if !out.status.success() {
+        return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(out.stdout)
+}
+
+/// What the author's checkout looks like: HEAD, the branch ref, and a hash of what is changed and untracked and
+/// of the diff against HEAD. The agent computes it, never the workspace, and again when it reads the verdict.
+fn fingerprint(dir: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let head = String::from_utf8_lossy(&git_output(dir, &["rev-parse", "HEAD"])?).trim().to_owned();
+    // A detached HEAD has no branch ref.
+    let branch = git_output(dir, &["symbolic-ref", "-q", "HEAD"]).map(|out| String::from_utf8_lossy(&out).trim().to_owned()).unwrap_or_default();
+    let mut hash = Sha256::new();
+    hash.update(git_output(dir, &["status", "--porcelain=v1", "-uall"])?);
+    hash.update(b"\0");
+    hash.update(git_output(dir, &["diff", "HEAD"])?);
+    let tree: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("head={head} ref={branch} tree={tree}"))
+}
+
+/// A helper's answer as the author may trust it: a review's verdict is refused if the author's checkout is no
+/// longer as it was when the review started.
+fn verified(reply: Reply, dir: &Path) -> String {
+    let Some(before) = reply.check.as_deref() else { return reply.text };
+    match fingerprint(dir) {
+        Ok(now) if now == before => reply.text,
+        Ok(_) => "FAIL: the reviewer changed your checkout; inspect before merging".to_owned(),
+        Err(reason) => format!(
+            "{}\n(SwarmHub could not check your checkout here: {reason}. Inspect it before trusting this verdict.)",
+            reply.text
+        ),
+    }
+}
+
 fn check_diff_size(diff: &str, base: &str) -> Result<(), String> {
     if diff.len() > DIFF_LIMIT {
         return Err(format!(
@@ -352,10 +395,10 @@ fn check_diff_size(diff: &str, base: &str) -> Result<(), String> {
 
 /// The request for a review: the base in `task`, the diff in the body and the folder the agent works in, where
 /// the reviewer starts to read the branch's checkout. It touches no file.
-fn review_action(base: &str, diff: String, folder: Option<String>) -> Result<Action, String> {
+fn review_action(base: &str, diff: String, folder: Option<String>, fingerprint: String) -> Result<Action, String> {
     check_diff_size(&diff, base)?;
     let folder = folder.ok_or("This folder cannot be used: run `helper start --review` in the branch's folder.")?;
-    let action = Action::Start { difficulty: "easy".into(), name: None, task: base.to_owned(), cwd: Some(folder), review: true, diff: Some(diff) };
+    let action = Action::Start { difficulty: "easy".into(), name: None, task: base.to_owned(), cwd: Some(folder), review: true, diff: Some(diff), fingerprint: Some(fingerprint) };
     // JSON escaping can make the request bigger than the diff.
     if serde_json::to_vec(&action).map_or(true, |line| line.len() > REQUEST_LIMIT - 16 * 1024) {
         return Err(format!("The diff against {base} is too big for one request once it is encoded. Review it in parts: a narrower base."));
@@ -456,10 +499,16 @@ fn perform() -> Result<String, String> {
     let (journal, launch) = crate::agent::session().map_err(|_| super::UNREGISTERED)?;
     match command {
         Command::Help => Ok(USAGE.into()),
-        Command::Call(action) => Ok(call(&journal, &launch, action)?.text),
+        Command::Call(action) => {
+            let reply = call(&journal, &launch, action)?;
+            let here = std::env::current_dir().unwrap_or_default();
+            Ok(if reply.working { reply.text } else { verified(reply, &here) })
+        }
         Command::Review { base } => {
             let folder = std::env::current_dir().ok().and_then(|path| path.into_os_string().into_string().ok());
-            Ok(call(&journal, &launch, review_action(&base, git_diff(&base)?, folder)?)?.text)
+            let here = std::env::current_dir().map_err(|_| "This folder cannot be used.")?;
+            let fingerprint = fingerprint(&here)?;
+            Ok(call(&journal, &launch, review_action(&base, git_diff(&base)?, folder, fingerprint)?)?.text)
         }
         Command::Wait { name, seconds } => {
             let until = Instant::now() + Duration::from_secs(seconds);
@@ -473,7 +522,7 @@ fn perform() -> Result<String, String> {
                     },
                 )?;
                 if !reply.working {
-                    return Ok(reply.text);
+                    return Ok(verified(reply, &std::env::current_dir().unwrap_or_default()));
                 }
                 if Instant::now() + POLL > until {
                     return Ok(format!(
@@ -517,6 +566,7 @@ mod tests {
             cwd: None,
             review: false,
             diff: None,
+            fingerprint: None,
         }))
     }
 
@@ -553,6 +603,7 @@ mod tests {
                 cwd: Some("/work".into()),
                 review: false,
                 diff: None,
+                fingerprint: None,
             }))
         );
         let args = ["start", "--difficulty", "easy", "--here", "x"].map(str::to_owned);
@@ -614,13 +665,14 @@ mod tests {
     #[test]
     fn a_review_request_carries_the_diff_and_the_authors_folder_and_needs_no_write_access() {
         // The agent's side touches no file: the diff, the base and the folder travel in the request.
-        let action = review_action("main", "diff --git a/x b/x\n+1\n".into(), Some("/work/repo".into())).unwrap();
-        let Action::Start { difficulty, task, cwd, review, diff, .. } = &action else { panic!("{action:?}") };
+        let action = review_action("main", "diff --git a/x b/x\n+1\n".into(), Some("/work/repo".into()), "head=1".into()).unwrap();
+        let Action::Start { difficulty, task, cwd, review, diff, fingerprint, .. } = &action else { panic!("{action:?}") };
+        assert_eq!(fingerprint.as_deref(), Some("head=1"));
         assert_eq!((difficulty.as_str(), task.as_str(), cwd.as_deref(), *review), ("easy", "main", Some("/work/repo"), true));
         assert_eq!(diff.as_deref(), Some("diff --git a/x b/x\n+1\n"));
         assert!(serde_json::to_string(&action).unwrap().len() < REQUEST_LIMIT);
         // Without a usable folder the reviewer cannot read the branch's checkout.
-        assert!(review_action("main", "+a".into(), None).unwrap_err().contains("folder"));
+        assert!(review_action("main", "+a".into(), None, "h".into()).unwrap_err().contains("folder"));
     }
 
     #[test]
@@ -648,18 +700,80 @@ mod tests {
     #[test]
     fn a_diff_over_the_cap_is_refused_with_a_clear_message() {
         let big = "x".repeat(DIFF_LIMIT + 1);
-        let refused = review_action("main", big.clone(), Some("/w".into())).unwrap_err();
+        let refused = review_action("main", big.clone(), Some("/w".into()), "h".into()).unwrap_err();
         assert!(refused.contains("over the 2048 KB") && refused.contains("main"), "{refused}");
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().join("reviews");
         assert!(ReviewFile::reserve(&dir, "main", &big).err().unwrap().contains("Review it in parts"));
         assert!(!dir.exists(), "nothing is written for a refused diff");
         // Exactly the cap still goes, and fits in a request.
-        let action = review_action("main", "x".repeat(DIFF_LIMIT), Some("/w".into())).unwrap();
+        let action = review_action("main", "x".repeat(DIFF_LIMIT), Some("/w".into()), "h".into()).unwrap();
         assert!(serde_json::to_vec(&action).unwrap().len() < REQUEST_LIMIT);
         // JSON escaping can grow a small diff past the request: that is refused up front, in the same words.
-        let escaped = review_action("main", "\u{1}".repeat(DIFF_LIMIT), Some("/w".into())).unwrap_err();
+        let escaped = review_action("main", "\u{1}".repeat(DIFF_LIMIT), Some("/w".into()), "h".into()).unwrap_err();
         assert!(escaped.contains("Review it in parts"), "{escaped}");
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(dir.path()).args(args).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        dir
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn an_unchanged_checkout_keeps_its_fingerprint_and_the_verdict_stands() {
+        let dir = repo();
+        let before = fingerprint(dir.path()).unwrap();
+        assert_eq!(fingerprint(dir.path()).unwrap(), before);
+        let reply = Reply { text: "PASS".into(), check: Some(before), ..Reply::default() };
+        assert_eq!(verified(reply, dir.path()), "PASS");
+        // A reply with no fingerprint (not a review) is passed on untouched.
+        assert_eq!(verified(Reply { text: "x".into(), ..Reply::default() }, dir.path()), "x");
+    }
+
+    #[test]
+    fn a_changed_file_a_new_commit_or_a_moved_branch_fails_the_verdict() {
+        let tampered = "FAIL: the reviewer changed your checkout; inspect before merging";
+        let check = |change: &dyn Fn(&Path)| {
+            let dir = repo();
+            let before = fingerprint(dir.path()).unwrap();
+            change(dir.path());
+            let reply = Reply { text: "PASS".into(), check: Some(before), ..Reply::default() };
+            verified(reply, dir.path())
+        };
+        assert_eq!(check(&|d| std::fs::write(d.join("a.txt"), "two\n").unwrap()), tampered, "a changed file");
+        assert_eq!(check(&|d| std::fs::write(d.join("new.txt"), "x").unwrap()), tampered, "a new file");
+        assert_eq!(
+            check(&|d| {
+                std::fs::write(d.join("a.txt"), "two\n").unwrap();
+                git_in(d, &["commit", "-q", "-am", "second"]);
+            }),
+            tampered,
+            "a new commit"
+        );
+        assert_eq!(check(&|d| git_in(d, &["checkout", "-q", "-b", "other"])), tampered, "a moved branch");
+    }
+
+    #[test]
+    fn a_checkout_that_cannot_be_read_is_said_and_the_verdict_is_not_trusted() {
+        let none = tempfile::tempdir().unwrap();
+        assert!(fingerprint(none.path()).is_err());
+        let reply = Reply { text: "PASS".into(), check: Some("x".into()), ..Reply::default() };
+        let said = verified(reply, none.path());
+        assert!(said.contains("PASS") && said.contains("could not check your checkout") && said.contains("Inspect"), "{said}");
     }
 
     #[test]

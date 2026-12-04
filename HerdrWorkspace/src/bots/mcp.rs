@@ -261,6 +261,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 cwd,
                 review: false,
                 diff: None,
+                fingerprint: None,
             });
         }
         "helper_list" => return Ok(Action::List),
@@ -1419,6 +1420,7 @@ mod tests {
                 cwd: None,
                 review: false,
                 diff: None,
+                fingerprint: None,
             }
         );
         assert_eq!(
