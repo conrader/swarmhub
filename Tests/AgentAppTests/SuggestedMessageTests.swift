@@ -175,3 +175,14 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(300)) }
     #expect(ComposerSuggestion.ghost(text: "a", suggestion: line, streaming: false) == nil)
     #expect(ComposerSuggestion.ghost(text: "", suggestion: line, streaming: true) == nil)
 }
+
+@Test @MainActor func anArrivingSuggestionTellsTheStoreToRedraw() async throws {
+    let bridge = HandoffBridge()
+    let (store, bot) = try suggestStore(bridge)
+    var fired = 0
+    let watch = store.objectWillChange.sink { fired += 1 }
+    store.refreshSuggestion(for: bot)
+    try await waitUntil { store.suggestion(for: bot) == line }
+    #expect(fired > 0)
+    watch.cancel()
+}

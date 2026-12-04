@@ -7,6 +7,8 @@ import Foundation
     private let timer: Task<Void, Never>
     /// The request behind the wait; it ends with it when the bot goes away.
     var request: Task<String?, Never>?
+    /// The held lines the wait is for.
+    var rows: [ChatMessage] = []
     init(wait: Duration, finish: @escaping (String?) -> Void) {
         self.finish = finish
         var expire: (() -> Void)?
@@ -55,6 +57,22 @@ extension AppStore {
                     metadata: rows[0].metadata, replyToID: rows[0].replyToID, attachments: rows.flatMap(\.attachments))
     }
 
+    /// Whether the merged lines still pass the size checks with `sentence` added to what is sent.
+    func sentenceFits(_ sentence: String, rows: [ChatMessage], bot: Bot) -> Bool {
+        let preview = mergedPreview(of: rows)
+        preview.metadata[QuickAckKey.sentence] = sentence; preview.metadata[QuickAckKey.forwarded] = "1"
+        return (try? checkHerdrDraft(preview.modelText, attachments: preview.attachments, bot: bot)) != nil
+    }
+
+    /// Stop: a burst held or waiting for its sentence is not sent. Its lines stay in the chat as one unsent message
+    /// each burst, with Retry.
+    func cancelHeldLines(for bot: Bot) {
+        var groups: [[ChatMessage]] = []
+        if let pending = turns.pendingFlushes.removeValue(forKey: bot.id) { groups.append(pending.rows); pending.cancel() }
+        if let burst = turns.bursts.removeValue(forKey: bot.id) { burst.timer?.cancel(); groups.append(burst.rows) }
+        for rows in groups where !rows.isEmpty { keepUnsent(rows, bot: bot) }
+    }
+
     /// Ends a pending wait now, so a later send goes out after the burst it follows.
     func finishPendingFlush(for bot: Bot) { turns.pendingFlushes[bot.id]?.complete(nil) }
 
@@ -80,14 +98,21 @@ extension AppStore {
             guard self.bots.contains(where: { $0 === bot }), rows.allSatisfy({ row in bot.messages.contains { $0 === row } }) else { return }
             let elapsed = ContinuousClock.now - asked
             let ms = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
-            let ack: AckNote = sentence != nil ? .forwarded : failedEarly.value ? .failed : .none
-            let first = self.sendHeldRows(rows, bot: bot, sentence: sentence, ack: ack, ackMs: ms)
-            if sentence == nil {
-                Task { [weak self] in if let late = await ask.value { self?.showAcknowledgement(late, on: first, bot: bot) } }
+            // The sentence adds to what is sent: when the message no longer fits with it, it goes without.
+            let fitting = sentence.flatMap { self.sentenceFits($0, rows: rows, bot: bot) ? $0 : nil }
+            let ack: AckNote = fitting != nil ? .forwarded : failedEarly.value ? .failed : .none
+            let first = self.sendHeldRows(rows, bot: bot, sentence: fitting, ack: ack, ackMs: ms)
+            if fitting == nil {
+                let known = sentence
+                Task { [weak self] in
+                    let late: String?
+                    if let known { late = known } else { late = await ask.value }
+                    if let late { self?.showAcknowledgement(late, on: first, bot: bot) }
+                }
             }
         }
         turns.pendingFlushes[id] = pending
-        pending.request = ask
+        pending.request = ask; pending.rows = rows
         // A failed or empty answer ends the wait too: the message goes at once, without a sentence.
         Task { let answer = await ask.value; failedEarly.value = answer == nil; pending.complete(answer) }
     }
@@ -100,7 +125,7 @@ extension AppStore {
         // What the bot was already sent stays as it was told.
         guard waiting || row.metadata[QuickAckKey.forwarded] != "1" else { return }
         row.metadata[QuickAckKey.sentence] = sentence
-        if waiting { row.metadata[QuickAckKey.forwarded] = "1" }
+        if waiting, sentenceFits(sentence, rows: [row], bot: bot) { row.metadata[QuickAckKey.forwarded] = "1" }
         objectWillChange.send(); save()
     }
 

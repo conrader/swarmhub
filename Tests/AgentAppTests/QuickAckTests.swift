@@ -279,3 +279,58 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(rendered.contains("Received"), "Rendered: \(rendered)")
     #expect(rendered.contains("Homebrew"), "Rendered: \(rendered)")
 }
+
+// MARK: - Wave: size, Stop, restore
+
+@Test @MainActor func aMessageThatOnlyFitsWithoutTheSentenceIsCheckedWithIt() throws {
+    let bridge = HandoffBridge()
+    let (store, bot) = try ackStore(bridge)
+    #expect(store.sentenceFits(ackLine, rows: [ChatMessage(role: .user, content: "short")], bot: bot))
+    let edge = ChatMessage(role: .user, content: String(repeating: "y", count: HerdrClient.messageBytes - 50))
+    #expect((try? store.checkHerdrDraft(edge.modelText, attachments: [], bot: bot)) != nil)
+    #expect(!store.sentenceFits(ackLine, rows: [edge], bot: bot))
+}
+
+@Test @MainActor func stopWhileTheSentenceIsAwaitedKeepsTheLinesUnsent() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    bridge.ackDelay = .seconds(2)
+    let (store, bot) = try ackStore(bridge)
+    store.forwardWait = .seconds(5)
+    #expect(store.send(text: "add the homebrew step"))
+    try await waitUntil { store.turns.pendingFlushes[bot.id] != nil }
+    store.stop(bot)
+    #expect(store.turns.pendingFlushes[bot.id] == nil)
+    let row = try #require(bot.messages.first { $0.role == .user })
+    #expect(row.metadata[SteerKey.steer] == "failed" && row.metadata[QuickAckKey.held] == nil)
+    #expect(bot.messages.contains { $0.role == .system && $0.content == TurnWaitCopy.notSent })
+    try await Task.sleep(for: .milliseconds(300))
+    #expect(ackPosts(bridge).isEmpty)
+}
+
+@Test @MainActor func stopWhileLinesAreHeldKeepsThemUnsent() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try ackStore(bridge)
+    store.burstQuiet = .seconds(60)
+    #expect(store.send(text: "one") && store.send(text: "two"))
+    store.stop(bot)
+    #expect(store.turns.bursts[bot.id] == nil)
+    let row = try #require(bot.messages.first { $0.role == .user })
+    #expect(row.content == "one\ntwo" && row.metadata[SteerKey.steer] == "failed")
+    #expect(ackPosts(bridge).isEmpty)
+}
+
+@Test @MainActor func restoredHeldLinesAreUnsentNotResent() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try ackStore(bridge)
+    store.burstQuiet = .seconds(60)
+    #expect(store.send(text: "one") && store.send(text: "two"))
+    store.turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
+    store.keepHeldRowsUnsentAfterRestore()
+    let row = try #require(bot.messages.first { $0.role == .user })
+    #expect(row.metadata[QuickAckKey.held] == nil && row.metadata[SteerKey.steer] == "failed" && row.content == "one\ntwo")
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(ackPosts(bridge).isEmpty)
+}

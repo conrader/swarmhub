@@ -135,6 +135,30 @@ extension AppStore {
         }
     }
 
+    /// Held lines that are not to be sent: they become one ordinary message marked unsent, with the Retry warning.
+    func keepUnsent(_ rows: [ChatMessage], bot: Bot) {
+        let first = rows[0]
+        let held = Set(rows.map(\.id))
+        let index = bot.messages.firstIndex { $0 === first } ?? bot.messages.endIndex
+        bot.messages.removeAll { held.contains($0.id) }
+        first.content = rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
+        first.attachments = rows.flatMap(\.attachments)
+        first.metadata[QuickAckKey.held] = nil
+        if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
+        first.metadata[SteerKey.steer] = "failed"
+        bot.messages.insert(first, at: min(index, bot.messages.endIndex))
+        addWarning(TurnWaitCopy.notSent, in: bot, after: first)
+        objectWillChange.send(); save()
+    }
+
+    /// Held lines in a restored backup were not sent by this run: they come back as unsent messages, never re-sent.
+    func keepHeldRowsUnsentAfterRestore() {
+        for bot in bots {
+            let rows = bot.messages.filter(\.isHeldForBurst)
+            if !rows.isEmpty { keepUnsent(rows, bot: bot) }
+        }
+    }
+
     @discardableResult func sendHeldRows(_ rows: [ChatMessage], bot: Bot, sentence: String? = nil, ack: AckNote = .skipped, ackMs: Int = 0) -> ChatMessage {
         let first = rows[0]
         let held = Set(rows.map(\.id))

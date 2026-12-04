@@ -59,6 +59,8 @@ extension AppStore {
             // Only the message that was asked about may be shown, and only if the chat still ends with it.
             guard self.suggestionLast(bot)?.id == lastID else { return }
             self.suggestions.entries[botID] = SuggestionCache.Entry(lastID: lastID, text: usable)
+            // The composer reads the cache through the store, which nothing else observes: tell the views.
+            self.objectWillChange.send()
         }
     }
 
@@ -68,7 +70,7 @@ extension AppStore {
     }
 
     /// Forgets what was cached for a bot that is gone.
-    func forgetSuggestion(for bot: Bot) { suggestions.entries[bot.id] = nil; suggestions.asked[bot.id] = nil; suggestions.missionTried.remove(bot.id) }
+    func forgetSuggestion(for bot: Bot) { objectWillChange.send(); suggestions.entries[bot.id] = nil; suggestions.asked[bot.id] = nil; suggestions.missionTried.remove(bot.id) }
 
     private func suggestionKept(_ row: ChatMessage) -> Bool {
         (row.role == .user || row.role == .assistant) && !row.isSteer && row.metadata[TurnWaitCopy.key] != "line" && !row.content.isEmpty
