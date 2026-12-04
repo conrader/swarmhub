@@ -121,9 +121,9 @@ struct BotRow: View {
                                 .offset(x: 2, y: 2).accessibilityHidden(true)
                         }
                     }
-                // Re-read the phase during a pause in text, even when no stream event arrives.
+                // Re-read the phase during a pause in text, even when no stream event arrives (`SidebarClock`, every 5 s).
                 if answering {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in RowText(name: bot.name, fragment: fragment(fixedNow ?? context.date), unread: bot.isUnread, program: store.sidebarProgram(for: bot), mainBotLabel: main, headerInset: headerInset) }
+                    SidebarTicking { date in RowText(name: bot.name, fragment: fragment(fixedNow ?? date), unread: bot.isUnread, program: store.sidebarProgram(for: bot), mainBotLabel: main, headerInset: headerInset) }
                 } else {
                     RowText(name: bot.name, fragment: fragment(fixedNow ?? .now), unread: bot.isUnread, program: store.sidebarProgram(for: bot), mainBotLabel: main, headerInset: headerInset)
                 }
@@ -159,7 +159,7 @@ struct GroupRow: View {
                 GroupAvatarStack(group: group, members: store.members(of: group), size: SidebarMetrics.mark, isHovered: hovering,
                                  halo: selected ? AppColor.selection : AppColor.sidebar, probe: "group:\(group.id)")
                 if working {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in RowText(name: group.name, fragment: fragment(fixedNow ?? context.date), unread: group.isUnread) }
+                    SidebarTicking { date in RowText(name: group.name, fragment: fragment(fixedNow ?? date), unread: group.isUnread) }
                 } else {
                     RowText(name: group.name, fragment: fragment(fixedNow ?? .now), unread: group.isUnread)
                 }
