@@ -89,6 +89,7 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(store.send(text: "Use the revised date"))
     try await waitUntil { bridge.sent.contains { $0.route == "steer" } }
     try await Task.sleep(for: .milliseconds(150))
+    #expect(turnPosts(bridge).count == 1)
     let steers = bridge.sent.filter { $0.route == "steer" }
     #expect(steers.count == 1)
     #expect(steers[0].text.contains("One more detail\nUse the revised date"))
@@ -119,7 +120,7 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(store2.turns.bursts[bot2.id]?.rows.map(\.content) == ["quoting line"])
     #expect(!bot2.messages.contains { $0.content == "plain line" && $0.metadata[QuickAckKey.held] != nil })
     store2.turns.bursts[bot2.id]?.timer?.cancel()
-    try await waitUntil { store.runningTurns.isEmpty }
+    try await waitUntil { store.runningTurns.isEmpty && store2.runningTurns.isEmpty }
 }
 
 @Test @MainActor func aRefusedBurstStaysVisibleAsFailed() async throws {
@@ -186,19 +187,72 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     let bridge = HandoffBridge()
     bridge.agentState = "idle"
     let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
-    #expect(store.burstEligible(bot, replyToID: nil))
-    // A mock-backend bot.
+    func nothingHeld() -> Bool { store.turns.bursts.isEmpty && store.bots.allSatisfy { $0.messages.allSatisfy { $0.metadata[QuickAckKey.held] == nil } } }
+
+    // A mock-backend bot: the message is in the chat, sent, not held.
     let mock = Bot(name: "Mock", backend: .mock)
-    store.bots.append(mock)
-    #expect(!store.burstEligible(mock, replyToID: nil))
-    // An active local goal.
+    store.bots.append(mock); store.selectedBot = mock
+    #expect(store.send(text: "hello mock"))
+    #expect(nothingHeld() && mock.messages.contains { $0.role == .user && $0.content == "hello mock" })
+
+    // A sample bot.
+    let sample = Bot(name: "Sample", backend: .mock); sample.isDemo = true
+    sample.sampleRole = .patch
+    store.bots.append(sample); store.selectedBot = sample
+    #expect(sample.sampleProfile != nil && !store.burstEligible(sample, replyToID: nil))
+    _ = store.send(text: "hello sample")
+    #expect(nothingHeld())
+
+    // A selected group chat: the composer's direct send does not apply, and nothing is held.
+    let group = GroupChat(name: "Group", memberIDs: [bot.id])
+    store.selectedBot = nil; store.selectedGroup = group
+    #expect(!store.send(text: "hello group"))
+    #expect(nothingHeld())
+    store.selectedGroup = nil
+
+    // A bot with an active local goal goes out at once.
+    store.selectedBot = bot
     bot.goal = ChatGoal(objective: "Ship it", destination: store.goalDestination(for: bot))
     #expect(bot.goal?.state.active == true && !store.burstEligible(bot, replyToID: nil))
-    bot.goal = nil
-    // Immediate sends: a draft approval and a relay row go through `send(text:…metadata:)`, not the composer path.
-    #expect(store.send(text: "go", bot: bot, conversation: bot, replyToID: nil, waitWhenFull: true,
-                       metadata: [ChoiceReply.cardKey: "draftSent.1"]))
-    #expect(bot.messages.allSatisfy { $0.metadata[QuickAckKey.held] == nil })
+    #expect(store.send(text: "a step note"))
+    #expect(nothingHeld())
     try await waitUntil { !turnPosts(bridge).isEmpty }
     try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func aDraftApprovalIsNotHeldAndDoesNotOvertakeAHeldLine() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
+    #expect(store.send(text: "first held line"))
+    #expect(store.send(text: "go", bot: bot, conversation: bot, replyToID: nil, waitWhenFull: true,
+                       metadata: [ChoiceReply.cardKey: "draftSent.1"]))
+    #expect(store.turns.bursts.isEmpty && bot.messages.allSatisfy { $0.metadata[QuickAckKey.held] == nil })
+    try await waitUntil { turnPosts(bridge).count >= 1 }
+    #expect(turnPosts(bridge)[0].text.contains("first held line"), "the held line went first")
+    try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func aGoalCommandSendsAHeldBurstFirst() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
+    #expect(store.send(text: "held before the goal"))
+    _ = store.handleGoalCommand(.start("Ship it"), in: bot)
+    #expect(store.turns.bursts.isEmpty)
+    try await waitUntil { !turnPosts(bridge).isEmpty }
+    #expect(turnPosts(bridge)[0].text.contains("held before the goal"))
+    #expect(bot.messages.first { $0.role == .user }?.content == "held before the goal")
+    store.stop()
+}
+
+@Test @MainActor func aTurnStartedDuringAHoldDoesNotCarryHeldLines() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
+    #expect(store.send(text: "held line"))
+    let reply = ChatMessage(role: .assistant, content: "")
+    let history = store.chatHistory(bot, excluding: reply)
+    #expect(!history.contains { $0.content.contains("held line") })
+    store.turns.bursts[bot.id]?.timer?.cancel()
 }

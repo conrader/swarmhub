@@ -408,6 +408,7 @@ import UserNotifications
     /// Removes the bot and its chat from this Mac, and ends its agent on its server (`AppStore+HerdrRemoval.swift`).
     func delete(_ bot: Bot) {
         guard storeRestoreOffer == nil else { return }
+        turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
         let oldBots = bots, oldMembers = groups.map(\.memberIDs), oldRemoved = removedBots
         let oldEndings = pendingHerdrEndings
         let endings = herdrEndingsForRemoval(of: bot)
@@ -486,6 +487,7 @@ import UserNotifications
         if burstEligible(bot, replyToID: replyTo?.id) {
             guard holdForBurst(text: text, attachments: attachments, bot: bot, replyToID: replyTo?.id) else { return false }
         } else {
+            flushBurst(for: bot)
             guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true) else { return false }
         }
         replyTo = nil
@@ -495,6 +497,8 @@ import UserNotifications
     @discardableResult func send(text: String, attachments: [ChatAttachment] = [], bot: Bot, conversation: any Conversation, replyToID: UUID?, waitWhenFull: Bool = false,
                                  metadata: [String: String] = [:]) -> Bool {
         guard storeRestoreOffer == nil, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
+        // Whatever else is sent to a chat must not overtake lines held from a burst.
+        if conversation === bot, turns.bursts[bot.id] != nil { flushBurst(for: bot) }
         let user = ChatMessage(role: .user, content: text, createdAt: now(), metadata: metadata, replyToID: replyToID, attachments: attachments)
         if bot.backend == .herdr, !validateHerdrDraft(user.modelText, attachments: attachments, bot: bot) { return false }
         return dispatch(user, bot: bot, conversation: conversation, waitWhenFull: waitWhenFull)

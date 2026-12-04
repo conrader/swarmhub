@@ -32,9 +32,14 @@ extension AppStore {
         guard storeRestoreOffer == nil, !bot.isReadOnlyArchive,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
         if let burst = turns.bursts[bot.id] {
-            let joined = (burst.rows.map(\.content) + [text]).filter { !$0.isEmpty }.joined(separator: "\n")
+            // What would be sent: the merged lines with the first row's quote, as `modelText` builds it.
+            let merged = ChatMessage(role: .user, content: (burst.rows.map(\.content) + [text]).filter { !$0.isEmpty }.joined(separator: "\n"),
+                                     metadata: burst.rows[0].metadata, replyToID: burst.rows[0].replyToID)
+            if merged.metadata[ChoiceReply.quoteKey] == nil, let id = merged.replyToID, let source = bot.messages.first(where: { $0.id == id }) {
+                merged.metadata[ChoiceReply.quoteKey] = String(SwarmhubBlock.visibleText(source.content).suffix(1200))
+            }
             let files = burst.rows.flatMap(\.attachments) + attachments
-            if burst.rows[0].replyToID != replyToID || (try? checkHerdrDraft(joined, attachments: files, bot: bot)) == nil {
+            if burst.rows[0].replyToID != replyToID || (try? checkHerdrDraft(merged.modelText, attachments: files, bot: bot)) == nil {
                 flushBurst(for: bot)
             }
         }
@@ -97,7 +102,6 @@ extension AppStore {
         if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
         bot.messages.insert(first, at: min(index, bot.messages.endIndex))
         objectWillChange.send(); save()
-        let hadTurn = turn(in: bot) != nil
         let accepted = dispatch(first, bot: bot, conversation: bot, waitWhenFull: true)
         let outcome: BurstOutcome
         if !accepted {
@@ -105,10 +109,12 @@ extension AppStore {
             if !bot.messages.contains(where: { $0 === first }) { bot.messages.insert(first, at: min(index, bot.messages.endIndex)) }
             addWarning(TurnWaitCopy.notSent, in: bot, after: first)
             outcome = .refused
-        } else if first.metadata[TurnWaitCopy.key] == "waiting" {
-            outcome = .queued
         } else {
-            outcome = hadTurn ? .steered : .started
+            switch first.metadata[SteerKey.steer] {
+            case "sent", "delivered": outcome = .steered
+            case "next", "queued": outcome = .queued
+            default: outcome = first.metadata[TurnWaitCopy.key] == "waiting" ? .queued : .started
+            }
         }
         objectWillChange.send(); save()
         didFlushBurst(first, rows: rows.count, bot: bot, outcome: outcome)
