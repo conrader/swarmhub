@@ -490,6 +490,13 @@ import UserNotifications
         guard storeRestoreOffer == nil, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
         let user = ChatMessage(role: .user, content: text, createdAt: now(), metadata: metadata, replyToID: replyToID, attachments: attachments)
         if bot.backend == .herdr, !validateHerdrDraft(user.modelText, attachments: attachments, bot: bot) { return false }
+        return dispatch(user, bot: bot, conversation: conversation, waitWhenFull: waitWhenFull)
+    }
+    /// Sends an already built user row: quote, goal handling, then steer, wait or start. `user` must not be in
+    /// `conversation.messages` (it is removed if it is). A refusal leaves the conversation as it was.
+    @discardableResult func dispatch(_ user: ChatMessage, bot: Bot, conversation: any Conversation, waitWhenFull: Bool) -> Bool {
+        conversation.messages.removeAll { $0 === user }
+        let attachments = user.attachments, replyToID = user.replyToID, metadata = user.metadata
         guard bots.contains(where: { $0 === bot }), conversation === bot else { return false }
         if !user.isDraftApproval, let id = replyToID, user.metadata[ChoiceReply.quoteKey] == nil,
            let source = conversation.messages.first(where: { $0.id == id }) {
