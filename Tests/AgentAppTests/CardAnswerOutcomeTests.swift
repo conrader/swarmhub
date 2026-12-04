@@ -44,8 +44,8 @@ import Testing
         let first = "Build is green.\n\n" + card
         let (store, bot, reply) = store(reply: first)
         let (index, block) = try cardIndex(first)
-        // The saved reply came in with more prose and a code block before the same card.
-        reply.content = "Build is green.\n\n```sh\nswift test\n```\n\nAll checks passed.\n\n" + card
+        // The saved reply came in with more prose and a code block before the same card and its lead-in.
+        reply.content = "Checked the logs.\n\n```sh\nswift test\n```\n\nBuild is green.\n\n" + card
         let (moved, _) = try cardIndex(reply.content)
         #expect(moved != index)
 
@@ -79,5 +79,51 @@ import Testing
         #expect(store.errorMessage == nil && store.modalErrorMessage == nil)
         #expect(bot.messages.filter { $0.role == .user && $0.replyToID == reply.id }.map(\.content) == ["Yes"])
         #expect(reply.metadata["picked.\(index)"] == "Yes", "the card keeps showing the first answer")
+    }
+
+    /// A card without its own question (a marker card) is only what the prose before it says. A Yes/No click on
+    /// "Delete the prod DB?" must never land on a new "Keep the prod DB?" Yes/No card.
+    @Test func aMarkerCardWhoseQuestionChangedIsNotAnsweredElsewhere() throws {
+        let marker = "```choices\n- Yes\n- No\n```"
+        let first = "Delete the prod DB?\n\n" + marker
+        let (store, bot, reply) = store(reply: first)
+        let (index, block) = try cardIndex(first)
+        reply.content = "Done with the checks.\n\n```sh\nls\n```\n\nKeep the prod DB?\n\n" + marker
+
+        #expect(!store.performCardAction(target: .bot(botID: bot.id), sourceID: reply.id, index: index, expected: block,
+                                         choice: .option("Yes"), shownContent: first))
+        #expect(!bot.messages.contains { $0.role == .user && $0.replyToID == reply.id }, "nothing is sent")
+        #expect(bot.messages.contains { $0.role == .system && $0.content == CardAnswerCopy.replaced })
+        #expect(store.errorMessage == nil && store.modalErrorMessage == nil)
+    }
+
+    /// The same card whose own question stayed but whose lead-in changed is not answered either.
+    @Test func aCardWhoseLeadInChangedIsNotAnsweredElsewhere() throws {
+        let first = "Build is green.\n\n" + card
+        let (store, bot, reply) = store(reply: first)
+        let (index, block) = try cardIndex(first)
+        reply.content = "Checked the logs.\n\n```sh\nswift test\n```\n\nBuild is red: two tests fail.\n\n" + card
+
+        #expect(!store.performCardAction(target: .bot(botID: bot.id), sourceID: reply.id, index: index, expected: block,
+                                         choice: .option("Yes"), shownContent: first))
+        #expect(!bot.messages.contains { $0.role == .user && $0.replyToID == reply.id })
+        #expect(bot.messages.contains { $0.role == .system && $0.content == CardAnswerCopy.replaced })
+    }
+
+    /// A draft approval ("Send it") at a terminal that waits is refused as before, never queued: delivered later it
+    /// could go against another draft.
+    @Test func aDraftApprovalAtAWaitingTerminalIsRefusedNotQueued() throws {
+        let text = "Here is the reply.\n\n```draft\nchannel: Email\nto: maya@example.com\nsubject: Launch\n\nHi Maya, we are ready.\n```"
+        let (store, bot, reply) = store(reply: text)
+        let blocks = ChatCardParser.parseVisibleReply(text)
+        let index = try #require(blocks.firstIndex { if case .draft = $0 { true } else { false } })
+        store.herdrReadiness[bot.id] = .blocked(program: "Codex")
+
+        #expect(!store.performCardAction(target: .bot(botID: bot.id), sourceID: reply.id, index: index, expected: blocks[index],
+                                         shownContent: text))
+        #expect(!bot.messages.contains { $0.role == .user && $0.replyToID == reply.id }, "nothing is queued")
+        #expect(!store.hasWaitingTurn(in: bot))
+        #expect(reply.metadata["draftSent.\(index)"] == nil)
+        #expect(store.errorMessage != nil, "the terminal alert still says what to do")
     }
 }

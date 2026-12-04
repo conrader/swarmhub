@@ -496,7 +496,9 @@ import UserNotifications
         }
         // A card's answer to a bot that waits at its terminal goes once the terminal is ready, like a message the
         // server refused for that reason; a typed message still offers the terminal.
-        let queuedAtPrompt = herdrWaits(bot).waits && user.metadata[ChoiceReply.cardKey] != nil
+        let answersChoice = user.metadata[ChoiceReply.cardKey].map { $0.hasPrefix("picked.") || $0 == ChatChoiceInference.answerKey } ?? false
+        // Only a choice is queued: a draft or page approval delivered later could go against another version.
+        let queuedAtPrompt = herdrWaits(bot).waits && answersChoice
         if herdrWaits(bot).waits && !queuedAtPrompt {
             presentError("Open the live terminal or use the approval card if one is shown. After answering, send your message again.", reason: .decision, bot: bot)
             return false

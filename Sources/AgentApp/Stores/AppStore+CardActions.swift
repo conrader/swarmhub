@@ -100,14 +100,23 @@ extension AppStore {
         var index = index
         if !(shownContent == nil || shownContent == source.content) || !blocks.indices.contains(index) || blocks[index] != expected {
             // A draft or page that changed since it was reviewed is never sent: the person reviews the new version.
-            let isChoice: Bool = switch expected { case .choices, .multiChoices: true; default: false }
-            guard isChoice else {
+            let prompt: String? = switch expected { case .choices(let prompt, _), .multiChoices(let prompt, _): prompt; default: nil }
+            guard let prompt else {
                 presentError("This card changed. Review the current version before answering it.", reason: .card, bot: bot); return false
             }
-            // The reply changed since the choice was drawn. The same card, once in it, is answered where it is now;
-            // a card that is gone says so in the chat instead of an alert.
+            // The reply changed since the choice was drawn. The same card, once in it, is answered where it is now,
+            // but only when it asks its own question and the prose that leads into it is the same: a marker card is
+            // only what the prose before it says ("Delete …?" must never answer "Keep …?"). Otherwise the chat says
+            // the question was replaced, instead of an alert.
+            func leadIn(_ list: [ChatBlock], before place: Int) -> String? {
+                guard place > 0, case .markdown(let prose)? = list[..<place].last else { return nil }
+                return prose.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let shown = shownContent.map(ChatCardParser.parseVisibleReply) ?? []
+            let shownLeadIn = shown.indices.contains(index) && shown[index] == expected ? leadIn(shown, before: index) : nil
             let matches = blocks.indices.filter { blocks[$0] == expected }
-            guard matches.count == 1 else {
+            guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let shownLeadIn, matches.count == 1,
+                  leadIn(blocks, before: matches[0]) == shownLeadIn else {
                 addWarning(CardAnswerCopy.replaced, in: conversation, after: source)
                 save()
                 return false
