@@ -9,6 +9,8 @@ import UserNotifications
     lazy var attentionCache = WorkspaceAttentionCache(store: self)
     /// Needs Attention items the person dismissed, by `AttentionMark.key` (`AppStore+AttentionDismiss.swift`).
     @Published var dismissedAttention: [String: Date] = [:]
+    /// Why the server refused to mark a CI failure reviewed, by `AttentionMark.key`; this launch only.
+    @Published var ciReviewProblems: [String: String] = [:]
     @Published var completedWorkspaceReviews: [WorkspaceReview] = []
     @Published var bots: [Bot] = []
     /// Per server id: which bot has its Browser Box, as the server last said (`hasBrowserBox`).

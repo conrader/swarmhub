@@ -5,7 +5,7 @@ struct WorkspaceCIFailureRow: View {
     let server: HerdrServer
     let failure: HerdrClient.CIFailure
     @State private var saving = false
-    @State private var error: String?
+    private var error: String? { store.ciReviewProblems[AttentionMark.ci(failure, on: server).key] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -15,10 +15,9 @@ struct WorkspaceCIFailureRow: View {
                 if let url = failure.checkURL { Link("Open failed check", destination: url) }
                 Button("Mark reviewed") {
                     saving = true
-                    error = nil
                     Task {
                         defer { saving = false }
-                        do { try await store.dismissCI(failure, on: server) } catch { self.error = error.localizedDescription }
+                        try? await store.dismissCI(failure, on: server)
                     }
                 }.disabled(saving)
             }.controlSize(.small)

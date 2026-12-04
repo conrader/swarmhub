@@ -66,11 +66,14 @@ struct AttentionMark: Hashable {
 struct AttentionClearResult: Equatable {
     let cleared: Int
     let remaining: Int
+    /// CI failures whose review the server refused: they stay listed.
+    var unreviewed = 0
 
     var summary: String {
-        let head = "Cleared \(cleared)"
-        guard remaining > 0 else { return head }
-        return head + " · \(remaining) still " + (remaining == 1 ? "needs" : "need") + " an answer"
+        var parts = ["Cleared \(cleared)"]
+        if unreviewed > 0 { parts.append("\(unreviewed) couldn’t be marked reviewed") }
+        if remaining > 0 { parts.append("\(remaining) still " + (remaining == 1 ? "needs" : "need") + " an answer") }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -120,15 +123,23 @@ extension AppStore {
         attentionCache.snapshot(inboxes).count + herdrServers.reduce(0) { $0 + pendingCI(on: $1, readings: readings).count }
     }
 
-    /// The chat's items that Dismiss or Clear all may hide: a failed or incomplete send.
+    /// The chat's items that Dismiss or Clear all may hide: a failed or incomplete send, even behind a prompt.
     func clearableMarks(in chat: SidebarChat, inboxes: [String: WorkspaceApprovalInbox]) -> [AttentionMark] {
-        attentionCache.snapshot(inboxes).attention.first { $0.chat.id == chat.id }?.chatAction.map { $0.clearable ? [$0] : [] } ?? []
+        attentionCache.snapshot(inboxes).attention.first { $0.chat.id == chat.id }?.clearable ?? []
     }
 
-    /// Persists the dismissal, then marks the failure reviewed on its server so it clears on every device.
+    /// Hides the failure at once and marks it reviewed on its server, so it clears on every device. When the server
+    /// refuses, the failure shows again with the reason (`ciReviewProblems`).
     func dismissCI(_ failure: HerdrClient.CIFailure, on server: HerdrServer) async throws {
-        dismiss(.ci(failure, on: server))
-        try await markCIReviewed(failure, on: server)
+        let mark = AttentionMark.ci(failure, on: server)
+        ciReviewProblems[mark.key] = nil
+        dismiss(mark)
+        do { try await markCIReviewed(failure, on: server) } catch {
+            dismissedAttention[mark.key] = nil
+            ciReviewProblems[mark.key] = error.localizedDescription
+            save()
+            throw error
+        }
     }
 
     private func markCIReviewed(_ failure: HerdrClient.CIFailure, on server: HerdrServer) async throws {
@@ -144,10 +155,14 @@ extension AppStore {
 
     /// Clears every failed send and CI failure. Requests that wait for an answer stay.
     func clearAttention(inboxes: [String: WorkspaceApprovalInbox], readings: [String: WorkspaceAttentionReading]) async -> AttentionClearResult {
-        let marks = attentionCache.snapshot(inboxes).attention.compactMap(\.chatAction).filter(\.clearable)
+        let marks = attentionCache.snapshot(inboxes).attention.flatMap(\.clearable)
         let failures = herdrServers.flatMap { server in pendingCI(on: server, readings: readings).map { (server, $0) } }
-        dismiss(marks + failures.map { AttentionMark.ci($0.1, on: $0.0) })
-        for (server, failure) in failures { try? await markCIReviewed(failure, on: server) }
-        return AttentionClearResult(cleared: marks.count + failures.count, remaining: attentionBadgeCount(inboxes: inboxes, readings: readings))
+        dismiss(marks)
+        var unreviewed = 0
+        for (server, failure) in failures {
+            do { try await dismissCI(failure, on: server) } catch { unreviewed += 1 }
+        }
+        let remaining = attentionBadgeCount(inboxes: inboxes, readings: readings) - unreviewed
+        return AttentionClearResult(cleared: marks.count + failures.count - unreviewed, remaining: max(0, remaining), unreviewed: unreviewed)
     }
 }

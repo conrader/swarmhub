@@ -17,6 +17,8 @@ struct WorkspaceActivityItem: Identifiable {
     var hasChatAction = false
     /// What `hasChatAction` stands for, to dismiss or hide it.
     var chatAction: AttentionMark?
+    /// Everything in the chat that Clear All dismisses, also when `chatAction` shows something else first.
+    var clearable: [AttentionMark] = []
     var actionCount: Int { reviews.count + creations.count + models.count + sleeps.count + cards.count + (hasChatAction ? 1 : 0) }
     var id: UUID { chat.id }
 }
@@ -123,7 +125,11 @@ extension AppStore {
             }
         }
         let last = conversation.messages.last(where: { $0.role == .assistant })
-        if let last, last.needsTurnAttention { offer(.turn(last, in: chat), last.turnAttentionDetail) }
+        if let last, last.needsTurnAttention {
+            let turn = AttentionMark.turn(last, in: chat)
+            if !isDismissed(turn) { pending.clearable = [turn] }
+            offer(turn, last.turnAttentionDetail)
+        }
         pending.chatAction = action?.mark
         var detail = action?.detail
         pending.hasChatAction = detail != nil
@@ -189,7 +195,7 @@ struct WorkspaceActivityView: View {
     }
 
     private var hasClearable: Bool {
-        items.contains { $0.chatAction?.clearable == true } || servers.contains { !ciFailures(on: $0).isEmpty }
+        items.contains { !$0.clearable.isEmpty } || servers.contains { !ciFailures(on: $0).isEmpty }
     }
 
     private func clearAll() {
@@ -335,6 +341,7 @@ struct WorkspaceActivityView: View {
                     if let clearedSummary {
                         Text(clearedSummary).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("workspace.attention.cleared")
                     }
+                    AttentionHiddenButton(inboxes: inboxes, readings: serverReadings)
                     if hasClearable || clearing {
                         Button("Clear All") { clearAll() }
                             .disabled(clearing)

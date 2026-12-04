@@ -97,7 +97,8 @@ import Testing
 
     @Test func dismissingACIFailureMarksItReviewedOnTheServer() async throws {
         let fixture = ServerFixture { request in
-            request.url?.path == "/api/attention/ci/42/review" ? (200, ["reviewed": true]) : (404, [:])
+            let path = request.url?.path ?? ""
+            return path.hasPrefix("/api/attention/ci/") && path.hasSuffix("/review") ? (200, ["reviewed": true]) : (404, [:])
         }
         let store = fixture.store
         let failure = HerdrClient.CIFailure(id: 42, bot: "Writer", pullRequest: "https://github.com/a/b/pull/1", checkRun: "")
@@ -201,5 +202,69 @@ import Testing
         #expect(store.visibleCompletions(on: fixture.server, readings: readings) == [job])
         store.dismiss(.job(job, on: fixture.server))
         #expect(store.visibleCompletions(on: fixture.server, readings: readings).isEmpty)
+    }
+
+    @Test func aRefusedCIReviewShowsTheFailureAgainWithItsReason() async throws {
+        let fixture = ServerFixture { request in
+            request.url?.path == "/api/attention/ci/42/review" ? (500, ["error": "down"]) : (404, [:])
+        }
+        let store = fixture.store
+        let failure = HerdrClient.CIFailure(id: 42, bot: "Writer", pullRequest: "1", checkRun: "")
+        let readings = [fixture.server.id: WorkspaceAttentionReading(server: fixture.server, failures: [failure])]
+        await #expect(throws: (any Error).self) { try await store.dismissCI(failure, on: fixture.server) }
+        #expect(store.pendingCI(on: fixture.server, readings: readings) == [failure])
+        #expect(store.dismissedAttention.isEmpty)
+        #expect(store.ciReviewProblems[AttentionMark.ci(failure, on: fixture.server).key] != nil)
+
+        let bot = Bot(name: "Writer", backend: .herdr)
+        bot.messages = [failedSend()]
+        store.bots = [bot]
+        let result = await store.clearAttention(inboxes: [:], readings: readings)
+        #expect(result == AttentionClearResult(cleared: 1, remaining: 0, unreviewed: 1))
+        #expect(result.summary == "Cleared 1 · 1 couldn’t be marked reviewed")
+        #expect(store.pendingCI(on: fixture.server, readings: readings) == [failure])
+    }
+
+    @Test func clearAllAlsoClearsAFailedSendBehindAPrompt() throws {
+        let fixture = ServerFixture { _ in (503, [:]) }
+        let store = fixture.store
+        at(store, 10)
+        let bot = Bot(name: "Coder", backend: .herdr)
+        let failed = failedSend()
+        bot.messages = [failed]
+        store.bots = [bot]
+        store.herdrPrompts[bot.id] = HerdrPrompt(since: start)
+        #expect(row(store, "Coder")?.chatAction?.kind == .prompt)
+        let marks = store.clearableMarks(in: .bot(bot), inboxes: [:])
+        #expect(marks == [.turn(failed, in: .bot(bot))])
+        store.dismiss(marks)
+        store.dismiss(try #require(row(store, "Coder")?.chatAction))
+        #expect(row(store, "Coder") == nil && !store.needsAttention(bot))
+    }
+
+    @Test func hiddenItemsAreListedAndCanBeShownAgain() throws {
+        let fixture = ServerFixture { _ in (503, [:]) }
+        let store = fixture.store
+        at(store, 10)
+        let bot = Bot(name: "Coder", backend: .herdr)
+        store.bots = [bot]
+        store.herdrPrompts[bot.id] = HerdrPrompt(since: start)
+        let failure = HerdrClient.CIFailure(id: 5, bot: "Coder", pullRequest: "https://github.com/a/b/pull/5", checkRun: "")
+        let readings = [fixture.server.id: WorkspaceAttentionReading(server: fixture.server, failures: [failure])]
+        #expect(store.hiddenAttention(inboxes: [:], readings: readings).isEmpty)
+
+        let mark = try #require(row(store, "Coder")?.chatAction)
+        store.dismiss([mark, .ci(failure, on: fixture.server)])
+        let hidden = store.hiddenAttention(inboxes: [:], readings: readings)
+        #expect(hidden.map(\.mark.kind) == [.prompt, .ci])
+        #expect(hidden.first?.place == "Coder" && hidden.last?.label == "Failed check · a/b/pull/5")
+
+        store.showAgain(mark)
+        #expect(row(store, "Coder")?.chatAction == mark)
+        #expect(store.hiddenAttention(inboxes: [:], readings: readings).map(\.mark.kind) == [.ci])
+        // A dismissal of something that no longer exists is not listed.
+        store.herdrPrompts[bot.id] = nil
+        store.dismiss(mark)
+        #expect(store.hiddenAttention(inboxes: [:], readings: readings).map(\.mark.kind) == [.ci])
     }
 }
