@@ -37,8 +37,9 @@ struct ChoiceFallback: Equatable, Hashable {
     /// the source of these lists; `ChoiceDeadlineTests` checks they match): exactly a safe phrase, optionally with one
     /// reference (`#382`, `v0.8.153`), or a negated action ("Don't merge", "Nie wydawaj"). Any other default is shown
     /// and never sent.
-    static let safe = ["hold", "wait", "do nothing", "not now", "revert", "roll back", "cancel", "skip it", "postpone",
-                       "wstrzymaj", "poczekaj", "nic nie rób", "nie teraz", "cofnij", "anuluj", "odłóż"]
+    static let safe = ["hold", "wait", "do nothing", "not now", "postpone", "wstrzymaj", "poczekaj", "nic nie rób", "nie teraz", "odłóż"]
+    /// Undoing something named: safe only with its reference ("Revert #382").
+    static let undo = ["revert", "roll back", "cofnij"]
     static let negations = ["don't", "do not"]
     static let actions = ["merge", "release", "publish", "deploy", "push", "send"]
     static let plNegation = "nie"
@@ -51,16 +52,21 @@ struct ChoiceFallback: Equatable, Hashable {
     }
 
     var needsConsent: Bool {
+        // The server compares bytes: a decomposed "ó" never matches its list, so it is refused here too.
+        guard Array(option.unicodeScalars) == Array(option.precomposedStringWithCanonicalMapping.unicodeScalars) else { return true }
         var text = option.lowercased().replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "‘", with: "'")
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if text.hasSuffix(".") || text.hasSuffix("!") { text.removeLast() }
+        while text.last == " " { text.removeLast() }
         func after(_ lead: String) -> Substring? {
             guard text.hasPrefix(lead) else { return nil }
             let rest = text.dropFirst(lead.count)
             return rest.isEmpty || rest.first == " " ? rest : nil
         }
         func restOK(_ rest: Substring) -> Bool { rest.isEmpty || (rest.first == " " && Self.reference(rest.dropFirst())) }
-        if Self.safe.contains(where: { after($0).map(restOK) == true }) { return false }
+        func withReference(_ rest: Substring) -> Bool { rest.first == " " && Self.reference(rest.dropFirst()) }
+        if Self.safe.contains(where: { after($0).map(restOK) == true })
+            || Self.undo.contains(where: { after($0).map(withReference) == true }) { return false }
         func negated(_ negations: [String], _ actions: [String]) -> Bool {
             negations.contains { negation in
                 guard let rest = after(negation), rest.first == " " else { return false }

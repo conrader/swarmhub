@@ -172,10 +172,12 @@ pub(crate) fn span(minutes: i64) -> String {
 /// of these, optionally followed by one reference (`#382`, `v0.8.153`), or a negation of one action ("Don't merge",
 /// "Nie wydawaj"). Anything else is refused. The app mirrors these lists (`ChoiceFallback` in `ChatCards.swift`;
 /// a test there reads this file).
-pub(crate) const SAFE: [&str; 16] = [
-    "hold", "wait", "do nothing", "not now", "revert", "roll back", "cancel", "skip it", "postpone",
-    "wstrzymaj", "poczekaj", "nic nie rób", "nie teraz", "cofnij", "anuluj", "odłóż",
+/// Pure inaction: safe alone or with a reference.
+pub(crate) const SAFE: [&str; 10] = [
+    "hold", "wait", "do nothing", "not now", "postpone", "wstrzymaj", "poczekaj", "nic nie rób", "nie teraz", "odłóż",
 ];
+/// Undoing something named: safe only with its reference ("Revert #382", "Cofnij v0.8.150").
+pub(crate) const UNDO: [&str; 3] = ["revert", "roll back", "cofnij"];
 pub(crate) const NEGATIONS: [&str; 2] = ["don't", "do not"];
 pub(crate) const ACTIONS: [&str; 6] = ["merge", "release", "publish", "deploy", "push", "send"];
 pub(crate) const PL_NEGATION: &str = "nie";
@@ -194,7 +196,7 @@ fn reference(token: &str) -> bool {
 /// Lowercase, one space between words, one trailing "." or "!" dropped.
 fn normalise(option: &str) -> String {
     let joined = option.to_lowercase().replace(['’', '‘'], "'").split_whitespace().collect::<Vec<_>>().join(" ");
-    joined.strip_suffix(['.', '!']).unwrap_or(&joined).to_owned()
+    joined.strip_suffix(['.', '!']).unwrap_or(&joined).trim_end().to_owned()
 }
 
 /// Whether an option may be sent as a default without the person: exactly `<safe> [<ref>]`, or
@@ -203,14 +205,17 @@ pub(crate) fn safe_default(option: &str) -> bool {
     let text = normalise(option);
     let rest_ok = |rest: &str| rest.is_empty() || rest.strip_prefix(' ').is_some_and(reference);
     let after = |lead: &str| text.strip_prefix(lead).filter(|rest| rest.is_empty() || rest.starts_with(' '));
-    if SAFE.iter().any(|safe| after(safe).is_some_and(rest_ok)) {
+    let with_reference = |rest: &str| rest.strip_prefix(' ').is_some_and(reference);
+    if SAFE.iter().any(|safe| after(safe).is_some_and(rest_ok)) || UNDO.iter().any(|undo| after(undo).is_some_and(with_reference)) {
         return true;
     }
     let negated = |negations: &[&str], actions: &[&str]| {
         negations.iter().any(|negation| {
             after(negation).and_then(|rest| rest.strip_prefix(' ')).is_some_and(|rest| {
-                let (action, tail) = rest.split_once(' ').map_or((rest, ""), |(action, tail)| (action, tail));
-                actions.contains(&action) && (tail.is_empty() || reference(tail))
+                match rest.split_once(' ') {
+                    None => actions.contains(&rest),
+                    Some((action, tail)) => actions.contains(&action) && reference(tail),
+                }
             })
         })
     };
@@ -220,13 +225,13 @@ pub(crate) fn safe_default(option: &str) -> bool {
 /// A question as written again later: same words, any case, spacing or end punctuation.
 fn same_question(question: &str) -> String {
     let joined = question.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
-    joined.trim_end_matches(['?', '.', '!', ':']).trim_end().to_owned()
+    joined.trim_end_matches(|c: char| "?.!:".contains(c) || c.is_whitespace()).to_owned()
 }
 
 /// What the bot is told, once, when its card's default was refused.
 pub(crate) fn refused(option: &str) -> String {
     format!(
-        "SwarmHub will not send the default of your last `choices` card, \"{option}\": a default is sent when the person does not answer, so it must be exactly one of: hold, wait, revert, roll back, cancel, skip it, postpone, do nothing, not now (optionally with #N or vX.Y.Z), or \"don't merge/release/publish/deploy/push/send\" (Polish: wstrzymaj, poczekaj, cofnij, anuluj, odłóż, nic nie rób, nie teraz, \"nie wydawaj\" …). The card stays a normal question with no deadline. (The person did not write this.)"
+        "SwarmHub will not send the default of your last `choices` card, \"{option}\": a default is sent when the person does not answer, so it must be exactly one of: hold, wait, postpone, do nothing, not now (optionally with #N or vX.Y.Z); revert or roll back with #N or vX.Y.Z; or \"don't merge/release/publish/deploy/push/send\" (Polish: wstrzymaj, poczekaj, odłóż, nic nie rób, nie teraz, cofnij #N, \"nie wydawaj\" …). The card stays a normal question with no deadline. (The person did not write this.)"
     )
 }
 
@@ -293,7 +298,9 @@ pub(crate) fn record_isolated(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, t
             "ROLLBACK TO card_record; RELEASE card_record"
         }
     };
-    let _ = ctx.db.execute_batch(undo);
+    if let Err(error) = ctx.db.execute_batch(undo) {
+        eprintln!("SwarmHub could not close the savepoint of a choice card's default ({error}).");
+    }
 }
 
 /// What the bot's agent reads: the answer exactly as the app's click sends it (`modelText`: the quote, then the
@@ -349,6 +356,14 @@ pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
                 params![id, state, outbox, ctx.now],
             )
         };
+        // Written before the rules changed, or by hand: an unsafe default is never sent.
+        if !safe_default(&option) {
+            ctx.db.execute(
+                "UPDATE bot_card_defaults SET state='refused',settled_ms=?2 WHERE id=?1 AND state='waiting'",
+                params![id, ctx.now],
+            )?;
+            continue;
+        }
         let bot = super::one(ctx.db, &bot_id)?;
         let Some(bot) = bot.filter(|bot| !bot.sleeping) else {
             settle("gone", None)?;
@@ -610,17 +625,20 @@ mod tests {
     #[test]
     fn a_default_that_needs_the_persons_ok_is_refused_and_the_bot_told_once() {
         for option in ["Revert #382", "Hold", "Hold v0.8.153", "Don't merge", "Do not deploy #412", "Wstrzymaj", "Nie wydawaj",
-                       "Not now", "Revert #382.", "  roll   back  ", "Don’t release v0.8.153!", "Nic nie rób", "Skip it"] {
+                       "Not now", "Revert #382.", "  roll   back  #9", "Don’t release v0.8.153!", "Nic nie rób", "Cofnij v0.8.150",
+                       "Don't merge .", "Nie wydawaj .", "Hold v0.8.153 !", "Don't merge #412 ."] {
             assert!(safe_default(option), "{option}");
         }
         for option in ["Don't stop the deploy", "Nie wstrzymuj", "Keep going", "Skip review", "Cancel the hold", "Stop waiting",
                        "Hold — merge", "Hold. Merge", "Hold\nmerge", "Hold (then merge)", "Hold or merge", "Skip tests/merge",
                        "Hold +merge", "Revert #382 and redeploy", "Yes", "Tak", "Go ahead", "Merge and release #412", "OK", "",
                        "Hold the release", "Skip the push", "Revert #382 #383", "Hold v0.8.1.2.3", "Hold 382", "Don't merge it",
-                       "Holding", "Revert#382", "Hold..", "Don't"] {
+                       "Holding", "Revert#382", "Hold..", "Don't", "Cancel", "Skip it", "Revert", "Anuluj", "Roll back", "Cofnij",
+                       "Don't merge  #", "Nic nie ro\u{301}b"] {
             assert!(!safe_default(option), "{option}");
         }
         assert_eq!(same_question("Merge #412 ?"), same_question("merge  #412?"));
+        assert_eq!(same_question("Merge ? ."), same_question("Merge"));
         let f = Fixture::new();
         let card = "```choices\nMerge #412?\n- Merge and release #412\n- Hold\ndefault: Merge and release #412\ndeadline: 30m\n```";
         let reply = f.reply(card, NOON);
@@ -662,7 +680,7 @@ mod tests {
         let f = Fixture::new();
         f.reply(CARD, NOON);
         // Another question keeps its own default.
-        f.reply("```choices\nRun the slow tests tonight?\n- Run them\n- Skip it\ndefault: Skip it\ndeadline: 2h\n```", NOON + MINUTE);
+        f.reply("```choices\nRun the slow tests tonight?\n- Run them\n- Hold\ndefault: Hold\ndeadline: 2h\n```", NOON + MINUTE);
         assert_eq!(f.states(), ["waiting", "waiting"]);
         // The first question again, now with a default that needs the person: refused, and the older default goes too.
         f.reply(&CARD.replace("default: Revert #382", "default: Push the image (needs your OK)"), NOON + 2 * MINUTE);
@@ -755,5 +773,18 @@ mod tests {
         assert_eq!(text, "Other work of the tick.");
         drop(db);
         assert_eq!(f.states(), ["waiting"]);
+    }
+
+    #[test]
+    fn an_unsafe_default_written_into_the_table_is_never_sent() {
+        let f = Fixture::new();
+        let bot = testing::bot(&f.history, "Jarvis");
+        testing::at(&f.history, NOON, &f.set, |ctx| {
+            ctx.db.execute("INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms)
+                VALUES (?1,?2,1,0,'Ship it?','Merge and release #412',5,?3,?4,'waiting',?3)", params![bot.id, f.key, NOON, NOON + 5 * MINUTE])
+        });
+        assert_eq!(f.fire(NOON + 10 * MINUTE), 0);
+        assert_eq!(f.states(), ["refused"]);
+        assert!(f.outbox().is_empty());
     }
 }

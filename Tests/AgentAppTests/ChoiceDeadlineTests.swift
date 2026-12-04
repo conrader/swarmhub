@@ -108,12 +108,14 @@ import Testing
     }
 
     @Test func onlyAnExactSafeDefaultGetsACountdown() {
-        for option in ["Revert #382", "Hold", "Hold v0.8.153", "Don't merge", "Do not deploy #412", "Wstrzymaj", "Nie wydawaj", "Not now"] {
+        for option in ["Revert #382", "Hold", "Hold v0.8.153", "Don't merge", "Do not deploy #412", "Wstrzymaj", "Nie wydawaj", "Not now",
+                       "Cofnij v0.8.150", "Don't merge .", "Nie wydawaj .", "Nic nie rób"] {
             #expect(!ChoiceFallback(option: option, minutes: 5).needsConsent, "\(option)")
         }
         for option in ["Don't stop the deploy", "Nie wstrzymuj", "Keep going", "Skip review", "Cancel the hold", "Stop waiting",
                        "Hold — merge", "Hold. Merge", "Hold\nmerge", "Hold (then merge)", "Hold or merge", "Skip tests/merge",
-                       "Hold +merge", "Revert #382 and redeploy", "Yes", "Tak", "Go ahead", "", "Hold.."] {
+                       "Hold +merge", "Revert #382 and redeploy", "Yes", "Tak", "Go ahead", "", "Hold..",
+                       "Cancel", "Skip it", "Revert", "Anuluj", "Nic nie ro\u{301}b", "Don't merge  #"] {
             #expect(ChoiceFallback(option: option, minutes: 5).needsConsent, "\(option)")
         }
     }
@@ -135,6 +137,7 @@ import Testing
             return body.split(separator: "\"", omittingEmptySubsequences: false).enumerated().filter { $0.offset % 2 == 1 }.map { String($0.element) }
         }
         #expect(try list("SAFE") == ChoiceFallback.safe)
+        #expect(try list("UNDO") == ChoiceFallback.undo)
         #expect(try list("NEGATIONS") == ChoiceFallback.negations)
         #expect(try list("ACTIONS") == ChoiceFallback.actions)
         #expect(try list("PL_NEGATION") == [ChoiceFallback.plNegation])

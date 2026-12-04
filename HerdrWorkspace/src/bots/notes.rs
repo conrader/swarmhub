@@ -23,7 +23,7 @@ pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks
 /// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
 /// release build), and a question that blocks work has a safe default (sent by `card_defaults` at its deadline).
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix.\n\
-- A `choices` card that blocks work gets two last lines, `default: SAFE OPTION` and `deadline: 45m`; if nobody answers, SwarmHub sends that option for the person, only if exactly hold|wait|revert|roll back|cancel|skip it|postpone|not now [#N|vX.Y.Z] or \"don't merge|release|deploy|push|send [#N]\". Re-raise it at check-ins as \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card.\n";
+- A `choices` card that blocks work gets two last lines, `default: SAFE OPTION` and `deadline: 45m`; if nobody answers, SwarmHub sends that option for the person, only if exactly hold|wait|postpone|not now [#N|vX.Y.Z], revert|roll back #N|vX.Y.Z, or \"don't merge|release|deploy|push|send [#N]\". Re-raise it at check-ins as \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card.\n";
 
 /// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
 /// question that blocks work. The app checks the default names an option; here the two lines are enough.
