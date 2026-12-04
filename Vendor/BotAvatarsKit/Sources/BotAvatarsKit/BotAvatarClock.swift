@@ -46,6 +46,8 @@ public final class BotAvatarClock {
         let proxy = LinkProxy { [weak self] link in self?.step(link) }
         #if canImport(UIKit)
         let l = CADisplayLink(target: proxy, selector: #selector(LinkProxy.fire(_:)))
+        // TORVLI: (e) the Mac's rate on iPhone too: a 120 Hz screen does not redraw every mark 120 times a second.
+        l.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 30)
         #else
         // TORVLI: (a) macOS has no CADisplayLink(target:selector:); take the screen's link (macOS 14), none → do not start.
         guard let l = (NSScreen.main ?? NSScreen.screens.first)?.displayLink(target: proxy, selector: #selector(LinkProxy.fire(_:))) else { return }

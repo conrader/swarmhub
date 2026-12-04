@@ -24,28 +24,36 @@ struct ServerSidebarLayout: Codable, Equatable, Sendable {
         }
     }
 
-    /// A bot's look as `Bot` holds it: the classic avatar, the mark words (nil for the classic avatar) and the accent colour.
+    /// A bot's look as `Bot` holds it: the classic avatar, the mark words (nil for the classic avatar), the accent colour
+    /// and, for a Grok import, the id its look derives from (`Bot.avatarSeed`; absent when it is the bot's own id).
     struct Look: Codable, Equatable, Sendable {
         var avatarName: String?
         var avatarMark: AvatarMark?
         var colour: String?
+        var avatarSeed: String?
 
-        init(avatarName: String?, avatarMark: AvatarMark?, colour: String?) {
-            self.avatarName = avatarName; self.avatarMark = avatarMark; self.colour = colour
+        init(avatarName: String?, avatarMark: AvatarMark?, colour: String?, avatarSeed: String? = nil) {
+            self.avatarName = avatarName; self.avatarMark = avatarMark; self.colour = colour; self.avatarSeed = avatarSeed
         }
 
-        enum CodingKeys: String, CodingKey { case avatarName = "avatar_name", avatarMark = "avatar_mark", colour }
+        init(bot: Bot) {
+            self.init(avatarName: bot.avatarName.rawValue, avatarMark: bot.avatarMark, colour: bot.accentColor, avatarSeed: bot.grokSourceID)
+        }
+
+        enum CodingKeys: String, CodingKey { case avatarName = "avatar_name", avatarMark = "avatar_mark", colour, avatarSeed = "avatar_seed" }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             avatarName = try c.decodeIfPresent(String.self, forKey: .avatarName)
             avatarMark = try? c.decodeIfPresent(AvatarMark.self, forKey: .avatarMark)
             colour = try c.decodeIfPresent(String.self, forKey: .colour)
+            avatarSeed = try? c.decodeIfPresent(String.self, forKey: .avatarSeed)
         }
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
             try c.encode(avatarName, forKey: .avatarName)
             try c.encode(avatarMark, forKey: .avatarMark)
             try c.encode(colour, forKey: .colour)
+            try c.encodeIfPresent(avatarSeed, forKey: .avatarSeed)
         }
     }
 

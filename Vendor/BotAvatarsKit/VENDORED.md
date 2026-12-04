@@ -15,7 +15,7 @@
 |------|---------------|------|
 | `LICENSE` | `0e9405a2ee75ce720c665c04568fedda3c07906a` | unchanged |
 | `BotAvatar.swift` | `c8f70c4fb2d8b2571dcb0736002acc200f69436a` | patched (d) |
-| `BotAvatarClock.swift` | `45efd1c37d2f33f78f7fd462cf6af460e2d256f8` | patched (a), (c) |
+| `BotAvatarClock.swift` | `45efd1c37d2f33f78f7fd462cf6af460e2d256f8` | patched (a), (c), (e) |
 | `BotAvatarColor.swift` | `864d02443302953928da395c4e578c81b790e3d9` | patched (b) |
 | `BotAvatarDraw.swift` | `91feb934bf84e67cc0cc59781916b6826dce3bc6` | unchanged |
 | `BotAvatarEngine.swift` | `2c36ab42cceee37a81c8ea3391486b496369858a` | unchanged |
@@ -36,6 +36,8 @@
   at the conversation without a mouse. A changed nonzero `reaction` signal calls the existing `sim.poke()` tap gesture.
   Reduce Motion uses the same gaze's rest pose. The live renderer draws `sim.pose` directly; the engine, motion curves,
   state transitions and renderer are unchanged. Omitting the new props retains upstream behaviour.
+- (e) `BotAvatarClock.swift`: on iOS the `CADisplayLink` gets the same `preferredFrameRateRange` as macOS (24–60,
+  preferred 30), so SwarmHub for iPhone animates its bot list at the Mac's rate instead of up to 120 Hz.
 
 No further compile fixes were needed (Apple Swift 6.4, macOS 27 SDK, both `swift build` and the swiftc fallback).
 

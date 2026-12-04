@@ -15,7 +15,9 @@ import SwiftUI
     @Published private(set) var serverVersion: String?
     @Published private(set) var chats: [String: Chat] = [:]
     /// The Mac's arrangement of the list, from a workspace that keeps it.
-    @Published private(set) var layout: PhoneLayout?
+    @Published private(set) var layout: PhoneLayout? { didSet { if layout != oldValue { avatars = [:] } } }
+    /// Each bot's resolved avatar, by bot id, until the layout changes: rows read it, never recompute it.
+    private var avatars: [String: BotListModel.Avatar] = [:]
     /// The server's agents, for each bot's working state.
     @Published private(set) var workspace: Workspace?
     /// The helpers of each bot's running agent, by bot id.
@@ -164,6 +166,14 @@ import SwiftUI
     }
 
     func look(of bot: Bot) -> PhoneLayout.Look? { layout?.bots[bot.id.lowercased()] }
+
+    /// The bot's avatar as the Mac draws it, resolved once per bot and layout.
+    func avatar(of bot: Bot) -> BotListModel.Avatar {
+        if let cached = avatars[bot.id] { return cached }
+        let avatar = BotListModel.avatar(look(of: bot), botID: bot.id)
+        avatars[bot.id] = avatar
+        return avatar
+    }
 
     /// A helper's conversation, read-only.
     func helperTranscript(_ session: SessionRef) async throws -> [ChatLine] {

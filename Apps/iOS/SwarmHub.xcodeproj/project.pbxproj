@@ -25,6 +25,16 @@
 		A10000000000000000000021 /* SwarmHubTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SwarmHubTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		A10000000000000000000009 /* Exceptions for "ClassicAvatars" folder in "SwarmHub" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				PROVENANCE.md,
+			);
+			target = A10000000000000000000010 /* SwarmHub */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		A10000000000000000000003 /* SwarmHub */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
@@ -40,6 +50,15 @@
 			isa = PBXFileSystemSynchronizedRootGroup;
 			name = SharedAvatars;
 			path = ../../Sources/AgentApp/Avatars/Shared;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000008 /* ClassicAvatars */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				A10000000000000000000009 /* Exceptions for "ClassicAvatars" folder in "SwarmHub" target */,
+			);
+			name = ClassicAvatars;
+			path = ../../Resources/Avatars;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -69,6 +88,7 @@
 				A10000000000000000000003 /* SwarmHub */,
 				A10000000000000000000004 /* SwarmHubTests */,
 				A10000000000000000000007 /* SharedAvatars */,
+				A10000000000000000000008 /* ClassicAvatars */,
 				A10000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -100,6 +120,7 @@
 			fileSystemSynchronizedGroups = (
 				A10000000000000000000003 /* SwarmHub */,
 				A10000000000000000000007 /* SharedAvatars */,
+				A10000000000000000000008 /* ClassicAvatars */,
 			);
 			name = SwarmHub;
 			packageProductDependencies = (

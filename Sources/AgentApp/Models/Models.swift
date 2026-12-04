@@ -16,22 +16,6 @@ enum MessagePresentation: String, Codable {
     init(from decoder: Decoder) throws { self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .text }
 }
 
-enum BotAvatarName: String, Codable, CaseIterable, Identifiable {
-    case faceCoral, faceSky, faceMint, faceSun, faceLilac, faceRose
-    case faceOcean, faceLime, facePeach, faceBlue, facePlum, faceSand
-    case robot, blob, bubble, headphones, fox, planet, coffee, octopus, pebble
-    var id: String { rawValue }
-    var isFlatFace: Bool { rawValue.hasPrefix("face") }
-    var displayName: String {
-        switch self {
-        case .faceCoral: "Coral"; case .faceSky: "Sky"; case .faceMint: "Mint"; case .faceSun: "Sun"
-        case .faceLilac: "Lilac"; case .faceRose: "Rose"; case .faceOcean: "Ocean"; case .faceLime: "Lime"
-        case .facePeach: "Peach"; case .faceBlue: "Blue"; case .facePlum: "Plum"; case .faceSand: "Sand"
-        default: rawValue.capitalized
-        }
-    }
-}
-
 struct RunSummary: Codable, Equatable, Sendable {
     enum ModelSource: String, Codable, Sendable {
         case launch, confirmation, configured, rerouted, combined

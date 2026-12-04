@@ -1,5 +1,4 @@
 import Foundation
-@preconcurrency import BotAvatarsKit
 
 /// The Mac's sidebar arrangement as the workspace keeps it (`GET /api/app/layout`): pins, sections, folds and each
 /// bot's look, keyed by the server's bot ids. The phone reads it and never writes it.
@@ -18,18 +17,24 @@ struct PhoneLayout: Decodable, Sendable, Equatable {
             bots = try c.decodeIfPresent([String].self, forKey: .bots) ?? []
         }
     }
-    struct Mark: Decodable, Sendable, Equatable { let shape: String; let colour: String }
+    typealias Mark = AvatarMark
+    /// A bot's look as the Mac stores it (`ServerSidebarLayout.Look`): classic avatar, mark words, accent colour, and
+    /// for a Grok import the id its look derives from.
     struct Look: Decodable, Sendable, Equatable {
         var avatarName: String?
         var avatarMark: Mark?
         var colour: String?
-        enum CodingKeys: String, CodingKey { case avatarName = "avatar_name", avatarMark = "avatar_mark", colour }
-        init(avatarName: String?, avatarMark: Mark?, colour: String?) { self.avatarName = avatarName; self.avatarMark = avatarMark; self.colour = colour }
+        var avatarSeed: String?
+        enum CodingKeys: String, CodingKey { case avatarName = "avatar_name", avatarMark = "avatar_mark", colour, avatarSeed = "avatar_seed" }
+        init(avatarName: String?, avatarMark: Mark?, colour: String?, avatarSeed: String? = nil) {
+            self.avatarName = avatarName; self.avatarMark = avatarMark; self.colour = colour; self.avatarSeed = avatarSeed
+        }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             avatarName = try? c.decodeIfPresent(String.self, forKey: .avatarName)
             avatarMark = try? c.decodeIfPresent(Mark.self, forKey: .avatarMark)
             colour = try? c.decodeIfPresent(String.self, forKey: .colour)
+            avatarSeed = try? c.decodeIfPresent(String.self, forKey: .avatarSeed)
         }
     }
 
@@ -310,22 +315,19 @@ enum BotListModel {
 
     // MARK: Avatars
 
-    struct Mark: Equatable {
-        let type: BotAvatarType
-        let hex: String
-        let seed: Double
+    /// What a bot's avatar is on the phone: exactly the Mac's (`AvatarLook.stored`, shared with the Mac and tested
+    /// against `Bot.avatarLook` there), with the seed its motion starts from and a classic avatar's accent.
+    struct Avatar: Equatable, Sendable {
+        let look: AvatarLook
+        let seed: String
+        let accent: String?
     }
 
-    /// The Mac's mark for a bot: its words resolved the way `AvatarLook.resolve` does (an invalid word falls back to
-    /// the id-derived one) and drawn with the kit body `AvatarKitMap` picks. nil for a classic avatar or no look:
-    /// the list then shows its own mark.
-    static func mark(_ look: PhoneLayout.Look?, botID: String, dark: Bool = false) -> Mark? {
-        guard let words = look?.avatarMark else { return nil }
-        let seed = botID.lowercased()
-        let derived = GrokDefaultLook.mark(for: seed)
-        let shape = AvatarShape.isValid(words.shape) ? words.shape : derived.shape
-        let colour = AvatarColour(rawValue: words.colour) ?? AvatarColour(rawValue: derived.colour) ?? .gray
-        return Mark(type: AvatarKitMap.body(for: shape).type, hex: colour.hex(dark: dark), seed: AvatarKitMap.kitSeed(seed))
+    /// The Mac's look from the stored layout; with none (an older workspace, or a Mac that has not written one yet),
+    /// the mark the Mac gave the bot when it was created, derived from its id.
+    static func avatar(_ look: PhoneLayout.Look?, botID: String) -> Avatar {
+        let seed = AvatarLook.seed(stored: look?.avatarSeed, botID: botID)
+        return Avatar(look: AvatarLook.stored(avatarName: look?.avatarName, mark: look?.avatarMark, seed: seed), seed: seed, accent: look?.colour)
     }
 }
 

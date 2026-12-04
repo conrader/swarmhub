@@ -25,9 +25,7 @@ extension AppStore {
 
     func localSidebarLayout(on server: HerdrServer, foreign: ServerSidebarLayout?) -> ServerSidebarLayout {
         let bots = layoutBots(on: server)
-        let looks = Dictionary(uniqueKeysWithValues: bots.map {
-            ($0.id, ServerSidebarLayout.Look(avatarName: $0.avatarName.rawValue, avatarMark: $0.avatarMark, colour: $0.accentColor))
-        })
+        let looks = Dictionary(uniqueKeysWithValues: bots.map { ($0.id, ServerSidebarLayout.Look(bot: $0)) })
         return SidebarLayoutSync.export(sidebar, server: Set(bots.map(\.id)), looks: looks, foreign: foreign)
     }
 
