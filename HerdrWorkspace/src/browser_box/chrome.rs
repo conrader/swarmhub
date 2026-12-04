@@ -46,17 +46,13 @@ pub(crate) enum Mode {
 }
 
 /// The mode of a bot, looked up by id.
-#[allow(dead_code)]
 pub(crate) type ModeOf = Arc<dyn Fn(&str) -> Mode + Send + Sync>;
 
 pub(crate) const NOT_CONNECTED: &str = "Konrad's Chrome isn't connected (open Chrome on the Mac).";
 pub(crate) const DISCONNECTED: &str = "Konrad's Chrome disconnected during this call; try again.";
-#[allow(dead_code)]
 pub(crate) const NO_UPLOAD: &str = "browser_file_upload is not available in Konrad's Chrome yet.";
-#[allow(dead_code)]
 pub(crate) const CHROME_PAUSED: &str =
     "Konrad paused you in his Chrome. Wait, or ask him to switch Pause off.";
-#[allow(dead_code)]
 pub(crate) const UNPAUSE_ASKED: &str =
     "Konrad was asked in the SwarmHub app to switch Pause off in Chrome. Wait for him.";
 #[allow(dead_code)]
@@ -68,7 +64,6 @@ fn key(bot: &str) -> String {
 }
 
 /// The bot's browser mode; missing or any other value reads as the box.
-#[allow(dead_code)]
 pub(crate) fn mode(db: &Connection, bot: &str) -> rusqlite::Result<Mode> {
     let value: Option<String> = db
         .query_row(

@@ -510,3 +510,16 @@ fn socket_modes() {
     assert_eq!(mode(&socket_dir(data.path())), 0o711);
     assert_eq!(mode(&socket_path(data.path())), 0o666);
 }
+
+#[test]
+fn revoke_all_ends_whatever_session_is_current() {
+    let link = Link::default();
+    super::endpoint::revoke_all(&link);
+    let secret = mint(&link);
+    assert!(super::endpoint::admits(&link, &secret));
+    super::endpoint::revoke_all(&link);
+    assert!(!super::endpoint::admits(&link, &secret));
+    // A later session is unaffected by an earlier revoke_all.
+    let next = mint(&link);
+    assert!(super::endpoint::admits(&link, &next));
+}

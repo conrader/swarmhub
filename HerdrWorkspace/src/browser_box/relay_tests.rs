@@ -1,5 +1,10 @@
 use super::*;
-use crate::browser_box::{Settings, lifecycle_tests::fake_cli, save};
+use crate::browser_box::{
+    Settings,
+    chrome::{self, Mode},
+    lifecycle_tests::fake_cli,
+    save,
+};
 use serde_json::json;
 use std::sync::Mutex as StdMutex;
 use tokio::{
@@ -28,6 +33,8 @@ struct Rig {
     release: Arc<Notify>,
     /// How many box connections the relay closed (the box read their end).
     closed: Arc<std::sync::atomic::AtomicUsize>,
+    /// The bot's browser mode, as `Boxes::mode` reads it.
+    mode: Arc<StdMutex<Mode>>,
 }
 
 impl Rig {
@@ -53,6 +60,53 @@ impl Rig {
             assert!(tokio::time::Instant::now() < deadline, "the relay never closed {count} box connections");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+    fn set_mode(&self, mode: Mode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+    /// The fake Chrome tool's files: one line per start (`<pid> <secret>`), one per message it got.
+    fn chrome_file(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.dir.path().join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+    fn chrome_spawns(&self) -> usize {
+        self.chrome_file("chrome-spawns").len()
+    }
+    fn chrome_seen(&self) -> Vec<String> {
+        self.chrome_file("chrome-seen")
+    }
+    /// The pid and secret of the latest Chrome tool.
+    fn chrome_last(&self) -> (String, String) {
+        let last = self
+            .chrome_file("chrome-spawns")
+            .pop()
+            .expect("a Chrome tool started");
+        let (pid, secret) = last.split_once(' ').unwrap();
+        (pid.to_owned(), secret.to_owned())
+    }
+    async fn wait_chrome_seen(&self, what: &str, count: usize) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while self.chrome_seen().iter().filter(|m| *m == what).count() < count {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Chrome tool never saw {count} × {what}: {:?}",
+                self.chrome_seen()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    /// Konrad's Chrome connects (a fake extension); keep the receiver for as long as it stays connected.
+    fn chrome_connects(&self) -> (u64, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        self.boxes.chrome.connect(None)
+    }
+    fn chrome_pauses(&self, generation: u64, paused: bool) {
+        self.boxes.chrome.receive(
+            generation,
+            json!({"event":"state","paused":paused,"attached":1}),
+        );
     }
     async fn open(&self) -> Client {
         self.open_as("00112233445566778899aabbccddeeff").await
@@ -206,11 +260,82 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
         });
     }
     let boxes = Arc::new(Boxes::with_folders(vec![bin]));
+    let mode = Arc::new(StdMutex::new(Mode::Box));
+    {
+        let mode = mode.clone();
+        assert!(
+            boxes
+                .mode_of
+                .set(Arc::new(move |_: &str| *mode.lock().unwrap()))
+                .is_ok()
+        );
+        let (script, files) = (dir.path().join("chrome_tool.py"), dir.path().to_path_buf());
+        fs::write(&script, FAKE_CHROME_TOOL).unwrap();
+        assert!(
+            boxes
+                .chrome_spawn
+                .set(Arc::new(move |_: &Path| {
+                    tokio::process::Command::new("python3")
+                        .arg("-S")
+                        .arg(&script)
+                        .arg(&files)
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn()
+                }))
+                .is_ok()
+        );
+    }
     // The first run of a freshly written script can be slow on a busy Mac; find it up front.
     assert!(boxes.runtime().await.is_some());
     let socket = dir.path().join("browser.sock");
     serve_on(UnixListener::bind(&socket).unwrap(), lookup, boxes.clone(), dir.path().join("data"));
-    Rig { dir, boxes, socket, seen, asked, kill, release, closed }
+    Rig { dir, boxes, socket, seen, asked, kill, release, closed, mode }
+}
+
+/// The Chrome-mode tool in place of its container: reads the session's secret first, then speaks MCP like the
+/// fake box (`tools/call` echoes `text`; `slow` never answers; `leak` answers with the CDP endpoint's URL in an
+/// error, as Playwright's connectOverCDP logs can). Notes each start and each message in files.
+const FAKE_CHROME_TOOL: &str = r#"
+import json, os, sys
+files = sys.argv[1]
+def note(name, text):
+    with open(os.path.join(files, name), "a") as f:
+        f.write(text + "\n")
+secret = sys.stdin.readline().strip()
+note("chrome-spawns", "%d %s" % (os.getpid(), secret))
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    message = json.loads(line)
+    method = message.get("method", "reply")
+    note("chrome-seen", method)
+    if "id" not in message:
+        continue
+    params = message.get("params") or {}
+    if method == "initialize":
+        result = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake-chrome", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "browser_navigate"}, {"name": "browser_run_code_unsafe"}]}
+    elif method == "tools/call" and params.get("name") == "slow":
+        continue
+    elif method == "tools/call" and params.get("name") == "leak":
+        text = "browserType.connectOverCDP: WebSocket error: ws://127.0.0.1:9222/s/%s/devtools/browser/swarmhub 403" % secret
+        result = {"content": [{"type": "text", "text": text}], "isError": True}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": (params.get("arguments") or {}).get("text", "")}]}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}) + "\n")
+    sys.stdout.flush()
+"#;
+
+fn text_of(reply: &Value) -> &str {
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
 }
 
 async fn rig(bot: &'static str) -> Rig {
@@ -924,4 +1049,310 @@ async fn an_answer_that_cannot_be_checked_for_passwords_is_hidden() {
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(reply["id"], 3);
     assert_eq!(reply["result"]["content"][0]["text"], "[answer hidden: could not check it for passwords]");
+}
+
+// MARK: Chrome mode
+
+#[tokio::test]
+async fn chrome_offline_never_falls_back() {
+    let r = rig("chrome-offline").await;
+    r.set_mode(Mode::Chrome);
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "x")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply, tool_error(&json!(2), chrome::NOT_CONNECTED));
+    assert_eq!(
+        r.runs("chrome-offline"),
+        0,
+        "the box never starts in Chrome mode"
+    );
+    assert_eq!(r.chrome_spawns(), 0);
+}
+
+#[tokio::test]
+async fn chrome_mode_uses_the_chrome_tool() {
+    let r = rig("chrome-uses").await;
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "in chrome")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert_eq!(text_of(&reply), "in chrome");
+    assert_eq!(r.chrome_spawns(), 1);
+    assert_eq!(
+        r.chrome_seen(),
+        vec!["initialize", "notifications/initialized", "tools/call"]
+    );
+    assert_eq!(r.runs("chrome-uses"), 0);
+    assert!(r.seen().is_empty(), "{:?}", r.seen());
+    // The tool's session holds the endpoint.
+    assert!(chrome::endpoint::admits(
+        &r.boxes.chrome,
+        &r.chrome_last().1
+    ));
+}
+
+#[tokio::test]
+async fn mode_switch_restarts_the_session() {
+    let r = rig("chrome-switch").await;
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "slow", "never")).await;
+    r.wait_seen("tools/call", 1).await;
+    r.set_mode(Mode::Chrome);
+    c.send(call(3, "browser_navigate", "now chrome")).await;
+    assert_eq!(c.recv().await, tool_error(&json!(2), STOPPED));
+    let reply = c.recv().await;
+    assert_eq!(
+        reply["id"], 3,
+        "the replayed initialize's answer must not reach the client: {reply}"
+    );
+    assert_eq!(text_of(&reply), "now chrome");
+    assert_eq!(r.seen().iter().filter(|m| *m == "initialize").count(), 1);
+    assert_eq!(
+        r.chrome_seen()
+            .iter()
+            .filter(|m| *m == "initialize")
+            .count(),
+        1
+    );
+    assert_eq!(r.chrome_spawns(), 1);
+}
+
+#[tokio::test]
+async fn switching_back_to_the_box_ends_the_chrome_session() {
+    let r = rig("chrome-back").await;
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "chrome")).await;
+    assert_eq!(text_of(&c.recv().await), "chrome");
+    let (_, secret) = r.chrome_last();
+    assert!(chrome::endpoint::admits(&r.boxes.chrome, &secret));
+    r.set_mode(Mode::Box);
+    c.send(call(3, "browser_navigate", "box")).await;
+    assert_eq!(text_of(&c.recv().await), "box");
+    assert!(
+        !chrome::endpoint::admits(&r.boxes.chrome, &secret),
+        "the old Chrome session is refused after the switch"
+    );
+    assert_eq!(r.runs("chrome-back"), 1);
+}
+
+#[tokio::test]
+async fn a_revoked_chrome_session_is_started_again() {
+    let r = rig("chrome-revoked").await;
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "one")).await;
+    assert_eq!(text_of(&c.recv().await), "one");
+    // A switch away and back with no call between, or an unpair: the endpoint ended the session.
+    chrome::endpoint::revoke_all(&r.boxes.chrome);
+    c.send(call(3, "browser_navigate", "two")).await;
+    assert_eq!(text_of(&c.recv().await), "two");
+    assert_eq!(r.chrome_spawns(), 2);
+    assert!(chrome::endpoint::admits(
+        &r.boxes.chrome,
+        &r.chrome_last().1
+    ));
+}
+
+#[tokio::test]
+async fn upload_is_refused_in_chrome_mode() {
+    let r = rig("chrome-upload").await;
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_file_upload", "/tmp/x")).await;
+    assert_eq!(c.recv().await, tool_error(&json!(2), chrome::NO_UPLOAD));
+    assert_eq!(r.chrome_spawns(), 0);
+    r.set_mode(Mode::Box);
+    c.send(call(3, "browser_file_upload", "uploaded")).await;
+    assert_eq!(text_of(&c.recv().await), "uploaded");
+}
+
+#[tokio::test]
+async fn paused_chrome_refuses_even_screenshots() {
+    let r = rig("chrome-paused").await;
+    r.set_mode(Mode::Chrome);
+    let (generation, _chrome) = r.chrome_connects();
+    r.chrome_pauses(generation, true);
+    let mut c = r.open().await;
+    c.start().await;
+    for (id, tool) in [
+        (2, "browser_take_screenshot"),
+        (3, "browser_click"),
+        (4, "browser_snapshot"),
+    ] {
+        c.send(call(id, tool, "x")).await;
+        assert_eq!(
+            c.recv().await,
+            tool_error(&json!(id), chrome::CHROME_PAUSED),
+            "{tool}"
+        );
+    }
+    assert_eq!(r.chrome_spawns(), 0);
+    r.chrome_pauses(generation, false);
+    c.send(call(5, "browser_take_screenshot", "page")).await;
+    assert_eq!(text_of(&c.recv().await), "page");
+}
+
+#[tokio::test]
+async fn take_back_asks_konrad_to_unpause() {
+    let r = rig("chrome-takeback").await;
+    r.boxes.set_asked(Arc::new(|_, _| ("Ana".into(), false)));
+    r.set_mode(Mode::Chrome);
+    let (generation, _chrome) = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_take_back","arguments":{}}})).await;
+    assert_eq!(text_of(&c.recv().await), NOT_TAKEN);
+    assert_eq!(r.boxes.chrome.unpause_asked(), None);
+    r.chrome_pauses(generation, true);
+    c.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser_take_back","arguments":{}}})).await;
+    let reply = c.recv().await;
+    assert_eq!(text_of(&reply), chrome::UNPAUSE_ASKED);
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    assert_eq!(
+        r.boxes.chrome.unpause_asked().as_deref(),
+        Some("Ana asks you to switch Pause off in Chrome.")
+    );
+    assert_eq!(r.chrome_spawns(), 0);
+}
+
+#[tokio::test]
+async fn chrome_drop_mid_call_then_next_call_works() {
+    let r = rig("chrome-drop").await;
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "slow", "never")).await;
+    r.wait_chrome_seen("tools/call", 1).await;
+    let (pid, _) = r.chrome_last();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-9", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(c.recv().await, tool_error(&json!(2), chrome::DISCONNECTED));
+    c.send(call(3, "browser_navigate", "again")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(text_of(&reply), "again");
+    assert_eq!(r.chrome_spawns(), 2);
+    assert_eq!(r.runs("chrome-drop"), 0);
+}
+
+/// Real time runs while the Chrome tool (a process) starts and answers; only the idle wait is skipped.
+#[tokio::test]
+async fn chrome_upstream_is_dropped_after_idle() {
+    let r = rig("chrome-idle").await;
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "one")).await;
+    assert_eq!(text_of(&c.recv().await), "one");
+    let (_, secret) = r.chrome_last();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(15 * 60 + 1)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    // Dropped while the agent idles, not only at its next call: Chrome's debugging bar goes away.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while chrome::endpoint::admits(&r.boxes.chrome, &secret) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the idle Chrome tool was never let go"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    c.send(call(3, "browser_navigate", "two")).await;
+    assert_eq!(text_of(&c.recv().await), "two");
+    assert_eq!(r.chrome_spawns(), 2);
+}
+
+#[tokio::test]
+async fn tools_list_is_the_same_in_both_modes() {
+    for mode in [Mode::Chrome, Mode::Box] {
+        let r = rig("chrome-tools").await;
+        r.set_mode(mode);
+        let _chrome = r.chrome_connects();
+        let mut c = r.open().await;
+        c.start().await;
+        c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .await;
+        let listed = c.recv().await;
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            !names.contains(&"browser_run_code_unsafe"),
+            "{mode:?}: {names:?}"
+        );
+        assert!(names.contains(&"browser_take_back"), "{mode:?}: {names:?}");
+        assert_eq!(
+            r.chrome_spawns(),
+            usize::from(mode == Mode::Chrome),
+            "{mode:?}"
+        );
+        assert_eq!(
+            r.runs("chrome-tools"),
+            usize::from(mode == Mode::Box),
+            "{mode:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_session_secret_is_masked_in_what_the_chrome_tool_says() {
+    let r = rig("chrome-mask").await;
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "leak", "")).await;
+    let line = c.line().await.unwrap();
+    let (_, secret) = r.chrome_last();
+    assert_eq!(secret.len(), 64);
+    assert!(!line.contains(&secret), "{line}");
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        text_of(&reply),
+        "browserType.connectOverCDP: WebSocket error: ws://127.0.0.1:9222/s/…/devtools/browser/swarmhub 403"
+    );
+}
+
+#[test]
+fn only_a_session_path_is_masked() {
+    let secret = "0123456789abcdef".repeat(4);
+    assert_eq!(
+        mask_session(format!("a /s/{secret}/x /s/{secret}").as_bytes()),
+        "a /s/…/x /s/…".as_bytes()
+    );
+    // Not 64 lowercase hex: left alone.
+    let upper = secret.to_uppercase();
+    for line in [
+        format!("/s/{upper}"),
+        format!("/s/{}", &secret[..63]),
+        "/s/".to_string(),
+    ] {
+        assert_eq!(mask_session(line.as_bytes()), line.as_bytes());
+    }
 }

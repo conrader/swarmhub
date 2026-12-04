@@ -82,6 +82,14 @@ impl Access {
         self.epoch.send_modify(|epoch| *epoch += 1);
     }
 
+    /// Ends the current session, whichever it is.
+    fn end_all(&self) {
+        let mut current = self.secret.lock().unwrap();
+        if current.take().is_some() {
+            self.epoch.send_modify(|epoch| *epoch += 1);
+        }
+    }
+
     /// Ends this secret's session, only while it is still the current one.
     fn end(&self, secret: &str) {
         let mut current = self.secret.lock().unwrap();
@@ -123,8 +131,14 @@ pub(crate) fn revoke(link: &Link, secret: &str) {
     link.cdp.end(secret);
 }
 
+/// Ends whatever session holds the endpoint: a switch to the box, an unpair or a new holder bot, from places
+/// that do not hold the session's `ChromeTool`. Its relay sees the session gone at its next call and starts a
+/// new one if Chrome mode still applies.
+pub(crate) fn revoke_all(link: &Link) {
+    link.cdp.end_all();
+}
+
 /// Whether this secret opens the endpoint now.
-#[cfg(test)]
 pub(crate) fn admits(link: &Link, secret: &str) -> bool {
     link.cdp.admit(secret).is_some()
 }

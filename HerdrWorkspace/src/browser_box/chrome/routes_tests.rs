@@ -824,3 +824,40 @@ fn pairing_requests_keep_one_waiting() {
     );
     assert_eq!(second_answer.try_recv(), Ok(true));
 }
+
+#[tokio::test]
+async fn switching_to_the_box_unpairing_or_a_new_holder_ends_the_chrome_session() {
+    use crate::browser_box::chrome::endpoint::{admits, mint};
+    let r = rig(&["ana", "ben"]).await;
+    let link = r.w.browser_boxes.chrome.clone();
+    // Choosing Chrome again leaves a running session alone.
+    let secret = mint(&link);
+    assert_eq!(
+        r.post("/api/browser-chrome/mode", json!({"mode":"chrome"}))
+            .await
+            .0,
+        200
+    );
+    assert!(admits(&link, &secret));
+    assert_eq!(
+        r.post("/api/browser-chrome/mode", json!({"mode":"box"}))
+            .await
+            .0,
+        200
+    );
+    assert!(
+        !admits(&link, &secret),
+        "a switch to the box ends the session"
+    );
+
+    let secret = mint(&link);
+    assert_eq!(r.post("/api/browser-chrome/unpair", json!({})).await.0, 200);
+    assert!(!admits(&link, &secret), "unpair ends the session");
+
+    let secret = mint(&link);
+    let (status, body) = r
+        .post("/api/browser-box/bot", json!({"bot": id_of("ben")}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!admits(&link, &secret), "a new holder ends the session");
+}

@@ -79,6 +79,10 @@ async fn set(State(w): State<Workspace>, Json(set): Json<SetMode>) -> Result<Res
         let why = crate::browser_box::not_holder(None);
         return Ok((StatusCode::CONFLICT, Json(json!({"error":why}))).into_response());
     }
+    if set.mode == Mode::Box {
+        // The Chrome session ends now, not at the bot's next call.
+        super::endpoint::revoke_all(&w.browser_boxes.chrome);
+    }
     Ok(Json(status_of(&w)?).into_response())
 }
 
@@ -116,6 +120,7 @@ async fn unpair(State(w): State<Workspace>) -> Result<Json<Value>, ApiError> {
     pairing::unpair(&*w.history.db()?).map_err(StoreError::from)?;
     w.browser_boxes.chrome.deny_pairing();
     w.browser_boxes.chrome.kick();
+    super::endpoint::revoke_all(&w.browser_boxes.chrome);
     eprintln!("Browser Box: Chrome unpaired");
     Ok(Json(status_of(&w)?))
 }

@@ -251,7 +251,6 @@ pub(crate) struct Boxes {
     /// The extension's connection to Konrad's Chrome (one per server).
     pub(crate) chrome: Arc<chrome::Link>,
     /// Which browser each bot uses; set by the bridge, unset reads as the box.
-    #[allow(dead_code)]
     pub(crate) mode_of: std::sync::OnceLock<chrome::ModeOf>,
     /// Starts a Chrome-mode tool in place of the container runtime (tests).
     pub(crate) chrome_spawn: std::sync::OnceLock<ChromeSpawn>,
@@ -475,6 +474,13 @@ impl Boxes {
     /// The bot's name and whether the person wrote to it since `since_ms` (unset: no).
     fn asked(&self, bot: &str, since_ms: i64) -> (String, bool) {
         self.asked.get().map_or_else(|| ("The bot".into(), false), |asked| asked(bot, since_ms))
+    }
+
+    /// The bot's browser, read at each call (`chrome::mode`); unset reads as the box.
+    pub(crate) fn mode(&self, bot: &str) -> chrome::Mode {
+        self.mode_of
+            .get()
+            .map_or(chrome::Mode::Box, |mode_of| mode_of(bot))
     }
 
     fn check_present(&self, bot: &str) -> Result<(), String> {
@@ -759,8 +765,6 @@ impl Boxes {
     /// older session's). The secret is written as the first line of the returned stdin, so the caller's MCP
     /// traffic follows it; it is in no argv, environment of the CLI, file or message. Same checks as `ensure`;
     /// a leftover tool of the bot is removed first. Drop the stdin with the `ChromeTool`.
-    // Task 6's relay starts it in Chrome mode.
-    #[allow(dead_code)]
     pub(crate) async fn start_chrome_tool(
         self: &Arc<Self>,
         data: &Path,
@@ -1025,6 +1029,18 @@ impl Boxes {
             self.running.lock().unwrap().iter().map(|(bot, r)| (bot.clone(), quiet(r))).collect();
         let candidates: Vec<String> =
             running.into_iter().filter(|(bot, quiet)| *quiet || lost(bot)).map(|(bot, _)| bot).collect();
+        // The current Chrome session (the newest tool's) ends when its bot lost the browser by a path that did
+        // not end it (a removed bot, the main role moving).
+        let newest = self
+            .chrome_tools
+            .lock()
+            .unwrap()
+            .iter()
+            .max_by_key(|(_, generation)| **generation)
+            .map(|(bot, _)| bot.clone());
+        if newest.is_some_and(|bot| lost(&bot)) {
+            chrome::endpoint::revoke_all(&self.chrome);
+        }
         for bot in candidates {
             let lock = self.start_lock(&bot);
             let _stopping = lock.lock().await;
@@ -1117,6 +1133,14 @@ pub(crate) struct ChromeTool {
 impl std::fmt::Debug for ChromeTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ChromeTool(..)")
+    }
+}
+
+impl ChromeTool {
+    /// Whether its session still holds the endpoint: a newer session, a switch to the box, an unpair or a new
+    /// holder (`chrome::endpoint::revoke_all`) ends it.
+    pub(crate) fn current(&self) -> bool {
+        chrome::endpoint::admits(&self.boxes.chrome, &self.secret)
     }
 }
 
@@ -1285,6 +1309,15 @@ pub(crate) fn start_serving(w: Workspace) {
     w.browser_boxes.set_zone(Arc::new(move || {
         let db = history.db().ok()?;
         crate::bots::Settings::load(&db).ok().map(|set| set.timezone)
+    }));
+    let history = w.history.clone();
+    // An unreadable store reads as the box, like a missing key; the relay still never falls back on its own.
+    let _ = w.browser_boxes.mode_of.set(Arc::new(move |bot| {
+        history
+            .db()
+            .ok()
+            .and_then(|db| chrome::mode(&db, bot).ok())
+            .unwrap_or(chrome::Mode::Box)
     }));
     // Taken before the socket opens: no start can run until the leftovers are gone.
     let cleanup = w.browser_boxes.cleanup_at_start(data(&w).to_path_buf());
@@ -1692,6 +1725,37 @@ exec python3 -S '{fixture}' "$@"
         assert!(f.log().is_empty(), "{:#?}", f.log());
         drop((stdin, tool));
         assert!(!chrome::endpoint::admits(&f.boxes.chrome, &secret));
+    }
+
+    #[tokio::test]
+    async fn the_sweep_ends_the_chrome_session_of_a_bot_that_lost_the_browser() {
+        let f = fake(true, "").await;
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_lost = lost.clone();
+        f.boxes.set_present(Arc::new(move |_: &str| {
+            if is_lost.load(Ordering::SeqCst) {
+                Err("Shop holds the Browser Box; hand browser work to Shop.".into())
+            } else {
+                Ok(())
+            }
+        }));
+        let spawn: ChromeSpawn = Arc::new(|_: &Path| {
+            tokio::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+        });
+        assert!(f.boxes.chrome_spawn.set(spawn).is_ok());
+        let (stdin, stdout, tool) = f.boxes.start_chrome_tool(&f.data(), "ana").await.unwrap();
+        let secret = next_line(&mut BufReader::new(stdout)).await;
+        f.boxes.sweep(&f.data()).await;
+        assert!(tool.current(), "the holder's session stays");
+        lost.store(true, Ordering::SeqCst);
+        f.boxes.sweep(&f.data()).await;
+        assert!(!tool.current());
+        assert!(!chrome::endpoint::admits(&f.boxes.chrome, &secret));
+        drop((stdin, tool));
     }
 
     #[tokio::test]
