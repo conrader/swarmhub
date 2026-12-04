@@ -234,6 +234,9 @@ import UserNotifications
     let chatScroll = ChatScrollModel()
     let keyStore: any KeyStore; let defaults: UserDefaults
     /// Turn bookkeeping, the token autosave interval and the connectivity events (injectable).
+    /// How long lines sent in a quick burst wait for one more (`AppStore+BurstHold.swift`); `.zero` holds nothing.
+    /// Tests that do not look at bursts run with `.zero`, so their sends go out at once.
+    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(2)
     let turns = TurnBook(); var autosaveInterval: Duration = .seconds(2); var connectivity: (any ConnectivitySource)?
     /// The summaries being made for imported bots' handoffs (`AppStore+GrokHandoff.swift`).
     let grokHandoffs = GrokHandoffBook()
@@ -480,7 +483,11 @@ import UserNotifications
     @discardableResult func send(text: String, attachments: [ChatAttachment] = []) -> Bool {
         guard storeRestoreOffer == nil, let bot = selectedBot, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
         if bot.backend == .herdr, !validateHerdrDraft(text, attachments: attachments, bot: bot) { return false }
-        guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true) else { return false }
+        if burstEligible(bot, replyToID: replyTo?.id) {
+            guard holdForBurst(text: text, attachments: attachments, bot: bot, replyToID: replyTo?.id) else { return false }
+        } else {
+            guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true) else { return false }
+        }
         replyTo = nil
         return true
     }
@@ -492,10 +499,11 @@ import UserNotifications
         if bot.backend == .herdr, !validateHerdrDraft(user.modelText, attachments: attachments, bot: bot) { return false }
         return dispatch(user, bot: bot, conversation: conversation, waitWhenFull: waitWhenFull)
     }
-    /// Sends an already built user row: quote, goal handling, then steer, wait or start. `user` must not be in
-    /// `conversation.messages` (it is removed if it is). A refusal leaves the conversation as it was.
+    /// Sends an already built user row: quote, goal handling, then steer, wait or start. `user` is not meant to be in
+    /// `conversation.messages`: dispatch removes it first, whatever the outcome. A refusal leaves the rest of the
+    /// conversation as it was.
     @discardableResult func dispatch(_ user: ChatMessage, bot: Bot, conversation: any Conversation, waitWhenFull: Bool) -> Bool {
-        conversation.messages.removeAll { $0 === user }
+        if conversation.messages.contains(where: { $0 === user }) { conversation.messages.removeAll { $0 === user } }
         let attachments = user.attachments, replyToID = user.replyToID, metadata = user.metadata
         guard bots.contains(where: { $0 === bot }), conversation === bot else { return false }
         if !user.isDraftApproval, let id = replyToID, user.metadata[ChoiceReply.quoteKey] == nil,
@@ -588,15 +596,17 @@ import UserNotifications
         return accepted
     }
     func validateHerdrDraft(_ text: String, attachments: [ChatAttachment], bot: Bot? = nil) -> Bool {
-        do {
-            try HerdrClient.validateMessage(text)
-            try HerdrClient.TaskFile.validate(attachments.map(attachmentEncoder.taskFile(for:)))
-            if let bot, bot.messages.allSatisfy({ $0.role != .assistant }), let backend = try? herdrBackend(for: bot) {
-                try HerdrClient.validateMessage(text, limit: HerdrClient.firstMessageBudget(
-                    instructions: backend.launchInstructions, hasFiles: !attachments.isEmpty))
-            }
-            return true
-        } catch { presentError(error.localizedDescription, reason: .send, bot: bot); return false }
+        do { try checkHerdrDraft(text, attachments: attachments, bot: bot); return true }
+        catch { presentError(error.localizedDescription, reason: .send, bot: bot); return false }
+    }
+    /// What `validateHerdrDraft` checks, without telling the person.
+    func checkHerdrDraft(_ text: String, attachments: [ChatAttachment], bot: Bot? = nil) throws {
+        try HerdrClient.validateMessage(text)
+        try HerdrClient.TaskFile.validate(attachments.map(attachmentEncoder.taskFile(for:)))
+        if let bot, bot.messages.allSatisfy({ $0.role != .assistant }), let backend = try? herdrBackend(for: bot) {
+            try HerdrClient.validateMessage(text, limit: HerdrClient.firstMessageBudget(
+                instructions: backend.launchInstructions, hasFiles: !attachments.isEmpty))
+        }
     }
 
     /// Starts the turn answering `user`, a row of `conversation`. The reply goes right under it and the turn sends the

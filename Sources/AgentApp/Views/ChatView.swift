@@ -180,7 +180,10 @@ struct ChatView: View {
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 if bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
             }
-            .onChange(of: draft) { _, value in store.drafts.set(value, for: bot.id) }
+            .onChange(of: draft) { _, value in
+                store.drafts.set(value, for: bot.id)
+                if !value.isEmpty { store.noteComposerTyping(bot) }
+            }
             .onChange(of: store.pendingComposerAttachment) { _, _ in takePendingAttachment() }
     }
     private var missionButton: some View {
@@ -311,6 +314,8 @@ struct ChatView: View {
     private func send() {
         guard store.openConversation === bot else { return }
         let value = draft, items = intake.items
+        // Enter on an empty composer sends the lines held from a quick burst at once.
+        if value.isEmpty, items.isEmpty, store.turns.bursts[bot.id] != nil { store.flushBurst(for: bot); return }
         guard !intake.isReading, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else { return }
         // The bubble shows at once. Whether the server takes files is checked by the turn itself, which reads the
         // workspace anyway (`HerdrClient.deliver`), and a refusal shows on the message's row.
