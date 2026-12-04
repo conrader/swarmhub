@@ -10,6 +10,7 @@ mod app_layout;
 mod appearance;
 mod approval_rules;
 mod command_reviewer;
+mod quick_ack;
 mod project_command_rules;
 mod approvals;
 mod attention;
