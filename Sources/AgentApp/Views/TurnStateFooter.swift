@@ -43,10 +43,12 @@ extension ChatMessage {
 }
 
 extension AppStore {
-    /// The sidebar badge covers undelivered messages, incomplete replies and unconfirmed stops.
+    /// The sidebar badge covers undelivered messages, incomplete replies, unconfirmed stops and unanswered cards.
     func needsAttention(_ bot: Bot) -> Bool {
         // An agent that waits for an answer in its terminal needs the person, whatever its last reply says.
         if herdrPrompts[bot.id] != nil || !pendingHerdrSleepRequests(for: bot).isEmpty { return true }
+        // A question, draft message or Page draft that waits for an answer, anywhere in the chat.
+        if !attentionCache.openCards(in: .bot(bot)).isEmpty { return true }
         return bot.messages.last(where: { $0.role == .assistant })?.needsTurnAttention == true
     }
 }
