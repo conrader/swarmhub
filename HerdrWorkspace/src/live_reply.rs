@@ -123,6 +123,17 @@ impl Drafts {
         Ok(self.lock().map_err(|_| StoreError)?.tools.helper_activity(key, since_ms))
     }
 
+    /// The tool calls of a launch that ended (`tool_activity::Activity::take_count`).
+    pub(crate) fn ended_tool_calls(&self, key: &str) -> Result<Option<u64>, StoreError> {
+        Ok(self.lock().map_err(|_| StoreError)?.tools.take_count(key))
+    }
+
+    /// As if a hook had reported this tool call on the live socket.
+    #[cfg(test)]
+    pub(crate) fn apply_tool(&self, frame: crate::tool_activity::Frame) {
+        self.lock().unwrap().tools.apply(frame, crate::history::now().max(0) as u64);
+    }
+
     /// The same reading `/draft` returns for this launch.
     pub(crate) fn preview(&self, key: &str) -> Result<Preview, StoreError> {
         Ok(self.lock().map_err(|_| StoreError)?.preview(key))

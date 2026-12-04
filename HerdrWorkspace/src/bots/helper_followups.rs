@@ -96,6 +96,16 @@ pub(crate) fn check(
     super::write(history, |ctx| stage(ctx, core, &ended))
 }
 
+struct Ready {
+    task: i64,
+    instruction: String,
+    bot: String,
+    name: String,
+    answer: Option<String>,
+    source: Option<String>,
+    shared: bool,
+}
+
 fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
     // Bound each reply to the assignment which requested it, even if the helper is reused before the sweep.
     let mut rows = ctx
@@ -103,34 +113,44 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
         .prepare_cached(include_str!("helper-followups-ready.sql"))?;
     let ready = rows
         .query_map(params![core, ended_tasks], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-            ))
+            Ok(Ready {
+                task: row.get(0)?,
+                instruction: row.get(1)?,
+                bot: row.get(2)?,
+                name: row.get(3)?,
+                answer: row.get(4)?,
+                source: row.get(6)?,
+                shared: row.get(8)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (task, instruction, bot, name, answer) in ready {
-        let text = match answer {
+    for item in ready {
+        let steps = format!("Your saved next step: {}", item.instruction);
+        let name = &item.name;
+        let text = match &item.answer {
             Some(reply) => {
                 let reply: String = reply
                     .chars()
                     .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
                     .collect();
-                format!(
-                    "[From SwarmHub] Your helper {name} finished its assignment. Your saved next step: {instruction}\n\nHelper reply (up to 2,000 characters):\n{reply}"
-                )
+                let opening = if item.source.as_deref() == Some(crate::helpers::STOPPED_SOURCE) {
+                    format!("Your helper {name} was stopped before it gave a final answer. Its last output is below: check it before you go on.")
+                } else {
+                    format!("Your helper {name} finished its assignment.")
+                };
+                format!("[From SwarmHub] {opening} {steps}\n\nHelper reply (up to 2,000 characters):\n{reply}")
             }
+            None if item.shared => format!(
+                "[From SwarmHub] Your helper {name} closed without a separate answer to your later message. The answer it gave after that message (already sent to you) may cover it. {steps}"
+            ),
             None => format!(
-                "[From SwarmHub] Your helper {name} closed or moved on without a saved answer to this assignment. Check its result before continuing your saved next step: {instruction}"
+                "[From SwarmHub] Your helper {name} closed without a saved answer to this assignment. Check its result before continuing. {steps}"
             ),
         };
         let outbox = rules::post(
             ctx,
             rules::Post {
-                bot: &bot,
+                bot: &item.bot,
                 text: &text,
                 cause: "outcome",
                 ..Default::default()
@@ -138,7 +158,7 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
         )?;
         ctx.db.execute(
             "UPDATE helper_followups SET outbox=?2 WHERE task=?1",
-            params![task, outbox],
+            params![item.task, outbox],
         )?;
     }
     Ok(())
@@ -171,7 +191,9 @@ mod tests {
             .db()
             .unwrap()
             .execute_batch(
-                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                  VALUES('core','child-key','helper','reply','received','FIRST RESULT',3);
+             INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
                   VALUES('core','t2',2,'helper','task','sent','second assignment',3);
              INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
                   VALUES('core','child-key','helper','reply','received','SECOND RESULT',4);",
@@ -193,7 +215,7 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(rows.len(), 2);
-        assert!(rows[0].contains("without a saved answer") && !rows[0].contains("SECOND RESULT"));
+        assert!(rows[0].contains("verify first") && rows[0].contains("FIRST RESULT") && !rows[0].contains("SECOND RESULT"));
         assert!(rows[1].contains("verify second") && rows[1].contains("SECOND RESULT"));
         assert!(pending(&history).unwrap().is_empty());
         // This is the bot's own next step, including when messages from peers are off.
@@ -225,5 +247,87 @@ mod tests {
             .unwrap();
         assert_eq!(dropped, 1);
         assert!(delivery.check_outbox(&history).is_err());
+    }
+
+    /// On DMT (2 to 4 Dec) most "closed or moved on without a saved answer" notes came seconds after the bot sent
+    /// its helper a further message while the helper still worked: the helper's next answer covered both, and it
+    /// came minutes later. An assignment waits for that answer, and one answer resumes the bot once.
+    #[test]
+    fn a_further_message_to_a_working_helper_does_not_end_its_assignment() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        history.db().unwrap().execute_batch(
+            "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+             INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                  (1,'parent-key','core','t1',1,'parent','task','sent','parent work',1),
+                  (2,'child-key','core','t2',2,'helper','task','sent','first assignment',2);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                  VALUES(2,'parent-key','sampler','easy','code','default');",
+        ).unwrap();
+        register(&history, "parent-key", "sampler", "verify first").unwrap();
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                  VALUES(3,'core','t2',2,'helper','task','sent','also check the docs',3);",
+        ).unwrap();
+        register(&history, "parent-key", "sampler", "verify docs").unwrap();
+        let outbox = |history: &History| -> Vec<String> {
+            history.db().unwrap()
+                .prepare("SELECT text FROM bot_outbox WHERE bot='owner' ORDER BY id").unwrap()
+                .query_map([], |row| row.get::<_, String>(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        super::super::write(&history, |ctx| stage(ctx, "core", "[]")).unwrap();
+        assert!(outbox(&history).is_empty(), "{:?}", outbox(&history));
+        assert_eq!(pending(&history).unwrap().len(), 2);
+
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                  VALUES('core','child-key','helper','reply','received','BOTH DONE',4);",
+        ).unwrap();
+        for _ in 0..2 {
+            super::super::write(&history, |ctx| stage(ctx, "core", "[]")).unwrap();
+        }
+        let rows = outbox(&history);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].contains("finished its assignment") && rows[0].contains("verify first")
+                && rows[0].contains("BOTH DONE") && !rows[0].contains("without a saved answer"),
+            "{}", rows[0]
+        );
+        // The later message waits for an answer of its own, and that answer is forwarded on its own.
+        assert_eq!(pending(&history).unwrap().len(), 1);
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                  VALUES('core','child-key','helper','reply','received','DOCS CHECKED',5);",
+        ).unwrap();
+        super::super::write(&history, |ctx| stage(ctx, "core", "[]")).unwrap();
+        let rows = outbox(&history);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[1].contains("verify docs") && rows[1].contains("DOCS CHECKED") && !rows[1].contains("BOTH DONE"), "{}", rows[1]);
+
+        // A helper that ends without a separate answer to a later message: the bot is told its earlier answer,
+        // which came after that message, may cover it.
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                  VALUES(20,'core','t2',2,'helper','task','sent','and the changelog',6);",
+        ).unwrap();
+        register(&history, "parent-key", "sampler", "verify notes").unwrap();
+        history.db().unwrap().execute_batch(
+            "INSERT INTO journal(id,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                  VALUES(21,'core','t2',2,'helper','task','sent','and the readme',7);
+             INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+                  VALUES('core','child-key','helper','reply','received','NOTES DONE',8);",
+        ).unwrap();
+        register(&history, "parent-key", "sampler", "verify readme").unwrap();
+        super::super::write(&history, |ctx| stage(ctx, "core", "[21]")).unwrap();
+        let rows = outbox(&history);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[2].contains("verify notes") && rows[2].contains("NOTES DONE"), "{}", rows[2]);
+        assert!(
+            rows[3].contains("verify readme") && rows[3].contains("closed without a separate answer")
+                && rows[3].contains("may cover it"),
+            "{}", rows[3]
+        );
+        assert!(pending(&history).unwrap().is_empty());
     }
 }

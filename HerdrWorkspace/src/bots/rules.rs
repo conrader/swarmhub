@@ -1174,6 +1174,7 @@ pub(crate) fn rode(ctx: &Ctx<'_>, rows: &[i64], carrier: Option<i64>, task: i64)
         )? == 1 {
             typed(ctx, *row)?;
         }
+        ctx.db.execute("DELETE FROM bot_state WHERE key='riding:'||?1", [row])?;
     }
     Ok(())
 }
@@ -1307,16 +1308,68 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     for id in &late {
         expire_pending(ctx, *id)?;
     }
-    Ok(jobs + uncertain + late.len())
+    // A held result whose week is over is given up, whether it still waits for a turn to ride with or was
+    // released to go alone at an idle moment.
+    let spent: Vec<i64> = ctx.db.prepare_cached(
+        "SELECT o.id FROM bot_outbox o JOIN bot_state s ON s.key='held_outcome:'||o.id
+         WHERE o.state IN ('deferred','pending') AND CAST(s.value AS INTEGER)<=?1 ORDER BY o.id",
+    )?.query_map([ctx.now], |row| row.get(0))?.collect::<Result<_, _>>()?;
+    for id in &spent {
+        ctx.db.execute("UPDATE bot_outbox SET state='pending' WHERE id=?1", [id])?;
+        untyped(ctx, *id, HELD_EXPIRED)?;
+    }
+    ctx.db.execute(
+        "DELETE FROM bot_state WHERE key LIKE 'riding:%' AND (CAST(value AS INTEGER)<=?1-3600000
+           OR NOT EXISTS (SELECT 1 FROM bot_outbox WHERE id=CAST(substr(bot_state.key,8) AS INTEGER)
+                          AND state='deferred'))",
+        [ctx.now],
+    )?;
+    ctx.db.execute(
+        "DELETE FROM bot_state WHERE key LIKE 'held_outcome:%' AND NOT EXISTS (SELECT 1 FROM bot_outbox
+         WHERE id=CAST(substr(bot_state.key,14) AS INTEGER) AND state IN ('pending','typing','deferred'))",
+        [],
+    )?;
+    Ok(jobs + uncertain + late.len() + spent.len())
+}
+
+/// How long a result whose agent stays busy is kept for it before it is given up.
+pub(crate) const HOLD_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+const HELD_EXPIRED: &str = "its agent was busy every time for 7 days.";
+
+/// A result (an outcome that answers no message) whose agent was busy through its delivery window is never
+/// dropped for that: it waits as a quiet note that rides with the bot's next turn, or goes on its own at the
+/// agent's next idle moment (`desk::update_turn`). A week after it was queued it is given up.
+fn hold_result(ctx: &Ctx<'_>, id: i64, created_ms: i64) -> rusqlite::Result<bool> {
+    if ctx.now >= created_ms.saturating_add(HOLD_MS) {
+        return Ok(false);
+    }
+    ctx.db.execute(
+        "UPDATE bot_outbox SET state='deferred',retry_after_ms=0 WHERE id=?1 AND state='pending'",
+        [id],
+    )?;
+    ctx.db.execute("DELETE FROM bot_outbox_busy WHERE outbox=?1", [id])?;
+    ctx.db.execute(
+        "INSERT OR IGNORE INTO bot_state(key,value) VALUES('held_outcome:'||?1,?2)",
+        params![id, (created_ms + HOLD_MS).to_string()],
+    )?;
+    Ok(true)
 }
 
 fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
-    let (window_ms, woke, reason): (i64, bool, Option<String>) = ctx.db.query_row(
-        "SELECT o.give_up_ms-coalesce(w.wake_ms,o.created_ms), w.wake_ms IS NOT NULL, b.reason
+    let (window_ms, woke, reason, result, created_ms, held): (i64, bool, Option<String>, bool, i64, bool) = ctx.db.query_row(
+        "SELECT o.give_up_ms-coalesce(w.wake_ms,o.created_ms), w.wake_ms IS NOT NULL, b.reason,
+                o.cause='outcome' AND o.message IS NULL, o.created_ms,
+                EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||o.id)
          FROM bot_outbox o LEFT JOIN bot_outbox_wake w ON w.outbox=o.id
          LEFT JOIN bot_outbox_busy b ON b.outbox=o.id WHERE o.id=?1",
-        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
     )?;
+    if result && (held || matches!(reason.as_deref(), Some("working" | "ready" | "prompt"))) {
+        if hold_result(ctx, id, created_ms)? {
+            return Ok(());
+        }
+        return untyped(ctx, id, HELD_EXPIRED);
+    }
     let mut window = notes::span(window_ms.max(0) as u64 / 1000);
     if woke { window.push_str(" after wake"); }
     let why = match reason.as_deref() {

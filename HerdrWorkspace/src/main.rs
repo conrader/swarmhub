@@ -72,6 +72,8 @@ mod routine_proposals;
 mod routine_routes;
 mod routines;
 mod runtimes;
+mod secret_mask;
+mod session_metrics;
 mod search;
 mod service;
 mod session_usage;
@@ -399,6 +401,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(routine_proposals::routes())
         .merge(memory_proposals::routes())
         .merge(email_drafts::routes())
+        .merge(session_metrics::routes())
         .merge(runtimes::model_discovery::routes())
         .merge(runtime_account::routes().merge(ai_sign_in::routes()))
         .merge(opencode_agent::models::routes())
@@ -1205,10 +1208,11 @@ async fn launch_agent(
             &hints,
         )?
     } else {
+        // The agent is launched with the real task; the saved copy hides secret-shaped text (`secret_mask`).
         w.history.start_launch(
             &hello.core.id,
             &body.name,
-            &body.task,
+            &secret_mask::mask(&body.task),
             body.profile_id,
             &runtime,
             &instructions,
@@ -1681,10 +1685,11 @@ async fn send_message(
         ))
         .filter(|instruction| base.as_ref().is_some_and(|base| base.len() + instruction.len() + 32 <= 16_384));
     core::validate_task(base.as_deref().unwrap_or(&text))?;
+    // A token the person pasted is typed to the agent for this turn, but kept out of the saved history.
     let (record, token) = w.history.start_task(
         &hello.core.id,
         &agent,
-        &body.text,
+        &secret_mask::mask(&body.text),
         quote.as_ref(),
         instruction.is_some(),
         &files,

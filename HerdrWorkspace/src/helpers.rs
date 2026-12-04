@@ -37,12 +37,14 @@ pub(crate) mod cli;
 pub(crate) mod policy;
 mod record;
 mod native_threads;
+mod salvage;
 mod settings;
 mod spool;
 
 use record::{Admitted, RECENT_LAUNCHES, View, Wanted, admit, list_text, one_line, read_text, views};
 pub(crate) use record::{ParentRef, archived_parents, parents, session_parents};
 pub(crate) use spool::{ENV as SPOOL_ENV, directory as spool_directory};
+pub(crate) use salvage::SOURCE as STOPPED_SOURCE;
 
 #[cfg(test)]
 pub(crate) mod fixture {
@@ -264,7 +266,7 @@ pub(crate) fn start_serving(w: Workspace) {
 /// Stops each helper whose time is up under the policy: it answered a while ago and is idle, or it has gone too
 /// long without answering. It goes by the saved tasks and replies and Core's terminal list alone, so a workspace
 /// restart changes nothing.
-async fn stop_answered(w: &Workspace) {
+pub(crate) async fn stop_answered(w: &Workspace) {
     if !record::any(&w.history).unwrap_or(false) {
         return;
     }
@@ -280,6 +282,9 @@ async fn stop_answered(w: &Workspace) {
     if let Err(error) = crate::bots::helper_followups::check(&w.history, &hello.core.id, &agents, followups) {
         eprintln!("Could not queue a helper follow-up: {error:?}");
     }
+    if let Err(error) = crate::session_metrics::close_ended_helpers(&w.history, &hello.core.id, &agents, &w.drafts) {
+        eprintln!("Could not record how long a helper ran: {error:?}");
+    }
     let Ok(due) = record::overdue(
         &w.history,
         &hello.core.id,
@@ -289,8 +294,38 @@ async fn stop_answered(w: &Workspace) {
     ) else {
         return;
     };
-    for helper in due {
+    for (helper, unanswered_task) in due {
+        if let Some(task) = unanswered_task {
+            save_last_output(w, helper, task, unanswered).await;
+        }
         let _ = w.core.end(helper).await;
+    }
+}
+
+/// A helper about to be stopped for going `seconds` without an answer to `task`: what it did so far becomes its
+/// answer (`salvage`), so neither its work nor its saved follow-up is lost.
+async fn save_last_output(w: &Workspace, helper: &Terminal, task: i64, seconds: u64) {
+    let Some(key) = helper.launch_key() else { return };
+    let preview = w.drafts.preview(key).ok();
+    let draft = preview.as_ref().and_then(|preview| preview.draft.as_ref()).map(|draft| draft.text.clone());
+    let edited: Vec<String> = preview
+        .iter()
+        .flat_map(|preview| preview.tools.iter())
+        .map(crate::tool_activity::Call::label)
+        .filter(|label| label.starts_with("Edit · "))
+        .map(|label| label["Edit · ".len()..].to_owned())
+        .fold(Vec::new(), |mut names, name| {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+            names
+        });
+    let screen = w.core.output(helper).await.ok().map(|output| output.text);
+    let saved = salvage::saved_files(&w.history, key, task).unwrap_or_default();
+    // A helper's screen and draft may show a token it used; the saved answer never keeps it.
+    let text = crate::secret_mask::mask(&salvage::text(seconds, draft.as_deref(), screen.as_deref(), &saved, &edited));
+    if let Err(error) = salvage::save(&w.history, key, task, &text) {
+        eprintln!("Could not save a stopped helper's last output: {error:?}");
     }
 }
 
