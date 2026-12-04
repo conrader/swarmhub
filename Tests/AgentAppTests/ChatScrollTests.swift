@@ -294,3 +294,35 @@ import Testing
     viewport.show(chat, order: rows.map(\.id), model: model, rows: rows)
     #expect(viewport.destination == .row(rows[5].id, .top))
 }
+
+// A chat at its newest stays there: only the person scrolling up takes it away from the bottom.
+@Test func aChatAtItsNewestStaysPinnedWhenItsOwnLayoutMovesTheBottomOutOfView() {
+    var pin = ChatPin()
+    // Rows measured late, a swapped bubble or a page laid out after the scroll: the view goes back to the bottom.
+    #expect(pin.observed(atBottom: false, following: true, holds: false, hasLater: false) == .scrollToBottom)
+    #expect(pin.observed(atBottom: false, following: true, holds: false, hasLater: true) == .newestPage)
+    // A text selection holds the view: nothing moves, and the chat is not counted as scrolled up.
+    #expect(pin.observed(atBottom: false, following: true, holds: true, hasLater: false) == .hold)
+    #expect(pin.observed(atBottom: true, following: true, holds: false, hasLater: false) == .record)
+}
+
+@Test func onlyThePersonScrollingUpLeavesTheBottom() {
+    var pin = ChatPin()
+    pin.scrolled(delta: -3)
+    #expect(pin.observed(atBottom: false, following: true, holds: false, hasLater: false) == .scrollToBottom, "scrolling down is not reading older messages")
+    pin.scrolled(delta: 4)
+    #expect(pin.observed(atBottom: false, following: true, holds: false, hasLater: false) == .record, "the person reads older messages: the position is theirs")
+    // Back at the bottom by hand: pinned again, and later layout keeps it there.
+    #expect(pin.observed(atBottom: true, following: true, holds: false, hasLater: false) == .record)
+    #expect(pin.observed(atBottom: false, following: true, holds: false, hasLater: false) == .scrollToBottom)
+    // Sending or Jump to latest pins it too.
+    pin.scrolled(delta: 4); pin.pinned()
+    #expect(pin.observed(atBottom: false, following: true, holds: false, hasLater: false) == .scrollToBottom)
+}
+
+@Test func aChatAwayFromItsNewestKeepsWhereThePersonIs() {
+    var pin = ChatPin()
+    // Opened at a saved or unread row, a found message or an earlier page: not following, the position is recorded.
+    #expect(pin.observed(atBottom: false, following: false, holds: false, hasLater: true) == .record)
+    #expect(pin.observed(atBottom: false, following: false, holds: false, hasLater: false) == .record)
+}

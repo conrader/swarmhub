@@ -118,3 +118,37 @@ struct ChatMessageLocation: Equatable, Sendable {
 
     private func setAway(_ id: UUID, _ value: Int?) { if away[id] != value { away[id] = value } }
 }
+
+/// Whether a chat that follows its newest message stays at the bottom. Being away from the bottom is the person's
+/// choice, never the layout's: rows measured after the scroll, a bubble swapped or merged, a page laid out a frame
+/// later all move the bottom out of view, and the view goes back to it. Only scrolling up (wheel, trackpad, scroller,
+/// keys) leaves the bottom; sending, Jump to latest or scrolling back down pins it again.
+struct ChatPin: Equatable {
+    enum Step: Equatable {
+        /// Record what the view shows as the person's position (at the bottom, or where they scrolled to).
+        case record
+        /// The chat follows its newest message: scroll back to the bottom.
+        case scrollToBottom
+        /// As scrollToBottom, but the newest rows are not on the page: lay out the newest page first.
+        case newestPage
+        /// A text selection holds the view: neither move it nor count it as scrolled up.
+        case hold
+    }
+
+    /// The person scrolled up since the chat was last at its bottom.
+    private(set) var personScrolledUp = false
+
+    /// A wheel, trackpad, scroller or key scroll by the person; `delta` > 0 moves towards older messages.
+    mutating func scrolled(delta: CGFloat) { if delta > 0 { personScrolledUp = true } }
+
+    /// Sending, Jump to latest, following an arrival, or another chat: at the newest.
+    mutating func pinned() { personScrolledUp = false }
+
+    /// What to do with a measured view. `following`: the chat is at its newest (not away, destination the newest).
+    mutating func observed(atBottom: Bool, following: Bool, holds: Bool, hasLater: Bool) -> Step {
+        if atBottom { personScrolledUp = false; return .record }
+        guard following, !personScrolledUp else { return .record }
+        if holds { return .hold }
+        return hasLater ? .newestPage : .scrollToBottom
+    }
+}

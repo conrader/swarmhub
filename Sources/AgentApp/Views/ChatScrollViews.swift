@@ -25,6 +25,10 @@ import SwiftUI
     private var proxy: ScrollViewProxy?
     private var visible = ChatVisibleRows()
     private weak var model: ChatScrollModel?
+    /// Whether the person scrolled up: only that takes a chat at its newest away from the bottom.
+    private var pin = ChatPin()
+    /// A text selection held the view at the last measure.
+    private var holds = false
 
     /// `rows`: the shown messages, in `order`; their text sizes the opening page.
     func show(_ id: UUID, order: [UUID], model: ChatScrollModel, rows: [ChatMessage] = []) {
@@ -33,6 +37,7 @@ import SwiftUI
             walkthroughStart = nil
             self.model = model
             conversation = id
+            pin.pinned()
             // Unread replies open at the first of them; else the saved position, else the newest. Both are found by
             // walking back from the newest row: unread replies and recent positions sit near the end of long chats.
             // An unread reply that is not shown opens at the nearest earlier row.
@@ -177,8 +182,12 @@ import SwiftUI
     func latest() {
         guard let conversation else { return }
         model?.toBottom(conversation)
+        pin.pinned()
         move(to: .latest, range: page(around: order.count))
     }
+
+    /// The person scrolled the transcript (wheel, trackpad, scroller, keys); `delta` > 0 is towards older messages.
+    func personScrolled(delta: CGFloat) { pin.scrolled(delta: delta) }
 
     private func move(to target: Destination, range: Range<Int>, archive: GrokHistoryPage? = nil) {
         objectWillChange.send()
@@ -220,8 +229,9 @@ import SwiftUI
     private func settle() {
         settled = true
         if let conversation { model?.opened(conversation, top: nil, atBottom: destination == .latest) }
-        // scrollTo takes effect in a subsequent layout. The old frames describe the previous position.
-        if destination != .latest { report() }
+        // scrollTo takes effect in a subsequent layout. The old frames describe the previous position. At the newest,
+        // rows that grew between the scroll and now (their frames were taken while unsettled) go back to the bottom.
+        report()
     }
 
     private func beginOpening() {
@@ -233,6 +243,7 @@ import SwiftUI
     func measured(_ frames: ChatVisibleRows, follow: Bool = true) {
         let previous = visible
         visible = frames
+        holds = !follow
         // Both in the same layout: a scroll already in place reports no new frames to grow the page on. Heights and
         // distances between rows are what the fit reads, and the scroll does not change them.
         let placedNow = placeInLayout(frames)
@@ -314,7 +325,13 @@ import SwiftUI
             return frame.maxY > 0 && frame.minY < visible.height
         }
         let bottom = !hasLater && visible.bottom.map { $0 <= visible.height + 2 && $0 >= 0 } == true
-        model?.saw(conversation, top: top, atBottom: bottom)
+        switch pin.observed(atBottom: bottom, following: destination == .latest && model?.follows(conversation) == true,
+                            holds: holds, hasLater: hasLater) {
+        case .record: model?.saw(conversation, top: top, atBottom: bottom)
+        case .scrollToBottom: proxy?.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+        case .newestPage: latest()
+        case .hold: break
+        }
     }
 
     func arrived(_ count: Int, follow: Bool = true) {

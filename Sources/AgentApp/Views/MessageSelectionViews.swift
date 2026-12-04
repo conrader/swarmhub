@@ -109,8 +109,9 @@ import SwiftUI
             guard let reader, let clip = reader.enclosingScrollView,
                   let content = window.contentView,
                   let hit = content.hitTest(content.convert(event.locationInWindow, from: nil)),
-                  (hit === clip || hit.enclosingScrollView === clip),
-                  viewport?.scrollPastEdge(delta: event.scrollingDeltaY) == true else { return event }
+                  (hit === clip || hit.enclosingScrollView === clip) else { return event }
+            viewport?.personScrolled(delta: event.scrollingDeltaY)
+            guard viewport?.scrollPastEdge(delta: event.scrollingDeltaY) == true else { return event }
             return nil
         case .leftMouseDragged where characters.tracking:
             characters.drag(to: event.locationInWindow)
@@ -119,6 +120,8 @@ import SwiftUI
             characters.end(at: event.locationInWindow)
             return nil
         case .keyDown:
+            // Page Up, Home and the up arrow in the transcript scroll it towards older messages.
+            if window.firstResponder === reader, [116, 115, 126].contains(event.keyCode) { viewport?.personScrolled(delta: 1) }
             if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "a", window.firstResponder === reader {
                 selectAll()
                 return nil
@@ -129,6 +132,11 @@ import SwiftUI
             return event
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:
+            if let reader, let content = window.contentView,
+               let scroller = content.hitTest(content.convert(event.locationInWindow, from: nil)) as? NSScroller,
+               scroller.enclosingScrollView === reader.enclosingScrollView {
+                viewport?.personScrolled(delta: 1) // The scroller is dragged: the person moves the view.
+            }
             if flags.contains(.control) { return menu(event, in: window) }
             guard flags.contains(.command) || flags.contains(.shift) else {
                 if inTranscript {

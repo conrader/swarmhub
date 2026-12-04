@@ -185,7 +185,7 @@ struct GroupChatView: View {
     }
 
     private func submit(_ value: String, items: [ChatAttachment], confirmed: [UUID]?) {
-        store.chatScroll.toBottom(group.id)
+        viewport.latest() // Sending always returns to the newest, wherever the person was reading.
         if store.send(text: value, attachments: items, to: group, recipientIDs: confirmed) { draft = ""; intake.items = [] }
     }
 }
