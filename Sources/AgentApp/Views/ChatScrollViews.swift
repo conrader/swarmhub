@@ -22,9 +22,11 @@ import SwiftUI
     private var unreadOpening: UUID?
     /// The revision whose destination is already scrolled to, in the layout that measured it.
     private var placed: Int?
-    private var proxy: ScrollViewProxy?
+    private var proxy: (any ChatScrolling)?
     private var visible = ChatVisibleRows()
     private weak var model: ChatScrollModel?
+    /// A text selection held the view at the last measure.
+    private var holds = false
 
     /// `rows`: the shown messages, in `order`; their text sizes the opening page.
     func show(_ id: UUID, order: [UUID], model: ChatScrollModel, rows: [ChatMessage] = []) {
@@ -180,6 +182,25 @@ import SwiftUI
         move(to: .latest, range: page(around: order.count))
     }
 
+    /// The person scrolled the transcript (wheel, trackpad, scroller, keys); `delta` > 0 is towards older messages.
+    func personScrolled(delta: CGFloat) {
+        if let conversation { model?.personScrolled(conversation, delta: delta) }
+    }
+
+    /// The person took the scroller; true when they had already scrolled up.
+    func scrollerGrabbed() -> Bool {
+        guard let conversation, let model else { return false }
+        let was = model.scrolledUp(conversation)
+        model.personScrolled(conversation, delta: 1) // While dragged, the view is the person's: nothing pulls it down.
+        return was
+    }
+
+    /// The scroller was let go; a drag that did not move the view up was not scrolling up.
+    func scrollerReleased(movedUp: Bool, wasScrolledUp: Bool) {
+        guard !movedUp, !wasScrolledUp, let conversation else { return }
+        model?.scrollerLetGo(conversation)
+    }
+
     private func move(to target: Destination, range: Range<Int>, archive: GrokHistoryPage? = nil) {
         objectWillChange.send()
         restoringArchive = nil
@@ -194,7 +215,7 @@ import SwiftUI
         revision += 1
     }
 
-    func position(proxy: ScrollViewProxy) async {
+    func position(proxy: any ChatScrolling) async {
         let request = revision
         await Task.yield()
         guard !Task.isCancelled, request == revision, restoringArchive == nil else { return }
@@ -220,8 +241,9 @@ import SwiftUI
     private func settle() {
         settled = true
         if let conversation { model?.opened(conversation, top: nil, atBottom: destination == .latest) }
-        // scrollTo takes effect in a subsequent layout. The old frames describe the previous position.
-        if destination != .latest { report() }
+        // scrollTo takes effect in a subsequent layout. The old frames describe the previous position. At the newest,
+        // rows that grew between the scroll and now (their frames were taken while unsettled) go back to the bottom.
+        report()
     }
 
     private func beginOpening() {
@@ -233,6 +255,7 @@ import SwiftUI
     func measured(_ frames: ChatVisibleRows, follow: Bool = true) {
         let previous = visible
         visible = frames
+        holds = !follow
         // Both in the same layout: a scroll already in place reports no new frames to grow the page on. Heights and
         // distances between rows are what the fit reads, and the scroll does not change them.
         let placedNow = placeInLayout(frames)
@@ -273,7 +296,7 @@ import SwiftUI
     }
 
     /// The scroll view this viewport positions; set while its content is built.
-    func attach(_ proxy: ScrollViewProxy) { self.proxy = proxy }
+    func attach(_ proxy: any ChatScrolling) { self.proxy = proxy }
 
     /// Scrolls to the destination in the layout that first measured its row, before that layout is drawn. The
     /// opening task would otherwise scroll a frame later: the chat drew at the top of its page first, then moved.
@@ -314,7 +337,16 @@ import SwiftUI
             return frame.maxY > 0 && frame.minY < visible.height
         }
         let bottom = !hasLater && visible.bottom.map { $0 <= visible.height + 2 && $0 >= 0 } == true
-        model?.saw(conversation, top: top, atBottom: bottom)
+        // Back at the newest by hand, after a found message or a page crossing: the chat follows its newest again.
+        if bottom, destination != .latest { destination = .latest }
+        guard let model else { return }
+        switch model.observed(conversation, atBottom: bottom, following: destination == .latest && model.follows(conversation),
+                              holds: holds, hasLater: hasLater) {
+        case .record: model.saw(conversation, top: top, atBottom: bottom)
+        case .scrollToBottom: proxy?.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+        case .newestPage: latest()
+        case .hold: break
+        }
     }
 
     func arrived(_ count: Int, follow: Bool = true) {
@@ -323,11 +355,15 @@ import SwiftUI
         if model?.arrived(conversation, count: count) == true, follow { latest() }
     }
 
-    func grew(proxy: ScrollViewProxy) {
+    func grew(proxy: any ChatScrolling) {
         guard settled, let conversation, model?.follows(conversation) == true else { return }
         proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
     }
 }
+
+/// What scrolls a transcript: the view's ScrollViewProxy, or a recording stand-in in tests.
+@MainActor protocol ChatScrolling { func scrollTo<ID: Hashable>(_ id: ID, anchor: UnitPoint?) }
+extension ScrollViewProxy: ChatScrolling {}
 
 enum ChatScrollAnchor: Hashable { case imported(String); static let bottom = "bottom"; static let space = "chatScrollViewport" }
 

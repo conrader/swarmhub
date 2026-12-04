@@ -326,7 +326,7 @@ struct ChatView: View {
     }
 
     private func submit(_ value: String, items: [ChatAttachment]) {
-        store.chatScroll.toBottom(bot.id)
+        viewport.latest() // Sending always returns to the newest, wherever the person was reading.
         if store.send(text: value, attachments: items) { draft = ""; intake.items = [] }
     }
 }

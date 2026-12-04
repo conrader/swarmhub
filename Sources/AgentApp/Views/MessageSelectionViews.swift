@@ -109,16 +109,27 @@ import SwiftUI
             guard let reader, let clip = reader.enclosingScrollView,
                   let content = window.contentView,
                   let hit = content.hitTest(content.convert(event.locationInWindow, from: nil)),
-                  (hit === clip || hit.enclosingScrollView === clip),
-                  viewport?.scrollPastEdge(delta: event.scrollingDeltaY) == true else { return event }
+                  (hit === clip || hit.enclosingScrollView === clip) else { return event }
+            viewport?.personScrolled(delta: event.scrollingDeltaY)
+            guard viewport?.scrollPastEdge(delta: event.scrollingDeltaY) == true else { return event }
             return nil
         case .leftMouseDragged where characters.tracking:
+            // A selection dragged above the transcript scrolls it up towards older messages.
+            if let clip = reader?.enclosingScrollView?.contentView {
+                let point = clip.convert(event.locationInWindow, from: nil)
+                if clip.isFlipped ? point.y < clip.bounds.minY : point.y > clip.bounds.maxY { viewport?.personScrolled(delta: 1) }
+            }
             characters.drag(to: event.locationInWindow)
             return nil
         case .leftMouseUp where characters.tracking:
             characters.end(at: event.locationInWindow)
             return nil
         case .keyDown:
+            // Page Up, Home and the up arrow that reach the transcript scroll it towards older messages.
+            if [116, 115, 126].contains(event.keyCode), let reader, let responder = window.firstResponder as? NSView,
+               responder === reader || (responder.enclosingScrollView != nil && responder.enclosingScrollView === reader.enclosingScrollView) {
+                viewport?.personScrolled(delta: 1)
+            }
             if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "a", window.firstResponder === reader {
                 selectAll()
                 return nil
@@ -129,6 +140,20 @@ import SwiftUI
             return event
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:
+            if let reader, let content = window.contentView, let clip = reader.enclosingScrollView?.contentView,
+               let scroller = content.hitTest(content.convert(event.locationInWindow, from: nil)) as? NSScroller,
+               scroller.enclosingScrollView === reader.enclosingScrollView, let viewport {
+                // The scroller tracks the drag in the event-tracking run loop mode; the default mode runs once it is
+                // let go. Only a drag that moved the view up counts as scrolling up.
+                let was = viewport.scrollerGrabbed(), start = clip.bounds.origin.y
+                RunLoop.main.perform(inModes: [.default]) { [weak viewport, weak clip] in
+                    MainActor.assumeIsolated {
+                        guard let viewport, let clip else { return }
+                        let y = clip.bounds.origin.y
+                        viewport.scrollerReleased(movedUp: clip.isFlipped ? y < start - 0.5 : y > start + 0.5, wasScrolledUp: was)
+                    }
+                }
+            }
             if flags.contains(.control) { return menu(event, in: window) }
             guard flags.contains(.command) || flags.contains(.shift) else {
                 if inTranscript {
