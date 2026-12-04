@@ -301,10 +301,9 @@ async fn a_take_over_closes_the_box_connection_and_the_next_call_after_it_replay
     let held = crate::desktop::acquire("box:relay-detach".into()).unwrap();
     // Nothing of the bot stays attached to the pages while the person has the screen.
     r.wait_closed(base + 1).await;
-    // A screenshot still works: it connects for that one answer, then lets go again.
+    // Not even a screenshot attaches to the pages: it gets the take-over answer, and the box never sees it.
     c.send(call(3, "browser_take_screenshot", "page")).await;
-    assert_eq!(c.recv().await["result"]["content"][0]["text"], "page");
-    r.wait_closed(base + 2).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "The person has taken over the browser. Wait, or ask them to hand it back.");
     drop(held);
     // Handed back: the next call connects again and replays the opening first.
     c.send(call(4, "browser_click", "two")).await;
@@ -316,10 +315,9 @@ async fn a_take_over_closes_the_box_connection_and_the_next_call_after_it_replay
         vec![
             "initialize", "notifications/initialized", "tools/call",
             "initialize", "notifications/initialized", "tools/call",
-            "initialize", "notifications/initialized", "tools/call",
         ]
     );
-    assert_eq!(r.closed(), base + 2, "the connection after the take-over stays open");
+    assert_eq!(r.closed(), base + 1, "the connection after the take-over stays open");
     assert_eq!(r.runs("relay-detach"), 1, "the box itself keeps running");
 }
 
@@ -806,7 +804,7 @@ async fn a_bot_that_lost_the_browser_is_refused_at_its_next_call() {
 }
 
 #[tokio::test]
-async fn during_a_take_over_only_a_screenshot_works_until_the_person_writes() {
+async fn during_a_take_over_nothing_works_until_the_person_writes() {
     let r = rig("relay-takeover").await;
     let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
@@ -821,12 +819,10 @@ async fn during_a_take_over_only_a_screenshot_works_until_the_person_writes() {
     let tools = c.recv().await;
     assert!(tools["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_take_back"), "{tools}");
     let held = crate::desktop::acquire(key.clone()).unwrap();
-    // A screenshot works.
-    c.send(call(3, "browser_take_screenshot", "page")).await;
-    assert_eq!(c.recv().await["result"]["content"][0]["text"], "page");
-    // Acting, any other looking (a snapshot would show what the person types) and taking the browser back,
-    // with no word from the person since: refused, and the box never sees it.
-    for (id, tool) in [(4, "browser_click"), (40, "browser_snapshot"), (41, "browser_network_requests"),
+    // Acting, any looking (a snapshot would show what the person types; even a screenshot attaches DevTools
+    // to the pages, which a captcha checks for) and taking the browser back, with no word from the person
+    // since: refused, and the box never sees it.
+    for (id, tool) in [(3, "browser_take_screenshot"), (4, "browser_click"), (40, "browser_snapshot"), (41, "browser_network_requests"),
         (42, "browser_console_messages"), (43, "browser_take_back")]
     {
         c.send(call(id, tool, "x")).await;
@@ -852,7 +848,7 @@ async fn during_a_take_over_only_a_screenshot_works_until_the_person_writes() {
     drop(again);
     c.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"browser_take_back","arguments":{}}})).await;
     assert_eq!(c.recv().await["result"]["content"][0]["text"], "Nobody has taken over the browser; it is yours.");
-    assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 2, "take-back never reaches the box");
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 1, "take-back never reaches the box");
 }
 
 #[tokio::test]
