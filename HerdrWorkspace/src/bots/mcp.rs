@@ -244,7 +244,15 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             }
             let helper_name = optional_str(args, "name");
             let here = args.get("here").and_then(Value::as_bool).unwrap_or(false);
-            let cwd = if here {
+            let worktree = match args.get("worktree") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) => Some(crate::helpers::worktree::Wanted { branch: None }),
+                Some(Value::String(branch)) if !branch.trim().is_empty() => {
+                    Some(crate::helpers::worktree::Wanted { branch: Some(branch.trim().to_owned()) })
+                }
+                Some(_) => return Err("Argument `worktree` must be true or a new branch name.".into()),
+            };
+            let cwd = if here || worktree.is_some() {
                 Some(
                     std::env::current_dir()
                         .ok()
@@ -262,6 +270,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 review: false,
                 diff: None,
                 fingerprint: None,
+                worktree,
             });
         }
         "helper_list" => return Ok(Action::List),
@@ -939,7 +948,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "helper_start",
-            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Pair with `helper_after` so you are woken automatically with its answer when done.",
+            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Split independent work into tasks and start them together; for code changes give each `worktree: true` so it works in its own git worktree and branch (never use `git stash`). Pair with `helper_after` so you are woken automatically with its answer when done.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -950,7 +959,11 @@ fn tool_definitions() -> Value {
                         "description": "Task difficulty tier (default: 'medium')."
                     },
                     "name": { "type": "string", "description": "Optional short lowercase helper name (1-20 chars, e.g. 'log-probe')." },
-                    "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." }
+                    "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." },
+                    "worktree": {
+                        "type": ["boolean", "string"],
+                        "description": "true, or a new branch name: start the helper in its own git worktree of your current folder's repository, on a new branch. The helper makes the worktree itself and removes it when it finishes cleanly without commits; after a stop or timeout, or when it kept commits, you remove it once you have checked the branch."
+                    }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -1190,6 +1203,37 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn helper_start_takes_a_worktree() {
+        let tools = tool_definitions();
+        let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == "helper_start").unwrap();
+        assert!(tool["inputSchema"]["properties"]["worktree"].is_object());
+        assert!(tool["description"].as_str().unwrap().contains("worktree"));
+        let cwd = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
+        let wanted = |branch: Option<&str>| Action::Start {
+            difficulty: "medium".into(),
+            name: None,
+            task: "x".into(),
+            cwd: Some(cwd.clone()),
+            review: false,
+            diff: None,
+            fingerprint: None,
+            worktree: Some(crate::helpers::worktree::Wanted { branch: branch.map(str::to_owned) }),
+        };
+        assert_eq!(parse_tool_call("helper_start", &json!({"task":"x","worktree":true})).unwrap(), wanted(None));
+        assert_eq!(
+            parse_tool_call("helper_start", &json!({"task":"x","worktree":"fix/a"})).unwrap(),
+            wanted(Some("fix/a"))
+        );
+        assert!(matches!(
+            parse_tool_call("helper_start", &json!({"task":"x","worktree":false})).unwrap(),
+            Action::Start { worktree: None, cwd: None, .. }
+        ));
+        for bad in [json!(""), json!(3), json!({"branch":"a"})] {
+            assert!(parse_tool_call("helper_start", &json!({"task":"x","worktree":bad})).is_err());
+        }
+    }
+
+    #[test]
     fn tell_schema_and_arguments() {
         let tools = tool_definitions();
         let schema = &tools.as_array().unwrap().iter().find(|t| t["name"] == "bot_tell").unwrap()["inputSchema"];
@@ -1421,6 +1465,7 @@ mod tests {
                 review: false,
                 diff: None,
                 fingerprint: None,
+                worktree: None,
             }
         );
         assert_eq!(

@@ -160,6 +160,15 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
                 "[From SwarmHub] Your helper {name} closed without a saved answer to this assignment. Check its result before continuing. {steps}"
             ),
         };
+        // A worktree the helper kept, or never removed.
+        let launch: Option<i64> = ctx
+            .db
+            .query_row("SELECT launch FROM helper_followups WHERE task=?1", [item.task], |row| row.get(0))
+            .optional()?;
+        let text = match launch.and_then(|launch| crate::helpers::worktree::left_behind(ctx.db, launch)) {
+            Some(note) => format!("{text}\n\n{note}"),
+            None => text,
+        };
         let outbox = rules::post(
             ctx,
             rules::Post {
