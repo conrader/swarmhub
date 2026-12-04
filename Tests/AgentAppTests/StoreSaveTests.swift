@@ -53,24 +53,76 @@ private func savedNames(_ url: URL) throws -> [String] { try StoreFile.decode(Da
     #expect(try savedNames(store.fileURL) == ["Kept"])
 }
 
-@Test @MainActor func terminateFlushesThePendingSave() async throws {
+// No launch work ran (as after a store recovery): the first coalesced save watches for quit, sleep and relaunch.
+@Test @MainActor func terminateFlushesThePendingSaveSynchronously() throws {
     let store = try coalescingStore(delay: .seconds(600))
-    let observer = SystemConnectivity.observeTerminate(store)
-    defer { NotificationCenter.default.removeObserver(observer) }
     store.bots = [Bot(name: "Quit", backend: .herdr)]
     store.save()
     NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
-    try await waitUntil { (try? savedNames(store.fileURL)) == ["Quit"] }
+    #expect(!store.hasPendingSave)
+    #expect(try savedNames(store.fileURL) == ["Quit"])
 }
 
-@Test @MainActor func anUpdateRelaunchFlushesThePendingSave() async throws {
+@Test @MainActor func anUpdateRelaunchFlushesThePendingSaveSynchronously() throws {
     let store = try coalescingStore(delay: .seconds(600))
-    let observer = SystemConnectivity.observeUpdateRelaunch(store)
-    defer { NotificationCenter.default.removeObserver(observer) }
     store.bots = [Bot(name: "Update", backend: .herdr)]
     store.save()
     NotificationCenter.default.post(name: AppUpdater.willRelaunchNotification, object: nil)
-    try await waitUntil { (try? savedNames(store.fileURL)) == ["Update"] }
+    #expect(try savedNames(store.fileURL) == ["Update"])
+}
+
+@Test @MainActor func sleepFlushesThePendingSaveSynchronously() throws {
+    let store = try coalescingStore(delay: .seconds(600))
+    store.bots = [Bot(name: "Sleep", backend: .herdr)]
+    store.save()
+    NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+    #expect(try savedNames(store.fileURL) == ["Sleep"])
+}
+
+@Test @MainActor func aForeignWriteRightAfterOurRenameIsNotAdoptedAsOurs() throws {
+    let store = try coalescingStore(delay: .seconds(600))
+    store.bots = [Bot(name: "Mine", backend: .herdr)]
+    let foreign = Data("{\"version\":2,\"bots\":[],\"groups\":[]}".utf8)
+    store.storeWriter.afterRename = { [url = store.fileURL] in try? foreign.write(to: url, options: .atomic) }
+    store.flushNow()
+    store.storeWriter.afterRename = nil
+    #expect(!store.turns.saveFailing)
+    store.bots[0].name = "Later"
+    store.flushNow()
+    #expect(store.turns.saveFailing)
+    #expect(try Data(contentsOf: store.fileURL) == foreign)
+}
+
+@Test @MainActor func aForeignWriteRightAfterTheLoadIsNotAdoptedAsTheLoadedFile() throws {
+    let url = temporaryStore()
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let original = try StoreSnapshot(StoreFile(bots: [Bot(name: "Loaded", backend: .herdr)], groups: [])).encoded()
+    try original.write(to: url)
+    let foreign = Data("{\"version\":2,\"bots\":[],\"groups\":[]}".utf8)
+    let (data, stamp) = try StoreWriter.read(url, afterRead: { try? foreign.write(to: url, options: .atomic) })
+    #expect(data == original)
+    let writer = StoreWriter(url: url)
+    writer.adopt(data, stamp: stamp)
+    #expect(throws: (any Error).self) { try writer.write(StoreSnapshot(StoreFile(bots: [Bot(name: "Stale", backend: .herdr)], groups: []))) }
+    #expect(try Data(contentsOf: url) == foreign)
+}
+
+@Test @MainActor func aCorruptLaunchLeavesNoDigestOfTheSetAsideFile() throws {
+    let url = temporaryStore()
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("not json".utf8).write(to: url)
+    let store = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    store.storeWriter.drain()
+    #expect(store.storeRevision == nil)
+}
+
+@Test @MainActor func anOpenSaveWindowHoldsOffAppNapUntilItCloses() throws {
+    let store = try coalescingStore(delay: .seconds(600))
+    store.bots = [Bot(name: "Nap", backend: .herdr)]
+    store.save()
+    #expect(store.savingActivityHeld)
+    store.flushNow()
+    #expect(!store.savingActivityHeld)
 }
 
 @Test @MainActor func aQuickQuitLosesNothingEvenWithAWriteInFlight() throws {

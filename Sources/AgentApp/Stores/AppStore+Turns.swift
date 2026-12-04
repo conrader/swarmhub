@@ -191,7 +191,7 @@ extension AppStore {
             case .accepted(let receipt):
                 if assistant.metadata[GoalKey.attempt] == nil {
                     assistant.deliveryReceipt = receipt
-                    save()
+                    saveNow()   // the receipt is what recovers this reply after a crash
                 }
             case .journal(let server, let ids): finalJournal = ids.map { "\(server):\($0)" }.joined(separator: " ")
             case .sessionModel(let name, let source):
@@ -210,7 +210,7 @@ extension AppStore {
                 completed = true
             case .failed(let value): failure = value
             }
-            if continued { objectWillChange.send(); save() }
+            if continued { objectWillChange.send(); saveNow() }   // the new part anchors reply recovery
         }
         if Task.isCancelled { throw CancellationError() }
         if let failure { return .failedByAgent(failure) }

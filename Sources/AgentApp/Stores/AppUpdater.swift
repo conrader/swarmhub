@@ -173,7 +173,7 @@ extension AppUpdater {
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) { owner?.found(item.displayVersionString) }
     func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: any Error) { owner?.noUpdate() }
-    /// Unsaved chats are written before the relaunch (`SystemConnectivity.observeUpdateRelaunch`).
+    /// Unsaved chats are written before the relaunch (`AppStore.watchForQuitWhileSaving`).
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
         NotificationCenter.default.post(name: AppUpdater.willRelaunchNotification, object: nil)
     }
