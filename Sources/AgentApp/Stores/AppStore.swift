@@ -217,6 +217,8 @@ import UserNotifications
     var sendRetrySleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     /// Unsent composer text per chat, read by the sidebar's "Draft:" line.
     let drafts = ComposerDrafts()
+    /// The suggested next message of each direct chat (`AppStore+Suggestion.swift`).
+    let suggestions = SuggestionCache()
     private var composerIntakes: [UUID: AttachmentIntake] = [:]
 
     func attachmentIntake(for conversationID: UUID) -> AttachmentIntake {
@@ -234,6 +236,13 @@ import UserNotifications
     let chatScroll = ChatScrollModel()
     let keyStore: any KeyStore; let defaults: UserDefaults
     /// Turn bookkeeping, the token autosave interval and the connectivity events (injectable).
+    /// How long lines sent in a quick burst wait for one more (`AppStore+BurstHold.swift`); `.zero` holds nothing.
+    /// Tests that do not look at bursts run with `.zero`, so their sends go out at once.
+    /// The last 200 flushed bursts (rows and how each went), for tests; the same facts go to the unified log.
+    var burstLog: [(rows: Int, outcome: BurstOutcome)] = []
+    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(2)
+    /// How long a message about to start waits for its acknowledgement sentence (`AppStore+QuickAck.swift`).
+    var forwardWait: Duration = QuickAck.forwardWait
     let turns = TurnBook(); var autosaveInterval: Duration = .seconds(2); var connectivity: (any ConnectivitySource)?
     /// The summaries being made for imported bots' handoffs (`AppStore+GrokHandoff.swift`).
     let grokHandoffs = GrokHandoffBook()
@@ -405,6 +414,9 @@ import UserNotifications
     /// Removes the bot and its chat from this Mac, and ends its agent on its server (`AppStore+HerdrRemoval.swift`).
     func delete(_ bot: Bot) {
         guard storeRestoreOffer == nil else { return }
+        turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
+        turns.pendingFlushes.removeValue(forKey: bot.id)?.cancel()
+        forgetSuggestion(for: bot)
         let oldBots = bots, oldMembers = groups.map(\.memberIDs), oldRemoved = removedBots
         let oldEndings = pendingHerdrEndings
         let endings = herdrEndingsForRemoval(of: bot)
@@ -480,7 +492,16 @@ import UserNotifications
     @discardableResult func send(text: String, attachments: [ChatAttachment] = []) -> Bool {
         guard storeRestoreOffer == nil, let bot = selectedBot, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
         if bot.backend == .herdr, !validateHerdrDraft(text, attachments: attachments, bot: bot) { return false }
-        guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true) else { return false }
+        if burstEligible(bot, replyToID: replyTo?.id) {
+            guard holdForBurst(text: text, attachments: attachments, bot: bot, replyToID: replyTo?.id) else { return false }
+        } else {
+            flushBurst(for: bot, settle: true)
+            guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true) else { return false }
+            // No hold: each line is its own delivery, and the log says so (the "before" of the burst saving).
+            if burstQuiet == .zero, bot.backend == .herdr, bot.sampleProfile == nil, let row = bot.messages.last(where: { $0.role == .user }) {
+                didFlushBurst(row, rows: 1, bot: bot, outcome: dispatchedOutcome(of: row))
+            }
+        }
         replyTo = nil
         return true
     }
@@ -488,8 +509,21 @@ import UserNotifications
     @discardableResult func send(text: String, attachments: [ChatAttachment] = [], bot: Bot, conversation: any Conversation, replyToID: UUID?, waitWhenFull: Bool = false,
                                  metadata: [String: String] = [:]) -> Bool {
         guard storeRestoreOffer == nil, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
+        // Whatever else is sent to a chat must not overtake lines held from a burst.
+        if conversation === bot {
+            finishPendingFlush(for: bot)
+            if turns.bursts[bot.id] != nil { flushBurst(for: bot, settle: true) }
+        }
         let user = ChatMessage(role: .user, content: text, createdAt: now(), metadata: metadata, replyToID: replyToID, attachments: attachments)
         if bot.backend == .herdr, !validateHerdrDraft(user.modelText, attachments: attachments, bot: bot) { return false }
+        return dispatch(user, bot: bot, conversation: conversation, waitWhenFull: waitWhenFull)
+    }
+    /// Sends an already built user row: quote, goal handling, then steer, wait or start. `user` is not meant to be in
+    /// `conversation.messages`: dispatch removes it first, whatever the outcome. A refusal leaves the rest of the
+    /// conversation as it was.
+    @discardableResult func dispatch(_ user: ChatMessage, bot: Bot, conversation: any Conversation, waitWhenFull: Bool) -> Bool {
+        if conversation.messages.contains(where: { $0 === user }) { conversation.messages.removeAll { $0 === user } }
+        let attachments = user.attachments, replyToID = user.replyToID, metadata = user.metadata
         guard bots.contains(where: { $0 === bot }), conversation === bot else { return false }
         if !user.isDraftApproval, let id = replyToID, user.metadata[ChoiceReply.quoteKey] == nil,
            let source = conversation.messages.first(where: { $0.id == id }) {
@@ -581,15 +615,17 @@ import UserNotifications
         return accepted
     }
     func validateHerdrDraft(_ text: String, attachments: [ChatAttachment], bot: Bot? = nil) -> Bool {
-        do {
-            try HerdrClient.validateMessage(text)
-            try HerdrClient.TaskFile.validate(attachments.map(attachmentEncoder.taskFile(for:)))
-            if let bot, bot.messages.allSatisfy({ $0.role != .assistant }), let backend = try? herdrBackend(for: bot) {
-                try HerdrClient.validateMessage(text, limit: HerdrClient.firstMessageBudget(
-                    instructions: backend.launchInstructions, hasFiles: !attachments.isEmpty))
-            }
-            return true
-        } catch { presentError(error.localizedDescription, reason: .send, bot: bot); return false }
+        do { try checkHerdrDraft(text, attachments: attachments, bot: bot); return true }
+        catch { presentError(error.localizedDescription, reason: .send, bot: bot); return false }
+    }
+    /// What `validateHerdrDraft` checks, without telling the person.
+    func checkHerdrDraft(_ text: String, attachments: [ChatAttachment], bot: Bot? = nil) throws {
+        try HerdrClient.validateMessage(text)
+        try HerdrClient.TaskFile.validate(attachments.map(attachmentEncoder.taskFile(for:)))
+        if let bot, bot.messages.allSatisfy({ $0.role != .assistant }), let backend = try? herdrBackend(for: bot) {
+            try HerdrClient.validateMessage(text, limit: HerdrClient.firstMessageBudget(
+                instructions: backend.launchInstructions, hasFiles: !attachments.isEmpty))
+        }
     }
 
     /// Starts the turn answering `user`, a row of `conversation`. The reply goes right under it and the turn sends the

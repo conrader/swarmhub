@@ -102,8 +102,9 @@ extension ChatMessage {
     var modelText: String {
         if role == .user, let request = metadata[GoalKey.request] { return request }
         if role == .user, let prefix = metadata[HelperGuidanceKey.prefix] { return prefix + "\n" + content }
-        guard role == .user, let quote = metadata[ChoiceReply.quoteKey] else { return content }
-        return "In reply to “\(quote)”\n\(content)"
+        let text = role == .user && metadata[ChoiceReply.quoteKey] != nil ? "In reply to “\(metadata[ChoiceReply.quoteKey] ?? "")”\n\(content)" : content
+        guard role == .user, metadata[QuickAckKey.forwarded] == "1", let sentence = metadata[QuickAckKey.sentence], !sentence.isEmpty else { return text }
+        return text + QuickAckCopy.forward(sentence)
     }
 
     /// Steer bubbles were sent to a running turn, not as a turn of their own.

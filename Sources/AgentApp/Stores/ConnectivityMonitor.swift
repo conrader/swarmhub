@@ -96,6 +96,7 @@ extension AppStore {
             recoverInterruptedRounds()
             recoverGoals()
             resumeRestoredNextMessages()
+            flushHeldRowsFromLastRun()
         }
         // Agents of bots that were removed while their server could not be reached are ended now.
         if !herdrEndings.isEmpty { Task { await settleHerdrEndings() } }
