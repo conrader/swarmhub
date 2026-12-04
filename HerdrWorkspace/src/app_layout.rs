@@ -232,6 +232,7 @@ mod tests {
             drafts: Default::default(),
             connected_files: None,
             drive_access: Default::default(),
+            browser_boxes: Default::default(),
             drive_files: None,
             github_project: None,
             vault: None,
