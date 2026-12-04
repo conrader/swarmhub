@@ -2,6 +2,7 @@
 //! This file holds the per-server setting and the shared secrets; `runtime` talks to the container CLI.
 
 mod cleanup;
+pub(crate) mod chrome;
 pub(crate) mod relay;
 mod routes;
 pub(crate) mod runtime;
