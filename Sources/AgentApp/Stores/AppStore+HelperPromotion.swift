@@ -103,7 +103,7 @@ extension AppStore {
         setHerdrModel(model ?? HerdrModelChoice.recommended, for: bot)
         setHerdrCarryOver(.init(old: nil, at: now()), for: bot)
         bots.insert(bot, at: 0)
-        save()
+        saveNow()
         if turns.saveFailing {
             bots.removeAll { $0.id == bot.id }
             forgetHerdrCarryOver(bot.id)

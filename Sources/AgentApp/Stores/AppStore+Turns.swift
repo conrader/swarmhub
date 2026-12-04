@@ -457,8 +457,8 @@ extension AppStore {
         turns.lastAutosave = now; save()
     }
 
-    /// Terminate and sleep: write at once.
-    func flushNow() { save() }
+    /// Terminate, an update relaunch and sleep: write at once, waiting for the write.
+    func flushNow() { saveNow() }
 
     func noteTurnSuccess() {
         clearConnectionNotice()

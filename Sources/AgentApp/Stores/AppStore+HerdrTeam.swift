@@ -460,7 +460,7 @@ extension AppStore {
             }
             // After the page's replies are in: each card's state goes on its reply row.
             if applyServerCards(page.cards, on: server) { changed = true }
-            if changed || turns.saveFailing { save() }
+            if changed || turns.saveFailing { saveNow() }
             guard !turns.saveFailing else { return }
             if cursor != before { defaults.set(cursor, forKey: key) }
             if goalCheck { sendQueuedNextMessage() }

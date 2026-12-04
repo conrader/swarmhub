@@ -121,20 +121,8 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
         runSummary = try? c.decodeIfPresent(RunSummary.self, forKey: .runSummary)
         isStreaming = false
     }
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self); try c.encode(id, forKey: .id); try c.encode(role, forKey: .role)
-        try c.encode(content, forKey: .content); try c.encode(createdAt, forKey: .createdAt); try c.encode(presentation, forKey: .presentation)
-        try c.encodeIfPresent(continuedAt, forKey: .continuedAt)
-        try c.encode(metadata, forKey: .metadata)
-        try c.encode(reactions, forKey: .reactions); try c.encodeIfPresent(replyToID, forKey: .replyToID)
-        if !attachments.isEmpty { try c.encode(attachments, forKey: .attachments) }
-        try c.encodeIfPresent(authorID, forKey: .authorID); try c.encodeIfPresent(turnState, forKey: .turnState)
-        try c.encodeIfPresent(activity, forKey: .activity)
-        try c.encodeIfPresent(commandReview, forKey: .commandReview)
-        try c.encodeIfPresent(deliveryReceipt, forKey: .deliveryReceipt)
-        try c.encodeIfPresent(publishedResults, forKey: .publishedResults)
-        try c.encodeIfPresent(runSummary, forKey: .runSummary)
-    }
+    /// Encoded through `Saved` (StoreSnapshot.swift), the same values a background save writes.
+    func encode(to encoder: Encoder) throws { try Saved(self).encode(to: encoder) }
 }
 
 final class Bot: ObservableObject, Identifiable, Codable, Hashable {
@@ -249,33 +237,8 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     private static func looksLikeLegacyDemo(name: String, backend: BackendKind) -> Bool {
         backend == .mock && ["Atlas", "Mira", "Patch", "Scout", "Nova"].contains(name)
     }
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self); try c.encode(id, forKey: .id); try c.encode(name, forKey: .name); try c.encode(title, forKey: .title)
-        try c.encode(herdrAgentName, forKey: .herdrAgentName)
-        try c.encode(botDescription, forKey: .botDescription); try c.encode(persona, forKey: .persona); try c.encode(backend, forKey: .backend); try c.encode(avatarName, forKey: .avatarName)
-        try c.encode(unreadCount, forKey: .unreadCount); try c.encode(createdAt, forKey: .createdAt); try c.encode(messages, forKey: .messages)
-        try c.encode(isHidden, forKey: .isHidden); try c.encode(notificationsEnabled, forKey: .notificationsEnabled)
-        try c.encodeIfPresent(sessionID, forKey: .sessionID); try c.encode(isDemo, forKey: .isDemo)
-        try c.encodeIfPresent(accentColor, forKey: .accentColor); try c.encodeIfPresent(grokSourceID, forKey: .grokSourceID)
-        try c.encode(grokHistoryCount, forKey: .grokHistoryCount); try c.encodeIfPresent(archivedMembers, forKey: .archivedMembers)
-        try c.encode(manualUnread, forKey: .manualUnread)
-        try c.encodeIfPresent(avatarMark, forKey: .avatarMark)
-        if documentReadOnly { try c.encode(true, forKey: .documentReadOnly) }
-        try c.encodeIfPresent(sessionCapCents, forKey: .sessionCapCents)
-        try c.encodeIfPresent(requiresToolReview, forKey: .requiresToolReview)
-        if !pendingRoleReviews.isEmpty { try c.encode(pendingRoleReviews, forKey: .pendingRoleReviews) }
-        try c.encodeIfPresent(promotedHelper, forKey: .promotedHelper)
-        try c.encodeIfPresent(goal, forKey: .goal)
-        try c.encodeIfPresent(retiredBackend, forKey: .retiredBackend)
-        if offersReleaseNotesExample { try c.encode(true, forKey: .offersReleaseNotesExample) }
-        if isDemo {
-            try c.encodeIfPresent(sampleRole, forKey: .sampleRole)
-            try c.encodeIfPresent(sampleModel, forKey: .sampleModel)
-            try c.encodeIfPresent(sampleWalkthrough, forKey: .sampleWalkthrough)
-            try c.encodeIfPresent(sampleDecision?.rawValue, forKey: .sampleDecision)
-        }
-        if canManageBots { try c.encode(true, forKey: .canManageBots) }
-    }
+    /// Encoded through `Saved` (StoreSnapshot.swift), the same values a background save writes.
+    func encode(to encoder: Encoder) throws { try Saved(self).encode(to: encoder) }
 }
 
 enum StopTarget: Sendable, Equatable { case serverRun(String), noRunControl, noActiveRun }

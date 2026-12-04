@@ -48,14 +48,8 @@ final class GroupChat: ObservableObject, Identifiable, Codable, Hashable, Conver
         // A malformed round must not cost the store.
         round = (try? c.decodeIfPresent(GroupRound.self, forKey: .round)) ?? nil
     }
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(id, forKey: .id); try c.encode(name, forKey: .name); try c.encode(memberIDs, forKey: .memberIDs); try c.encode(messages, forKey: .messages)
-        try c.encode(unreadCount, forKey: .unreadCount); try c.encode(manualUnread, forKey: .manualUnread); try c.encode(isHidden, forKey: .isHidden); try c.encode(isMuted, forKey: .isMuted)
-        try c.encode(sessions, forKey: .sessions); try c.encodeIfPresent(grokSourceID, forKey: .grokSourceID); try c.encode(grokHistoryCount, forKey: .grokHistoryCount)
-        if !workflows.isEmpty { try c.encode(workflows, forKey: .workflows) }
-        try c.encode(createdAt, forKey: .createdAt); try c.encodeIfPresent(round, forKey: .round)
-    }
+    /// Encoded through `Saved` (StoreSnapshot.swift), the same values a background save writes.
+    func encode(to encoder: Encoder) throws { try Saved(self).encode(to: encoder) }
 }
 
 struct InboxDecisionReceipt: Identifiable, Codable {
@@ -119,6 +113,9 @@ struct StoreFile: Codable {
         pendingHerdrEndings = try c.decodeIfPresent([HerdrAgentEnding].self, forKey: .pendingHerdrEndings)
         dismissedAttention = try? c.decodeIfPresent([String: Date].self, forKey: .dismissedAttention)
     }
+
+    /// Encoded through `StoreSnapshot`, the same values a background save writes.
+    func encode(to encoder: Encoder) throws { try StoreSnapshot(self).encode(to: encoder) }
 
     static func decode(_ data: Data) throws -> StoreFile {
         let first = data.first { ![0x20, 0x09, 0x0A, 0x0D].contains($0) }

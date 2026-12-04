@@ -179,7 +179,7 @@ extension AppStore {
         let revoked = flags.dropFirst()
         if !revoked.isEmpty {
             for bot in revoked { bot.canManageBots = false }
-            save()
+            saveNow()
             if persistenceEnabled && turns.saveFailing {
                 for bot in revoked { bot.canManageBots = true }
                 return
