@@ -25,12 +25,13 @@ extension AppStore {
             encoder.outputFormatting = .sortedKeys
             let restored = try encoder.encode(file)
             try restored.write(to: staged, options: .withoutOverwriting)
+            let stamp = try StoreDiskStamp.of(staged)   // our private file, before it becomes store.json
             // Publish only to a vacant path, including when another writer saved during review.
             guard renamex_np(staged.path, fileURL.path, UInt32(RENAME_EXCL)) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             let digest = Data(SHA256.hash(data: restored))
-            storeWriter.adopt(restored, digest: digest)
+            storeWriter.adopt(restored, stamp: stamp, digest: digest)
             rememberRestoreUndo(digest)
             resolveStoreRecovery()
             defaults.set(true, forKey: Self.samplesMigrationKey)
@@ -76,7 +77,7 @@ extension AppStore {
             }
             // Move the adopted copy aside so Undo is recoverable as well.
             try FileManager.default.moveItem(at: fileURL, to: fileURL.appendingPathExtension("before-restore-\(UUID().uuidString)"))
-            storeWriter.adopt(nil)
+            storeWriter.adopt(nil, stamp: nil)
             restoreUndoRevision = nil
             defaults.removeObject(forKey: restoreUndoKey)
             adoptRestoredStore(StoreFile(bots: [], groups: []))

@@ -2,11 +2,16 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// store.json on disk, from one `stat`: enough to notice that someone else wrote it since this window did.
-/// Another writer's atomic save is a new file (inode); any other change moves its size or times.
+/// store.json on disk, from one `stat`/`fstat`: enough to notice that someone else wrote it since this window did.
+/// Another writer's atomic save is a new file (inode); any other change moves its size or modification time.
+/// (The change time is left out: renaming our own temporary file over store.json moves it.)
 struct StoreDiskStamp: Equatable, Sendable {
-    let device: Int32, inode: UInt64, size: Int64
-    let modified: [Int], changed: [Int]
+    let device: Int32, inode: UInt64, size: Int64, modified: [Int]
+
+    init(_ info: stat) {
+        device = info.st_dev; inode = info.st_ino; size = info.st_size
+        modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
+    }
 
     /// nil: there is no file.
     static func of(_ url: URL) throws -> StoreDiskStamp? {
@@ -15,9 +20,14 @@ struct StoreDiskStamp: Equatable, Sendable {
             if errno == ENOENT { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        return StoreDiskStamp(device: info.st_dev, inode: info.st_ino, size: info.st_size,
-                              modified: [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec],
-                              changed: [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec])
+        return StoreDiskStamp(info)
+    }
+
+    /// The open file itself: the stamp and the bytes come from the same file, whatever replaces the path meanwhile.
+    static func of(descriptor fd: Int32) throws -> StoreDiskStamp {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return StoreDiskStamp(info)
     }
 }
 
@@ -42,6 +52,10 @@ final class StoreWriter: @unchecked Sendable {
     private var expected: StoreDiskStamp?
     private var lastDigest: Data?
     private var writes = 0
+    /// Bumped by `adopt`: a hash started for an older adopted file must not land after a newer one.
+    private var generation = 0
+    /// Tests: runs right after the rename, where a stat-after-write would have taken someone else's file for ours.
+    var afterRename: (() -> Void)?
 
     init(url: URL) { self.url = url }
 
@@ -52,15 +66,28 @@ final class StoreWriter: @unchecked Sendable {
     /// store.json still looks the way this window left it.
     var diskMatchesLastWrite: Bool { lock.withLock { (try? StoreDiskStamp.of(url)) == expected } }
 
-    /// The store as it is on disk now (`data`: its bytes; nil: there is none). `digest` saves hashing it again;
-    /// without one it is hashed on the writer's queue, before any later write.
-    func adopt(_ data: Data?, digest known: Data? = nil) {
-        let stamp = try? StoreDiskStamp.of(url)
-        lock.withLock { queued = nil; expected = stamp; lastDigest = known }
+    /// Reads a store file and its stamp from one open descriptor, so a write by someone else after the read is
+    /// never taken for the file that was read. `afterRead`: tests, to write in that gap.
+    static func read(_ url: URL, afterRead: (() -> Void)? = nil) throws -> (data: Data, stamp: StoreDiskStamp) {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw CocoaError(errno == ENOENT ? .fileReadNoSuchFile : .fileReadUnknown, userInfo: [NSFilePathErrorKey: url.path]) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let stamp = try StoreDiskStamp.of(descriptor: fd)
+        let data = try handle.readToEnd() ?? Data()
+        afterRead?()
+        return (data, stamp)
+    }
+
+    /// The store as it is on disk now: `data` and its `stamp` (from `read`), or nil for both when there is none.
+    /// `digest` saves hashing it again; without one it is hashed on the writer's queue, before any later write.
+    func adopt(_ data: Data?, stamp: StoreDiskStamp?, digest known: Data? = nil) {
+        let current = lock.withLock { () -> Int in
+            queued = nil; expected = stamp; lastDigest = known; generation += 1; return generation
+        }
         guard let data, known == nil else { return }
         queue.async { [self] in
             let hashed = Data(SHA256.hash(data: data))
-            lock.withLock { lastDigest = hashed }
+            lock.withLock { if generation == current { lastDigest = hashed } }
         }
     }
 
@@ -91,18 +118,37 @@ final class StoreWriter: @unchecked Sendable {
     private func perform(_ snapshot: StoreSnapshot) throws {
         let data = try snapshot.encoded()
         let digest = Data(SHA256.hash(data: data))
-        let (expected, last) = lock.withLock { (self.expected, lastDigest) }
+        var (expected, last) = lock.withLock { (self.expected, lastDigest) }
         let found = try StoreDiskStamp.of(url)
         if found != expected {
             // Rare: the file was touched. Only the same bytes as this window last wrote are not a conflict.
-            guard let found, let last, Data(SHA256.hash(data: try Data(contentsOf: url))) == last else {
-                throw BackendError.unavailable(Self.conflict)
-            }
-            lock.withLock { self.expected = found }
+            guard found != nil, let last, let current = try? Self.read(url),
+                  Data(SHA256.hash(data: current.data)) == last else { throw BackendError.unavailable(Self.conflict) }
+            expected = current.stamp
+            lock.withLock { self.expected = current.stamp }
         }
-        if found != nil, digest == last { return }
-        try data.write(to: url, options: .atomic)   // a temporary file renamed over store.json
-        let stamp = try StoreDiskStamp.of(url)
+        if expected != nil, digest == last { return }
+        let stamp = try replace(with: data)
         lock.withLock { self.expected = stamp; lastDigest = digest; writes += 1 }
+    }
+
+    /// Writes a temporary file beside store.json, makes it durable, takes its stamp from the same descriptor, and
+    /// renames it over store.json: a crash leaves the old file or the new one, and a write by someone else after
+    /// the rename is never taken for ours.
+    private func replace(with data: Data) throws -> StoreDiskStamp {
+        let temporary = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).saving-\(UUID().uuidString)")
+        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var renamed = false
+        defer { if !renamed { unlink(temporary.path) } }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: data)
+        // Orders the bytes before the rename on disk (much cheaper than F_FULLFSYNC); fsync where unsupported.
+        if fcntl(fd, F_BARRIERFSYNC) != 0 { fsync(fd) }
+        let stamp = try StoreDiskStamp.of(descriptor: fd)
+        guard rename(temporary.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        renamed = true
+        afterRename?()
+        return stamp
     }
 }

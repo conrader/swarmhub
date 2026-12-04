@@ -257,8 +257,19 @@ import UserNotifications
     /// How long `save()` waits to gather more changes into one write. A window coalesces for 2 s; tests and headless
     /// commands write at once (a command can exit right after it saves).
     var saveDelay: Duration = .zero
-    private var pendingSave: Task<Void, Never>?
-    var updateRelaunchObserver: NSObjectProtocol?
+    /// The open save window. While one is open, App Nap may not stretch its timer (`saveActivity`).
+    private var pendingSave: Task<Void, Never>? {
+        didSet {
+            if pendingSave != nil, saveActivity == nil {
+                saveActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Saving chats")
+            } else if pendingSave == nil, let activity = saveActivity {
+                ProcessInfo.processInfo.endActivity(activity); saveActivity = nil
+            }
+        }
+    }
+    private var saveActivity: NSObjectProtocol?
+    /// Quit, sleep and an update relaunch write an open save window at once (`watchForQuitWhileSaving`).
+    private var saveFlushObservers: [NSObjectProtocol] = []
     private var saveSequence = 0, appliedSaveSequence = 0
     /// SHA-256 of store.json as this window last wrote or loaded it; the file itself is not kept in memory.
     var storeRevision: Data? { storeWriter.digest }
@@ -315,8 +326,9 @@ import UserNotifications
             loadDemoData()
         } else if FileManager.default.fileExists(atPath: fileURL.path) {
             do {
-                let data = try Data(contentsOf: fileURL)
-                storeWriter.adopt(data)
+                // The stamp comes from the descriptor that was read (`StoreWriter.read`), not a later stat.
+                let (data, stamp) = try StoreWriter.read(fileURL)
+                storeWriter.adopt(data, stamp: stamp)
                 let file = try StoreFile.decode(data)
                 if !readOnly, file.bots.contains(where: \.needsRetiredBackendMigration) {
                     do { try data.write(to: fileURL.appendingPathExtension("before-herdr-only-\(UUID().uuidString)"), options: .atomic) }
@@ -336,7 +348,7 @@ import UserNotifications
                 } else {
                     let stamp = ISO8601DateFormatter().string(from: .now).replacingOccurrences(of: ":", with: "-")
                     let backup = fileURL.appendingPathExtension("corrupt-\(stamp)-\(UUID().uuidString)")
-                    do { try FileManager.default.moveItem(at: fileURL, to: backup); unreadableStoreSetAside = true; storeWriter.adopt(nil) }
+                    do { try FileManager.default.moveItem(at: fileURL, to: backup); unreadableStoreSetAside = true; storeWriter.adopt(nil, stamp: nil) }
                     catch { errorMessage = "Could not read or back up store.json: \(error.localizedDescription)" }
                     if unreadableStoreSetAside { errorMessage = "The saved store could not be decoded. It was moved to \(backup.lastPathComponent)." }
                 }
@@ -493,6 +505,7 @@ import UserNotifications
         guard persistenceEnabled else { return }
         guard saveDelay > .zero else { saveNow(); return }
         guard pendingSave == nil else { return }
+        watchForQuitWhileSaving()
         let delay = saveDelay
         pendingSave = Task { [weak self] in
             try? await Task.sleep(for: delay)
@@ -522,6 +535,22 @@ import UserNotifications
     }
 
     var hasPendingSave: Bool { pendingSave != nil }
+    var savingActivityHeld: Bool { saveActivity != nil }
+
+    /// Registered by the first coalesced save, whatever ran before it (launch work, store recovery): quit, sleep and
+    /// Sparkle's relaunch write the open window synchronously on the main thread, before the app goes.
+    private func watchForQuitWhileSaving() {
+        guard saveFlushObservers.isEmpty else { return }
+        let flush: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { if self?.hasPendingSave == true { self?.saveNow() } }
+        }
+        let center = NotificationCenter.default
+        saveFlushObservers = [
+            center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main, using: flush),
+            center.addObserver(forName: AppUpdater.willRelaunchNotification, object: nil, queue: .main, using: flush),
+            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: flush),
+        ]
+    }
 
     /// A save still waiting for its window is written now, and queued writes finish.
     func flushPendingSave() {
@@ -635,7 +664,7 @@ import UserNotifications
             user.metadata[SteerKey.steer] = "goalContext"
             bot.goal = goal
             conversation.messages.append(user)
-            objectWillChange.send(); save()
+            objectWillChange.send(); saveNow()
             return true
         }
         let previousGoal = bot.goal
@@ -695,7 +724,8 @@ import UserNotifications
         turn.awaitingSteerCapability = (activeBackend as? HerdrBackend)?.steers == true
         turn.goalAttempt = user.metadata[GoalKey.attempt].flatMap(UUID.init(uuidString:))
         assistant.metadata[GoalKey.attempt] = user.metadata[GoalKey.attempt]
-        objectWillChange.send(); save()
+        // The sent row and its reply placeholder are on disk before the message can reach the server.
+        objectWillChange.send(); saveNow()
         let streamToken = turn.token
         let history = chatHistory(conversation, upTo: conversation.messages.contains { $0 === user } ? user : nil, excluding: assistant, inlineFiles: !herdr)
         turn.task = Task { [weak self] in
