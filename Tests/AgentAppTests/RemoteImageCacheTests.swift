@@ -3,8 +3,8 @@ import Foundation
 import Testing
 @testable import AgentApp
 
-// Embedded images are cached under a short hash of their data, and http images go through the same cache
-// (performance audit 2026-12-04, #16).
+// Embedded images are cached under a short hash of their data (performance audit 2026-12-04, #16). http images stay
+// with AsyncImage, which loads them again each time they appear.
 
 @Suite struct RemoteImageCacheTests {
     private func png() throws -> Data {
@@ -20,19 +20,5 @@ import Testing
         #expect(PreparedImageCache.key(for: .embedded(value), pixels: 40) == key)
         #expect(PreparedImageCache.key(for: .embedded(value + "AA"), pixels: 40) != key)
         #expect(PreparedImageCache.key(for: .embedded(value), pixels: 80) != key)
-    }
-
-    @Test func httpImagesAreFetchedOnceAndScaled() async throws {
-        let data = try png()
-        let (host, session) = MockHTTPProtocol.serve { _ in (200, data) }
-        let cache = PreparedImageCache(session: session)
-        let url = try #require(URL(string: "http://\(host)/picture.png"))
-        let thumb = try #require(await cache.image(.remote(url), pixels: 40))
-        #expect(thumb.width == 40 && thumb.height == 20)
-        #expect(await cache.image(.remote(url), pixels: 40) === thumb)
-        #expect(MockHTTPProtocol.recorded(host).count == 1)
-        #expect(await cache.image(.remote(url), pixels: 0)?.width == 120)
-        let (broken, brokenSession) = MockHTTPProtocol.serve { _ in (404, Data()) }
-        #expect(await PreparedImageCache(session: brokenSession).image(.remote(try #require(URL(string: "http://\(broken)/x.png"))), pixels: 40) == nil)
     }
 }

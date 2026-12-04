@@ -5,17 +5,13 @@ import SwiftUI
 enum ImageSource: Hashable {
     case file(URL)
     case embedded(String)
-    /// An http(s) image; fetched with the cache's session, which keeps the response in its URL cache.
-    case remote(URL)
 }
 
 actor PreparedImageCache {
     static let shared = PreparedImageCache()
     private let cache = NSCache<NSString, CGImage>()
-    private let session: URLSession
 
-    init(session: URLSession = .shared) {
-        self.session = session
+    init() {
         cache.totalCostLimit = 32 * 1024 * 1024
         cache.countLimit = 128
     }
@@ -25,12 +21,11 @@ actor PreparedImageCache {
         switch input {
         case .file(let url): "file/\(pixels)/\(url.path)"
         case .embedded(let value): "data/\(pixels)/" + SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
-        case .remote(let url): "http/\(pixels)/\(url.absoluteString)"
         }
     }
 
     /// A zero pixel limit requests the full-resolution preview.
-    func image(_ input: ImageSource, pixels: Int) async -> CGImage? {
+    func image(_ input: ImageSource, pixels: Int) -> CGImage? {
         let key: NSString
         let source: CGImageSource?
         switch input {
@@ -44,13 +39,6 @@ actor PreparedImageCache {
             if let hit = cache.object(forKey: key) { return hit }
             guard let comma = value.firstIndex(of: ","),
                   let bytes = Data(base64Encoded: String(value[value.index(after: comma)...])) else { return nil }
-            source = CGImageSourceCreateWithData(bytes as CFData, nil)
-        case .remote(let url):
-            key = Self.key(for: input, pixels: pixels) as NSString
-            if let hit = cache.object(forKey: key) { return hit }
-            guard let (bytes, response) = try? await session.data(from: url),
-                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true else { return nil }
-            if let hit = cache.object(forKey: key) { return hit }
             source = CGImageSourceCreateWithData(bytes as CFData, nil)
         }
         guard let source else { return nil }
