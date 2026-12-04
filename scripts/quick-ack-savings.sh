@@ -3,6 +3,7 @@
 #   burst rows=<n> outcome=<started|steered|queued|folded|refused> ack=<forwarded|late|none|skipped|failed> ack_ms=<int>
 # Usage: scripts/quick-ack-savings.sh [--last 7d] [--from-file FILE]
 #   --from-file reads those lines from FILE (or - for stdin) instead of the unified log, for testing.
+# Note: sends that skip the hold (reply-to, goals, groups...) are not logged, so rows per delivery slightly overstates the saving.
 set -euo pipefail
 
 last=7d
@@ -48,5 +49,5 @@ END {
   if (deliveries > 0) printf "rows per delivery: %.2f\n", total / deliveries
   printf "outcomes: started=%d steered=%d queued=%d folded=%d refused=%d\n", out["started"], out["steered"], out["queued"], out["folded"], out["refused"]
   printf "ack: forwarded=%d late=%d failed=%d none=%d skipped=%d\n", ackn["forwarded"], ackn["late"], ackn["failed"], ackn["none"], ackn["skipped"]
-  if (n) printf "median ack_ms (forwarded): %d\n", median(vals, n); else print "median ack_ms (forwarded): n/a"
+  if (n) printf "median ack_ms (forwarded): %.1f\n", median(vals, n); else print "median ack_ms (forwarded): n/a"
 }'

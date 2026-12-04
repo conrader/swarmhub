@@ -179,7 +179,7 @@ extension AppStore {
     func didFlushBurst(_ row: ChatMessage, rows: Int, bot: Bot, outcome: BurstOutcome, ack: AckNote = .skipped, ackMs: Int = 0) {
         burstLog.append((rows: rows, outcome: outcome))
         if burstLog.count > 200 { burstLog.removeFirst(burstLog.count - 200) }
-        Self.quickAckLog.info("burst rows=\(rows, privacy: .public) outcome=\(outcome.rawValue, privacy: .public) ack=\(ack.rawValue, privacy: .public) ack_ms=\(ackMs, privacy: .public)")
+        Self.quickAckLog.notice("burst rows=\(rows, privacy: .public) outcome=\(outcome.rawValue, privacy: .public) ack=\(ack.rawValue, privacy: .public) ack_ms=\(ackMs, privacy: .public)")
     }
 }
 

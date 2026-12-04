@@ -372,5 +372,5 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     process.waitUntilExit()
     #expect(process.terminationStatus == 0)
     #expect(out.contains("bursts: 5") && out.contains("deliveries: 3") && out.contains("rows per delivery: 3.00"))
-    #expect(out.contains("ack: forwarded=2 late=1 failed=1 none=0 skipped=1") && out.contains("median ack_ms (forwarded): 1200"))
+    #expect(out.contains("ack: forwarded=2 late=1 failed=1 none=0 skipped=1") && out.contains("median ack_ms (forwarded): 1200.0"))
 }
