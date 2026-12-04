@@ -212,7 +212,12 @@ import SwiftUI
         case let .archive(key): proxy.scrollTo(ChatScrollAnchor.imported(key), anchor: .center)
         } }
         await Task.yield()
-        guard !Task.isCancelled, request == revision else { return }
+        guard !Task.isCancelled, request == revision, !settled else { return }
+        settle()
+    }
+
+    /// The opening scroll has been applied: what the view shows from here is the person's position.
+    private func settle() {
         settled = true
         if let conversation { model?.opened(conversation, top: nil, atBottom: destination == .latest) }
         // scrollTo takes effect in a subsequent layout. The old frames describe the previous position.
@@ -284,12 +289,16 @@ import SwiftUI
         case .archive: return false
         }
         placed = revision
-        // The opening task already ran and waits for this row: the scroll is done here, so the opening settles here.
-        // A chat that fits the view does not scroll, and no later layout would settle it.
+        // The opening task already ran and waits for this row: the scroll is done here, so the opening settles after
+        // it, as the task would have. A chat that fits the view does not scroll, and no later layout would settle it.
         if waitingForRow != nil {
             waitingForRow = nil
-            settled = true
-            if let conversation { model?.opened(conversation, top: nil, atBottom: destination == .latest) }
+            let request = revision
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, request == self.revision, !self.settled else { return }
+                self.settle()
+            }
         }
         return true
     }

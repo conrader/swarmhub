@@ -219,8 +219,11 @@ import Testing
     fits.unreadCount = 2
     let small = try await harness.open(fits) { $0.top(fits.messages[1].id) != nil }
     #expect(small.frames.first?.top(fits.messages[1].id) != nil)
-    #expect(harness.store.chatScroll.jumpLabel(fits.id) == nil && harness.store.chatScroll.positions[fits.id] == nil,
-            "the opening settled and saw the bottom")
+    // Opened at an unread reply above the newest, the chat counted as away until it settled and reported what it
+    // shows: the bottom, saved as no position (the chat follows its newest) with no Jump to latest.
+    #expect(harness.store.chatScroll.follows(fits.id), "the opening settled and saved the bottom as its position")
+    #expect(harness.store.chatScroll.positions[fits.id] == nil && harness.store.chatScroll.jumpLabel(fits.id) == nil,
+            "no saved row and no Jump to latest at the bottom")
 }
 
 /// SWARM_CHAT_OPEN_BENCHMARK=1 swift test --no-parallel --filter chatOpeningBenchmark
