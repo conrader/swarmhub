@@ -43,11 +43,10 @@ import Testing
 
         sleeper.messages = [ChatMessage(role: .user, content: "Check the lease"), ChatMessage(role: .assistant, content: Self.choice("Which clause?"))]
         remote.messages = [ChatMessage(role: .assistant, content: Self.choice("Which tenant?"))]
-        // Older than every recent window (`suffix(60)`, the newest reply): 2,000 later rows.
+        // Older than every recent window (`suffix(60)`, the newest reply): 2,000 later rows, none from the person.
         let question = ChatMessage(role: .assistant, content: Self.choice("Which landlord?"))
-        old.messages = [question] + (0..<1_000).flatMap { index in
-            [ChatMessage(role: .user, content: "Note \(index)"), ChatMessage(role: .assistant, content: "Noted \(index).")]
-        }
+        old.messages = [ChatMessage(role: .user, content: "Find a flat")] + [question]
+            + (0..<2_000).map { ChatMessage(role: .assistant, content: "Progress \($0).") }
         let picked = ChatMessage(role: .assistant, content: Self.choice("Which van?"))
         picked.metadata["picked.1"] = "Keep it"
         answered.messages = [picked]
@@ -89,23 +88,31 @@ import Testing
         #expect(listed[2].title.hasPrefix("Email to maya@example.com"))
         #expect(listed[5].title == "Which one should I order?" && listed[1].title == "Move-in guide")
 
-        // A sent message, an approved Page draft and a written answer clear their cards.
+        // A sent message and an approved Page draft clear their cards. Once the person writes, every choice is stale;
+        // the unsent email still waits.
         message.metadata["draftSent.1"] = "1"
         page.metadata["pageReview.0"] = "approve"
         bot.messages.append(ChatMessage(role: .user, content: "Yes", replyToID: inferred.id))
-        #expect(try #require(cards(store)["Kinds"]).map(\.kind) == [.message, .multipleChoice, .choice])
+        #expect(try #require(cards(store)["Kinds"]).map(\.messageID) == [email.id])
     }
 
-    @Test func inferredQuestionsLeaveOnceThePersonWritesAgain() {
+    /// Only recent choices: a choice counts until the person next writes in that chat; a draft waits until it is sent.
+    @Test func choicesLeaveOnceThePersonWritesAgainButDraftsStay() {
         let (fixture, _) = fixture()
         let store = fixture.store
         let bot = Bot(name: "Prose", backend: .herdr)
         store.bots = [bot]
-        bot.messages = [ChatMessage(role: .assistant, content: "Should I book it?"), ChatMessage(role: .user, content: "Later.")]
-        #expect(cards(store)["Prose"] == nil)
-        // An explicit card stays until it is answered.
-        bot.messages.insert(ChatMessage(role: .assistant, content: Self.choice("Which date?")), at: 0)
-        #expect(cards(store)["Prose"]?.map(\.kind) == [.choice])
+        let draft = ChatMessage(role: .assistant, content: Self.whatsApp)
+        bot.messages = [ChatMessage(role: .assistant, content: "Should I book it?"),
+                        ChatMessage(role: .assistant, content: Self.choice("Which date?")),
+                        ChatMessage(role: .assistant, content: "```choices-multiple\nWhich rooms?\n- Kitchen\n- Hall\n```"),
+                        draft]
+        #expect(cards(store)["Prose"]?.map(\.kind) == [.message, .multipleChoice, .choice, .inferredChoice])
+        bot.messages.append(ChatMessage(role: .user, content: "Later."))
+        #expect(cards(store)["Prose"]?.map(\.messageID) == [draft.id])
+        // A new choice after the person's message counts again.
+        bot.messages.append(ChatMessage(role: .assistant, content: Self.choice("Which time?")))
+        #expect(cards(store)["Prose"]?.map(\.kind) == [.choice, .message])
     }
 
     @Test func streamingAndUnfinishedRepliesWait() {
@@ -167,7 +174,7 @@ import Testing
             let bot = Bot(name: "Bot \(index)", backend: .herdr)
             bot.messages = (0..<1_000).flatMap { row in
                 [ChatMessage(role: .user, content: "Question \(row)"),
-                 ChatMessage(role: .assistant, content: row == 10 ? Self.choice("Which \(row)?") : "Answer \(row) with `code` and **bold**.")]
+                 ChatMessage(role: .assistant, content: row == 10 ? Self.whatsApp : "Answer \(row) with `code` and **bold**.")]
             }
             return bot
         }

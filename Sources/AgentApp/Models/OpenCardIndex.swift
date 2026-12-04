@@ -6,6 +6,9 @@ import Foundation
 struct OpenCard: Identifiable, Equatable {
     enum Kind: String, CaseIterable {
         case choice, multipleChoice, message, pageDraft, inferredChoice
+
+        /// Choices go stale once the person writes again; messages and Page drafts wait until they are sent or decided.
+        var isChoice: Bool { self == .choice || self == .multipleChoice || self == .inferredChoice }
     }
 
     let kind: Kind
@@ -27,7 +30,7 @@ struct OpenCard: Identifiable, Equatable {
     }
 }
 
-/// The open cards of one conversation, kept current without reparsing it: a row's cards are parsed once and again
+/// The open cards of one conversation (choices only until the person next writes; drafts until sent), kept current without reparsing it: a row's cards are parsed once and again
 /// only when its text changes; replies are reindexed only when rows are added, removed or replaced. Whether a card is
 /// answered is read from the row's metadata and the replies each time, which costs one lookup per card.
 final class OpenCardIndex {
@@ -103,8 +106,8 @@ final class OpenCardIndex {
                 guard message.metadata[candidate.key] == nil,
                       !cardReplies.contains(message.id.uuidString + "#" + candidate.key),
                       !(candidate.binary && entry.cardCount <= 1 && plainReplies.contains(message.id)),
-                      // A question the app inferred from prose is open only while the person hasn't written since.
-                      candidate.kind != .inferredChoice || entry.position > lastUserPosition else { return nil }
+                      // A choice is open only until the person next writes in this chat; a draft waits until it is sent.
+                      !candidate.kind.isChoice || entry.position > lastUserPosition else { return nil }
                 return OpenCard(kind: candidate.kind, messageID: message.id, key: candidate.key, authorID: message.authorID,
                                 title: candidate.title, date: message.transcriptDate)
             }
