@@ -17,7 +17,7 @@ enum SuggestedMessage {
 extension AppStore {
     /// The suggestion for what the chat ends with now (nil: none, or it is for an older message).
     func suggestion(for bot: Bot) -> String? {
-        guard let entry = suggestions.entries[bot.id], entry.lastID == bot.messages.last?.id else { return nil }
+        guard let entry = suggestions.entries[bot.id], entry.lastID == suggestionLast(bot)?.id else { return nil }
         return entry.text
     }
 
@@ -29,7 +29,7 @@ extension AppStore {
               selectedGroup == nil, selectedBot === bot, openConversation != nil,
               drafts.text(for: bot.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               turn(in: bot) == nil, !bot.messages.contains(where: \.isStreaming),
-              let last = suggestionRows(bot).last, last.role == .assistant, last.turnState == nil || last.turnState == .finished,
+              let last = suggestionLast(bot), last.role == .assistant, last.turnState == nil || last.turnState == .finished,
               suggestions.asked[bot.id] != last.id,
               let client = try? herdrClient(for: herdrServer(for: bot)) else { return }
         suggestions.asked[bot.id] = last.id
@@ -57,7 +57,7 @@ extension AppStore {
             let line = answer?.trimmingCharacters(in: .whitespacesAndNewlines)
             let usable = line.flatMap { $0.isEmpty || $0.count > SuggestedMessage.sentenceLimit || $0.contains(where: \.isNewline) ? nil : $0 }
             // Only the message that was asked about may be shown, and only if the chat still ends with it.
-            guard self.suggestionRows(bot).last?.id == lastID else { return }
+            guard self.suggestionLast(bot)?.id == lastID else { return }
             self.suggestions.entries[botID] = SuggestionCache.Entry(lastID: lastID, text: usable)
         }
     }
@@ -70,11 +70,16 @@ extension AppStore {
     /// Forgets what was cached for a bot that is gone.
     func forgetSuggestion(for bot: Bot) { suggestions.entries[bot.id] = nil; suggestions.asked[bot.id] = nil; suggestions.missionTried.remove(bot.id) }
 
+    private func suggestionKept(_ row: ChatMessage) -> Bool {
+        (row.role == .user || row.role == .assistant) && !row.isSteer && row.metadata[TurnWaitCopy.key] != "line" && !row.content.isEmpty
+    }
+
+    /// The newest row `suggestionRows` keeps, found from the end without filtering the chat.
+    private func suggestionLast(_ bot: Bot) -> ChatMessage? { bot.messages.last(where: suggestionKept) }
+
     /// The person/bot messages of the chat, without steers and the app's own waiting lines.
     private func suggestionRows(_ bot: Bot) -> [ChatMessage] {
-        bot.messages.filter {
-            ($0.role == .user || $0.role == .assistant) && !$0.isSteer && $0.metadata[TurnWaitCopy.key] != "line" && !$0.content.isEmpty
-        }
+        bot.messages.filter(suggestionKept)
     }
 
     /// The options of the open choice card in the bot's last reply, if it has one.

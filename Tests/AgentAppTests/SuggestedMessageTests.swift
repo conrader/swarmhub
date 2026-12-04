@@ -143,3 +143,15 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(300)) }
     let choice = try #require(body["choice"] as? [String])
     #expect(choice.count == 8 && choice.allSatisfy { $0.unicodeScalars.count <= 300 })
 }
+
+@Test @MainActor func aTrailingSystemRowKeepsTheCachedSuggestion() async throws {
+    let bridge = HandoffBridge()
+    let (store, bot) = try suggestStore(bridge)
+    store.refreshSuggestion(for: bot)
+    try await waitUntil { store.suggestion(for: bot) == line }
+    bot.messages.append(ChatMessage(role: .system, content: "warning"))
+    #expect(store.suggestion(for: bot) == line)
+    store.refreshSuggestion(for: bot)
+    await settle()
+    #expect(bridge.suggests.count == 1)
+}
