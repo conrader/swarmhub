@@ -486,9 +486,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
             command.env(crate::browser_box::TOOL_ENV, "1");
         }
     }
-    if let Some(theirs) = theirs {
-        command.env(STATUS_LINE_ENV, theirs);
-    }
+    pass_status_line(&mut command, theirs);
     Err(command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
         .env(claude_control::ENABLED, "1")
@@ -533,32 +531,48 @@ fn status_line_settings(executable: &str, own: Option<serde_json::Value>) -> (se
     (line, theirs)
 }
 
-/// The status line command: saves the usage limits in its input, then prints the person's own line or a
-/// short summary. It never fails Claude's footer; a reading that cannot be saved is skipped.
+/// The person's own status line reaches SwarmHub's through the agent's environment; with none, an inherited
+/// value (a SwarmHub agent started from another's shell) must not run instead.
+fn pass_status_line(command: &mut std::process::Command, theirs: Option<String>) {
+    match theirs {
+        Some(theirs) => command.env(STATUS_LINE_ENV, theirs),
+        None => command.env_remove(STATUS_LINE_ENV),
+    };
+}
+
+/// The status line command: starts the person's own line first (it owns what the footer shows), then saves the
+/// usage limits in its input, then prints their line's output or a short summary. Saving never fails the footer;
+/// a reading that cannot be saved within a moment is skipped.
 fn claude_status_line() -> Result<(), Box<dyn std::error::Error>> {
     let raw = read_input(MAX_HOOK)?;
+    let theirs = match env::var_os(STATUS_LINE_ENV) {
+        Some(command) => {
+            use std::io::Write;
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c").arg(command)
+                .stdin(std::process::Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(raw.as_bytes());
+            }
+            Some(child)
+        }
+        None => None,
+    };
     let status: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
     if status["rate_limits"].is_object()
         && let Ok((journal, launch)) = session()
         && let Some(home) = env::var_os("HOME").map(PathBuf::from)
+        && let Some(data) = journal.parent()
     {
-        let config = std::fs::read(crate::first_time::claude_file(&home)).ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let _ = crate::ai_quota::save_claude(&journal, &launch, &status, &config);
+        let who = crate::ai_quota::cached_claude_account(&data.join("claude-account.json"), &crate::first_time::claude_file(&home));
+        let _ = crate::ai_quota::save_claude(&journal, &launch, &status, &who);
     }
-    if let Some(theirs) = env::var_os(STATUS_LINE_ENV) {
-        use std::io::Write;
-        let mut child = std::process::Command::new("/bin/sh")
-            .arg("-c").arg(theirs)
-            .stdin(std::process::Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(raw.as_bytes());
-        }
-        child.wait()?;
-    } else if let Some(summary) = crate::ai_quota::claude_summary(&status) {
-        println!("{summary}");
+    match theirs {
+        Some(mut child) => { child.wait()?; }
+        None => if let Some(summary) = crate::ai_quota::claude_summary(&status) {
+            println!("{summary}");
+        },
     }
     Ok(())
 }
@@ -829,6 +843,11 @@ mod status_line_tests {
         let (line, theirs) = status_line_settings("/hub", own);
         assert_eq!(line, json!({"type":"command","command":"'/hub' claude-statusline","padding":2,"refreshInterval":5}));
         assert_eq!(theirs.as_deref(), Some("~/line.sh"));
+        let mut command = std::process::Command::new("claude");
+        super::pass_status_line(&mut command, None);
+        assert_eq!(command.get_envs().collect::<Vec<_>>(), [(std::ffi::OsStr::new(super::STATUS_LINE_ENV), None)]);
+        super::pass_status_line(&mut command, Some("~/line.sh".into()));
+        assert_eq!(command.get_envs().collect::<Vec<_>>(), [(std::ffi::OsStr::new(super::STATUS_LINE_ENV), Some(std::ffi::OsStr::new("~/line.sh")))]);
         // A line that is already SwarmHub's is not run twice.
         let (_, theirs) = status_line_settings("/hub", Some(json!({"command":"'/hub' claude-statusline"})));
         assert_eq!(theirs, None);

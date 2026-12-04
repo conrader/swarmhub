@@ -37,6 +37,10 @@ pub(crate) struct Quota {
     pub primary: Option<Window>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary: Option<Window>,
+    /// Claude: the account buys extra usage past its windows (`hasExtraUsageEnabled`), so a full window
+    /// does not stop its agents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extra_usage: bool,
     pub updated_ms: i64,
 }
 
@@ -106,15 +110,29 @@ fn key(provider: &str, account: Option<&str>) -> String {
 
 /// Reads, merges and writes one row in a single write transaction. `update` gets the saved reading and returns
 /// the one to save, or `None` to leave the row as it is.
-fn upsert(journal: &Path, launch: &str, key: &str, update: impl FnOnce(Option<&Quota>) -> Option<Quota>)
+fn upsert(journal: &Path, launch: &str, key: &str, update: impl Fn(Option<&Quota>) -> Option<Quota>)
     -> Result<(), Box<dyn std::error::Error>> {
-    let mut db = crate::history::connection(journal)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let core: String = tx.query_row("SELECT core_id FROM journal WHERE launch_key=?1", [launch], |r| r.get(0))?;
-    let previous: Option<String> = tx.query_row(
+    upsert_on(&mut crate::history::connection(journal)?, launch, key, false, update)
+}
+
+fn saved(db: &Connection, launch: &str, key: &str) -> Result<(String, Option<Quota>), Box<dyn std::error::Error>> {
+    let core: String = db.query_row("SELECT core_id FROM journal WHERE launch_key=?1", [launch], |r| r.get(0))?;
+    let previous: Option<String> = db.query_row(
         "SELECT reading FROM codex_quota WHERE core_id=?1 AND account_id=?2", params![core, key], |r| r.get(0)
     ).optional()?;
-    let current: Option<Quota> = previous.as_deref().map(serde_json::from_str).transpose()?;
+    Ok((core, previous.as_deref().map(serde_json::from_str).transpose()?))
+}
+
+/// `read_first`: look without a transaction and take the write lock only when there is something to save (the
+/// status line runs often and must not queue behind the journal's writers for an unchanged reading). The merge
+/// is redone under the lock, so a reading another process saved meanwhile is not lost.
+fn upsert_on(db: &mut Connection, launch: &str, key: &str, read_first: bool, update: impl Fn(Option<&Quota>) -> Option<Quota>)
+    -> Result<(), Box<dyn std::error::Error>> {
+    if read_first && update(saved(db, launch, key)?.1.as_ref()).is_none() {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (core, current) = saved(&tx, launch, key)?;
     if let Some(quota) = update(current.as_ref()) {
         tx.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES(?1,?2,?3)
             ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
@@ -139,13 +157,15 @@ fn seconds(value: &Value) -> Option<i64> {
 /// A Claude Code status line window (`rate_limits.five_hour`): `used_percentage` 0-100 and `resets_at` seconds.
 fn claude_window(value: &Value, mins: i64) -> Option<Window> {
     let used = value.get("used_percentage")?.as_f64()?;
-    Some(Window { used_percent: (used.round() as i64).clamp(0, 100), window_mins: Some(mins), resets_at: seconds(&value["resets_at"]) })
+    // Floor: 99.5 % is not used up, and only 100 % may read as a full window.
+    Some(Window { used_percent: (used.floor() as i64).clamp(0, 100), window_mins: Some(mins), resets_at: seconds(&value["resets_at"]) })
 }
 
 /// Merges the status line's `rate_limits` into the saved reading of this account. Claude Code drops a window
 /// once it resets, so a window the update leaves out keeps its earlier value only until its own reset.
 /// `None`: nothing to save (no subscription windows, or the same reading saved less than a minute ago).
-fn merge_claude(current: Option<&Quota>, account: Option<&str>, plan: Option<&str>, limits: &Value, now_ms: i64) -> Option<Quota> {
+fn merge_claude(current: Option<&Quota>, who: &ClaudeAccount, limits: &Value, now_ms: i64) -> Option<Quota> {
+    let account = who.account.as_deref();
     let earlier = current.filter(|q| q.account_id.as_deref() == account);
     let still = |window: Option<&Window>| window.filter(|w| w.resets_at.is_some_and(|at| at.saturating_mul(1000) > now_ms)).cloned();
     let primary = claude_window(&limits["five_hour"], FIVE_HOURS);
@@ -156,9 +176,10 @@ fn merge_claude(current: Option<&Quota>, account: Option<&str>, plan: Option<&st
     let quota = Quota {
         provider: "Claude".into(),
         account_id: account.map(str::to_owned),
-        plan: plan.map(str::to_owned).or_else(|| earlier.and_then(|q| q.plan.clone())),
+        plan: who.plan.clone().or_else(|| earlier.and_then(|q| q.plan.clone())),
         primary: primary.or_else(|| still(earlier.and_then(|q| q.primary.as_ref()))),
         secondary: secondary.or_else(|| still(earlier.and_then(|q| q.secondary.as_ref()))),
+        extra_usage: who.extra_usage,
         updated_ms: now_ms,
     };
     if let Some(earlier) = earlier
@@ -170,25 +191,62 @@ fn merge_claude(current: Option<&Quota>, account: Option<&str>, plan: Option<&st
     Some(quota)
 }
 
-/// The signed-in Claude account (`oauthAccount` in `.claude.json`): its account UUID and plan name. Neither is
-/// a credential; tokens live elsewhere and are never read.
-pub(crate) fn claude_account(config: &Value) -> (Option<String>, Option<String>) {
-    let account = &config["oauthAccount"];
-    let text = |key: &str| account[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    (text("accountUuid"), text("planDisplayName"))
+/// The signed-in Claude account (`oauthAccount` in `.claude.json`): its UUID, plan name and whether it buys extra
+/// usage. None is a credential; tokens live elsewhere and are never read.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ClaudeAccount {
+    pub account: Option<String>,
+    pub plan: Option<String>,
+    pub extra_usage: bool,
 }
 
+pub(crate) fn claude_account(config: &Value) -> ClaudeAccount {
+    let account = &config["oauthAccount"];
+    let text = |key: &str| account[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    ClaudeAccount {
+        account: text("accountUuid"),
+        plan: text("planDisplayName"),
+        extra_usage: account["hasExtraUsageEnabled"].as_bool().unwrap_or(false),
+    }
+}
+
+/// `.claude.json` is a few hundred KB and the status line runs often: its account is kept beside the journal
+/// (`claude-account.json`) with the file's path, size and modification time, and read again only when they change.
+pub(crate) fn cached_claude_account(cache: &Path, config: &Path) -> ClaudeAccount {
+    #[derive(Deserialize, Serialize)]
+    struct Cached { path: std::path::PathBuf, stamp: (u64, u128), who: ClaudeAccount }
+    let Ok(meta) = std::fs::metadata(config) else { return ClaudeAccount::default() };
+    let modified = meta.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    let stamp = (meta.len(), modified);
+    if let Some(hit) = std::fs::read(cache).ok().and_then(|bytes| serde_json::from_slice::<Cached>(&bytes).ok())
+        && hit.path == config && hit.stamp == stamp
+    {
+        return hit.who;
+    }
+    let who = std::fs::read(config).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .map(|value: Value| claude_account(&value)).unwrap_or_default();
+    if let Some(folder) = cache.parent()
+        && let Ok(mut file) = tempfile::NamedTempFile::new_in(folder)
+        && serde_json::to_writer(&mut file, &Cached { path: config.to_path_buf(), stamp, who: who.clone() }).is_ok()
+    {
+        let _ = file.persist(cache);
+    }
+    who
+}
+
+/// The status line waits at most this long for the journal; a busy journal skips this update, not the line.
+const STATUS_LINE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Saves the `rate_limits` of one Claude Code status line input (JSON) for this launch's core.
-pub(crate) fn save_claude(journal: &Path, launch: &str, status: &Value, config: &Value) -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn save_claude(journal: &Path, launch: &str, status: &Value, who: &ClaudeAccount) -> Result<(), Box<dyn std::error::Error>> {
     let limits = &status["rate_limits"];
     if !limits.is_object() {
         return Ok(());
     }
-    let (account, plan) = claude_account(config);
+    let mut db = crate::history::connection(journal)?;
+    db.busy_timeout(STATUS_LINE_WAIT)?;
     let now = crate::history::now();
-    upsert(journal, launch, &key("Claude", account.as_deref()), |current| {
-        merge_claude(current, account.as_deref(), plan.as_deref(), limits, now)
-    })
+    upsert_on(&mut db, launch, &key("Claude", who.account.as_deref()), true, |current| merge_claude(current, who, limits, now))
 }
 
 /// "5-hour 12% · weekly 48%": what SwarmHub's Claude status line shows when the person has none of their own.
@@ -216,9 +274,8 @@ pub(crate) fn antigravity_readings(usage: &Value, now_ms: i64) -> Vec<Quota> {
         for bucket in group["buckets"].as_array()? {
             let Some(remaining) = bucket["remaining_fraction"].as_f64().filter(|f| f.is_finite()) else { continue };
             let remaining = remaining.clamp(0.0, 1.0);
-            // A sliver left is not used up: 100 % means the bucket refuses work.
-            let used = ((1.0 - remaining) * 100.0).round() as i64;
-            let used = if remaining > 0.0 { used.min(99) } else { 100 };
+            // Floor: a sliver left is not used up; 100 % means the bucket refuses work.
+            let used = if remaining > 0.0 { (((1.0 - remaining) * 100.0).floor() as i64).min(99) } else { 100 };
             let resets_at = bucket["reset_time"].as_str()
                 .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
                 .map(|at| at.timestamp()).filter(|at| *at > 0);
@@ -233,15 +290,22 @@ pub(crate) fn antigravity_readings(usage: &Value, now_ms: i64) -> Vec<Quota> {
     }).collect()
 }
 
-/// Whether this core's Antigravity readings are younger than `max_age_ms`, so another `agy usage` can wait.
-pub(crate) fn antigravity_fresh(journal: &Path, launch: &str, now_ms: i64, max_age_ms: i64) -> Result<bool, Box<dyn std::error::Error>> {
-    let db = crate::history::connection(journal)?;
-    let newest = db.prepare("SELECT q.reading FROM codex_quota q JOIN journal j ON j.core_id=q.core_id
-        WHERE j.launch_key=?1 AND q.account_id GLOB 'Antigravity *'")?
-        .query_map([launch], |row| row.get::<_, String>(0))?
-        .filter_map(|json| serde_json::from_str::<Quota>(&json.ok()?).ok())
-        .map(|quota| quota.updated_ms).max();
-    Ok(newest.is_some_and(|at| now_ms - at < max_age_ms))
+/// The right to ask `agy usage` now: held while it runs, so a second hook leaves it alone, and dated, so an
+/// attempt (failed or not) waits `every_ms` before the next one. `None` when another holds it or it is too soon.
+pub(crate) fn claim_antigravity(file: &Path, now_ms: i64, every_ms: i64) -> Option<std::fs::File> {
+    use std::io::{Read, Seek, Write};
+    let mut claim = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(file).ok()?;
+    claim.try_lock().ok()?;
+    let mut text = String::new();
+    claim.read_to_string(&mut text).ok()?;
+    if text.trim().parse::<i64>().is_ok_and(|last| (0..every_ms).contains(&(now_ms - last))) {
+        return None;
+    }
+    claim.set_len(0).ok()?;
+    claim.rewind().ok()?;
+    write!(claim, "{now_ms}").ok()?;
+    claim.sync_data().ok()?;
+    Some(claim)
 }
 
 /// Saves every quota group of one `agy usage --json` answer for this launch's core. Antigravity names no
@@ -262,25 +326,44 @@ pub(crate) fn readings(db: &Connection, core: &str) -> rusqlite::Result<Vec<Quot
     })?.collect()
 }
 
-/// The providers whose saved reading says a window is used up, and when that window resets (ms). A full
-/// window without a reset time, or one whose reset has passed, counts no more.
+/// A reading's used-up windows: when the last of them resets (ms), if any still holds. A full window without a
+/// reset time, or one whose reset has passed, counts no more.
+fn full_until(quota: &Quota, now_ms: i64) -> Option<i64> {
+    [&quota.primary, &quota.secondary]
+        .into_iter()
+        .flatten()
+        .filter(|window| window.used_percent >= 100)
+        .filter_map(|window| window.resets_at?.checked_mul(1_000))
+        .filter(|ms| *ms > now_ms)
+        .max()
+}
+
+/// The providers out by their saved readings, and until when (ms). Any full Codex reading counts, as it always
+/// has. Claude counts only when every Claude account read on this server is full and none buys extra usage: one
+/// account used up leaves the others' bots and helpers on Claude, and its window then resets first.
+/// Other names ("Antigravity Gemini") are listed as they are and match no program.
 pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(String, i64)>> {
     let mut query = db.prepare("SELECT reading FROM codex_quota")?;
     let readings = query
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let readings: Vec<Quota> = readings.iter().filter_map(|json| serde_json::from_str(json).ok()).collect();
     let mut out = Vec::new();
-    for quota in readings.iter().filter_map(|json| serde_json::from_str::<Quota>(json).ok()) {
-        let resets = [&quota.primary, &quota.secondary]
-            .into_iter()
-            .flatten()
-            .filter(|window| window.used_percent >= 100)
-            .filter_map(|window| window.resets_at?.checked_mul(1_000))
-            .filter(|ms| *ms > now_ms)
-            .max();
-        if let Some(until) = resets {
-            out.push((quota.provider, until));
+    let mut claude: Option<Option<i64>> = None;
+    for quota in &readings {
+        let until = full_until(quota, now_ms);
+        if quota.provider == "Claude" {
+            let both = claude.unwrap_or(Some(i64::MAX));
+            claude = Some(match (both, until) {
+                (Some(earliest), Some(until)) if !quota.extra_usage => Some(earliest.min(until)),
+                _ => None,
+            });
+        } else if let Some(until) = until {
+            out.push((quota.provider.clone(), until));
         }
+    }
+    if let Some(Some(until)) = claude {
+        out.push(("Claude".to_owned(), until));
     }
     Ok(out)
 }
@@ -360,37 +443,55 @@ mod tests {
     const CLAUDE_STATUS: &str = r#"{"session_id":"cfdb786d","version":"2.1.336","model":{"display_name":"Opus"},
         "rate_limits":{"seven_day":{"used_percentage":48,"resets_at":1796590800}}}"#;
 
+    fn who(account: &str, extra_usage: bool) -> ClaudeAccount {
+        ClaudeAccount { account: Some(account.into()), plan: Some("Ultra".into()), extra_usage }
+    }
+
     #[test]
     fn claude_status_line_limits_are_saved_per_account_and_a_reset_window_is_dropped() {
         let status: Value = serde_json::from_str(CLAUDE_STATUS).unwrap();
-        let first = merge_claude(None, Some("U1"), Some("Ultra"), &status["rate_limits"], 1_000).unwrap();
+        let u1 = who("U1", false);
+        let first = merge_claude(None, &u1, &status["rate_limits"], 1_000).unwrap();
         assert_eq!((first.provider.as_str(), first.account_id.as_deref(), first.plan.as_deref(), &first.primary), ("Claude", Some("U1"), Some("Ultra"), &None));
         assert_eq!(first.secondary, Some(Window { used_percent: 48, window_mins: Some(WEEK), resets_at: Some(1_796_590_800) }));
-        assert!(merge_claude(Some(&first), Some("U1"), Some("Ultra"), &status["rate_limits"], 30_000).is_none(), "unchanged and recent");
-        assert_eq!(merge_claude(Some(&first), Some("U1"), None, &status["rate_limits"], 61_001).unwrap().updated_ms, 61_001);
+        assert!(merge_claude(Some(&first), &u1, &status["rate_limits"], 30_000).is_none(), "unchanged and recent");
+        assert_eq!(merge_claude(Some(&first), &u1, &status["rate_limits"], 61_001).unwrap().updated_ms, 61_001);
 
-        let both = json!({"five_hour":{"used_percentage":23.5,"resets_at":1_738_425_600},"seven_day":{"used_percentage":41.2,"resets_at":1_738_857_600}});
-        let next = merge_claude(Some(&first), Some("U1"), None, &both, 2_000).unwrap();
-        assert_eq!((next.primary.as_ref().unwrap().used_percent, next.secondary.as_ref().unwrap().used_percent, next.plan.as_deref()), (24, 41, Some("Ultra")));
+        let both = json!({"five_hour":{"used_percentage":23.5,"resets_at":1_738_425_600},"seven_day":{"used_percentage":99.5,"resets_at":1_738_857_600}});
+        let next = merge_claude(Some(&first), &ClaudeAccount { plan: None, ..u1.clone() }, &both, 2_000).unwrap();
+        assert_eq!((next.primary.as_ref().unwrap().used_percent, next.secondary.as_ref().unwrap().used_percent, next.plan.as_deref()), (23, 99, Some("Ultra")), "floored, so 99.5 % is not full");
         // The five-hour window is left out after its reset; before it, the earlier value stands.
         let weekly = json!({"seven_day":{"used_percentage":42,"resets_at":1_738_857_600}});
-        assert_eq!(merge_claude(Some(&next), Some("U1"), None, &weekly, 1_738_425_599_000).unwrap().primary.unwrap().used_percent, 24);
-        assert!(merge_claude(Some(&next), Some("U1"), None, &weekly, 1_738_425_600_000).unwrap().primary.is_none());
+        assert_eq!(merge_claude(Some(&next), &u1, &weekly, 1_738_425_599_000).unwrap().primary.unwrap().used_percent, 23);
+        assert!(merge_claude(Some(&next), &u1, &weekly, 1_738_425_600_000).unwrap().primary.is_none());
         // Another account starts afresh; an API-key session (no rate_limits) and a gateway's spend limit save nothing.
-        assert!(merge_claude(Some(&next), Some("U2"), None, &weekly, 3_000).unwrap().primary.is_none());
-        assert!(merge_claude(None, None, None, &json!({"spend_limit":{"used_percentage":63}}), 1).is_none());
-        assert_eq!(claude_summary(&json!({"rate_limits":both})).as_deref(), Some("Claude usage: 5-hour 24% · weekly 41%"));
+        assert!(merge_claude(Some(&next), &who("U2", true), &weekly, 3_000).unwrap().primary.is_none());
+        assert!(merge_claude(Some(&next), &who("U2", true), &weekly, 3_000).unwrap().extra_usage);
+        assert!(merge_claude(None, &ClaudeAccount::default(), &json!({"spend_limit":{"used_percentage":63}}), 1).is_none());
+        assert_eq!(claude_summary(&json!({"rate_limits":both})).as_deref(), Some("Claude usage: 5-hour 23% · weekly 99%"));
         assert_eq!(claude_summary(&json!({})), None);
     }
 
     #[test]
     fn claude_limits_reach_the_feed_beside_codex_without_reading_credentials() {
-        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let (dir, history) = crate::bots::testing::journal(&["Agent"]);
         let launch = crate::bots::testing::session(&history, "Agent", "t1");
-        let config = json!({"oauthAccount":{"accountUuid":"7699d417","planDisplayName":"Ultra","emailAddress":"someone@example.com"}});
+        let config = dir.path().join(".claude.json");
+        let cache = dir.path().join("claude-account.json");
+        std::fs::write(&config, r#"{"oauthAccount":{"accountUuid":"7699d417","planDisplayName":"Ultra","hasExtraUsageEnabled":false,"emailAddress":"someone@example.com"}}"#).unwrap();
+        let account = cached_claude_account(&cache, &config);
+        assert_eq!(account, who("7699d417", false));
+        assert!(!std::fs::read_to_string(&cache).unwrap().contains("someone@"), "the cache keeps only the account");
+        // Same path, size and time: the cache answers, not the file.
+        std::fs::write(&cache, std::fs::read_to_string(&cache).unwrap().replace("7699d417", "cached00")).unwrap();
+        assert_eq!(cached_claude_account(&cache, &config).account.as_deref(), Some("cached00"));
+        std::fs::write(&config, r#"{"oauthAccount":{"accountUuid":"8800aa11","hasExtraUsageEnabled":true}}"#).unwrap();
+        assert_eq!(cached_claude_account(&cache, &config), ClaudeAccount { account: Some("8800aa11".into()), plan: None, extra_usage: true });
+        assert_eq!(cached_claude_account(&cache, &dir.path().join("missing")), ClaudeAccount::default());
+
         let status: Value = serde_json::from_str(CLAUDE_STATUS).unwrap();
-        save_claude(history.file(), &launch, &status, &config).unwrap();
-        save_claude(history.file(), &launch, &json!({"model":{}}), &config).unwrap();
+        save_claude(history.file(), &launch, &status, &account).unwrap();
+        save_claude(history.file(), &launch, &json!({"model":{}}), &account).unwrap();
         save_codex(history.file(), &launch, &json!({"accountId":"A","rateLimits":{"primary":{"usedPercent":3}}})).unwrap();
         let db = history.db().unwrap();
         let saved = readings(&db, "core").unwrap();
@@ -398,7 +499,66 @@ mod tests {
         assert_eq!((codex.provider.as_str(), claude.provider.as_str()), ("Codex", "Claude"));
         assert_eq!((claude.account_id.as_deref(), claude.plan.as_deref()), (Some("7699d417"), Some("Ultra")));
         assert_eq!(claude.secondary.as_ref().unwrap().used_percent, 48);
-        assert_eq!(claude_account(&json!({})), (None, None));
+        assert_eq!(claude_account(&json!({})), ClaudeAccount::default());
+    }
+
+    #[test]
+    fn an_unchanged_status_line_reading_takes_no_write_lock() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
+        let status: Value = serde_json::from_str(CLAUDE_STATUS).unwrap();
+        let u1 = who("U1", false);
+        save_claude(history.file(), &launch, &status, &u1).unwrap();
+        // Another process holds the journal's write lock.
+        let mut writer = crate::history::connection(history.file()).unwrap();
+        let held = writer.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+        let started = std::time::Instant::now();
+        save_claude(history.file(), &launch, &status, &u1).unwrap();
+        let changed = json!({"rate_limits":{"seven_day":{"used_percentage":49,"resets_at":1796590800}}});
+        assert!(save_claude(history.file(), &launch, &changed, &u1).is_err(), "a change waits only briefly, then is skipped");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        held.rollback().unwrap();
+        save_claude(history.file(), &launch, &changed, &u1).unwrap();
+        assert_eq!(readings(&history.db().unwrap(), "core").unwrap()[0].secondary.as_ref().unwrap().used_percent, 49);
+    }
+
+    #[test]
+    fn claude_is_out_only_when_every_account_is_full_and_none_buys_extra_usage() {
+        use crate::bots::quota_fallback::{is_out, out_of_quota, status_event};
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
+        let full = |percent: i64| json!({"rate_limits":{"seven_day":{"used_percentage":percent,"resets_at":4_000_000_000_i64}}});
+        let now = 1_000;
+        save_claude(history.file(), &launch, &full(100), &who("A", false)).unwrap();
+        save_claude(history.file(), &launch, &full(40), &who("B", false)).unwrap();
+        let db = history.db().unwrap();
+        let out = out_of_quota(&db, now).unwrap();
+        // Account A is used up; B's bots and helpers stay on Claude, and A's reading alone is no quota error.
+        assert!(!is_out(&out, "swarmhub-claude"), "{out:?}");
+        assert_eq!(status_event(&db, "swarmhub-claude", "Error: stream disconnected", now), None);
+        save_claude(history.file(), &launch, &full(100), &who("B", false)).unwrap();
+        let out = out_of_quota(&db, now).unwrap();
+        assert!(is_out(&out, "swarmhub-claude") && !is_out(&out, "swarmhub-codex"));
+        assert_eq!(status_event(&db, "swarmhub-claude", "Error: stream disconnected", now), None, "still needs Claude's own error");
+        // Extra usage keeps a full account working.
+        save_claude(history.file(), &launch, &full(100), &who("B", true)).unwrap();
+        assert!(!is_out(&out_of_quota(&db, now).unwrap(), "swarmhub-claude"));
+        // Codex is unchanged: one full account still marks it out.
+        save_codex(history.file(), &launch, &json!({"accountId":"X","rateLimits":{"primary":{"usedPercent":100,"resetsAt":4_000_000_000_i64}}})).unwrap();
+        save_codex(history.file(), &launch, &json!({"accountId":"Y","rateLimits":{"primary":{"usedPercent":1}}})).unwrap();
+        assert!(is_out(&out_of_quota(&db, now).unwrap(), "swarmhub-codex"));
+    }
+
+    #[test]
+    fn an_antigravity_usage_claim_is_held_by_one_and_dated_for_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("antigravity-usage.claim");
+        let first = claim_antigravity(&file, 1_000, 60_000).expect("first claim");
+        assert!(claim_antigravity(&file, 900_000, 60_000).is_none(), "held by a running attempt");
+        drop(first);
+        assert!(claim_antigravity(&file, 30_000, 60_000).is_none(), "an attempt a moment ago, failed or not");
+        assert!(claim_antigravity(&file, 61_000, 60_000).is_some());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "61000");
     }
 
     /// `agy usage --json` from Antigravity CLI 1.5.23 on this Mac (descriptions trimmed).
@@ -426,10 +586,8 @@ mod tests {
 
         let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
         let launch = crate::bots::testing::session(&history, "Agent", "t1");
-        assert!(!antigravity_fresh(history.file(), &launch, crate::history::now(), 60_000).unwrap());
         save_antigravity(history.file(), &launch, &usage).unwrap();
         save_antigravity(history.file(), &launch, &usage).unwrap();
-        assert!(antigravity_fresh(history.file(), &launch, crate::history::now(), 60_000).unwrap());
         let db = history.db().unwrap();
         assert_eq!(readings(&db, "core").unwrap().len(), 2);
         // A used-up group is not the whole program: the quota fallback's "Antigravity" stays available.

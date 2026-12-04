@@ -679,43 +679,58 @@ fn refresh_usage() {
 }
 
 /// `antigravity-usage`: runs `agy usage --json`, which reads the signed-in account's quota without a model call,
-/// and saves its groups for this launch's core (`ai_quota`). At most once a minute per core.
+/// and saves its groups for this launch's core (`ai_quota`). One attempt at a time, at most once a minute,
+/// whether the last one worked or not (`claim_antigravity`, beside the journal).
 pub fn read_usage() -> Result<(), Error> {
     let (journal, launch) = agent::session()?;
-    if crate::ai_quota::antigravity_fresh(&journal, &launch, history::now(), USAGE_EVERY_MS)? {
+    let claim_file = journal.parent().ok_or("No journal folder.")?.join("antigravity-usage.claim");
+    let Some(_claim) = crate::ai_quota::claim_antigravity(&claim_file, history::now(), USAGE_EVERY_MS) else {
         return Ok(());
-    }
+    };
     let home = env::var_os("HOME").map(PathBuf::from);
-    let mut child = agy_command(home.as_deref())
-        .args(["usage", "--json"])
+    let mut command = agy_command(home.as_deref());
+    command.args(["usage", "--json"]);
+    let text = run_bounded(command, USAGE_WAIT)?;
+    let usage: Value = serde_json::from_slice(&text)?;
+    crate::ai_quota::save_antigravity(&journal, &launch, &usage)
+}
+
+/// Runs a command in its own process group and returns its output (up to 1 MiB). Past `wait` the whole group
+/// is ended, and the output is given up on even if a leftover holds the pipe open.
+fn run_bounded(mut command: std::process::Command, wait: std::time::Duration) -> Result<Vec<u8>, Error> {
+    let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
+        .process_group(0)
         .spawn()?;
-    let mut stdout = child.stdout.take().ok_or("No usage output.")?;
-    let reader = std::thread::spawn(move || {
+    let group = i32::try_from(child.id())?;
+    let mut stdout = child.stdout.take().ok_or("No output.")?;
+    let (sent, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut text = Vec::new();
         let _ = (&mut stdout).take(1024 * 1024).read_to_end(&mut text);
-        text
+        let _ = sent.send(text);
     });
-    let started = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + wait;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() > USAGE_WAIT {
-            let _ = child.kill();
+        if std::time::Instant::now() >= deadline {
+            // SAFETY: the group is the child's own, made by `process_group(0)`, and the child is not yet reaped.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
             let _ = child.wait();
-            return Err("agy usage did not answer.".into());
+            return Err("The command did not answer in time.".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
-    let text = reader.join().map_err(|_| "Could not read agy usage.")?;
+    let left = deadline.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_secs(1));
+    let text = output.recv_timeout(left).map_err(|_| "The command's output did not end.")?;
     if !status.success() {
-        return Err("agy usage failed.".into());
+        return Err("The command failed.".into());
     }
-    let usage: Value = serde_json::from_slice(&text)?;
-    crate::ai_quota::save_antigravity(&journal, &launch, &usage)
+    Ok(text)
 }
 
 fn capture_from_env() -> Result<(), Error> {
@@ -1465,5 +1480,27 @@ mod tests {
         fs::write(dir.join("notes.txt"), "mine").unwrap();
         super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
         assert!(dir.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn a_usage_read_that_hangs_is_ended_with_its_whole_group() {
+        let folder = tempfile::tempdir().unwrap();
+        let pid_file = folder.path().join("grandchild");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.arg("-c").arg(format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()));
+        let started = std::time::Instant::now();
+        assert!(super::run_bounded(command, std::time::Duration::from_millis(500)).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // SAFETY: signal 0 only asks whether the process still exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the grandchild was ended with the group");
+
+        let mut quick = std::process::Command::new("/bin/sh");
+        quick.arg("-c").arg("echo '{\"ok\":1}'");
+        assert_eq!(super::run_bounded(quick, std::time::Duration::from_secs(5)).unwrap(), b"{\"ok\":1}\n");
+        let mut failed = std::process::Command::new("/bin/sh");
+        failed.arg("-c").arg("exit 3");
+        assert!(super::run_bounded(failed, std::time::Duration::from_secs(5)).is_err());
     }
 }

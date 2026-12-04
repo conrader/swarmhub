@@ -24,7 +24,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
     static let week = 7 * 24 * 60
 
     /// Under the list: which AIs are shown, and which report no limit.
-    static let footnote = "Shown for Codex, Claude (subscription) and Antigravity once an agent has run. OpenCode reports no limits, and Claude with an API key has none to show."
+    static let footnote = "Shown for AIs whose agents report limits to their server once they have run: Codex, and on up-to-date servers also Claude (subscription) and Antigravity. OpenCode reports none."
 
     var updated: Date { Date(timeIntervalSince1970: TimeInterval(updatedMs) / 1000) }
 

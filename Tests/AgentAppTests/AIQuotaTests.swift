@@ -71,5 +71,5 @@ import Testing
     let gemini = try #require(rows.first { $0.id.provider == "Antigravity Gemini" })
     #expect(gemini.sourceLabel == "dmt" && gemini.quota.weekly?.usedPercent == 99 && AIQuota.level(99) == .critical)
     #expect(gemini.quota.weekly?.resetDate == Date(timeIntervalSince1970: 1_796_714_527))
-    #expect(!AIQuota.footnote.contains("not shown yet") && AIQuota.footnote.contains("Antigravity"))
+    #expect(!AIQuota.footnote.contains("not shown yet") && AIQuota.footnote.contains("up-to-date servers"))
 }
