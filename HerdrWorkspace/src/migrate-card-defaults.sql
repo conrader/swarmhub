@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS bot_card_defaults (
   minutes INTEGER NOT NULL CHECK (minutes BETWEEN 1 AND 10080),
   posted_ms INTEGER NOT NULL,
   due_ms INTEGER NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('waiting', 'sent', 'answered', 'superseded', 'gone')),
+  state TEXT NOT NULL CHECK (state IN ('waiting', 'queued', 'sent', 'expired', 'answered', 'superseded', 'gone', 'refused')),
   outbox INTEGER,
   created_ms INTEGER NOT NULL,
   settled_ms INTEGER,

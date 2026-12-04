@@ -33,6 +33,21 @@ struct ChoiceFallback: Equatable, Hashable {
         return "If you don't answer, \(option) in \(Self.span(Int((left / 60).rounded(.up))))"
     }
 
+    /// Words of an option only the person may allow; the server never sends such a default (`needs_consent` in
+    /// `card_defaults.rs`, the same list), so the card promises no countdown for it.
+    private static let consentWords: Set<String> = [
+        "push", "pushes", "pay", "pays", "send", "sends", "ok", "okay", "yes", "tak", "approve", "approved", "accept",
+        "confirm", "proceed", "usuń", "usun", "wyślij", "wyslij", "wysłać", "zapłać", "zaplac", "zatwierdź", "zatwierdz",
+        "potwierdź", "potwierdz", "zgoda", "akceptuj", "go-ahead", "lgtm"]
+    private static let consentStems = ["merg", "zmerg", "releas", "wydaj", "wydać", "publish", "opublik", "deploy", "wdroż",
+                                       "wdroz", "delet", "pushed", "approv"]
+    var needsConsent: Bool {
+        option.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "-") }.map(String.init)
+            .contains { Self.consentWords.contains($0) || Self.consentStems.contains(where: $0.hasPrefix) }
+    }
+    /// For a default that needs the person's OK: shown, never sent.
+    var consentNotice: String { "Suggested: \(option) (needs your answer; it is never chosen for you)" }
+
     /// On a server that does not send defaults (older than level 4): the default, and no promise of when.
     var unappliedNotice: String { "Suggested default: \(option) (this workspace server does not send it by itself)" }
 

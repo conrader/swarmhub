@@ -431,7 +431,10 @@ struct ChoicesCard: View {
             }
             if enabled && !options.contains(where: isOther) { optionButton("Other", action: openOther) }
             if enabled, let fallback {
-                if fallback.applied {
+                if fallback.choice.needsConsent {
+                    Label(fallback.choice.consentNotice, systemImage: "hand.raised")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if fallback.applied {
                     TimelineView(.periodic(from: .now, by: 30)) { context in
                         Label(fallback.choice.notice(posted: fallback.posted, now: context.date), systemImage: "clock")
                             .font(.caption).foregroundStyle(.secondary)

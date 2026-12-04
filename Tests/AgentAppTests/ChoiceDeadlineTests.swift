@@ -108,7 +108,12 @@ import Testing
     }
 
     @Test func aMessageAskingToMergeOrReleaseRemindsTheBotOfThePreflightAndDefaults() {
-        let note = HerdrBackend.releaseNote
+        let note = HerdrBackend.releaseNote(defaults: true)
+        let older = HerdrBackend.releaseNote(defaults: false)
+        #expect(!older.contains("SwarmHub sends") && older.contains("plan a check-in") && older.contains("release-preflight.sh"))
+        #expect(note.contains("it is not their consent"))
+        #expect(!ChoiceFallback(option: "Revert #382", minutes: 45).needsConsent)
+        #expect(ChoiceFallback(option: "Merge and release #412", minutes: 45).needsConsent && ChoiceFallback(option: "Wyślij", minutes: 5).needsConsent)
         #expect(note.contains("before merging into main, run `scripts/release-preflight.sh` on the PR branch"))
         #expect(note.contains("if it fails, do not merge: report the failing line and offer to fix it"))
         #expect(note.contains("safe option that needs no consent (hold, revert, skip) as its default, with a deadline"))
@@ -123,7 +128,9 @@ import Testing
                       "the release went fine", "ship it"] {
             #expect(!ManagementIntent.mergesOrReleases(other), "\(other)")
         }
-        let backend = HerdrBackend(client: HerdrClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"), botName: "SwarmHub", botID: UUID(), template: nil)
+        var backend = HerdrBackend(client: HerdrClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"), botName: "SwarmHub", botID: UUID(), template: nil)
+        #expect(backend.managementReminder(for: "merge it")?.contains(older) == true)
+        backend.serverSendsChoiceDefaults = true
         #expect(backend.managementReminder(for: "merge it")?.contains(note) == true)
         #expect(backend.managementReminder(for: "how are you") == nil)
     }

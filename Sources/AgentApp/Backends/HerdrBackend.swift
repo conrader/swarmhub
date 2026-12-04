@@ -164,14 +164,21 @@ struct HerdrBackend: AgentBackend {
 
     /// Said with a message that asks to merge or release (the standing notes have no room left for it): 0.8.150 lost
     /// nine hours to a merge that broke the release build and seven to a release question nobody saw overnight.
-    static let releaseNote = """
-    Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it; if it fails, do not merge: report the failing line and offer to fix it. A question that blocks the release or other requested work must offer a safe option that needs no consent (hold, revert, skip) as its default, with a deadline: add `default: OPTION` and `deadline: 45m` lines to the `choices` fence. If nobody answers by then, SwarmHub sends that default for the person (servers from API level 4 on), once; do not act on the default before it comes. At each check-in, re-raise an unanswered blocking card with one line, "Still waiting: …", not a new card.
-    """
+    /// `defaults`: the bot's server sends a card's default at its deadline (API level 4). An older one never does,
+    /// so its bot is not told to wait for one.
+    static func releaseNote(defaults: Bool) -> String {
+        let lead = "Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it; if it fails, do not merge: report the failing line and offer to fix it. "
+        let card = defaults
+            ? "A question that blocks the release or other requested work must offer a safe option that needs no consent (hold, revert, skip) as its default, with a deadline: add `default: OPTION` and `deadline: 45m` lines to the `choices` fence. If nobody answers by then, SwarmHub sends that default for the person, once; it is not their consent. "
+            : "A question that blocks the release or other requested work must name a safe option that needs no consent (hold, revert, skip) and what you will do if nobody answers; this workspace does not answer for the person, so plan a check-in for that time. "
+        return lead + card + "At each check-in, re-raise an unanswered blocking card with one line, \"Still waiting: …\", not a new card."
+    }
+    var serverSendsChoiceDefaults = false
 
     func managementReminder(for text: String) -> String? {
         let notes = [ManagementIntent.changesModel(text) ? modelHow : nil,
                      ManagementIntent.createsBot(text) ? creationNote ?? askNote : nil,
-                     ManagementIntent.mergesOrReleases(text) ? Self.releaseNote : nil].compactMap { $0 }
+                     ManagementIntent.mergesOrReleases(text) ? Self.releaseNote(defaults: serverSendsChoiceDefaults) : nil].compactMap { $0 }
         return notes.isEmpty ? nil : notes.joined(separator: "\n\n")
     }
 
