@@ -10,8 +10,14 @@ import UserNotifications
     @Published var reviewedCI: [HerdrServer: Set<Int64>] = [:]
     @Published var completedWorkspaceReviews: [WorkspaceReview] = []
     @Published var bots: [Bot] = []
-    /// Per server id: which bot has its Browser Box, as the server last said (`hasBrowserBox`).
-    @Published var browserBoxBots: [String: BrowserBoxHolder] = [:]
+    /// Per server id: which bot has its Browser Box, as the server last said (`hasBrowserBox`). A new holder closes the
+    /// screen connection of every other bot on that server (`dropBrowserBoxSessions`).
+    @Published var browserBoxBots: [String: BrowserBoxHolder] = [:] { didSet { dropBrowserBoxSessions() } }
+    /// The holder's Browser Box screen connection, kept here so that switching to another bot and back does not reconnect
+    /// (`browserBoxSession`). Keyed by server id and bot.
+    var browserBoxSessions: [String: BrowserBoxModel] = [:]
+    /// When each server was last asked who holds its browser (`refreshBrowserBoxHolder`).
+    var browserBoxHolderReads: [String: Date] = [:]
     /// Bots whose Browser Box window is open: their Desktop tab leaves the screen's one connection to the window.
     @Published var browserBoxWindows: Set<UUID> = []
     /// Window groups share chat selection. A headless store has no attached workspace.

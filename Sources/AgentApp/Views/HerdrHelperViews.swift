@@ -102,7 +102,6 @@ struct SidebarTerminalButton: View {
     @EnvironmentObject private var store: AppStore
     let bot: Bot
     let target: LiveTerminal
-    var avatarSize: CGFloat? = nil
 
     var body: some View {
         let server = store.herdrServer(for: bot)
@@ -110,13 +109,8 @@ struct SidebarTerminalButton: View {
         Button {
             store.previewInInspector(.init(server: server, target: target), fallbackBot: bot)
         } label: {
-            Group {
-                if let avatarSize {
-                    AvatarTerminalBadge(avatarSize: avatarSize)
-                } else {
-                    Image(systemName: "terminal").font(.caption).foregroundStyle(.secondary)
-                }
-            }.frame(width: 24, height: 24)
+            Image(systemName: "terminal").font(.caption).foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
                 .background(selected ? AppColor.selection : Color.clear, in: RoundedRectangle(cornerRadius: 4))
                 .contentShape(Rectangle())
         }

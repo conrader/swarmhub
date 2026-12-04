@@ -51,6 +51,13 @@ import WebKit
     }
 
     func opening(control: Bool) { link = .opening(control: control) }
+
+    /// While no view shows the screen: the page stops painting it (the connection stays; noVNC asks the box for a
+    /// new picture only after it handled the last, so a still page costs next to nothing).
+    func setPaused(_ paused: Bool) {
+        guard ready else { return }
+        webView.evaluateJavaScript("window.swarmBox && window.swarmBox.pause && window.swarmBox.pause(\(paused))")
+    }
     func failed(_ message: String) { link = .ended(message) }
 
     func disconnect() {
@@ -109,8 +116,13 @@ struct BrowserBoxScreen: NSViewRepresentable {
 
 // MARK: Model
 
-/// One bot's box as a panel or window shows it: its state (read every 3 s while shown) and the screen connection.
+/// One bot's box and its screen connection, owned by the store (`AppStore.browserBoxSession`), not by a view: the
+/// Desktop tab and the box's window attach to it while shown and detach when the person switches to another chat. The
+/// connection stays open while hidden (painting paused), so coming back shows the last picture at once without a new
+/// ticket. It closes when the box stops, another bot becomes the holder, the app quits, or after 30 minutes hidden.
 @MainActor final class BrowserBoxModel: ObservableObject {
+    /// How long a hidden connection is kept.
+    static let hiddenLimit: TimeInterval = 30 * 60
     @Published private(set) var state: BrowserBoxState?
     @Published private(set) var busy: String?
     @Published var problem: String?
@@ -118,8 +130,18 @@ struct BrowserBoxScreen: NSViewRepresentable {
     @Published private(set) var screenReachable = true
     let viewer = BrowserBoxViewer()
     let bot: UUID
-    /// The store's client for the box's server, set once the view is mounted.
+    let serverID: String
+    let serverAddress: String
+    /// The store's client for the box's server.
     var client: @MainActor () throws -> HerdrClient = { throw HerdrClient.Failure.invalidURL }
+    /// Whether the screen can open on a connection (`BrowserBox.screenReachable`); a test sets its own.
+    var reachable: (URL) -> Bool = BrowserBox.screenReachable
+    /// Views showing the box now (the Desktop tab, the window).
+    private var attached = 0
+    /// Since when no view shows the box (nil while one does).
+    private(set) var hiddenSince: Date?
+    private var idleClose: Task<Void, Never>?
+    var hidden: Bool { attached == 0 }
     private var watchedOnce = false
     /// The Desktop tab while the bot's own window shows the screen: the tab does not connect (the screen takes one
     /// connection; the window has it).
@@ -127,34 +149,75 @@ struct BrowserBoxScreen: NSViewRepresentable {
     /// "Jarvis took the browser back.": the bot ended the person's take-over (`desktop::take_back` on the server).
     @Published private(set) var note: String?
 
-    init(bot: UUID) { self.bot = bot }
+    init(bot: UUID, serverID: String = "", serverAddress: String = "") {
+        self.bot = bot; self.serverID = serverID; self.serverAddress = serverAddress
+        hiddenSince = .now
+    }
+
+    /// A view shows the box: painting resumes on the open connection, if any.
+    func attach() {
+        attached += 1
+        hiddenSince = nil
+        idleClose?.cancel(); idleClose = nil
+        viewer.setPaused(false)
+    }
+
+    /// A view stops showing the box: the connection stays, painting pauses, and it closes after `hiddenLimit`.
+    func detach() {
+        attached = max(0, attached - 1)
+        guard attached == 0 else { return }
+        let since = Date.now
+        hiddenSince = since
+        viewer.setPaused(true)
+        idleClose?.cancel()
+        idleClose = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.hiddenLimit))
+            guard !Task.isCancelled, let self else { return }
+            _ = self.closeIfIdle(now: since.addingTimeInterval(Self.hiddenLimit))
+        }
+    }
+
+    /// Closes the connection when it has been hidden for `hiddenLimit`; whether it did.
+    @discardableResult func closeIfIdle(now: Date) -> Bool {
+        guard attached == 0, let hiddenSince, now.timeIntervalSince(hiddenSince) >= Self.hiddenLimit else { return false }
+        close()
+        return true
+    }
+
+    /// Ends the screen connection; the next view to show the box opens a new one.
+    func close() {
+        idleClose?.cancel(); idleClose = nil
+        viewer.disconnect()
+        watchedOnce = false
+    }
 
     func setInWindow(_ shown: Bool) {
         guard shown != inWindow else { return }
         inWindow = shown
-        if shown { viewer.disconnect() } else { watchedOnce = false; Task { await refresh() } }
+        // The window and the tab share this connection: only where it is drawn changes.
+        if !shown { Task { await refresh() } }
     }
 
     func refresh() async {
         do {
             let client = try client()
-            screenReachable = BrowserBox.screenReachable(client.baseURL)
+            screenReachable = reachable(client.baseURL)
             let (next, said) = try await client.browserBoxStatus(bot: bot)
             state = next
             problem = nil
             if let said, said != note {
                 note = said
                 // The bot took the browser back: the person goes on watching.
-                if case .ended = viewer.link, !inWindow { watchedOnce = false; viewer.disconnect() }
+                if case .ended = viewer.link { watchedOnce = false; viewer.disconnect() }
             }
-            if next == .running, !watchedOnce, !inWindow, viewer.link == .idle, screenReachable { await open(control: false) }
+            if next == .running, !watchedOnce, viewer.link == .idle, screenReachable { await open(control: false) }
             if next != .running, next != .starting, [.watching, .controlling].contains(viewer.link) { viewer.disconnect() }
         } catch {
             problem = error.localizedDescription
         }
     }
 
-    /// Polls while the caller's task lives.
+    /// Polls while the caller's task lives (a shown view's).
     func follow() async {
         while !Task.isCancelled {
             await refresh()
@@ -172,7 +235,7 @@ struct BrowserBoxScreen: NSViewRepresentable {
         do {
             let client = try client()
             let path = try await client.browserBoxTicket(bot: bot, control: control)
-            guard BrowserBox.screenReachable(client.baseURL) else {
+            guard reachable(client.baseURL) else {
                 viewer.failed("The screen is shown only when this server is on this Mac or reached over SSH.")
                 return
             }
@@ -215,18 +278,45 @@ struct BrowserBoxWindowRequest: Identifiable, Hashable, Codable {
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
-/// Details → Desktop.
+/// What a bot's Desktop tab shows (`AppStore.browserBoxSection`).
+enum BrowserBoxSection: Equatable {
+    /// The holder: the box's controls and screen.
+    case controls
+    /// Another bot holds the browser: one line and a way there.
+    case elsewhere(UUID)
+    /// No bot holds it (the server has no main bot).
+    case nobody
+
+    static func line(holder: String) -> String { "Browser: \(holder) has the Browser Box" }
+    static func goTo(holder: String) -> String { "Go to \(holder)" }
+}
+
+/// Details → Desktop. All the box's controls live on the holder; every other bot points to it.
 struct BrowserBoxPanel: View {
     let bot: Bot
     @EnvironmentObject private var store: AppStore
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        let server = store.herdrServer(for: bot)
-        BrowserBoxContent(bot: bot.id, botName: bot.name, server: server, compact: true) {
-            openWindow(value: BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name))
+        switch store.browserBoxSection(for: bot) {
+        case .controls:
+            let server = store.herdrServer(for: bot)
+            BrowserBoxContent(model: store.browserBoxSession(bot: bot.id, server: server), botName: bot.name, server: server, compact: true) {
+                openWindow(value: BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name))
+            }
+            .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
+        case .elsewhere(let id):
+            if let holder = store.bots.first(where: { $0.id == id }) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(BrowserBoxSection.line(holder: holder.name), systemImage: BrowserBotBadge.symbol).font(.callout)
+                        .accessibilityIdentifier("browserBox.elsewhere")
+                    Button(BrowserBoxSection.goTo(holder: holder.name)) { store.goToBrowserBot(from: bot) }
+                        .buttonStyle(.link)
+                }
+            }
+        case .nobody:
+            Text("No bot holds the Browser Box on this server.").font(.callout).foregroundStyle(.secondary)
         }
-        .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
     }
 }
 
@@ -235,7 +325,8 @@ struct BrowserBoxWindow: View {
     let request: BrowserBoxWindowRequest
     @EnvironmentObject private var store: AppStore
     var body: some View {
-        BrowserBoxContent(bot: request.bot, botName: request.botName, server: request.server, compact: false, openWindow: nil)
+        BrowserBoxContent(model: store.browserBoxSession(bot: request.bot, server: request.server), botName: request.botName,
+                          server: request.server, compact: false, openWindow: nil)
             .onAppear { store.browserBoxWindows.insert(request.bot) }
             .onDisappear { store.browserBoxWindows.remove(request.bot) }
             .padding(12)
@@ -245,21 +336,24 @@ struct BrowserBoxWindow: View {
 }
 
 struct BrowserBoxContent: View {
-    let bot: UUID
     let botName: String
     let server: HerdrServer
     let compact: Bool
     let openWindow: (() -> Void)?
     @EnvironmentObject private var store: AppStore
-    @StateObject private var model: BrowserBoxModel
+    /// The store's session: it outlives this view, so leaving the chat keeps the connection.
+    @ObservedObject private var model: BrowserBoxModel
+    private var bot: UUID { model.bot }
+    /// The Desktop tab while the box's window draws the screen (the one web view is in the window then).
+    private var shownInWindow: Bool { compact && model.inWindow }
     /// The server's On/Off, offered while the box is off there.
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
     @State private var importProblem: String?
 
-    init(bot: UUID, botName: String, server: HerdrServer, compact: Bool, openWindow: (() -> Void)?) {
-        self.bot = bot; self.botName = botName; self.server = server; self.compact = compact; self.openWindow = openWindow
-        _model = StateObject(wrappedValue: BrowserBoxModel(bot: bot))
+    init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, openWindow: (() -> Void)?) {
+        self.botName = botName; self.server = server; self.compact = compact; self.openWindow = openWindow
+        _model = ObservedObject(wrappedValue: model)
     }
 
     var body: some View {
@@ -280,12 +374,13 @@ struct BrowserBoxContent: View {
         // Read the bot's box at once when the server's box was just turned on, instead of at the next poll.
         .onChange(of: serverSwitch.status?.enabled) { _, on in if on == true { Task { await model.refresh() } } }
         .task {
-            model.client = { [store, server] in try store.herdrClient(for: server) }
             serverSwitch.client = model.client
             await model.follow()
         }
-        .onChange(of: compact && store.browserBoxWindows.contains(bot), initial: true) { _, shown in model.setInWindow(shown) }
-        .onDisappear { model.viewer.disconnect() }
+        .onChange(of: store.browserBoxWindows.contains(bot), initial: true) { _, shown in model.setInWindow(shown) }
+        // Shown here: attached; leaving the chat keeps the connection (`BrowserBoxModel.detach`).
+        .onAppear { model.attach() }
+        .onDisappear { model.detach() }
         .sheet(item: $importing) { job in
             PasswordImportSheet(job: job, botName: botName, model: model) { importing = nil }
         }
@@ -318,7 +413,7 @@ struct BrowserBoxContent: View {
         if state == .stopped || state == .stopping {
             Button("Start") { Task { await model.open(control: false) } }.disabled(opening || state == .stopping)
         }
-        if model.screenReachable, !model.inWindow, state == .running || state == .starting {
+        if model.screenReachable, !shownInWindow, state == .running || state == .starting {
             switch link {
             case .controlling:
                 Button("Return to watching") { Task { await model.open(control: false) } }
@@ -342,7 +437,7 @@ struct BrowserBoxContent: View {
     @ViewBuilder private var screen: some View {
         let link = model.viewer.link
         if let note = model.note { Text(note).font(.caption).foregroundStyle(.secondary) }
-        if model.inWindow {
+        if shownInWindow {
             HStack {
                 Text("Shown in its window.").font(.callout).foregroundStyle(.secondary)
                 if let openWindow { Button("Open in its window") { openWindow() }.controlSize(.small) }
