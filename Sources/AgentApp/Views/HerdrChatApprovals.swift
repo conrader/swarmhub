@@ -138,6 +138,8 @@ struct HerdrApprovalReview: View {
                 }
                 store.recordCommandDecision(for: bot, server: server, subject: request.commandPreview ?? HerdrClient.Approval.visible(request.tool),
                                           outcome: outcome, reviewer: request.reviewer, group: group)
+                // The person answered: the card leaves the transcript's foot and the chat follows from the newest.
+                store.chatScroll.personSent(group?.id ?? bot.id)
                 didDecide()
             } catch { self.error = error.localizedDescription }
         }

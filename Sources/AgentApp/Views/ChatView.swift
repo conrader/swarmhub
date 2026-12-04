@@ -293,7 +293,7 @@ struct ChatView: View {
                      send: send, stop: { store.stop(bot) }, attach: attach, pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                      reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
                      manageActions: store.createsHerdrBots(bot) ? [.newBot, .getToKnowMe] : [],
-                     manage: { action in if let updated = action.insertingRequest(in: draft) { draft = updated } else { store.chatScroll.toBottom(bot.id); store.startHerdrIntro(for: bot, again: true) } },
+                     manage: { action in if let updated = action.insertingRequest(in: draft) { draft = updated } else { store.chatScroll.personSent(bot.id); store.startHerdrIntro(for: bot, again: true) } },
                      wantsFocus: store.composerFocus == bot.id, tookFocus: { store.composerFocus = nil }, recipient: bot.name,
                      offersGoal: bot.offersChatGoal, suggestion: store.suggestion(for: bot), sampleChat: bot.sampleProfile != nil,
                      makeSampleScreenshot: bot.sampleProfile == nil ? nil : {
@@ -302,6 +302,7 @@ struct ChatView: View {
                      goalCommand: { command in
                          let notice = store.handleGoalCommand(command, in: bot, attachments: intake.items)
                          if case .start = command, notice == nil { intake.items = []; store.replyTo = nil }
+                         if notice == nil { store.chatScroll.personSent(bot.id) }
                          return notice
                      })
         }

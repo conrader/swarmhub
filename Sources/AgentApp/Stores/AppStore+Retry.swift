@@ -54,6 +54,7 @@ extension AppStore {
         let run = group.map { GroupRun(groupID: $0.id) }
         let turn = beginTurn(in: conversation, bot: bot, assistant: row, groupRun: run), token = turn.token
         row.metadata[TurnKey.retry] = nil
+        chatScroll.personSent(conversation.id)
         objectWillChange.send()
         turn.task = Task { [weak self] in
             guard let self else { return }

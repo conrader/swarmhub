@@ -107,17 +107,24 @@ extension AppStore {
     }
 
     private func deliverHelperGuidance(_ words: String, target: HelperSteeringTarget, of bot: Bot) -> Bool {
+        let delivered = sendHelperGuidance(words, target: target, of: bot)
+        if let delivered { chatScroll.personSent(delivered.id) }
+        return delivered != nil
+    }
+
+    /// The conversation the guidance went into, or nil when it was not sent.
+    private func sendHelperGuidance(_ words: String, target: HelperSteeringTarget, of bot: Bot) -> (any Conversation)? {
         let owner = delegatingSession(for: target.selection).map { "the helper delegated by “\($0.helper.name)” named" } ?? "your helper"
         let prefix = "Please steer \(owner) “\(target.name)” (\(target.reference)) with this instruction:"
         let metadata = [HelperGuidanceKey.route: target.routeKey, HelperGuidanceKey.helper: target.name, HelperGuidanceKey.prefix: prefix]
         if let runtime = target.selection.groupRuntime {
             guard let group = groupOwningHelper(target.selection, of: bot),
                   HerdrBackend.groupRuntimeName(sessionID: turnSessionID(in: group, bot: bot), botID: bot.id) == runtime
-            else { return false }
-            return send(text: words, to: group, recipientIDs: [bot.id], queueChoice: true, usesComposerReply: false, metadata: metadata)
+            else { return nil }
+            return send(text: words, to: group, recipientIDs: [bot.id], queueChoice: true, usesComposerReply: false, metadata: metadata) ? group : nil
         }
         if SampleWorkspace.isCoordinator(bot) {
-            guard persistenceEnabled, storeRestoreOffer == nil else { return false }
+            guard persistenceEnabled, storeRestoreOffer == nil else { return nil }
             let user = ChatMessage(role: .user, content: words, metadata: metadata)
             let reply = ChatMessage(role: .assistant, content: "I saved your instruction with the \(target.name) sample session.",
                                     metadata: [TurnKey.forUser: user.id.uuidString])
@@ -125,12 +132,11 @@ extension AppStore {
             save()
             if turns.saveFailing {
                 bot.messages.removeAll { $0 === user || $0 === reply }
-                return false
+                return nil
             }
-            chatScroll.toBottom(bot.id)
-            return true
+            return bot
         }
-        return send(text: words, bot: bot, conversation: bot, replyToID: nil, waitWhenFull: true, metadata: metadata)
+        return send(text: words, bot: bot, conversation: bot, replyToID: nil, waitWhenFull: true, metadata: metadata) ? bot : nil
     }
 
     func guidanceMessages(for selection: HerdrHelperSelection, of bot: Bot) -> [ChatMessage] {

@@ -47,7 +47,7 @@ extension AppStore {
                 bot.messages.removeLast(bot.messages.count - count)
                 return "The sample goal could not be saved."
             }
-            chatScroll.toBottom(bot.id)
+            chatScroll.personSent(bot.id)
             return nil
         case .status:
             guard let goal = bot.goal else { return "This chat has no goal." }

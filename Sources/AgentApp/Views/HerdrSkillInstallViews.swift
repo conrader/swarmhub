@@ -111,6 +111,7 @@ struct HerdrLibraryInstallSheet: View {
     private func askForReview(_ bot: Bot) {
         guard let request = model.reviewRequest else { return }
         let sent = store.send(text: request, bot: bot, conversation: bot, replyToID: nil, waitWhenFull: true)
+        if sent { store.chatScroll.personSent(bot.id) }
         model.reviewAsked(of: bot.name, sent: sent)
     }
 }

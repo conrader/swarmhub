@@ -46,7 +46,7 @@ struct HerdrIntroOffer: View {
                 }
                 Spacer(minLength: 8)
                 Button(AboutYouCopy.offerLater) { store.dismissHerdrIntro(bot) }
-                Button(AboutYouCopy.offerStart) { store.chatScroll.toBottom(bot.id); store.startHerdrIntro(for: bot) }.buttonStyle(.appleProminent)
+                Button(AboutYouCopy.offerStart) { store.chatScroll.personSent(bot.id); store.startHerdrIntro(for: bot) }.buttonStyle(.appleProminent)
             }.chatCard(tint: bot.colours)
         }
     }
