@@ -51,6 +51,41 @@ impl DockerTarget {
 
 pub(super) const DAEMON_HINT: &str = "Docker did not answer with its daemon identity and security options. Start Docker and check access to the selected context's daemon socket, then try again.";
 
+/// The box's time zone and languages, so what pages see matches where its traffic leaves from (the
+/// server): a captcha fails a browser in UTC and en-US behind a Polish address.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Locale {
+    pub zone: String,
+    /// In order of preference; the first is Chrome's own language.
+    pub languages: Vec<String>,
+}
+
+impl Default for Locale {
+    fn default() -> Self {
+        Locale::for_zone("UTC")
+    }
+}
+
+impl Locale {
+    /// The languages that go with an IANA zone; a zone that is not one becomes UTC.
+    pub(crate) fn for_zone(zone: &str) -> Locale {
+        let zone = zone.parse::<chrono_tz::Tz>().map_or_else(|_| "UTC".to_string(), |tz| tz.name().to_string());
+        let languages: &[&str] = match zone.as_str() {
+            "Europe/Warsaw" => &["pl-PL", "pl", "en-US", "en"],
+            _ => &["en-US", "en"],
+        };
+        Locale { zone, languages: languages.iter().map(|l| l.to_string()).collect() }
+    }
+
+    fn env(&self) -> [String; 3] {
+        [
+            format!("TZ={}", self.zone),
+            format!("SWARMHUB_LANG={}", self.languages[0]),
+            format!("SWARMHUB_ACCEPT_LANGUAGES={}", self.languages.join(",")),
+        ]
+    }
+}
+
 const NAME: &str = "swarmhub-browser";
 const NO_ISOLATION: &str = "Apple's container cannot run the browser box: it cannot join a running container to a second network or publish a port on 127.0.0.1 only. Install OrbStack or Docker Desktop to use the browser box on this Mac.";
 const PODMAN_UNVERIFIED: &str = "Podman's isolation is not verified yet; use Docker (rootless preferred).";
@@ -334,7 +369,7 @@ impl Runtime {
     }
 
     /// Step 3: the box, on the internal network only.
-    pub(crate) fn create_box(&self, owner: &Owner, image: &str) -> Vec<OsString> {
+    pub(crate) fn create_box(&self, owner: &Owner, image: &str, locale: &Locale) -> Vec<OsString> {
         let mut args = os(&["create", "--name"]);
         args.push(owner.box_name().into());
         args.extend(owner.labels("box"));
@@ -361,6 +396,10 @@ impl Runtime {
             "-v",
         ]));
         args.push(format!("{}:/profile", owner.volume_name()).into());
+        for item in locale.env() {
+            args.push("-e".into());
+            args.push(item.into());
+        }
         args.extend(os(&["--shm-size", "512m", "--rm", image]));
         args
     }
@@ -515,9 +554,26 @@ mod tests {
     }
 
     #[test]
+    fn the_box_gets_the_servers_zone_and_matching_languages() {
+        let owner = owner();
+        let a = strs(&rt(Kind::Docker).create_box(&owner, IMG, &Locale::for_zone("Europe/Warsaw")));
+        assert!(has_pair(&a, "-e", "TZ=Europe/Warsaw"));
+        assert!(has_pair(&a, "-e", "SWARMHUB_LANG=pl-PL"));
+        assert!(has_pair(&a, "-e", "SWARMHUB_ACCEPT_LANGUAGES=pl-PL,pl,en-US,en"));
+        assert_eq!(a.last().unwrap(), IMG, "the image stays last");
+        let b = strs(&rt(Kind::Docker).create_box(&owner, IMG, &Locale::for_zone("America/New_York")));
+        assert!(has_pair(&b, "-e", "TZ=America/New_York"));
+        assert!(has_pair(&b, "-e", "SWARMHUB_LANG=en-US"));
+        assert!(has_pair(&b, "-e", "SWARMHUB_ACCEPT_LANGUAGES=en-US,en"));
+        // A zone that is not a real one never reaches the box's environment.
+        let c = strs(&rt(Kind::Docker).create_box(&owner, IMG, &Locale::for_zone("x;rm -rf /")));
+        assert!(has_pair(&c, "-e", "TZ=UTC"));
+    }
+
+    #[test]
     fn box_runs_sealed() {
         let owner = owner();
-        let a = strs(&rt(Kind::Docker).create_box(&owner, IMG));
+        let a = strs(&rt(Kind::Docker).create_box(&owner, IMG, &Locale::default()));
         for flag in [
             "--read-only",
             "--cap-drop",
@@ -597,7 +653,7 @@ mod tests {
             let at = a.iter().position(|x| x == name).expect(name);
             assert_eq!(a[at - 1], "-e");
         }
-        let b = strs(&rt(Kind::Docker).create_box(&owner, IMG));
+        let b = strs(&rt(Kind::Docker).create_box(&owner, IMG, &Locale::default()));
         assert!(!b.iter().any(|x| x.contains("SECRET")));
     }
 

@@ -507,7 +507,7 @@ struct BrowserBoxContent: View {
             case .opening(let control):
                 ProgressView(control ? "Taking over…" : (model.state == .running ? "Opening the screen…" : "Starting the box…")).controlSize(.small)
             case .watching: Text("Watching. Take over when the bot needs you, for example for a captcha.").font(.caption).foregroundStyle(.secondary)
-            case .controlling: Text("You have control. The bot’s browser waits until you return to watching.").font(.caption).foregroundStyle(.secondary)
+            case .controlling: Text("You have control. The bot’s browser waits until you return to watching; while it is paused, captchas pass more easily.").font(.caption).foregroundStyle(.secondary)
             case .ended(let why): Text(why ?? "The screen connection ended.").font(.caption).foregroundStyle(.secondary)
             case .idle: EmptyView()
             }

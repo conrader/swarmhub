@@ -26,6 +26,8 @@ struct Rig {
     asked: Arc<StdMutex<Vec<String>>>,
     kill: watch::Sender<u64>,
     release: Arc<Notify>,
+    /// How many box connections the relay closed (the box read their end).
+    closed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Rig {
@@ -40,6 +42,17 @@ impl Rig {
     }
     fn seen(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
+    }
+    /// Closed box connections so far (the start's readiness knock is one).
+    fn closed(&self) -> usize {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    async fn wait_closed(&self, count: usize) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while self.closed.load(std::sync::atomic::Ordering::SeqCst) < count {
+            assert!(tokio::time::Instant::now() < deadline, "the relay never closed {count} box connections");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     async fn open(&self) -> Client {
         self.open_as("00112233445566778899aabbccddeeff").await
@@ -99,7 +112,7 @@ fn call(id: u64, name: &str, text: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{"text":text}}})
 }
 
-async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>>, asked: Arc<StdMutex<Vec<String>>>, mut kill: watch::Receiver<u64>, release: Arc<Notify>) {
+async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>>, asked: Arc<StdMutex<Vec<String>>>, mut kill: watch::Receiver<u64>, release: Arc<Notify>, closed: Arc<std::sync::atomic::AtomicUsize>) {
     let (read, write) = stream.into_split();
     let write = Arc::new(tokio::sync::Mutex::new(write));
     let mut read = BufReader::new(read);
@@ -116,7 +129,10 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
                 let _ = write.lock().await.shutdown().await;
                 return;
             }
-            read = read.read_line(&mut line) => if !matches!(read, Ok(n) if n > 0) { return },
+            read = read.read_line(&mut line) => if !matches!(read, Ok(n) if n > 0) {
+                closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return;
+            },
         }
         let message: Value = serde_json::from_str(&line).unwrap();
         let method = message["method"].as_str().unwrap_or("reply").to_string();
@@ -180,11 +196,12 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     let asked = Arc::new(StdMutex::new(Vec::new()));
     let (kill, killed) = watch::channel(0u64);
     let release = Arc::new(Notify::new());
+    let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     {
-        let (seen, asked, release) = (seen.clone(), asked.clone(), release.clone());
+        let (seen, asked, release, closed) = (seen.clone(), asked.clone(), release.clone(), closed.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = door.accept().await {
-                tokio::spawn(fake_box(stream, seen.clone(), asked.clone(), killed.clone(), release.clone()));
+                tokio::spawn(fake_box(stream, seen.clone(), asked.clone(), killed.clone(), release.clone(), closed.clone()));
             }
         });
     }
@@ -193,7 +210,7 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     assert!(boxes.runtime().await.is_some());
     let socket = dir.path().join("browser.sock");
     serve_on(UnixListener::bind(&socket).unwrap(), lookup, boxes.clone(), dir.path().join("data"));
-    Rig { dir, boxes, socket, seen, asked, kill, release }
+    Rig { dir, boxes, socket, seen, asked, kill, release, closed }
 }
 
 async fn rig(bot: &'static str) -> Rig {
@@ -251,19 +268,59 @@ async fn a_call_while_a_person_has_control_is_answered_with_the_wait_text() {
 }
 
 #[tokio::test]
-async fn a_call_sent_before_take_over_still_completes() {
+async fn a_call_in_flight_when_a_person_takes_over_gets_the_wait_text() {
     let r = rig("relay-before").await;
     let mut c = r.open().await;
     c.start().await;
     c.send(call(3, "slow", "finished")).await;
     r.wait_seen("tools/call", 1).await;
-    crate::desktop::set_controlled_for_test("box:relay-before", true);
-    r.release.notify_one();
+    let base = r.closed();
+    // The box connection is let go at once (no CDP stays attached), so the call is answered now, not hung.
+    let held = crate::desktop::acquire("box:relay-before".into()).unwrap();
     let reply = c.recv().await;
-    crate::desktop::set_controlled_for_test("box:relay-before", false);
-    assert_eq!(reply["id"], 3);
-    assert_eq!(reply["result"]["content"][0]["text"], "finished");
-    assert!(reply["result"].get("isError").is_none());
+    r.wait_closed(base + 1).await;
+    drop(held);
+    assert_eq!(
+        reply,
+        json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"The person has taken over the browser. Wait, or ask them to hand it back."}],"isError":true}})
+    );
+    // The box's late answer goes nowhere; the session goes on.
+    r.release.notify_one();
+    c.send(call(4, "browser_click", "after")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "after");
+}
+
+#[tokio::test]
+async fn a_take_over_closes_the_box_connection_and_the_next_call_after_it_replays_initialize() {
+    let r = rig("relay-detach").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "one")).await;
+    assert_eq!(c.recv().await["id"], 2);
+    let base = r.closed();
+    let held = crate::desktop::acquire("box:relay-detach".into()).unwrap();
+    // Nothing of the bot stays attached to the pages while the person has the screen.
+    r.wait_closed(base + 1).await;
+    // A screenshot still works: it connects for that one answer, then lets go again.
+    c.send(call(3, "browser_take_screenshot", "page")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "page");
+    r.wait_closed(base + 2).await;
+    drop(held);
+    // Handed back: the next call connects again and replays the opening first.
+    c.send(call(4, "browser_click", "two")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 4, "the replayed initialize reply must not reach the client: {reply}");
+    assert_eq!(reply["result"]["content"][0]["text"], "two");
+    assert_eq!(
+        r.seen(),
+        vec![
+            "initialize", "notifications/initialized", "tools/call",
+            "initialize", "notifications/initialized", "tools/call",
+            "initialize", "notifications/initialized", "tools/call",
+        ]
+    );
+    assert_eq!(r.closed(), base + 2, "the connection after the take-over stays open");
+    assert_eq!(r.runs("relay-detach"), 1, "the box itself keeps running");
 }
 
 #[tokio::test]

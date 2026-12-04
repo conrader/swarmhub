@@ -156,6 +156,8 @@ const UNREADABLE: &str = "SwarmHub could not read its bot list; try again in a m
 pub(crate) type Present = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 /// For a bot and a moment (ms): its name, and whether the person wrote to it since then.
 pub(crate) type Asked = Arc<dyn Fn(&str, i64) -> (String, bool) + Send + Sync>;
+/// The server's configured time zone (bots Settings), read at each box start.
+pub(crate) type Zone = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// Never prints the values.
@@ -229,6 +231,7 @@ pub(crate) struct Boxes {
     /// Set by the bridge (`start_serving`): a removed bot's box is never started again.
     present: std::sync::OnceLock<Present>,
     asked: std::sync::OnceLock<Asked>,
+    zone: std::sync::OnceLock<Zone>,
 }
 
 impl Default for Boxes {
@@ -244,6 +247,7 @@ impl Default for Boxes {
             startup: Arc::default(),
             present: std::sync::OnceLock::new(),
             asked: std::sync::OnceLock::new(),
+            zone: std::sync::OnceLock::new(),
         }
     }
 }
@@ -429,6 +433,16 @@ impl Boxes {
         let _ = self.asked.set(asked);
     }
 
+    pub(crate) fn set_zone(&self, zone: Zone) {
+        let _ = self.zone.set(zone);
+    }
+
+    /// The box's zone and languages: the server's (unset or unreadable: UTC).
+    fn locale(&self) -> runtime::Locale {
+        let zone = self.zone.get().and_then(|zone| zone());
+        zone.map_or_else(runtime::Locale::default, |zone| runtime::Locale::for_zone(&zone))
+    }
+
     /// The bot's name and whether the person wrote to it since `since_ms` (unset: no).
     fn asked(&self, bot: &str, since_ms: i64) -> (String, bool) {
         self.asked.get().map_or_else(|| ("The bot".into(), false), |asked| asked(bot, since_ms))
@@ -592,7 +606,7 @@ impl Boxes {
             .await
             .map_err(stage("connecting private network"))?;
         let box_id = runtime
-            .exec(runtime.create_box(owner, &self.image))
+            .exec(runtime.create_box(owner, &self.image, &self.locale()))
             .await
             .map_err(stage("creating box"))?;
         runtime
@@ -1074,6 +1088,11 @@ pub(crate) fn asked(history: crate::history::History) -> Asked {
 pub(crate) fn start_serving(w: Workspace) {
     w.browser_boxes.set_present(present(w.history.clone(), data(&w).to_path_buf()));
     w.browser_boxes.set_asked(asked(w.history.clone()));
+    let history = w.history.clone();
+    w.browser_boxes.set_zone(Arc::new(move || {
+        let db = history.db().ok()?;
+        crate::bots::Settings::load(&db).ok().map(|set| set.timezone)
+    }));
     // Taken before the socket opens: no start can run until the leftovers are gone.
     let cleanup = w.browser_boxes.cleanup_at_start(data(&w).to_path_buf());
     if let Err(error) = relay::listen(w.clone()) {
@@ -1143,6 +1162,18 @@ mod tests {
     }
 
     #[test]
+    fn the_box_has_webgl_and_speaks_the_servers_language() {
+        let init = include_str!("../browser-box/box-init.sh");
+        // Chrome no longer falls back to SwiftShader for WebGL on its own; without WebGL a captcha fails.
+        assert!(init.contains("  --use-angle=swiftshader\n") && init.contains("  --enable-unsafe-swiftshader\n"));
+        // Languages come from the bridge (`runtime::Locale`), not from the image.
+        assert!(init.contains("--lang=\"$SWARMHUB_LANG\""));
+        assert!(init.contains("SWARMHUB_ACCEPT_LANGUAGES"));
+        let dockerfile = include_str!("../browser-box/Dockerfile");
+        assert!(dockerfile.contains(" tzdata "), "TZ needs the zone files");
+    }
+
+    #[test]
     fn unreadable_settings_fall_back_to_off() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(SETTINGS_FILE), "not json").unwrap();
@@ -1178,6 +1209,15 @@ mod tests {
         assert_eq!(asked(&id, since), ("Visor".into(), true));
         // Only since the take-over began.
         assert!(!asked(&id, crate::history::now() + 1).1);
+    }
+
+    #[test]
+    fn the_box_locale_follows_the_servers_zone() {
+        let boxes = Boxes::default();
+        assert_eq!(boxes.locale(), runtime::Locale::for_zone("UTC"));
+        boxes.set_zone(Arc::new(|| Some("Europe/Warsaw".into())));
+        assert_eq!(boxes.locale().zone, "Europe/Warsaw");
+        assert_eq!(boxes.locale().languages, ["pl-PL", "pl", "en-US", "en"]);
     }
 
     #[test]
@@ -1578,7 +1618,7 @@ exec python3 -S '{fixture}' "$@"
         .await;
         let runtime = f.boxes.runtime().await.unwrap();
         let owner = f.owner("ana");
-        runtime.exec(runtime.create_box(&owner, "image")).await.unwrap();
+        runtime.exec(runtime.create_box(&owner, "image", &runtime::Locale::default())).await.unwrap();
         fs::write(f.dir.path().join("bin/delay"), "").unwrap();
         f.boxes.ensure(&f.data(), "ana").await.unwrap();
         let log = f.log();
@@ -1600,7 +1640,7 @@ exec python3 -S '{fixture}' "$@"
         .await;
         let runtime = f.boxes.runtime().await.unwrap();
         let owner = f.owner("ana");
-        runtime.exec(runtime.create_box(&owner, "image")).await.unwrap();
+        runtime.exec(runtime.create_box(&owner, "image", &runtime::Locale::default())).await.unwrap();
         let why = f.boxes.ensure(&f.data(), "ana").await.unwrap_err();
         assert!(why.contains("fixture removal refused"), "{why}");
         assert!(!f.log().iter().any(|l| l.starts_with("start ")));
@@ -2142,7 +2182,7 @@ exec python3 -S '{fixture}' "$@"
         fs::remove_file(timeout).unwrap();
         let runtime = f.boxes.runtime().await.unwrap();
         runtime.prepare_resources(&owner).await.unwrap();
-        runtime.exec(runtime.create_box(&owner, "image")).await.unwrap();
+        runtime.exec(runtime.create_box(&owner, "image", &runtime::Locale::default())).await.unwrap();
         rusqlite::Connection::open(data.join("workspace.sqlite3"))
             .unwrap()
             .execute("UPDATE browser_box_cleanup SET recheck_ms=0 WHERE bot='ana'", [])

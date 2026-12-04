@@ -377,12 +377,18 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
         initialized: None,
         pending: HashMap::new(),
     };
+    let mut take_overs = crate::desktop::take_overs();
     loop {
         tokio::select! {
             biased;
             line = box_lines.recv() => {
                 let Some(line) = line else { return };
                 if !relay.from_box(line).await {
+                    return;
+                }
+            }
+            Ok(()) = take_overs.changed() => {
+                if !relay.let_go_while_taken().await {
                     return;
                 }
             }
@@ -653,10 +659,13 @@ impl Relay {
                         self.remember(|o| o.tools = Some(tools.clone()));
                         let mut reply = reply.clone();
                         reply["result"] = with_take_back(tools);
-                        return self.to_client(&reply).await;
+                        let sent = self.to_client(&reply).await;
+                        return sent && (!self.pending.is_empty() || self.let_go_while_taken().await);
                     }
                 }
-                send_line(&mut self.write, &line).await.is_ok()
+                let sent = send_line(&mut self.write, &line).await.is_ok();
+                // A screenshot during a take-over connected only for its answer (and any others still owed).
+                sent && (!self.pending.is_empty() || self.let_go_while_taken().await)
             }
             Line::Closed => self.drop_upstream(STOPPED, None).await,
             Line::TooLong { head, tail } => {
@@ -668,6 +677,16 @@ impl Relay {
                 }
             }
         }
+    }
+
+    /// While the person has control, no box connection stays open: closing it ends the box's Playwright
+    /// MCP, so no DevTools session is attached to the pages (a captcha checks for one). A call still in
+    /// flight gets the take-over answer. The next call after the take-over connects and replays the opening.
+    async fn let_go_while_taken(&mut self) -> bool {
+        if self.upstream.is_none() || !crate::desktop::controlled(&self.key) {
+            return true;
+        }
+        self.drop_upstream(PAUSED, None).await
     }
 
     /// While the person has taken over: `None` lets the call go on, else the answer to give instead.
