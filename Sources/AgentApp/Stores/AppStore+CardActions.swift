@@ -97,8 +97,22 @@ extension AppStore {
               source.role == .assistant else { return false }
         if case .group = target, source.authorID != bot.id { return false }
         let blocks = ChatCardParser.parseVisibleReply(source.content)
-        guard shownContent == nil || shownContent == source.content, blocks.indices.contains(index), blocks[index] == expected else {
-            presentError("This card changed. Review the current version before answering it.", reason: .card, bot: bot); return false
+        var index = index
+        if !(shownContent == nil || shownContent == source.content) || !blocks.indices.contains(index) || blocks[index] != expected {
+            // A draft or page that changed since it was reviewed is never sent: the person reviews the new version.
+            let isChoice: Bool = switch expected { case .choices, .multiChoices: true; default: false }
+            guard isChoice else {
+                presentError("This card changed. Review the current version before answering it.", reason: .card, bot: bot); return false
+            }
+            // The reply changed since the choice was drawn. The same card, once in it, is answered where it is now;
+            // a card that is gone says so in the chat instead of an alert.
+            let matches = blocks.indices.filter { blocks[$0] == expected }
+            guard matches.count == 1 else {
+                addWarning(CardAnswerCopy.replaced, in: conversation, after: source)
+                save()
+                return false
+            }
+            index = matches[0]
         }
         var question: String?
         let key: String, text: String, value: String
@@ -201,4 +215,9 @@ extension AppStore {
         if accepted && !draftSend { source.metadata[key] = value; save() }
         return accepted
     }
+}
+
+/// What the chat says when a card's answer cannot go where the card was.
+enum CardAnswerCopy {
+    static let replaced = "This question was replaced. Answer the current version of it."
 }
