@@ -9,7 +9,9 @@ until the sender has been quiet for a while, then wake the bot once with all of 
 to several bots in one turn.
 
 ## Behaviour
-- Two fleet settings (the `Settings` saved in `bot_state`, `GET/POST /api/bots/settings`, merged by name):
+- Two settings, read and changed with the fleet settings (`GET/POST /api/bots/settings`, merged by name) but saved
+  under their own `bot_state` key `trigger_quiet`: the fleet `Settings` are `deny_unknown_fields`, so new fields
+  there would make 0.8.155 fail to read them after a rollback and fall back to every default.
   - `trigger_quiet_seconds`, default 120, allowed 0–600. 0 turns the quiet period off.
   - `trigger_quiet_max_seconds`, default 600, allowed 60–3600 and never below `trigger_quiet_seconds`: the longest
     an event is held, so constant chatter cannot delay delivery forever.
@@ -25,8 +27,9 @@ to several bots in one turn.
   Once a trigger's quiet events are released into a wake that is not typed yet (the bot is busy), a new quiet line
   of that trigger joins that wake instead of starting a new window; after the wake is typed, the next line starts a
   new window.
-- A held event's outcome text reads "Held for the quiet period: …" only while it is held; it is cleared on release.
-  The webhook ingress answers `{"event_id": N, "held": true}` for a held event instead of `"dispatched": true`.
+- A held event's outcome text reads "Held for the quiet period: …" only while it is held: it is cleared on release,
+  and an event whose window ended but that waits for the daily cap says so instead. The webhook ingress answers
+  `{"event_id": N, "dispatched": true, "held": true}` for a held event, so a sender never retries it.
 
 ## Composition with 0.8.154 batching
 Nothing about batching changes: an event is still deduplicated (cooldown), recorded and given a
@@ -51,7 +54,9 @@ settings. A restart keeps them; the first tick after it releases any window that
 - Every change is recorded in `bot_state` (`trigger_quiet_changed`: who, bot id or null for the person, when, the
   values) and returned by `GET /api/bots/settings` as `trigger_quiet_changed`. A bot's change is also told to the
   person the way a bot-made mission change is: an unread, notifying notice in that bot's history, e.g. "Jarvis set
-  the chat quiet period to 300 s (at most 600 s)."
+  the chat quiet period to 300 s (at most 600 s)." At most one such notice per 10 minutes: later changes are merged
+  into the next one (the desk clock step posts it). Setting the values already set records and tells nothing. Bad
+  MCP numbers (negative, text, fractional, out of range) are refused, not read as "show".
 
 ## DMT: one webhook, two feeds
 On DMT the mail feed and the WhatsApp feed share trigger 27, and the sender `/root/.local/bin/comms-intake-post.real`

@@ -523,14 +523,17 @@ pub(crate) fn fire_event(
         |row| row.get(0),
     )?;
     if waits {
-        let held = ctx.set.trigger_quiet_seconds > 0 && severity != "urgent" && payload.get(QUIET) == Some(&Value::Bool(true));
+        let quiet = Quiet::load(ctx.db)?;
+        let held = severity != "urgent"
+            && payload.get(QUIET) == Some(&Value::Bool(true))
+            && in_quiet_window(ctx, &quiet, &trigger.owner_bot, trigger.id)?;
         let why = if held {
             format!(
                 "{HELD} it goes to the owner with the events around it once this trigger has had no new event for {} s (at most {} s).",
-                ctx.set.trigger_quiet_seconds, ctx.set.trigger_quiet_max_seconds
+                quiet.seconds, quiet.max_seconds
             )
         } else {
-            "The trigger's daily turn cap is reached: this event waits for the owner's next batch.".to_owned()
+            CAPPED.to_owned()
         };
         ctx.db.execute("UPDATE trigger_events SET outcome_summary=?2 WHERE id=?1", params![event_id, why])?;
     }
@@ -622,6 +625,8 @@ const LOOSE: &str = "e.trigger_id IN (SELECT id FROM triggers WHERE owner_bot=?1
 const QUIET: &str = "quiet";
 /// How a held event's outcome text starts, while it is held.
 const HELD: &str = "Held for the quiet period:";
+/// The outcome text of an event that waits for its trigger's daily turn cap.
+const CAPPED: &str = "The trigger's daily turn cap is reached: this event waits for the owner's next batch.";
 
 /// Over `trigger_events e`: the event waits for the quiet period. Only a delivery that asks for it does
 /// (`"quiet": true` at the top of its body), and never an urgent one; everything else goes at once.
@@ -631,8 +636,8 @@ const QUIET_EVENT: &str = "(e.severity!='urgent' AND json_type(e.payload_json,'$
 /// less than `trigger_quiet_seconds` ago, and its oldest less than `trigger_quiet_max_seconds` ago. Once the
 /// trigger's quiet events are released into a wake that is not typed yet, a new one joins that wake instead of
 /// starting a new window.
-fn in_quiet_window(ctx: &Ctx<'_>, owner: &str, trigger: i64) -> rusqlite::Result<bool> {
-    if ctx.set.trigger_quiet_seconds == 0 {
+fn in_quiet_window(ctx: &Ctx<'_>, quiet: &Quiet, owner: &str, trigger: i64) -> rusqlite::Result<bool> {
+    if quiet.seconds == 0 {
         return Ok(false);
     }
     let riding: bool = ctx.db.query_row(
@@ -656,8 +661,8 @@ fn in_quiet_window(ctx: &Ctx<'_>, owner: &str, trigger: i64) -> rusqlite::Result
         params![owner, trigger],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let quiet_ms = i64::try_from(ctx.set.trigger_quiet_seconds).unwrap_or(i64::MAX / 2) * 1_000;
-    let max_ms = i64::try_from(ctx.set.trigger_quiet_max_seconds).unwrap_or(i64::MAX / 2) * 1_000;
+    let quiet_ms = i64::try_from(quiet.seconds).unwrap_or(i64::MAX / 2) * 1_000;
+    let max_ms = i64::try_from(quiet.max_seconds).unwrap_or(i64::MAX / 2) * 1_000;
     Ok(newest.zip(oldest).is_some_and(|(newest, oldest)| newest > ctx.now - quiet_ms && oldest > ctx.now - max_ms))
 }
 
@@ -675,9 +680,10 @@ fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
         ))?
         .query_map([owner], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
+    let quiet = Quiet::load(ctx.db)?;
     let mut open = Vec::new();
     for (id, cap) in triggers {
-        let held = in_quiet_window(ctx, owner, id)?;
+        let held = in_quiet_window(ctx, &quiet, owner, id)?;
         let joinable = !held
             || ctx.db.query_row(
                 &format!(
@@ -687,8 +693,19 @@ fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
                 params![owner, id],
                 |row| row.get(0),
             )?;
-        if joinable && turns_today(ctx, id)? < cap {
+        let under_cap = turns_today(ctx, id)? < cap;
+        if joinable && under_cap {
             open.push((id, held));
+        } else if !held {
+            // Out of its quiet window but past the cap: it says what it waits for now.
+            ctx.db.execute(
+                &format!(
+                    "UPDATE trigger_events SET outcome_summary=?2 WHERE trigger_id=?1 AND state='dispatched'
+                     AND substr(outcome_summary,1,{})=?3",
+                    HELD.len()
+                ),
+                params![id, CAPPED, HELD],
+            )?;
         }
     }
     let row = match waiting_wake(ctx, owner)? {
@@ -949,11 +966,77 @@ pub(crate) fn batch_typed(ctx: &Ctx<'_>, row: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Where the last change of the quiet period is recorded: who, when, and to what.
+/// Where the chat quiet period is kept. Not in `bots::Settings`: its `deny_unknown_fields` would make a server
+/// from before 0.8.156 fail to read the saved settings after a rollback, and fall back to every default.
+const QUIET_KEY: &str = "trigger_quiet";
+/// Where the last change of the quiet period is recorded: who, when, to what, and what the person was last told.
 const QUIET_CHANGED: &str = "trigger_quiet_changed";
+/// A bot's changes are told to the person at most this often; later ones are merged into the next notice.
+const QUIET_NOTICE_GAP_MS: i64 = 10 * 60_000;
 
-/// The last recorded change of the quiet period: `{by, bot, at_ms, seconds, max_seconds}` (`bot` is null for the
-/// person).
+/// The chat quiet period: deliveries that ask for it wait until their trigger had no new one for `seconds`
+/// (0: never), at most `max_seconds`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Quiet {
+    pub seconds: u64,
+    pub max_seconds: u64,
+}
+
+impl Default for Quiet {
+    fn default() -> Self {
+        Self { seconds: 120, max_seconds: 600 }
+    }
+}
+
+/// The settings names of the quiet period, with their lowest and highest values.
+pub(crate) const QUIET_BOUNDS: [(&str, u64, u64); 2] =
+    [("trigger_quiet_seconds", 0, 600), ("trigger_quiet_max_seconds", 60, 3_600)];
+
+impl Quiet {
+    pub(crate) fn load(db: &Connection) -> rusqlite::Result<Self> {
+        Ok(db
+            .query_row("SELECT value FROM bot_state WHERE key=?1", [QUIET_KEY], |row| row.get::<_, String>(0))
+            .optional()?
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn save(&self, db: &Connection) -> rusqlite::Result<()> {
+        db.execute(
+            "INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![QUIET_KEY, serde_json::to_string(self).unwrap_or_default()],
+        )?;
+        Ok(())
+    }
+
+    /// Why these values cannot be saved.
+    pub(crate) fn problem(&self) -> Option<String> {
+        for ((name, low, high), value) in QUIET_BOUNDS.iter().zip([self.seconds, self.max_seconds]) {
+            if !(*low..=*high).contains(&value) {
+                return Some(format!("{name} must be between {low} and {high}."));
+            }
+        }
+        (self.max_seconds < self.seconds)
+            .then(|| "trigger_quiet_max_seconds must be at least trigger_quiet_seconds.".to_owned())
+    }
+
+    /// These values with the given settings applied (`trigger_quiet_seconds`, `trigger_quiet_max_seconds`), each
+    /// a whole number of seconds; other keys are left alone.
+    pub(crate) fn with(self, wanted: &serde_json::Map<String, Value>) -> Result<Self, String> {
+        let mut quiet = self;
+        for ((name, low, high), field) in QUIET_BOUNDS.iter().zip([&mut quiet.seconds, &mut quiet.max_seconds]) {
+            if let Some(value) = wanted.get(*name) {
+                *field = value
+                    .as_u64()
+                    .ok_or_else(|| format!("{name} must be a whole number of seconds from {low} to {high}."))?;
+            }
+        }
+        Ok(quiet)
+    }
+}
+
+/// The last recorded change of the quiet period: `{by, bot, at_ms, seconds, max_seconds, …}` (`bot` is null for
+/// the person).
 pub(crate) fn quiet_changed(db: &Connection) -> rusqlite::Result<Option<Value>> {
     Ok(db
         .query_row("SELECT value FROM bot_state WHERE key=?1", [QUIET_CHANGED], |row| row.get::<_, String>(0))
@@ -961,17 +1044,24 @@ pub(crate) fn quiet_changed(db: &Connection) -> rusqlite::Result<Option<Value>> 
         .and_then(|text| serde_json::from_str(&text).ok()))
 }
 
-/// Records who set the quiet period to what `set` holds.
+/// Records who set the quiet period to `quiet`. What the person was last told is kept; the person's own change
+/// needs no telling.
 pub(crate) fn record_quiet_change(
     db: &Connection,
     by: &str,
     bot: Option<&str>,
     at_ms: i64,
-    set: &bots::Settings,
+    quiet: &Quiet,
 ) -> rusqlite::Result<()> {
+    let before = quiet_changed(db)?.unwrap_or_else(|| json!({}));
+    let (told_seconds, told_max) = if bot.is_some() {
+        (before["told_seconds"].clone(), before["told_max_seconds"].clone())
+    } else {
+        (json!(quiet.seconds), json!(quiet.max_seconds))
+    };
     let value = json!({
-        "by": by, "bot": bot, "at_ms": at_ms,
-        "seconds": set.trigger_quiet_seconds, "max_seconds": set.trigger_quiet_max_seconds,
+        "by": by, "bot": bot, "at_ms": at_ms, "seconds": quiet.seconds, "max_seconds": quiet.max_seconds,
+        "told_ms": before["told_ms"], "told_seconds": told_seconds, "told_max_seconds": told_max,
     });
     db.execute(
         "INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -980,14 +1070,44 @@ pub(crate) fn record_quiet_change(
     Ok(())
 }
 
-/// A bot shows the chat quiet period, or the main bot changes it (as with fleet notes). A change is recorded with its name, and the person is told with
-/// an unread notice in that bot's history.
+/// Clock step: tells the person about a bot's change of the quiet period with an unread notice in that bot's
+/// history, at most once per 10 minutes; changes in between are merged into the next notice. Returns whether it
+/// told.
+pub(crate) fn tell_quiet_change(ctx: &Ctx<'_>) -> rusqlite::Result<bool> {
+    let Some(mut change) = quiet_changed(ctx.db)? else { return Ok(false) };
+    let Some(bot) = change["bot"].as_str().map(str::to_owned) else { return Ok(false) };
+    let (seconds, max_seconds) = (change["seconds"].as_u64(), change["max_seconds"].as_u64());
+    if (seconds, max_seconds) == (change["told_seconds"].as_u64(), change["told_max_seconds"].as_u64())
+        || change["told_ms"].as_i64().is_some_and(|told| ctx.now - told < QUIET_NOTICE_GAP_MS)
+    {
+        return Ok(false);
+    }
+    let line = format!(
+        "{} set the chat quiet period to {} s (at most {} s).",
+        notes::line(change["by"].as_str().unwrap_or("A bot")),
+        seconds.unwrap_or_default(),
+        max_seconds.unwrap_or_default()
+    );
+    entry(ctx, &bot, "notice", &line, About::default(), true, true)?;
+    change["told_ms"] = json!(ctx.now);
+    change["told_seconds"] = json!(seconds);
+    change["told_max_seconds"] = json!(max_seconds);
+    ctx.db.execute(
+        "UPDATE bot_state SET value=?2 WHERE key=?1",
+        params![QUIET_CHANGED, change.to_string()],
+    )?;
+    Ok(true)
+}
+
+/// A bot shows the chat quiet period, or the main bot changes it (as with fleet notes). A change is recorded with
+/// its name, and the person is told (`tell_quiet_change`). Setting the values it already has changes nothing.
 pub(crate) fn set_quiet_by_bot(
     ctx: &Ctx<'_>,
     bot: &bots::Bot,
     seconds: Option<u64>,
     max_seconds: Option<u64>,
 ) -> rusqlite::Result<Result<String, String>> {
+    let now = Quiet::load(ctx.db)?;
     if seconds.is_none() && max_seconds.is_none() {
         let last = quiet_changed(ctx.db)?
             .and_then(|change| {
@@ -997,34 +1117,32 @@ pub(crate) fn set_quiet_by_bot(
             .unwrap_or_default();
         return Ok(Ok(format!(
             "The chat quiet period is {} s, at most {} s (0 turns it off).{last}",
-            ctx.set.trigger_quiet_seconds, ctx.set.trigger_quiet_max_seconds
+            now.seconds, now.max_seconds
         )));
     }
     if !bot.main {
         return Ok(Err("Only the main bot or the person can change the chat quiet period. Ask the main bot.".into()));
     }
-    let mut set = ctx.set.clone();
-    if let Some(seconds) = seconds {
-        set.trigger_quiet_seconds = seconds;
-    }
-    if let Some(max_seconds) = max_seconds {
-        set.trigger_quiet_max_seconds = max_seconds;
-    }
-    if let Some(problem) = set.problem() {
+    let wanted = Quiet { seconds: seconds.unwrap_or(now.seconds), max_seconds: max_seconds.unwrap_or(now.max_seconds) };
+    if let Some(problem) = wanted.problem() {
         return Ok(Err(problem));
     }
-    set.save(ctx.db)?;
-    record_quiet_change(ctx.db, &bot.name, Some(&bot.id), ctx.now, &set)?;
-    let line = format!(
-        "{} set the chat quiet period to {} s (at most {} s).",
-        notes::line(&bot.name),
-        set.trigger_quiet_seconds,
-        set.trigger_quiet_max_seconds
-    );
-    entry(ctx, &bot.id, "notice", &line, About::default(), true, true)?;
+    if wanted == now {
+        return Ok(Ok(format!(
+            "The chat quiet period already is {} s (at most {} s). Nothing changed.",
+            now.seconds, now.max_seconds
+        )));
+    }
+    wanted.save(ctx.db)?;
+    record_quiet_change(ctx.db, &bot.name, Some(&bot.id), ctx.now, &wanted)?;
+    let told = if tell_quiet_change(ctx)? {
+        "The person was told."
+    } else {
+        "The person is told within 10 minutes, together with any later change."
+    };
     Ok(Ok(format!(
-        "The chat quiet period is now {} s (at most {} s). The person was told.",
-        set.trigger_quiet_seconds, set.trigger_quiet_max_seconds
+        "The chat quiet period is now {} s (at most {} s). {told}",
+        wanted.seconds, wanted.max_seconds
     )))
 }
 
@@ -1044,7 +1162,7 @@ pub(crate) fn is_held(db: &Connection, event_id: i64) -> rusqlite::Result<bool> 
 /// What the ingress answers for a recorded delivery: `held` while it waits for the quiet period.
 fn ingress_answer(db: &Connection, event_id: i64, dispatched: bool) -> rusqlite::Result<Value> {
     Ok(if dispatched && is_held(db, event_id)? {
-        json!({"event_id": event_id, "held": true})
+        json!({"event_id": event_id, "dispatched": true, "held": true})
     } else {
         json!({"event_id": event_id, "dispatched": dispatched})
     })
@@ -2215,20 +2333,48 @@ mod tests {
     }
 
     #[test]
-    fn quiet_period_settings_default_to_two_and_ten_minutes_and_are_bounded() {
-        let set = Settings::default();
-        assert_eq!((set.trigger_quiet_seconds, set.trigger_quiet_max_seconds), (120, 600));
-        assert_eq!(Settings { trigger_quiet_seconds: 0, ..Settings::default() }.problem(), None, "0 turns it off");
-        assert_eq!(Settings { trigger_quiet_seconds: 600, ..Settings::default() }.problem(), None);
-        assert!(Settings { trigger_quiet_seconds: 601, ..Settings::default() }.problem().unwrap().contains("trigger_quiet_seconds"));
-        assert!(Settings { trigger_quiet_max_seconds: 59, ..Settings::default() }.problem().unwrap().contains("trigger_quiet_max_seconds"));
+    fn quiet_period_defaults_to_two_and_ten_minutes_and_is_bounded() {
+        let quiet = Quiet::default();
+        assert_eq!((quiet.seconds, quiet.max_seconds), (120, 600));
+        assert_eq!(Quiet { seconds: 0, ..quiet }.problem(), None, "0 turns it off");
+        assert_eq!(Quiet { seconds: 600, ..quiet }.problem(), None);
+        assert_eq!(Quiet { seconds: 601, ..quiet }.problem().as_deref(), Some("trigger_quiet_seconds must be between 0 and 600."));
+        assert_eq!(Quiet { seconds: 0, max_seconds: 59 }.problem().as_deref(), Some("trigger_quiet_max_seconds must be between 60 and 3600."));
         assert_eq!(
-            Settings { trigger_quiet_seconds: 300, trigger_quiet_max_seconds: 200, ..Settings::default() }.problem().as_deref(),
+            Quiet { seconds: 300, max_seconds: 200 }.problem().as_deref(),
             Some("trigger_quiet_max_seconds must be at least trigger_quiet_seconds.")
         );
-        // Settings saved before 0.8.156 have neither field.
-        let older: Settings = serde_json::from_value(json!({"ask_seconds": 600})).unwrap();
-        assert_eq!((older.trigger_quiet_seconds, older.trigger_quiet_max_seconds), (120, 600));
+        let wanted = |v: Value| quiet.with(v.as_object().unwrap());
+        assert_eq!(wanted(json!({"trigger_quiet_seconds": 90})), Ok(Quiet { seconds: 90, max_seconds: 600 }));
+        for bad in [json!(-1), json!("90"), json!(1.5)] {
+            assert_eq!(
+                wanted(json!({"trigger_quiet_seconds": bad})),
+                Err("trigger_quiet_seconds must be a whole number of seconds from 0 to 600.".into())
+            );
+        }
+    }
+
+    /// The fleet settings as 0.8.155 knows them (`deny_unknown_fields`): an older server must still read what
+    /// this one saves, or a rollback would put every setting back to its default.
+    #[test]
+    fn saved_fleet_settings_keep_the_0_8_155_shape() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let db = crate::history::connection(history.file()).unwrap();
+        Settings::default().save(&db).unwrap();
+        Quiet { seconds: 300, max_seconds: 900 }.save(&db).unwrap();
+        let saved: Value = serde_json::from_str(&Settings::saved(&db).unwrap().unwrap()).unwrap();
+        let keys: std::collections::BTreeSet<&str> = saved.as_object().unwrap().keys().map(String::as_str).collect();
+        let v155: std::collections::BTreeSet<&str> = [
+            "ask_seconds", "handoff_accept_seconds", "pair_messages", "messages_per_window", "window_seconds",
+            "deliver_seconds", "checkin_gap_seconds", "checkins_per_bot", "checkin_answer_seconds", "promises_per_bot",
+            "promise_grace_seconds", "initiative_seconds", "completion_fallback_to_main", "auto_rotate_context_tokens",
+            "auto_rotate_idle_context_tokens", "auto_rotate_idle_seconds", "stuck_waiting_goal_seconds", "timezone",
+            "default_models", "fallback_models",
+        ].into_iter().collect();
+        assert_eq!(keys, v155);
+        // It round-trips, and the quiet period lives on under its own key.
+        assert_eq!(serde_json::from_value::<Settings>(saved).unwrap(), Settings::load(&db).unwrap());
+        assert_eq!(Quiet::load(&db).unwrap(), Quiet { seconds: 300, max_seconds: 900 });
     }
 
     #[test]
@@ -2242,7 +2388,7 @@ mod tests {
         assert_eq!(waiting(&history, whatsapp.id), 3);
         let db = crate::history::connection(history.file()).unwrap();
         assert!(is_held(&db, last).unwrap());
-        assert_eq!(ingress_answer(&db, last, true).unwrap(), json!({"event_id": last, "held": true}));
+        assert_eq!(ingress_answer(&db, last, true).unwrap(), json!({"event_id": last, "dispatched": true, "held": true}));
         let held = events(&db, whatsapp.id, 1).unwrap();
         assert!(held[0].outcome_summary.starts_with("Held for the quiet period"), "{}", held[0].outcome_summary);
         // Each event restarts the timer: 119 s after the last one it still waits.
@@ -2329,8 +2475,8 @@ mod tests {
     fn a_zero_quiet_period_turns_it_off() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let whatsapp = webhook(&history, "Comms", "WhatsApp intake", None);
-        let off = Settings { trigger_quiet_seconds: 0, ..Settings::default() };
-        testing::at(&history, T0, &off, |ctx| fire_event(ctx, whatsapp.id, "m0", "normal", "Hi", &json!({"quiet": true})));
+        Quiet { seconds: 0, max_seconds: 600 }.save(&history.db().unwrap()).unwrap();
+        testing::at(&history, T0, &Settings::default(), |ctx| fire_event(ctx, whatsapp.id, "m0", "normal", "Hi", &json!({"quiet": true})));
         assert_eq!(wakes(&history, "comms-id").len(), 1);
     }
 
@@ -2350,15 +2496,24 @@ mod tests {
     }
 
     #[test]
-    fn a_held_chat_burst_still_waits_for_the_daily_cap() {
+    fn a_held_chat_burst_still_waits_for_the_daily_cap_and_says_so() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let whatsapp = webhook(&history, "Comms", "WhatsApp intake", Some(1));
         fire_quiet(&history, T0, &whatsapp, "m0", "First burst");
         tick(&history, T0 + 120_000);
         type_row(&history, T0 + 121_000, wakes(&history, "comms-id")[0].0);
-        fire_quiet(&history, T0 + 200_000, &whatsapp, "m1", "Second burst");
+        let second = fire_quiet(&history, T0 + 200_000, &whatsapp, "m1", "Second burst");
+        let status = |id: i64| events(&crate::history::connection(history.file()).unwrap(), whatsapp.id, 10).unwrap()
+            .into_iter().find(|e| e.id == id).unwrap().outcome_summary;
+        assert!(status(second).starts_with("Held for the quiet period"), "{}", status(second));
         tick(&history, T0 + 400_000);
         assert_eq!(wakes(&history, "comms-id").len(), 1, "the cap still counts turns");
+        // Its window is over: it now waits for the cap, and says that.
+        assert!(status(second).contains("daily turn cap"), "{}", status(second));
+        assert!(!is_held(&crate::history::connection(history.file()).unwrap(), second).unwrap());
+        // An event that only waits for the cap never says it is held.
+        let plain = fire_with(&history, T0 + 500_000, &whatsapp, "plain", "normal", json!({}));
+        assert!(status(plain).contains("daily turn cap"), "{}", status(plain));
         tick(&history, T0 + DAY_MS + 200_000);
         assert_eq!(wakes(&history, "comms-id").len(), 2);
     }
@@ -2367,31 +2522,54 @@ mod tests {
     fn only_the_main_bot_changes_the_quiet_period_and_the_person_is_told() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
         let (jarvis, comms) = (testing::bot(&history, "Jarvis"), testing::bot(&history, "Comms"));
-        let refused = testing::at(&history, T0, &Settings::default(), |ctx| set_quiet_by_bot(ctx, &comms, Some(300), None)).unwrap_err();
-        assert_eq!(refused, "Only the main bot or the person can change the chat quiet period. Ask the main bot.");
-        assert_eq!(Settings::load(&crate::history::connection(history.file()).unwrap()).unwrap().trigger_quiet_seconds, 120);
-        assert!(testing::at(&history, T0, &Settings::default(), |ctx| set_quiet_by_bot(ctx, &comms, None, None)).is_ok(), "any bot may read it");
-        let said = testing::at(&history, T0, &Settings::default(), |ctx| set_quiet_by_bot(ctx, &jarvis, Some(300), None)).unwrap();
+        let set = Settings::default();
+        let run = |at: i64, bot: &crate::bots::Bot, seconds: Option<u64>, max: Option<u64>| {
+            testing::at(&history, at, &set, |ctx| set_quiet_by_bot(ctx, bot, seconds, max))
+        };
+        let quiet = || Quiet::load(&crate::history::connection(history.file()).unwrap()).unwrap();
+        let notices = || -> Vec<String> {
+            crate::history::connection(history.file()).unwrap()
+                .prepare("SELECT text FROM bot_history WHERE bot='jarvis-id' AND kind='notice' AND text LIKE '%quiet period%' ORDER BY id").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(run(T0, &comms, Some(300), None).unwrap_err(), "Only the main bot or the person can change the chat quiet period. Ask the main bot.");
+        assert_eq!(quiet().seconds, 120);
+        assert!(run(T0, &comms, None, None).is_ok(), "any bot may read it");
+        // The same values again change nothing and tell nobody.
+        assert!(run(T0, &jarvis, Some(120), None).unwrap().contains("Nothing changed"));
+        assert!(quiet_changed(&crate::history::connection(history.file()).unwrap()).unwrap().is_none());
+        let said = run(T0, &jarvis, Some(300), None).unwrap();
         assert!(said.contains("300 s") && said.contains("The person was told"), "{said}");
-        let db = crate::history::connection(history.file()).unwrap();
-        assert_eq!(Settings::load(&db).unwrap().trigger_quiet_seconds, 300);
-        let changed = quiet_changed(&db).unwrap().unwrap();
-        assert_eq!(changed, json!({"by": "Jarvis", "bot": "jarvis-id", "at_ms": T0, "seconds": 300, "max_seconds": 600}));
-        let (text, unread, notify): (String, bool, bool) = db.query_row(
-            "SELECT text,unread,notify FROM bot_history WHERE bot='jarvis-id' AND kind='notice' ORDER BY id DESC LIMIT 1",
-            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
-        assert_eq!(text, "Jarvis set the chat quiet period to 300 s (at most 600 s).");
+        assert_eq!(quiet(), Quiet { seconds: 300, max_seconds: 600 });
+        let changed = quiet_changed(&crate::history::connection(history.file()).unwrap()).unwrap().unwrap();
+        assert_eq!((changed["by"].as_str(), changed["bot"].as_str(), changed["at_ms"].as_i64()), (Some("Jarvis"), Some("jarvis-id"), Some(T0)));
+        assert_eq!(notices(), ["Jarvis set the chat quiet period to 300 s (at most 600 s)."]);
+        let (unread, notify): (bool, bool) = crate::history::connection(history.file()).unwrap().query_row(
+            "SELECT unread,notify FROM bot_history WHERE bot='jarvis-id' AND kind='notice' ORDER BY id DESC LIMIT 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert!(unread && notify);
+        // Within 10 minutes later changes are merged into one notice.
+        assert!(run(T0 + 60_000, &jarvis, Some(200), None).unwrap().contains("within 10 minutes"));
+        run(T0 + 120_000, &jarvis, None, Some(900)).unwrap();
+        assert!(!testing::at(&history, T0 + 300_000, &set, tell_quiet_change));
+        assert_eq!(notices().len(), 1);
+        assert!(testing::at(&history, T0 + 600_000, &set, tell_quiet_change));
+        assert_eq!(notices()[1], "Jarvis set the chat quiet period to 200 s (at most 900 s).");
+        assert!(!testing::at(&history, T0 + 1_300_000, &set, tell_quiet_change), "nothing new to tell");
         // Refused like the settings route, and nothing changes.
-        let set = Settings::load(&db).unwrap();
-        let refused = testing::at(&history, T0 + 1, &set, |ctx| set_quiet_by_bot(ctx, &jarvis, Some(601), None)).unwrap_err();
-        assert_eq!(refused, "trigger_quiet_seconds must be between 0 and 600.");
-        let refused = testing::at(&history, T0 + 2, &set, |ctx| set_quiet_by_bot(ctx, &jarvis, None, Some(200))).unwrap_err();
-        assert_eq!(refused, "trigger_quiet_max_seconds must be at least trigger_quiet_seconds.");
+        assert_eq!(run(T0 + 2, &jarvis, Some(601), None).unwrap_err(), "trigger_quiet_seconds must be between 0 and 600.");
+        assert_eq!(run(T0 + 2, &jarvis, Some(950), None).unwrap_err(), "trigger_quiet_seconds must be between 0 and 600.");
+        assert_eq!(run(T0 + 2, &jarvis, Some(300), Some(200)).unwrap_err(), "trigger_quiet_max_seconds must be at least trigger_quiet_seconds.");
         // Nothing asked: it says what is set and who set it.
-        let shown = testing::at(&history, T0 + 3, &set, |ctx| set_quiet_by_bot(ctx, &comms, None, None)).unwrap();
-        assert!(shown.contains("300 s") && shown.contains("Jarvis"), "{shown}");
-        assert_eq!(quiet_changed(&db).unwrap().unwrap()["at_ms"], T0);
+        let shown = run(T0 + 3, &comms, None, None).unwrap();
+        assert!(shown.contains("200 s") && shown.contains("Jarvis"), "{shown}");
+        // The person's own change is recorded and needs no notice.
+        testing::at(&history, T0 + 2_000_000, &set, |ctx| {
+            Quiet { seconds: 60, max_seconds: 900 }.save(ctx.db)?;
+            record_quiet_change(ctx.db, "person", None, ctx.now, &Quiet { seconds: 60, max_seconds: 900 })
+        });
+        assert!(!testing::at(&history, T0 + 3_000_000, &set, tell_quiet_change));
+        assert_eq!(notices().len(), 2);
     }
 
     #[test]

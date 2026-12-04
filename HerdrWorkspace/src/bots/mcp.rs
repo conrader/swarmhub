@@ -394,10 +394,18 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         },
         "fleet_note_clear" => cli::Ask::FleetNoteClear { key: required_str(args, "key")?.to_owned() },
         "fleet_note_list" => cli::Ask::FleetNoteList,
-        "trigger_quiet" => cli::Ask::TriggerQuiet {
-            seconds: args.get("seconds").and_then(Value::as_u64),
-            max_seconds: args.get("max_seconds").and_then(Value::as_u64),
-        },
+        "trigger_quiet" => {
+            // A bad number is refused, not read as "show the setting".
+            let seconds = |key: &str, high: u64| -> Result<Option<u64>, String> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(value) => value.as_u64().filter(|n| *n <= high).map(Some).ok_or_else(|| {
+                        format!("`{key}` must be a whole number of seconds from 0 to {high}.")
+                    }),
+                }
+            };
+            cli::Ask::TriggerQuiet { seconds: seconds("seconds", 600)?, max_seconds: seconds("max_seconds", 3_600)? }
+        }
         "card_list" => cli::Ask::CardList,
         "card_withdraw" => cli::Ask::CardWithdraw {
             id: required_id(args, "id")?,
@@ -1247,6 +1255,16 @@ mod tests {
         for bad in [json!(""), json!(3), json!({"branch":"a"})] {
             assert!(parse_tool_call("helper_start", &json!({"task":"x","worktree":bad})).is_err());
         }
+        let quiet = |args: Value| parse_tool_call("trigger_quiet", &args);
+        assert!(quiet(json!({})).is_ok() && quiet(json!({"seconds": 300, "max_seconds": 900})).is_ok());
+        for bad in [json!(-1), json!("300"), json!(1.5), json!(601)] {
+            assert_eq!(
+                quiet(json!({"seconds": bad})).unwrap_err(),
+                "`seconds` must be a whole number of seconds from 0 to 600.",
+                "{bad}"
+            );
+        }
+        assert!(quiet(json!({"max_seconds": -5})).unwrap_err().contains("max_seconds"));
     }
 
     #[test]

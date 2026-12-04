@@ -380,6 +380,7 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             super::subtasks::expire_reviews(ctx)?;
             super::subtasks::dispatch_ready(ctx)?;
             crate::triggers::release_waiting(ctx)?;
+            crate::triggers::tell_quiet_change(ctx)?;
             rules::given_back_waiting(ctx)?;
             plans::note_main(ctx)?;
             Ok(())
