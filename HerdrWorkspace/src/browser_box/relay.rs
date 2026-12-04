@@ -49,6 +49,11 @@ const PAUSED: &str = "The person has taken over the browser. Wait, or ask them t
 const TAKE_BACK: &str = "browser_take_back";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
 const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
+/// An answer that could not be checked for imported passwords (`secrets::Redacted::Unreadable`).
+const HIDDEN: &str = "[answer hidden: could not check it for passwords]";
+/// Tools the box has but the agent is not offered: raw Playwright code could read and pass on anything.
+const NOT_OFFERED: [&str; 1] = ["browser_run_code_unsafe"];
+const REFUSED_TOOL: &str = "This browser tool is not offered here.";
 
 /// The extra tool every tool list carries: ending the person's take-over when they ask the bot to go on.
 fn take_back_tool() -> Value {
@@ -58,12 +63,13 @@ fn take_back_tool() -> Value {
         "annotations": {"title": "Take the browser back", "readOnlyHint": false}})
 }
 
-/// A `tools/list` result with `browser_take_back` added (once).
+/// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back` (once).
 fn with_take_back(mut result: Value) -> Value {
-    if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut)
-        && !tools.iter().any(|tool| tool["name"] == TAKE_BACK)
-    {
-        tools.push(take_back_tool());
+    if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
+        tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
+        if !tools.iter().any(|tool| tool["name"] == TAKE_BACK) {
+            tools.push(take_back_tool());
+        }
     }
     result
 }
@@ -625,6 +631,21 @@ impl Relay {
         }
         match line {
             Line::Data(line) => {
+                // Checked before anything is read from it: a password never passes, nor a line that cannot be checked.
+                let line = match super::secrets::redact(&line, &super::secrets::load(&self.data, &self.bot)) {
+                    super::secrets::Redacted::Clean => line,
+                    super::secrets::Redacted::Masked(masked) => masked,
+                    super::secrets::Redacted::Unreadable => {
+                        let tail = &line[line.len().saturating_sub(TOO_LONG_HEAD)..];
+                        let head = &line[..line.len().min(TOO_LONG_HEAD)];
+                        return match id_of_long_line(head, tail).and_then(|id| self.pending.remove(&id.to_string())) {
+                            Some(request) => {
+                                self.to_client(&failed(&request.id, &request.method, HIDDEN)).await
+                            }
+                            None => true, // Nobody to answer: dropped.
+                        };
+                    }
+                };
                 let reply: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
                 if reply.get("method").is_none()
                     && let Some(id) = reply.get("id")
@@ -632,12 +653,6 @@ impl Relay {
                 {
                     // An answer is a use too: a long call is not idle when it ends.
                     self.boxes.touch(&self.bot);
-                    // A password Chrome filled in shows in snapshots and evaluations: never as text to the agent.
-                    if request.method == "tools/call"
-                        && let Some(masked) = super::secrets::redact(&line, &super::secrets::load(&self.data, &self.bot))
-                    {
-                        return send_line(&mut self.write, &masked).await.is_ok();
-                    }
                     if request.method == "tools/list"
                         && let Some(tools) = reply.get("result")
                     {
@@ -709,6 +724,12 @@ impl Relay {
                 None => true,
             };
         };
+        if method == "tools/call" && NOT_OFFERED.iter().any(|name| message["params"]["name"] == *name) {
+            return match &id {
+                Some(id) => self.to_client(&tool_error(id, REFUSED_TOOL)).await,
+                None => true,
+            };
+        }
         if method == "tools/call" && let Some(id) = &id {
             // Checked at every call: the switch, and that this bot still has the browser (it can be given away).
             let refused = if super::enabled(&self.data) {

@@ -134,6 +134,14 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
             "tools/call" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]}}),
             _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
         };
+        if message["params"]["name"] == "bad_utf8" {
+            let text = message["params"]["arguments"]["text"].as_str().unwrap_or_default();
+            let mut bytes = format!("{{\"jsonrpc\":\"2.0\",\"result\":{{\"text\":\"{text}").into_bytes();
+            bytes.push(0xff);
+            bytes.extend_from_slice(format!("\"}},\"id\":{id}}}\n").as_bytes());
+            let _ = write.lock().await.write_all(&bytes).await;
+            continue;
+        }
         if message["params"]["name"] == "big_last" {
             // The MCP SDK's order: result first, id last; a nested "id" sits in the line's start.
             let line = format!(
@@ -800,4 +808,40 @@ async fn an_imported_password_is_masked_in_what_the_box_answers() {
     // Another bot's passwords are not its business: nothing to mask.
     c.send(call(3, "browser_snapshot", "plain")).await;
     assert_eq!(c.recv().await["result"]["content"][0]["text"], "plain");
+}
+
+#[tokio::test]
+async fn the_raw_code_tool_is_never_offered_nor_run() {
+    let r = rig("relay-rawcode").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let mut list = c.recv().await;
+    // The fake box lists one tool; the cached real list has the raw-code one.
+    assert!(!list.to_string().contains("browser_run_code_unsafe"));
+    list = with_take_back(serde_json::from_str(KNOWN_TOOLS).unwrap());
+    assert!(KNOWN_TOOLS.contains("browser_run_code_unsafe") && !list.to_string().contains("browser_run_code_unsafe"));
+    c.send(call(3, "browser_run_code_unsafe", "x")).await;
+    assert_eq!(
+        c.recv().await,
+        json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"This browser tool is not offered here."}],"isError":true}})
+    );
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_checked_for_passwords_is_hidden() {
+    let r = rig("relay-unreadable").await;
+    crate::browser_box::secrets::remember(&r.data(), "relay-unreadable", ["Hunter2Secret"]).unwrap();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_snapshot", "warm up")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "warm up");
+    // An answer that is not UTF-8 JSON, as a broken box could send.
+    c.send(call(3, "bad_utf8", "Hunter2Secret")).await;
+    let reply = c.line().await.unwrap();
+    assert!(!reply.contains("Hunter2Secret"), "{reply}");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["result"]["content"][0]["text"], "[answer hidden: could not check it for passwords]");
 }

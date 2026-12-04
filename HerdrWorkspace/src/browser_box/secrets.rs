@@ -2,6 +2,13 @@
 //! Playwright's page snapshot (and `browser_evaluate`) would then show the field's value; the relay replaces
 //! every imported password in a tool's answer with `••••` (`redact`). Filling keeps working: the agent never
 //! needs the value. Kept per bot next to the journal, readable by this user only, removed with the bot.
+//!
+//! This is best-effort against a determined bot: `browser_evaluate` can read a field and return it encoded
+//! (base64, reversed, split, char codes), which no text match finds. It is kept because ordinary work needs it.
+//! The real protection is who has the browser at all: one bot per server, the main bot the person trusts
+//! (`browser_box::holder`). What the relay can make sure of: the literal and JSON-escaped forms never pass,
+//! an answer it cannot read is hidden rather than passed on (`Redacted::Unreadable`), and the raw-code tool
+//! is not offered (`relay::NOT_OFFERED`).
 
 use serde_json::Value;
 use std::{
@@ -48,8 +55,25 @@ pub(crate) fn forget(data: &Path, bot: &str) {
     let _ = fs::remove_file(file(data, bot));
 }
 
-/// The line with every password replaced by `MASK`, or `None` when it holds none. Image data is left alone.
-pub(crate) fn redact(line: &[u8], secrets: &[String]) -> Option<Vec<u8>> {
+/// What a tool's answer line becomes before it reaches the agent.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Redacted {
+    /// No password in it: passed on as it is.
+    Clean,
+    /// Every password replaced by `MASK`.
+    Masked(Vec<u8>),
+    /// Not UTF-8 JSON, so it could not be checked: hidden, never passed on.
+    Unreadable,
+}
+
+/// Masks every password in a line; image data is left alone. With no passwords kept, nothing is checked.
+pub(crate) fn redact(line: &[u8], secrets: &[String]) -> Redacted {
+    if secrets.is_empty() {
+        return Redacted::Clean;
+    }
+    let (Ok(raw), Ok(mut value)) = (std::str::from_utf8(line), serde_json::from_slice::<Value>(line)) else {
+        return Redacted::Unreadable;
+    };
     // A password shows as itself, or JSON-escaped inside a text (an evaluation's result is JSON).
     let escaped = |text: &str| serde_json::to_string(text).ok().map(|s| s[1..s.len() - 1].to_owned());
     let forms: Vec<String> = secrets
@@ -58,15 +82,13 @@ pub(crate) fn redact(line: &[u8], secrets: &[String]) -> Option<Vec<u8>> {
         .flatten()
         .collect();
     // Cheap first: each form appears in the line once more JSON-escaped.
-    let raw = std::str::from_utf8(line).ok()?;
     let present: Vec<&String> =
         forms.iter().filter(|form| escaped(form).is_some_and(|e| raw.contains(&e))).collect();
     if present.is_empty() {
-        return None;
+        return Redacted::Clean;
     }
-    let mut value: Value = serde_json::from_slice(line).ok()?;
     walk(&mut value, &present);
-    serde_json::to_vec(&value).ok()
+    serde_json::to_vec(&value).map_or(Redacted::Unreadable, Redacted::Masked)
 }
 
 fn walk(value: &mut Value, secrets: &[&String]) {
@@ -114,14 +136,20 @@ mod tests {
             {"type":"text","text":"### Result\n\"pa\\\"ss\\\\wörd\""},
             {"type":"image","mimeType":"image/png","data":"SHunter2SecretX"}]}});
         let line = serde_json::to_vec(&snapshot).unwrap();
-        let out: Value = serde_json::from_slice(&redact(&line, &secrets).expect("redacted")).unwrap();
+        let Redacted::Masked(masked) = redact(&line, &secrets) else { panic!("not masked") };
+        let out: Value = serde_json::from_slice(&masked).unwrap();
         let text = out["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("textbox [ref=e4]: ••••") && text.contains("textbox [ref=e3]: alice"), "{text}");
         assert_eq!(out["result"]["content"][1]["text"], "### Result\n\"••••\"");
         assert_eq!(out["result"]["content"][2]["data"], "SHunter2SecretX", "image data is not text");
         assert!(!String::from_utf8_lossy(&serde_json::to_vec(&out["result"]["content"][0]).unwrap()).contains("Hunter2"));
         // A line without any password passes untouched.
-        assert_eq!(redact(br#"{"id":1,"result":{"content":[{"type":"text","text":"hello"}]}}"#, &secrets), None);
+        assert_eq!(redact(br#"{"id":1,"result":{"content":[{"type":"text","text":"hello"}]}}"#, &secrets), Redacted::Clean);
+        // Fail closed: a line that is not UTF-8 JSON cannot be checked, so it is hidden.
+        assert_eq!(redact(b"{\"id\":1,\"result\":\"Hunter2Secret\xff\"}", &secrets), Redacted::Unreadable);
+        assert_eq!(redact(b"not json Hunter2Secret", &secrets), Redacted::Unreadable);
+        // Without kept passwords there is nothing to check.
+        assert_eq!(redact(b"\xff", &[]), Redacted::Clean);
         forget(dir.path(), "ana");
         assert!(load(dir.path(), "ana").is_empty());
     }
