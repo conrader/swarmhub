@@ -60,9 +60,12 @@ extension AppStore {
 
     func open(_ group: GroupChat, remember: Bool = true) {
         if inspectorTerminal != nil { inspectorTerminal = nil }
+        let wasAway = showOnlyAttention
         if showOnlyAttention { showOnlyAttention = false }
         openHerdrHelper = nil
-        if selectedGroup?.id != group.id { chatScroll.opensUnread(group.id, at: group.earliestUnread(group.unreadCount)) }
+        if wasAway || selectedGroup?.id != group.id {
+            chatScroll.opensUnread(group.id, at: group.earliestUnread(group.unreadCount).map(ChatScrollModel.UnreadOpening.init))
+        }
         selectedGroup = group
         if remember { rememberSelection(group: group) }
         if group.isUnread { group.unreadCount = 0; group.manualUnread = false; save() }

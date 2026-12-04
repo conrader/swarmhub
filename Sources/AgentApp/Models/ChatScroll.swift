@@ -35,15 +35,20 @@ struct ChatMessageLocation: Equatable, Sendable {
     private var opening: Set<UUID> = []
     /// Conversation id → its earliest unread message, noted as the chat is selected (before its count is cleared)
     /// and taken by the chat's first page: a chat with unread replies opens at the first of them.
-    private var unreadOpenings: [UUID: UUID] = [:]
+    private var unreadOpenings: [UUID: UnreadOpening] = [:]
+    /// The earliest unread message, and its place in time for when it is not shown (the nearest earlier row opens).
+    struct UnreadOpening: Equatable {
+        let id: UUID, date: Date
+        init(_ message: ChatMessage) { id = message.id; date = message.transcriptDate }
+    }
     /// The transcript's height as last measured: what an opening page has to fill.
     var viewportHeight: CGFloat = 900
 
     /// The chat is being selected with unread replies: it opens at `message`, the earliest of them.
-    func opensUnread(_ id: UUID, at message: UUID?) { unreadOpenings[id] = message }
+    func opensUnread(_ id: UUID, at message: UnreadOpening?) { unreadOpenings[id] = message }
 
     /// The earliest unread message `id` opens at, once.
-    func takeUnreadOpening(_ id: UUID) -> UUID? { unreadOpenings.removeValue(forKey: id) }
+    func takeUnreadOpening(_ id: UUID) -> UnreadOpening? { unreadOpenings.removeValue(forKey: id) }
 
     /// Where `id` opens: its saved message when that is still shown, else the newest (a gone message is forgotten).
     /// `unread`: the earliest unread message the view opened at; the chat is away from the newest unless it is the last.

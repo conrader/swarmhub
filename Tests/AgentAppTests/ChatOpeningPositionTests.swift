@@ -211,6 +211,16 @@ import Testing
     expectOpensAtUnread(far, anchor: longAnchor)
     let mounted = far.frames.map(\.mounted).max() ?? 0
     #expect(mounted <= ChatViewport.pageSize, "a switch lays out one page of rows, not the transcript (\(mounted))")
+
+    // A chat that fits the view with an unread reply: nothing scrolls, and the opening still settles. It is at its
+    // newest, so its position is the bottom and no Jump to latest is offered.
+    let fits = transcript("Fits", rows: 4)
+    harness.store.bots.append(fits)
+    fits.unreadCount = 2
+    let small = try await harness.open(fits) { $0.top(fits.messages[1].id) != nil }
+    #expect(small.frames.first?.top(fits.messages[1].id) != nil)
+    #expect(harness.store.chatScroll.jumpLabel(fits.id) == nil && harness.store.chatScroll.positions[fits.id] == nil,
+            "the opening settled and saw the bottom")
 }
 
 /// SWARM_CHAT_OPEN_BENCHMARK=1 swift test --no-parallel --filter chatOpeningBenchmark

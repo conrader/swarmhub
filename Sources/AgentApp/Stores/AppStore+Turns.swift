@@ -373,8 +373,7 @@ extension AppStore {
 
     /// Live and recovered direct replies share the same unread and notification rules.
     func directReplyArrived(_ reply: ChatMessage, from bot: Bot) {
-        guard !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !SilentReply.isSilent(SwarmhubBlock.visibleText(reply.finalText)) else { return }
+        guard reply.countsAsUnreadReply else { return }
         if !showsDirectChat(bot) { bot.unreadCount += 1 }
         AvatarReactions.shared.completed(bot)
         notifyIfNeeded(bot: bot, message: displayLine(reply))

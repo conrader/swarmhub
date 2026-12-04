@@ -240,9 +240,9 @@ import Testing
         ChatMessage(role: .system, content: "note"), ChatMessage(role: .assistant, content: "c"),
     ])
     #expect(bot.earliestUnread(0) == nil)
-    #expect(bot.earliestUnread(1) == bot.messages[5].id)
-    #expect(bot.earliestUnread(2) == bot.messages[2].id)
-    #expect(bot.earliestUnread(9) == bot.messages[0].id, "more unread than replies: the first reply")
+    #expect(bot.earliestUnread(1)?.id == bot.messages[5].id)
+    #expect(bot.earliestUnread(2)?.id == bot.messages[2].id)
+    #expect(bot.earliestUnread(9)?.id == bot.messages[0].id, "more unread than replies: the first reply")
 }
 
 @Test func transcriptProjectionsRefreshWhenMessageTextChanges() {
@@ -254,4 +254,43 @@ import Testing
     #expect(reply.replyLayout.text.parts.first?.first?.links?.bare == ["https://example.org/a"])
     reply.content = "Other words"
     #expect(reply.replyLayout.text.parts.first?.first?.links?.all == [])
+}
+
+@MainActor @Test func theEarliestUnreadSkipsRowsTheUnreadCountDoesNotCount() {
+    let first = ChatMessage(role: .assistant, content: "first unread", turnState: .finished)
+    let second = ChatMessage(role: .assistant, content: "second unread", turnState: .finished)
+    let bot = Bot(name: "B", backend: .mock, messages: [
+        ChatMessage(role: .assistant, content: "read before", turnState: .finished), first,
+        ChatMessage(role: .assistant, content: "Stopped half", turnState: .stopped), second,
+        ChatMessage(role: .assistant, content: "", isStreaming: true),
+    ])
+    #expect(bot.earliestUnread(2)?.id == first.id, "the streaming placeholder and the stopped reply are not unread replies")
+}
+
+@MainActor @Test func openingFromTheAttentionViewOpensTheSelectedChatAtItsUnread() {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let reply = ChatMessage(role: .assistant, content: "new")
+    let bot = Bot(name: "B", backend: .mock, messages: [ChatMessage(role: .user, content: "q"), reply, ChatMessage(role: .assistant, content: "newer")])
+    let group = GroupChat(name: "G", memberIDs: [bot.id])
+    group.messages = [ChatMessage(role: .assistant, content: "g1"), ChatMessage(role: .assistant, content: "g2")]
+    store.bots = [bot]; store.groups = [group]
+    store.open(bot, remember: false)
+    store.showOnlyAttention = true
+    bot.unreadCount = 2
+    store.open(bot, remember: false)
+    #expect(store.chatScroll.takeUnreadOpening(bot.id)?.id == reply.id, "the chat was off screen behind the attention view")
+    store.open(group, remember: false)
+    store.showOnlyAttention = true
+    group.unreadCount = 2
+    store.open(group, remember: false)
+    #expect(store.chatScroll.takeUnreadOpening(group.id)?.id == group.messages[0].id)
+}
+
+@MainActor @Test func anUnreadReplyThatIsNotShownOpensAtTheNearestEarlierRow() {
+    let rows = (0..<10).map { ChatMessage(role: .assistant, content: "row \($0)", createdAt: Date(timeIntervalSince1970: Double($0) * 10)) }
+    let hidden = ChatMessage(role: .assistant, content: "gone", createdAt: Date(timeIntervalSince1970: 55))
+    let model = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
+    model.opensUnread(chat, at: .init(hidden))
+    viewport.show(chat, order: rows.map(\.id), model: model, rows: rows)
+    #expect(viewport.destination == .row(rows[5].id, .top))
 }

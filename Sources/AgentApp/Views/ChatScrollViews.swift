@@ -35,7 +35,11 @@ import SwiftUI
             conversation = id
             // Unread replies open at the first of them; else the saved position, else the newest. Both are found by
             // walking back from the newest row: unread replies and recent positions sit near the end of long chats.
-            let unread = model.takeUnreadOpening(id).flatMap { order.lastIndex(of: $0) }
+            // An unread reply that is not shown opens at the nearest earlier row.
+            let unread = model.takeUnreadOpening(id).flatMap { opening in
+                order.lastIndex(of: opening.id)
+                    ?? (rows.count == order.count ? rows.lastIndex { $0.transcriptDate <= opening.date } : nil)
+            }
             unreadOpening = unread.map { order[$0] }
             restoringArchive = unread == nil ? model.archivePositions[id] : nil
             let saved = unread ?? model.positions[id].flatMap { order.lastIndex(of: $0) }
@@ -85,10 +89,14 @@ import SwiftUI
     /// A low estimate of a row's height from its text: it errs towards more rows rather than a view left unfilled.
     nonisolated static func estimatedHeight(_ message: ChatMessage) -> CGFloat {
         var lines = 0
-        for line in message.content.utf8.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false) {
-            lines += 1 + line.count / 110
-            if lines > 200 { break }
+        var length = 0
+        for byte in message.content.utf8 {
+            if byte == UInt8(ascii: "\n") {
+                lines += 1 + length / 110; length = 0
+                if lines > 200 { break }
+            } else { length += 1 }
         }
+        lines += 1 + length / 110
         return CGFloat(lines) * 15 + 16 + (message.attachments.isEmpty ? 0 : 120)
     }
 
@@ -254,6 +262,7 @@ import SwiftUI
         guard grown != range, range.count < Self.pageSize else { fitting = false; return false }
         objectWillChange.send()
         range = grown
+        settled = false
         revision += 1
         return true
     }
@@ -275,6 +284,13 @@ import SwiftUI
         case .archive: return false
         }
         placed = revision
+        // The opening task already ran and waits for this row: the scroll is done here, so the opening settles here.
+        // A chat that fits the view does not scroll, and no later layout would settle it.
+        if waitingForRow != nil {
+            waitingForRow = nil
+            settled = true
+            if let conversation { model?.opened(conversation, top: nil, atBottom: destination == .latest) }
+        }
         return true
     }
 

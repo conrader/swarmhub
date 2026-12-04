@@ -13,17 +13,27 @@ extension Bot: Conversation {
 }
 
 extension Conversation {
-    /// The earliest of the last `unread` shown replies: where a chat with that many unread replies opens.
-    /// Walks back from the newest message only as far as the unread replies go; nil when nothing is unread.
-    func earliestUnread(_ unread: Int) -> UUID? {
+    /// The earliest of the last `unread` replies the unread count counts (`countsAsUnreadReply`): where a chat with
+    /// that many unread replies opens. Walks back from the newest message only as far as the unread replies go; a
+    /// reply still streaming, stopped or not sent is not counted. Nil when nothing is unread.
+    func earliestUnread(_ unread: Int) -> ChatMessage? {
         guard unread > 0 else { return nil }
-        var found = 0, earliest: UUID?
-        for message in messages.reversed() where message.role == .assistant && !message.isSilent {
-            earliest = message.id
+        var found = 0, earliest: ChatMessage?
+        for message in messages.reversed() where message.role == .assistant && !message.isStreaming
+            && message.turnState != .stopped && message.turnState != .notSent && message.countsAsUnreadReply {
+            earliest = message
             found += 1
             if found == unread { break }
         }
         return earliest
+    }
+}
+
+extension ChatMessage {
+    /// A reply the unread count counts when it arrives off screen: it has text, and that text is not `[SILENT]`.
+    var countsAsUnreadReply: Bool {
+        !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSilent
+            && !SilentReply.isSilent(SwarmhubBlock.visibleText(finalText))
     }
 }
 
