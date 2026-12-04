@@ -14,6 +14,17 @@ import SwiftUI
     @Published var refreshing = false
     @Published private(set) var serverVersion: String?
     @Published private(set) var chats: [String: Chat] = [:]
+    /// The Mac's arrangement of the list, from a workspace that keeps it.
+    @Published private(set) var layout: PhoneLayout? { didSet { if layout != oldValue { avatars = [:] } } }
+    /// Each bot's resolved avatar, by bot id, until the layout changes: rows read it, never recompute it.
+    private var avatars: [String: BotListModel.Avatar] = [:]
+    /// The server's agents, for each bot's working state.
+    @Published private(set) var workspace: Workspace?
+    /// The helpers of each bot's running agent, by bot id.
+    @Published private(set) var helperLists: [String: HelperList] = [:]
+    @Published private(set) var health = ConnectionHealth()
+    /// Sections folded or opened on this phone, by section id; the Mac's folds otherwise.
+    @Published var folds: [String: Bool] = [:]
 
     struct Chat: Equatable {
         var session: SessionRef?
@@ -33,8 +44,14 @@ import SwiftUI
     /// A pairing link opened from the Camera app, waiting for the setup screen (or for confirmation to switch).
     @Published var pendingPairing: Pairing?
 
-    init(defaults: UserDefaults = .standard) {
+    /// `api`: a server to use as it is, without the saved one (tests).
+    init(defaults: UserDefaults = .standard, api given: WorkspaceAPI? = nil) {
         self.defaults = defaults
+        if let given {
+            address = given.base.absoluteString
+            api = given
+            return
+        }
         #if DEBUG
         // Debug builds only: connect from launch arguments, without the Keychain (`-ServerAddress URL -ServerToken HEX`).
         let arguments = UserDefaults(suiteName: nil) ?? .standard
@@ -81,6 +98,7 @@ import SwiftUI
         try? keychain.remove(Self.tokenAccount)
         defaults.removeObject(forKey: Self.addressKey)
         api = nil; bots = []; missions = [:]; approvals = []; chats = [:]; serverVersion = nil; problem = nil
+        layout = nil; workspace = nil; helperLists = [:]; health = ConnectionHealth(); folds = [:]
     }
 
     // MARK: Reading
@@ -89,22 +107,78 @@ import SwiftUI
         guard let api else { return }
         refreshing = true
         defer { refreshing = false }
+        health.began(at: .now)
         do {
             async let directory = api.bots()
             async let pending = api.approvals()
             async let feed = api.botHistory(bot: "", after: nil, limit: 1)
+            async let agents = api.workspace(codejobs: true)
+            async let arrangement = api.layout()
             let found = try await directory
             bots = Self.ordered(found.bots, main: found.main)
             mainBot = found.main
+            // The server answered: that is what the banner is about. The reads below fill in the list; one that is
+            // slow or fails (a bot's helpers above all) does not make the server unreachable.
+            problem = nil
+            health.succeeded(at: .now)
             // Approvals are read on their own: a reading that fails must not stop the bots and missions.
             do { approvals = try await pending.pending; approvalsProblem = nil } catch { approvalsProblem = error.localizedDescription }
             if let all = (try? await feed)?.missions {
                 missions = Dictionary(all.map { ($0.bot, $0) }, uniquingKeysWith: { $1 })
             }
-            problem = nil
+            // An older workspace has no layout: the list is then newest first, as the Mac shows it unarranged.
+            // A layout that can't be read this time keeps the one on screen.
+            do { layout = try await arrangement } catch {}
+            if let read = try? await agents {
+                workspace = read
+                helperLists = await Self.helpers(of: bots, in: read, api: api)
+            }
+        } catch WorkspaceAPI.Failure.unreachable(_) {
+            // Shown by the banner only once it lasts (`ConnectionHealth`): one dropped request does not flash it.
+            health.failed(at: .now)
         } catch {
             problem = error.localizedDescription
+            health.failed(at: .now)
         }
+    }
+
+    /// Each running bot's helpers, read side by side. A bot whose list can't be read shows none this time.
+    nonisolated static func helpers(of bots: [Bot], in workspace: Workspace, api: WorkspaceAPI) async -> [String: HelperList] {
+        await withTaskGroup(of: (String, HelperList?).self) { group in
+            for bot in bots {
+                guard let agent = liveAgent(of: bot, in: workspace) else { continue }
+                group.addTask { (bot.id, try? await api.helpers(of: agent)) }
+            }
+            var lists: [String: HelperList] = [:]
+            for await (id, list) in group { if let list { lists[id] = list } }
+            return lists
+        }
+    }
+
+    var serverName: String { api?.base.host ?? "the server" }
+
+    func activity(of bot: Bot) -> BotActivity {
+        BotListModel.activity(bot, workspace: workspace, helpers: helperLists[bot.id], approvals: approvals)
+    }
+
+    func helperRows(of bot: Bot, now: Date = .now) -> [HelperRow] {
+        helperLists[bot.id].map { BotListModel.helperRows($0, now: now) } ?? []
+    }
+
+    func look(of bot: Bot) -> PhoneLayout.Look? { layout?.bots[bot.id.lowercased()] }
+
+    /// The bot's avatar as the Mac draws it, resolved once per bot and layout.
+    func avatar(of bot: Bot) -> BotListModel.Avatar {
+        if let cached = avatars[bot.id] { return cached }
+        let avatar = BotListModel.avatar(look(of: bot), botID: bot.id)
+        avatars[bot.id] = avatar
+        return avatar
+    }
+
+    /// A helper's conversation, read-only.
+    func helperTranscript(_ session: SessionRef) async throws -> [ChatLine] {
+        guard let api else { return [] }
+        return Transcript.lines(from: try await api.history(session).items)
     }
 
     /// The main bot first, then the ones with unread lines, then by name.

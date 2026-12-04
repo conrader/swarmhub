@@ -173,7 +173,8 @@ pub(crate) fn provider_family(bot: &Bot) -> String {
     {
         return "codex".into();
     }
-    if template.contains("gemini") || model.starts_with("gemini") {
+    // Antigravity runs Gemini: the same provider as the retired Gemini CLI.
+    if template.contains("gemini") || template.contains("antigravity") || model.starts_with("gemini") {
         return "gemini".into();
     }
     if template.contains("opencode") {
@@ -1312,7 +1313,10 @@ mod tests {
             takes_initiative: Some(true),
             notifications: Some(true),
             sleeping: None,
+            fallback: None,
             mission: None,
+            base_revision: None,
+            base: None,
         };
         testing::at(history, T0, &Settings::default(), |ctx| {
             let (bot, _) = crate::bots::register(ctx.db, &reg, T0)?.unwrap();
@@ -1325,7 +1329,7 @@ mod tests {
         let (_scratch, history) = testing::journal(&[]);
         let lead = register_with_template(&history, "Lead", "swarmhub-claude", "sonnet");
         let infra = register_with_template(&history, "Infra", "swarmhub-codex", "gpt-5");
-        let qa = register_with_template(&history, "QA", "swarmhub-gemini", "gemini-2.5-pro");
+        let qa = register_with_template(&history, "QA", "swarmhub-antigravity", "");
         let set = Settings::default();
 
         // Balanced autonomy -> immediate parallel execution without plan pause.
@@ -1463,7 +1467,7 @@ mod tests {
     #[test]
     fn mutating_subtask_enforces_evidence_contract_distinct_provider_review_and_bounded_revisions() {
         let (_scratch, history) = testing::journal(&[]);
-        let lead = register_with_template(&history, "Lead", "swarmhub-gemini", "gemini-2.5-pro");
+        let lead = register_with_template(&history, "Lead", "swarmhub-antigravity", "");
         let coder = register_with_template(&history, "Coder", "swarmhub-claude", "sonnet");
         let reviewer = register_with_template(&history, "Reviewer", "swarmhub-codex", "gpt-5");
         let set = Settings::default();
@@ -1599,7 +1603,7 @@ mod tests {
     #[test]
     fn review_timeout_escalates_and_never_auto_approves() {
         let (_scratch, history) = testing::journal(&[]);
-        let lead = register_with_template(&history, "Lead", "swarmhub-gemini", "gemini-2.5-pro");
+        let lead = register_with_template(&history, "Lead", "swarmhub-antigravity", "");
         let coder = register_with_template(&history, "Coder", "swarmhub-claude", "sonnet");
         let _reviewer = register_with_template(&history, "Reviewer", "swarmhub-codex", "gpt-5");
         let set = Settings::default();

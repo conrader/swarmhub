@@ -8,7 +8,7 @@ import Foundation
     static var historyHeaders: [UUID: Int] = [:]
     /// P15: "<place>|<bot id>" → what that rendered avatar shows (`AvatarFacts`), and how many live kit views exist.
     static var avatarFacts: [String: [String: Any]] = [:]
-    static var liveAvatarViews = 0
+    static var liveAvatarViews: Int { AvatarLiveMark.liveViews }
     /// P15: a bot `AppStore.isWorking` reports as working, for the smoke's display-link probe only.
     static var forcedWorking: UUID?
 }

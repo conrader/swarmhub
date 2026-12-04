@@ -27,12 +27,11 @@ extension AppStore {
 
     func interruptForMove(_ bot: Bot, checkpoint: MoveCheckpoint, source: HerdrServer, core: String, client: HerdrClient) async throws -> Bool {
         guard case .waiting = try await checkpoint.receipt.read(from: client) else { throw HerdrMoveError.selectionChanged }
-        let roster = try await client.workspace(includingCodejobs: true)
+        let roster = try await client.workspace()
         guard roster.core == core, herdrServer(for: bot) == source,
               let turn = turn(in: bot), turn.token == checkpoint.turn, turn.assistant === checkpoint.row,
               !turn.stopping, let live = roster.agents.first(where: { $0.ref == checkpoint.agent && $0.isLive }),
-              live.status?.state == "working", !roster.agents.contains(where: { $0.isLive && $0.parent == live.ref }),
-              roster.codejobActivity?.hosts?.contains(where: { $0.jobs.contains { $0.owner == bot.id } }) != true
+              live.status?.state == "working", !roster.agents.contains(where: { $0.isLive && $0.parent == live.ref })
         else { throw HerdrMoveError.selectionChanged }
 
         stop(bot)

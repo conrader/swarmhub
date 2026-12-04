@@ -104,7 +104,7 @@ extension AppStore {
         defer { dispatchQueuedGoals() }
         var held: Set<UUID> = []; var index = 0
         while index < turns.nextMessages.count {
-            let next = turns.nextMessages[index], key = next.conversation.id
+            var next = turns.nextMessages[index]; let key = next.conversation.id
             if let bot = next.conversation as? Bot, isSleeping(bot),
                next.bubble.metadata[HerdrBotRelay.Key.kind] != nil || next.bubble.metadata[GoalKey.attempt] != nil {
                 index += 1
@@ -116,7 +116,10 @@ extension AppStore {
             // A stale waiting claim can coexist with a Retry or another claim for the same row.
             // Once its own reply exists, the turn (including any Retry) owns delivery.
             if next.kind == .turn, next.conversation is Bot, next.predecessor != .conversation {
-                let hasReply = next.conversation.messages.contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == next.bubble.id.uuidString }
+                // A reply always lands below its message: walk up from the end only as far as the bubble.
+                let id = next.bubble.id.uuidString, bubble = next.bubble
+                let hasReply = next.conversation.messages.reversed().prefix { $0 !== bubble }
+                    .contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == id }
                 if hasReply || next.bubble.metadata[TurnWaitCopy.key] != "waiting" {
                     endWait(next.bubble, in: next.conversation)
                     objectWillChange.send(); save()
@@ -129,6 +132,14 @@ extension AppStore {
             case .ready: break
             case .waiting:
                 held.insert(key); index += 1; continue
+            case .failed:
+                // The earlier message certainly never reached the bot and nothing retries it: the order it guarded is
+                // already broken, so this one goes without it (the failed row keeps its Retry) instead of holding the chat.
+                var released = next; released.predecessor = .independent
+                guard recordNextMessage(released, .waiting) else { held.insert(key); index += 1; continue }
+                turns.nextMessages[index] = released; next = released
+                addWarning(TurnWaitCopy.predecessorFailed, in: next.conversation, after: next.bubble)
+                objectWillChange.send(); save()
             case .giveBack:
                 giveBackBubble(next, warning: TurnWaitCopy.predecessorNotConfirmed)
                 save()
@@ -394,4 +405,5 @@ enum TurnWaitCopy {
     static let behind = "Waiting: an earlier message in this chat goes first."
     static let predecessorNotConfirmed = "Not sent because the preceding message could not be confirmed. You can send this message again."
     static let notSent = "Not sent: it was still waiting for a free turn."
+    static let predecessorFailed = "Sent without waiting for the earlier message, which failed. Retry that one from its row."
 }

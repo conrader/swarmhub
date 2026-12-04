@@ -6,7 +6,7 @@ import Testing
 
 private let installedAppURL = URL(fileURLWithPath: "/Applications/SwarmHub.app")
 private var updateInfo: [String: Any] {
-    ["CFBundleIdentifier": SingleInstallation.bundleID, "SUFeedURL": "https://github.com/conrader/swarmhub/releases/latest/download/appcast.xml",
+    ["CFBundleIdentifier": SingleInstallation.bundleID, "SUFeedURL": "https://github.com/conrader/swarmhub/releases/download/updates/appcast.xml",
      "SUPublicEDKey": Data(repeating: 7, count: 32).base64EncodedString()]
 }
 

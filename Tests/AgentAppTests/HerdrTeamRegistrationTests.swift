@@ -67,6 +67,11 @@ struct HerdrTeamRegistrationTests {
         #expect(throws: BackendError.self) { try HerdrClient.teamRegistrationBatches(many + [oversized]) }
     }
 
+    /// Each request as `METHOD path`. A write is planned on the server's directory first (`TeamSync`).
+    private func calls(_ host: String) -> [String] {
+        MockHTTPProtocol.recorded(host).compactMap { request in request.url.map { "\(request.httpMethod ?? "GET") \($0.path)" } }
+    }
+
     @MainActor private func fixture(_ handler: @escaping MockHTTPProtocol.Handler) -> (AppStore, HerdrServer, String) {
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         let http = MockHTTPProtocol.serve(handler)
@@ -112,9 +117,11 @@ struct HerdrTeamRegistrationTests {
         let expectedIDs = [main.id.uuidString.lowercased()] + team.dropLast().map { $0.id.uuidString.lowercased() }
         #expect(sent.compactMap { $0["id"] as? String } == expectedIDs)
         let instructions = try #require(sent.first?["instructions"] as? String)
-        #expect(instructions == HerdrClient.plain(fullLaunch, bytes: 12 * 1024))
+        // Capped, trimmed as the server saves it, and the bot's own part before the notes marker (`TeamSync`).
+        #expect(instructions.utf8.count <= 12 * 1024 && instructions.contains(TeamSync.notesMarker))
+        #expect(TeamSync.persona(of: instructions) == HerdrClient.plain(persona, bytes: HerdrClient.instructionsBytes - 2).trimmingCharacters(in: .whitespacesAndNewlines))
         #expect(sent.first?["main"] as? Bool == true && team.allSatisfy { store.bridgeCoordinates($0) })
-        #expect(MockHTTPProtocol.recorded(host).compactMap { $0.url?.path } == ["/api/workspace"] + Array(repeating: "/api/bots", count: bodies.count))
+        #expect(calls(host) == ["GET /api/bots", "GET /api/workspace"] + Array(repeating: "POST /api/bots", count: bodies.count))
         #expect(main.persona == persona)
         try store.saveThrowing()
         let saved = try StoreFile.decode(Data(contentsOf: store.fileURL))
@@ -283,8 +290,7 @@ struct HerdrTeamRegistrationTests {
         } catch HerdrClient.Failure.http(413, let reason) {
             #expect(reason.contains("POST /api/bots") && reason.contains("413"))
         }
-        #expect(MockHTTPProtocol.recorded(host).compactMap { $0.url?.path } ==
-                Array(repeating: ["/api/workspace", "/api/bots"], count: 3).flatMap { $0 })
+        #expect(calls(host) == Array(repeating: ["GET /api/bots", "GET /api/workspace", "POST /api/bots"], count: 3).flatMap { $0 })
     }
 
     @MainActor @Test func firstRegistration404KeepsLegacyCoordination() async throws {
@@ -297,7 +303,7 @@ struct HerdrTeamRegistrationTests {
         let first = try await store.ensureTeam(server)
         let again = try await store.ensureTeam(server)
         #expect(!first && !again && !store.bridgeCoordinates(bot))
-        #expect(MockHTTPProtocol.recorded(host).compactMap { $0.url?.path } == ["/api/workspace", "/api/bots"])
+        #expect(calls(host) == ["GET /api/bots", "GET /api/workspace", "POST /api/bots"])
     }
 
     @MainActor @Test(arguments: [0, 503])
@@ -361,7 +367,6 @@ struct HerdrTeamRegistrationTests {
         store.bots = []
         store.removedBots[server.id] = [id, "never-attempted"]
         #expect(try await store.ensureTeam(server))
-        let paths = MockHTTPProtocol.recorded(host).compactMap { $0.url?.path }
-        #expect(paths == ["/api/workspace", "/api/bots", "/api/bots/\(id)/remove"])
+        #expect(calls(host) == ["GET /api/bots", "GET /api/workspace", "POST /api/bots", "POST /api/bots/\(id)/remove"])
     }
 }

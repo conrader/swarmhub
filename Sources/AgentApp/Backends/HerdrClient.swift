@@ -128,9 +128,8 @@ struct HerdrClient: Sendable {
     }
 
     struct Workspace: Decodable, Sendable {
-        let core: String?; let version: String?; let agents: [Agent]; let templates: [Template]
+        let core: String?; let version: String?; let agents: [Agent]; var templates: [Template]
         var terminalPreview: Bool? = nil
-        var codejobActivity: CodejobActivity? = nil
         /// What the workspace server says it is (`HerdrUpdates.swift`); `version` above is Herdr Core's. A server
         /// from before it said so sends none.
         var bridge: HerdrBridgeInfo? = nil
@@ -141,10 +140,10 @@ struct HerdrClient: Sendable {
         var workspaceRoot: String? = nil
         var endIfIdle: Bool? = nil
         var helperResults: Bool? = nil
+        var helperParentsQuery: Bool? = nil
         var helperSessionParents: [AgentRef]? = nil
         var archivedHelperParents: [ArchivedHelperParent]? = nil
-        /// The server draws a detached worker's log as a terminal (`/job-log`); nil from 0.2.54 and older.
-        var jobLog: Bool? = nil
+        var includesHelperParents: Bool { helperSessionParents != nil && archivedHelperParents != nil }
         /// Addresses a phone may use for this server (`SWARMHUB_REMOTE_HOSTS`), for the pairing QR code.
         var remoteHosts: [String]? = nil
         /// The AI accounts' usage limits this server's agents reported (`AIQuota`); nil from an older server.
@@ -322,9 +321,36 @@ struct HerdrClient: Sendable {
 
     // MARK: Requests
 
-    func workspace(includingCodejobs: Bool = false, endedCodejobs: Bool = false) async throws -> Workspace {
-        try await get(!includingCodejobs ? "/api/workspace"
-            : endedCodejobs ? "/api/workspace?codejobs=true&codejob_ended=true" : "/api/workspace?codejobs=true")
+    func workspace() async throws -> Workspace { Self.offered(try await get("/api/workspace")) }
+
+    /// The workspace as the app uses it: an older server still lists the retired Gemini CLI (`HerdrRetiredProgram`).
+    static func offered(_ workspace: Workspace) -> Workspace {
+        var workspace = workspace
+        workspace.templates = HerdrRetiredProgram.offered(workspace.templates)
+        return workspace
+    }
+
+    func workspaceWithHelperParents(preferLegacy: Bool) async throws -> (workspace: Workspace, prefersLegacy: Bool) {
+        let (workspace, prefersLegacy) = try await workspaceWithHelperParentsAsSent(preferLegacy: preferLegacy)
+        return (Self.offered(workspace), prefersLegacy)
+    }
+
+    private func workspaceWithHelperParentsAsSent(preferLegacy: Bool) async throws -> (workspace: Workspace, prefersLegacy: Bool) {
+        let nativePath = "/api/workspace?helper_parents=true"
+        let legacyPath = "/api/workspace?codejobs=true"
+        if preferLegacy {
+            let legacy: Workspace = try await get(legacyPath)
+            if legacy.includesHelperParents {
+                // The current bridge advertises the native query even when answering its alias.
+                return (legacy, legacy.helperParentsQuery != true)
+            }
+            return (try await get(nativePath), false)
+        }
+        let native: Workspace = try await get(nativePath)
+        if native.includesHelperParents { return (native, false) }
+        // A successful older roster silently ignores the native query and omits both arrays.
+        let legacy: Workspace = try await get(legacyPath)
+        return (legacy, legacy.includesHelperParents && legacy.helperParentsQuery != true)
     }
     func profiles() async throws -> [Profile] { try await get("/api/profiles") }
 
@@ -827,7 +853,7 @@ struct HerdrClient: Sendable {
     /// takes one, with `task` as its first task, or with none (ahead of time, `launch`).
     /// A bot that ran before keeps its saved profile, so its earlier sessions stay together in the workspace.
     func start(name: String, template: String?, model: String?, task: String?, projects: [Int], workspaceID: UUID? = nil, files: [TaskFile] = [], turnReference: String? = nil, in current: Workspace) async throws -> Agent {
-        guard let chosen = current.launchTemplate(named: template) else { throw Failure.noTemplate }
+        guard let chosen = current.launchTemplate(named: template) else { throw HerdrRetiredProgram.missing(template, else: Failure.noTemplate) }
         if expectsDocumentReview && (chosen.supportsDocumentReview != true || current.botWorkspaces != true || workspaceID == nil) {
             throw Failure.http(409, "Choose an OpenCode workspace that supports read-only document review.")
         }

@@ -166,7 +166,7 @@ fn sleeping_cold_launch_keeps_standing_instructions_after_wake() {
     let bot = bots::testing::bot(&history, "Owner");
     let w = super::job_delivery::workspace(temp.path(), history);
     let note = || bots::launch_note(&w, &bot.agent_name).unwrap().unwrap().1;
-    let prompt = || person_profile::prompt(&w.history, &bot.agent_name, "Direct question".into()).unwrap();
+    let prompt = || person_profile::prompt(&w.history, &bot.agent_name, "Direct question".into()).unwrap().text;
     let standing = note();
     bots::testing::set_sleeping(&w.history.db().unwrap(), &bot, true, 1).unwrap();
     assert_eq!(note(), standing);

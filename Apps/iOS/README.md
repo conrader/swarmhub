@@ -13,8 +13,8 @@ It is a companion to the Mac app, not a replacement: bots are created and config
 
 | Screen | |
 | --- | --- |
-| **Bots** | Every bot on the server: the main bot first, then the ones with unread lines. A bot with a mission shows it under its name. |
-| **Chat** | The bot's newest session: what you wrote and what it answered, with the workspace's own steps (mission cycles, messages passed on from other bots) as short lines between. Earlier pages load on request. A `choices` card in a reply answers with a tap. Sending types the message into the bot's running agent, or starts its agent the way the Mac app does. |
+| **Bots** | The same list as the Mac's sidebar: Pinned, the Mac's sections in its order (folded ones folded; a tap folds or opens one on the phone), then the rest, newest conversation first. Each bot shows its avatar as the Mac draws it, the main-bot star, whether it is working or waiting for you, its last line and when it was, and its unread count. Running helpers, and those that finished in the last five minutes, are listed under their bot; a workspace helper opens its conversation read-only. Pins, sections and avatars are arranged on the Mac; a server too old to keep them shows the bots newest first. |
+| **Chat** | The bot's newest session, each line with its time and a line for each new day: what you wrote and what it answered, with the workspace's own steps (mission cycles, messages passed on from other bots) as short lines between. Earlier pages load on request. A `choices` card in a reply answers with a tap. Sending types the message into the bot's running agent, or starts its agent the way the Mac app does. |
 | **Mission** | The bot's lasting direction, its rhythm, numbers and journal. Pause, resume, or run a cycle now. Missions are set on the Mac. |
 | **Approvals** | Tool actions an agent is waiting on, with their command or arguments. Allow or Deny. They expire on the server within a minute, so the tab refreshes every few seconds. |
 | **Settings** | The server address and version. Disconnect removes the address and token from this iPhone. |
@@ -39,7 +39,7 @@ The workspace server listens only on its own machine (`127.0.0.1:8787`). The pho
 
 ## Build and test
 
-Open `SwarmHub.xcodeproj` in Xcode 26 or later. The project uses folder-synchronized groups: a file added to `SwarmHub/` or `SwarmHubTests/` is part of the target without editing the project.
+Open `SwarmHub.xcodeproj` in Xcode 26 or later. The project uses folder-synchronized groups: a file added to `SwarmHub/` or `SwarmHubTests/` is part of the target without editing the project. The avatars come from the vendored BotAvatarsKit (`Vendor/BotAvatarsKit`, a local package) and the Mac app's mark mapping (`Sources/AgentApp/Avatars/Shared`, a second synchronized group), so the phone draws the same marks as the Mac.
 
 ```sh
 xcodebuild -project SwarmHub.xcodeproj -scheme SwarmHub -destination 'platform=iOS Simulator,name=iPhone 16' test
@@ -53,7 +53,8 @@ Debug builds take `-ServerAddress URL -ServerToken HEX [-OpenBot NAME]` as launc
 
 - No push notifications: the app refreshes while it is open.
 - One session per bot: the newest. Older sessions are on the Mac.
-- No attachments, file previews, helpers, groups, goals or bot settings.
+- No attachments, file previews, groups, goals or bot settings. Helpers are shown but not steered.
+- Pins and sections are arranged on the Mac only.
 - An agent started from the phone gets the bot's instructions but not the Mac app's extra notes (card formats and similar). A bot started from the Mac has them.
 
 The `design/` folder holds screen drawings made in October 2026 for an earlier server model. Use them for layout and tone only.

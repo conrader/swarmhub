@@ -12,8 +12,10 @@ struct WorkspaceActivityItem: Identifiable {
     var creations: [HerdrCreationProposal] = []
     var models: [AppStore.PendingHerdrModel] = []
     var sleeps: [AppStore.PendingHerdrSleep] = []
+    /// Unanswered choices, unsent messages and Page drafts in the chat, newest first.
+    var cards: [OpenCard] = []
     var hasChatAction = false
-    var actionCount: Int { reviews.count + creations.count + models.count + sleeps.count + (hasChatAction ? 1 : 0) }
+    var actionCount: Int { reviews.count + creations.count + models.count + sleeps.count + cards.count + (hasChatAction ? 1 : 0) }
     var id: UUID { chat.id }
 }
 
@@ -60,6 +62,12 @@ extension AppStore {
     func clearRecentInboxDecisions() {
         recentInboxDecisions.removeAll()
         save()
+    }
+
+    /// Opens the chat at the card's message.
+    func open(_ card: OpenCard, in chat: SidebarChat) {
+        open(chat)
+        scrollTarget = ChatMessageLocation(conversation: chat.id, message: card.messageID)
     }
 
     func workspaceReviews(in chat: SidebarChat, inboxes: [String: WorkspaceApprovalInbox]) -> [WorkspaceReview] {
@@ -126,6 +134,8 @@ extension AppStore {
         if detail == nil, !pending.creations.isEmpty { detail = "Review a bot request" }
         if detail == nil, let offer = pending.sleeps.first { detail = offer.request.sleeping ? "Review a sleep suggestion" : "Review a wake suggestion" }
         if detail == nil, !pending.models.isEmpty { detail = "Review a model change" }
+        pending.cards = attentionCache.openCards(in: chat)
+        if detail == nil, let card = pending.cards.first { detail = card.label + " · " + card.title }
         if let detail {
             pending.detail = detail
             return pending
@@ -235,6 +245,25 @@ struct WorkspaceActivityView: View {
             .accessibilityValue(row.chat.isUnread ? "Unread" : "")
     }
 
+    private func cardLink(_ card: OpenCard, in row: WorkspaceActivityItem) -> some View {
+        let author: String? = if case .group = row.chat { card.authorID.flatMap { id in store.bots.first { $0.id == id }?.name } } else { nil }
+        let heading = ([row.chat.displayName, author].compactMap { $0 }).joined(separator: " · ")
+        return Button {
+            store.open(card, in: row.chat)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: heading).font(.body.weight(.medium))
+                    Text(card.label).font(.callout.weight(.medium))
+                    Text(verbatim: card.title).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
+            }.padding(6).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("\(heading), \(card.label): \(card.title)")
+            .accessibilityIdentifier("workspace.attention.card.\(card.kind.rawValue)")
+    }
+
     private var visibleDecisions: [(InboxDecisionReceipt, Bot)] {
         guard attentionOnly else { return [] }
         let date = store.now()
@@ -271,7 +300,7 @@ struct WorkspaceActivityView: View {
                         Image(systemName: "tray").foregroundStyle(.tint).accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Needs Attention").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                            Text("Approvals, proposals and failed checks across your bots").font(.caption).foregroundStyle(.secondary)
+                            Text("Choices, messages to send, approvals and failed checks across your bots").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 } else {
@@ -342,6 +371,9 @@ struct WorkspaceActivityView: View {
                                         SampleReviewCard(bot: bot, review: review)
                                     }
                                     if row.section == .attention {
+                                        if attentionOnly {
+                                            ForEach(row.cards) { card in cardLink(card, in: row) }
+                                        }
                                         if attentionOnly, case .bot(let manager) = row.chat, store.createsHerdrBots(manager) {
                                             HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true, proposals: row.creations)
                                             HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: row.sleeps)

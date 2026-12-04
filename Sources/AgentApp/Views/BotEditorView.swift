@@ -167,6 +167,8 @@ struct BotEditorFields {
     struct Permissions {
         var asksFirst = false, helpers = true, messages = true, initiative = true, sleeping = false
         var projects: [HerdrBotProject] = []
+        /// The bot works on the fleet's fallback model when its provider is out of quota; nil on a server without it.
+        var fallback: Bool? = nil
     }
     var permissions = Permissions()
     private var original = Permissions()
@@ -175,6 +177,7 @@ struct BotEditorFields {
         var changed: [BotSaveOperation] = [.profile]
         if permissions.projects != original.projects { changed.append(.projects) }
         if permissions.sleeping != original.sleeping { changed.append(.sleep) }
+        if permissions.fallback != original.fallback { changed.append(.fallback) }
         return changed
     }
 
@@ -198,6 +201,7 @@ struct BotEditorFields {
         permissions = Permissions(asksFirst: store.herdrAsksFirst(bot), helpers: store.startsHerdrHelpers(bot),
                                   messages: store.herdrTakesMessages(bot), initiative: store.takesInitiative(bot),
                                   sleeping: store.isSleeping(bot), projects: store.herdrProjects(for: bot))
+        permissions.fallback = store.usesQuotaFallback(bot)
         original = permissions
     }
 
@@ -219,6 +223,10 @@ struct BotEditorFields {
                 }
                 try await change.value
             }
+            return "Confirmed by server"
+        case .fallback:
+            guard let enabled = permissions.fallback else { return "Unchanged" }
+            try await store.setQuotaFallback(enabled, for: bot)
             return "Confirmed by server"
         case .projects:
             let current = store.herdrProjects(for: bot)
@@ -265,4 +273,5 @@ enum BotSaveOperation: String, CaseIterable {
     case profile = "Profile and permissions"
     case projects = "Project grants"
     case sleep = "Sleep setting"
+    case fallback = "Quota fallback setting"
 }

@@ -107,8 +107,6 @@ does all of this on a Mac for real, with a job name, folders and a release key o
 
 The SwarmHub Mac app chats with the same agents through this bridge. Keep the bridge running on the machine that runs Herdr Core. The app keeps a list of Herdr servers, and each bot runs on one of them.
 
-The Mac app can also show independently launched sb-codejob workers in Overview and on their bot's avatar. [Configure authorized activity sources and run the isolated checks](../docs/detached-activity.md).
-
 ### Connect a server
 
 The setup window opens on first launch; later, use **Settings → Set up…** or **Settings → Advanced → Servers and keys → Add a Herdr server**. Choose where Herdr runs:
@@ -568,11 +566,13 @@ Every route needs the access token, and a `POST` the `Origin` header, as everywh
 | `instructions` | The bot's standing instructions, up to 12 KB, with whatever the client's own agents are told. An agent the workspace starts gets them with its first task. |
 | `projects` | Project ids, as in `POST /api/agents`. |
 | The four switches | See [The switches](#the-rules-the-workspace-enforces). Each defaults to `true`. |
+| `base_revision`, `base` | Optional. The bot's `revision` when the client last read it, and the values the fields it sends had then. See below. |
 
 - A field that is left out keeps its value; for a new bot it gets its default.
 - With `"replace": true` every registered bot that is not in the list is removed. Without it, the list only adds and changes.
 - The whole request is saved or nothing is: one bot that cannot be saved answers 422 and names it.
 - Send it when the client connects and whenever a bot is added, renamed, removed or changed. Sending the same again changes nothing.
+- **Changes made on the server stick.** Each bot has a `revision`, one more on every change to its settings, whoever made it (a client, the command line, a bot). A client that sends `base_revision` older than the bot's is refused for a field it sends that was also changed on the server since: compared with `base` when it gives that field's old value, otherwise any difference from the server's value counts. Other fields are saved. Such a bot is listed in `"conflicts": [{"id": …, "conflict": true, "bot": <the bot as the server has it>}]` beside the directory while the other bots are saved; `POST /api/bots/{id}` answers it with 409. A client that never read a bot sends `"base_revision": 0`: a bot the server has keeps whatever differs, and a bot removed on the server stays removed (listed with `"removed": true`). Without `base_revision` a request is saved as before. The Mac app sends only the fields the person changed, and takes in what changed on the server.
 
 `POST /api/bots/{id}` takes the same fields without `id` and changes one bot; it answers `{"bot": …}`. `POST /api/bots/{id}/remove` removes one: its exchanges end as with a stop, its planned check-ins are cancelled and its open promises dropped. Its history stays readable.
 
@@ -585,8 +585,9 @@ Every route needs the access token, and a `POST` the `Origin` header, as everywh
       "id": "a79b16c2-…", "name": "Jarvis", "agent_name": "jarvis-a79b16", "main": true,
       "template": "swarmhub-claude", "model": "sonnet", "instructions": "…", "projects": [1, 2],
       "may_message": true, "takes_messages": true, "takes_initiative": true, "notifications": true,
-      "read_through": 812, "created_ms": 1794830400000, "updated_ms": 1794830400000,
-      "unread": 2, "checkins": 1, "promises": 0, "open_exchanges": 1
+      "read_through": 812, "created_ms": 1794830400000, "updated_ms": 1794830400000, "revision": 7,
+      "unread": 2, "checkins": 1, "promises": 0, "open_exchanges": 1,
+      "last": { "kind": "reply", "state": "received", "text": "Done: 20 GB free.", "at_ms": 1794830460000 }
     }
   ],
   "main": "a79b16c2-…",
@@ -595,7 +596,22 @@ Every route needs the access token, and a `POST` the `Origin` header, as everywh
 }
 ```
 
-`unread` counts the bot's history lines with `unread` set and an id above `read_through`. `checkins` counts planned check-ins, `promises` open promises, `open_exchanges` asks and hand-offs that have not ended. `command` is how an agent's shell runs the commands on this server.
+`unread` counts the bot's history lines with `unread` set and an id above `read_through`. `revision` grows with every change to the bot's settings; `GET /api/bots/history` carries every bot's in `bot_revisions` (`{"<id>": 7}`), so a client reads the directory again only when one grew. `checkins` counts planned check-ins, `promises` open promises, `open_exchanges` asks and hand-offs that have not ended. `command` is how an agent's shell runs the commands on this server. `last` is the newest line of the bot's conversation, for a list: a `task` or `reply` of its agent (a first task without the standing instructions before the person's words, and a task without the workspace's `[SwarmHub notes` before or after them; a task that is only notes keeps just that lead) or the newest `notice` of its history (with an empty `state`), whichever is later, cut to 600 characters after the notes are off; `null` when there is none. An older workspace leaves it out.
+
+#### The app's layout
+
+`GET /api/app/layout` answers `{"revision": 3, "layout": {…}}`, or `{"revision": 0, "layout": null}` while nothing is stored. The Mac app keeps its sidebar arrangement here so SwarmHub for iPhone can show the same list; the phone only reads it.
+
+```json
+{
+  "pinned": ["a79b16c2-…"],
+  "sections": [{ "id": "6C1F…", "name": "Infra", "collapsed": false, "bots": ["801d2dcf-…"] }],
+  "unsectioned_collapsed": false,
+  "bots": { "801d2dcf-…": { "avatar_name": "faceSky", "avatar_mark": { "shape": "blob", "colour": "green" }, "colour": null } }
+}
+```
+
+Bot ids are the registered ids. At most 9 pins; a section name is 1 to 48 characters. Fields the workspace does not know are kept as they came. `PUT /api/app/layout` with `{"base_revision": 3, "layout": {…}}` keeps the layout when `base_revision` is the stored revision and answers `{"revision": 4, "layout": {…}}`. Based on any other revision it is refused with 409 and the current copy, `{"kind": "revision_conflict", "revision": 4, "layout": {…}}`: the client takes it, applies its own change again and retries. A body over 64 KiB is refused with 413, a malformed layout with 422. A workspace without the route answers 404; a client then keeps its layout to itself.
 
 #### A bot's history
 

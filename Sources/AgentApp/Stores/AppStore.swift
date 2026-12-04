@@ -84,6 +84,8 @@ import UserNotifications
     @Published var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]; @Published var openHerdrHelper: HerdrHelperSelection?
     @Published var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] = [:]
     @Published var helperRosters: [String: HerdrHelperRoster] = [:]
+    var helperRosterObserved: [String: ContinuousClock.Instant] = [:]
+    var legacyHelperParentServers: Set<HerdrServer> = []
     @Published var helperGroupNames: [HerdrHelperParent: String] = [:]
     var archivedHelperRevisions: [HerdrHelperParent: Int64] = [:]
     var helperListingFailures: [HerdrHelperParent: Int] = [:]
@@ -91,14 +93,21 @@ import UserNotifications
     var teamPolling: Task<Void, Never>?
     var teamRegistrations: [String: Task<Bool, Error>] = [:]
     var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]
+    /// Servers whose sidebar layout is being read or written now (`AppStore+SidebarLayoutSync.swift`).
+    var sidebarLayoutSyncing: Set<String> = []
+    /// Servers without `/api/app/layout`, and when to look again.
+    var sidebarLayoutUnsupported: [String: Date] = [:]
+    /// Each server's bot revisions as its history feed last listed them (`TeamSync`).
+    var teamFeedRevisions: [String: [String: Int64]] = [:]
+    /// Servers without bot revisions: the app sends them every bot whole, as before.
+    var teamLegacyServers: Set<String> = []
+    /// What a bot's settings say about its sync with the server: an edit the person made while the server changed the
+    /// same setting was kept (`TeamSync.keptNotice`), until the server takes it; or the bot was removed on the server.
+    @Published var teamSyncNotices: [UUID: (text: String, at: Date)] = [:]
     @Published var sleepChanges: Set<UUID> = []
     @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]
     @Published var teamErrors: [String: String] = [:]
-    @Published var herdrCodejobReads: [String: HerdrCodejobRead] = [:] { didSet { noteEndedCodejobs() } }
-    /// When this app first saw each sb-codejob job ended. The server sends no end time (it reports an ended job for
-    /// 15 minutes), so the sidebar's auto-hide counts from here.
-    var codejobsSeenEnded: [HerdrCodejobRow.ID: Date] = [:]
     /// Each server's AI usage-limit readings, from its workspace feed.
     @Published var herdrAIQuotas: [String: [AIQuota.Row]] = [:]
     /// Each Herdr bot's newest mission, as its workspace last reported it (`AppStore+Missions.swift`).
@@ -124,6 +133,12 @@ import UserNotifications
     /// panel and the chat header show it by name.
     var herdrReadingUpdated: [UUID: ContinuousClock.Instant] = [:]
     @Published var herdrAgentReadings: [UUID: HerdrAgentReading] = [:]
+    /// Each Herdr bot's quota fallback while it lasts, and whether the bot uses one at all, as its server's bot
+    /// directory last said (`AppStore+HerdrQuotaFallback.swift`). A server without the fallback fills neither.
+    @Published var herdrQuotaFallbacks: [UUID: HerdrQuotaFallback] = [:]
+    @Published var herdrFallbackFlags: [UUID: Bool] = [:]
+    /// The program name of each template, by server, for a fallback that names a template without a model.
+    var herdrTemplateLabels: [String: [String: String]] = [:]
     /// Whether each Herdr bot's agent is running, and ready for a message or still starting (`AppStore+HerdrWarm.swift`):
     /// the chat header says it. `herdrWarming`: the starts ahead of time that are on their way, by bot; a message to
     /// such a bot waits for its start. `herdrNoWarmStarts`: the servers and agent programs that refused such a start.
@@ -295,7 +310,7 @@ import UserNotifications
             }
         }
         // A fresh install starts empty; the setup window or "Look around with sample agents" fills it.
-        if !demoMode, !readOnly, persistenceEnabled { migrateSampleBots(); restoreLedger() }
+        if !demoMode, !readOnly, persistenceEnabled { migrateSampleBots(); migrateRetiredGeminiTemplates(); restoreLedger() }
         selectVisibleChat()
         launchWorkEnabled = !demoMode && autoStart
         if connectivity != nil { listenForConnectivity() }

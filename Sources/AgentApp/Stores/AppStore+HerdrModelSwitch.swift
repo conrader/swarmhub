@@ -73,6 +73,15 @@ extension AppStore {
         }
     }
 
+    /// The model-change detector: the bot's running agent is ended and a new one started on the bot's choice (its chat
+    /// carried over) when a switch is pending or the agent runs another template. Never for an agent that a quota
+    /// fallback started (`AppStore+HerdrQuotaFallback.swift`).
+    nonisolated static func herdrReplacesAgent(onFallback: Bool, autoPending: Bool, staleAuto: Bool, target: String,
+                                               running: String?, modelPending: Bool) -> Bool {
+        guard !onFallback else { return false }
+        return autoPending || staleAuto || (target != running && (running != nil || modelPending))
+    }
+
     /// Called inside the direct turn, after an outstanding warm start and before either history or user input.
     /// Reconcile the live session as well as newly changed choices: older app versions only saved the preference.
     func prepareDirectModel(bot: Bot, server: HerdrServer, template: String?, model: String, in current: HerdrClient.Workspace,
@@ -105,9 +114,15 @@ extension AppStore {
                     return [grokHandoffSource(for: bot), herdrCarrySource(for: bot)].compactMap { $0 }
                 }
                 guard let target = HerdrAgentReading.template(own: template, shared: nil, in: current.templates.filter { $0.error == nil }).template else {
-                    throw HerdrClient.Failure.noTemplate
+                    throw HerdrRetiredProgram.missing(template, else: HerdrClient.Failure.noTemplate)
                 }
-                var replace = autoPending || staleAuto || (target.name != agent.template && (agent.template != nil || modelPending))
+                // An agent the server started for a quota fallback runs on the fallback's program and model on
+                // purpose: it is neither replaced nor carried over from, and the server takes the bot back itself. A
+                // switch the person made meanwhile stays pending and applies once the bot is back.
+                let onFallback = herdrQuotaFallback(for: bot) != nil
+                var replace = Self.herdrReplacesAgent(onFallback: onFallback, autoPending: autoPending, staleAuto: staleAuto,
+                                                      target: target.name, running: agent.template, modelPending: modelPending)
+                if onFallback { return [grokHandoffSource(for: bot), herdrCarrySource(for: bot)].compactMap { $0 } }
                 var liveModel: HerdrClient.Template.Model?
                 // The reading kept for this very session already shows it on the chosen model and nothing is pending:
                 // no fresh read (workspace, profiles and the server's model list, which runs `codex-models` for Codex).
@@ -127,6 +142,11 @@ extension AppStore {
                         try checkChoice()
                         replace = modelPending
                     }
+                }
+                // The poll may not have seen a fallback that began since: settle it before ending anything.
+                if replace, await herdrQuotaFallbackBegan(bot, client: client) {
+                    try checkChoice()
+                    return [grokHandoffSource(for: bot), herdrCarrySource(for: bot)].compactMap { $0 }
                 }
                 if replace {
                     // Use the exact launch, never an agent found again by name after an asynchronous read.

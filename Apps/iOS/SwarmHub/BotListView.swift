@@ -1,25 +1,51 @@
 import SwiftUI
+@preconcurrency import BotAvatarsKit
 
+/// Where a row leads: a bot's chat, or a helper's conversation.
+enum BotRoute: Hashable {
+    case bot(String)
+    case helper(SessionRef, title: String)
+}
+
+/// The bots as the Mac's sidebar shows them: Pinned, the Mac's sections in its order (folded ones folded), then
+/// the rest, each bot with its running and recently finished helpers under it.
 struct BotListView: View {
     @EnvironmentObject private var store: MobileStore
     @State private var search = ""
-    @State private var path: [String] = []
+    @State private var path: [BotRoute] = []
 
-    private var shown: [Bot] {
+    private var sections: [BotListSection] {
         let query = search.trimmingCharacters(in: .whitespaces)
-        return query.isEmpty ? store.bots : store.bots.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        guard query.isEmpty else {
+            let found = store.bots.filter { $0.name.localizedCaseInsensitiveContains(query) }
+            return [BotListSection(id: "search", title: nil, kind: .rest, collapsed: false, bots: BotListModel.newestFirst(found))]
+        }
+        return BotListModel.sections(store.bots, layout: store.layout, folds: store.folds)
     }
 
     var body: some View {
         NavigationStack(path: $path) {
             List {
+                ConnectionBanner()
                 if let problem = store.problem {
-                    Label(problem, systemImage: "wifi.exclamationmark").font(.footnote).foregroundStyle(.orange)
+                    Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                 }
-                ForEach(shown) { bot in
-                    NavigationLink(value: bot.id) { BotRow(bot: bot, main: bot.id == store.mainBot, mission: store.missions[bot.id]) }
+                ForEach(sections) { section in
+                    if let title = section.title {
+                        Section {
+                            if !section.collapsed { rows(section.bots) }
+                        } header: {
+                            SectionHeader(title: title, count: section.bots.count, collapsed: section.collapsed,
+                                          unread: section.bots.contains { $0.unread > 0 }) {
+                                withAnimation(.snappy) { store.folds[section.id] = !section.collapsed }
+                            }
+                        }
+                    } else {
+                        Section { rows(section.bots) }
+                    }
                 }
             }
+            .listStyle(.plain)
             .overlay {
                 if store.bots.isEmpty && !store.refreshing && store.problem == nil {
                     EmptyDestination(title: "No bots yet", symbol: "person.2", description: "Bots you create in SwarmHub for Mac appear here.")
@@ -31,11 +57,81 @@ struct BotListView: View {
             .onChange(of: store.bots) { _, bots in
                 if let name = store.openAtLaunch, let bot = bots.first(where: { $0.name == name }) {
                     store.openAtLaunch = nil
-                    path = [bot.id]
+                    path = [.bot(bot.id)]
                 }
             }
-            .navigationDestination(for: String.self) { id in
-                if let bot = store.bots.first(where: { $0.id == id }) { ChatView(bot: bot) }
+            .navigationDestination(for: BotRoute.self) { route in
+                switch route {
+                case .bot(let id):
+                    if let bot = store.bots.first(where: { $0.id == id }) { ChatView(bot: bot) }
+                case .helper(let session, let title):
+                    HelperTranscriptView(session: session, title: title)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func rows(_ bots: [Bot]) -> some View {
+        ForEach(bots) { bot in
+            NavigationLink(value: BotRoute.bot(bot.id)) {
+                BotRow(bot: bot, main: bot.main || bot.id == store.mainBot, mission: store.missions[bot.id],
+                       avatar: store.avatar(of: bot), activity: store.activity(of: bot))
+            }
+            ForEach(store.helperRows(of: bot)) { helper in
+                if let session = helper.transcript {
+                    NavigationLink(value: BotRoute.helper(session, title: helper.name)) { HelperRowView(helper: helper) }
+                } else {
+                    HelperRowView(helper: helper)
+                }
+            }
+        }
+    }
+}
+
+/// A section's name, the way the Mac's sidebar shows it, and a tap to fold or open it on this phone.
+struct SectionHeader: View {
+    let title: String
+    let count: Int
+    let collapsed: Bool
+    let unread: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                Text(title).font(.footnote.weight(.semibold))
+                if collapsed {
+                    Text("\(count)").font(.caption2).foregroundStyle(.secondary)
+                    if unread { Circle().fill(.tint).frame(width: 6, height: 6).accessibilityLabel("Unread") }
+                }
+                Spacer()
+            }
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title), \(collapsed ? "folded" : "open")")
+        .accessibilityHint(collapsed ? "Shows its bots" : "Hides its bots")
+    }
+}
+
+/// "Can't reach …" once a refresh has failed twice or the server has not answered for ten seconds, with when the
+/// list was last updated; the Tailscale hint stays.
+struct ConnectionBanner: View {
+    @EnvironmentObject private var store: MobileStore
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            if case .unreachable(let updated) = store.health.banner(at: context.date) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("Can't reach \(store.serverName)", systemImage: "wifi.exclamationmark").font(.footnote.weight(.semibold))
+                    Text([updated.map { ConnectionHealth.updatedText($0) }, "Check that Tailscale is on."].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.orange)
+                .accessibilityElement(children: .combine)
             }
         }
     }
@@ -45,26 +141,41 @@ struct BotRow: View {
     let bot: Bot
     let main: Bool
     let mission: Mission?
+    let avatar: BotListModel.Avatar
+    let activity: BotActivity
 
     var body: some View {
         HStack(spacing: 12) {
-            AgentMark(color: Self.colour(for: bot.id), size: 40)
+            BotMark(botID: bot.id, avatar: avatar, size: 40, working: activity != .idle)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
-                    Text(bot.name).font(.headline)
+                    Text(bot.name).font(.headline).lineLimit(1)
                     if main { Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow).accessibilityLabel("Main bot") }
+                    if let mission, mission.state != "stopped" {
+                        Image(systemName: "flag.fill").font(.caption2).foregroundStyle(.secondary).accessibilityLabel("Mission: \(mission.objective)")
+                    }
+                    Spacer(minLength: 4)
+                    if let at = bot.last?.atMs {
+                        Text(BotListModel.listTime(at)).font(.caption)
+                            .foregroundStyle(bot.unread > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    }
                 }
-                if let mission, mission.state != "stopped" {
-                    Label(mission.objective, systemImage: "flag").font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                } else if !bot.model.isEmpty, bot.model != "@provider-default" {
-                    Text(bot.model).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 6) {
+                    if let label = activity.label {
+                        ActivityLabel(activity: activity, label: label)
+                    }
+                    if let preview = BotListModel.preview(bot.last) {
+                        Text(preview).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    } else if activity == .idle, !bot.model.isEmpty, bot.model != "@provider-default" {
+                        Text(bot.model).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if bot.unread > 0 {
+                        Text("\(bot.unread)").font(.caption.bold()).foregroundStyle(.white)
+                            .padding(.horizontal, 7).padding(.vertical, 2).background(.tint, in: Capsule())
+                            .accessibilityLabel("\(bot.unread) unread")
+                    }
                 }
-            }
-            Spacer()
-            if bot.unread > 0 {
-                Text("\(bot.unread)").font(.caption.bold()).foregroundStyle(.white)
-                    .padding(.horizontal, 7).padding(.vertical, 2).background(.tint, in: Capsule())
-                    .accessibilityLabel("\(bot.unread) unread")
             }
         }
         .padding(.vertical, 2)
@@ -72,5 +183,177 @@ struct BotRow: View {
 
     static func colour(for id: String) -> String {
         ["blue", "orange", "green", "purple"][id.unicodeScalars.reduce(0) { $0 + Int($1.value) } % 4]
+    }
+}
+
+/// Working (green) or waiting for you (orange), always with its word.
+struct ActivityLabel: View {
+    let activity: BotActivity
+    let label: String
+
+    var body: some View {
+        let tint = activity == .working ? Color.green : Color.orange
+        HStack(spacing: 4) {
+            Circle().fill(tint).frame(width: 7, height: 7)
+            Text(label).font(.caption.weight(.medium)).foregroundStyle(tint)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A helper under its bot: indented, with its state and model.
+struct HelperRowView: View {
+    let helper: HelperRow
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "terminal").font(.caption).foregroundStyle(.secondary).frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(helper.name).font(.subheadline).lineLimit(1)
+                HStack(spacing: 4) {
+                    if helper.working { Circle().fill(.green).frame(width: 6, height: 6) }
+                    Text([helper.state, helper.model].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption).foregroundStyle(helper.working ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary)).lineLimit(1)
+                }
+            }
+        }
+        .padding(.leading, 52 + CGFloat(helper.depth) * 14)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Helper \(helper.name), \(helper.state)\(helper.model.isEmpty ? "" : ", \(helper.model)")")
+    }
+}
+
+/// The bot's avatar exactly as the Mac sidebar draws it (`BotAvatar` there): its mark through the shared
+/// `AvatarMarkView`, looking towards the row, breathing and blinking while the list is on screen, working while the bot
+/// works and celebrating briefly when it finishes; a classic avatar as the Mac's picture or face, never moving.
+/// The motion rules are the Mac's (`AvatarMotion.mode`): Reduce Motion, Low Power Mode and a backgrounded app draw the
+/// still pose, which needs no clock. Live marks share the kit's one display link, which runs only while a live mark
+/// is on screen; a row that scrolls away leaves it.
+struct BotMark: View {
+    let botID: String
+    let avatar: BotListModel.Avatar
+    var size: CGFloat = 40
+    /// Answering, waiting at a question or approval, or running code: what the Mac counts as working in its sidebar.
+    var working = false
+    @ObservedObject private var activity = PhoneAvatarActivity.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var celebrating = false
+
+    private var still: Bool { reduceMotion || activity.lowPower }
+
+    var body: some View {
+        let mode = AvatarMotion.mode(look: avatar.look, context: .list, isWorking: working, isHovered: false, reduceMotion: still,
+                                     preference: .byContext, isCelebrating: celebrating, canIdle: activity.active)
+        Group {
+            switch avatar.look {
+            case .mark(let shape, let colour):
+                AvatarMarkView(shape: shape, colour: colour, size: size, mode: mode, seed: avatar.seed, facing: .sidebar, context: .list)
+            case .classic(let name):
+                PhoneClassicAvatar(name: name)
+                    .modifier(ClassicAvatarFrame(size: size, accent: AvatarLook.accent(avatar.accent),
+                                                 raised: Color(.secondarySystemBackground), separator: Color(.separator)))
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay(alignment: .bottomTrailing) {
+            if still && working { Circle().fill(.green).frame(width: 7, height: 7).offset(x: 1, y: 1) }
+        }
+        .accessibilityHidden(true)
+        .onChange(of: working) { was, now in
+            // A finished turn, as the Mac reacts to a reply: once per cooldown, for the Mac's duration.
+            if was && !now && activity.completed(botID) { celebrating = true }
+        }
+        .task(id: celebrating) {
+            guard celebrating else { return }
+            try? await Task.sleep(for: .seconds(AvatarCompletions.duration))
+            celebrating = false
+        }
+    }
+}
+
+/// A classic avatar's picture: a flat face drawn in code, or one of the Mac's bundled pictures (`Resources/Avatars`).
+struct PhoneClassicAvatar: View {
+    let name: BotAvatarName
+
+    var body: some View {
+        if name.isFlatFace {
+            FlatBotFace(name: name)
+        } else if let image = Self.image(name.rawValue) {
+            Image(uiImage: image).resizable()
+        } else {
+            FlatBotFace(name: .faceCoral)
+        }
+    }
+
+    @MainActor private static var cache: [String: UIImage] = [:]
+    @MainActor static func image(_ name: String) -> UIImage? {
+        if let cached = cache[name] { return cached }
+        let url = Bundle.main.url(forResource: name, withExtension: "png")
+            ?? Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Avatars")
+        guard let url, let image = UIImage(contentsOfFile: url.path) else { return nil }
+        cache[name] = image
+        return image
+    }
+}
+
+/// Whether the phone's marks may move: the app is in front (`RootView` sets it from the scene phase), and Low Power
+/// Mode, which stills them as Reduce Motion does. Also the completion cooldown, shared by every row.
+@MainActor final class PhoneAvatarActivity: ObservableObject {
+    static let shared = PhoneAvatarActivity()
+    @Published var active = true
+    @Published private(set) var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var completions = AvatarCompletions()
+    private var observer: NSObjectProtocol?
+
+    private init() {
+        observer = NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                let next = ProcessInfo.processInfo.isLowPowerModeEnabled
+                if PhoneAvatarActivity.shared.lowPower != next { PhoneAvatarActivity.shared.lowPower = next }
+            }
+        }
+    }
+
+    func completed(_ botID: String, now: Date = .now) -> Bool { completions.completed(botID.lowercased(), now: now) }
+}
+
+/// What a helper was asked and answered, read-only.
+struct HelperTranscriptView: View {
+    @EnvironmentObject private var store: MobileStore
+    let session: SessionRef
+    let title: String
+    @State private var lines: [ChatLine] = []
+    @State private var problem: String?
+    @State private var loaded = false
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if let problem {
+                    Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
+                }
+                if loaded && lines.isEmpty && problem == nil {
+                    EmptyDestination(title: "Nothing saved yet", symbol: "terminal", description: "The helper's task and answer appear here once the workspace has them.")
+                }
+                ForEach(ChatTimeline.entries(lines)) { entry in
+                    if let day = entry.dayTitle {
+                        DayLine(title: day)
+                    } else if let line = entry.line {
+                        LineView(line: line, time: entry.time) { _, _ in }
+                    }
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: session) {
+            while !Task.isCancelled {
+                do { lines = try await store.helperTranscript(session); problem = nil } catch { problem = error.localizedDescription }
+                loaded = true
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
     }
 }

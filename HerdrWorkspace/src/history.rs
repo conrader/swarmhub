@@ -883,6 +883,13 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-handoff-turn-receipts.sql"),
         include_str!("migrate-fleet-stalls.sql"),
         include_str!("migrate-browser-box-cleanup.sql"),
+        include_str!("migrate-fleet-notes.sql"),
+        include_str!("migrate-outbox-deferred.sql"),
+        include_str!("migrate-tell-groups.sql"),
+        include_str!("migrate-quota-fallback.sql"),
+        include_str!("migrate-bot-revision.sql"),
+        include_str!("migrate-app-layout.sql"),
+        include_str!("migrate-retire-gemini.sql"),
     ]
 }
 

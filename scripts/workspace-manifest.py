@@ -25,6 +25,8 @@ import sys
 
 PRODUCT = "swarmhub-herdr"
 RELEASES = "https://github.com/conrader/swarmhub/releases/download/"
+# The fixed release the programs are uploaded to, beside the manifest (docs/updates.md).
+UPDATES = RELEASES + "updates/"
 VERSION = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
 NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
 
@@ -91,8 +93,8 @@ def join(fragments, tag, notes, released, base=None):
     if len(set(targets)) != len(targets):
         raise ValueError("two programs are for the same kind of machine")
     if not re.fullmatch(r"v" + VERSION.pattern, tag):
-        raise ValueError("the tag is v<version> of the release the programs are uploaded to")
-    base = base or f"{RELEASES}{tag}/"
+        raise ValueError("the tag is v<version> of the release the manifest comes with")
+    base = base or UPDATES
     if not base.endswith("/"):
         raise ValueError("the base address ends with /")
     return {"product": PRODUCT, "version": first["version"], "api": first["api"], "api_min": first["api_min"],
@@ -111,7 +113,7 @@ def main(arguments):
     manifest.add_argument("--tag", required=True)
     manifest.add_argument("--notes", required=True, help="One or two plain sentences on what changed for the person")
     manifest.add_argument("--released", required=True, help="The date, YYYY-MM-DD")
-    manifest.add_argument("--base", help="Where the programs are served from (default: the tag's release)")
+    manifest.add_argument("--base", help="Where the programs are served from (default: the fixed updates release)")
     manifest.add_argument("--out", type=Path, required=True)
     manifest.add_argument("fragments", type=Path, nargs="+")
     args = parser.parse_args(arguments)

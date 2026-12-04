@@ -6,6 +6,7 @@ mod ai_quota;
 mod ai_sign_in;
 mod agent;
 mod alerts;
+mod app_layout;
 mod appearance;
 mod approval_rules;
 mod command_reviewer;
@@ -15,8 +16,6 @@ mod attention;
 mod bot_agent_settings;
 mod bots;
 mod browser_box;
-mod codejob_activity;
-mod codejob_wake;
 mod codex_agent;
 mod core;
 mod desktop;
@@ -25,6 +24,7 @@ mod drive_files;
 mod drive_oauth;
 mod email_drafts;
 mod events;
+mod fleet_notes;
 mod fleet_policy;
 #[cfg(test)]
 mod fleet_tests;
@@ -175,9 +175,10 @@ impl Workspace {
                 "This agent needs attention before it can receive another task.".into(),
             ));
         }
-        let prompt = person_profile::prompt(&self.history, current.display_name(), prompt)?;
+        let person_profile::Prompt { text: prompt, shown } =
+            person_profile::prompt(&self.history, current.display_name(), prompt)?;
         wait.check_delivery(&self.history, &current)?;
-        match group {
+        let sent = match group {
             Some(binding) => {
                 opencode_agent::follow_up::send_group(
                     self.history.file(),
@@ -188,7 +189,11 @@ impl Workspace {
                 .await
             }
             None => opencode_agent::follow_up::send(self.history.file(), &current, &prompt).await,
+        };
+        if sent.is_ok() {
+            shown.delivered(&self.history);
         }
+        sent
     }
 }
 
@@ -300,8 +305,6 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     }
     helpers::start_serving(workspace.clone());
     browser_box::start_serving(workspace.clone());
-    codejob_wake::start(workspace.history.clone());
-    codejob_activity::start_wakes(workspace.core.clone(), workspace.history.clone());
     tokio::spawn(ci_push::deliver(workspace.history.clone()));
     tokio::spawn(alerts::deliver(workspace.history.clone()));
     bots::start_serving(workspace.clone());
@@ -415,6 +418,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(profiles::routes())
         .merge(pwa::routes())
         .merge(appearance::routes())
+        .merge(app_layout::routes())
         .merge(portable_profiles::routes())
         .merge(drive_access::routes())
         .merge(roster_sections::routes())
@@ -432,7 +436,6 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(github_project::routes())
         .merge(vault::routes())
         .route("/api/workspace", get(workspace_state))
-        .route("/api/codejobs/{host}/{owner}/{job}/output", get(codejob_activity::log_tail))
         .route("/api/agents/{id}/{created}/geometry", get(terminal_geometry))
         .route("/api/agents", post(launch))
         .route(
@@ -513,7 +516,7 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
             && terminal::forwarded_resource(request.uri().path(), request.headers()));
     if !forwarded
         && (!local_host(request.headers(), state.port)
-            || (request.method() == axum::http::Method::POST
+            || (matches!(*request.method(), axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::DELETE | axum::http::Method::PATCH)
                 && !local_hook
                 && !same_origin(request.headers(), state.port)))
     {
@@ -827,11 +830,9 @@ impl<'a> AgentView<'a> {
 
 #[derive(Default, Deserialize)]
 struct WorkspaceQuery {
-    #[serde(default)]
-    codejobs: bool,
-    /// The app reads codejobs that ended in the last 15 minutes (older apps cannot decode them).
-    #[serde(default)]
-    codejob_ended: bool,
+    /// Include saved helper parents for the session sidebar. Older clients use the deprecated alias.
+    #[serde(default, alias = "codejobs")]
+    helper_parents: bool,
 }
 
 async fn workspace_state(State(w): State<Workspace>, Query(query): Query<WorkspaceQuery>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -845,18 +846,14 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         }
     }
     let catalog = runtimes::Catalog::load(w.history.file());
-    let templates = runtimes::beta_last(
-        templates
-            .into_iter()
-            .map(|template| catalog.choice(template))
-            .collect(),
-    );
+    // Gemini CLI is retired: no picker lists it (`runtimes::GEMINI`).
+    let templates = catalog.offered(templates);
     for agent in &agents {
         w.history.recover_launch(&hello.core.id, agent)?;
         w.history.link_profile(&hello.core.id, agent)?;
     }
     let parents = helpers::parents(&w.history, &hello.core.id, &agents)?;
-    let session_parents = if query.codejobs {
+    let session_parents = if query.helper_parents {
         Some((helpers::session_parents(&w.history, &hello.core.id, &agents)?,
               helpers::archived_parents(&w.history, &hello.core.id, &agents)?))
     } else { None };
@@ -879,15 +876,15 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"job_log":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
     roster["ai_quota"] = json!(ai_quota::readings(&*w.history.db()?, &hello.core.id).map_err(StoreError::from)?);
+    roster["helper_parents_query"] = json!(true);
     if let Some((session_parents, archived_helper_parents)) = session_parents {
         roster["helper_session_parents"] = json!(session_parents);
         roster["archived_helper_parents"] = json!(archived_helper_parents);
-        roster["codejob_activity"] = json!(codejob_activity::snapshot(&w.core, &w.history, hello.supports("machine.exec"), query.codejob_ended).await);
     }
     Ok(Json(roster))
 }
@@ -1027,6 +1024,9 @@ async fn launch_agent(
                 && core::valid_name(&template.name)
         })
         .ok_or(Failure::Input("Choose an available Herdr template."))?;
+    if catalog.retired(&template) {
+        return Err(Failure::Input(runtimes::GEMINI_RETIRED).into());
+    }
     let api_first_task = opencode_agent::first_task::OptIn::new(&template).is_some();
     if !api_first_task && opencode_agent::first_task::OptIn::requested(&template) {
         return Err(Failure::Input(runtimes::INVALID_API_TEMPLATE).into());
@@ -1129,10 +1129,11 @@ async fn launch_agent(
         &instructions,
         &hints,
     )?;
-    let message = if body.warm {
-        message
+    let (message, shown) = if body.warm {
+        (message, person_profile::Shown::default())
     } else {
-        person_profile::prompt(&w.history, &body.name, message)?
+        let prompt = person_profile::prompt(&w.history, &body.name, message)?;
+        (prompt.text, prompt.shown)
     };
     if let Some(fixture) = &fixture {
         let db = w.history.db()?;
@@ -1333,6 +1334,9 @@ async fn launch_agent(
                     (None, None) if body.warm => (DeliveryState::Sent, None),
                     (None, None) => (DeliveryState::Unconfirmed, None),
                 };
+                if matches!(state, DeliveryState::Sent) {
+                    shown.delivered(&w.history);
+                }
                 w.history
                     .finish(record, state, detail, Some(&terminal))
                     .map_err(|_| Failure::Uncertain)?;
@@ -1675,6 +1679,8 @@ async fn send_message(
     if let (Some(instruction), Some(token)) = (instruction, token) {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
+    // The journal keeps the person's own words; a bot's agent is typed its waiting quiet tells in front of them.
+    let (prompt, riding) = bots::desk::with_person_riders(&w.history, &agent, prompt);
     let queued = warm::starting(&w.history, &agent);
     let action = tokio::spawn(async move {
         let _turn = task_turn(&w, &agent.address, agent.created_ms).await;
@@ -1683,7 +1689,11 @@ async fn send_message(
         } else {
             warm::Wait::Held
         };
-        type_recorded_task(&w, &agent, record, prompt, wait).await
+        let sent = type_recorded_task(&w, &agent, record, prompt, wait).await;
+        if sent.is_ok() {
+            bots::desk::person_rode(&w.history, &riding, record);
+        }
+        sent
     });
     if queued {
         return Ok((

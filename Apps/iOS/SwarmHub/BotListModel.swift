@@ -1,0 +1,438 @@
+import Foundation
+
+/// The Mac's sidebar arrangement as the workspace keeps it (`GET /api/app/layout`): pins, sections, folds and each
+/// bot's look, keyed by the server's bot ids. The phone reads it and never writes it.
+struct PhoneLayout: Decodable, Sendable, Equatable {
+    struct Section: Decodable, Sendable, Equatable {
+        let id: String
+        let name: String
+        var collapsed = false
+        var bots: [String] = []
+        enum CodingKeys: String, CodingKey { case id, name, collapsed, bots }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+            collapsed = try c.decodeIfPresent(Bool.self, forKey: .collapsed) ?? false
+            bots = try c.decodeIfPresent([String].self, forKey: .bots) ?? []
+        }
+    }
+    typealias Mark = AvatarMark
+    /// A bot's look as the Mac stores it (`ServerSidebarLayout.Look`): classic avatar, mark words, accent colour, and
+    /// for a Grok import the id its look derives from.
+    struct Look: Decodable, Sendable, Equatable {
+        var avatarName: String?
+        var avatarMark: Mark?
+        var colour: String?
+        var avatarSeed: String?
+        enum CodingKeys: String, CodingKey { case avatarName = "avatar_name", avatarMark = "avatar_mark", colour, avatarSeed = "avatar_seed" }
+        init(avatarName: String?, avatarMark: Mark?, colour: String?, avatarSeed: String? = nil) {
+            self.avatarName = avatarName; self.avatarMark = avatarMark; self.colour = colour; self.avatarSeed = avatarSeed
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            avatarName = try? c.decodeIfPresent(String.self, forKey: .avatarName)
+            avatarMark = try? c.decodeIfPresent(Mark.self, forKey: .avatarMark)
+            colour = try? c.decodeIfPresent(String.self, forKey: .colour)
+            avatarSeed = try? c.decodeIfPresent(String.self, forKey: .avatarSeed)
+        }
+    }
+
+    var pinned: [String] = []
+    var sections: [Section] = []
+    var unsectionedCollapsed = false
+    var bots: [String: Look] = [:]
+
+    enum CodingKeys: String, CodingKey { case pinned, sections, unsectionedCollapsed = "unsectioned_collapsed", bots }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pinned = (try? c.decodeIfPresent([String].self, forKey: .pinned)) ?? []
+        sections = (try? c.decodeIfPresent([Section].self, forKey: .sections)) ?? []
+        unsectionedCollapsed = (try? c.decodeIfPresent(Bool.self, forKey: .unsectionedCollapsed)) ?? false
+        bots = (try? c.decodeIfPresent([String: Look].self, forKey: .bots)) ?? [:]
+    }
+
+    /// A plain decoder: bot ids are dictionary keys and must not go through a key strategy.
+    static func decode(_ data: Data) throws -> PhoneLayout { try JSONDecoder().decode(PhoneLayout.self, from: data) }
+
+    /// `{"revision": n, "layout": {...} | null}`.
+    static func decodeAnswer(_ data: Data) throws -> PhoneLayout? {
+        struct Answer: Decodable { let layout: PhoneLayout? }
+        do { return try JSONDecoder().decode(Answer.self, from: data).layout } catch { throw WorkspaceAPI.Failure.undecodable }
+    }
+}
+
+/// `GET /api/agents/{address}/{created_ms}/helpers`, as much as the list shows.
+struct HelperList: Decodable, Sendable, Equatable {
+    struct Ref: Decodable, Sendable, Equatable { let address: String; let createdMs: Int64 }
+    struct Helper: Decodable, Sendable, Equatable {
+        struct Status: Decodable, Sendable, Equatable { let state: String }
+        struct Reply: Decodable, Sendable, Equatable { let id: Int; var atMs: Int64? = nil }
+        let address: String
+        let createdMs: Int64
+        let name: String
+        var model: String? = nil
+        var modelLabel: String? = nil
+        let state: String
+        var status: Status? = nil
+        var answered: Bool? = nil
+        var reply: Reply? = nil
+
+        var isLive: Bool { state == "live" }
+        var isWorking: Bool { isLive && status?.state == "working" }
+        var showingAnswer: Bool { answered == true && !(isLive && ["working", "blocked", "error"].contains(status?.state ?? "")) }
+        /// The Mac's `Helper.statusLine`.
+        var statusLine: String {
+            if showingAnswer { return "Answered" }
+            switch state {
+            case "live":
+                switch status?.state {
+                case "working": return "Working"
+                case "blocked": return "Waiting for an answer"
+                case "error": return "Reported an error"
+                case "done": return "Finishing"
+                default: return "Starting"
+                }
+            case "finished": return "Stopped without an answer"
+            case "gone": return "Session ended"
+            default: return "Gone"
+            }
+        }
+    }
+    /// A session a helper started in its own program (Codex, Claude, OpenCode, Gemini).
+    struct Thread: Decodable, Sendable, Equatable {
+        let id: String
+        let parent: String
+        let name: String
+        var model: String? = nil
+        let createdMs: Int64
+        var completedMs: Int64? = nil
+        let state: String
+        var taskName: String? = nil
+    }
+    let core: String
+    let parent: Ref
+    var helpers: [Helper] = []
+    var lastResult: Helper? = nil
+    var recentSessions: [Helper]? = nil
+    var codexThreads: [Thread]? = nil
+    var claudeThreads: [Thread]? = nil
+    var opencodeThreads: [Thread]? = nil
+    var geminiThreads: [Thread]? = nil
+
+    var threads: [Thread] { [codexThreads, claudeThreads, opencodeThreads, geminiThreads].compactMap { $0 }.flatMap { $0 } }
+    /// The Mac's `sidebarSessions`: running helpers, the last answer, recent sessions, each once.
+    var sessions: [Helper] {
+        var seen = Set<String>()
+        return (helpers + [lastResult].compactMap { $0 } + (recentSessions ?? [])).filter { seen.insert("\($0.address)/\($0.createdMs)").inserted }
+    }
+}
+
+/// One row of the list: a bot, or a helper under it.
+struct HelperRow: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let state: String
+    let model: String
+    let working: Bool
+    let depth: Int
+    /// Where its conversation is kept, for the phone's read-only view; nil for a program's own session.
+    let transcript: SessionRef?
+}
+
+enum BotActivity: Equatable, Sendable {
+    case working, waiting, idle
+
+    var label: String? {
+        switch self {
+        case .working: "Working"
+        case .waiting: "Waiting for you"
+        case .idle: nil
+        }
+    }
+}
+
+struct BotListSection: Identifiable, Equatable {
+    enum Kind: Equatable { case pinned, section, rest }
+    let id: String
+    /// nil: one list with no headers, as the Mac shows while nothing is arranged.
+    let title: String?
+    let kind: Kind
+    let collapsed: Bool
+    let bots: [Bot]
+}
+
+/// The rules of the phone's bot list, free of the views so they can be tested.
+enum BotListModel {
+    /// The Mac's `SidebarLayout.make`: Pinned in pin order, then the sections in order, then the rest; inside each,
+    /// newest conversation first. `folds` are the person's own folds on this phone, by section id ("unsectioned").
+    static func sections(_ bots: [Bot], layout: PhoneLayout?, folds: [String: Bool]) -> [BotListSection] {
+        let recent = newestFirst(bots)
+        guard let layout, !(layout.pinned.isEmpty && layout.sections.isEmpty) else {
+            return [BotListSection(id: "all", title: nil, kind: .rest, collapsed: false, bots: recent)]
+        }
+        let byID = Dictionary(bots.map { ($0.id.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+        var pinnedIDs = Set<String>()
+        let pinned = layout.pinned.compactMap { id -> Bot? in
+            guard let bot = byID[id.lowercased()], pinnedIDs.insert(bot.id).inserted else { return nil }
+            return bot
+        }
+        var home: [String: Int] = [:]
+        for (index, section) in layout.sections.enumerated() {
+            for id in section.bots where home[id.lowercased()] == nil { home[id.lowercased()] = index }
+        }
+        var members = Array(repeating: [Bot](), count: layout.sections.count)
+        var loose: [Bot] = []
+        for bot in recent where !pinnedIDs.contains(bot.id) {
+            if let index = home[bot.id.lowercased()] { members[index].append(bot) } else { loose.append(bot) }
+        }
+        var result: [BotListSection] = []
+        if !pinned.isEmpty { result.append(.init(id: "pinned", title: "Pinned", kind: .pinned, collapsed: false, bots: pinned)) }
+        for (index, section) in layout.sections.enumerated() where !members[index].isEmpty {
+            result.append(.init(id: section.id, title: section.name, kind: .section, collapsed: folds[section.id] ?? section.collapsed, bots: members[index]))
+        }
+        if !loose.isEmpty {
+            let headed = !layout.sections.isEmpty
+            result.append(.init(id: "unsectioned", title: headed ? "Unsectioned" : nil, kind: .rest,
+                                collapsed: headed && (folds["unsectioned"] ?? layout.unsectionedCollapsed), bots: loose))
+        }
+        return result
+    }
+
+    /// Newest conversation first; bots with none keep the order they came in (main bot, unread, name).
+    static func newestFirst(_ bots: [Bot]) -> [Bot] {
+        MobileStore.ordered(bots, main: bots.first(where: \.main)?.id).enumerated()
+            .sorted { a, b in
+                let x = a.element.last?.atMs ?? 0, y = b.element.last?.atMs ?? 0
+                return x == y ? a.offset < b.offset : x > y
+            }
+            .map(\.element)
+    }
+
+    // MARK: State
+
+    /// From the same signals the Mac reads (`isWorking`, `hasActiveCodingAgent`): the agent's status on the server
+    /// (working, or starting; blocked is waiting at a question), a tool action waiting for approval, helpers that are
+    /// working or owe an answer, and the bot's code jobs that are working.
+    static func activity(_ bot: Bot, workspace: Workspace?, helpers: HelperList?, approvals: [Approvals.Pending]) -> BotActivity {
+        let agent = workspace.flatMap { MobileStore.liveAgent(of: bot, in: $0) }
+        if agent?.status?.state == "blocked" { return .waiting }
+        if let agent, approvals.contains(where: { $0.agent == agent.name }) { return .waiting }
+        if agent?.status?.state == "working" || (agent?.ready == false) { return .working }
+        if let helpers, helpers.helpers.contains(where: { $0.isWorking || ($0.isLive && $0.answered != true) })
+            || helpers.threads.contains(where: { $0.state == "working" }) { return .working }
+        if let workspace, workspace.codejobs.contains(where: { $0.isWorking && $0.owner.lowercased() == bot.id.lowercased() }) { return .working }
+        return .idle
+    }
+
+    /// Running helpers and those that finished within `hideAfter` (the Mac sidebar's default five minutes), its
+    /// programs' own sessions first, nested under their parent.
+    static func helperRows(_ list: HelperList, now: Date, hideAfter: TimeInterval = 300) -> [HelperRow] {
+        func shown(finished: Bool, at ms: Int64?) -> Bool {
+            guard finished else { return true }
+            guard let ms, ms > 0 else { return false }
+            return now.timeIntervalSince1970 * 1000 < Double(ms) + hideAfter * 1000
+        }
+        var rows: [HelperRow] = []
+        let threads = list.threads
+        let ids = Set(threads.map(\.id))
+        func add(_ thread: HelperList.Thread, depth: Int) {
+            let finished = ["answered", "stopped", "finished"].contains(thread.state)
+            let children = threads.filter { $0.parent == thread.id }
+            let visibleChildren = children.contains { visible($0) }
+            if shown(finished: finished, at: thread.completedMs ?? thread.createdMs) || visibleChildren {
+                rows.append(HelperRow(id: "thread/\(thread.id)", name: thread.taskName ?? thread.name, state: threadLabel(thread.state),
+                                      model: thread.model ?? "", working: thread.state == "working", depth: depth, transcript: nil))
+            }
+            for child in children { add(child, depth: depth + 1) }
+        }
+        func visible(_ thread: HelperList.Thread) -> Bool {
+            let finished = ["answered", "stopped", "finished"].contains(thread.state)
+            return shown(finished: finished, at: thread.completedMs ?? thread.createdMs) || threads.contains { $0.parent == thread.id && visible($0) }
+        }
+        for root in threads where !ids.contains(root.parent) { add(root, depth: 0) }
+        for helper in list.sessions {
+            let finished = helper.showingAnswer || ["finished", "gone"].contains(helper.state)
+            guard shown(finished: finished, at: helper.reply?.atMs ?? helper.createdMs) else { continue }
+            rows.append(HelperRow(id: "helper/\(helper.address)/\(helper.createdMs)", name: helper.name, state: helper.statusLine,
+                                  model: helper.modelLabel ?? helper.model ?? "", working: helper.isWorking, depth: 0,
+                                  transcript: SessionRef(core: list.core, address: helper.address, createdMs: helper.createdMs)))
+        }
+        return rows
+    }
+
+    static func threadLabel(_ state: String) -> String {
+        switch state {
+        case "working": "Working"
+        case "answered": "Answered"
+        case "error": "Reported an error"
+        case "stopped": "Stopped"
+        case "finished": "Finished"
+        default: "Status unavailable"
+        }
+    }
+
+    // MARK: Text
+
+    /// The newest line as the chat would show it, on one line; the person's own lines start with "You:". Only kinds
+    /// the chat shows (its agent's tasks and replies, the workspace's notices); anything else has no preview.
+    static func preview(_ last: Bot.Last?) -> String? {
+        guard let last else { return nil }
+        let line: ChatLine?
+        switch last.kind {
+        case "task", "reply":
+            line = Transcript.line(HistoryPage.Item(id: 0, kind: last.kind, state: last.state, text: last.text, atMs: last.atMs))
+        default:
+            line = Transcript.line(BotHistory.Entry(id: 0, kind: last.kind, text: last.text, atMs: last.atMs, unread: false))
+        }
+        guard let line else { return nil }
+        var text = line.text.isEmpty ? (line.choices?.prompt ?? "") : line.text
+        let mine = line.role == .person
+        text = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !text.isEmpty else { return nil }
+        return mine ? "You: " + text : text
+    }
+
+    /// Today the clock ("14:05"), then "Yesterday" in the phone's language, the weekday within a week, the day and
+    /// month this year, and the full date before that. A time a little ahead of the phone's clock (the server's
+    /// clock runs ahead, up to a day) shows the clock too, never a date.
+    static func listTime(_ ms: Int64, now: Date = .now, calendar: Calendar = .current) -> String {
+        let date = Date(timeIntervalSince1970: Double(ms) / 1000)
+        if calendar.isDate(date, inSameDayAs: now) || (date > now && date.timeIntervalSince(now) < 86_400) {
+            return DateFormats.formatter("jjmm", calendar: calendar).string(from: date)
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
+            return DateFormats.relativeDay(-1, calendar: calendar)
+        }
+        if let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day, days < 7, days > 0 {
+            return DateFormats.formatter("EEE", calendar: calendar).string(from: date)
+        }
+        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            return DateFormats.formatter("dMMM", calendar: calendar).string(from: date)
+        }
+        return DateFormats.formatter("short", calendar: calendar).string(from: date)
+    }
+
+    // MARK: Avatars
+
+    /// What a bot's avatar is on the phone: exactly the Mac's (`AvatarLook.stored`, shared with the Mac and tested
+    /// against `Bot.avatarLook` there), with the seed its motion starts from and a classic avatar's accent.
+    struct Avatar: Equatable, Sendable {
+        let look: AvatarLook
+        let seed: String
+        let accent: String?
+    }
+
+    /// The Mac's look from the stored layout; with none (an older workspace, or a Mac that has not written one yet),
+    /// the mark the Mac gave the bot when it was created, derived from its id.
+    static func avatar(_ look: PhoneLayout.Look?, botID: String) -> Avatar {
+        let seed = AvatarLook.seed(stored: look?.avatarSeed, botID: botID)
+        return Avatar(look: AvatarLook.stored(avatarName: look?.avatarName, mark: look?.avatarMark, seed: seed), seed: seed, accent: look?.colour)
+    }
+}
+
+/// A chat's lines with their times, and a day line wherever the date changes.
+struct ChatTimeline {
+    struct Entry: Identifiable, Equatable {
+        let id: String
+        var line: ChatLine? = nil
+        var dayTitle: String? = nil
+        var time: String = ""
+    }
+
+    static func entries(_ lines: [ChatLine], now: Date = .now, calendar: Calendar = .current) -> [Entry] {
+        let clock = DateFormats.formatter("jjmm", calendar: calendar)
+        var entries: [Entry] = []
+        var day: DateComponents?
+        for line in lines {
+            let date = Date(timeIntervalSince1970: Double(line.atMs) / 1000)
+            let parts = calendar.dateComponents([.year, .month, .day], from: date)
+            if parts != day {
+                day = parts
+                let key = String(format: "day-%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+                entries.append(Entry(id: key, dayTitle: dayTitle(date, now: now, calendar: calendar)))
+            }
+            entries.append(Entry(id: line.id, line: line, time: clock.string(from: date)))
+        }
+        return entries
+    }
+
+    static func dayTitle(_ date: Date, now: Date, calendar: Calendar) -> String {
+        if calendar.isDate(date, inSameDayAs: now) { return DateFormats.relativeDay(0, calendar: calendar) }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
+            return DateFormats.relativeDay(-1, calendar: calendar)
+        }
+        let template = calendar.component(.year, from: date) == calendar.component(.year, from: now) ? "EEEEdMMMM" : "EEEEdMMMMy"
+        return DateFormats.formatter(template, calendar: calendar).string(from: date)
+    }
+}
+
+/// Whether to say the server can't be reached: only after two failed refreshes in a row, or once the server has
+/// gone ten seconds without answering a refresh, so one dropped request does not flash a banner. Hidden on the next
+/// success; until then it says when the data on screen is from.
+struct ConnectionHealth: Equatable {
+    enum Banner: Equatable { case unreachable(updated: Date?) }
+
+    private(set) var lastSuccess: Date?
+    private(set) var failuresInARow = 0
+    /// The start of the first refresh since the last success that has not succeeded.
+    private(set) var troubleSince: Date?
+    private(set) var pending = false
+
+    mutating func began(at date: Date) {
+        pending = true
+        if troubleSince == nil { troubleSince = date }
+    }
+
+    mutating func succeeded(at date: Date) {
+        lastSuccess = date; failuresInARow = 0; troubleSince = nil; pending = false
+    }
+
+    mutating func failed(at date: Date) {
+        failuresInARow += 1; pending = false
+        if troubleSince == nil { troubleSince = date }
+    }
+
+    func banner(at now: Date) -> Banner? {
+        guard failuresInARow > 0 || pending, let troubleSince else { return nil }
+        if failuresInARow >= 2 || now.timeIntervalSince(troubleSince) >= 10 { return .unreachable(updated: lastSuccess) }
+        return nil
+    }
+
+    static func updatedText(_ date: Date, calendar: Calendar = .current) -> String {
+        "Updated " + DateFormats.formatter("jjmm", calendar: calendar).string(from: date)
+    }
+}
+
+/// Date formatters made once per format, language, calendar and time zone: making one is slow, and the list and the
+/// chat format a time for every row on every render.
+enum DateFormats {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var made: [String: DateFormatter] = [:]
+
+    /// `template` is a `setLocalizedDateFormatFromTemplate` template, or "relative" for "Today" and "Yesterday".
+    static func formatter(_ template: String, calendar: Calendar) -> DateFormatter {
+        let locale = calendar.locale ?? .current
+        let key = [template, locale.identifier, calendar.timeZone.identifier, "\(calendar.identifier)"].joined(separator: "|")
+        return lock.withLock {
+            if let formatter = made[key] { return formatter }
+            let formatter = DateFormatter()
+            formatter.calendar = calendar; formatter.locale = locale; formatter.timeZone = calendar.timeZone
+            switch template {
+            case "relative": formatter.dateStyle = .medium; formatter.timeStyle = .none; formatter.doesRelativeDateFormatting = true
+            case "short": formatter.dateStyle = .short; formatter.timeStyle = .none
+            default: formatter.setLocalizedDateFormatFromTemplate(template)
+            }
+            made[key] = formatter
+            return formatter
+        }
+    }
+
+    /// "Today" (0) or "Yesterday" (-1) in the calendar's language ("Dzisiaj", "Wczoraj"). The system words are
+    /// relative to the real clock, so they are read off a day that far from it; the caller has already decided
+    /// which day the date is relative to its own `now`.
+    static func relativeDay(_ offset: Int, calendar: Calendar) -> String {
+        let day = calendar.date(byAdding: .day, value: offset, to: Date()) ?? Date()
+        return formatter("relative", calendar: calendar).string(from: day)
+    }
+}

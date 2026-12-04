@@ -376,6 +376,12 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             reason: required_str(args, "reason")?.to_owned(),
             bot: optional_str(args, "bot"),
         },
+        "fleet_note_set" => cli::Ask::FleetNoteSet {
+            key: required_str(args, "key")?.to_owned(),
+            text: required_str(args, "text")?.to_owned(),
+        },
+        "fleet_note_clear" => cli::Ask::FleetNoteClear { key: required_str(args, "key")?.to_owned() },
+        "fleet_note_list" => cli::Ask::FleetNoteList,
         "mission_report" => {
             let outcome = required_str(args, "outcome")?.to_ascii_lowercase();
             if !matches!(outcome.as_str(), "progress" | "complete" | "no_progress" | "failed" | "blocked") {
@@ -610,13 +616,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "bot_tell",
-            "description": "Inform another bot about something; no answer is expected.",
+            "description": "Inform another bot about something; no answer is expected. It reaches the bot with its next turn unless alert is set. Use to \"*\" to tell every other bot that takes messages and is awake.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "to": { "type": "string", "description": "Exact name of the target bot." },
+                    "to": { "type": "string", "description": "Exact name of the target bot, or \"*\" for every other bot that takes messages and is awake." },
                     "text": { "type": "string", "description": "Information to share." },
-                    "informational": { "type": "boolean", "default": false, "description": "Suppress wake for allowlisted recipients. Incompatible with alert." },
+                    "informational": { "type": "boolean", "default": false, "description": "Kept for compatibility: every tell without alert already waits for the recipient's next turn. Incompatible with alert." },
                     "alert": { "type": "boolean", "default": false, "description": "Wake the recipient and request a notification." },
                     "event_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$", "description": "Idempotency key for an informational tell to any recipient. Reuse only with the same text." }
                 },
@@ -820,6 +826,34 @@ fn tool_definitions() -> Value {
                 "required": ["objective", "reason"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "fleet_note_set",
+            "description": "Main bot only: set a short fact every bot should know (a model to use, a rule, a changed address). Each bot sees it once on its next turn, and again only when it changes. At most 20 notes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "pattern": "^[a-z0-9-]{1,32}$", "description": "1 to 32 lowercase letters, digits or dashes." },
+                    "text": { "type": "string", "maxLength": 300, "description": "One line, up to 300 characters." }
+                },
+                "required": ["key", "text"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "fleet_note_clear",
+            "description": "Main bot only: remove a fleet note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "key": { "type": "string" } },
+                "required": ["key"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "fleet_note_list",
+            "description": "List the fleet notes every bot sees.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "goal_status",
@@ -1156,7 +1190,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 36);
+        assert_eq!(tools.len(), 39);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "bot_list",
@@ -1181,6 +1215,9 @@ mod tests {
             "mission_report",
             "mission_note",
             "mission_set",
+            "fleet_note_set",
+            "fleet_note_clear",
+            "fleet_note_list",
             "helper_start",
             "helper_list",
             "helper_read",

@@ -373,8 +373,12 @@ extension AppStore {
 
     /// Ends idle and unused agents. Bots answering or waiting on a prompt keep their session until the next send.
     /// The next agent receives the bot's chat, including any reply that was still in progress.
+    static func quotaWaitSentence(_ count: Int) -> String {
+        "\(botCount(count)) \(count == 1 ? "is" : "are") on a quota fallback. Applies when the quota resets."
+    }
+
     private func startFreshHerdrAgents(_ record: HerdrModelRecord) async -> HerdrModelRecord {
-        var fresh = record.fresh, busy = 0, failed = 0
+        var fresh = record.fresh, busy = 0, failed = 0, quota = 0
         if let server = herdrServer(id: record.server) {
             let byID = Dictionary(uniqueKeysWithValues: herdrBots(on: server).map { ($0.id, $0) })
             func stillApplies(_ bot: Bot, _ change: HerdrModelPlan.Change) -> Bool {
@@ -398,6 +402,9 @@ extension AppStore {
                     }
                     for (bot, change) in current where stillApplies(bot, change) {
                         guard modelSwitchPending(bot) else { fresh.append(bot.id); continue }
+                        // On a quota fallback the server runs the fallback's agent: the switch stays pending and
+                        // applies when the server takes the bot back.
+                        if herdrQuotaFallback(for: bot) != nil { quota += 1; continue }
                         let name = bot.herdrAgentName
                         let agent = client.liveAgent(named: name, in: workspace)
                         let running = agent.map { [bot.id: HerdrAgentLaunch(server: server.id, core: core, address: $0.address, createdMs: $0.createdMs)] } ?? [:]
@@ -427,6 +434,7 @@ extension AppStore {
         }
         var parts = ["\(Self.botCount(fresh.count)) \(fresh.count == 1 ? "is" : "are") ready to use the selected model now."]
         if busy > 0 { parts.append("\(Self.botCount(busy)) will switch on the next direct message after the current turn.") }
+        if quota > 0 { parts.append(Self.quotaWaitSentence(quota)) }
         if failed > 0 { parts.append("The choice was saved for \(Self.botCount(failed)) whose sessions could not be checked or ended.") }
         var result = record
         result.fresh = fresh

@@ -19,6 +19,22 @@ ROOT = Path(__file__).resolve().parents[1]
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 
 
+RELEASES = "https://github.com/conrader/swarmhub/releases/download/"
+
+
+def trusted_base(base):
+    """Programs come from the fixed `updates` release, or (carried over from before it) from a tagged release."""
+    return re.fullmatch(re.escape(RELEASES) + r"(?:updates|v[0-9]+\.[0-9]+\.[0-9]+)/", base) is not None
+
+
+def dmg_url(zip_url, version):
+    """The installer sits on the versioned release, under the update archive's name; the archive is in `updates`."""
+    name = zip_url.rsplit("/", 1)[-1]
+    if not name.endswith(".zip"):
+        raise ValueError(f"Expected a .zip Sparkle enclosure URL, got: {zip_url}")
+    return f"{RELEASES}v{version}/{name[:-4]}.dmg"
+
+
 def verify_workspace(feed, key, expected_manifest):
     manifest, signature = workspace(feed)
     if manifest != expected_manifest.read_bytes():
@@ -30,8 +46,8 @@ def verify_workspace(feed, key, expected_manifest):
                         signed, signature.decode("ascii").strip(), key], check=True)
     release = json.loads(manifest)
     base = release["base"]
-    if not re.fullmatch(r"https://github\.com/conrader/swarmhub/releases/download/v[0-9]+\.[0-9]+\.[0-9]+/", base):
-        raise ValueError("The workspace programs must come from a tagged SwarmHub release.")
+    if not trusted_base(base):
+        raise ValueError("The workspace programs must come from the updates release or a tagged SwarmHub release.")
     for asset in release["assets"]:
         name = asset["name"]
         if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}", name):
@@ -71,22 +87,19 @@ def verify(installed_plist, expected_plist, workspace_manifest=None):
         for field in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion"):
             if info.get(field) != expected[field]:
                 raise ValueError(f"The signed archive has an unexpected {field}.")
-        # Every public release must also publish a signed, Apple-notarized, and stapled .dmg installer beside the Sparkle .zip.
-        zip_url = enclosure.attrib["url"]
-        if not zip_url.endswith(".zip"):
-            raise ValueError(f"Expected a .zip Sparkle enclosure URL, got: {zip_url}")
-        dmg_url = zip_url[:-4] + ".dmg"
+        # Every public release publishes a signed, Apple-notarized and stapled .dmg installer on its own versioned release.
+        installer = dmg_url(enclosure.attrib["url"], version)
         dmg_path = Path(scratch) / "SwarmHub.dmg"
-        with urlopen(dmg_url, timeout=60) as response, dmg_path.open("wb") as out:
+        with urlopen(installer, timeout=60) as response, dmg_path.open("wb") as out:
             shutil.copyfileobj(response, out)
         if dmg_path.stat().st_size < 1024 * 1024:
-            raise ValueError(f"Published DMG is unexpectedly small: {dmg_url}")
+            raise ValueError(f"Published DMG is unexpectedly small: {installer}")
         subprocess.run(["/usr/bin/xcrun", "stapler", "validate", str(dmg_path)], check=True)
         subprocess.run(
             ["/usr/sbin/spctl", "--assess", "--type", "open", "--context", "context:primary-signature", str(dmg_path)],
             check=True,
         )
-        print(f"Verified notarized DMG installer: {dmg_url}")
+        print(f"Verified notarized DMG installer: {installer}")
     if workspace_manifest:
         verify_workspace(trusted["SUFeedURL"].rsplit("/", 1)[0], trusted["SUPublicEDKey"], workspace_manifest)
     print(f"Public update verified: SwarmHub {version} (build {build})")

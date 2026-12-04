@@ -9,21 +9,19 @@ struct SidebarBotSessions<ParentRow: View>: View {
     @EnvironmentObject private var store: AppStore
     let bot: Bot
     let groups: [SidebarSessionGroup]
-    let workers: [HerdrCodejobRow]
     let parentRow: (CGFloat) -> ParentRow
 
-    init(bot: Bot, groups: [SidebarSessionGroup], workers: [HerdrCodejobRow], @ViewBuilder row: @escaping (CGFloat) -> ParentRow) {
+    init(bot: Bot, groups: [SidebarSessionGroup], @ViewBuilder row: @escaping (CGFloat) -> ParentRow) {
         self.bot = bot
         self.groups = groups
-        self.workers = workers
         parentRow = row
     }
 
     var body: some View {
         let expanded = store.sessionsExpanded(for: bot)
-        let hasSessions = !groups.isEmpty || !workers.isEmpty
-        let count = groups.reduce(workers.count) { $0 + $1.rows.count }
-        let working = expanded ? 0 : groups.reduce(workers.filter { $0.job.isWorking }.count) { $0 + $1.rows.filter(\.isWorking).count }
+        let hasSessions = !groups.isEmpty
+        let count = groups.reduce(0) { $0 + $1.rows.count }
+        let working = expanded ? 0 : groups.reduce(0) { $0 + $1.rows.filter(\.isWorking).count }
         let summary = (count == 1 ? "1 session" : "\(count) sessions") + (working > 0 ? ", \(working) working" : "")
         let countWidth: CGFloat = count < 10 ? 17 : (count < 100 ? 23 : 29)
         let disclosureWidth: CGFloat = expanded ? 28 : countWidth + 11
@@ -88,36 +86,6 @@ struct SidebarBotSessions<ParentRow: View>: View {
                             }
                             .id(item.sidebarID)
                     }
-                }
-                ForEach(workers) { row in
-                    let server = store.herdrServer(for: bot)
-                    let selection = HerdrHelperSelection.externalCodejob(botID: bot.id, host: row.id.host, job: row.job, server: server)
-                    let target = LiveTerminal(host: row.id.host, job: row.job, botName: bot.name)
-                    let jobDetail = row.job.label != nil
-                        ? (row.job.isWorking ? target.detail : row.job.description + " · " + row.id.host)
-                        : target.detail
-                    let subtitle = "sb-codejob terminal · " + jobDetail
-                    let isSelected = !store.showOnlyAttention && store.openHerdrHelper?.botID == bot.id
-                        && store.openHerdrHelper?.helperID == selection.helperID
-                    SidebarSessionRow(
-                        bot: bot,
-                        name: row.job.title,
-                        detail: subtitle,
-                        selected: isSelected,
-                        target: row.job.isWorking ? target : nil,
-                        folded: false,
-                        toggleBranch: nil,
-                        accessibilityName: row.job.title + " for " + bot.name,
-                        accessibilityDetail: subtitle,
-                        helpText: row.job.title + " · " + subtitle,
-                        open: { store.open(bot, helper: selection) },
-                        glyph: {
-                            Image(systemName: row.job.isWorking ? "terminal"
-                                  : row.job.state == .ended ? (row.job.failed ? "xmark.circle" : "checkmark.circle") : "clock")
-                                .foregroundStyle(row.job.isWorking ? Color.accentColor : row.job.failed ? Color.red : Color.secondary)
-                        },
-                        clock: { EmptyView() }
-                    )
                 }
             }
             .padding(.leading, 8)
@@ -982,66 +950,5 @@ struct RemoveFinishedHelperButton: View {
                 store.open(bot)
             }
         }
-    }
-}
-
-struct ExternalCodejobView: View {
-    @EnvironmentObject private var store: AppStore
-    @Environment(\.openWindow) private var openWindow
-    @ObservedObject var bot: Bot
-    let codejob: HerdrHelperSelection.Codejob
-
-    private var liveRow: HerdrCodejobRow? {
-        store.sidebarCodejobs[bot.id]?.first { $0.id.host == codejob.host && $0.id.job == codejob.job.job }
-    }
-
-    var body: some View {
-        let job = liveRow?.job ?? codejob.job
-        let target = LiveTerminal(host: codejob.host, job: job, botName: bot.name)
-        let title = job.title + " · sb-codejob terminal for " + bot.name
-        let statusText: String = {
-            if liveRow == nil { return "Finished · " + target.detail }
-            return job.isWorking ? "Working · " + target.detail : job.description + " · " + codejob.host
-        }()
-        VStack(spacing: 0) {
-            HStack(spacing: 11) {
-                ShowSidebarItem()
-                Button {
-                    store.open(bot)
-                } label: { Image(systemName: "chevron.left").frame(width: 22, height: 22) }
-                    .buttonStyle(.plain).help("Back to " + bot.name).accessibilityLabel("Back to " + bot.name)
-                BotAvatar(bot: bot, size: 26)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                    Text(verbatim: statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }.help(title)
-                Spacer(minLength: 0)
-                if job.isWorking {
-                    Button {
-                        openWindow(value: TerminalBrowserRequest(server: codejob.server, target: target, floating: true))
-                    } label: { Image(systemName: "pip.enter") }
-                        .buttonStyle(.bordered).controlSize(.small)
-                        .help("Open terminal in a floating window").accessibilityLabel("Open floating terminal window")
-                    Button {
-                        openWindow(value: TerminalBrowserRequest(server: codejob.server, target: target))
-                    } label: { Image(systemName: "macwindow.on.rectangle") }
-                        .buttonStyle(.bordered).controlSize(.small)
-                        .help("Open terminal preview in a window").accessibilityLabel("Open terminal preview in a window")
-                }
-                ShowDetailsItem()
-            }.padding(.horizontal, ChromeMetrics.headerPadding).frame(height: 54).windowDragStrip(probe: "helper_header")
-            Divider()
-            if job.isWorking {
-                TerminalOutput(server: codejob.server, target: target).id(target.id)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            } else {
-                ContentUnavailableView(
-                    liveRow == nil ? "External worker finished" : job.description,
-                    systemImage: liveRow == nil ? "checkmark.circle" : "clock",
-                    description: Text(target.detail)
-                )
-            }
-        }.background(AppColor.chat).accessibilityElement(children: .contain).accessibilityIdentifier("externalCodejob.details")
     }
 }
