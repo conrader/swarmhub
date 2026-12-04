@@ -1,17 +1,31 @@
 import Combine
 import SwiftUI
 
+/// The transcript's queue projection, rebuilt when the rows change or a row's structure changes. Each row is watched
+/// once: when rows are appended or removed, only those rows gain or lose their watch.
 final class ChatTranscriptCache {
     private var revision: Int?
-    private var subscriptions: [AnyCancellable] = []
+    /// Keyed by row identity; each entry holds its row, so no other row can take that identity while it is kept.
+    private var subscriptions: [ObjectIdentifier: (row: ChatMessage, watch: AnyCancellable)] = [:]
     private var cached: ChatQueuePresentation?
     private(set) var builds = 0
+    /// Rows watched now, and watches made in all (tests read them).
+    var watching: Int { subscriptions.count }
+    private(set) var watchesMade = 0
 
     func projection(_ messages: [ChatMessage], revision: Int) -> ChatQueuePresentation {
         if self.revision != revision {
-            subscriptions = messages.map { message in
-                message.structureDidChange.sink { [weak self] in self?.cached = nil }
+            var kept: [ObjectIdentifier: (row: ChatMessage, watch: AnyCancellable)] = [:]
+            kept.reserveCapacity(messages.count)
+            for message in messages {
+                let id = ObjectIdentifier(message)
+                guard kept[id] == nil else { continue }
+                if let watch = subscriptions.removeValue(forKey: id) { kept[id] = watch; continue }
+                watchesMade += 1
+                kept[id] = (message, message.structureDidChange.sink { [weak self] in self?.cached = nil })
             }
+            // What is left belongs to rows that are gone; dropping it ends their watch.
+            subscriptions = kept
             self.revision = revision
             cached = nil
         }
