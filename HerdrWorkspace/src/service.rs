@@ -170,6 +170,12 @@ const PROGRAMS: [Program; 5] = [
     },
 ];
 
+/// Gemini CLI is retired (`runtimes::GEMINI`): it is not listed in Your AIs, not installed, and gets no starter
+/// template. Its entry stays so `service remove` still takes away a starter template an earlier version wrote.
+fn retired(program: &Program) -> bool {
+    program.id == "gemini"
+}
+
 /// The model list a fresh install starts with (`runtime-catalog.json`, which the person may edit): Codex is asked
 /// for its own models; Claude Code has no way to ask, so its model names are listed. Gemini CLI's are its own
 /// short names for "the current one of this kind", so the list does not go stale with each model.
@@ -888,6 +894,9 @@ fn write_templates(places: &Places, found: &[(&Program, PathBuf)]) -> Result<Vec
 fn add_ai(places: &Places, id: &str, folders: &[PathBuf]) -> Result<(), Stop> {
     let program = PROGRAMS.iter().find(|p| p.id == id)
         .ok_or_else(|| Stop::failed("Choose a supported AI program."))?;
+    if retired(program) {
+        return Err(Stop::new("retired", crate::runtimes::GEMINI_RETIRED));
+    }
     find(program.bin, folders).ok_or_else(|| Stop::new("not_installed", program.how))?;
     private_folder(&places.data).map_err(|e| Stop::failed(e.to_string()))?;
     let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
@@ -1151,10 +1160,11 @@ fn look(places: &Places, asked: &Asked, folders: &[PathBuf]) -> Value {
     let socket = core_socket_here(&places.home);
     let programs: Vec<Value> = PROGRAMS
         .iter()
+        .filter(|program| !retired(program))
         .map(|program| {
             let path = find(program.bin, folders);
             // The local inventory lists both executables, even before either has a template.
-            let name = if PROGRAMS.iter().any(|p| p.id != program.id && p.name == program.name) {
+            let name = if PROGRAMS.iter().any(|p| p.id != program.id && !retired(p) && p.name == program.name) {
                 program.full
             } else {
                 program.name
@@ -1248,6 +1258,7 @@ async fn install(places: &Places, asked: &Asked) -> Result<Value, Stop> {
     })?;
     let found: Vec<(&Program, PathBuf)> = PROGRAMS
         .iter()
+        .filter(|program| !retired(program))
         .filter_map(|program| Some((program, find(program.bin, &folders)?)))
         .collect();
     for template in write_templates(places, &found)? {
@@ -1645,6 +1656,9 @@ pub(crate) fn routes() -> axum::Router<crate::Workspace> {
                 let folders = search_folders(&places.home);
                 let program = PROGRAMS.iter().find(|program| program.id == id)
                     .ok_or_else(|| Stop::failed("Choose a supported AI program."))?;
+                if retired(program) {
+                    return Err(Stop::new("retired", crate::runtimes::GEMINI_RETIRED));
+                }
                 if find(program.bin, &folders).is_none() {
                     let Some(installer) = installer(&id).filter(|installer| can_run(installer, &folders)) else {
                         return Err(Stop::new("manual_install", program.how));

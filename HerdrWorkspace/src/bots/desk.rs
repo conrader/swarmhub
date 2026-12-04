@@ -1044,6 +1044,46 @@ async fn deliver_completion(w: &Workspace, item: &Waiting) {
     crate::deliver_completion(w, &hello.core.id, &agent, item.id, &item.bot, &item.text).await;
 }
 
+/// Bots moved off the retired Gemini CLI (`retired`): an idle Gemini CLI agent of theirs ends, so their next task
+/// starts Antigravity; their first Antigravity agent's carry-over mark goes once it had a task; and while this server
+/// has no Antigravity CLI each one's chat says so, once.
+async fn retired_gemini(w: &Workspace, agents: &[Terminal]) {
+    let live = |agent: &&Terminal| agent.require_live().is_ok();
+    let idle = |agent: &Terminal| {
+        agent.status.as_ref().is_none_or(|status| !matches!(status.state.as_str(), "working" | "running" | "blocked"))
+    };
+    let mut ending = Vec::new();
+    let mut fresh = Vec::new();
+    {
+        let Ok(db) = w.history.db() else { return };
+        for agent in agents.iter().filter(live) {
+            let Some(key) = agent.launch_key() else { continue };
+            let Ok(Who::Bot(bot)) = super::of_launch(&db, key) else { continue };
+            let retired = agent.template.as_deref().is_some_and(crate::runtimes::retired_name);
+            if retired && !crate::runtimes::retired_name(&bot.template) && idle(agent) {
+                ending.push(agent);
+            } else if !retired && super::retired::carry_pending(&db, &bot.id)
+                && rules::newest_task(&db, key, None).ok().flatten().is_some()
+            {
+                fresh.push(bot.id.clone());
+            }
+        }
+    }
+    for agent in ending.iter().copied() {
+        let _ = w.core.end(agent).await;
+    }
+    if !ending.is_empty() {
+        kick();
+    }
+    if !w.history.db().is_ok_and(|db| super::retired::any(&db)) {
+        return;
+    }
+    let Ok(templates) = w.core.templates().await else { return };
+    let catalog = crate::runtimes::Catalog::load(w.history.file());
+    let available = configured_template(crate::runtimes::ANTIGRAVITY_TEMPLATE, &templates, &catalog).is_some();
+    let _ = super::write(&w.history, |ctx| super::retired::sweep(ctx, available, &fresh));
+}
+
 pub(crate) fn bot_template<'a>(bot: &Bot, templates: &'a [crate::core::Template], catalog: &crate::runtimes::Catalog) -> Option<&'a crate::core::Template> {
     configured_template(&bot.template, templates, catalog)
 }
@@ -1051,8 +1091,9 @@ pub(crate) fn bot_template<'a>(bot: &Bot, templates: &'a [crate::core::Template]
 pub(crate) fn configured_template<'a>(
     name: &str, templates: &'a [crate::core::Template], catalog: &crate::runtimes::Catalog,
 ) -> Option<&'a crate::core::Template> {
+    // Gemini CLI is retired (`runtimes::GEMINI`): it starts no new agent, by name or as the default.
     let usable = |template: &&crate::core::Template| {
-        template.error.is_none() && crate::core::valid_name(&template.name)
+        template.error.is_none() && crate::core::valid_name(&template.name) && !catalog.retired(template)
     };
     if name.is_empty() {
         // The first program Core lists, and a beta one only when there is no other.
@@ -1108,8 +1149,15 @@ pub(crate) fn launch_template_model<'a>(
     defaults: &std::collections::BTreeMap<String, String>,
 ) -> Result<(&'a crate::core::Template, Option<String>), String> {
     let bot = super::quota_fallback::launch_as(db, bot);
-    let template = bot_template(&bot, templates, catalog)
-        .ok_or_else(|| format!("Herdr has no template {:?} to start its agent from.", bot.template))?;
+    let template = bot_template(&bot, templates, catalog).ok_or_else(|| {
+        if crate::runtimes::retired_name(&bot.template) {
+            crate::runtimes::GEMINI_RETIRED.to_owned()
+        } else if bot.template == crate::runtimes::ANTIGRAVITY_TEMPLATE {
+            super::retired::UNAVAILABLE.to_owned()
+        } else {
+            format!("Herdr has no template {:?} to start its agent from.", bot.template)
+        }
+    })?;
     Ok((template, bot_model(&bot, template, catalog, defaults)))
 }
 
@@ -1738,6 +1786,7 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     if !back.is_empty() {
         kick();
     }
+    retired_gemini(w, &agents).await;
 
     // Recover Gemini CLI sessions stuck working after a cancelled/refused turn, or detect mid-session expired auth.
     for (idx, key, owned) in gemini_probes {

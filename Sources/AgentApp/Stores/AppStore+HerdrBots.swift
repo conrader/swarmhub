@@ -173,6 +173,11 @@ extension AppStore {
             guard cents > 0, confirmedRoleID != nil, effective?.supportsSessionCap == true,
                   reviewedLaunch == nil else { return nil }
         }
+        if let runtime = request.runtime, HerdrRetiredProgram.named(runtime) {
+            dismissHerdrBot(pending, manager: manager)
+            notice(HerdrRetiredProgram.refusal, in: manager)
+            return nil
+        }
         if let runtime = request.runtime, template == nil {
             presentError("Couldn’t find the requested agent \(runtime) on \(server.name). Check its setup or ask for another agent.", reason: .setup, bot: manager)
             return nil

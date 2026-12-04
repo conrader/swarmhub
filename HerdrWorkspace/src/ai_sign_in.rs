@@ -32,8 +32,8 @@ fn program(agent: ModelAgent) -> Option<&'static str> {
         ModelAgent::Codex => Some("codex"),
         ModelAgent::Claude => Some("claude"),
         ModelAgent::Antigravity => Some("antigravity"),
-        ModelAgent::Gemini => Some("gemini"),
-        ModelAgent::OpenCode => None,
+        // Retired (`runtimes::GEMINI`): its sign-in is offered nowhere.
+        ModelAgent::Gemini | ModelAgent::OpenCode => None,
     }
 }
 
@@ -46,7 +46,7 @@ pub(crate) fn can_sign_in(catalog: &Catalog, template: &crate::core::Template) -
     }
 }
 
-const PROGRAMS: &str = "sign-in takes one program: codex, claude, gemini or antigravity.";
+const PROGRAMS: &str = "sign-in takes one program: codex, claude or antigravity.";
 
 /// `swarmhub-herdr sign-in PROGRAM`: becomes the program's own login, in this terminal.
 pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
@@ -66,12 +66,7 @@ pub(crate) fn cli() -> Result<(), Box<dyn std::error::Error>> {
             command
         }
         "antigravity" => crate::antigravity_agent::agy_command(std::env::var_os("HOME").as_deref().map(std::path::Path::new)),
-        "gemini" => {
-            let mut command = crate::service::agent_command("gemini", "SWARMHUB_GEMINI_BIN");
-            // The browser would open on the server: the link is printed instead, for the app to open.
-            command.env("NO_BROWSER", "true");
-            command
-        }
+        "gemini" => return Err(crate::runtimes::GEMINI_RETIRED.into()),
         _ => return Err(PROGRAMS.into()),
     };
     Err(command.exec().into())
@@ -120,7 +115,7 @@ async fn start(w: Workspace, name: String) -> Result<Json<Started>, ApiError> {
         Some(ModelTarget::Builtin(agent)) => program(agent).map(|program| (program, agent)),
         _ => None,
     }) else {
-        return Err(ApiError::Core(crate::core::Failure::Input("SwarmHub can sign in Codex, Claude Code, Gemini CLI and Antigravity. This AI signs in through its own settings.")));
+        return Err(ApiError::Core(crate::core::Failure::Input("SwarmHub can sign in Codex, Claude Code and Antigravity. This AI signs in through its own settings.")));
     };
     let Some(probe) = Probe::literal(template, agent) else {
         return Err(ApiError::Core(crate::core::Failure::Input("This AI's template runs through a shell. Sign it in on the server.")));
@@ -249,19 +244,21 @@ mod tests {
         let template = |name: &str, command: &str| -> crate::core::Template {
             serde_json::from_value(json!({"name":name,"description":"","error":null,"command":command})).unwrap()
         };
-        for (name, wrapper) in [("swarmhub-claude", "run-claude"), ("swarmhub-codex", "run-codex"), ("swarmhub-gemini", "run-gemini"), ("swarmhub-antigravity", "run-antigravity")] {
+        for (name, wrapper) in [("swarmhub-claude", "run-claude"), ("swarmhub-codex", "run-codex"), ("swarmhub-antigravity", "run-antigravity")] {
             assert!(can_sign_in(&catalog, &template(name, &format!("/usr/bin/swarmhub-herdr {wrapper}"))), "{name}");
         }
+        assert!(!can_sign_in(&catalog, &template("swarmhub-gemini", "/usr/bin/swarmhub-herdr run-gemini")), "Gemini CLI is retired");
         assert!(!can_sign_in(&catalog, &template("swarmhub-opencode", "/usr/bin/swarmhub-herdr run-opencode")), "OpenCode signs in through its own provider settings");
         assert!(!can_sign_in(&catalog, &template("mine", "~/bin/swarmhub-herdr run-claude")), "a template that needs a shell is not run without one");
         assert!(!can_sign_in(&catalog, &template("fixture", "/usr/bin/python3 fixture.py")));
     }
 
     #[test]
-    fn every_program_but_opencode_has_a_sign_in() {
-        assert_eq!(program(ModelAgent::Gemini), Some("gemini"));
+    fn every_program_but_opencode_and_the_retired_gemini_cli_has_a_sign_in() {
+        assert_eq!(program(ModelAgent::Gemini), None);
         assert_eq!(program(ModelAgent::OpenCode), None);
-        for agent in [ModelAgent::Codex, ModelAgent::Claude, ModelAgent::Antigravity, ModelAgent::Gemini] {
+        assert!(!PROGRAMS.contains("gemini"));
+        for agent in [ModelAgent::Codex, ModelAgent::Claude, ModelAgent::Antigravity] {
             assert!(PROGRAMS.contains(program(agent).unwrap()));
         }
     }

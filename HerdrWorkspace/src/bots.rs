@@ -34,6 +34,7 @@ pub(crate) mod mcp;
 pub(crate) mod notes;
 pub(crate) mod plans;
 pub(crate) mod quota_fallback;
+pub(crate) mod retired;
 mod routes;
 pub(crate) mod rules;
 pub(crate) mod subtasks;
@@ -237,6 +238,9 @@ impl Settings {
         for entry in &self.fallback_models {
             if entry.template.len() > 32 || !crate::core::valid_name(&entry.template) {
                 return Some(format!("fallback_models has no template {:?}.", entry.template));
+            }
+            if crate::runtimes::retired_name(&entry.template) {
+                return Some(format!("fallback_models: {}", crate::runtimes::GEMINI_RETIRED));
             }
             if entry.model.is_empty() || entry.model.chars().count() > 64 || entry.model.chars().any(char::is_whitespace) {
                 return Some(format!(
@@ -596,6 +600,10 @@ pub(crate) fn register(
     );
     if !plain(&template, 32) || !plain(&model, 160) || !plain(&instructions, 12 * 1024) {
         return Ok(Err(Refused::Invalid(TEXT_SHAPE.into())));
+    }
+    // Gemini CLI is retired: no bot is created on it or moved to it (`runtimes::GEMINI`).
+    if crate::runtimes::retired_name(&template) && before.as_ref().is_none_or(|b| b.template != template) {
+        return Ok(Err(Refused::Invalid(crate::runtimes::GEMINI_RETIRED.into())));
     }
     // A registration can restore a removed ID or come from an older app that
     // sends a new slug on rename. The runtime keeps its original journal identity.

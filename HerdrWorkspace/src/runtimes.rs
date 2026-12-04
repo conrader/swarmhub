@@ -12,9 +12,24 @@ pub const MODEL_ENV: &str = "SWARMHUB_LAUNCH_MODEL";
 pub(crate) const INVALID_API_TEMPLATE: &str =
     "Use a literal swarmhub-herdr run-opencode --api-first-task mini command for this template.";
 pub const CUSTOM_MODEL_ENV: &str = "SWARMHUB_MODEL_ID";
-/// Gemini CLI's full name. It is in beta here, with `BETA_NOTE` where people choose a program, and it is never
-/// the program chosen for them while another one is installed.
+/// Gemini CLI's full name. Google retired Gemini CLI for free, AI Pro and AI Ultra accounts in June 2026 in favour of
+/// Antigravity CLI, so it is retired here too: no place where a program is chosen offers it (`Catalog::retired`),
+/// a request for it is refused with `GEMINI_RETIRED`, and the bots that ran it were moved to Antigravity
+/// (`migrate-retire-gemini.sql`). Its wrapper (`gemini_agent`) stays compiled for one release so an agent that is
+/// still running, and its saved transcripts and child sessions, keep working until they end; removing the module
+/// is a later release.
 pub(crate) const GEMINI: &str = "Gemini CLI";
+/// Why a Gemini CLI template is refused, and what to choose instead.
+pub(crate) const GEMINI_RETIRED: &str = "Gemini CLI is retired: Google ended it for free, AI Pro and AI Ultra accounts. Choose Antigravity, which runs Gemini through Antigravity CLI.";
+/// The starter template the retired program's bots move to.
+pub(crate) const ANTIGRAVITY_TEMPLATE: &str = "swarmhub-antigravity";
+
+/// Whether a template's name is the retired Gemini CLI's (`swarmhub-gemini` or `gemini`), for places that see only a
+/// name (a bot's saved template, the fleet's fallback list).
+pub(crate) fn retired_name(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name.strip_prefix("swarmhub-").unwrap_or(&name) == "gemini"
+}
 const BETA_NOTE: &str = "Gemini is in beta: a reply arrives all at once, it asks for permission in its terminal and not in the chat, and a model change applies the next time it starts.";
 
 #[derive(Clone, Copy)]
@@ -301,7 +316,7 @@ impl Catalog {
     pub fn connected_programs(&self, templates: &[Template]) -> Vec<String> {
         let mut names = std::collections::BTreeSet::new();
         for template in templates {
-            if template.error.is_some() || !valid_name(&template.name) {
+            if template.error.is_some() || !valid_name(&template.name) || self.retired(template) {
                 continue;
             }
             let runtime = self.runtime(template);
@@ -358,6 +373,23 @@ impl Catalog {
             beta,
             note: beta.then_some(BETA_NOTE),
         }
+    }
+
+    /// Whether the template starts Gemini CLI, which is retired: it is listed nowhere a program is chosen and starts
+    /// no new agent (`GEMINI`).
+    pub(crate) fn retired(&self, template: &Template) -> bool {
+        self.runtime(template).harness == GEMINI || retired_name(&template.name)
+    }
+
+    /// The choices a client may offer: every template but the retired ones.
+    pub(crate) fn offered(&self, templates: Vec<Template>) -> Vec<Choice> {
+        beta_last(
+            templates
+                .into_iter()
+                .filter(|template| !self.retired(template))
+                .map(|template| self.choice(template))
+                .collect(),
+        )
     }
 
     /// Whether the template starts a program that is in beta here.
@@ -731,5 +763,31 @@ mod tests {
             ]),
             ["Claude", "Codex"]
         );
+    }
+
+    #[test]
+    fn retired_gemini_cli_is_offered_nowhere_and_antigravity_still_is() {
+        use super::{Catalog, retired_name};
+        let catalog = Catalog::default();
+        let template = |name: &str, command: &str| -> crate::core::Template {
+            serde_json::from_value(
+                serde_json::json!({"name":name,"description":"","error":null,"command":command}),
+            )
+            .unwrap()
+        };
+        let gemini = || template("swarmhub-gemini", "/usr/bin/swarmhub-herdr run-gemini");
+        let custom_gemini = || template("my-gemini", "/opt/bin/gemini");
+        let antigravity = || template("swarmhub-antigravity", "/usr/bin/swarmhub-herdr run-antigravity");
+        let codex = || template("swarmhub-codex", "/usr/bin/swarmhub-herdr run-codex");
+        assert!(catalog.retired(&gemini()) && catalog.retired(&custom_gemini()));
+        assert!(!catalog.retired(&antigravity()) && !catalog.retired(&codex()));
+        let names: Vec<String> = catalog
+            .offered(vec![gemini(), codex(), custom_gemini(), antigravity()])
+            .into_iter()
+            .map(|choice| choice.name)
+            .collect();
+        assert_eq!(names, ["swarmhub-codex", "swarmhub-antigravity"]);
+        assert_eq!(catalog.connected_programs(&[gemini(), codex()]), ["Codex"]);
+        assert!(retired_name("swarmhub-gemini") && retired_name(" Gemini ") && !retired_name("swarmhub-antigravity"));
     }
 }
