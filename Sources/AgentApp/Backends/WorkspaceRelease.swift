@@ -45,8 +45,9 @@ struct WorkspaceRelease: Equatable, Sendable {
 
     static let manifestName = "workspace-manifest.json"
     static let product = "swarmhub-herdr"
-    /// Where the newest manifest is, and the only place it may send the app for the program.
-    static let feed = "https://github.com/\(AppConstants.releasesRepo)/releases/latest/download/"
+    /// Where the newest manifest is: the fixed `updates` release (docs/updates.md). `assets` is the only place it
+    /// may send the app for the program: that release, or a tagged one a carried-over manifest still names.
+    static let feed = "https://github.com/\(AppConstants.releasesRepo)/releases/download/updates/"
     static let assets = "https://github.com/\(AppConstants.releasesRepo)/releases/download/"
     /// A mirror or a check's local folder (`SWARMHUB_WORKSPACE_FEED`): https, or http on this Mac. The signature is
     /// checked all the same.

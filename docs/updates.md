@@ -125,10 +125,10 @@ Build the release on the Mac that holds the keys. A local Terminal or an SSH ses
 
    On a Mac, `package-workspace.sh` builds both macOS programs from the one Mac, signs each with the Developer ID and the hardened runtime, sends them to Apple to be notarized, and only then writes their fragments. A fragment holds the size and SHA-256 of the signed file, so do not sign a program again afterwards; run the script again instead. Without `SWARMHUB_SIGN_IDENTITY` it signs nothing, and without the notarization settings it skips Apple's check; it says so in either case.
 
-   `release.sh` refuses to start if anything is missing, then builds, signs, notarizes and staples the universal app, packages a branded **DMG installer** (`scripts/package-dmg.sh`, signed with Developer ID, Apple-notarized and stapled) for direct user downloads on `swarmhub.org` and GitHub Releases alongside the Sparkle `.zip` archive, writes the appcast with the release notes, writes and signs the workspace manifest, and checks every signature against the key in `Info.plist`. Without new programs in `dist/workspace` it carries the published workspace manifest over unchanged. A missing manifest (HTTP 404) permits a first app-only release. A network error, unreadable signature or failed signature check stops preparation so a temporary outage cannot remove the workspace update. Apple receives the notarization submission here. GitHub publication happens in step 8.
+   `release.sh` refuses to start if anything is missing, then builds, signs, notarizes and staples the universal app, packages a branded **DMG installer** (`scripts/package-dmg.sh`, signed with Developer ID, Apple-notarized and stapled) for direct user downloads on `swarmhub.org` and GitHub Releases alongside the Sparkle `.zip` archive, writes the appcast with the release notes, writes and signs the workspace manifest, and checks every signature against the key in `Info.plist`. Without new programs in `dist/workspace` it carries the published workspace manifest over unchanged (read from the `updates` release, or from the newest release while `updates` has none yet). A missing manifest (HTTP 404) permits a first app-only release. A network error, unreadable signature or failed signature check stops preparation so a temporary outage cannot remove the workspace update. Apple receives the notarization submission here. GitHub publication happens in step 8.
 
    Before it prints the command that publishes, it says which kinds of machine the workspace manifest has a program for, and warns when one of the three is missing: servers of that kind will not be offered the update, and This Mac cannot be set up on a kind of Mac that has no program. It does not publish a macOS program that is signed ad-hoc or not at all, signed by another team than the app, or signed without the hardened runtime.
-8. Push the commit and the tag, then run the `gh release create …` command the script printed. The release must be the **latest** one: the app's feed and the servers' feed are its assets (the branded `.dmg` installer for direct Mac downloads, the `.zip` archive and `appcast.xml` for Sparkle auto-updates, `workspace-manifest.json`, `workspace-manifest.json.sig`, and the workspace programs).
+8. Push the commit and the tag, then run the commands the script printed, one after another, each only after the one before has finished: create the `updates` release if it is missing, upload the update files to it, then create the versioned release as the **latest** one. See *Where the files live* below.
 
 9. From the release checkout, verify the public feed using the previous installation’s feed URL and trusted key.
 
@@ -137,9 +137,41 @@ Build the release on the Mac that holds the keys. A local Terminal or an SSH ses
      --workspace-manifest dist/workspace-manifest.json
    ```
 
-   The verifier downloads the offered Sparkle ZIP, checks its size and Sparkle signature, and compares the app identifier, version and build inside it with the release checkout. It also downloads the matching `.dmg` installer and verifies its Apple notarization staple and Gatekeeper signature. It checks that the public workspace manifest matches the staged file, verifies its signature and downloads each listed program from its tagged release to check size and SHA-256. For an app-only release that has no workspace manifest, omit the option.
+   The verifier downloads the offered Sparkle ZIP, checks its size and Sparkle signature, and compares the app identifier, version and build inside it with the release checkout. It also downloads the matching `.dmg` installer and verifies its Apple notarization staple and Gatekeeper signature. It checks that the public workspace manifest matches the staged file, verifies its signature and downloads each listed program from where the manifest says (the `updates` release, or the tagged release of a carried-over manifest) to check size and SHA-256. For an app-only release that has no workspace manifest, omit the option.
 
 Do not change a file after it is signed.
+
+### Where the files live
+
+Each versioned release (`v<version>`) carries only what people download: the **DMG** and, when the release has a new workspace server, the **Linux server program** (`swarmhub-herdr-<version>-x86_64-linux`).
+
+Everything installed apps and servers download to update themselves lives in one fixed release, tag **`updates`** (title "Update files", a prerelease that is never the latest): <https://github.com/conrader/swarmhub/releases/download/updates/>.
+
+| File | Where | Read by |
+|---|---|---|
+| `SwarmHub-….dmg` | `v<version>` | People installing SwarmHub |
+| `swarmhub-herdr-<version>-x86_64-linux` | `v<version>` and `updates` | People installing a server by hand; servers updating |
+| `appcast.xml` | `updates` (replaced each release) | The app (`SUFeedURL` in `Info.plist`) |
+| `SwarmHub-….zip` | `updates` | Sparkle, from the appcast's enclosure |
+| `workspace-manifest.json`, `.sig` | `updates` (replaced each release) | The app (`WorkspaceRelease.feed`) and servers (`FEED` in `HerdrWorkspace/src/update.rs`) |
+| `swarmhub-herdr-<version>-aarch64-macos`, `-x86_64-macos` | `updates` | The app and This Mac's server |
+
+`release.sh` creates `updates` when it is missing (`gh release create updates --prerelease --latest=false`) and uploads with `--clobber`. The zip and the programs have the version in their names, so only `appcast.xml` and the manifest are replaced. One `gh release upload` sends its files in parallel and, with `--clobber`, deletes each old file just before its replacement, so the order within one command is not kept. The script therefore prints three uploads: the zip and the programs, then `workspace-manifest.json` with its `.sig`, then `appcast.xml`. Nothing offers a file before it is there. The manifest and its signature still go up together, so for a moment a client can read the new manifest with the old signature (or find one of them missing). It then reports that the update could not be checked and finds it on its next check.
+
+A manifest without new programs is carried over and uploaded again unchanged.
+
+> **Do not delete the programs of older versioned releases yet.** A carried-over manifest keeps its old `base`: today that is `https://github.com/conrader/swarmhub/releases/download/v0.8.149/`, and the app and servers download the programs from there (any address under `releases/download/` is accepted). Only after a release with a new workspace server has published a manifest whose `base` is `…/releases/download/updates/` may the programs on older versioned releases be removed, and even then keep any release that the current `workspace-manifest.json`'s `base` names.
+
+**Transition.** Apps and servers released before the switch read `releases/latest/download/` instead: the assets of the newest release. Up to and including `LEGACY_FEED_LAST` (top of `scripts/release.sh`, `0.8.151`), each versioned release therefore also carries `appcast.xml` and, when there is one, `workspace-manifest.json` + `.sig` (the same files that go to `updates`). The script then creates the versioned release with `--latest=false`, uploads the manifest pair and then the appcast to it, and only then makes it the latest (`gh release edit <tag> --latest`), so old installs never see a newest release without those files. They point into `updates`: an old app's and an old server's check accepts any program address under `releases/download/` (`WorkspaceRelease.programURL`, `program_address` in `update.rs`), and Sparkle follows the appcast's enclosure wherever it is, after checking its signature. No zip and no macOS programs go on a versioned release any more. After `LEGACY_FEED_LAST`, a release carries only the DMG and the Linux program, and an install that has not updated by then stays on its version until it is reinstalled from the DMG. To retire the transition, delete `LEGACY_FEED_LAST` and the lines marked `LEGACY` in `release.sh`; `LEGACY_FEED` can go once no release needs to read the newest release as a fallback.
+
+**Download counts.** `scripts/release-stats.py` counts the Sparkle zips (and the macOS programs) under the `updates` row from now on, not under each version; a versioned row counts the DMG and the Linux program. GitHub lists releases by creation date, so the `updates` release drops out of the default `--limit 15` after a while: use `--all` to include it.
+
+**Tidying up `updates`.** Nothing deletes old files from `updates` automatically: a client may be in the middle of downloading one. Now and then, delete by hand the zips and programs of versions older than the last two releases, and never the ones the current `workspace-manifest.json` or `appcast.xml` name:
+
+```sh
+gh release view updates --repo conrader/swarmhub --json assets --jq '.assets[].name'
+gh release delete-asset updates <old file name> --repo conrader/swarmhub --yes
+```
 
 Release packaging builds one universal app executable for Apple silicon and Intel, verifies both slices, signs and notarizes the bundle, and publishes both a branded `.dmg` installer (preferred by `swarmhub.org` for human downloads) and a `.zip` archive (used by Sparkle background updates). The signed workspace programs remain separate downloads for each server architecture.
 
@@ -168,7 +200,7 @@ Omit the candidate ZIP to build from the checkout. The test checks that the olde
 - `scripts/package-release.sh` writes the release ZIP to `dist/` and removes its temporary app. `SWARMHUB_SIGN_IDENTITY=-` signs ad-hoc and asks the Keychain nothing.
 - `scripts/package-dmg.sh path/to/SwarmHub.app path/to/output.dmg` builds the branded Finder-arranged DMG installer (with Retina background rendered by `scripts/render-dmg-background.swift`), signs with `SWARMHUB_SIGN_IDENTITY`, and notarizes/staples when Apple notary credentials are set.
 - Run `scripts/install-app.sh path/to/SwarmHub-release.zip` to install or replace `/Applications/SwarmHub.app`. Quit SwarmHub before running it. The installer verifies the signature and checks that the app launches before discarding its temporary rollback copy.
-- `scripts/generate-appcast.sh v<version> ZIP` writes `dist/appcast.xml`. `SWARMHUB_UPDATE_KEY_FILE` signs with a key file instead of the Keychain.
+- `scripts/generate-appcast.sh v<version> ZIP` writes `dist/appcast.xml`, with the archive's address in the `updates` release (`SWARMHUB_UPDATE_DOWNLOAD_URL_PREFIX` names another folder). `SWARMHUB_UPDATE_KEY_FILE` signs with a key file instead of the Keychain.
 - `scripts/release-signature.swift` checks a signature the way the app and the server do.
 - `scripts/package-workspace.sh` builds the workspace programs. On a Mac, `SWARMHUB_SIGN_IDENTITY=-` signs both ad-hoc and asks the Keychain nothing, which works over SSH; `scripts/release.sh` does not publish those.
 - `scripts/workspace-manifest.py` writes the workspace manifest from the fragments `scripts/package-workspace.sh` makes.
