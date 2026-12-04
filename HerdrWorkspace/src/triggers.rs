@@ -121,7 +121,7 @@ pub(crate) struct CreateTrigger {
     pub webhook_secret: Option<String>,
 }
 
-const TRIGGER_COLS: &str = "id,name,owner_bot,source_kind,config_json,remediation_scope,enabled,poll_interval_secs,cooldown_secs,max_consecutive_failures,daily_action_cap,consecutive_failures,circuit_open,circuit_reason,etag,last_checked_ms,last_fired_ms,webhook_secret_hash,created_ms,updated_ms,log_cursor,waiting_dropped,dropped_total";
+const TRIGGER_COLS: &str = "id,name,owner_bot,source_kind,config_json,remediation_scope,enabled,poll_interval_secs,cooldown_secs,max_consecutive_failures,daily_action_cap,consecutive_failures,circuit_open,circuit_reason,etag,last_checked_ms,last_fired_ms,webhook_secret_hash,created_ms,updated_ms,log_cursor,coalesce((SELECT waiting FROM trigger_drops WHERE trigger_id=triggers.id),0),coalesce((SELECT total FROM trigger_drops WHERE trigger_id=triggers.id),0)";
 
 fn read_trigger(db: &Connection, row: &Row<'_>) -> rusqlite::Result<Trigger> {
     let owner_bot: String = row.get(2)?;
@@ -157,7 +157,9 @@ fn read_trigger(db: &Connection, row: &Row<'_>) -> rusqlite::Result<Trigger> {
 }
 
 const EVENT_COLS: &str =
-    "id,trigger_id,dedupe_key,severity,summary,payload_json,state,goal_id,outcome_summary,created_ms,updated_ms,batch,delivered_ms";
+    "id,trigger_id,dedupe_key,severity,summary,payload_json,state,goal_id,outcome_summary,created_ms,updated_ms,
+     (SELECT batch FROM trigger_event_batches WHERE event=trigger_events.id),
+     (SELECT delivered_ms FROM trigger_event_batches WHERE event=trigger_events.id)";
 
 fn read_event(row: &Row<'_>) -> rusqlite::Result<TriggerEvent> {
     let payload_raw: String = row.get(5)?;
@@ -507,6 +509,7 @@ pub(crate) fn fire_event(
         params![trigger.id, dedupe_key, severity, summary, payload_str, ctx.now],
         |row| row.get(0),
     )?;
+    ctx.db.execute("INSERT INTO trigger_event_batches(event) VALUES (?1)", [event_id])?;
     ctx.db.execute(
         "UPDATE triggers SET last_fired_ms=?2,updated_ms=?2 WHERE id=?1",
         params![trigger.id, ctx.now],
@@ -526,29 +529,35 @@ pub(crate) fn fire_event(
 
 /// Drops the trigger's waiting events past the keep limits (7 days, 500), oldest first, and counts them.
 fn prune_waiting(ctx: &Ctx<'_>, trigger_id: i64) -> rusqlite::Result<usize> {
-    let batches: Vec<Option<i64>> = ctx
+    let gone: Vec<(i64, Option<i64>)> = ctx
         .db
         .prepare_cached(
-            "DELETE FROM trigger_events WHERE trigger_id=?1 AND state='dispatched' AND delivered_ms IS NULL
-               AND (created_ms<?2 OR id<=coalesce((SELECT w.id FROM trigger_events w
-                    WHERE w.trigger_id=?1 AND w.state='dispatched' AND w.delivered_ms IS NULL
-                    ORDER BY w.id DESC LIMIT 1 OFFSET ?3),0))
-             RETURNING batch",
+            "SELECT e.id,b.batch FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id
+             WHERE e.trigger_id=?1 AND e.state='dispatched' AND b.delivered_ms IS NULL
+               AND (e.created_ms<?2 OR e.id<=coalesce((SELECT x.id FROM trigger_events x
+                    JOIN trigger_event_batches xb ON xb.event=x.id
+                    WHERE x.trigger_id=?1 AND x.state='dispatched' AND xb.delivered_ms IS NULL
+                    ORDER BY x.id DESC LIMIT 1 OFFSET ?3),0))",
         )?
-        .query_map(params![trigger_id, ctx.now - KEEP_WAITING_MS, KEEP_WAITING], |row| row.get(0))?
+        .query_map(params![trigger_id, ctx.now - KEEP_WAITING_MS, KEEP_WAITING], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let dropped = batches.len();
+    for (event, _) in &gone {
+        ctx.db.execute("DELETE FROM trigger_event_batches WHERE event=?1", [event])?;
+        ctx.db.execute("DELETE FROM trigger_events WHERE id=?1", [event])?;
+    }
+    let dropped = gone.len();
     // A wake left with no events would list ones that are gone: it is not typed.
-    for batch in batches.into_iter().flatten().collect::<std::collections::BTreeSet<_>>() {
+    for batch in gone.into_iter().filter_map(|(_, batch)| batch).collect::<std::collections::BTreeSet<_>>() {
         ctx.db.execute(
             "UPDATE bot_outbox SET state='dropped',detail='Its trigger events were dropped past the keep limits.'
-             WHERE id=?1 AND state='pending' AND NOT EXISTS (SELECT 1 FROM trigger_events WHERE batch=?1)",
+             WHERE id=?1 AND state='pending' AND NOT EXISTS (SELECT 1 FROM trigger_event_batches WHERE batch=?1)",
             [batch],
         )?;
     }
     if dropped > 0 {
         ctx.db.execute(
-            "UPDATE triggers SET waiting_dropped=waiting_dropped+?2,dropped_total=dropped_total+?2 WHERE id=?1",
+            "INSERT INTO trigger_drops(trigger_id,waiting,total) VALUES (?1,?2,?2)
+             ON CONFLICT(trigger_id) DO UPDATE SET waiting=waiting+excluded.waiting,total=total+excluded.total",
             params![trigger_id, dropped as i64],
         )?;
     }
@@ -558,7 +567,7 @@ fn prune_waiting(ctx: &Ctx<'_>, trigger_id: i64) -> rusqlite::Result<usize> {
 /// How many turns the trigger's events started in the last day.
 fn turns_today(ctx: &Ctx<'_>, trigger_id: i64) -> rusqlite::Result<i64> {
     ctx.db.query_row(
-        "SELECT count(DISTINCT e.batch) FROM trigger_events e JOIN bot_outbox o ON o.id=e.batch
+        "SELECT count(DISTINCT b.batch) FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id JOIN bot_outbox o ON o.id=b.batch
          WHERE e.trigger_id=?1 AND o.state IN ('typing','typed') AND coalesce(o.typed_ms,o.created_ms)>=?2",
         params![trigger_id, ctx.now - DAY_MS],
         |row| row.get(0),
@@ -570,18 +579,18 @@ fn waiting_wake(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
     ctx.db
         .query_row(
             "SELECT o.id FROM bot_outbox o WHERE o.bot=?1 AND o.state='pending'
-               AND EXISTS (SELECT 1 FROM trigger_events e WHERE e.batch=o.id) ORDER BY o.id DESC LIMIT 1",
+               AND EXISTS (SELECT 1 FROM trigger_event_batches b WHERE b.batch=o.id) ORDER BY o.id DESC LIMIT 1",
             [owner],
             |row| row.get(0),
         )
         .optional()
 }
 
-/// The owner's (`?1`) waiting events that no live wake carries: new ones, ones past the cap, and ones whose
+/// Over `trigger_events e` joined to `trigger_event_batches b`: the owner's (`?1`) waiting events that no live wake carries: new ones, ones past the cap, and ones whose
 /// wake could not be typed.
 const LOOSE: &str = "e.trigger_id IN (SELECT id FROM triggers WHERE owner_bot=?1)
-    AND e.state='dispatched' AND e.delivered_ms IS NULL
-    AND (e.batch IS NULL OR NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=e.batch AND o.state IN ('pending','typing')))";
+    AND e.state='dispatched' AND b.delivered_ms IS NULL
+    AND (b.batch IS NULL OR NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=b.batch AND o.state IN ('pending','typing')))";
 
 /// Puts every loose waiting event of `owner` into its waiting wake, or into a new one when a trigger of
 /// those events is under its daily turn cap, and writes the wake's text. Returns the wake, or `None` when
@@ -593,7 +602,7 @@ fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
             let triggers: Vec<(i64, i64)> = ctx
                 .db
                 .prepare_cached(&format!(
-                    "SELECT DISTINCT t.id,t.daily_action_cap FROM trigger_events e JOIN triggers t ON t.id=e.trigger_id
+                    "SELECT DISTINCT t.id,t.daily_action_cap FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id JOIN triggers t ON t.id=e.trigger_id
                      WHERE {LOOSE}"
                 ))?
                 .query_map([owner], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -621,7 +630,7 @@ fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
         }
     };
     ctx.db.execute(
-        &format!("UPDATE trigger_events AS e SET batch=?2 WHERE {LOOSE}"),
+        &format!("UPDATE trigger_event_batches AS b SET batch=?2 FROM trigger_events AS e WHERE e.id=b.event AND {LOOSE}"),
         params![owner, row],
     )?;
     let text = batch_wake_text(ctx, row)?;
@@ -639,8 +648,8 @@ pub(crate) fn release_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let waiting: Vec<(i64, String)> = ctx
         .db
         .prepare_cached(
-            "SELECT DISTINCT t.id,t.owner_bot FROM trigger_events e JOIN triggers t ON t.id=e.trigger_id
-             WHERE e.state='dispatched' AND e.delivered_ms IS NULL",
+            "SELECT DISTINCT t.id,t.owner_bot FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id JOIN triggers t ON t.id=e.trigger_id
+             WHERE e.state='dispatched' AND b.delivered_ms IS NULL",
         )?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
@@ -649,8 +658,8 @@ pub(crate) fn release_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         let dropped = prune_waiting(ctx, trigger)?;
         let loose: bool = ctx.db.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM trigger_events e WHERE {LOOSE}
-                   AND (e.batch IS NULL OR (SELECT created_ms FROM bot_outbox WHERE id=e.batch)<=?2))"
+                "SELECT EXISTS(SELECT 1 FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id WHERE {LOOSE}
+                   AND (b.batch IS NULL OR (SELECT created_ms FROM bot_outbox WHERE id=b.batch)<=?2))"
             ),
             params![owner, ctx.now - 3_600_000],
             |row| row.get(0),
@@ -685,7 +694,8 @@ fn listed(ctx: &Ctx<'_>, filter: &str, value: i64, limit: usize, offset: usize) 
     ctx.db
         .prepare_cached(&format!(
             "SELECT e.id,e.trigger_id,t.name,t.source_kind,e.severity,e.summary,e.payload_json,e.created_ms
-             FROM trigger_events e JOIN triggers t ON t.id=e.trigger_id WHERE {filter} ORDER BY e.id LIMIT ?2 OFFSET ?3"
+             FROM trigger_events e JOIN triggers t ON t.id=e.trigger_id LEFT JOIN trigger_event_batches b ON b.event=e.id
+             WHERE {filter} ORDER BY e.id LIMIT ?2 OFFSET ?3"
         ))?
         .query_map(params![value, limit as i64, offset as i64], |row| {
             Ok(Listed {
@@ -731,8 +741,8 @@ fn batch_line(ctx: &Ctx<'_>, event: &Listed) -> String {
 
 /// The text of the wake that carries `row`'s events.
 fn batch_wake_text(ctx: &Ctx<'_>, row: i64) -> rusqlite::Result<String> {
-    let total: i64 = ctx.db.query_row("SELECT count(*) FROM trigger_events WHERE batch=?1", [row], |r| r.get(0))?;
-    let shown = listed(ctx, "e.batch=?1", row, BATCH_LIST, 0)?;
+    let total: i64 = ctx.db.query_row("SELECT count(*) FROM trigger_event_batches WHERE batch=?1", [row], |r| r.get(0))?;
+    let shown = listed(ctx, "b.batch=?1", row, BATCH_LIST, 0)?;
     let Some(first) = shown.first() else {
         return Ok(String::new());
     };
@@ -741,7 +751,7 @@ fn batch_wake_text(ctx: &Ctx<'_>, row: i64) -> rusqlite::Result<String> {
     let triggers: Vec<Trigger> = ctx
         .db
         .prepare_cached(&format!(
-            "SELECT {TRIGGER_COLS} FROM triggers WHERE id IN (SELECT trigger_id FROM trigger_events WHERE batch=?1) ORDER BY id"
+            "SELECT {TRIGGER_COLS} FROM triggers WHERE id IN (SELECT e.trigger_id FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id WHERE b.batch=?1) ORDER BY id"
         ))?
         .query_map([row], |r| read_trigger(ctx.db, r))?
         .collect::<Result<_, _>>()?;
@@ -837,12 +847,12 @@ fn single_wake_text(trigger: &Trigger, event: &Listed) -> String {
 /// start again from zero.
 pub(crate) fn batch_typed(ctx: &Ctx<'_>, row: i64) -> rusqlite::Result<()> {
     if ctx.db.execute(
-        "UPDATE trigger_events SET delivered_ms=?2,updated_ms=?2 WHERE batch=?1 AND delivered_ms IS NULL",
+        "UPDATE trigger_event_batches SET delivered_ms=?2 WHERE batch=?1 AND delivered_ms IS NULL",
         params![row, ctx.now],
     )? > 0
     {
         ctx.db.execute(
-            "UPDATE triggers SET waiting_dropped=0 WHERE id IN (SELECT trigger_id FROM trigger_events WHERE batch=?1)",
+            "UPDATE trigger_drops SET waiting=0 WHERE trigger_id IN (SELECT e.trigger_id FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id WHERE b.batch=?1)",
             [row],
         )?;
     }
@@ -851,7 +861,7 @@ pub(crate) fn batch_typed(ctx: &Ctx<'_>, row: i64) -> rusqlite::Result<()> {
 
 /// Whether this outbox row is a wake that carries trigger events.
 pub(crate) fn is_batch(db: &Connection, row: i64) -> rusqlite::Result<bool> {
-    db.query_row("SELECT EXISTS(SELECT 1 FROM trigger_events WHERE batch=?1)", [row], |r| r.get(0))
+    db.query_row("SELECT EXISTS(SELECT 1 FROM trigger_event_batches WHERE batch=?1)", [row], |r| r.get(0))
 }
 
 /// The events of the batch that carries `event_id`, a page at a time, for the trigger owner or the main bot.
@@ -864,7 +874,8 @@ pub(crate) fn batch_text(
     let Some((batch, owner)): Option<(Option<i64>, String)> = ctx
         .db
         .query_row(
-            "SELECT e.batch,t.owner_bot FROM trigger_events e JOIN triggers t ON t.id=e.trigger_id WHERE e.id=?1",
+            "SELECT b.batch,t.owner_bot FROM trigger_events e JOIN triggers t ON t.id=e.trigger_id
+             LEFT JOIN trigger_event_batches b ON b.event=e.id WHERE e.id=?1",
             [event_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -880,8 +891,8 @@ pub(crate) fn batch_text(
     }
     let (shown, total) = match batch {
         Some(batch) => (
-            listed(ctx, "e.batch=?1", batch, EVENTS_PAGE, offset)?,
-            ctx.db.query_row("SELECT count(*) FROM trigger_events WHERE batch=?1", [batch], |r| r.get::<_, i64>(0))?,
+            listed(ctx, "b.batch=?1", batch, EVENTS_PAGE, offset)?,
+            ctx.db.query_row("SELECT count(*) FROM trigger_event_batches WHERE batch=?1", [batch], |r| r.get::<_, i64>(0))?,
         ),
         None => (listed(ctx, "e.id=?1", event_id, 1, offset)?, 1),
     };
@@ -948,14 +959,15 @@ pub(crate) fn record_outcome(
     // The outcome is the batch's: every event that came in the same wake closes with it.
     let closed = ctx.db.execute(
         "UPDATE trigger_events SET state=?2,outcome_summary=?3,updated_ms=?4
-         WHERE id=?1 OR (?5 IS NOT NULL AND batch=?5 AND state NOT IN ('suppressed','ignored'))",
+         WHERE id=?1 OR (?5 IS NOT NULL AND state NOT IN ('suppressed','ignored')
+               AND id IN (SELECT event FROM trigger_event_batches WHERE batch=?5))",
         params![event_id, status, summary, ctx.now, event.batch],
     )?;
     let mut triggers = vec![trigger];
     if let Some(batch) = event.batch {
         let others: Vec<i64> = ctx
             .db
-            .prepare_cached("SELECT DISTINCT trigger_id FROM trigger_events WHERE batch=?1 AND trigger_id!=?2 ORDER BY trigger_id")?
+            .prepare_cached("SELECT DISTINCT e.trigger_id FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id WHERE b.batch=?1 AND e.trigger_id!=?2 ORDER BY e.trigger_id")?
             .query_map(params![batch, event.trigger_id], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         for id in others {
@@ -1828,7 +1840,7 @@ mod tests {
     fn wakes(history: &crate::history::History, bot: &str) -> Vec<(i64, String, String, String, i64)> {
         history.db().unwrap().prepare(
             "SELECT id,state,cause,text,give_up_ms FROM bot_outbox o WHERE bot=?1
-             AND EXISTS (SELECT 1 FROM trigger_events WHERE batch=o.id) ORDER BY id").unwrap()
+             AND EXISTS (SELECT 1 FROM trigger_event_batches WHERE batch=o.id) ORDER BY id").unwrap()
             .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap()
             .collect::<Result<_, _>>().unwrap()
     }
@@ -1839,7 +1851,7 @@ mod tests {
 
     fn waiting(history: &crate::history::History, trigger: i64) -> i64 {
         history.db().unwrap().query_row(
-            "SELECT count(*) FROM trigger_events WHERE trigger_id=?1 AND state='dispatched' AND delivered_ms IS NULL",
+            "SELECT count(*) FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id WHERE e.trigger_id=?1 AND e.state='dispatched' AND b.delivered_ms IS NULL",
             [trigger], |r| r.get(0)).unwrap()
     }
 
