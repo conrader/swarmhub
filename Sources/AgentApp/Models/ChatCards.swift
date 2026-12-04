@@ -33,17 +33,29 @@ struct ChoiceFallback: Equatable, Hashable {
         return "If you don't answer, \(option) in \(Self.span(Int((left / 60).rounded(.up))))"
     }
 
-    /// Words of an option only the person may allow; the server never sends such a default (`needs_consent` in
-    /// `card_defaults.rs`, the same list), so the card promises no countdown for it.
-    private static let consentWords: Set<String> = [
-        "push", "pushes", "pay", "pays", "send", "sends", "ok", "okay", "yes", "tak", "approve", "approved", "accept",
-        "confirm", "proceed", "usuń", "usun", "wyślij", "wyslij", "wysłać", "zapłać", "zaplac", "zatwierdź", "zatwierdz",
-        "potwierdź", "potwierdz", "zgoda", "akceptuj", "go-ahead", "lgtm"]
-    private static let consentStems = ["merg", "zmerg", "releas", "wydaj", "wydać", "publish", "opublik", "deploy", "wdroż",
-                                       "wdroz", "delet", "pushed", "approv"]
+    /// What a default may start with: the server sends an option for the person only if every part of it holds
+    /// back, undoes or leaves things (`safe_default` in `HerdrWorkspace/src/bots/card_defaults.rs`; the same lists,
+    /// which `ChoiceDeadlineTests` checks against that file). Any other default is shown and never sent.
+    static let safeStarts = ["hold", "wait", "skip", "revert", "rollback", "cancel", "abort", "stop", "pause", "keep", "leave",
+                             "postpone", "wstrzymaj", "poczekaj", "czekaj", "pomiń", "pomin", "cofnij", "anuluj", "zatrzymaj", "zostaw"]
+    static let safePairs = ["roll back", "do nothing", "do not", "not now", "nic nie"]
+    static let negations = ["don't", "dont", "never", "not", "nie"]
+    static let joins = ["and", "then", "but", "plus", "also", "i", "oraz", "potem", "następnie"]
+
     var needsConsent: Bool {
-        option.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "-") }.map(String.init)
-            .contains { Self.consentWords.contains($0) || Self.consentStems.contains(where: $0.hasPrefix) }
+        let lowered = option.lowercased().replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "‘", with: "'")
+        var parts: [[String]] = [[]]
+        for raw in lowered.split(whereSeparator: \.isWhitespace).map(String.init) {
+            let breaks = raw.hasSuffix(",") || raw.hasSuffix(";") || ["&", "+", "/"].contains(raw)
+            let word = raw.trimmingCharacters(in: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'#")).inverted)
+            if Self.joins.contains(word) { parts.append([]) } else if !word.isEmpty { parts[parts.count - 1].append(word) }
+            if breaks { parts.append([]) }
+        }
+        let clauses = parts.filter { !$0.isEmpty }
+        return clauses.isEmpty || !clauses.allSatisfy { part in
+            Self.safeStarts.contains(part[0]) || Self.negations.contains(part[0])
+                || (part.count > 1 && Self.safePairs.contains("\(part[0]) \(part[1])"))
+        }
     }
     /// For a default that needs the person's OK: shown, never sent.
     var consentNotice: String { "Suggested: \(option) (needs your answer; it is never chosen for you)" }

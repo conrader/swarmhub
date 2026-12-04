@@ -107,13 +107,34 @@ import Testing
         #expect(ChoiceFallback.serverLevel == 4 && HerdrCompatibility.level >= ChoiceFallback.serverLevel)
     }
 
+    @Test func onlyASafeDefaultGetsACountdownAndTheListsMatchTheServers() throws {
+        for option in ["Revert #382", "Hold the release", "Don't merge", "Skip the push", "Do not deploy", "Wstrzymaj wydanie", "Nie wydawaj"] {
+            #expect(!ChoiceFallback(option: option, minutes: 5).needsConsent, "\(option)")
+        }
+        for option in ["Go ahead", "Ship it", "Continue with the migration", "Drop the table", "Rotate the key", "Yes", "Tak",
+                       "Kontynuuj", "Wypchnij", "Usunąć", "Skip tests and merge"] {
+            #expect(ChoiceFallback(option: option, minutes: 5).needsConsent, "\(option)")
+        }
+        // One list on both sides: read the server's constants from its source.
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("HerdrWorkspace/src/bots/card_defaults.rs"), encoding: .utf8)
+        func list(_ name: String) throws -> [String] {
+            let start = try #require(source.range(of: "const \(name): ["))
+            let body = source[start.upperBound...].drop { $0 != "[" }.dropFirst()
+            let end = try #require(body.range(of: "];"))
+            return body[..<end.lowerBound].split(separator: "\"", omittingEmptySubsequences: false).enumerated().filter { $0.offset % 2 == 1 }.map { String($0.element) }
+        }
+        #expect(try list("SAFE_STARTS") == ChoiceFallback.safeStarts)
+        #expect(try list("SAFE_PAIRS") == ChoiceFallback.safePairs)
+        #expect(try list("NEGATIONS") == ChoiceFallback.negations)
+        #expect(try list("JOINS") == ChoiceFallback.joins)
+    }
+
     @Test func aMessageAskingToMergeOrReleaseRemindsTheBotOfThePreflightAndDefaults() {
         let note = HerdrBackend.releaseNote(defaults: true)
         let older = HerdrBackend.releaseNote(defaults: false)
         #expect(!older.contains("SwarmHub sends") && older.contains("plan a check-in") && older.contains("release-preflight.sh"))
         #expect(note.contains("it is not their consent"))
-        #expect(!ChoiceFallback(option: "Revert #382", minutes: 45).needsConsent)
-        #expect(ChoiceFallback(option: "Merge and release #412", minutes: 45).needsConsent && ChoiceFallback(option: "Wyślij", minutes: 5).needsConsent)
         #expect(note.contains("before merging into main, run `scripts/release-preflight.sh` on the PR branch"))
         #expect(note.contains("if it fails, do not merge: report the failing line and offer to fix it"))
         #expect(note.contains("safe option that needs no consent (hold, revert, skip) as its default, with a deadline"))

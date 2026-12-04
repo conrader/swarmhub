@@ -1441,7 +1441,7 @@ pub(crate) fn on_reply(
 ) -> rusqlite::Result<()> {
     let db = ctx.db;
     // A card in the reply that has a default is the server's to send when nobody answers it.
-    super::card_defaults::record(ctx, bot, key, reply, text)?;
+    super::card_defaults::record_isolated(ctx, bot, key, reply, text);
     // The turn that ends with this reply began after the reply before it, or after the person's last Stop.
     let previous: i64 = db.query_row(
         "SELECT max(coalesce((SELECT max(id) FROM journal WHERE reply_for=?1 AND kind='reply' AND id<?2

@@ -168,25 +168,50 @@ pub(crate) fn span(minutes: i64) -> String {
     }
 }
 
-/// Words of an option that does something only the person may allow (English and Polish): such an option is never
-/// sent as a default, because silence is not consent. Matched as whole words, or as stems for the longer ones.
-const CONSENT_WORDS: [&str; 30] = [
-    "push", "pushes", "pay", "pays", "send", "sends", "ok", "okay", "yes", "tak", "approve", "approved", "accept",
-    "confirm", "proceed", "usuń", "usun", "wyślij", "wyslij", "wysłać", "zapłać", "zaplac", "zatwierdź", "zatwierdz",
-    "potwierdź", "potwierdz", "zgoda", "akceptuj", "go-ahead", "lgtm",
+/// What a default may start with (English and Polish): an option is sent for the person only if every part of it
+/// holds back, undoes or leaves things. Everything else is refused, because silence is not consent. The app keeps
+/// the same lists (`ChoiceFallback` in `ChatCards.swift`; a test there checks they match).
+pub(crate) const SAFE_STARTS: [&str; 21] = [
+    "hold", "wait", "skip", "revert", "rollback", "cancel", "abort", "stop", "pause", "keep", "leave", "postpone",
+    "wstrzymaj", "poczekaj", "czekaj", "pomiń", "pomin", "cofnij", "anuluj", "zatrzymaj", "zostaw",
 ];
-const CONSENT_STEMS: [&str; 13] = [
-    "merg", "zmerg", "releas", "wydaj", "wydać", "publish", "opublik", "deploy", "wdroż", "wdroz", "delet", "pushed", "approv",
-];
+/// Two-word starts that are safe as a whole.
+pub(crate) const SAFE_PAIRS: [&str; 5] = ["roll back", "do nothing", "do not", "not now", "nic nie"];
+/// Starts that negate whatever follows ("Don't merge", "Nie wydawaj"): safe even though they name the action.
+pub(crate) const NEGATIONS: [&str; 5] = ["don't", "dont", "never", "not", "nie"];
+/// What joins two actions in one option ("Skip tests and merge"): each part must be safe on its own.
+pub(crate) const JOINS: [&str; 9] = ["and", "then", "but", "plus", "also", "i", "oraz", "potem", "następnie"];
 
-/// Whether an option does something that needs the person's OK ("Merge and release #412", "Push the image",
-/// "Wyślij maila", "OK"). "Revert #382", "Hold", "Skip it" do not.
-pub(crate) fn needs_consent(option: &str) -> bool {
-    option
-        .to_lowercase()
-        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
-        .filter(|word| !word.is_empty())
-        .any(|word| CONSENT_WORDS.contains(&word) || CONSENT_STEMS.iter().any(|stem| word.starts_with(stem)))
+/// Whether an option may be sent as a default without the person: each of its parts starts with a safe verb or a
+/// negation ("Revert #382", "Hold the release", "Skip the push", "Don't merge", "Wstrzymaj wydanie").
+pub(crate) fn safe_default(option: &str) -> bool {
+    let lowered = option.to_lowercase().replace(['’', '‘'], "'");
+    let mut parts: Vec<Vec<String>> = vec![Vec::new()];
+    for raw in lowered.split_whitespace() {
+        let breaks = raw.ends_with([',', ';']) || ["&", "+", "/"].contains(&raw);
+        let word: String = raw.trim_matches(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '#')).to_owned();
+        if JOINS.contains(&word.as_str()) {
+            parts.push(Vec::new());
+        } else if !word.is_empty() {
+            parts.last_mut().unwrap().push(word);
+        }
+        if breaks {
+            parts.push(Vec::new());
+        }
+    }
+    let parts: Vec<&Vec<String>> = parts.iter().filter(|part| !part.is_empty()).collect();
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            let pair = part.get(1).map(|second| format!("{} {second}", part[0]));
+            SAFE_STARTS.contains(&part[0].as_str())
+                || NEGATIONS.contains(&part[0].as_str())
+                || pair.is_some_and(|pair| SAFE_PAIRS.contains(&pair.as_str()))
+        })
+}
+
+/// A question as written again later: same words, any case, spacing or end punctuation.
+fn same_question(question: &str) -> String {
+    question.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(['?', '.', '!', ':']).to_owned()
 }
 
 /// What the bot is told, once, when its card's default was refused.
@@ -212,7 +237,7 @@ pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str
         .unwrap_or(ctx.now);
     let mut added = 0;
     for card in &cards {
-        let refuse = needs_consent(&card.option);
+        let refuse = !safe_default(&card.option);
         let inserted = ctx.db.execute(
             "INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?11,?10) ON CONFLICT(reply,card) DO NOTHING",
@@ -222,18 +247,43 @@ pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str
         if inserted == 0 {
             continue;
         }
+        // The same question asked again: only its newest card decides (a refused one leaves no default at all).
+        let older: Vec<(i64, String)> = ctx
+            .db
+            .prepare_cached("SELECT id,question FROM bot_card_defaults WHERE bot=?1 AND state='waiting' AND reply<?2")?
+            .query_map(params![bot.id, reply], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (old, question) in older {
+            if same_question(&question) == same_question(&card.question) {
+                ctx.db.execute(
+                    "UPDATE bot_card_defaults SET state='superseded',settled_ms=?2 WHERE id=?1 AND state='waiting'",
+                    params![old, ctx.now],
+                )?;
+            }
+        }
         if refuse {
             rules::post(ctx, Post { bot: &bot.id, text: &refused(&card.option), cause: "note", ..Post::default() })?;
             continue;
         }
         added += 1;
-        // The same question asked again: only its newest card keeps a default.
-        ctx.db.execute(
-            "UPDATE bot_card_defaults SET state='superseded',settled_ms=?3 WHERE bot=?1 AND state='waiting' AND reply<?2",
-            params![bot.id, reply, ctx.now],
-        )?;
     }
     Ok(added)
+}
+
+/// `record` for the reply reader: an error is logged and undone alone, and the reply is handled as if the card had
+/// no default.
+pub(crate) fn record_isolated(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str) {
+    if ctx.db.execute_batch("SAVEPOINT card_record").is_err() {
+        return;
+    }
+    let undo = match record(ctx, bot, key, reply, text) {
+        Ok(_) => "RELEASE card_record",
+        Err(error) => {
+            eprintln!("SwarmHub could not record a choice card's default ({error}); the card stays a plain question.");
+            "ROLLBACK TO card_record; RELEASE card_record"
+        }
+    };
+    let _ = ctx.db.execute_batch(undo);
 }
 
 /// What the bot's agent reads: the answer exactly as the app's click sends it (`modelText`: the quote, then the
@@ -317,15 +367,21 @@ pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             continue;
         }
         // The bot spoke after the deadline (a check-in that already did the default, a new question): it moved on.
-        // Or another card's default already went to it after this card came.
-        let moved_on: bool = ctx.db.query_row(
+        // Or the same question's default already went to it after this card came.
+        let spoke: bool = ctx.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM journal r JOIN journal l ON l.launch_key=r.reply_for
-              WHERE l.agent=?1 AND r.kind='reply' AND r.id>?2 AND r.at_ms>=?3)
-             OR EXISTS(SELECT 1 FROM bot_card_defaults WHERE bot=?4 AND id!=?5 AND state IN ('queued','sent')
-              AND settled_ms>=?6)",
-            params![bot.agent_name, reply, due_ms, bot.id, id, posted_ms],
+              WHERE l.agent=?1 AND r.kind='reply' AND r.id>?2 AND r.at_ms>=?3)",
+            params![bot.agent_name, reply, due_ms],
             |row| row.get(0),
         )?;
+        let answered_before: Vec<String> = ctx
+            .db
+            .prepare_cached(
+                "SELECT question FROM bot_card_defaults WHERE bot=?1 AND id!=?2 AND state IN ('queued','sent') AND settled_ms>=?3",
+            )?
+            .query_map(params![bot.id, id, posted_ms], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let moved_on = spoke || answered_before.iter().any(|other| same_question(other) == same_question(&question));
         if moved_on {
             settle("superseded", None)?;
             continue;
@@ -540,11 +596,15 @@ mod tests {
 
     #[test]
     fn a_default_that_needs_the_persons_ok_is_refused_and_the_bot_told_once() {
-        assert!(!needs_consent("Revert #382") && !needs_consent("Hold") && !needs_consent("Skip it") && !needs_consent("Wstrzymaj"));
-        for option in ["Merge and release #412", "Push the image", "Release 0.8.153 without it", "Deploy to prod", "OK",
-                       "Yes", "Delete the old branch", "Send the email", "Zmerguj i wydaj", "Wyślij maila", "Usuń pliki",
-                       "Zatwierdź", "Publish the post", "Pay the invoice"] {
-            assert!(needs_consent(option), "{option}");
+        for option in ["Revert #382", "Hold the release", "Don't merge", "Skip the push", "Do not deploy", "Wstrzymaj wydanie",
+                       "Nie wydawaj", "Hold", "Roll back to 0.8.152", "Do nothing", "Not now", "Nic nie rób", "Wait, then skip it",
+                       "Don’t merge yet", "Cofnij #382 i poczekaj"] {
+            assert!(safe_default(option), "{option}");
+        }
+        for option in ["Go ahead", "Ship it", "Continue with the migration", "Drop the table", "Rotate the key", "Yes", "Tak",
+                       "Kontynuuj", "Wypchnij", "Usunąć", "Skip tests and merge", "Merge and release #412", "OK", "",
+                       "Hold, then release", "Revert #382 i wydaj"] {
+            assert!(!safe_default(option), "{option}");
         }
         let f = Fixture::new();
         let card = "```choices\nMerge #412?\n- Merge and release #412\n- Hold\ndefault: Merge and release #412\ndeadline: 30m\n```";
@@ -575,11 +635,45 @@ mod tests {
         let bot = testing::bot(&f.history, "Jarvis");
         testing::at(&f.history, NOON + 56 * MINUTE, &f.set, |ctx| {
             ctx.db.execute("INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms)
-                VALUES (?1,?2,999999,0,'Old?','Hold',5,?3,?4,'waiting',?3)", params![bot.id, f.key, NOON + 20 * MINUTE, NOON + 25 * MINUTE])
+                VALUES (?1,?2,999999,0,'push the image,  or release without the browser box','Hold',5,?3,?4,'waiting',?3)", params![bot.id, f.key, NOON + 20 * MINUTE, NOON + 25 * MINUTE])
         });
         f.outbox_ends("typed", NOON + 57 * MINUTE);
         assert_eq!(f.fire(NOON + 58 * MINUTE), 0);
         assert_eq!(f.states(), ["superseded", "sent", "superseded"]);
+    }
+
+    #[test]
+    fn only_the_same_question_asked_again_is_superseded() {
+        let f = Fixture::new();
+        f.reply(CARD, NOON);
+        // Another question keeps its own default.
+        f.reply("```choices\nRun the slow tests tonight?\n- Run them\n- Skip them\ndefault: Skip them\ndeadline: 2h\n```", NOON + MINUTE);
+        assert_eq!(f.states(), ["waiting", "waiting"]);
+        // The first question again, now with a default that needs the person: refused, and the older default goes too.
+        f.reply(&CARD.replace("default: Revert #382", "default: Push the image (needs your OK)"), NOON + 2 * MINUTE);
+        assert_eq!(f.states(), ["superseded", "waiting", "refused"]);
+    }
+
+    #[test]
+    fn every_state_the_code_writes_is_allowed_by_the_table() {
+        let f = Fixture::new();
+        let db = f.history.db().unwrap();
+        for (index, state) in ["waiting", "queued", "sent", "expired", "answered", "superseded", "gone", "refused"].iter().enumerate() {
+            db.execute("INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms)
+                VALUES ('jarvis-id','k',?1,0,'Q','Hold',5,0,0,?2,0)", params![index as i64 + 1, state]).unwrap();
+        }
+        assert!(db.execute("INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms)
+            VALUES ('jarvis-id','k',99,0,'Q','Hold',5,0,0,'other',0)", []).is_err());
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_recorded_does_not_stop_the_reply() {
+        let f = Fixture::new();
+        f.history.db().unwrap().execute_batch("ALTER TABLE bot_card_defaults RENAME COLUMN question TO broken").unwrap();
+        // The reply is still handled (on_reply returns, its other work stays); the card is only logged.
+        f.reply(CARD, NOON);
+        f.history.db().unwrap().execute_batch("ALTER TABLE bot_card_defaults RENAME COLUMN broken TO question").unwrap();
+        assert!(f.states().is_empty());
     }
 
     #[test]
