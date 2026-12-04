@@ -1,0 +1,769 @@
+//! The agent's browser tool: `swarmhub-herdr mcp-browser` pipes the agent's MCP stdio to the
+//! bridge's `browser.sock`, and the bridge relays it to the bot's box (Playwright MCP).
+
+use super::{Boxes, Service};
+use crate::{Workspace, bots::Who};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fs,
+    io::{self, BufRead as _, Read as _, Write as _},
+    os::unix::fs::FileTypeExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream, tcp, unix},
+    sync::{Semaphore, mpsc},
+    task::JoinHandle,
+    time::timeout,
+};
+
+/// The longest JSON-RPC line either way (screenshots travel inline).
+const LINE_LIMIT: usize = 4 * 1024 * 1024;
+/// The first line, `{"launch":"<key>"}`, is short and comes at once.
+const HELLO_LIMIT: usize = 256;
+const HELLO_WAIT: Duration = Duration::from_secs(3);
+/// Browser sessions live as long as their agent, so this is far above the helpers' 8.
+const SESSIONS: usize = 32;
+/// How long a restarted box may take to answer the replayed `initialize`.
+const REPLAY_WAIT: Duration = Duration::from_secs(30);
+
+/// How much of a too-long line is kept to find the id of the request it answers.
+const TOO_LONG_HEAD: usize = 1024;
+/// How much more of a too-long line is read to find its end.
+const TOO_LONG_SCAN: usize = 64 * 1024 * 1024;
+/// Protocol versions answered locally; the second is used when the client asks for another.
+const PROTOCOLS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"];
+
+const STOPPED: &str = "The browser box stopped during this call; try again.";
+const TOO_LARGE: &str = "The browser's answer was too large (over 4 MiB); ask for a smaller screenshot or a snapshot instead.";
+const HELPERS: &str = "Helpers have no browser yet.";
+const NOT_A_BOT: &str = "This session does not belong to a SwarmHub bot.";
+const PAUSED: &str = "A person has control of the browser; wait and try again.";
+const NO_WORKSPACE: &str = "The SwarmHub workspace is not running, so the browser is unavailable.";
+const NO_ANSWER: &str = "The SwarmHub workspace did not answer the browser tool.";
+
+/// Who a launch key belongs to: the bot's id, or the refusal to send.
+pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
+
+pub(crate) fn socket_path(journal: &Path) -> PathBuf {
+    journal.with_file_name("browser.sock")
+}
+
+// MARK: The agent's side (`swarmhub-herdr mcp-browser`)
+
+/// The MCP server agents start for the browser: pipes stdin and stdout through `browser.sock`.
+/// Prints nothing of its own on stdout; a refusal goes to stderr and the exit code is 1.
+pub(crate) fn client() -> Result<(), Box<dyn Error>> {
+    let (journal, key) = crate::agent::session()?;
+    if let Err(why) = run_client(&socket_path(&journal), &key, io::stdin(), io::stdout()) {
+        eprintln!("{why}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// How long the client keeps trying to reach a bridge that went away (a restart), and how often.
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+const RETRY_MOST: Duration = Duration::from_secs(5);
+const RETRY_FOR: Duration = Duration::from_secs(120);
+const RESTARTED: &str = "The bridge restarted during this call; try again.";
+
+/// What the client's two threads share: the bridge connection of the moment, the session's
+/// opening (replayed to a new bridge), and the requests the bridge has not answered yet.
+#[derive(Default)]
+struct ClientState {
+    upstream: Option<std::os::unix::net::UnixStream>,
+    /// Lines the agent sent while no bridge was connected; they go to the next one.
+    waiting: Vec<Vec<u8>>,
+    initialize: Option<Value>,
+    initialized: Option<Value>,
+    /// Requests sent to the current bridge, by their id as JSON text.
+    pending: HashMap<String, (Value, String)>,
+    input_done: bool,
+}
+
+enum Opened {
+    Refused(String),
+    Unreachable(String),
+}
+
+/// Connects to `browser.sock` and passes the hello; the reader is positioned after the `ok` line.
+fn open_bridge(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), Opened> {
+    let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+    let mut hello = serde_json::to_vec(&json!({ "launch": key })).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
+    hello.push(b'\n');
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    (&stream).write_all(&hello).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+    let mut reader = io::BufReader::new(stream.try_clone().map_err(|e| Opened::Unreachable(e.to_string()))?);
+    let mut first = Vec::new();
+    (&mut reader).take(4096).read_until(b'\n', &mut first).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
+    let first: Value = serde_json::from_slice(&first).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
+    if let Some(refused) = first["refused"].as_str() {
+        return Err(Opened::Refused(refused.to_string()));
+    }
+    if first["ok"] != true {
+        return Err(Opened::Unreachable(NO_ANSWER.into()));
+    }
+    let _ = stream.set_read_timeout(None);
+    Ok((stream, reader))
+}
+
+fn line_of(message: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(message).unwrap_or_default();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// Pipes the agent's lines to the bridge and the bridge's lines back. When the bridge goes away
+/// (a restart), the requests it owed are answered with an error and the client connects again,
+/// replaying the session's `initialize` (its answer is not passed on) and `initialized`.
+fn run_client(socket: &Path, key: &str, input: impl io::Read + Send + 'static, mut output: impl io::Write) -> Result<(), String> {
+    let (stream, mut reader) = open_bridge(socket, key).map_err(|(Opened::Refused(why) | Opened::Unreachable(why))| why)?;
+    let state = Arc::new(std::sync::Mutex::new(ClientState { upstream: Some(stream), ..ClientState::default() }));
+    let feeding = state.clone();
+    std::thread::spawn(move || feed(input, &feeding));
+    let mut replays: u64 = 0;
+    let mut replay_id: Option<Value> = None;
+    loop {
+        let mut line = Vec::new();
+        let read = reader.read_until(b'\n', &mut line);
+        if matches!(read, Ok(n) if n > 0) {
+            let message: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+            if message.get("method").is_none()
+                && let Some(id) = message.get("id")
+            {
+                if replay_id.as_ref() == Some(id) {
+                    replay_id = None;
+                    continue; // The answer to the replayed initialize: the agent already has one.
+                }
+                state.lock().unwrap().pending.remove(&id.to_string());
+            }
+            if output.write_all(&line).and_then(|()| output.flush()).is_err() {
+                return Ok(());
+            }
+            continue;
+        }
+        // The bridge went away. Without more input from the agent, the session is simply over.
+        let owed: Vec<(Value, String)> = {
+            let mut s = state.lock().unwrap();
+            if s.input_done {
+                return Ok(());
+            }
+            s.upstream = None;
+            s.waiting.clear();
+            s.pending.drain().map(|(_, request)| request).collect()
+        };
+        for (id, method) in owed {
+            if output.write_all(&line_of(&failed(&id, &method, RESTARTED))).and_then(|()| output.flush()).is_err() {
+                return Ok(());
+            }
+        }
+        let (stream, next) = reconnect(socket, key)?;
+        reader = next;
+        let mut s = state.lock().unwrap();
+        let mut stream = stream;
+        let mut opening = Vec::new();
+        if let Some(mut initialize) = s.initialize.clone() {
+            replays += 1;
+            let id = Value::String(format!("swarmhub-client-replay-{replays}"));
+            initialize["id"] = id.clone();
+            replay_id = Some(id);
+            opening.extend(line_of(&initialize));
+        }
+        if let Some(initialized) = &s.initialized {
+            opening.extend(line_of(initialized));
+        }
+        // What the agent sent meanwhile follows the opening.
+        for waiting in s.waiting.drain(..) {
+            opening.extend(waiting);
+        }
+        if stream.write_all(&opening).is_err() {
+            continue; // Gone again: the next read sees it.
+        }
+        if s.input_done {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        s.upstream = Some(stream);
+    }
+}
+
+/// Tries to reach the bridge again, with growing pauses, for up to `RETRY_FOR`.
+fn reconnect(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), String> {
+    let deadline = std::time::Instant::now() + RETRY_FOR;
+    let mut pause = RETRY_FIRST;
+    loop {
+        std::thread::sleep(pause);
+        match open_bridge(socket, key) {
+            Ok(opened) => return Ok(opened),
+            Err(Opened::Refused(why)) => return Err(why),
+            Err(Opened::Unreachable(why)) if std::time::Instant::now() >= deadline => return Err(why),
+            Err(Opened::Unreachable(_)) => pause = (pause * 2).min(RETRY_MOST),
+        }
+    }
+}
+
+/// The agent's side: each line is noted (opening, requests) and sent to the bridge of the moment,
+/// or kept for the next one while there is none. Only this thread writes to a published bridge
+/// connection; the reconnecting thread writes the opening and kept lines before publishing it.
+fn feed(input: impl io::Read, state: &std::sync::Mutex<ClientState>) {
+    let mut input = io::BufReader::new(input);
+    loop {
+        let mut line = Vec::new();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let message: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+        let mut s = state.lock().unwrap();
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            match method {
+                "initialize" => s.initialize = Some(message.clone()),
+                "notifications/initialized" => s.initialized = Some(message.clone()),
+                _ => {}
+            }
+            if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
+                s.pending.insert(id.to_string(), (id.clone(), method.to_string()));
+            }
+        }
+        // Written outside the lock: a bridge slow to read must not stop answers from being noted.
+        let Some(mut up) = s.upstream.as_ref().and_then(|up| up.try_clone().ok()) else {
+            s.waiting.push(line);
+            continue;
+        };
+        drop(s);
+        // A failed write is a bridge that went away: the request is answered when that is noticed.
+        let _ = up.write_all(&line);
+    }
+    let mut s = state.lock().unwrap();
+    s.input_done = true;
+    if let Some(up) = &s.upstream {
+        let _ = up.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+// MARK: The bridge's side
+
+fn bot_of(who: Option<Who>) -> Result<String, &'static str> {
+    match who {
+        Some(Who::Bot(bot)) => Ok(bot.id),
+        Some(Who::Helper) => Err(HELPERS),
+        _ => Err(NOT_A_BOT),
+    }
+}
+
+/// Opens `browser.sock` next to the journal for the agents' `mcp-browser`.
+pub(crate) fn listen(w: Workspace) -> io::Result<()> {
+    let path = socket_path(w.history.file());
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
+        Ok(_) => return Err(io::Error::other("Browser socket path is not a socket")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // The journal directory is private and held by the workspace's exclusive lock.
+    let listener = UnixListener::bind(path)?;
+    let data = super::data(&w).to_path_buf();
+    let boxes = w.browser_boxes.clone();
+    let lookup: Lookup = Arc::new(move |key| {
+        let who = w.history.db().ok().and_then(|db| crate::bots::of_launch(&db, key).ok());
+        bot_of(who)
+    });
+    serve_on(listener, lookup, boxes, data);
+    Ok(())
+}
+
+pub(super) fn serve_on(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
+    let slots = Arc::new(Semaphore::new(SESSIONS));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                continue;
+            };
+            let (lookup, boxes, data) = (lookup.clone(), boxes.clone(), data.clone());
+            tokio::spawn(async move {
+                let _slot = slot;
+                serve(stream, lookup, boxes, data).await;
+            });
+        }
+    });
+}
+
+#[derive(Deserialize)]
+struct Hello {
+    launch: String,
+}
+
+async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    let mut first = Vec::new();
+    let hello = timeout(HELLO_WAIT, (&mut read).take(HELLO_LIMIT as u64).read_until(b'\n', &mut first)).await;
+    if !matches!(hello, Ok(Ok(_))) {
+        return;
+    }
+    let bot = match serde_json::from_slice::<Hello>(&first) {
+        Ok(hello) => lookup(&hello.launch),
+        Err(_) => Err(NOT_A_BOT),
+    };
+    let bot = match bot {
+        Ok(bot) => bot,
+        Err(refused) => {
+            let _ = send(&mut write, &json!({ "refused": refused })).await;
+            return;
+        }
+    };
+    if send(&mut write, &json!({ "ok": true })).await.is_err() {
+        return;
+    }
+    let (from_client, mut client_lines) = mpsc::channel(4);
+    let _reader = Reader(tokio::spawn(read_lines(read, 0, from_client)));
+    let (box_tx, mut box_lines) = mpsc::channel(4);
+    let key = crate::desktop::Screen::Box { bot: bot.clone() }.key();
+    let mut relay = Relay {
+        bot,
+        key,
+        boxes,
+        data,
+        write,
+        box_tx,
+        upstream: None,
+        connections: 0,
+        initialize: None,
+        initialized: None,
+        pending: HashMap::new(),
+    };
+    loop {
+        tokio::select! {
+            biased;
+            line = box_lines.recv() => {
+                let Some(line) = line else { return };
+                if !relay.from_box(line).await {
+                    return;
+                }
+            }
+            line = client_lines.recv() => {
+                // The agent closed, or sent a line over 4 MiB: the session ends.
+                let Some((_, Line::Data(line))) = line else { return };
+                // A box that closed meanwhile is noticed before the message goes out.
+                while let Ok(line) = box_lines.try_recv() {
+                    if !relay.from_box(line).await {
+                        return;
+                    }
+                }
+                if !relay.from_client(&line, &mut box_lines).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+enum Line {
+    Data(Vec<u8>),
+    Closed,
+    /// Over `LINE_LIMIT`; holds the line's first and last KiB, where a reply's id is.
+    TooLong { head: Vec<u8>, tail: Vec<u8> },
+}
+
+/// Reads one line of at most `LINE_LIMIT` bytes, without its newline.
+async fn read_line(read: &mut (impl AsyncBufRead + Unpin), buf: &mut Vec<u8>) -> Line {
+    buf.clear();
+    match (&mut *read).take(LINE_LIMIT as u64 + 1).read_until(b'\n', buf).await {
+        Ok(0) | Err(_) => Line::Closed,
+        Ok(_) if buf.last() == Some(&b'\n') => {
+            buf.pop();
+            Line::Data(std::mem::take(buf))
+        }
+        Ok(_) if buf.len() > LINE_LIMIT => {
+            let head = buf[..TOO_LONG_HEAD].to_vec();
+            let mut tail = buf[buf.len() - TOO_LONG_HEAD..].to_vec();
+            // The rest of the line is read and thrown away, keeping only its end (the MCP SDK
+            // writes `id` last), up to a bound so a box cannot hold the relay forever.
+            let mut more = 0;
+            while more < TOO_LONG_SCAN {
+                buf.clear();
+                match (&mut *read).take(1024 * 1024).read_until(b'\n', buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        more += n;
+                        let ended = buf.last() == Some(&b'\n');
+                        if ended {
+                            buf.pop();
+                        }
+                        tail.extend_from_slice(buf);
+                        let cut = tail.len().saturating_sub(TOO_LONG_HEAD);
+                        tail.drain(..cut);
+                        if ended {
+                            break;
+                        }
+                    }
+                }
+            }
+            buf.clear();
+            Line::TooLong { head, tail }
+        }
+        // The last line, cut off by the end of the stream.
+        Ok(_) => Line::Data(std::mem::take(buf)),
+    }
+}
+
+/// Sends each line of `read` tagged with `connection`, ending with `Closed` or `TooLong`.
+async fn read_lines(mut read: impl AsyncBufRead + Unpin, connection: u64, lines: mpsc::Sender<(u64, Line)>) {
+    let mut buf = Vec::new();
+    loop {
+        let line = read_line(&mut read, &mut buf).await;
+        let last = !matches!(line, Line::Data(_));
+        if lines.send((connection, line)).await.is_err() || last {
+            return;
+        }
+    }
+}
+
+/// The id of a line too long to parse: the last `"id":` in its end (where the MCP SDK puts it),
+/// else the first in its start.
+fn id_of_long_line(head: &[u8], tail: &[u8]) -> Option<Value> {
+    let value_at = |bytes: &[u8], at: usize| {
+        serde_json::Deserializer::from_slice(&bytes[at + 5..]).into_iter::<Value>().next()?.ok()
+    };
+    let key = |w: &[u8]| w == b"\"id\":";
+    tail.windows(5)
+        .rposition(key)
+        .and_then(|at| value_at(tail, at))
+        .or_else(|| head.windows(5).position(key).and_then(|at| value_at(head, at)))
+}
+
+/// A reading task that stops with its owner.
+struct Reader(JoinHandle<()>);
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Upstream {
+    write: tcp::OwnedWriteHalf,
+    connection: u64,
+    _reader: Reader,
+    _held: super::ToolHeld,
+}
+
+/// What the box answered once, kept per image so later sessions need no box to open.
+#[derive(Clone, Default)]
+pub(super) struct Opening {
+    initialize: Option<Value>,
+    tools: Option<Value>,
+}
+
+/// A request sent to the box and not yet answered.
+struct Pending {
+    id: Value,
+    method: String,
+}
+
+struct Relay {
+    bot: String,
+    /// The box's screen key, held while a person has control.
+    key: String,
+    boxes: Arc<Boxes>,
+    data: PathBuf,
+    write: unix::OwnedWriteHalf,
+    box_tx: mpsc::Sender<(u64, Line)>,
+    upstream: Option<Upstream>,
+    connections: u64,
+    /// The client's own `initialize` and `notifications/initialized`, replayed to each new box connection.
+    initialize: Option<Value>,
+    initialized: Option<Value>,
+    /// Requests forwarded to the current connection, by their id as JSON text.
+    pending: HashMap<String, Pending>,
+}
+
+async fn send<W: AsyncWriteExt + Unpin>(write: &mut W, message: &Value) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(message)?;
+    bytes.push(b'\n');
+    write.write_all(&bytes).await
+}
+
+async fn send_line<W: AsyncWriteExt + Unpin>(write: &mut W, line: &[u8]) -> io::Result<()> {
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    bytes.extend_from_slice(line);
+    bytes.push(b'\n');
+    write.write_all(&bytes).await
+}
+
+fn tool_error(id: &Value, text: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":true}})
+}
+
+fn rpc_error(id: &Value, code: i64, text: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":text}})
+}
+
+/// The answer to a request the box will not answer: a tool result for calls, an error otherwise.
+fn failed(id: &Value, method: &str, text: &str) -> Value {
+    if method == "tools/call" { tool_error(id, text) } else { rpc_error(id, -32000, text) }
+}
+
+fn could_not_start(why: String) -> String {
+    if why.starts_with("The browser box could not start") || why == super::REMOVED {
+        why
+    } else {
+        format!("The browser box could not start: {why}")
+    }
+}
+
+/// The version in the image name (`…:dev` → `dev`), or "1" for a digest or a bare name.
+fn image_version(image: &str) -> String {
+    let name = image.split('@').next().unwrap_or(image);
+    let last = name.rsplit('/').next().unwrap_or(name);
+    match last.split_once(':') {
+        Some((_, tag)) if !image.contains('@') && !tag.is_empty() => tag.to_string(),
+        _ => "1".to_string(),
+    }
+}
+
+/// The protocol version answered to this `initialize`: the client's own when supported.
+fn chosen_version(request: &Value) -> &str {
+    let asked = request["params"]["protocolVersion"].as_str().unwrap_or_default();
+    if PROTOCOLS.contains(&asked) { asked } else { PROTOCOLS[1] }
+}
+
+/// The local answer to `initialize`: what the box said once, else a minimal valid result.
+fn initialize_result(cached: Option<Value>, request: &Value, image: &str) -> Value {
+    let version = chosen_version(request);
+    let mut result = cached.unwrap_or_else(|| {
+        json!({"capabilities":{"tools":{}},"serverInfo":{"name":"browser","version":image_version(image)}})
+    });
+    result["protocolVersion"] = json!(version);
+    result
+}
+
+impl Relay {
+    /// Kept per bot and image: what one bot's box said never reaches another bot.
+    fn opening_key(&self) -> (String, String) {
+        (self.bot.clone(), self.boxes.image.clone())
+    }
+
+    fn opening(&self) -> Opening {
+        self.boxes.openings.lock().unwrap().get(&self.opening_key()).cloned().unwrap_or_default()
+    }
+
+    fn remember(&self, fill: impl FnOnce(&mut Opening)) {
+        fill(self.boxes.openings.lock().unwrap().entry(self.opening_key()).or_default());
+    }
+
+    async fn to_client(&mut self, message: &Value) -> bool {
+        send(&mut self.write, message).await.is_ok()
+    }
+
+    /// Lets go of the box connection and answers every request it still owed; `owner` (the
+    /// id of an answer too large to pass) gets `owner_text`, the rest `text`.
+    async fn drop_upstream(&mut self, text: &str, owner: Option<(String, &str)>) -> bool {
+        self.upstream = None;
+        let pending: Vec<(String, Pending)> = self.pending.drain().collect();
+        for (key, request) in pending {
+            let text = match &owner {
+                Some((owner, owner_text)) if *owner == key => owner_text,
+                _ => text,
+            };
+            if !self.to_client(&failed(&request.id, &request.method, text)).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Handles one line from the box; false ends the session.
+    async fn from_box(&mut self, (connection, line): (u64, Line)) -> bool {
+        if self.upstream.as_ref().is_none_or(|up| up.connection != connection) {
+            return true; // From a connection already let go.
+        }
+        match line {
+            Line::Data(line) => {
+                let reply: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+                if reply.get("method").is_none()
+                    && let Some(id) = reply.get("id")
+                    && let Some(request) = self.pending.remove(&id.to_string())
+                {
+                    // An answer is a use too: a long call is not idle when it ends.
+                    self.boxes.touch(&self.bot);
+                    if request.method == "tools/list"
+                        && let Some(tools) = reply.get("result")
+                    {
+                        let tools = tools.clone();
+                        self.remember(|o| o.tools = Some(tools));
+                    }
+                }
+                send_line(&mut self.write, &line).await.is_ok()
+            }
+            Line::Closed => self.drop_upstream(STOPPED, None).await,
+            Line::TooLong { head, tail } => {
+                // Stdio MCP servers are not restarted, so the agent's session stays: only the
+                // box connection goes, and the next call opens a new one.
+                match id_of_long_line(&head, &tail).map(|id| id.to_string()).filter(|id| self.pending.contains_key(id)) {
+                    Some(owner) => self.drop_upstream(STOPPED, Some((owner, TOO_LARGE))).await,
+                    None => self.drop_upstream(TOO_LARGE, None).await,
+                }
+            }
+        }
+    }
+
+    /// Handles one line from the agent; false ends the session. Only a single JSON object is
+    /// relayed, and it goes out re-serialized, so the box sees exactly what was checked here.
+    async fn from_client(&mut self, line: &[u8], box_lines: &mut mpsc::Receiver<(u64, Line)>) -> bool {
+        let message: Value = match serde_json::from_slice(line) {
+            Ok(Value::Object(object)) => Value::Object(object),
+            Ok(Value::Array(_)) => return self.to_client(&rpc_error(&Value::Null, -32600, "Batches are not supported")).await,
+            Ok(_) => return self.to_client(&rpc_error(&Value::Null, -32600, "Invalid Request")).await,
+            Err(_) => return self.to_client(&rpc_error(&Value::Null, -32700, "Parse error")).await,
+        };
+        let method = message.get("method").and_then(Value::as_str).map(str::to_owned);
+        let id = message.get("id").filter(|id| !id.is_null()).cloned();
+        let Some(method) = method else {
+            // The agent's answer to something the box asked; it belongs to that connection only.
+            return match self.upstream.as_mut() {
+                Some(up) => {
+                    if send(&mut up.write, &message).await.is_err() {
+                        return self.drop_upstream(STOPPED, None).await;
+                    }
+                    true
+                }
+                None => true,
+            };
+        };
+        if method == "tools/call" && crate::desktop::controlled(&self.key) {
+            return match &id {
+                Some(id) => self.to_client(&tool_error(id, PAUSED)).await,
+                None => true,
+            };
+        }
+        match method.as_str() {
+            "initialize" => {
+                self.initialize = Some(message.clone());
+                let Some(id) = &id else { return true };
+                let result = initialize_result(self.opening().initialize, &message, &self.boxes.image);
+                return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":result})).await;
+            }
+            "notifications/initialized" => {
+                // Sent to each box connection as it opens.
+                self.initialized = Some(message);
+                return true;
+            }
+            "ping" if self.upstream.is_none() => {
+                let Some(id) = &id else { return true };
+                return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+            }
+            "tools/list" if self.upstream.is_none() => {
+                if let (Some(id), Some(tools)) = (&id, self.opening().tools) {
+                    return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":tools})).await;
+                }
+            }
+            _ => {}
+        }
+        let Some(id) = id else {
+            // A notification: only a live box connection has any use for it.
+            if let Some(up) = self.upstream.as_mut()
+                && send(&mut up.write, &message).await.is_err()
+            {
+                return self.drop_upstream(STOPPED, None).await;
+            }
+            return true;
+        };
+        let mut why = String::new();
+        // A write that fails finds a box that went away: one fresh connection is tried.
+        for _ in 0..2 {
+            if self.upstream.is_none()
+                && let Err(failed) = self.reconnect(box_lines).await
+            {
+                why = could_not_start(failed);
+                break;
+            }
+            let Some(up) = self.upstream.as_mut() else { break };
+            if send(&mut up.write, &message).await.is_ok() {
+                self.pending.insert(id.to_string(), Pending { id: id.clone(), method: method.clone() });
+                if method == "tools/call" {
+                    self.boxes.touch(&self.bot);
+                }
+                return true;
+            }
+            if !self.drop_upstream(STOPPED, None).await {
+                return false;
+            }
+            why = could_not_start("the connection to the box was lost.".into());
+        }
+        self.to_client(&failed(&id, &method, &why)).await
+    }
+
+    /// Connects to the box (starting it if needed) and replays the session's opening to it.
+    async fn reconnect(&mut self, box_lines: &mut mpsc::Receiver<(u64, Line)>) -> Result<(), String> {
+        let stream = self.boxes.connect(&self.data, &self.bot, Service::Tool).await?;
+        // Taken only now that a box runs, so it counts on that box.
+        let held = self.boxes.tool(&self.bot);
+        self.connections += 1;
+        let connection = self.connections;
+        let (read, write) = stream.into_split();
+        let reader = Reader(tokio::spawn(read_lines(BufReader::new(read), connection, self.box_tx.clone())));
+        self.upstream = Some(Upstream { write, connection, _reader: reader, _held: held });
+        let replayed = self.replay(connection, box_lines).await;
+        if replayed.is_err() {
+            self.drop_upstream(STOPPED, None).await;
+        }
+        replayed
+    }
+
+    async fn replay(&mut self, connection: u64, box_lines: &mut mpsc::Receiver<(u64, Line)>) -> Result<(), String> {
+        let Some(mut initialize) = self.initialize.clone() else { return Ok(()) };
+        let lost = || "the browser box did not answer.".to_string();
+        let id = Value::String(format!("swarmhub-replay-{connection}"));
+        initialize["id"] = id.clone();
+        // The box is asked for the version the client was told.
+        let version = chosen_version(&initialize).to_string();
+        // Params that are not an object (an array, a number, none) carry no version: an object replaces them.
+        match initialize.get_mut("params") {
+            Some(Value::Object(params)) => {
+                params.insert("protocolVersion".into(), json!(version));
+            }
+            _ => initialize["params"] = json!({ "protocolVersion": version }),
+        }
+        let up = self.upstream.as_mut().ok_or_else(lost)?;
+        send(&mut up.write, &initialize).await.map_err(|_| lost())?;
+        let answered = timeout(REPLAY_WAIT, async {
+            loop {
+                match box_lines.recv().await {
+                    Some((from, _)) if from != connection => continue,
+                    Some((_, Line::Data(line))) => {
+                        let reply: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+                        if reply.get("id") == Some(&id) {
+                            return Ok(reply.get("result").cloned());
+                        }
+                        // Anything else the box says meanwhile (logs) still reaches the agent.
+                        send_line(&mut self.write, &line).await.map_err(|_| lost())?;
+                    }
+                    _ => return Err(lost()),
+                }
+            }
+        })
+        .await;
+        if let Some(mut result) = answered.map_err(|_| lost())?? {
+            // Kept for later sessions' local `initialize`; the version is chosen per client.
+            if let Some(result) = result.as_object_mut() {
+                result.remove("protocolVersion");
+            }
+            self.remember(|o| o.initialize = Some(result));
+        }
+        if let Some(initialized) = self.initialized.clone() {
+            let up = self.upstream.as_mut().ok_or_else(lost)?;
+            send(&mut up.write, &initialized).await.map_err(|_| lost())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "relay_tests.rs"]
+mod tests;

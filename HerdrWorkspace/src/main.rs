@@ -15,6 +15,7 @@ mod approvals;
 mod attention;
 mod bot_agent_settings;
 mod bots;
+mod browser_box;
 mod codejob_activity;
 mod codejob_wake;
 mod codex_agent;
@@ -25,6 +26,7 @@ mod drive_files;
 mod drive_oauth;
 mod email_drafts;
 mod events;
+mod fleet_notes;
 mod fleet_policy;
 #[cfg(test)]
 mod fleet_tests;
@@ -119,6 +121,7 @@ struct Workspace {
     github_project: Option<github_project::Project>,
     vault: Option<vault::Vault>,
     slack: Option<slack_events::Signing>,
+    browser_boxes: std::sync::Arc<browser_box::Boxes>,
     port: u16,
     token: String,
 }
@@ -174,9 +177,10 @@ impl Workspace {
                 "This agent needs attention before it can receive another task.".into(),
             ));
         }
-        let prompt = person_profile::prompt(&self.history, current.display_name(), prompt)?;
+        let person_profile::Prompt { text: prompt, shown } =
+            person_profile::prompt(&self.history, current.display_name(), prompt)?;
         wait.check_delivery(&self.history, &current)?;
-        match group {
+        let sent = match group {
             Some(binding) => {
                 opencode_agent::follow_up::send_group(
                     self.history.file(),
@@ -187,7 +191,11 @@ impl Workspace {
                 .await
             }
             None => opencode_agent::follow_up::send(self.history.file(), &current, &prompt).await,
+        };
+        if sent.is_ok() {
+            shown.delivered(&self.history);
         }
+        sent
     }
 }
 
@@ -270,6 +278,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         approvals: approvals::Desk::default(),
         drafts: live_reply::Drafts::default(),
         vault,
+        browser_boxes: Default::default(),
         port,
         token,
     };
@@ -297,6 +306,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("SwarmHub agent access to GitHub is unavailable: {error}");
     }
     helpers::start_serving(workspace.clone());
+    browser_box::start_serving(workspace.clone());
     codejob_wake::start(workspace.history.clone());
     codejob_activity::start_wakes(workspace.core.clone(), workspace.history.clone());
     tokio::spawn(ci_push::deliver(workspace.history.clone()));
@@ -395,6 +405,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(slack_events::routes())
         .merge(terminal::routes())
         .merge(desktop::routes())
+        .merge(browser_box::routes())
         .merge(approvals::routes())
         .merge(parks::routes())
         .merge(job_reviews::routes())
@@ -787,6 +798,9 @@ struct AgentView<'a> {
     #[serde(flatten)]
     launch_status: codex_agent::stream::LaunchStatus,
     vault_session_stale: bool,
+    /// Set for a bot's own agent: the bot's id, whose browser box the Desktop button opens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot: Option<String>,
     /// `ready`, `warm` and `warm_ends_ms`: whether a task sent now is typed at once (`warm`).
     #[serde(flatten)]
     start: warm::Start,
@@ -805,6 +819,10 @@ impl<'a> AgentView<'a> {
                 && w.vault.as_ref().is_some_and(|v| v.predates_session_credentials(terminal.created_ms)),
             launch_status: codex_agent::stream::launch_status(history, terminal.launch_key()),
             opencode_api: terminal.uses_opencode_api(),
+            bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.db().ok()?, key) {
+                Ok(bots::Who::Bot(bot)) => Some(bot.id),
+                _ => None,
+            }),
             parent,
             reply_arrives_whole: terminal
                 .launch_key()
@@ -1119,10 +1137,11 @@ async fn launch_agent(
         &instructions,
         &hints,
     )?;
-    let message = if body.warm {
-        message
+    let (message, shown) = if body.warm {
+        (message, person_profile::Shown::default())
     } else {
-        person_profile::prompt(&w.history, &body.name, message)?
+        let prompt = person_profile::prompt(&w.history, &body.name, message)?;
+        (prompt.text, prompt.shown)
     };
     if let Some(fixture) = &fixture {
         let db = w.history.db()?;
@@ -1323,6 +1342,9 @@ async fn launch_agent(
                     (None, None) if body.warm => (DeliveryState::Sent, None),
                     (None, None) => (DeliveryState::Unconfirmed, None),
                 };
+                if matches!(state, DeliveryState::Sent) {
+                    shown.delivered(&w.history);
+                }
                 w.history
                     .finish(record, state, detail, Some(&terminal))
                     .map_err(|_| Failure::Uncertain)?;
@@ -1665,6 +1687,8 @@ async fn send_message(
     if let (Some(instruction), Some(token)) = (instruction, token) {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
+    // The journal keeps the person's own words; a bot's agent is typed its waiting quiet tells in front of them.
+    let (prompt, riding) = bots::desk::with_person_riders(&w.history, &agent, prompt);
     let queued = warm::starting(&w.history, &agent);
     let action = tokio::spawn(async move {
         let _turn = task_turn(&w, &agent.address, agent.created_ms).await;
@@ -1673,7 +1697,11 @@ async fn send_message(
         } else {
             warm::Wait::Held
         };
-        type_recorded_task(&w, &agent, record, prompt, wait).await
+        let sent = type_recorded_task(&w, &agent, record, prompt, wait).await;
+        if sent.is_ok() {
+            bots::desk::person_rode(&w.history, &riding, record);
+        }
+        sent
     });
     if queued {
         return Ok((

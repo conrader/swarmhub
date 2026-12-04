@@ -198,7 +198,7 @@ extension AppStore {
             } else if let agent {
                 if agent.status?.state == "working", !next.bubble.isDraftSend, next.bubble.metadata[TurnWaitCopy.busyCore] != nil,
                    next.bubble.metadata[TurnWaitCopy.steerRefused] == nil, workspace.currentTurnSteer == true, let core = workspace.core {
-                    await steerIntoServerTurn(next, bot: bot, agent: agent, core: core, client: client)
+                    await steerIntoServerTurn(next, bot: bot, agent: agent, core: core, client: client, takesFiles: workspace.attachments == true)
                     return
                 }
                 guard agent.status?.state == "idle" || agent.status?.state == "done" else { return }
@@ -208,11 +208,19 @@ extension AppStore {
     }
 
     /// The bot is busy with work the app did not start (a check-in, a mission cycle, another bot). Instead of waiting
-    /// for that work to end, the message joins it, like a steer into an answer the app started. A message with files,
-    /// or one the server turns down, keeps waiting.
-    private func steerIntoServerTurn(_ next: QueuedNextMessage, bot: Bot, agent: HerdrClient.Agent, core: String, client: HerdrClient) async {
+    /// for that work to end, the message joins it, like a steer into an answer the app started. Its files go with it
+    /// when the server's Core stages files (`takesFiles`); otherwise a message with files, or one the server turns
+    /// down, keeps waiting.
+    private func steerIntoServerTurn(_ next: QueuedNextMessage, bot: Bot, agent: HerdrClient.Agent, core: String, client: HerdrClient, takesFiles: Bool) async {
         let user = next.bubble
-        guard next.kind == .turn, user.attachments.isEmpty, tracksPredecessor(of: user, in: bot),
+        let files: [HerdrClient.TaskFile]
+        do {
+            guard user.attachments.isEmpty || takesFiles else { return }
+            try validateArtifactAccess(user, botID: bot.id)
+            files = try user.attachments.map(attachmentEncoder.taskFile(for:))
+            try HerdrClient.TaskFile.validate(files)
+        } catch { return }
+        guard next.kind == .turn, tracksPredecessor(of: user, in: bot),
               turn(in: bot) == nil, !turns.inFlightSteers.contains(user.id),
               let index = turns.nextMessages.firstIndex(where: { $0.id == next.id }),
               turns.nextMessages.firstIndex(where: { $0.conversation === bot }) == index,
@@ -221,7 +229,7 @@ extension AppStore {
         defer { turns.inFlightSteers.remove(user.id) }
         let outcome: String
         do {
-            try await client.steerCurrentTurn(of: agent, core: core, text: user.modelText.trimmingCharacters(in: .whitespacesAndNewlines))
+            try await client.steerCurrentTurn(of: agent, core: core, text: user.modelText.trimmingCharacters(in: .whitespacesAndNewlines), files: files)
             outcome = "server"
         } catch where steerDeliveryIsUncertain(error) {
             outcome = "uncertain"
@@ -352,6 +360,17 @@ extension AppStore {
 }
 
 /// P39 6: the line under a message that waits for a free turn.
+extension AppStore {
+    /// The line on a direct message that waits because its bot is busy with work the app did not start, counted from
+    /// when the message first started its turn; nil for any other message, and once its turn starts again.
+    func busyWaitLine(for message: ChatMessage, now: Date) -> String? {
+        guard message.isQueuedUserMessage, message.metadata[TurnWaitCopy.busyCore] != nil,
+              let started = message.metadata[TurnWaitCopy.turnStarted].flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:)),
+              let bot = conversation(containing: message.id) as? Bot else { return nil }
+        return "Waiting for \(bot.name) to finish what it's doing · " + ActivityCopy.duration(now.timeIntervalSince(started))
+    }
+}
+
 enum TurnWaitCopy {
     static let initialDraftClaim = "initialDraftWaitID"
     static let recipients = "queuedRecipientIDs"
@@ -361,6 +380,9 @@ enum TurnWaitCopy {
     static let modelSwitch = "waitingForModelSwitch"
     static let steerRefused = "currentTurnSteerRefused"
     static let busyCore = "waitingForCore"
+    /// When the message first started its turn (seconds since 1970), kept while it waits so its reply row, made again
+    /// later, says that time and never reads later than the messages sent while it waited.
+    static let turnStarted = "turnStartedAt"
     static let busyAddress = "waitingForAgent"
     static let busyCreated = "waitingForLaunch"
     static func clearDestination(of bubble: ChatMessage) {

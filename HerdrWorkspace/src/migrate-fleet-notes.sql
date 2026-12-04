@@ -1,0 +1,9 @@
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS fleet_notes (
+    key TEXT PRIMARY KEY, text TEXT NOT NULL, author TEXT NOT NULL, updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_note_seen (
+    launch TEXT PRIMARY KEY, seen_ms INTEGER NOT NULL, seen_key TEXT NOT NULL DEFAULT ''
+);
+PRAGMA user_version=104;
+COMMIT;

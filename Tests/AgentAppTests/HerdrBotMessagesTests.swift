@@ -513,7 +513,7 @@ private final class SlowClock: @unchecked Sendable {
     let http = MockHTTPProtocol.serve { request in
         switch request.url?.path {
         case "/api/workspace": return (200, ["core":"c", "agents":[], "templates":[]])
-        case "/api/bots": return (200, ["bots":[]])
+        case "/api/bots": return request.httpMethod == "POST" ? (200, [:]) : (200, ["bots":[]])
         case "/api/bots/history":
             let entries: [[String: Any]] = [
                 ["id":1, "bot":id, "kind":"said", "journal":50, "text":"Read live.", "at_ms":1000, "unread":true, "notify":false],
@@ -543,7 +543,7 @@ private final class SlowClock: @unchecked Sendable {
     store.open(bot)
     await store.syncTeam(server)
     #expect(bot.unreadCount == 0 && MockHTTPProtocol.recorded(http.host).contains { $0.url?.path == readPath })
-    let registrations = MockHTTPProtocol.recorded(http.host).filter { $0.url?.path == "/api/bots" }
+    let registrations = MockHTTPProtocol.recorded(http.host).filter { $0.httpMethod == "POST" && $0.url?.path == "/api/bots" }
     #expect(registrations.count == 1)
     let data = try #require(registrations.first?.bodyData)
     let body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])

@@ -882,6 +882,12 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-outbox-busy.sql"),
         include_str!("migrate-handoff-turn-receipts.sql"),
         include_str!("migrate-fleet-stalls.sql"),
+        include_str!("migrate-browser-box-cleanup.sql"),
+        include_str!("migrate-fleet-notes.sql"),
+        include_str!("migrate-outbox-deferred.sql"),
+        include_str!("migrate-tell-groups.sql"),
+        include_str!("migrate-quota-fallback.sql"),
+        include_str!("migrate-bot-revision.sql"),
         include_str!("migrate-app-layout.sql"),
     ]
 }
@@ -890,8 +896,27 @@ pub(crate) fn migrate(
     db: &Connection,
     server_zone: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let version: usize = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    for (index, script) in migrations()
+    const FLEET_STALLS_VERSION: usize = 102;
+    let scripts = migrations();
+    let mut version: usize = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    // The unpublished Browser Box draft used version 102 for its cleanup table.
+    // A copy opened by the integration projection may already report 103.
+    if matches!(version, 102 | 103)
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                           WHERE type='table' AND name='browser_box_cleanup')
+                AND NOT EXISTS(SELECT 1 FROM sqlite_schema
+                               WHERE name IN ('bot_stall_conditions', 'bot_goal_waits',
+                                              'bot_warning_notices', 'bot_context_rotations',
+                                              'antigravity_terminals'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        db.execute_batch(scripts[FLEET_STALLS_VERSION - 1])?;
+        version = FLEET_STALLS_VERSION;
+    }
+    for (index, script) in scripts
         .get(version..)
         .ok_or("This workspace database was created by a newer version.")?
         .iter()

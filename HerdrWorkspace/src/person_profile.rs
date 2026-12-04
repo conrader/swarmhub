@@ -17,7 +17,7 @@ const CONTEXT_START: &str = "[SwarmHub person profile]";
 const CONTEXT_END: &str = "[/SwarmHub person profile]";
 const CONTEXT_FOOTER: &str =
     " Use this time zone for local times. Keep the location private. [/SwarmHub person profile]";
-const CONTEXT_LIMIT: usize = 1536;
+const CONTEXT_LIMIT: usize = 4096;
 const HISTORY_LIMIT: i64 = 20;
 const INVALID: &str = "Enter an IANA time zone and a valid location.";
 
@@ -332,13 +332,44 @@ fn context_line(profile: &Profile, zone: Tz, at: DateTime<Utc>) -> String {
     format!("The user's time zone is {zone} (currently UTC{offset}){place}.")
 }
 
+/// The newest launch of this agent, by the key the desk delivers under.
+fn launch_of(db: &Connection, agent: &str) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "SELECT launch_key FROM journal WHERE agent=?1 AND launch_key IS NOT NULL ORDER BY id DESC LIMIT 1",
+        [agent],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// A prompt with the person-profile block, and the fleet notes it shows: they count as seen only once the
+/// prompt was sent (`delivered`).
+#[derive(Debug)]
+pub(crate) struct Prompt {
+    pub(crate) text: String,
+    pub(crate) shown: Shown,
+}
+
+/// The fleet notes a prompt shows, to be recorded as seen once it was sent.
+#[derive(Debug, Default)]
+pub(crate) struct Shown(Option<crate::fleet_notes::Seen>);
+
+impl Shown {
+    /// The prompt reached the agent: its fleet notes are not shown to this launch again.
+    pub(crate) fn delivered(&self, history: &History) {
+        if let Some(seen) = &self.0 {
+            let _ = history.db().map(|db| crate::fleet_notes::mark_seen(&db, seen));
+        }
+    }
+}
+
 /// The injected line is for the live prompt only. Keep saved task text and API
 /// errors independent of the person's location.
-pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<String, Failure> {
+pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<Prompt, Failure> {
     validate_task(&text)?;
     // A targeted runtime control is one line of machine input. Personal context belongs to conversation turns.
     if crate::agent::claude_control::is_control_message(&text) {
-        return Ok(text);
+        return Ok(Prompt { text, shown: Shown::default() });
     }
     let context = (|| -> Result<_, StoreError> {
         let db = history.db()?;
@@ -356,15 +387,21 @@ pub(crate) fn prompt(history: &History, agent: &str, text: String) -> Result<Str
             line.push(' ');
             line.push_str(bots::notes::SLEEP_NOTE);
         }
-        Ok(Some(line))
+        // A bot with no journal launch yet still gets every note once, under its agent name.
+        let launch = launch_of(&db, agent)?.unwrap_or_else(|| format!("agent:{agent}"));
+        let mut seen = None;
+        if let Some((notes, position)) = crate::fleet_notes::unseen(&db, &launch, bot.main)? {
+            line.push(' ');
+            line.push_str(&notes);
+            seen = Some(position);
+        }
+        Ok(Some((line, seen)))
     })()
     .map_err(|_| Failure::Input("Could not read the workspace profile."))?;
-    let Some(context) = context else {
-        return Ok(text);
+    let Some((context, seen)) = context else {
+        return Ok(Prompt { text, shown: Shown::default() });
     };
-    Ok(format!(
-        "{text}\n\n{CONTEXT_START} {context}{CONTEXT_FOOTER}"
-    ))
+    Ok(Prompt { text: format!("{text}\n\n{CONTEXT_START} {context}{CONTEXT_FOOTER}"), shown: Shown(seen) })
 }
 
 // Internal delivery paths can receive a decorated prompt across a process boundary.
@@ -448,6 +485,13 @@ mod tests {
     use crate::bots::{Settings, testing};
     use chrono_tz::{Asia::Bangkok, Europe::Warsaw};
     use serde_json::json;
+
+    /// The prompt of a turn that was sent: what it shows counts as seen.
+    fn prompt(history: &History, agent: &str, text: String) -> Result<String, Failure> {
+        let prompt = super::prompt(history, agent, text)?;
+        prompt.shown.delivered(history);
+        Ok(prompt.text)
+    }
 
     fn ms(text: &str) -> i64 {
         DateTime::parse_from_rfc3339(text)
@@ -827,5 +871,88 @@ mod tests {
         assert!(
             validate_prompt(&delivered.replace("currently", &"x".repeat(CONTEXT_LIMIT))).is_err()
         );
+    }
+
+    #[test]
+    fn prompt_includes_changed_fleet_notes_once() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let agent = testing::bot(&history, "Main").agent_name;
+        history.start_launch("core", &agent, "Go", None, "{}", "").unwrap().unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO fleet_notes VALUES('deploy','Frozen until Friday','t',5)", [])
+            .unwrap();
+        let first = prompt(&history, &agent, "Task".into()).unwrap();
+        assert!(first.contains("Fleet notes: deploy: Frozen until Friday."));
+        assert!(validate_prompt(&first).is_ok());
+        let second = prompt(&history, &agent, "Task".into()).unwrap();
+        assert!(!second.contains("Fleet notes:"));
+    }
+
+    #[test]
+    fn fleet_notes_of_a_prompt_that_was_not_sent_are_shown_again() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let agent = testing::bot(&history, "Main").agent_name;
+        history.start_launch("core", &agent, "Go", None, "{}", "").unwrap().unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO fleet_notes VALUES('deploy','Frozen until Friday','t',5)", [])
+            .unwrap();
+        let failed = super::prompt(&history, &agent, "Task".into()).unwrap();
+        assert!(failed.text.contains("Fleet notes: deploy: Frozen until Friday."));
+        let again = super::prompt(&history, &agent, "Task".into()).unwrap();
+        assert!(again.text.contains("Fleet notes: deploy: Frozen until Friday."), "the first was never sent");
+        again.shown.delivered(&history);
+        // A late confirmation of an older prompt does not move the position back.
+        failed.shown.delivered(&history);
+        assert!(!super::prompt(&history, &agent, "Task".into()).unwrap().text.contains("Fleet notes:"));
+    }
+
+    #[test]
+    fn only_the_main_bot_reads_the_quota_fleet_note() {
+        let (_scratch, history) = testing::journal(&["Main", "Worker"]);
+        let main = testing::bot(&history, "Main").agent_name;
+        let worker = testing::bot(&history, "Worker").agent_name;
+        history.db().unwrap().execute("INSERT INTO fleet_notes VALUES('deploy','Frozen until Friday','t',5)", []).unwrap();
+        let until = crate::history::now() + 3_600_000;
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO bot_state(key,value) VALUES('quota_out:Antigravity',?1)", [until.to_string()])
+            .unwrap();
+        let to_worker = prompt(&history, &worker, "Task".into()).unwrap();
+        assert!(to_worker.contains("deploy: Frozen until Friday") && !to_worker.contains("quota"), "{to_worker}");
+        let to_main = prompt(&history, &main, "Task".into()).unwrap();
+        assert!(to_main.contains("quota: Out of quota: Antigravity until "), "{to_main}");
+    }
+
+    #[test]
+    fn validate_prompt_accepts_a_long_profile_block() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let agent = testing::bot(&history, "Main").agent_name;
+        let delivered = prompt(&history, &agent, "x".repeat(16_384)).unwrap();
+        let (task, _) = delivered.rsplit_once("\n\n[SwarmHub person profile] ").unwrap();
+        let filler = "y".repeat(3_500 - 200);
+        let block = format!(
+            "{task}\n\n[SwarmHub person profile] The user's time zone is UTC (currently UTC+0). Fleet notes: a: {filler}.{CONTEXT_FOOTER}"
+        );
+        let context = block.rsplit_once("profile] ").unwrap().1;
+        assert!(context.len() > 3_400 && context.len() <= 4096, "{}", context.len());
+        assert!(validate_prompt(&block).is_ok());
+    }
+
+    #[test]
+    fn a_bot_without_a_launch_still_gets_notes_once() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let agent = testing::bot(&history, "Main").agent_name;
+        history
+            .db()
+            .unwrap()
+            .execute("INSERT INTO fleet_notes VALUES('a','Hello','t',5)", [])
+            .unwrap();
+        assert!(prompt(&history, &agent, "T".into()).unwrap().contains("Fleet notes: a: Hello."));
+        assert!(!prompt(&history, &agent, "T".into()).unwrap().contains("Fleet notes:"));
     }
 }

@@ -35,6 +35,13 @@ struct BotEditorAdvancedSection: View {
                 SettingSwitch(title: "Can use helpers",
                               detail: "\(bot.name) may hand parts of its work to helpers. They show under it in the sidebar while they run. What helpers run on is set in \(SettingsLayout.path(.servers, HerdrSettingsSection.Part.helpers.rawValue)).",
                               symbol: "person.2.fill", colour: AppColor.sage, isOn: $fields.permissions.helpers)
+                if fields.permissions.fallback != nil {
+                    SettingSwitch(title: "Use the fallback",
+                                  detail: "When \(bot.name)’s provider is out of quota, it works on the fleet’s fallback model until the quota resets. Its own model stays as set. Off: it stays on its own model. The fallback list is in \(SettingsLayout.path(.servers, HerdrSettingsSection.Part.helpers.rawValue)).",
+                                  symbol: "arrow.triangle.branch", colour: AppColor.sky,
+                                  isOn: Binding(get: { fields.permissions.fallback ?? true }, set: { fields.permissions.fallback = $0 }))
+                        .disabled(bot.isReadOnlyArchive || bot.isDemo)
+                }
                 HerdrBotProjectsSection(bot: bot, staged: $fields.permissions.projects)
             } else if bot == nil, fields.backend == .herdr {
                 let server = store.herdrServers[0]

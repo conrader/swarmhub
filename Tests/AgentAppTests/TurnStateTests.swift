@@ -80,13 +80,11 @@ actor EndingBackend: AgentBackend {
             #expect(line.role == .system && line.metadata["tone"] == "warning" && line.content.hasPrefix("Echo: "))
         }
         if state == .notSent { #expect(reply.metadata["why"] == alertOrWhy) }
-        // uxfix1: a dropped, timed-out or offline turn never raises the modal alert (its row and warning line say it).
-        let transient: Bool
-        switch ending { case .eof, .cutAfterToken, .throwBeforeHeaders: transient = true; default: transient = false }
-        if transient { #expect(store.errorMessage == nil && store.modalErrorMessage == nil, "no alert for \(ending)") }
-        else if state != .finished { #expect(store.errorMessage != nil, "D3: the alert stays for the user's own sends") }
+        // No turn ending raises the modal alert: its row and warning line say it (uxfix1 for dropped turns; every other
+        // failure too since the person called the alerts the worst).
+        #expect(store.errorMessage == nil && store.modalErrorMessage == nil, "no alert for \(ending)")
         #expect((AvatarReactions.shared.completions[bot.id] != nil) == (state == .finished), "only finished completes and notifies")
-        if case .boxError = ending { #expect(store.errorMessage == "box failed") }
+        if case .boxError = ending { #expect(bot.messages.last?.content == "Echo: box failed") }
     }
 }
 

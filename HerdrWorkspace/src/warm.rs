@@ -454,7 +454,8 @@ async fn send_prompt(
     if crate::antigravity_agent::artifact_footer(agent) {
         crate::antigravity_agent::recover_footer(w, agent).await;
     }
-    let typed = crate::person_profile::prompt(&w.history, agent.display_name(), prompt.clone())?;
+    let crate::person_profile::Prompt { text: typed, shown } =
+        crate::person_profile::prompt(&w.history, agent.display_name(), prompt.clone())?;
     let settling_until = warm_launch.map(|_| Instant::now() + Duration::from_secs(10));
     loop {
         wait.check_delivery(&w.history, agent)?;
@@ -477,6 +478,9 @@ async fn send_prompt(
                     && outcome.as_ref().is_ok_and(|delivery| delivery.started != Some(false))
                 {
                     let _ = mark(&w.history, launch, "delivered_ms");
+                }
+                if outcome.is_ok() {
+                    shown.delivered(&w.history);
                 }
                 return outcome;
             }
@@ -517,9 +521,11 @@ pub(crate) async fn send_completion(
     } else {
         prompt
     };
-    let prompt = crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
+    let crate::person_profile::Prompt { text: prompt, shown } =
+        crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
     let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, Some(record), &prompt);
     let mut delivery = w.core.send_completion(core, agent, prompt).await?;
+    shown.delivered(&w.history);
     if delivery.started == Some(false) && probe.is_some_and(|p| p.observed(&w.history)) {
         delivery.started = Some(true);
     }

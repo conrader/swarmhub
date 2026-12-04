@@ -469,6 +469,7 @@ async fn gapplan_02_int_http_job_status_returns_completion_or_not_found() {
         github_project: None,
         vault: None,
         slack: None,
+        browser_boxes: Default::default(),
         port,
         token: token.clone(),
     });
@@ -734,6 +735,8 @@ mod job_delivery {
         before_guarded_write: Option<Value>,
         reject_next_send: Option<&'static str>,
         unsupported: bool,
+        /// Core can stage files into a terminal (`terminal.put`).
+        stages_files: bool,
     }
 
     pub(super) struct FakeCore {
@@ -798,6 +801,14 @@ mod job_delivery {
         pub(super) fn writes(&self) -> Vec<Value> {
             self.state.lock().unwrap().writes.clone()
         }
+
+        pub(super) fn reject_next_send(&self, kind: &'static str) {
+            self.state.lock().unwrap().reject_next_send = Some(kind);
+        }
+
+        pub(super) fn stages_files(&self) {
+            self.state.lock().unwrap().stages_files = true;
+        }
     }
 
     impl CoreState {
@@ -811,6 +822,7 @@ mod job_delivery {
                     if !self.unsupported {
                         methods.extend([COMPLETION_SEND, COMPLETION_START]);
                     }
+                    if self.stages_files { methods.push("terminal.put"); }
                     json!({"generation":1,"version":"fixture","core":{"id":"core"},"methods":methods})
                 }
                 "machine.list" => json!({"machines":self.machines}),
@@ -837,6 +849,12 @@ mod job_delivery {
                     agent.clone()
                 }
                 "templates.list" => json!({"templates":[{"name":"fixture","description":"Offline fixture"}]}),
+                "terminal.put" => {
+                    assert!(self.stages_files);
+                    self.writes.push(p.clone());
+                    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, p["data"].as_str().unwrap()).unwrap().len();
+                    json!({"path":format!("/staged/{}", p["name"].as_str().unwrap()),"bytes":bytes})
+                }
                 COMPLETION_START => {
                     assert_eq!(p["core"], "core");
                     assert_eq!(p["argv"], json!(["fixture"]));
@@ -895,6 +913,7 @@ mod job_delivery {
             github_project: None,
             vault: None,
             slack: None,
+            browser_boxes: Default::default(),
             port: 41053,
             token: AUTH.into(),
         }
@@ -1009,6 +1028,14 @@ mod job_delivery {
             rusqlite::params![bot,text,created], |r| r.get(0)).unwrap()
     }
 
+    /// A background outcome tied to a piece of work: it waits like any other, but is never merged into the turn
+    /// of the outcome ahead of it, so it keeps a delivery window of its own.
+    fn queue_unmerged(db: &Connection, bot: &str, text: &str, created: i64) -> i64 {
+        db.query_row("INSERT INTO bot_outbox(bot,cause,text,work,created_ms,give_up_ms)
+            VALUES(?1,'outcome',?2,1,?3,?3+600000) RETURNING id",
+            rusqlite::params![bot,text,created], |r| r.get(0)).unwrap()
+    }
+
     async fn observe(w: &Workspace) {
         desk::observe_turns(w, &mut Default::default()).await.unwrap();
     }
@@ -1042,12 +1069,14 @@ mod job_delivery {
             |r| r.get::<_,i64>(0)).unwrap(), 0);
         drain(&w).await;
         assert_eq!(core.writes().len(), 2);
-        assert!(core.writes()[1]["text"].as_str().unwrap().contains("older outcome"));
+        // Both outcomes waited for the same agent: they are one turn, the head first.
+        let text = core.writes()[1]["text"].as_str().unwrap().to_owned();
+        assert!(text.find("older outcome").unwrap() < text.find("newer outcome").unwrap(), "{text}");
         let mut agents = core.state.lock().unwrap().agents.clone();
         agents[0]["status"]["state"] = json!("idle");
         core.agents(agents);
         drain(&w).await;
-        assert!(core.writes()[2]["text"].as_str().unwrap().contains("newer outcome"));
+        assert_eq!(core.writes().len(), 2, "nothing is typed twice");
     }
 
     #[tokio::test]
@@ -1058,7 +1087,7 @@ mod job_delivery {
         core.agents(vec![agent.clone()]);
         let created = history::now();
         let head = queue_outcome(&db, OWNER, "long turn", created);
-        let tail = queue_outcome(&db, OWNER, "next turn", created + 1);
+        let tail = queue_unmerged(&db, OWNER, "next turn", created + 1);
         observe(&w).await;
         // Move the persisted timestamps back together to simulate a 19-minute turn.
         db.execute("UPDATE bot_outbox SET created_ms=created_ms-1140000,give_up_ms=give_up_ms-1140000", []).unwrap();
@@ -1108,7 +1137,7 @@ mod job_delivery {
         let settings = bots::Settings::default();
         bots::testing::set_sleeping(&db, &bot, true, created).unwrap();
         let head = queue_outcome(&db, OWNER, "older sleeping outcome", created);
-        let tail = queue_outcome(&db, OWNER, "newer sleeping outcome", created + 1);
+        let tail = queue_unmerged(&db, OWNER, "newer sleeping outcome", created + 1);
         assert_eq!(bots::testing::at(&w.history, wake - 1, &settings, bots::rules::give_up), 0);
 
         let mut agent = session(&w.history, OWNER, "t1", 1, "working");
@@ -1344,6 +1373,74 @@ mod job_delivery {
                     JOIN bot_outbox_undelivered USING(id) WHERE id=?", [id],
                     |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?))).unwrap();
                 assert_eq!(delivery, (600123, 567));
+            }
+        }
+    }
+
+    #[test]
+    fn browser_box_migration_recovers_draft_cleanup_and_keeps_fleet_waits() {
+        let migrations = history::migrations();
+        for (initial_version, draft) in [
+            (100, false),
+            (101, false),
+            (102, false),
+            (102, true),
+            (103, true),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            db.pragma_update(None, "foreign_keys", true).unwrap();
+            let shared_version = if draft { 101 } else { initial_version };
+            for script in &migrations[..shared_version] {
+                db.execute_batch(script).unwrap();
+            }
+            if draft {
+                db.execute_batch(migrations[102]).unwrap();
+                db.pragma_update(None, "user_version", initial_version)
+                    .unwrap();
+                db.execute(
+                    "INSERT INTO browser_box_cleanup(bot,daemon,pending,remove_profile)
+                            VALUES ('fixture','fixture-daemon',1,1)",
+                    [],
+                )
+                .unwrap();
+            }
+            db.execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms,sleeping)
+                 VALUES ('fixture','Fixture','fixture',10,11,1);
+                 INSERT INTO bot_goals(id,bot,objective,state,step_limit,created_ms,updated_ms)
+                 VALUES (91,'fixture','goal','waiting',3,10,20);",
+            )
+            .unwrap();
+            let existing_fleet = initial_version == 102 && !draft;
+            if existing_fleet {
+                db.execute_batch(
+                    "UPDATE bot_goal_waits SET since_ms=13 WHERE goal=91;
+                     INSERT INTO bot_warning_notices VALUES ('stuck_waiting_goal',91,'fixture');",
+                )
+                .unwrap();
+            }
+            for _ in 0..2 {
+                history::migrate(&db, None).unwrap();
+                assert_eq!(schema(&db), migrations.len());
+                let wait: i64 = db
+                    .query_row(
+                        "SELECT waiting_since_ms FROM bot_stall_conditions WHERE item=91",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(wait, if existing_fleet { 13 } else { 20 });
+                let notices: usize = db
+                    .query_row("SELECT count(*) FROM bot_warning_notices", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(notices, usize::from(existing_fleet));
+                let cleanup: usize = db.query_row("SELECT count(*) FROM browser_box_cleanup
+                    WHERE bot='fixture' AND daemon='fixture-daemon' AND pending=1 AND remove_profile=1",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(cleanup, usize::from(draft));
             }
         }
     }
@@ -2246,4 +2343,8 @@ mod outbound_delivery;
 
 mod team_registration;
 mod bot_final_status;
+mod current_turn_files;
 mod fleet_stalls;
+mod quiet_tells;
+mod merged_notices;
+mod quota_replies;

@@ -91,11 +91,21 @@ import UserNotifications
     var sidebarLayoutSyncing: Set<String> = []
     /// Servers without `/api/app/layout`, and when to look again.
     var sidebarLayoutUnsupported: [String: Date] = [:]
+    /// Each server's bot revisions as its history feed last listed them (`TeamSync`).
+    var teamFeedRevisions: [String: [String: Int64]] = [:]
+    /// Servers without bot revisions: the app sends them every bot whole, as before.
+    var teamLegacyServers: Set<String> = []
+    /// What a bot's settings say about its sync with the server: an edit the person made while the server changed the
+    /// same setting was kept (`TeamSync.keptNotice`), until the server takes it; or the bot was removed on the server.
+    @Published var teamSyncNotices: [UUID: (text: String, at: Date)] = [:]
     @Published var sleepChanges: Set<UUID> = []
     @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]
     @Published var teamErrors: [String: String] = [:]
-    @Published var herdrCodejobReads: [String: HerdrCodejobRead] = [:]
+    @Published var herdrCodejobReads: [String: HerdrCodejobRead] = [:] { didSet { noteEndedCodejobs() } }
+    /// When this app first saw each sb-codejob job ended. The server sends no end time (it reports an ended job for
+    /// 15 minutes), so the sidebar's auto-hide counts from here.
+    var codejobsSeenEnded: [HerdrCodejobRow.ID: Date] = [:]
     /// Each server's AI usage-limit readings, from its workspace feed.
     @Published var herdrAIQuotas: [String: [AIQuota.Row]] = [:]
     /// Each Herdr bot's newest mission, as its workspace last reported it (`AppStore+Missions.swift`).
@@ -121,6 +131,12 @@ import UserNotifications
     /// panel and the chat header show it by name.
     var herdrReadingUpdated: [UUID: ContinuousClock.Instant] = [:]
     @Published var herdrAgentReadings: [UUID: HerdrAgentReading] = [:]
+    /// Each Herdr bot's quota fallback while it lasts, and whether the bot uses one at all, as its server's bot
+    /// directory last said (`AppStore+HerdrQuotaFallback.swift`). A server without the fallback fills neither.
+    @Published var herdrQuotaFallbacks: [UUID: HerdrQuotaFallback] = [:]
+    @Published var herdrFallbackFlags: [UUID: Bool] = [:]
+    /// The program name of each template, by server, for a fallback that names a template without a model.
+    var herdrTemplateLabels: [String: [String: String]] = [:]
     /// Whether each Herdr bot's agent is running, and ready for a message or still starting (`AppStore+HerdrWarm.swift`):
     /// the chat header says it. `herdrWarming`: the starts ahead of time that are on their way, by bot; a message to
     /// such a bot waits for its start. `herdrNoWarmStarts`: the servers and agent programs that refused such a start.
@@ -191,20 +207,6 @@ import UserNotifications
         if let intake = composerIntakes.removeValue(forKey: conversationID) { intake.discard(store: self) }
     }
 
-    func confirmHerdrAttachments(_ bots: [Bot]) async -> Bool {
-        let servers = Set(bots.filter { $0.backend == .herdr && !$0.isReadOnlyArchive }.map { herdrServer(for: $0).id })
-        do {
-            for id in servers {
-                guard let server = herdrServer(id: id), try await herdrClient(for: server).workspace().attachments == true else {
-                    throw BackendError.unavailable("This host cannot receive attachments. Update its workspace and Herdr Core, then try again.")
-                }
-            }
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
-        }
-    }
     /// Where each chat was left and whether it is away from the newest message.
     let chatScroll = ChatScrollModel()
     let keyStore: any KeyStore; let defaults: UserDefaults
@@ -565,7 +567,9 @@ import UserNotifications
         let files: [HerdrClient.TaskFile]
         do { files = herdr ? try user.attachments.map(attachmentEncoder.taskFile(for:)) : [] }
         catch { presentError(error.localizedDescription, reason: .attachment, bot: bot); return false }
-        let assistant = ChatMessage(role: .assistant, content: "", createdAt: now(), isStreaming: true, metadata: [TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
+        // A message that already started a turn and then waited for its bot keeps that turn's time.
+        let started = user.metadata.removeValue(forKey: TurnWaitCopy.turnStarted).flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:))
+        let assistant = ChatMessage(role: .assistant, content: "", createdAt: started ?? now(), isStreaming: true, metadata: [TurnKey.forUser: user.id.uuidString], turnState: .incomplete)
         if let index = conversation.messages.firstIndex(where: { $0 === user }) { conversation.messages.insert(assistant, at: index + 1) } else { conversation.messages.append(assistant) }
         let turn = beginTurn(in: conversation, bot: bot, assistant: assistant)
         turn.awaitingSteerCapability = (activeBackend as? HerdrBackend)?.steers == true

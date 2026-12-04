@@ -1,0 +1,355 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// A bot's Browser Box on its server: a private Chrome the bot's agent drives through its `browser` tool, whose screen
+/// a person can watch and take over (`HerdrWorkspace/src/browser_box`). The app talks to it only through the bridge's
+/// authenticated routes; the screen itself is a WebSocket opened with a single-use ticket path, which is the only
+/// thing that ever reaches the viewer page (never the access token).
+enum BrowserBoxState: Equatable, Sendable {
+    case off, stopped, starting, running, stopping
+    /// A state a newer server sends that this app does not know.
+    case unknown(String)
+    /// The server has no Browser Box routes (an older SwarmHub): its 404 has no body.
+    case unavailable
+    /// The server has the routes but not this bot: its 404 carries the bridge's JSON error.
+    case unknownBot
+
+    init(server: String) {
+        switch server {
+        case "off": self = .off
+        case "stopped": self = .stopped
+        case "starting": self = .starting
+        case "running": self = .running
+        case "stopping": self = .stopping
+        default: self = .unknown(server)
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .off: "Off on this server"
+        case .stopped: "Stopped"
+        case .starting: "Starting…"
+        case .running: "Running"
+        case .stopping: "Stopping…"
+        case .unknown(let state): state.capitalized
+        case .unavailable: "Browser Box isn’t available on this server."
+        case .unknownBot: "This bot isn’t set up on this server yet."
+        }
+    }
+
+    /// Whether a person can start the box (or watch it) from here.
+    var canOpen: Bool { [.stopped, .running, .starting].contains(self) }
+}
+
+enum BrowserBox {
+    enum Failure: LocalizedError, Equatable {
+        case notOnServer, unknownBot, invalidTicket, importUnsupported
+        var errorDescription: String? {
+            switch self {
+            case .notOnServer: BrowserBoxState.unavailable.label
+            case .unknownBot: BrowserBoxState.unknownBot.label
+            case .invalidTicket: "The server sent an invalid screen link."
+            case .importUnsupported: "This server’s SwarmHub is too old to import passwords."
+            }
+        }
+    }
+
+    /// How long a ticket request may take: it starts a stopped box, and a first start can pull the image and wait for
+    /// Chrome (the bridge allows six minutes).
+    static let startSeconds: TimeInterval = 420
+
+    /// `/desktop/session/<43 URL-safe characters>`, exactly as the bridge issues it.
+    static func validTicketPath(_ path: String) -> Bool {
+        let prefix = "/desktop/session/"
+        guard path.hasPrefix(prefix) else { return false }
+        let ticket = path.dropFirst(prefix.count)
+        return ticket.count == 43 && ticket.unicodeScalars.allSatisfy {
+            ("A"..."Z").contains($0) || ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "_" || $0 == "-"
+        }
+    }
+
+    /// The screen's WebSocket on the app's current connection: ws for http, wss for https.
+    static func socketURL(path: String, base: URL) -> URL? {
+        guard validTicketPath(path), var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+        parts.scheme = base.scheme == "https" ? "wss" : "ws"
+        parts.path = path
+        parts.query = nil; parts.fragment = nil
+        return parts.url
+    }
+
+    /// The bridge accepts the screen's WebSocket only on its loopback address (directly or through the app's SSH
+    /// forward). A server reached at another address shows the box's state, never its screen.
+    static func screenReachable(_ base: URL) -> Bool {
+        ["127.0.0.1", "localhost"].contains(base.host?.lowercased() ?? "")
+    }
+
+    /// The vendored noVNC bundle is one ES module whose only export is its last statement, `export { RFB as default };`.
+    /// The viewer injects it as a plain script, so it becomes an async function (the bundle awaits a codec check at its top
+    /// level) whose promise, `window.swarmRFB`, publishes `window.RFB`. nil for anything
+    /// else (another export, or any import), so a changed bundle fails loudly instead of loading half.
+    static func classicScript(fromModule module: String) -> String? {
+        let trimmed = module.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = trimmed.range(of: "export {", options: .backwards) else { return nil }
+        let tail = trimmed[range.upperBound...].filter { !$0.isWhitespace }
+        guard tail == "RFBasdefault};" || tail == "RFBasdefault}" else { return nil }
+        let body = String(trimmed[..<range.lowerBound])
+        let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
+        if lines.contains(where: { $0.hasPrefix("import ") || $0.hasPrefix("export ") }) || body.contains("import.meta") { return nil }
+        return "window.swarmRFB = (async function(){\"use strict\";\n" + body + "\nwindow.RFB = RFB;\nreturn RFB;\n})();\n"
+    }
+
+    /// The bundled viewer files (`Resources/BrowserBox`), wherever this build keeps its resources.
+    static func resource(_ name: String) -> URL? {
+        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        var roots = [Bundle.main.resourceURL, executable.appending(path: "AgentApp.resources")].compactMap { $0 }
+        #if SWIFT_PACKAGE
+        if Bundle.main.bundleURL.pathExtension != "app", let resources = Bundle.module.resourceURL { roots.append(resources) }
+        #endif
+        return roots.map { $0.appending(path: "BrowserBox/\(name)") }.first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+}
+
+/// Saved passwords exported from Chrome (Passwords → Settings → Export passwords). The file is plain text; its rows stay
+/// in memory only while the person picks sites, are never written or logged, and only the ticked sites' rows are sent.
+enum ChromePasswordExport {
+    struct Row: Equatable, Sendable {
+        let url: String, username: String, password: String
+        var host: String { URL(string: url)?.host?.lowercased() ?? "" }
+    }
+
+    struct Site: Identifiable, Equatable, Sendable {
+        let host: String
+        let usernames: [String]
+        let count: Int
+        var id: String { host }
+        var searchText: String { ([host] + usernames).joined(separator: " ").lowercased() }
+    }
+
+    enum Failure: LocalizedError, Equatable {
+        case notChromeExport, noPasswords
+        var errorDescription: String? {
+            switch self {
+            case .notChromeExport: "This file isn’t a passwords export from Chrome. In Chrome, open Passwords → Settings → Export passwords."
+            case .noPasswords: "This export has no website passwords to import."
+            }
+        }
+    }
+
+    static let maxPerRequest = 5000
+
+    /// The rows with an http(s) address and a password, in the file's order.
+    static func parse(_ data: Data) throws -> [Row] {
+        guard var text = String(data: data, encoding: .utf8) else { throw Failure.notChromeExport }
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+        var records = csvRecords(text)
+        guard !records.isEmpty else { throw Failure.notChromeExport }
+        let header = records.removeFirst().map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        guard let url = header.firstIndex(of: "url"), let username = header.firstIndex(of: "username"),
+              let password = header.firstIndex(of: "password") else { throw Failure.notChromeExport }
+        return records.compactMap { fields in
+            guard fields.count > max(url, username, password) else { return nil }
+            let row = Row(url: fields[url].trimmingCharacters(in: .whitespaces), username: fields[username], password: fields[password])
+            guard !row.password.isEmpty, let scheme = URL(string: row.url)?.scheme?.lowercased(),
+                  scheme == "https" || scheme == "http", !row.host.isEmpty else { return nil }
+            return row
+        }
+    }
+
+    /// RFC 4180: comma-separated, double quotes around fields that hold commas, quotes ("" inside) or line breaks.
+    static func csvRecords(_ text: String) -> [[String]] {
+        var records: [[String]] = [], fields: [String] = [], field = ""
+        var quoted = false, afterQuote = false, any = false
+        var iterator = text.makeIterator()
+        func endField() { fields.append(field); field = ""; afterQuote = false }
+        func endRecord() {
+            endField()
+            if !(fields.count == 1 && fields[0].isEmpty) { records.append(fields) }
+            fields = []
+        }
+        while let c = iterator.next() {
+            any = true
+            if quoted {
+                if c == "\"" { quoted = false; afterQuote = true } else { field.append(c) }
+                continue
+            }
+            switch c {
+            case "\"":
+                if afterQuote { field.append("\""); quoted = true; afterQuote = false }   // "" inside quotes
+                else if field.isEmpty { quoted = true }
+                else { field.append(c) }
+            case ",": endField()
+            case "\r\n", "\n", "\r": endRecord()
+            default: afterQuote = false; field.append(c)
+            }
+        }
+        if any && (!field.isEmpty || !fields.isEmpty) { endRecord() }
+        return records
+    }
+
+    /// One entry per host, sorted by host, with the usernames saved for it (never the passwords).
+    static func sites(_ rows: [Row]) -> [Site] {
+        var order: [String] = [], users: [String: [String]] = [:], counts: [String: Int] = [:]
+        for row in rows {
+            if users[row.host] == nil { order.append(row.host); users[row.host] = [] }
+            if !users[row.host]!.contains(row.username) { users[row.host]!.append(row.username) }
+            counts[row.host, default: 0] += 1
+        }
+        return order.sorted().map { Site(host: $0, usernames: users[$0] ?? [], count: counts[$0] ?? 0) }
+    }
+
+    static func rows(_ rows: [Row], inSites hosts: Set<String>) -> [Row] { rows.filter { hosts.contains($0.host) } }
+
+    /// The rows within the bridge's limits (address 2 KiB, username 1 KiB, password 4 KiB, password not empty).
+    static func sendable(_ rows: [Row]) -> [Row] {
+        rows.filter { $0.url.utf8.count <= 2048 && $0.username.utf8.count <= 1024 && (1...4096).contains($0.password.utf8.count) }
+    }
+}
+
+extension HerdrClient {
+    private func boxPath(_ bot: UUID, _ tail: String = "") -> String { "/api/browser-boxes/\(bot.uuidString.lowercased())\(tail)" }
+
+    /// One Browser Box call. A 404 without the bridge's JSON error means the route does not exist on this server.
+    private func boxCall<T: Decodable>(_ request: URLRequest, missing: BrowserBox.Failure) async throws -> T {
+        let (data, status) = try await raw(request)
+        if status == 404 {
+            throw (try? JSONDecoder().decode(BoxProblem.self, from: data)) == nil ? missing : BrowserBox.Failure.unknownBot
+        }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
+    }
+
+    private struct BoxState: Decodable { let state: String? }
+    private struct BoxProblem: Decodable { let error: String }
+
+    func browserBoxState(bot: UUID) async throws -> BrowserBoxState {
+        do {
+            let answer: BoxState = try await boxCall(request(boxPath(bot), method: "GET", body: nil), missing: .notOnServer)
+            return BrowserBoxState(server: answer.state ?? "")
+        } catch BrowserBox.Failure.notOnServer {
+            return .unavailable
+        } catch BrowserBox.Failure.unknownBot {
+            return .unknownBot
+        }
+    }
+
+    /// A single-use ticket for the box's screen (view-only, or with keyboard and mouse). Starts a stopped box first.
+    func browserBoxTicket(bot: UUID, control: Bool) async throws -> String {
+        struct Ticket: Decodable { let path: String? }
+        let body = try JSONSerialization.data(withJSONObject: ["control": control])
+        let answer: Ticket = try await boxCall(request(boxPath(bot), method: "POST", body: body, timeout: BrowserBox.startSeconds),
+                                               missing: .notOnServer)
+        guard let path = answer.path, BrowserBox.validTicketPath(path) else { throw BrowserBox.Failure.invalidTicket }
+        return path
+    }
+
+    func stopBrowserBox(bot: UUID) async throws -> BrowserBoxState {
+        let answer: BoxState = try await boxCall(request(boxPath(bot, "/stop"), method: "POST", body: Data("{}".utf8), timeout: 240),
+                                                 missing: .notOnServer)
+        return BrowserBoxState(server: answer.state ?? "stopped")
+    }
+
+    /// Writes the chosen logins into the box's Chrome. The server stops the box for it (starting it once first when
+    /// its profile is new), so this can take minutes. Sent in parts of at most `maxPerRequest`; returns how many it took.
+    func importBrowserPasswords(bot: UUID, logins: [ChromePasswordExport.Row]) async throws -> Int {
+        struct Imported: Decodable { let imported: Int? }
+        var total = 0
+        let rows = ChromePasswordExport.sendable(logins)
+        for start in stride(from: 0, to: rows.count, by: ChromePasswordExport.maxPerRequest) {
+            let part = rows[start..<min(rows.count, start + ChromePasswordExport.maxPerRequest)]
+            let body = try JSONSerialization.data(withJSONObject: ["logins": part.map { ["url": $0.url, "username": $0.username, "password": $0.password] }])
+            let answer: Imported = try await boxCall(request(boxPath(bot, "/passwords"), method: "POST", body: body, timeout: BrowserBox.startSeconds),
+                                                     missing: .importUnsupported)
+            total += answer.imported ?? part.count
+        }
+        return total
+    }
+}
+
+// MARK: The server's switch
+
+extension HerdrClient {
+    /// `GET /api/browser-box`: whether the Browser Box is on for this server and what it would run on
+    /// (`HerdrWorkspace/src/browser_box/setup.rs`, the same as `service browser status`).
+    struct BrowserBoxServer: Decodable, Equatable, Sendable {
+        let enabled: Bool
+        /// `docker`, `podman` or `apple-container`; nil when no container runtime was found.
+        let runtime: String?
+        /// nil when the runtime's daemon did not answer (or there is none).
+        let rootless: Bool?
+        /// nil when boxes are isolated; otherwise the server's reason they can't be.
+        let isolationProblem: String?
+        let image: String?
+        /// What to install when no runtime was found, in the server's command-line words.
+        let install: String?
+
+        private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
+            rootless = try c.decodeIfPresent(Bool.self, forKey: .rootless)
+            image = try c.decodeIfPresent(String.self, forKey: .image)
+            install = try c.decodeIfPresent(String.self, forKey: .install)
+            // `isolates` is `true`, or the sentence saying why the box can't be kept apart.
+            if (try? c.decodeIfPresent(Bool.self, forKey: .isolates)) == true {
+                isolationProblem = nil
+            } else if let why = try? c.decodeIfPresent(String.self, forKey: .isolates) {
+                isolationProblem = why
+            } else {
+                isolationProblem = runtime == nil ? "No container runtime is installed." : "This server can’t keep the box isolated."
+            }
+        }
+
+        /// Docker or Podman running as root: turning on needs the person's yes (`allow_rootful`).
+        var rootful: Bool { runtime != nil && rootless == false }
+        var canTurnOn: Bool { runtime != nil && isolationProblem == nil }
+
+        var runtimeLabel: String? {
+            guard let runtime else { return nil }
+            let name = switch runtime {
+            case "docker": "Docker"
+            case "podman": "Podman"
+            case "apple-container": "Apple container"
+            default: runtime
+            }
+            return rootful ? "\(name) (runs as root)" : name
+        }
+
+        /// The install hint in the app's words (the server's ends with "then run this again").
+        var installAdvice: String? { install.map(BrowserBox.inAppWords) }
+    }
+
+    /// nil when the server has no such route (older than workspace server 0.2.60).
+    func browserBoxServer() async throws -> BrowserBoxServer? {
+        let (data, status) = try await raw(request("/api/browser-box", method: "GET", body: nil))
+        if status == 404 { return nil }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(BrowserBoxServer.self, from: data)
+    }
+
+    /// Turns the box on (pulling its image can take minutes) or off (stops every running box). A refusal is a 409
+    /// carrying the server's reason (`HerdrClient.Failure.http`).
+    func setBrowserBox(enabled: Bool, allowRootful: Bool) async throws -> BrowserBoxServer {
+        let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled, "allow_rootful": allowRootful])
+        let (data, status) = try await raw(request("/api/browser-box", method: "POST", body: body, timeout: BrowserBox.startSeconds))
+        if status == 404 { throw BrowserBox.Failure.notOnServer }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(BrowserBoxServer.self, from: data)
+    }
+}
+
+extension BrowserBox {
+    /// The server's refusals and hints are written for `swarmhub-herdr service browser enable`; in the app the person
+    /// turns the box on with the switch instead of running a command again.
+    static func inAppWords(_ text: String) -> String {
+        text.replacingOccurrences(of: "then run this again", with: "then turn the Browser Box on here")
+    }
+
+    /// The server's refusal of rootful Docker without `allow_rootful` (`setup.rs`, `rootful_refusal`).
+    static func isRootfulRefusal(_ text: String) -> Bool { text.contains("--allow-rootful") }
+}
