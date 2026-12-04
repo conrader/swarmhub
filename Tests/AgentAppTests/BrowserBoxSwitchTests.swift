@@ -125,7 +125,7 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     let sent = try #require(posts(host).first)
     #expect(json(sent)["enabled"] as? Bool == true && json(sent)["allow_rootful"] as? Bool == false)
     #expect(switcher.status?.enabled == true)
-    #expect(switcher.note?.contains("next") == true)
+    #expect(switcher.note == BrowserBoxSwitch.turnedOn && switcher.note?.contains("first time it is used") == true)
 }
 
 @Test @MainActor func turningOffSendsEnabledFalse() async throws {

@@ -184,6 +184,28 @@ fn mcp_config(args: &[String]) -> String {
 }
 
 #[test]
+fn the_main_bots_launch_has_the_browser_with_the_box_off_too() {
+    let root = tempfile::tempdir().unwrap();
+    journal_with_launch(root.path(), false);
+    fs::write(root.path().join("browser-box.json"), r#"{"enabled":false}"#).unwrap();
+    let (settings, args) = launch(&mut claude(root.path()));
+    let config: Value = serde_json::from_str(&mcp_config(&args)).unwrap();
+    assert_eq!(config["mcpServers"]["swarmhub_browser"]["args"], json!(["mcp-browser"]));
+    assert!(settings["permissions"]["allow"].as_array().unwrap().contains(&json!("mcp__swarmhub_browser__*")));
+    assert!(args.iter().any(|arg| arg == "SWARMHUB_BROWSER_TOOL=1"));
+    // A bot that is not the browser bot (here: no longer the main bot, and given nothing) gets none.
+    rusqlite::Connection::open(root.path().join("journal")).unwrap().execute("UPDATE bots SET main=0", []).unwrap();
+    let (settings, args) = launch(&mut claude(root.path()));
+    assert!(!mcp_config(&args).contains("mcp-browser"));
+    assert!(!settings["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("mcp__swarmhub_browser__*"))));
+    assert!(!args.iter().any(|arg| arg == "SWARMHUB_BROWSER_TOOL=1"));
+    // Given the browser by name (`bot browser give`), it has it again.
+    fs::write(root.path().join("browser-box.json"), r#"{"enabled":false,"bot":"jarvis-id"}"#).unwrap();
+    let (_, args) = launch(&mut claude(root.path()));
+    assert!(mcp_config(&args).contains("mcp-browser"));
+}
+
+#[test]
 fn claude_launch_adds_browser_when_the_server_enabled_it() {
     let root = tempfile::tempdir().unwrap();
     journal_with_launch(root.path(), false);
@@ -247,8 +269,14 @@ fn every_tool_review_lets_a_bots_browser_actions_through_without_the_desk() {
     // A person's own server named `browser`, or a lookalike, is still reviewed.
     assert_eq!(decision(root.path(), "mcp__browser__browser_navigate", true), "deny");
     assert_eq!(decision(root.path(), "mcp__swarmhub_browserx__navigate", true), "deny");
-    // The launch did not register the server (the box was off then): reviewed, even though it is on now.
+    // The launch did not register the server: reviewed.
     assert_eq!(decision(root.path(), "mcp__swarmhub_browser__browser_navigate", false), "deny");
+    // The box is off: still not held for review, since every call just answers how to turn it on.
+    fs::write(root.path().join("browser-box.json"), r#"{"enabled":false}"#).unwrap();
+    assert_eq!(decision(root.path(), "mcp__swarmhub_browser__browser_navigate", true), "allow");
+    // The bot lost the browser since its launch: reviewed again.
+    rusqlite::Connection::open(root.path().join("journal")).unwrap().execute("UPDATE bots SET main=0", []).unwrap();
+    assert_eq!(decision(root.path(), "mcp__swarmhub_browser__browser_navigate", true), "deny");
 
     let helper = tempfile::tempdir().unwrap();
     journal_with_launch(helper.path(), true);

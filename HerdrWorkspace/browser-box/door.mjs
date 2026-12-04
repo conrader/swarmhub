@@ -61,6 +61,9 @@ export function gate(socket, secrets, options = {}) {
     socket.on("close", () => upstream.destroy());
     upstream.on("close", () => socket.destroy());
     upstream.on("connect", () => {
+      // The screen's small messages (a key, a pointer move, a damaged region) go out at once, not after Nagle.
+      socket.setNoDelay(true);
+      upstream.setNoDelay(true);
       socket.write("OK\n");
       if (rest.length) upstream.write(rest);
       socket.pipe(upstream);

@@ -65,7 +65,7 @@ import Testing
     restored.sampleModel = "Retired example"
     #expect(restored.sampleModelLabel == "Codex · Sol")
     restored.backend = .herdr
-    #expect(restored.sampleProfile == nil && restored.sampleModelLabel == nil && store.infoTabs(for: restored) == AgentInfoTab.allCases)
+    #expect(restored.sampleProfile == nil && restored.sampleModelLabel == nil && store.infoTabs(for: restored) == AgentInfoTab.allCases.filter { $0 != .desktop })
 }
 
 @MainActor @Test func sampleInboxDecisionsAreScopedAndPersistWithChats() throws {

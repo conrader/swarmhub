@@ -55,6 +55,24 @@ test("gate picks the service by secret", async () => {
   rig.close();
 });
 
+test("gate turns Nagle off both ways once the secret matches", async () => {
+  // Without an implementation the spy calls the real method and records each call.
+  const spy = mock.method(net.Socket.prototype, "setNoDelay");
+  let calls = [];
+  try {
+    const rig = await gateRig();
+    const c = net.connect(rig.port, "127.0.0.1");
+    c.write(`SWARMHUB ${secrets.view}\n`);
+    await new Promise((resolve) => c.on("data", (d) => String(d).includes("hello-view") && resolve()));
+    c.destroy();
+    rig.close();
+  } finally {
+    calls = spy.mock.calls.map((call) => call.arguments[0]);
+    spy.mock.restore();
+  }
+  assert.ok(calls.filter((on) => on === true).length >= 2, `setNoDelay calls: ${calls}`);
+});
+
 test("gate closes on a wrong secret without replying", async () => {
   const rig = await gateRig();
   const c = net.connect(rig.port, "127.0.0.1");

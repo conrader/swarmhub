@@ -26,7 +26,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::PathBuf,
@@ -48,8 +48,19 @@ const BOX_WAIT: Duration = Duration::from_secs(10);
 const LIMIT: usize = 64 * 1024;
 static TICKETS: Mutex<Vec<Grant>> = Mutex::new(Vec::new());
 static VIEWERS: Semaphore = Semaphore::const_new(12);
-static CONTROLLERS: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static CONTROLLERS: LazyLock<Mutex<HashMap<String, Held>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Per screen: the last sentence about a take-over a bot ended ("Jarvis took the browser back"), until the
+/// next take-over. Shown by the app once its control connection closes.
+static NOTES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One person's hold on a screen: since when, and how a bot ends it (`take_back`).
+struct Held {
+    since_ms: i64,
+    generation: u64,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,36 +105,82 @@ struct Grant {
 
 /// True while a person holds control of the screen with this key.
 pub(crate) fn controlled(key: &str) -> bool {
-    CONTROLLERS.lock().is_ok_and(|held| held.contains(key))
+    CONTROLLERS.lock().is_ok_and(|held| held.contains_key(key))
+}
+
+/// When the person took control of this screen (ms since the epoch), while they hold it.
+pub(crate) fn controlled_since(key: &str) -> Option<i64> {
+    CONTROLLERS.lock().ok()?.get(key).map(|held| held.since_ms)
+}
+
+/// A bot ends the person's take-over: their control connection closes (the app goes back to watching) and
+/// `note` is kept for the app to show. False when nobody had control.
+pub(crate) fn take_back(key: &str, note: String) -> bool {
+    let Some(held) = CONTROLLERS.lock().ok().and_then(|mut held| held.remove(key)) else { return false };
+    if let Ok(mut notes) = NOTES.lock() {
+        notes.insert(key.to_string(), note);
+    }
+    held.release.notify_waiters();
+    true
+}
+
+/// The last take-back of this screen since the person last took control.
+pub(crate) fn note(key: &str) -> Option<String> {
+    NOTES.lock().ok()?.get(key).cloned()
 }
 
 /// Marks the screen with this key as held (or released) by a person, for tests elsewhere.
 #[cfg(test)]
 pub(crate) fn set_controlled_for_test(key: &str, held: bool) {
-    let mut set = CONTROLLERS.lock().unwrap();
     if held {
-        set.insert(key.to_string());
-    } else {
+        std::mem::forget(acquire(key.to_string()).ok());
+    } else if let Ok(mut set) = CONTROLLERS.lock() {
         set.remove(key);
     }
 }
 
 /// Held by the one person in control of a screen; dropping it lets go.
-pub(crate) struct Control(String);
+pub(crate) struct Control {
+    key: String,
+    generation: u64,
+    release: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Control {
+    /// Resolves when a bot took the screen back (`take_back`).
+    pub(crate) async fn released(&self) {
+        let notified = self.release.notified();
+        if !CONTROLLERS.lock().is_ok_and(|held| held.get(&self.key).is_some_and(|h| h.generation == self.generation)) {
+            return;
+        }
+        notified.await
+    }
+}
 
 /// Takes control of the screen with this key, or answers 409 when someone already has it.
 pub(crate) fn acquire(key: String) -> Result<Control, StatusCode> {
     let mut held = CONTROLLERS.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if !held.insert(key.clone()) {
+    if held.contains_key(&key) {
         return Err(StatusCode::CONFLICT);
     }
-    Ok(Control(key))
+    let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let since_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    held.insert(key.clone(), Held { since_ms, generation, release: release.clone() });
+    if let Ok(mut notes) = NOTES.lock() {
+        notes.remove(&key);
+    }
+    Ok(Control { key, generation, release })
 }
 
 impl Drop for Control {
     fn drop(&mut self) {
-        if let Ok(mut held) = CONTROLLERS.lock() {
-            held.remove(&self.0);
+        if let Ok(mut held) = CONTROLLERS.lock()
+            && held.get(&self.key).is_some_and(|h| h.generation == self.generation)
+        {
+            held.remove(&self.key);
         }
     }
 }
@@ -343,8 +400,12 @@ async fn open_box(
         .max_message_size(LIMIT)
         .max_frame_size(LIMIT)
         .on_upgrade(move |socket| async move {
-            let _held = (viewer, control, watching);
-            transport(socket, stream).await;
+            let _held = (viewer, watching);
+            match control {
+                // A bot taking the browser back closes the person's control connection.
+                Some(control) => tokio::select! { _ = transport(socket, stream) => {}, _ = control.released() => {} },
+                None => transport(socket, stream).await,
+            }
         })
 }
 
@@ -426,12 +487,36 @@ mod tests {
         let ana = Screen::Box { bot: "ana".into() }.key();
         assert_eq!(ana, "box:ana");
         assert_eq!(Screen::Launch(PathBuf::from("/a/b")).key(), "launch:/a/b");
-        CONTROLLERS.lock().unwrap().insert(ana.clone());
-        let held = Control(ana);
+        let held = acquire(ana.clone()).unwrap();
         assert!(controlled("box:ana"));
         assert!(!controlled("box:bo"));
         drop(held);
         assert!(!controlled("box:ana"));
+    }
+
+    #[tokio::test]
+    async fn a_bot_takes_the_screen_back_and_the_person_can_take_it_again() {
+        let key = Screen::Box { bot: "take-back".into() }.key();
+        assert!(!take_back(&key, "nobody had it".into()));
+        let held = acquire(key.clone()).unwrap();
+        assert!(controlled_since(&key).is_some());
+        let released = tokio::spawn(async move {
+            held.released().await;
+            held
+        });
+        tokio::task::yield_now().await;
+        assert!(take_back(&key, "Jarvis took the browser back.".into()));
+        let held = tokio::time::timeout(Duration::from_secs(5), released).await.unwrap().unwrap();
+        assert!(!controlled(&key));
+        assert_eq!(note(&key).as_deref(), Some("Jarvis took the browser back."));
+        // The person takes over again at once; the old guard going away does not release the new hold.
+        let again = acquire(key.clone()).unwrap();
+        drop(held);
+        assert!(controlled(&key));
+        assert_eq!(note(&key), None);
+        // A guard whose hold was already taken back resolves at once.
+        assert!(take_back(&key, "again".into()));
+        tokio::time::timeout(Duration::from_secs(1), again.released()).await.unwrap();
     }
 
     #[test]

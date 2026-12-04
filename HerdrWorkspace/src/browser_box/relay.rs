@@ -44,9 +44,49 @@ const STOPPED: &str = "The browser box stopped during this call; try again.";
 const TOO_LARGE: &str = "The browser's answer was too large (over 4 MiB); ask for a smaller screenshot or a snapshot instead.";
 const HELPERS: &str = "Helpers have no browser yet.";
 const NOT_A_BOT: &str = "This session does not belong to a SwarmHub bot.";
-const PAUSED: &str = "A person has control of the browser; wait and try again.";
+const PAUSED: &str = "The person has taken over the browser. Wait, or ask them to hand it back.";
+/// The tool a bot ends the person's take-over with, added to the box's own tools.
+const TAKE_BACK: &str = "browser_take_back";
+const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
+const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
+
+/// The extra tool every tool list carries: ending the person's take-over when they ask the bot to go on.
+fn take_back_tool() -> Value {
+    json!({"name": TAKE_BACK,
+        "description": "End the person's take-over of your browser (Desktop tab), when they asked you to carry on. A browser action after the person wrote to you does this by itself.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+        "annotations": {"title": "Take the browser back", "readOnlyHint": false}})
+}
+
+/// A `tools/list` result with `browser_take_back` added (once).
+fn with_take_back(mut result: Value) -> Value {
+    if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut)
+        && !tools.iter().any(|tool| tool["name"] == TAKE_BACK)
+    {
+        tools.push(take_back_tool());
+    }
+    result
+}
+
+/// Tools that only look (the box's `readOnlyHint`): they work while the person has taken over.
+fn looks_only(tool: &str) -> bool {
+    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        let known: Value = serde_json::from_str(KNOWN_TOOLS).unwrap_or_default();
+        known["tools"].as_array().into_iter().flatten()
+            .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
+    });
+    NAMES.iter().any(|name| name == tool)
+}
 const NO_WORKSPACE: &str = "The SwarmHub workspace is not running, so the browser is unavailable.";
 const NO_ANSWER: &str = "The SwarmHub workspace did not answer the browser tool.";
+/// Every call's answer while the server's switch is off; the tool stays registered, so turning it on is enough.
+pub(crate) const TOOL_OFF: &str =
+    "Browser Box is off on this server. Turn it on in the SwarmHub app: Settings → Servers → Browser Box.";
+/// The tools of the box's Playwright MCP (the version in `browser-box/Dockerfile`), listed while no box has
+/// answered `tools/list` yet and the switch is off, so the agent sees its browser before it is turned on.
+const KNOWN_TOOLS: &str = include_str!("tools.json");
 
 /// Who a launch key belongs to: the bot's id, or the refusal to send.
 pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
@@ -592,11 +632,20 @@ impl Relay {
                 {
                     // An answer is a use too: a long call is not idle when it ends.
                     self.boxes.touch(&self.bot);
+                    // A password Chrome filled in shows in snapshots and evaluations: never as text to the agent.
+                    if request.method == "tools/call"
+                        && let Some(masked) = super::secrets::redact(&line, &super::secrets::load(&self.data, &self.bot))
+                    {
+                        return send_line(&mut self.write, &masked).await.is_ok();
+                    }
                     if request.method == "tools/list"
                         && let Some(tools) = reply.get("result")
                     {
                         let tools = tools.clone();
-                        self.remember(|o| o.tools = Some(tools));
+                        self.remember(|o| o.tools = Some(tools.clone()));
+                        let mut reply = reply.clone();
+                        reply["result"] = with_take_back(tools);
+                        return self.to_client(&reply).await;
                     }
                 }
                 send_line(&mut self.write, &line).await.is_ok()
@@ -611,6 +660,30 @@ impl Relay {
                 }
             }
         }
+    }
+
+    /// While the person has taken over: `None` lets the call go on, else the answer to give instead.
+    /// A call that only looks always goes on. `browser_take_back`, or any action after the person wrote to the
+    /// bot since taking over, ends the take-over (their screen goes back to watching, with a note).
+    fn take_over(&self, tool: &str) -> Option<Box<dyn Fn(&Value) -> Value + Send>> {
+        let answer = |text: &'static str| -> Option<Box<dyn Fn(&Value) -> Value + Send>> {
+            Some(Box::new(move |id: &Value| json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})))
+        };
+        let refuse = |text: &'static str| -> Option<Box<dyn Fn(&Value) -> Value + Send>> {
+            Some(Box::new(move |id: &Value| tool_error(id, text)))
+        };
+        let Some(since) = crate::desktop::controlled_since(&self.key) else {
+            return if tool == TAKE_BACK { answer(NOT_TAKEN) } else { None };
+        };
+        if tool != TAKE_BACK && looks_only(tool) {
+            return None;
+        }
+        let (name, asked) = self.boxes.asked(&self.bot, since);
+        if tool != TAKE_BACK && !asked {
+            return refuse(PAUSED);
+        }
+        crate::desktop::take_back(&self.key, format!("{} took the browser back.", crate::bots::notes::line(&name)));
+        if tool == TAKE_BACK { answer(TOOK_BACK) } else { None }
     }
 
     /// Handles one line from the agent; false ends the session. Only a single JSON object is
@@ -636,11 +709,25 @@ impl Relay {
                 None => true,
             };
         };
-        if method == "tools/call" && crate::desktop::controlled(&self.key) {
-            return match &id {
-                Some(id) => self.to_client(&tool_error(id, PAUSED)).await,
-                None => true,
+        if method == "tools/call" && let Some(id) = &id {
+            // Checked at every call: the switch, and that this bot still has the browser (it can be given away).
+            let refused = if super::enabled(&self.data) {
+                self.boxes.check_present(&self.bot).err()
+            } else {
+                Some(TOOL_OFF.to_string())
             };
+            if let Some(why) = refused {
+                return self.to_client(&tool_error(id, &why)).await;
+            }
+        }
+        if method == "tools/call" && let Some(id) = &id {
+            let tool = message["params"]["name"].as_str().unwrap_or_default().to_string();
+            if let Some(answer) = self.take_over(&tool) {
+                return self.to_client(&answer(id)).await;
+            }
+        }
+        if method == "tools/call" && id.is_none() && crate::desktop::controlled(&self.key) {
+            return true; // Nobody would hear why it was refused: dropped.
         }
         match method.as_str() {
             "initialize" => {
@@ -659,8 +746,11 @@ impl Relay {
                 return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
             }
             "tools/list" if self.upstream.is_none() => {
-                if let (Some(id), Some(tools)) = (&id, self.opening().tools) {
-                    return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":tools})).await;
+                let tools = self.opening().tools.or_else(|| {
+                    (!super::enabled(&self.data)).then(|| serde_json::from_str(KNOWN_TOOLS).expect("tools.json"))
+                });
+                if let (Some(id), Some(tools)) = (&id, tools) {
+                    return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":with_take_back(tools)})).await;
                 }
             }
             _ => {}

@@ -74,6 +74,9 @@ pub fn launch() -> Result<(), Error> {
         .filter(|s| !s.chars().any(char::is_control))
         .ok_or("Invalid workspace program path.")?;
     install_hook(&folder, path)?;
+    let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
+        && crate::browser_box::browser_for(&journal, &key);
+    install_browser(&folder, path, browser)?;
     let mut args: Vec<_> = env::args_os().skip(2).collect();
     let plain = args.is_empty();
     crate::runtimes::ModelAgent::Antigravity.add_model_arg(&mut args)?;
@@ -265,6 +268,49 @@ fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
     serde_json::to_writer_pretty(&mut tmp, &hooks)?;
     tmp.flush()?;
     tmp.persist(path)?;
+    Ok(())
+}
+
+/// The workspace plugin that gives Antigravity the browser's MCP server. Antigravity takes stdio MCP servers
+/// only from its user-wide `~/.gemini/config/mcp_config.json` (shared by every agy session of this user;
+/// `--settings` refuses `mcpServers`) or from a plugin. A plugin in the bot's own `.agents/plugins/` stays with
+/// this bot, and agy names a plugin's servers `<plugin>_<server>`: `swarmhub` + `browser` is `swarmhub_browser`.
+const BROWSER_PLUGIN: &str = "swarmhub";
+
+/// Writes the browser plugin into the bot's workspace for the bot that has the browser, and removes it from
+/// every other bot's (the browser can be given to another bot).
+fn install_browser(folder: &Path, exe: &str, browser: bool) -> Result<(), Error> {
+    let plugins = folder.join(".agents/plugins");
+    let dir = plugins.join(BROWSER_PLUGIN);
+    if !browser {
+        if dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            fs::remove_dir_all(&dir)?;
+        }
+        return Ok(());
+    }
+    for path in [&folder.join(".agents"), &plugins, &dir] {
+        if !path.exists() {
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+        if !path.symlink_metadata()?.is_dir() {
+            return Err("Expected a workspace .agents/plugins directory.".into());
+        }
+    }
+    let files = [
+        ("plugin.json", json!({"name": BROWSER_PLUGIN, "version": "1.0.0",
+            "description": "SwarmHub: this bot's own browser (Browser Box)."})),
+        ("mcp_config.json", json!({"mcpServers": {"browser": {"command": exe, "args": ["mcp-browser"]}}})),
+    ];
+    for (name, value) in files {
+        let path = dir.join(name);
+        if fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) == Some(value.clone()) {
+            continue;
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer_pretty(&mut tmp, &value)?;
+        tmp.flush()?;
+        tmp.persist(path)?;
+    }
     Ok(())
 }
 
@@ -1277,5 +1323,27 @@ mod tests {
             super::resolve_agy_binary(Some("/custom/agy".into()), Some(&home)),
             Some(PathBuf::from("/custom/agy"))
         );
+    }
+
+    #[test]
+    fn the_browser_bot_gets_the_browser_plugin_and_others_lose_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path();
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
+        let dir = folder.join(".agents/plugins/swarmhub");
+        let config: Value = serde_json::from_slice(&fs::read(dir.join("mcp_config.json")).unwrap()).unwrap();
+        // agy names it `<plugin>_<server>`: swarmhub_browser, like every other program's.
+        assert_eq!(
+            config,
+            json!({"mcpServers": {"browser": {"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"]}}})
+        );
+        let manifest: Value = serde_json::from_slice(&fs::read(dir.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(manifest["name"], "swarmhub");
+        // Again: nothing changes.
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
+        // The browser went to another bot: this bot's next start has none.
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
+        assert!(!dir.exists());
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
     }
 }

@@ -32,6 +32,7 @@ struct InfoPanel: View {
             panelActions
         }.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ChromeMetrics.infoWidth.ideal, maxWidth: .infinity)
         .background(AppColor.panel)
+        .task(id: bot.id) { await store.refreshBrowserBoxBot(for: bot) }
     }
 
     private var panelActions: some View {

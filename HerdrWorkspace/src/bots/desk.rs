@@ -120,6 +120,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             }
             None => Err("A message is an ask, a tell or a handoff.".to_owned()),
         },
+        Ask::Browser { to } => super::browser::give(ctx, &bot, to.as_deref())?,
         Ask::Reply { id, text } => {
             rules::close(ctx, &bot, id, rules::Closing::Reply(&text), "command")?
         }

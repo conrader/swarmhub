@@ -127,6 +127,26 @@ private func json(_ request: URLRequest) -> [String: Any] {
     #expect(!page.contains("<script src"))
 }
 
+@Test func viewerSwapsConnectionsBehindThePictureItShows() throws {
+    let page = try String(contentsOf: repoRoot.appending(path: "Resources/BrowserBox/viewer.html"), encoding: .utf8)
+    // Watching ↔ taking over opens the new connection in a hidden layer and swaps once it has drawn: no blank screen.
+    #expect(page.contains("if (shown) element.className = \"next\";"))
+    #expect(page.contains("#screen > div.next { visibility: hidden; }"))
+    #expect(page.contains("setTimeout(swap, SWAP_AFTER_MS)"))
+}
+
+@Test @MainActor func oneBrowserBoxWindowPerBot() throws {
+    let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
+    let bot = UUID()
+    let first = BrowserBoxWindowRequest(server: server, bot: bot, botName: "Jarvis")
+    let renamed = BrowserBoxWindowRequest(server: server, bot: bot, botName: "Jarvis 2")
+    // SwiftUI brings the open window with an equal value to the front instead of opening a second one.
+    #expect(first == renamed && first.hashValue == renamed.hashValue && first.id == renamed.id)
+    #expect(first != BrowserBoxWindowRequest(server: server, bot: UUID(), botName: "Jarvis"))
+    let decoded = try JSONDecoder().decode(BrowserBoxWindowRequest.self, from: JSONEncoder().encode(first))
+    #expect(decoded == first)
+}
+
 // MARK: Chrome passwords export
 
 private let export = """

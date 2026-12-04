@@ -43,6 +43,11 @@ CHROME_FLAGS=(
   # default seccomp profile refuse (checked: "Failed to move to new namespace").
   # The container itself is the isolation boundary.
   --no-sandbox
+  # Hides the "unsupported command-line flag: --no-sandbox" bar, which only alarms the person
+  # watching: the sandbox above is replaced by the container, not missing.
+  --test-type
+  # A wheel scroll is one jump, not a dozen animation frames each sent over VNC to the screen.
+  --disable-smooth-scrolling
 )
 # Chrome is started again whenever it exits, so a crash costs the agent one call, not the box:
 # Xvfb, VNC and the tool port stay up and Playwright reconnects to the new Chrome. (Chrome 158
@@ -101,7 +106,9 @@ done
 [ -n "$chrome_up" ] || { echo "box-init: Chrome did not open its DevTools port within 120 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 
 socat TCP-LISTEN:5902,bind="$BOX_IP",range="$DOOR_IP"/32,fork,reuseaddr \
-  EXEC:"/usr/local/bin/playwright-mcp --cdp-endpoint http\://127.0.0.1\:9222" &  # socat needs ':' escaped
+  EXEC:"/usr/local/bin/playwright-mcp --caps vision --cdp-endpoint http\://127.0.0.1\:9222" &  # socat needs ':' escaped
+# `--caps vision` adds the mouse tools, browser_mouse_wheel among them: it scrolls the panel under the
+# mouse (a sidebar menu), which no other tool does.
 pids+=($!)
 
 wait -n

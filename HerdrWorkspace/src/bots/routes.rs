@@ -148,8 +148,11 @@ async fn fleet_policy(State(w): State<Workspace>) -> Response {
 /// Saves a bot and ends what the change ends.
 fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<Bot, String>> {
     let new = super::one(ctx.db, &wanted.id.to_ascii_lowercase())?.is_none();
+    let browser = super::browser::holder_id(ctx)?;
     Ok(match super::register(ctx.db, wanted, ctx.now)? {
         Ok((bot, change)) => {
+            // A new main bot has the browser when nobody was given it.
+            super::browser::moved(ctx, browser.as_deref())?;
             if change.messaging_off {
                 rules::stop(ctx, &bot, rules::Why::Switch)?;
             }

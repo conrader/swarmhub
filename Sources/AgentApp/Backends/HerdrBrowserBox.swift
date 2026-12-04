@@ -222,17 +222,20 @@ extension HerdrClient {
         return try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }
 
-    private struct BoxState: Decodable { let state: String? }
+    private struct BoxState: Decodable { let state: String?; let note: String? }
     private struct BoxProblem: Decodable { let error: String }
 
-    func browserBoxState(bot: UUID) async throws -> BrowserBoxState {
+    func browserBoxState(bot: UUID) async throws -> BrowserBoxState { try await browserBoxStatus(bot: bot).state }
+
+    /// The box's state, and the server's note when a bot ended the person's take-over ("Jarvis took the browser back.").
+    func browserBoxStatus(bot: UUID) async throws -> (state: BrowserBoxState, note: String?) {
         do {
             let answer: BoxState = try await boxCall(request(boxPath(bot), method: "GET", body: nil), missing: .notOnServer)
-            return BrowserBoxState(server: answer.state ?? "")
+            return (BrowserBoxState(server: answer.state ?? ""), answer.note)
         } catch BrowserBox.Failure.notOnServer {
-            return .unavailable
+            return (.unavailable, nil)
         } catch BrowserBox.Failure.unknownBot {
-            return .unknownBot
+            return (.unknownBot, nil)
         }
     }
 
@@ -285,8 +288,10 @@ extension HerdrClient {
         let image: String?
         /// What to install when no runtime was found, in the server's command-line words.
         let install: String?
+        /// The id of the one bot that has the browser; nil from an older server (then it is the main bot's).
+        let bot: String?
 
-        private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install }
+        private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install, bot }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: Keys.self)
@@ -295,6 +300,7 @@ extension HerdrClient {
             rootless = try c.decodeIfPresent(Bool.self, forKey: .rootless)
             image = try c.decodeIfPresent(String.self, forKey: .image)
             install = try c.decodeIfPresent(String.self, forKey: .install)
+            bot = try c.decodeIfPresent(String.self, forKey: .bot)
             // `isolates` is `true`, or the sentence saying why the box can't be kept apart.
             if (try? c.decodeIfPresent(Bool.self, forKey: .isolates)) == true {
                 isolationProblem = nil

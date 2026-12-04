@@ -13,6 +13,8 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot tell [--fyi | --alert] [--event-id KEY] NAME TEXT
       FYI skips waking pilot recipients. An event ID deduplicates FYI retries for any recipient.
   swarmhub-herdr bot handoff NAME TEXT        it takes the work over and reports back when done
+  swarmhub-herdr bot browser give NAME        main bot only: NAME gets this server's one browser
+  swarmhub-herdr bot browser take             main bot only: the browser comes back to you
   swarmhub-herdr bot reply ID TEXT            answer an ask, or report the result of a hand-off you accepted
   swarmhub-herdr bot final-status ID TEXT     record one final status for the work of a capped exchange
   swarmhub-herdr bot accept ID                take over the work of a hand-off
@@ -100,6 +102,8 @@ pub(crate) enum Ask {
         text: String,
     },
     FinalStatus { id: i64, text: String },
+    /// `bot browser give NAME` (`Some`) or `bot browser take` (`None`): main bot only.
+    Browser { to: Option<String> },
     Reply {
         id: i64,
         text: String,
@@ -454,6 +458,11 @@ fn parse(
                 text: text(&rest[1..], "Write what to send.")?,
             }
         }
+        ("bot", "browser") => match rest {
+            ["give", name] => Ask::Browser { to: Some((*name).to_owned()) },
+            ["take"] => Ask::Browser { to: None },
+            _ => return Err("Use bot browser give NAME or bot browser take. Quote a NAME of several words.".into()),
+        },
         ("bot", "reply" | "report" | "answer") => Ask::Reply {
             id: id(rest.first())?,
             text: text(&rest[1..], "Write the answer.")?,
@@ -651,6 +660,16 @@ mod tests {
                      "tell --fyi --event-id bad/key B x", "tell --fyi --event-id"] {
             assert!(parsed("bot", line).is_err());
         }
+    }
+
+    #[test]
+    fn reads_who_gets_the_browser() {
+        assert_eq!(ask("bot", "browser give Shop"), Ask::Browser { to: Some("Shop".into()) });
+        assert_eq!(ask("bot", "browser take"), Ask::Browser { to: None });
+        for line in ["browser", "browser give", "browser take Shop", "browser give A B"] {
+            assert!(parsed("bot", line).is_err(), "{line}");
+        }
+        assert!(USAGE.contains("bot browser give NAME") && USAGE.contains("bot browser take"));
     }
 
     #[test]

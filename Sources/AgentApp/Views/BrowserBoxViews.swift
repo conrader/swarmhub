@@ -121,17 +121,33 @@ struct BrowserBoxScreen: NSViewRepresentable {
     /// The store's client for the box's server, set once the view is mounted.
     var client: @MainActor () throws -> HerdrClient = { throw HerdrClient.Failure.invalidURL }
     private var watchedOnce = false
+    /// The Desktop tab while the bot's own window shows the screen: the tab does not connect (the screen takes one
+    /// connection; the window has it).
+    @Published private(set) var inWindow = false
+    /// "Jarvis took the browser back.": the bot ended the person's take-over (`desktop::take_back` on the server).
+    @Published private(set) var note: String?
 
     init(bot: UUID) { self.bot = bot }
+
+    func setInWindow(_ shown: Bool) {
+        guard shown != inWindow else { return }
+        inWindow = shown
+        if shown { viewer.disconnect() } else { watchedOnce = false; Task { await refresh() } }
+    }
 
     func refresh() async {
         do {
             let client = try client()
             screenReachable = BrowserBox.screenReachable(client.baseURL)
-            let next = try await client.browserBoxState(bot: bot)
+            let (next, said) = try await client.browserBoxStatus(bot: bot)
             state = next
             problem = nil
-            if next == .running, !watchedOnce, viewer.link == .idle, screenReachable { await open(control: false) }
+            if let said, said != note {
+                note = said
+                // The bot took the browser back: the person goes on watching.
+                if case .ended = viewer.link, !inWindow { watchedOnce = false; viewer.disconnect() }
+            }
+            if next == .running, !watchedOnce, !inWindow, viewer.link == .idle, screenReachable { await open(control: false) }
             if next != .running, next != .starting, [.watching, .controlling].contains(viewer.link) { viewer.disconnect() }
         } catch {
             problem = error.localizedDescription
@@ -151,6 +167,7 @@ struct BrowserBoxScreen: NSViewRepresentable {
     func open(control: Bool) async {
         watchedOnce = true
         problem = nil
+        if control { note = nil }
         viewer.opening(control: control)
         do {
             let client = try client()
@@ -186,11 +203,16 @@ struct BrowserBoxScreen: NSViewRepresentable {
 
 // MARK: Desktop tab and window
 
+/// One window per bot: SwiftUI brings an open window with an equal value to the front instead of opening another, so
+/// equality is the bot on its server only (a second window would take the screen's one connection from the first).
 struct BrowserBoxWindowRequest: Identifiable, Hashable, Codable {
-    var id = UUID()
     let server: HerdrServer
     let bot: UUID
     let botName: String
+    var id: String { "\(server.id)/\(bot.uuidString)" }
+
+    static func == (a: Self, b: Self) -> Bool { a.id == b.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
 /// Details → Desktop.
@@ -211,8 +233,11 @@ struct BrowserBoxPanel: View {
 /// The box in its own window.
 struct BrowserBoxWindow: View {
     let request: BrowserBoxWindowRequest
+    @EnvironmentObject private var store: AppStore
     var body: some View {
         BrowserBoxContent(bot: request.bot, botName: request.botName, server: request.server, compact: false, openWindow: nil)
+            .onAppear { store.browserBoxWindows.insert(request.bot) }
+            .onDisappear { store.browserBoxWindows.remove(request.bot) }
             .padding(12)
             .navigationTitle("\(request.botName) · Browser Box")
             .frame(minWidth: 640, minHeight: 480)
@@ -259,6 +284,7 @@ struct BrowserBoxContent: View {
             serverSwitch.client = model.client
             await model.follow()
         }
+        .onChange(of: compact && store.browserBoxWindows.contains(bot), initial: true) { _, shown in model.setInWindow(shown) }
         .onDisappear { model.viewer.disconnect() }
         .sheet(item: $importing) { job in
             PasswordImportSheet(job: job, botName: botName, model: model) { importing = nil }
@@ -292,7 +318,7 @@ struct BrowserBoxContent: View {
         if state == .stopped || state == .stopping {
             Button("Start") { Task { await model.open(control: false) } }.disabled(opening || state == .stopping)
         }
-        if model.screenReachable, state == .running || state == .starting {
+        if model.screenReachable, !model.inWindow, state == .running || state == .starting {
             switch link {
             case .controlling:
                 Button("Return to watching") { Task { await model.open(control: false) } }
@@ -315,6 +341,13 @@ struct BrowserBoxContent: View {
 
     @ViewBuilder private var screen: some View {
         let link = model.viewer.link
+        if let note = model.note { Text(note).font(.caption).foregroundStyle(.secondary) }
+        if model.inWindow {
+            HStack {
+                Text("Shown in its window.").font(.callout).foregroundStyle(.secondary)
+                if let openWindow { Button("Open in its window") { openWindow() }.controlSize(.small) }
+            }
+        } else {
         VStack(alignment: .leading, spacing: 4) {
             switch link {
             case .opening(let control):
@@ -333,6 +366,7 @@ struct BrowserBoxContent: View {
                     .accessibilityLabel("Browser Box screen")
             }
             if let importProblem { Text(importProblem).font(.caption).foregroundStyle(.red) }
+        }
         }
     }
 

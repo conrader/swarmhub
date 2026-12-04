@@ -19,7 +19,23 @@ extension AgentInfoTab {
 extension AppStore {
     func infoTabs(for bot: Bot) -> [AgentInfoTab] {
         if bot.sampleProfile != nil { return [.overview, .approvals, .routines, .model, .media] }
-        return bot.backend == .herdr ? AgentInfoTab.allCases : [.overview, .media]
+        guard bot.backend == .herdr else { return [.overview, .media] }
+        return hasBrowserBox(bot) ? AgentInfoTab.allCases : AgentInfoTab.allCases.filter { $0 != .desktop }
+    }
+
+    /// Only one bot per server has the browser (and so the Desktop tab): the one the server names
+    /// (`GET /api/browser-box` → `bot`), else its main bot.
+    func hasBrowserBox(_ bot: Bot) -> Bool {
+        if let holder = browserBoxBots[herdrServer(for: bot).id] { return holder == bot.id.uuidString.lowercased() }
+        return createsHerdrBots(bot)
+    }
+
+    /// Asks the bot's server which bot has the browser; an older server (or no answer) leaves it to the main bot.
+    func refreshBrowserBoxBot(for bot: Bot) async {
+        guard bot.backend == .herdr, bot.sampleProfile == nil else { return }
+        let server = herdrServer(for: bot)
+        guard let client = try? herdrClient(for: server), let status = try? await client.browserBoxServer() else { return }
+        if browserBoxBots[server.id] != status.bot { browserBoxBots[server.id] = status.bot }
     }
 
     /// The tab the panel shows: the chosen one when this agent has it, else Overview (`infoTab` itself is left alone so

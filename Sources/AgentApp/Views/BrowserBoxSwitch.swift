@@ -7,9 +7,9 @@ import SwiftUI
 @MainActor final class BrowserBoxSwitch: ObservableObject {
     static let olderServer = "Update this server to use Browser Box."
     static let rootfulQuestion = "Docker on this server runs as root. The box is still isolated: its Chrome can’t reach this server or your network. Turn on?"
-    /// The server registers the browser tool when a bot's agent starts (`browser_box::browser_for`), so a running
-    /// agent gets it with its next start; "Start fresh" (Details → Model → Advanced) starts one now.
-    static let turnedOn = "The Browser Box is on. Each bot gets its browser the next time its agent starts. To give a bot its browser now, choose Start fresh in its Details, under Model → Advanced (that starts a new conversation)."
+    /// One bot per server has the browser: the main bot, unless it was given to another (`bot browser give`). Its
+    /// tool is registered whether the box is on or off (`browser_box::browser_for`), so turning on needs no restart.
+    static let turnedOn = "The Browser Box is on. The main bot has the browser; its box starts the first time it is used."
     static let turnedOff = "The Browser Box is off. Running boxes were stopped; bots keep their browser profiles for when it is on again."
 
     @Published private(set) var status: HerdrClient.BrowserBoxServer?
