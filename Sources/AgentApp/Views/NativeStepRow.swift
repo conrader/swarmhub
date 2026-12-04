@@ -88,7 +88,7 @@ struct HelperStepDuration: View {
     let end: Int64?
     var duration: Int64? = nil
     let running: Bool
-    @ObservedObject private var activity = AvatarActivity.shared
+    @ObservedObject private var visibility = AppVisibility.shared
 
     nonisolated static func milliseconds(start: Int64?, end: Int64?, duration: Int64?, now: Int64?) -> Int64? {
         if let duration, duration >= 0 { return duration }
@@ -98,7 +98,7 @@ struct HelperStepDuration: View {
 
     var body: some View {
         if running, let start, start > 0, end == nil, duration == nil {
-            TimelineView(.periodic(from: Date(timeIntervalSince1970: Double(start) / 1000), by: LiveTick.interval(inFront: activity.canIdle))) { tick in
+            TimelineView(.periodic(from: Date(timeIntervalSince1970: Double(start) / 1000), by: LiveTick.interval(inFront: visibility.anyWindowShown))) { tick in
                 caption(now: Int64(tick.date.timeIntervalSince1970 * 1000))
             }
         } else {

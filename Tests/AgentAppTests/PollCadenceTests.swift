@@ -14,6 +14,36 @@ import Testing
         #expect((5...10).contains(PollCadence.backgroundFactor))
     }
 
+    /// The server denies an unanswered approval after 45 s and approvals send no notification: their reads keep
+    /// their pace whatever the windows do.
+    @Test func approvalReadsNeverSlowDown() {
+        #expect(PollCadence.approvalPause(busy: true) == .seconds(2) && PollCadence.approvalPause(busy: false) == .seconds(8))
+        #expect(PollCadence.interval(.seconds(8), for: .approvals, background: true) == .seconds(8))
+    }
+
+    /// Notifications of server replies and blocking cards come from team sync: behind, it waits 15 s at most.
+    @Test func teamSyncSlowsDownToFifteenSecondsAtMost() {
+        #expect(PollCadence.interval(.seconds(5), for: .teamSync, background: false) == .seconds(5))
+        #expect(PollCadence.interval(.seconds(5), for: .teamSync, background: true) == .seconds(15))
+        #expect(PollCadence.interval(.seconds(12), for: .attention, background: true) == .seconds(12) * PollCadence.backgroundFactor)
+        #expect(PollCadence.interval(.seconds(12), for: .attention, background: false) == .seconds(12))
+    }
+
+    /// A window that can be seen is in front, even while another app is active; only every window hidden, occluded
+    /// or minimised (or the app hidden) is behind.
+    @Test func onlyEveryWindowHiddenCountsAsBehind() {
+        let shown = AppVisibility.Window(visible: true, unoccluded: true, miniaturized: false, main: true)
+        var covered = shown; covered.unoccluded = false
+        var docked = shown; docked.miniaturized = true
+        var closed = shown; closed.visible = false
+        var panel = shown; panel.main = false
+        #expect(AppVisibility.anyWindowShown(appHidden: false, windows: [shown]))
+        #expect(AppVisibility.anyWindowShown(appHidden: false, windows: [covered, docked, shown]))
+        #expect(!AppVisibility.anyWindowShown(appHidden: false, windows: [covered, docked, closed, panel]))
+        #expect(!AppVisibility.anyWindowShown(appHidden: true, windows: [shown]))
+        #expect(!AppVisibility.anyWindowShown(appHidden: false, windows: []))
+    }
+
     @Test func helperPollWakesForTheNextDueRead() {
         let start = ContinuousClock.now
         let often = Duration.seconds(3), seldom = Duration.seconds(12)
