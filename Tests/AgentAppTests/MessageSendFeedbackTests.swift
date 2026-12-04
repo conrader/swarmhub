@@ -135,3 +135,55 @@ import Testing
     _ = try? await store.prepareDirectModel(bot: bot, server: server, template: "tpl-one", model: "gpt-x", in: second)
     #expect(bridge.requests.dropFirst(beforePending).contains { $0.hasPrefix("POST /api/runtime-models/") })
 }
+
+/// A pending model switch found the agent relaunched between the workspace the message read and the switch itself,
+/// and the message failed with "Another session started…" / "The running agent changed while checking its model".
+/// The agent really changed: the switch is tried once more on the new agent, and the message goes without an error.
+@Test @MainActor func aPendingSwitchOnAnAgentThatChangedRetriesOnceWithTheNewAgent() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    bridge.modelAgent = "Codex"
+    let (store, bot) = try handoffStore(bridge)
+    store.setHerdrTemplate("tpl-one", for: bot)
+    store.setHerdrModel("gpt-x", for: bot)
+    store.markModelSwitch(bot)
+    let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+    bridge.seed(agent: name)
+    let server = store.herdrServer(for: bot)
+    let workspace = try await store.herdrClient(for: server).workspace()
+    // Relaunched after this message read the workspace.
+    #expect(try await store.restartHerdrAgent(for: bot))
+    bridge.seed(agent: name)
+    let ends = bridge.sent.filter { $0.route == "end" }.count
+
+    _ = try await store.prepareDirectModel(bot: bot, server: server, template: "tpl-one", model: "gpt-x", in: workspace)
+    let ended = bridge.sent.filter { $0.route == "end" }.dropFirst(ends)
+    #expect(ended.count == 1, "the new agent is switched to the chosen model")
+    #expect(!bridge.liveNames.contains(name), "the new agent, not the old one, was ended for the switch")
+    #expect(!store.modelSwitchPending(bot), "the switch went through")
+}
+
+/// An agent that changes again during the one retry: only then does the message say so.
+@Test @MainActor func aSwitchOnAnAgentThatKeepsChangingSaysSoAfterOneRetry() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    bridge.modelAgent = "Codex"
+    let (store, bot) = try handoffStore(bridge)
+    store.setHerdrTemplate("tpl-one", for: bot)
+    store.setHerdrModel("gpt-x", for: bot)
+    store.markModelSwitch(bot)
+    let name = HerdrBackend.agentName(botName: bot.name, botID: bot.id)
+    bridge.seed(agent: name)
+    let server = store.herdrServer(for: bot)
+    let workspace = try await store.herdrClient(for: server).workspace()
+    bridge.relaunchesOnWorkspaceRead = name
+
+    do {
+        _ = try await store.prepareDirectModel(bot: bot, server: server, template: "tpl-one", model: "gpt-x", in: workspace)
+        Issue.record("an agent that keeps changing cannot be switched")
+    } catch {
+        #expect(error.localizedDescription == "The running agent changed while checking its model. Please retry the message.")
+    }
+    #expect(!bridge.sent.contains { $0.route == "end" }, "nothing is ended while the agent keeps changing")
+    #expect(store.modelSwitchPending(bot), "the switch stays pending for the next message")
+}

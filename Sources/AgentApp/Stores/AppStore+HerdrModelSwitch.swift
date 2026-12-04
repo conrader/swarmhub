@@ -82,10 +82,31 @@ extension AppStore {
         return autoPending || staleAuto || (target != running && (running != nil || modelPending))
     }
 
+    /// The running agent changed under a model switch (relaunched, or its workspace restarted) after the message read it.
+    private struct HerdrAgentChangedDuringSwitch: Error {}
+
+    static let herdrAgentChangedMessage = "The running agent changed while checking its model. Please retry the message."
+
     /// Called inside the direct turn, after an outstanding warm start and before either history or user input.
     /// Reconcile the live session as well as newly changed choices: older app versions only saved the preference.
+    /// An agent that really changed meanwhile is read again and the switch tried once more on the new agent; only a
+    /// second change says so on the message.
     func prepareDirectModel(bot: Bot, server: HerdrServer, template: String?, model: String, in current: HerdrClient.Workspace,
                             status: @Sendable (HerdrTurnStatus) -> Void = { _ in }) async throws -> [HerdrHandoffSource] {
+        do {
+            return try await prepareDirectModelOnce(bot: bot, server: server, template: template, model: model, in: current, status: status)
+        } catch is HerdrAgentChangedDuringSwitch {
+            let fresh = try await herdrClient(for: server).workspace()
+            do {
+                return try await prepareDirectModelOnce(bot: bot, server: server, template: template, model: model, in: fresh, status: status)
+            } catch is HerdrAgentChangedDuringSwitch {
+                throw BackendError.unavailable(Self.herdrAgentChangedMessage)
+            }
+        }
+    }
+
+    private func prepareDirectModelOnce(bot: Bot, server: HerdrServer, template: String?, model: String, in current: HerdrClient.Workspace,
+                                        status: @Sendable (HerdrTurnStatus) -> Void) async throws -> [HerdrHandoffSource] {
         func checkChoice() throws {
             try Task.checkCancellation()
             guard server == herdrServer(for: bot), template == herdrTemplate(for: bot), model == herdrModel(for: bot) else {
@@ -152,10 +173,10 @@ extension AppStore {
                     // Use the exact launch, never an agent found again by name after an asynchronous read.
                     let live = try await client.workspaceForDelivery(name: name, status: status)
                     try checkChoice()
-                    guard live.core == current.core else { throw BackendError.unavailable("The workspace restarted during the model switch. Retry the message.") }
+                    guard live.core == current.core else { throw HerdrAgentChangedDuringSwitch() }
                     let active = client.liveAgent(named: name, in: live)
                     if let active {
-                        guard active.ref == agent.ref else { throw BackendError.unavailable("Another session started during the model switch. Retry the message.") }
+                        guard active.ref == agent.ref else { throw HerdrAgentChangedDuringSwitch() }
                         func deferred(_ reason: String) -> any Error {
                             if HerdrClient.queueWhenBusy, let core = live.core {
                                 return HerdrClient.BusySession(core: core, ref: active.ref, waitingForModelSwitch: true)
