@@ -166,6 +166,9 @@ pub(crate) fn standing(
             "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run parallel/background work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not detached shell scripts) so live steps and steering show in the sidebar.\n"
         ));
     }
+    note.push_str(&format!(
+        "- Split independent work into tasks and start them together as helpers, for code each in its own worktree (`{cmd} helper start --worktree …`). Never use `git stash`. At most 2 release builds at once per machine.\n"
+    ));
     if bot.takes_initiative {
         note.push_str(&format!(
             "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake; include reviewer & report in WHAT). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. Runs with app closed; no separate promise needed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
@@ -492,6 +495,25 @@ mod tests {
     }
 
     #[test]
+    fn bots_are_told_to_split_work_into_helpers_in_their_own_worktrees() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
+        let mut alone = all[1].clone();
+        alone.may_message = false;
+        for bot in [&all[1], &alone] {
+            let note = standing(bot, &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+            for said in [
+                "Split independent work into tasks and start them together",
+                "swarmhub-herdr helper start --worktree",
+                "Never use `git stash`",
+                "At most 2 release builds",
+            ] {
+                assert!(note.contains(said), "{said}: {note}");
+            }
+        }
+    }
+
+    #[test]
     fn the_main_bot_is_told_to_use_fleet_notes() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
@@ -541,7 +563,8 @@ mod tests {
             "a bot is not told to write to itself"
         );
         assert!(!note.contains("You are the main bot"));
-        assert!(note.len() < 4_500, "{} bytes", note.len());
+        // 0.8.155 added the fan-out line (split work, worktrees, no stash, build cap): about 200 bytes.
+        assert!(note.len() < 4_750, "{} bytes", note.len());
         // The exact grammar `card_defaults::safe_default` accepts; check-ins carry the "Still waiting" wording.
         assert!(note.contains("`default: SAFE OPTION`") && note.contains("deadline: 45m"));
         assert!(note.contains("hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z)"));
