@@ -38,6 +38,7 @@ extension AppStore {
             errorMessage = nil
             restoreLedger()
             turns.bursts.values.forEach { $0.timer?.cancel() }; turns.bursts = [:]
+            turns.pendingFlushes.values.forEach { $0.cancel() }; turns.pendingFlushes = [:]
             flushHeldRowsFromLastRun()
             return true
         } catch {

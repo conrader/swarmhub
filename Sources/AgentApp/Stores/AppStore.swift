@@ -411,7 +411,7 @@ import UserNotifications
     func delete(_ bot: Bot) {
         guard storeRestoreOffer == nil else { return }
         turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
-        turns.pendingFlushes.removeValue(forKey: bot.id)
+        turns.pendingFlushes.removeValue(forKey: bot.id)?.cancel()
         let oldBots = bots, oldMembers = groups.map(\.memberIDs), oldRemoved = removedBots
         let oldEndings = pendingHerdrEndings
         let endings = herdrEndingsForRemoval(of: bot)

@@ -148,6 +148,45 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     try await waitUntil { store.runningTurns.isEmpty }
 }
 
+@Test @MainActor func aServerWithoutTheSentenceDoesNotHoldTheMessageBack() async throws {
+    for failure in [404, 500] {
+        let bridge = HandoffBridge()
+        bridge.agentState = "idle"
+        let (store, _) = try ackStore(bridge)
+        bridge.ackStatus = failure
+        store.forwardWait = .seconds(5)
+        let started = ContinuousClock.now
+        #expect(store.send(text: "add the homebrew step"))
+        try await waitUntil { !ackPosts(bridge).isEmpty }
+        #expect(ContinuousClock.now - started < .seconds(3), "status \(failure)")
+        #expect(!ackPosts(bridge)[0].text.contains("quick acknowledgement"))
+        try await waitUntil { store.runningTurns.isEmpty }
+    }
+}
+
+@Test @MainActor func aFoldedBurstDropsAStaleSentenceWhenTheNewOneFails() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "working"
+    bridge.holds = { $0.hasSuffix("First question") }
+    let (store, bot) = try ackStore(bridge)
+    store.burstQuiet = .zero
+    #expect(store.send(text: "First question"))
+    try await waitUntil(timeout: .seconds(5)) { store.turn(in: bot) != nil && ackPosts(bridge).count == 1 }
+    store.burstQuiet = .milliseconds(50)
+    #expect(store.send(text: "Second thing please"))
+    let second = try #require(bot.messages.last { $0.role == .user })
+    try await waitUntil(timeout: .seconds(5)) { second.metadata[QuickAckKey.forwarded] == "1" }
+    bridge.ackStatus = 500
+    #expect(store.send(text: "and one more thing"))
+    try await waitUntil(timeout: .seconds(5)) { second.content == "Second thing please\nand one more thing" }
+    try await waitUntil(timeout: .seconds(5)) { second.metadata[QuickAckKey.forwarded] == nil }
+    #expect(second.metadata[QuickAckKey.sentence] == ackLine)
+    bridge.liveNames.forEach { bridge.setState("idle", for: $0) }
+    bridge.release("Done.")
+    try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty && ackPosts(bridge).count == 2 }
+    #expect(!ackPosts(bridge)[1].text.contains("quick acknowledgement"))
+}
+
 @Test @MainActor func aQueuedMessageCarriesTheSentenceWhenItStarts() async throws {
     let bridge = HandoffBridge()
     bridge.agentState = "working"

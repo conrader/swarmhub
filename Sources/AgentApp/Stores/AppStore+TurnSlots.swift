@@ -160,6 +160,8 @@ extension AppStore {
     func stop() { if let conversation = openConversation { stop(conversation) } }
 
     func stop(_ conversation: any Conversation) {
+        // A burst still waiting for its sentence is sent without it; Stop must not leave it to start afterwards.
+        if let bot = conversation as? Bot { finishPendingFlush(for: bot) }
         for turn in runningTurns.values.filter({ $0.conversation === conversation && !$0.stopping }) { stop(turn) }
     }
 

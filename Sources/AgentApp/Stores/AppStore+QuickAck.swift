@@ -5,12 +5,16 @@ import Foundation
 @MainActor final class PendingFlush {
     private var finish: ((String?) -> Void)?
     private let timer: Task<Void, Never>
+    /// The request behind the wait; it ends with it when the bot goes away.
+    var request: Task<String?, Never>?
     init(wait: Duration, finish: @escaping (String?) -> Void) {
         self.finish = finish
         var expire: (() -> Void)?
         timer = Task { try? await Task.sleep(for: wait); if !Task.isCancelled { expire?() } }
         expire = { [weak self] in self?.complete(nil) }
     }
+    /// Drops the wait without sending anything.
+    func cancel() { finish = nil; timer.cancel(); request?.cancel() }
     func complete(_ sentence: String?) {
         guard let finish else { return }
         self.finish = nil
@@ -22,13 +26,13 @@ import Foundation
 extension AppStore {
     /// Asks the workspace server for one sentence about `row` (nil: this message gets none). The answer is nil too
     /// when the server has no such route or fails: an acknowledgement is never worth an alert.
-    func requestAcknowledgement(for row: ChatMessage, bot: Bot, status: QuickAck.Status, replacing: Bool = false) -> Task<String?, Never>? {
+    func requestAcknowledgement(for row: ChatMessage, bot: Bot, status: QuickAck.Status, replacing: Bool = false, contextAnchor: ChatMessage? = nil) -> Task<String?, Never>? {
         let text = row.content
         guard bot.backend == .herdr, bot.sampleProfile == nil, replacing || row.metadata[QuickAckKey.sentence] == nil,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.count <= QuickAck.textLimit,
               !QuickAck.isTrivial(text, attachmentCount: row.attachments.count),
               let client = try? herdrClient(for: herdrServer(for: bot)) else { return nil }
-        let before = QuickAck.context(before: row, in: bot.messages), id = row.id, botID = bot.id
+        let before = QuickAck.context(before: contextAnchor ?? row, in: bot.messages), id = row.id, botID = bot.id
         return Task {
             guard let answer = try? await client.acknowledge(bot: botID, messageID: id, text: text, before: before, status: status) else { return nil }
             let sentence = answer.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -75,7 +79,9 @@ extension AppStore {
             }
         }
         turns.pendingFlushes[id] = pending
-        Task { if let sentence = await ask.value { pending.complete(sentence) } }
+        pending.request = ask
+        // A failed or empty answer ends the wait too: the message goes at once, without a sentence.
+        Task { pending.complete(await ask.value) }
     }
 
     /// The sentence reaches a row after it was sent: it is shown, and goes to the bot only if the row is still waiting
@@ -91,11 +97,23 @@ extension AppStore {
     }
 
     /// Lines joined to a waiting message: the sentence is asked for the whole merged message and replaces the old one.
-    func acknowledgeFold(_ rows: [ChatMessage], into claim: QueuedNextMessage, bot: Bot) {
-        let preview = ChatMessage(id: rows[0].id, role: .user, content: claim.bubble.content, metadata: claim.bubble.metadata,
-                                  replyToID: claim.bubble.replyToID, attachments: claim.bubble.attachments)
-        guard let ask = requestAcknowledgement(for: preview, bot: bot, status: .queued, replacing: true) else { return }
+    /// Without a new sentence the old one (about the first part only) is no longer forwarded.
+    func acknowledgeFold(_ rows: [ChatMessage], into claim: QueuedNextMessage, bot: Bot, contextAnchor: ChatMessage) {
         let bubble = claim.bubble
-        Task { [weak self] in if let sentence = await ask.value { self?.showAcknowledgement(sentence, on: bubble, bot: bot) } }
+        let preview = ChatMessage(id: rows[0].id, role: .user, content: bubble.content, metadata: bubble.metadata,
+                                  replyToID: bubble.replyToID, attachments: bubble.attachments)
+        let ask = requestAcknowledgement(for: preview, bot: bot, status: .queued, replacing: true, contextAnchor: contextAnchor)
+        if ask == nil { dropStaleForward(on: bubble) }
+        guard let ask else { return }
+        Task { [weak self] in
+            if let sentence = await ask.value { self?.showAcknowledgement(sentence, on: bubble, bot: bot) } else { self?.dropStaleForward(on: bubble) }
+        }
+    }
+
+    private func dropStaleForward(on bubble: ChatMessage) {
+        guard bubble.metadata[TurnWaitCopy.key] == "waiting", !turns.inFlightSteers.contains(bubble.id),
+              bubble.metadata[QuickAckKey.forwarded] != nil else { return }
+        bubble.metadata[QuickAckKey.forwarded] = nil
+        objectWillChange.send(); save()
     }
 }

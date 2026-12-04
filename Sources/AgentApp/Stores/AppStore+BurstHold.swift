@@ -118,7 +118,7 @@ extension AppStore {
         bot.messages.removeAll { held.contains($0.id) }
         objectWillChange.send(); save()
         didFlushBurst(bubble, rows: rows.count, bot: bot, outcome: .folded)
-        acknowledgeFold(rows, into: claim, bot: bot)
+        acknowledgeFold(rows, into: claim, bot: bot, contextAnchor: bubble)
     }
 
     /// Lines held when the app quit were never sent: they go out once, as one message, when it starts again.

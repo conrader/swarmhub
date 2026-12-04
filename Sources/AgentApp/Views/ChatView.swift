@@ -315,7 +315,9 @@ struct ChatView: View {
         guard store.openConversation === bot else { return }
         let value = draft, items = intake.items
         // Enter on an empty composer sends the lines held from a quick burst at once.
-        if value.isEmpty, items.isEmpty, store.turns.bursts[bot.id] != nil { store.flushBurst(for: bot); return }
+        if value.isEmpty, items.isEmpty, store.turns.bursts[bot.id] != nil || store.turns.pendingFlushes[bot.id] != nil {
+            store.flushBurst(for: bot, settle: true); return
+        }
         guard !intake.isReading, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else { return }
         // The bubble shows at once. Whether the server takes files is checked by the turn itself, which reads the
         // workspace anyway (`HerdrClient.deliver`), and a refusal shows on the message's row.
