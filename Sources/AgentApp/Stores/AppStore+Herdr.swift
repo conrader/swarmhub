@@ -294,10 +294,10 @@ extension AppStore {
         backend.onLive = { [weak self] note, groupRuntime in
             Task { @MainActor in
                 guard let self else { return }
-                // The end of a stream always releases its hold on the helper list, even after the bot moved server.
-                if note == .following(false) { self.herdrLive(note, botID: botID, groupRuntime: groupRuntime); return }
+                // The end of a stream releases the hold its own server took, even after the bot moved server.
+                if note == .following(false) { self.herdrLive(note, botID: botID, groupRuntime: groupRuntime, server: liveServer.id); return }
                 guard let current = self.bots.first(where: { $0.id == botID }), self.herdrServer(for: current) == liveServer else { return }
-                self.herdrLive(note, botID: botID, groupRuntime: groupRuntime)
+                self.herdrLive(note, botID: botID, groupRuntime: groupRuntime, server: liveServer.id)
             }
         }
         // The projects on other servers it may use; a running agent that has an older list gets this one with the next message.

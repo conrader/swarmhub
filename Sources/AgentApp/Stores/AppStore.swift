@@ -124,6 +124,8 @@ import UserNotifications
     /// When a turn's stream last said anything about a parent's helpers (`herdrLive`): a stream quiet for longer than
     /// `streamedHelpersLifetime` no longer keeps polling away from them.
     var herdrStreamedHelpersAt: [HerdrHelperParent: Date] = [:]
+    /// The server whose stream holds a parent's helpers, so only that stream's end releases the hold.
+    var herdrStreamServers: [HerdrHelperParent: String] = [:]
     var herdrStreaming: Set<UUID> { Set(herdrStreamingParents.map(\.botID)) }
     /// A move can be undone while its record is still current and its source cleanup has finished.
     var herdrMoveInProgress = false

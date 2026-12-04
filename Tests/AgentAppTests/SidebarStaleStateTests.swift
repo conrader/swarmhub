@@ -50,4 +50,18 @@ import Testing
         #expect(!shown.isWorking && shown.statusLine == "Answered", "the quiet stream no longer hides what the server says")
         #expect(!store.hasActiveCodingAgent(bot))
     }
+
+    /// The end of a stream releases only the hold its own server took: a stream that ended on the bot's old server
+    /// does not release the hold of a turn now streaming on its new one.
+    @Test func aStreamEndReleasesOnlyItsOwnServersHold() {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let bot = Bot(name: "Apex", backend: .herdr)
+        store.bots = [bot]
+        let parent = HerdrHelperParent(botID: bot.id)
+        store.herdrLive(.following(true), botID: bot.id, server: "new")
+        store.herdrLive(.following(false), botID: bot.id, server: "old")
+        #expect(store.herdrStreamingParents.contains(parent), "the old server's end leaves the new turn's hold")
+        store.herdrLive(.following(false), botID: bot.id, server: "new")
+        #expect(!store.herdrStreamingParents.contains(parent))
+    }
 }
