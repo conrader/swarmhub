@@ -84,21 +84,21 @@ extension AppStore {
     /// stay until the person answers. Flagged roles also stay available across turns and launches.
     func pendingHerdrBots(for bot: Bot) -> [PendingHerdrBot] {
         let key = pendingHerdrBotsKey(for: bot), generation = lookupCaches.settingsGeneration
-        if let kept = lookupCaches.pendingBots[bot.id], kept.key == key, kept.generation == generation { return kept.value }
+        if let kept = lookupCaches.pendingBots[bot.id], kept.key == key, kept.generation == generation,
+           kept.reviews == bot.pendingRoleReviews { return kept.value }
         lookupCaches.pendingBotBuilds += 1
         let value = workOutPendingHerdrBots(for: bot)
-        lookupCaches.pendingBots[bot.id] = .init(key: key, generation: generation, value: value)
+        lookupCaches.pendingBots[bot.id] = .init(key: key, generation: generation, reviews: bot.pendingRoleReviews, value: value)
         return value
     }
 
-    /// Everything `workOutPendingHerdrBots` reads besides the settings: the chat's rows (and, for its newest 60, their
-    /// state, length and metadata), the bots that could hold a requested name or the main role, whether the bot
-    /// answers now, the requests being settled and the roles kept for review.
+    /// Everything `workOutPendingHerdrBots` reads besides the settings and the roles kept for review: the chat's
+    /// rows (and, for its newest 60, their state, text and metadata), the bots that could hold a requested name or the
+    /// main role, whether the bot answers now and the requests being settled.
     private func pendingHerdrBotsKey(for bot: Bot) -> Int {
         var hasher = Hasher()
         hasher.combine(ObjectIdentifier(bot)); hasher.combine(bot.historyRevision); hasher.combine(isIdle(bot))
         hasher.combine(herdrSettling)
-        for proposal in bot.pendingRoleReviews { hasher.combine(proposal.id); hasher.combine(proposal.request.name); hasher.combine(proposal.request.reviewReason) }
         hasher.combine(bots.count)
         for other in bots {
             hasher.combine(ObjectIdentifier(other)); hasher.combine(other.name); hasher.combine(other.backend)
@@ -106,7 +106,7 @@ extension AppStore {
             hasher.combine(other.sampleRole != nil)
         }
         for row in bot.messages.suffix(60) {
-            hasher.combine(ObjectIdentifier(row)); hasher.combine(row.isStreaming); hasher.combine(row.content.utf8.count)
+            hasher.combine(ObjectIdentifier(row)); hasher.combine(row.isStreaming); hasher.combine(row.content)
             hasher.combine(row.presentation); hasher.combine(row.metadata)
         }
         return hasher.finalize()

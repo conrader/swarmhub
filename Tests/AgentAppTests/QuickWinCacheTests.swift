@@ -60,6 +60,14 @@ private func block(_ json: String) -> String { "```swarmhub\n\(json)\n```" }
         let kept = HerdrCreationProposal(id: "kept#legal", request: HerdrBotRequest(name: "Keeper"), taken: false)
         main.pendingRoleReviews = [kept]
         #expect(store.pendingHerdrBots(for: main).map(\.request.name) == ["Keeper", "Scout"])
+        main.pendingRoleReviews[0].taken = true
+        #expect(store.pendingHerdrBots(for: main).first?.taken == false, "a kept role's name is checked again")
+        main.pendingRoleReviews[0] = HerdrCreationProposal(id: "kept#legal", request: HerdrBotRequest(name: "Keeper", instructions: "New"), taken: false)
+        #expect(store.pendingHerdrBots(for: main).first?.request.instructions == "New")
+        // A same-length edit of the newest reply is seen too.
+        let newest = try #require(main.messages.last)
+        newest.content = newest.content.replacingOccurrences(of: "Scout", with: "Scoot")
+        #expect(store.pendingHerdrBots(for: main).map(\.request.name) == ["Keeper", "Scoot"])
         main.canManageBots = false
         #expect(store.pendingHerdrBots(for: main).isEmpty)
     }

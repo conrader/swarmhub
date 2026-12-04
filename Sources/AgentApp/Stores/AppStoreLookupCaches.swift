@@ -25,7 +25,8 @@ final class AppStoreLookupCaches: @unchecked Sendable {
 
     // MARK: Requests waiting for the person (`pendingHerdrBots`)
 
-    struct PendingBots { let key: Int; let generation: Int; let value: [AppStore.PendingHerdrBot] }
+    /// `reviews`: the bot's roles kept for review, compared whole (their `taken` and fields can change in place).
+    struct PendingBots { let key: Int; let generation: Int; let reviews: [HerdrCreationProposal]; let value: [AppStore.PendingHerdrBot] }
     var pendingBots: [UUID: PendingBots] = [:]
     /// How often the requests were worked out rather than reused (tests read it).
     var pendingBotBuilds = 0
