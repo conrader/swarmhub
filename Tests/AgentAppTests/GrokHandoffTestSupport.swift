@@ -66,6 +66,21 @@ final class HandoffBridge: @unchecked Sendable {
     /// An agent of this name is relaunched (ended and started again) before every read of the workspace: one that
     /// keeps changing under a message.
     var relaunchesOnWorkspaceRead: String? = nil
+    /// The quick acknowledgement route: the sentence it returns (nil: none), how long it takes, whether this server has it.
+    var ackSentence: String? = nil
+    var ackDelay: Duration = .zero
+    var ackRoute = true
+    /// The status the route answers with (500: it fails).
+    var ackStatus = 200
+    private var ackBodies: [[String: Any]] = []
+    var acks: [[String: Any]] { lock.withLock { ackBodies } }
+    /// The suggested-message route: the line it returns (nil: none), the status it answers with, whether this server has it.
+    var suggestSentence: String? = nil
+    var suggestRoute = true
+    var suggestStatus = 200
+    private var suggestBodies: [[String: Any]] = []
+    /// The bodies the suggest route received, in order.
+    var suggests: [[String: Any]] { lock.withLock { suggestBodies } }
 
     var sent: [Sent] { lock.withLock { posts } }
     /// Every request, as "METHOD /path", in order.
@@ -180,6 +195,19 @@ final class HandoffBridge: @unchecked Sendable {
                 let workspace: [String: Any] = ["core": "c", "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
                                                 "codex_turn_steer": codexSteer, "bot_workspaces": true, "agents": agents, "templates": [template]]
                 return (200, workspace)
+            }
+            if method == "POST", ackRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "acknowledge" {
+                let (body, _) = Self.parts(request)
+                ackBodies.append(body)
+                if ackDelay > .zero { Thread.sleep(forTimeInterval: Double(ackDelay.components.seconds) + Double(ackDelay.components.attoseconds) / 1e18) }
+                if ackStatus != 200 { return (ackStatus, ["error": "failed"]) }
+                return (200, ["sentence": ackSentence as Any? ?? NSNull()])
+            }
+            if method == "POST", suggestRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "suggest" {
+                let (body, _) = Self.parts(request)
+                suggestBodies.append(body)
+                if suggestStatus != 200 { return (suggestStatus, ["error": "failed"]) }
+                return (200, ["suggestion": suggestSentence as Any? ?? NSNull()])
             }
             if method == "GET", path == "/api/approvals" { return (200, ["pending": []]) }
             if method == "GET", path == "/api/profiles" { return (200, [Any]()) }

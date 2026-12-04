@@ -23,6 +23,8 @@ struct ComposerView: View {
     /// Who the message goes to (a bot's or a group's name), for the placeholder.
     var recipient: String? = nil
     var offersGoal = false
+    /// The suggested next message, shown as ghost text in an empty composer; Tab inserts it (Enter never sends it).
+    var suggestion: String? = nil
     var sampleChat = false
     var makeSampleScreenshot: (() -> ChatAttachment?)?
     @State private var sampleScreenshotID: UUID?
@@ -183,9 +185,21 @@ struct ComposerView: View {
                 TextEditor(text: $text).focused($focused).font(.body).scrollContentBackground(.hidden)
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
-                            Text(placeholder).font(.body).foregroundStyle(AppColor.mark).lineLimit(1)
-                                .accessibilityHidden(true)
-                                .allowsHitTesting(false).padding(.top, ComposerMetrics.editorInset).padding(.leading, ComposerMetrics.linePadding)
+                            if let ghost = ComposerSuggestion.ghost(text: text, suggestion: suggestion, streaming: isStreaming) {
+                                HStack(spacing: 8) {
+                                    Text(ghost).font(.body).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                                    Spacer(minLength: 0)
+                                    Text("Tab").font(.caption.monospaced()).foregroundStyle(.secondary)
+                                        .padding(.horizontal, 4).overlay(RoundedRectangle(cornerRadius: 4).stroke(AppColor.separator, lineWidth: 0.5))
+                                }
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel("Suggested message: " + ghost).accessibilityIdentifier("chat.suggestion")
+                                .allowsHitTesting(false).padding(.top, ComposerMetrics.editorInset).padding(.leading, ComposerMetrics.linePadding).padding(.trailing, 4)
+                            } else {
+                                Text(placeholder).font(.body).foregroundStyle(AppColor.mark).lineLimit(1)
+                                    .accessibilityHidden(true)
+                                    .allowsHitTesting(false).padding(.top, ComposerMetrics.editorInset).padding(.leading, ComposerMetrics.linePadding)
+                            }
                         }
                     }
                     .padding(.vertical, ComposerMetrics.textInset - ComposerMetrics.editorInset)
@@ -207,8 +221,10 @@ struct ComposerView: View {
                         if reading.isEmpty { submit() }; return .handled
                     }
                     .onKeyPress(.tab, phases: .down) { press in
-                        guard press.modifiers.isEmpty, (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true, let member = selectedMember else { return .ignored }
-                        complete(member)
+                        guard press.modifiers.isEmpty, (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
+                        if let member = selectedMember { complete(member); return .handled }
+                        guard !isStreaming, let line = ComposerSuggestion.tabInsertion(text: text, suggestion: suggestion, menuOpen: !slashMenu.choices(for: text).isEmpty) else { return .ignored }
+                        text = line
                         return .handled
                     }
             }
@@ -288,6 +304,19 @@ struct ComposerView: View {
         }
     }
     private func removeEditorMonitor() { if let editorMonitor { NSEvent.removeMonitor(editorMonitor) }; editorMonitor = nil }
+}
+
+/// When the suggested next message shows and when Tab may take it (it is only ever inserted, never sent).
+enum ComposerSuggestion {
+    static func ghost(text: String, suggestion: String?, streaming: Bool) -> String? {
+        guard text.isEmpty, !streaming, let line = suggestion?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty else { return nil }
+        return line
+    }
+    /// The text Tab puts in the composer, or nil when Tab keeps its usual meaning.
+    static func tabInsertion(text: String, suggestion: String?, menuOpen: Bool) -> String? {
+        guard !menuOpen, text.isEmpty else { return nil }
+        return ghost(text: text, suggestion: suggestion, streaming: false)
+    }
 }
 
 /// The composer row's geometry (`ComposerLayoutTests` checks it on rendered pixels).
