@@ -236,7 +236,9 @@ struct SidebarAttentionButton: View {
     @Environment(\.workspaceAttention) private var readings
     @Environment(\.workspaceCoverage) private var coverage
 
-    var body: some View {
+    var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
+
+    private var content: some View {
         let count = store.attentionBadgeCount(inboxes: inboxes, readings: readings)
         return Button {
             store.showOnlyAttention = true

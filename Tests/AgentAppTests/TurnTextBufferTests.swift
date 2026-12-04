@@ -40,7 +40,7 @@ import Testing
         } catch let error as URLError { #expect(error.code == .networkConnectionLost) }
         #expect(row.activity?.steps.first?.textOffset == 129)
         #expect(row.content == "Final tail")
-        #expect(storeUpdates == 2, "First visible content and the tool status each update the sidebar")
+        #expect(storeUpdates == 1, "First visible content may reorder the sidebar; the tool status redraws only its chat")
         store.flushNow()
         let disk = try StoreFile.decode(Data(contentsOf: store.fileURL))
         #expect(disk.bots.first?.messages.first?.content == "Final tail")

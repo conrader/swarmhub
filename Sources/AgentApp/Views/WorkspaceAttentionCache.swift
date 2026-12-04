@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SwiftUI
 
 struct WorkspaceAttentionSnapshot {
     let activity: [WorkspaceActivityItem]
@@ -21,50 +22,114 @@ struct WorkspaceAttentionSnapshot {
     }
 }
 
-@MainActor final class WorkspaceAttentionCache {
+/// The Needs Attention snapshot, rebuilt only when one of its inputs changed. It watches each bot's and group's own
+/// publishers (kept across rebuilds), the newest reply of each, and the store itself, whose own state (dismissals,
+/// prompts, running turns, saved requests) has no finer publisher. A change of a nested model publishes on this
+/// cache, never on the store: the views that show attention observe it (`AttentionObserving`).
+@MainActor final class WorkspaceAttentionCache: ObservableObject {
     private unowned let store: AppStore
     private var cached: WorkspaceAttentionSnapshot?
     private var inputs: [String: WorkspaceApprovalInbox] = [:]
     private var storeChanges: AnyCancellable?
-    private var observations: [AnyCancellable] = []
+    /// By bot or group id.
+    private var watches: [UUID: Watch] = [:]
     private var notify: Task<Void, Never>?
     private(set) var builds = 0
+    /// Every subscription made so far (tests: a rebuild makes none).
+    private(set) var subscribed = 0
     private var cardIndexes: [UUID: OpenCardIndex] = [:]
     /// Whether each open choice has closed (`ChoiceLifecycle`), and what it was read from.
     private var closedCards: [String: (stamp: String, closed: Bool)] = [:]
+
+    /// What one bot or group publishes that the snapshot reads.
+    private struct Watch {
+        weak var owner: AnyObject?
+        var always: [AnyCancellable] = []
+        /// Only while the chat is shown.
+        var shown: [AnyCancellable]?
+        /// The newest reply's, while it is the newest.
+        weak var reply: ChatMessage?
+        var replySinks: [AnyCancellable] = []
+    }
+
+    /// Metadata a streaming reply rewrites on every tool or status event; the snapshot never reads it
+    /// (a Working row reads its line live, `LiveWorkingLine`).
+    nonisolated static let liveMetadata: Set<String> = ["status", TurnKey.agent, TurnKey.reconnecting]
 
     init(store: AppStore) {
         self.store = store
         storeChanges = store.objectWillChange.sink { [weak self] in self?.cached = nil }
     }
 
-    /// Nested models publish independently. Watch the inputs to activity, excluding
-    /// token and tool-progress notifications from the conversation's general publisher.
-    private func observe<P: Publisher>(_ publisher: P) where P.Failure == Never {
-        observations.append(publisher.dropFirst().sink { [weak self] _ in
-            self?.invalidate()
-        })
+    private func watch<P: Publisher>(_ publisher: P) -> AnyCancellable where P.Failure == Never {
+        subscribed += 1
+        return publisher.dropFirst().sink { [weak self] _ in self?.invalidate() }
     }
 
+    /// Publishes on this cache once per run of changes, after the change (the publishers above fire before it).
     private func invalidate() {
         cached = nil
         guard notify == nil else { return }
         notify = Task { [weak self] in
             guard let self else { return }
             self.notify = nil
-            self.store.objectWillChange.send()
+            self.objectWillChange.send()
         }
     }
 
-    private func observeMessages(_ rows: [ChatMessage]) {
-        guard let last = rows.last(where: { $0.role == .assistant }) else { return }
-        observe(last.$turnState)
-        observe(last.$metadata)
-        observe(last.$isStreaming)
-        observe(last.$checkingSavedReply)
-        observations.append(last.$content.dropFirst().sink { [weak self, weak last] _ in
-            if last?.isStreaming == false { self?.invalidate() }
-        })
+    /// The newest reply's turn state; its text once it no longer streams. Token and tool progress are not watched.
+    private func watchReply(_ rows: [ChatMessage], in watch: inout Watch) {
+        let last = rows.last(where: { $0.role == .assistant })
+        guard last !== watch.reply || (last != nil && watch.replySinks.isEmpty) else { return }
+        watch.reply = last
+        watch.replySinks = []
+        guard let last else { return }
+        subscribed += 1
+        watch.replySinks = [
+            self.watch(last.$turnState),
+            self.watch(last.$metadata.map { $0.filter { !Self.liveMetadata.contains($0.key) } }.removeDuplicates()),
+            self.watch(last.$isStreaming),
+            self.watch(last.$checkingSavedReply),
+            last.$content.dropFirst().sink { [weak self, weak last] _ in
+                if last?.isStreaming == false { self?.invalidate() }
+            }
+        ]
+    }
+
+    /// Subscribes to the chats new since the last build; keeps the rest.
+    private func watchInputs() {
+        var live: [UUID: Watch] = [:]
+        for bot in store.bots {
+            var watch = watches[bot.id].flatMap { $0.owner === bot ? $0 : nil } ?? Watch(owner: bot)
+            if watch.always.isEmpty {
+                watch.always = [self.watch(bot.$isHidden), self.watch(bot.$name), self.watch(bot.$canManageBots), self.watch(bot.$backend)]
+            }
+            if bot.isHidden {
+                watch.shown = nil; watch.reply = nil; watch.replySinks = []
+            } else {
+                if watch.shown == nil {
+                    watch.shown = [self.watch(bot.$messages), self.watch(bot.$goal), self.watch(bot.$sampleDecision),
+                                   self.watch(bot.$sampleWalkthrough), self.watch(bot.$manualUnread), self.watch(bot.$unreadCount)]
+                }
+                watchReply(bot.messages, in: &watch)
+            }
+            live[bot.id] = watch
+        }
+        for group in store.groups {
+            var watch = watches[group.id].flatMap { $0.owner === group ? $0 : nil } ?? Watch(owner: group)
+            if watch.always.isEmpty { watch.always = [self.watch(group.$isHidden)] }
+            if group.isHidden {
+                watch.shown = nil; watch.reply = nil; watch.replySinks = []
+            } else {
+                if watch.shown == nil {
+                    watch.shown = [self.watch(group.$name), self.watch(group.$memberIDs), self.watch(group.$messages),
+                                   self.watch(group.$manualUnread), self.watch(group.$unreadCount)]
+                }
+                watchReply(group.messages, in: &watch)
+            }
+            live[group.id] = watch
+        }
+        watches = live
     }
 
     /// The cards in this chat that wait for the person, newest first. Cheap when nothing changed: see `OpenCardIndex`.
@@ -109,31 +174,7 @@ struct WorkspaceAttentionSnapshot {
 
     func snapshot(_ inboxes: [String: WorkspaceApprovalInbox]) -> WorkspaceAttentionSnapshot {
         if let cached, inboxes == inputs { return cached }
-        observations.removeAll(keepingCapacity: true)
-        for bot in store.bots {
-            observe(bot.$isHidden)
-            observe(bot.$name)
-            observe(bot.$canManageBots)
-            observe(bot.$backend)
-            guard !bot.isHidden else { continue }
-            observe(bot.$messages)
-            observe(bot.$goal)
-            observe(bot.$sampleDecision)
-            observe(bot.$sampleWalkthrough)
-            observe(bot.$manualUnread)
-            observe(bot.$unreadCount)
-            observeMessages(bot.messages)
-        }
-        for group in store.groups {
-            observe(group.$isHidden)
-            guard !group.isHidden else { continue }
-            observe(group.$name)
-            observe(group.$memberIDs)
-            observe(group.$messages)
-            observe(group.$manualUnread)
-            observe(group.$unreadCount)
-            observeMessages(group.messages)
-        }
+        watchInputs()
         inputs = inboxes
         let live = Set(store.bots.map(\.id) + store.groups.map(\.id))
         cardIndexes = cardIndexes.filter { live.contains($0.key) }
@@ -142,6 +183,14 @@ struct WorkspaceAttentionSnapshot {
         builds += 1
         return result
     }
+}
+
+/// Redraws `content` when the attention snapshot's inputs change. Those changes publish on the cache, not the store,
+/// so a view that shows attention (a badge, a count, Needs Attention) reads it inside this.
+struct AttentionObserving<Content: View>: View {
+    @ObservedObject var cache: WorkspaceAttentionCache
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
 }
 
 extension AppStore {

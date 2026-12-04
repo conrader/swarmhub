@@ -10,7 +10,9 @@ struct SidebarChatMenu: View {
     let askNewSection: (UUID?) -> Void
     let requestDelete: () -> Void
 
-    var body: some View {
+    var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
+
+    @ViewBuilder private var content: some View {
         switch chat {
         case .bot(let bot):
             if store.supportsSleep(bot) {

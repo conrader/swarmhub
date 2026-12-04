@@ -19,6 +19,8 @@ struct WorkspaceActivityItem: Identifiable {
     var chatAction: AttentionMark?
     /// Everything in the chat that Clear All dismisses, also when `chatAction` shows something else first.
     var clearable: [AttentionMark] = []
+    /// A reply streams: the row shows its working line live (`LiveWorkingLine`), not this snapshot's `detail`.
+    var liveWorking = false
     var actionCount: Int { reviews.count + creations.count + models.count + sleeps.count + cards.count + (hasChatAction ? 1 : 0) }
     var id: UUID { chat.id }
 }
@@ -157,7 +159,9 @@ extension AppStore {
             case .bot(let bot): line = workingLine(for: bot)
             case .group(let group): line = workingLine(for: group)
             }
-            return item(.working, line ?? "Answer in progress")
+            var working = item(.working, line ?? "Answer in progress")
+            working.liveWorking = true
+            return working
         }
         if case .bot(let bot) = chat {
             if hasActiveCodingAgent(bot) { return item(.working, "Coding activity") }
@@ -258,7 +262,9 @@ struct WorkspaceActivityView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.chat.displayName).font(.body.weight(.medium))
-                    Text(row.detail).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                    Group {
+                        if row.liveWorking { liveWorkingLine(row) } else { Text(row.detail) }
+                    }.font(.callout).foregroundStyle(.secondary).lineLimit(2)
                 }
                 Spacer()
                 if row.chat.isUnread && row.section != .unread {
@@ -269,6 +275,14 @@ struct WorkspaceActivityView: View {
         }.buttonStyle(.plain).accessibilityLabel("\(row.chat.displayName), \(row.detail)")
             .accessibilityValue(row.chat.isUnread ? "Unread" : "")
             .modifier(ActivityRowAction(row: row))
+    }
+
+    /// Tool and status events publish on their chat, not on the attention snapshot, so the line observes the chat.
+    @ViewBuilder private func liveWorkingLine(_ row: WorkspaceActivityItem) -> some View {
+        switch row.chat {
+        case .bot(let bot): LiveWorkingLine(chat: bot) { store.workingLine(for: bot) ?? row.detail }
+        case .group(let group): LiveWorkingLine(chat: group) { store.workingLine(for: group) ?? row.detail }
+        }
     }
 
     private func cardLink(_ card: OpenCard, in row: WorkspaceActivityItem) -> some View {
@@ -313,7 +327,9 @@ struct WorkspaceActivityView: View {
         }.frame(maxWidth: .infinity, alignment: .leading).reviewCard(inInbox: true, tint: bot.colours)
     }
 
-    var body: some View {
+    var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
+
+    @ViewBuilder private var content: some View {
         let receipts = visibleDecisions
         // Keep Undo reachable after applying the last pending suggestion removes its activity row.
         let confirmed = attentionOnly ? snapshot.restoreManagers : []
@@ -495,4 +511,11 @@ struct WorkspaceActivityView: View {
             }
         }
     }
+}
+
+/// A Working row's line, redrawn when its chat publishes.
+private struct LiveWorkingLine<Chat: ObservableObject>: View {
+    @ObservedObject var chat: Chat
+    let line: () -> String
+    var body: some View { Text(line()) }
 }

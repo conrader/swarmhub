@@ -47,9 +47,14 @@ import Testing
     try await waitUntil { assistant.metadata["status"] == "empty chunk consumed" }
     #expect(assistant.lastTextAt == nil && store.workingLine(for: bot) == "Thinking…")
     let changes = LockedTrace()
-    let subscription = store.objectWillChange.sink { changes.add("change") }
+    // The bot's sidebar row observes the bot: a tool event publishes there, not store-wide.
+    let subscription = bot.objectWillChange.sink { changes.add("change") }
+    let storeChanges = LockedTrace()
+    let storeSubscription = store.objectWillChange.sink { storeChanges.add("change") }
     await backend.emit(.tool(.init(phase: .started, name: "read_file")))
     try await waitUntil { assistant.activity?.current != nil }
+    storeSubscription.cancel()
+    #expect(storeChanges.read().isEmpty, "A tool event redraws its chat, not every view of the store.")
     #expect(store.workingLine(for: bot)?.hasPrefix("Working…") == true)
     #expect(!changes.read().isEmpty, "Tool events must refresh the sidebar immediately.")
     await backend.emit(.tool(.init(phase: .completed, name: "read_file")))

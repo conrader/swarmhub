@@ -46,7 +46,10 @@ private struct PinnedBotTile: View {
     let requestDelete: () -> Void
     @State private var hovering = false
 
-    var body: some View {
+    // The badge reads the newest reply's state, which publishes on the attention cache.
+    var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
+
+    @ViewBuilder private var content: some View {
         let selected = !store.showOnlyAttention && store.selectedBot?.id == bot.id && store.selectedGroup == nil && store.openHerdrHelper?.botID != bot.id
         let coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
         let main = store.herdrMainBotLabel(bot)

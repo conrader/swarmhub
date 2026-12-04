@@ -89,7 +89,10 @@ struct BotRow: View {
     var askNewSection: (UUID?) -> Void = { _ in }
     var headerInset: CGFloat = 0
     @State private var hovering = false
-    var body: some View {
+    // The badge reads the newest reply's state, which publishes on the attention cache.
+    var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
+
+    @ViewBuilder private var content: some View {
         let answering = store.isAnswering(bot), coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
         let main = store.herdrMainBotLabel(bot)
         // Sample bots say so instead of showing their canned last message.
