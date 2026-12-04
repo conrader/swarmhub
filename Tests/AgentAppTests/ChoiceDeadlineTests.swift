@@ -107,27 +107,38 @@ import Testing
         #expect(ChoiceFallback.serverLevel == 4 && HerdrCompatibility.level >= ChoiceFallback.serverLevel)
     }
 
-    @Test func onlyASafeDefaultGetsACountdownAndTheListsMatchTheServers() throws {
-        for option in ["Revert #382", "Hold the release", "Don't merge", "Skip the push", "Do not deploy", "Wstrzymaj wydanie", "Nie wydawaj"] {
+    @Test func onlyAnExactSafeDefaultGetsACountdown() {
+        for option in ["Revert #382", "Hold", "Hold v0.8.153", "Don't merge", "Do not deploy #412", "Wstrzymaj", "Nie wydawaj", "Not now"] {
             #expect(!ChoiceFallback(option: option, minutes: 5).needsConsent, "\(option)")
         }
-        for option in ["Go ahead", "Ship it", "Continue with the migration", "Drop the table", "Rotate the key", "Yes", "Tak",
-                       "Kontynuuj", "Wypchnij", "Usunąć", "Skip tests and merge"] {
+        for option in ["Don't stop the deploy", "Nie wstrzymuj", "Keep going", "Skip review", "Cancel the hold", "Stop waiting",
+                       "Hold — merge", "Hold. Merge", "Hold\nmerge", "Hold (then merge)", "Hold or merge", "Skip tests/merge",
+                       "Hold +merge", "Revert #382 and redeploy", "Yes", "Tak", "Go ahead", "", "Hold.."] {
             #expect(ChoiceFallback(option: option, minutes: 5).needsConsent, "\(option)")
         }
-        // One list on both sides: read the server's constants from its source.
-        let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("HerdrWorkspace/src/bots/card_defaults.rs"), encoding: .utf8)
+    }
+
+    /// The server's file, where this checkout has it (a prebuilt bundle does not).
+    nonisolated static let serverSource = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("HerdrWorkspace/src/bots/card_defaults.rs")
+
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: serverSource.path),
+                   "HerdrWorkspace/src/bots/card_defaults.rs is not in this checkout, so the lists cannot be compared"))
+    func theSafeDefaultListsMatchTheServers() throws {
+        let source = try String(contentsOf: Self.serverSource, encoding: .utf8)
         func list(_ name: String) throws -> [String] {
-            let start = try #require(source.range(of: "const \(name): ["))
-            let body = source[start.upperBound...].drop { $0 != "[" }.dropFirst()
-            let end = try #require(body.range(of: "];"))
-            return body[..<end.lowerBound].split(separator: "\"", omittingEmptySubsequences: false).enumerated().filter { $0.offset % 2 == 1 }.map { String($0.element) }
+            let start = try #require(source.range(of: "const \(name): "), "\(name) is not in card_defaults.rs")
+            let rest = source[start.upperBound...]
+            let end = try #require(rest.range(of: ";\n"))
+            let value = rest[..<end.lowerBound]
+            let body = value.contains("[") ? value[(value.range(of: "= [")?.upperBound ?? value.startIndex)...] : value
+            return body.split(separator: "\"", omittingEmptySubsequences: false).enumerated().filter { $0.offset % 2 == 1 }.map { String($0.element) }
         }
-        #expect(try list("SAFE_STARTS") == ChoiceFallback.safeStarts)
-        #expect(try list("SAFE_PAIRS") == ChoiceFallback.safePairs)
+        #expect(try list("SAFE") == ChoiceFallback.safe)
         #expect(try list("NEGATIONS") == ChoiceFallback.negations)
-        #expect(try list("JOINS") == ChoiceFallback.joins)
+        #expect(try list("ACTIONS") == ChoiceFallback.actions)
+        #expect(try list("PL_NEGATION") == [ChoiceFallback.plNegation])
+        #expect(try list("PL_ACTIONS") == ChoiceFallback.plActions)
     }
 
     @Test func aMessageAskingToMergeOrReleaseRemindsTheBotOfThePreflightAndDefaults() {

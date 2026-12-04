@@ -168,56 +168,65 @@ pub(crate) fn span(minutes: i64) -> String {
     }
 }
 
-/// What a default may start with (English and Polish): an option is sent for the person only if every part of it
-/// holds back, undoes or leaves things. Everything else is refused, because silence is not consent. The app keeps
-/// the same lists (`ChoiceFallback` in `ChatCards.swift`; a test there checks they match).
-pub(crate) const SAFE_STARTS: [&str; 21] = [
-    "hold", "wait", "skip", "revert", "rollback", "cancel", "abort", "stop", "pause", "keep", "leave", "postpone",
-    "wstrzymaj", "poczekaj", "czekaj", "pomiń", "pomin", "cofnij", "anuluj", "zatrzymaj", "zostaw",
+/// The only defaults SwarmHub sends for the person, because silence is not consent: an option must be exactly one
+/// of these, optionally followed by one reference (`#382`, `v0.8.153`), or a negation of one action ("Don't merge",
+/// "Nie wydawaj"). Anything else is refused. The app mirrors these lists (`ChoiceFallback` in `ChatCards.swift`;
+/// a test there reads this file).
+pub(crate) const SAFE: [&str; 16] = [
+    "hold", "wait", "do nothing", "not now", "revert", "roll back", "cancel", "skip it", "postpone",
+    "wstrzymaj", "poczekaj", "nic nie rób", "nie teraz", "cofnij", "anuluj", "odłóż",
 ];
-/// Two-word starts that are safe as a whole.
-pub(crate) const SAFE_PAIRS: [&str; 5] = ["roll back", "do nothing", "do not", "not now", "nic nie"];
-/// Starts that negate whatever follows ("Don't merge", "Nie wydawaj"): safe even though they name the action.
-pub(crate) const NEGATIONS: [&str; 5] = ["don't", "dont", "never", "not", "nie"];
-/// What joins two actions in one option ("Skip tests and merge"): each part must be safe on its own.
-pub(crate) const JOINS: [&str; 9] = ["and", "then", "but", "plus", "also", "i", "oraz", "potem", "następnie"];
+pub(crate) const NEGATIONS: [&str; 2] = ["don't", "do not"];
+pub(crate) const ACTIONS: [&str; 6] = ["merge", "release", "publish", "deploy", "push", "send"];
+pub(crate) const PL_NEGATION: &str = "nie";
+pub(crate) const PL_ACTIONS: [&str; 6] = ["merguj", "wydawaj", "publikuj", "wdrażaj", "wypychaj", "wysyłaj"];
 
-/// Whether an option may be sent as a default without the person: each of its parts starts with a safe verb or a
-/// negation ("Revert #382", "Hold the release", "Skip the push", "Don't merge", "Wstrzymaj wydanie").
-pub(crate) fn safe_default(option: &str) -> bool {
-    let lowered = option.to_lowercase().replace(['’', '‘'], "'");
-    let mut parts: Vec<Vec<String>> = vec![Vec::new()];
-    for raw in lowered.split_whitespace() {
-        let breaks = raw.ends_with([',', ';']) || ["&", "+", "/"].contains(&raw);
-        let word: String = raw.trim_matches(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '#')).to_owned();
-        if JOINS.contains(&word.as_str()) {
-            parts.push(Vec::new());
-        } else if !word.is_empty() {
-            parts.last_mut().unwrap().push(word);
-        }
-        if breaks {
-            parts.push(Vec::new());
-        }
+/// `#382`, `382`-less forms excluded; `0.8.153`, `v0.8.153`, `v1.2`.
+fn reference(token: &str) -> bool {
+    if let Some(number) = token.strip_prefix('#') {
+        return !number.is_empty() && number.chars().all(|c| c.is_ascii_digit());
     }
-    let parts: Vec<&Vec<String>> = parts.iter().filter(|part| !part.is_empty()).collect();
-    !parts.is_empty()
-        && parts.iter().all(|part| {
-            let pair = part.get(1).map(|second| format!("{} {second}", part[0]));
-            SAFE_STARTS.contains(&part[0].as_str())
-                || NEGATIONS.contains(&part[0].as_str())
-                || pair.is_some_and(|pair| SAFE_PAIRS.contains(&pair.as_str()))
+    let version = token.strip_prefix('v').unwrap_or(token);
+    let parts: Vec<&str> = version.split('.').collect();
+    (2..=4).contains(&parts.len()) && parts.iter().all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Lowercase, one space between words, one trailing "." or "!" dropped.
+fn normalise(option: &str) -> String {
+    let joined = option.to_lowercase().replace(['’', '‘'], "'").split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.strip_suffix(['.', '!']).unwrap_or(&joined).to_owned()
+}
+
+/// Whether an option may be sent as a default without the person: exactly `<safe> [<ref>]`, or
+/// `don't|do not <action> [<ref>]`, or `nie <pl-action> [<ref>]`.
+pub(crate) fn safe_default(option: &str) -> bool {
+    let text = normalise(option);
+    let rest_ok = |rest: &str| rest.is_empty() || rest.strip_prefix(' ').is_some_and(reference);
+    let after = |lead: &str| text.strip_prefix(lead).filter(|rest| rest.is_empty() || rest.starts_with(' '));
+    if SAFE.iter().any(|safe| after(safe).is_some_and(rest_ok)) {
+        return true;
+    }
+    let negated = |negations: &[&str], actions: &[&str]| {
+        negations.iter().any(|negation| {
+            after(negation).and_then(|rest| rest.strip_prefix(' ')).is_some_and(|rest| {
+                let (action, tail) = rest.split_once(' ').map_or((rest, ""), |(action, tail)| (action, tail));
+                actions.contains(&action) && (tail.is_empty() || reference(tail))
+            })
         })
+    };
+    negated(&NEGATIONS, &ACTIONS) || negated(&[PL_NEGATION], &PL_ACTIONS)
 }
 
 /// A question as written again later: same words, any case, spacing or end punctuation.
 fn same_question(question: &str) -> String {
-    question.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(['?', '.', '!', ':']).to_owned()
+    let joined = question.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    joined.trim_end_matches(['?', '.', '!', ':']).trim_end().to_owned()
 }
 
 /// What the bot is told, once, when its card's default was refused.
 pub(crate) fn refused(option: &str) -> String {
     format!(
-        "SwarmHub will not send the default of your last `choices` card, \"{option}\": a default is sent when the person does not answer, so it must be safe without their OK (hold, revert, skip), and this one is not. The card stays a normal question with no deadline. (The person did not write this.)"
+        "SwarmHub will not send the default of your last `choices` card, \"{option}\": a default is sent when the person does not answer, so it must be exactly one of: hold, wait, revert, roll back, cancel, skip it, postpone, do nothing, not now (optionally with #N or vX.Y.Z), or \"don't merge/release/publish/deploy/push/send\" (Polish: wstrzymaj, poczekaj, cofnij, anuluj, odłóż, nic nie rób, nie teraz, \"nie wydawaj\" …). The card stays a normal question with no deadline. (The person did not write this.)"
     )
 }
 
@@ -273,7 +282,8 @@ pub(crate) fn record(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str
 /// `record` for the reply reader: an error is logged and undone alone, and the reply is handled as if the card had
 /// no default.
 pub(crate) fn record_isolated(ctx: &Ctx<'_>, bot: &Bot, key: &str, reply: i64, text: &str) {
-    if ctx.db.execute_batch("SAVEPOINT card_record").is_err() {
+    if let Err(error) = ctx.db.execute_batch("SAVEPOINT card_record") {
+        eprintln!("SwarmHub could not record a choice card's default ({error}); the card stays a plain question.");
         return;
     }
     let undo = match record(ctx, bot, key, reply, text) {
@@ -303,7 +313,10 @@ pub(crate) fn answer(bot_name: &str, question: &str, option: &str, minutes: i64)
 
 /// One tick's work, isolated: an error here is logged and undone alone, never the rest of the tick.
 pub(crate) fn tick(ctx: &Ctx<'_>) -> rusqlite::Result<()> {
-    ctx.db.execute_batch("SAVEPOINT card_defaults")?;
+    if let Err(error) = ctx.db.execute_batch("SAVEPOINT card_defaults") {
+        eprintln!("SwarmHub could not settle choice-card defaults ({error}); it will try again.");
+        return Ok(());
+    }
     match fire_due(ctx).and_then(|_| delivered(ctx)) {
         Ok(_) => ctx.db.execute_batch("RELEASE card_defaults"),
         Err(error) => {
@@ -596,16 +609,18 @@ mod tests {
 
     #[test]
     fn a_default_that_needs_the_persons_ok_is_refused_and_the_bot_told_once() {
-        for option in ["Revert #382", "Hold the release", "Don't merge", "Skip the push", "Do not deploy", "Wstrzymaj wydanie",
-                       "Nie wydawaj", "Hold", "Roll back to 0.8.152", "Do nothing", "Not now", "Nic nie rób", "Wait, then skip it",
-                       "Don’t merge yet", "Cofnij #382 i poczekaj"] {
+        for option in ["Revert #382", "Hold", "Hold v0.8.153", "Don't merge", "Do not deploy #412", "Wstrzymaj", "Nie wydawaj",
+                       "Not now", "Revert #382.", "  roll   back  ", "Don’t release v0.8.153!", "Nic nie rób", "Skip it"] {
             assert!(safe_default(option), "{option}");
         }
-        for option in ["Go ahead", "Ship it", "Continue with the migration", "Drop the table", "Rotate the key", "Yes", "Tak",
-                       "Kontynuuj", "Wypchnij", "Usunąć", "Skip tests and merge", "Merge and release #412", "OK", "",
-                       "Hold, then release", "Revert #382 i wydaj"] {
+        for option in ["Don't stop the deploy", "Nie wstrzymuj", "Keep going", "Skip review", "Cancel the hold", "Stop waiting",
+                       "Hold — merge", "Hold. Merge", "Hold\nmerge", "Hold (then merge)", "Hold or merge", "Skip tests/merge",
+                       "Hold +merge", "Revert #382 and redeploy", "Yes", "Tak", "Go ahead", "Merge and release #412", "OK", "",
+                       "Hold the release", "Skip the push", "Revert #382 #383", "Hold v0.8.1.2.3", "Hold 382", "Don't merge it",
+                       "Holding", "Revert#382", "Hold..", "Don't"] {
             assert!(!safe_default(option), "{option}");
         }
+        assert_eq!(same_question("Merge #412 ?"), same_question("merge  #412?"));
         let f = Fixture::new();
         let card = "```choices\nMerge #412?\n- Merge and release #412\n- Hold\ndefault: Merge and release #412\ndeadline: 30m\n```";
         let reply = f.reply(card, NOON);
@@ -647,7 +662,7 @@ mod tests {
         let f = Fixture::new();
         f.reply(CARD, NOON);
         // Another question keeps its own default.
-        f.reply("```choices\nRun the slow tests tonight?\n- Run them\n- Skip them\ndefault: Skip them\ndeadline: 2h\n```", NOON + MINUTE);
+        f.reply("```choices\nRun the slow tests tonight?\n- Run them\n- Skip it\ndefault: Skip it\ndeadline: 2h\n```", NOON + MINUTE);
         assert_eq!(f.states(), ["waiting", "waiting"]);
         // The first question again, now with a default that needs the person: refused, and the older default goes too.
         f.reply(&CARD.replace("default: Revert #382", "default: Push the image (needs your OK)"), NOON + 2 * MINUTE);
@@ -671,7 +686,17 @@ mod tests {
         let f = Fixture::new();
         f.history.db().unwrap().execute_batch("ALTER TABLE bot_card_defaults RENAME COLUMN question TO broken").unwrap();
         // The reply is still handled (on_reply returns, its other work stays); the card is only logged.
-        f.reply(CARD, NOON);
+        let card = |f: &Fixture| {
+            f.person("Can we release tonight?");
+            f.reply(CARD, NOON);
+            let db = f.history.db().unwrap();
+            let count = |table: &str| db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap();
+            (count("bot_history"), count("bot_state"), count("bot_outbox"))
+        };
+        let broken = card(&f);
+        let fine = Fixture::new();
+        assert_eq!(broken, card(&fine));
+        assert!(broken != (0, 0, 0), "the reply did some work: {broken:?}");
         f.history.db().unwrap().execute_batch("ALTER TABLE bot_card_defaults RENAME COLUMN broken TO question").unwrap();
         assert!(f.states().is_empty());
     }

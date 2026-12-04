@@ -33,29 +33,42 @@ struct ChoiceFallback: Equatable, Hashable {
         return "If you don't answer, \(option) in \(Self.span(Int((left / 60).rounded(.up))))"
     }
 
-    /// What a default may start with: the server sends an option for the person only if every part of it holds
-    /// back, undoes or leaves things (`safe_default` in `HerdrWorkspace/src/bots/card_defaults.rs`; the same lists,
-    /// which `ChoiceDeadlineTests` checks against that file). Any other default is shown and never sent.
-    static let safeStarts = ["hold", "wait", "skip", "revert", "rollback", "cancel", "abort", "stop", "pause", "keep", "leave",
-                             "postpone", "wstrzymaj", "poczekaj", "czekaj", "pomiń", "pomin", "cofnij", "anuluj", "zatrzymaj", "zostaw"]
-    static let safePairs = ["roll back", "do nothing", "do not", "not now", "nic nie"]
-    static let negations = ["don't", "dont", "never", "not", "nie"]
-    static let joins = ["and", "then", "but", "plus", "also", "i", "oraz", "potem", "następnie"]
+    /// The only defaults the server sends for the person (`safe_default` in `HerdrWorkspace/src/bots/card_defaults.rs`,
+    /// the source of these lists; `ChoiceDeadlineTests` checks they match): exactly a safe phrase, optionally with one
+    /// reference (`#382`, `v0.8.153`), or a negated action ("Don't merge", "Nie wydawaj"). Any other default is shown
+    /// and never sent.
+    static let safe = ["hold", "wait", "do nothing", "not now", "revert", "roll back", "cancel", "skip it", "postpone",
+                       "wstrzymaj", "poczekaj", "nic nie rób", "nie teraz", "cofnij", "anuluj", "odłóż"]
+    static let negations = ["don't", "do not"]
+    static let actions = ["merge", "release", "publish", "deploy", "push", "send"]
+    static let plNegation = "nie"
+    static let plActions = ["merguj", "wydawaj", "publikuj", "wdrażaj", "wypychaj", "wysyłaj"]
+
+    private static func reference(_ token: Substring) -> Bool {
+        if token.first == "#" { return token.count > 1 && token.dropFirst().allSatisfy { $0.isASCII && $0.isNumber } }
+        let parts = (token.first == "v" ? token.dropFirst() : token).split(separator: ".", omittingEmptySubsequences: false)
+        return (2...4).contains(parts.count) && parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }
+    }
 
     var needsConsent: Bool {
-        let lowered = option.lowercased().replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "‘", with: "'")
-        var parts: [[String]] = [[]]
-        for raw in lowered.split(whereSeparator: \.isWhitespace).map(String.init) {
-            let breaks = raw.hasSuffix(",") || raw.hasSuffix(";") || ["&", "+", "/"].contains(raw)
-            let word = raw.trimmingCharacters(in: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'#")).inverted)
-            if Self.joins.contains(word) { parts.append([]) } else if !word.isEmpty { parts[parts.count - 1].append(word) }
-            if breaks { parts.append([]) }
+        var text = option.lowercased().replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "‘", with: "'")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if text.hasSuffix(".") || text.hasSuffix("!") { text.removeLast() }
+        func after(_ lead: String) -> Substring? {
+            guard text.hasPrefix(lead) else { return nil }
+            let rest = text.dropFirst(lead.count)
+            return rest.isEmpty || rest.first == " " ? rest : nil
         }
-        let clauses = parts.filter { !$0.isEmpty }
-        return clauses.isEmpty || !clauses.allSatisfy { part in
-            Self.safeStarts.contains(part[0]) || Self.negations.contains(part[0])
-                || (part.count > 1 && Self.safePairs.contains("\(part[0]) \(part[1])"))
+        func restOK(_ rest: Substring) -> Bool { rest.isEmpty || (rest.first == " " && Self.reference(rest.dropFirst())) }
+        if Self.safe.contains(where: { after($0).map(restOK) == true }) { return false }
+        func negated(_ negations: [String], _ actions: [String]) -> Bool {
+            negations.contains { negation in
+                guard let rest = after(negation), rest.first == " " else { return false }
+                let words = rest.dropFirst().split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+                return actions.contains(String(words[0])) && (words.count == 1 || Self.reference(words[1]))
+            }
         }
+        return !(negated(Self.negations, Self.actions) || negated([Self.plNegation], Self.plActions))
     }
     /// For a default that needs the person's OK: shown, never sent.
     var consentNotice: String { "Suggested: \(option) (needs your answer; it is never chosen for you)" }
