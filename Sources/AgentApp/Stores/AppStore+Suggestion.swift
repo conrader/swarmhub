@@ -95,7 +95,7 @@ extension AppStore {
             let blocks = ChatCardParser.parseVisibleReply(row.content)
             guard blocks.indices.contains(index) else { return nil }
             switch blocks[index] {
-            case .choices(_, let list, _): options = list
+            case .choices(_, let list, _, _): options = list
             case .multiChoices(_, let list): options = list
             default: break
             }

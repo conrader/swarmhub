@@ -21,7 +21,7 @@ import Testing
                 var explicit = false
                 for (index, block) in blocks.enumerated() {
                     switch block {
-                    case .choices(_, let options, _):
+                    case .choices(_, let options, _, _):
                         explicit = true
                         let open = store.choiceStatus(message, target: target, key: "picked.\(index)", binary: ChoiceReply.isYesNo(options)).enabled
                         counts["choices." + (open ? "open" : "answered"), default: 0] += 1

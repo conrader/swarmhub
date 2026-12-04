@@ -143,7 +143,7 @@ enum ChoiceLifecycle {
         for (index, block) in blocks.enumerated() {
             let prompt: String, options: [String]
             switch block {
-            case .choices(let text, let choices, _): (prompt, options) = (text, choices)
+            case .choices(let text, let choices, _, _): (prompt, options) = (text, choices)
             case .multiChoices(let text, let choices): (prompt, options) = (text, choices)
             default: continue
             }

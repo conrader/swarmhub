@@ -105,7 +105,7 @@ extension AppStore {
         var index = index
         if !(shownContent == nil || shownContent == source.content) || !blocks.indices.contains(index) || blocks[index] != expected {
             // A draft or page that changed since it was reviewed is never sent: the person reviews the new version.
-            let prompt: String? = switch expected { case .choices(let prompt, _, _): prompt; case .multiChoices(let prompt, _): prompt; default: nil }
+            let prompt: String? = switch expected { case .choices(let prompt, _, _, _): prompt; case .multiChoices(let prompt, _): prompt; default: nil }
             guard let prompt else {
                 presentError("This card changed. Review the current version before answering it.", reason: .card, bot: bot); return false
             }
@@ -131,7 +131,7 @@ extension AppStore {
         var question: String?
         let key: String, text: String, value: String
         switch expected {
-        case .choices(let prompt, let options, _):
+        case .choices(let prompt, let options, _, _):
             let binary = ChoiceReply.isYesNo(options)
             guard choiceStatus(source, target: target, key: "picked.\(index)", binary: binary).enabled,
                   let reply = choice?.text(options: options) else { return false }

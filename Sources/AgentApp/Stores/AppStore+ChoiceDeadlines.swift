@@ -79,7 +79,7 @@ extension AppStore {
     static func defaultCard(in source: ChatMessage, option: String) -> (index: Int, question: String)? {
         let blocks = ChatCardParser.parseVisibleReply(source.content)
         let cards = blocks.enumerated().compactMap { index, block -> (index: Int, question: String)? in
-            guard case .choices(let prompt, let options, let fallback?) = block, fallback.option == option else { return nil }
+            guard case .choices(let prompt, let options, let fallback?, _) = block, fallback.option == option else { return nil }
             if !prompt.isEmpty { return (index, prompt) }
             if index > 0, case .markdown(let prose) = blocks[index - 1] { return (index, prose.trimmingCharacters(in: .whitespacesAndNewlines)) }
             return (index, "Choice \(index + 1) (\(options.joined(separator: " / ")))")
@@ -103,7 +103,7 @@ extension AppStore {
     static func blockingCardLine(_ content: String) -> String {
         let blocks = ChatCardParser.parseVisibleReply(content)
         for (index, block) in blocks.enumerated() {
-            guard case .choices(let prompt, _, let fallback?) = block else { continue }
+            guard case .choices(let prompt, _, let fallback?, _) = block else { continue }
             var question = prompt
             if question.isEmpty, index > 0, case .markdown(let prose) = blocks[index - 1] {
                 question = prose.split(separator: "\n").last.map(String.init) ?? ""

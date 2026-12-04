@@ -6,7 +6,8 @@ enum ChatBlock: Equatable {
     case code(language: String, body: String)
     /// Question with options; picking one sends it as the user's reply. `fallback`: the option the app picks
     /// when the person has not answered in time (`default:` and `deadline:` lines in the fence).
-    case choices(prompt: String, options: [String], fallback: ChoiceFallback? = nil)
+    /// `recommended`: the option the bot recommends (its `recommended:` line), which the card marks.
+    case choices(prompt: String, options: [String], fallback: ChoiceFallback? = nil, recommended: String? = nil)
     case multiChoices(prompt: String, options: [String])
     /// Draft with inline Edit, Copy, and Send actions.
     case draft(DraftCard)
@@ -89,27 +90,44 @@ struct ChoiceFallback: Equatable, Hashable {
         return rest == 0 ? "\(hours) h" : "\(hours) h \(rest) min"
     }
 
-    /// The `default:` or `deadline:` field a prompt line holds, with its value.
+    /// The `default:`, `deadline:` or `recommended:` field a prompt line holds, with its value.
     static func field(_ line: String) -> (key: String, value: String)? {
         guard let colon = line.firstIndex(of: ":") else { return nil }
         let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-        guard key == "default" || key == "deadline" else { return nil }
+        guard key == "default" || key == "deadline" || key == "recommended" else { return nil }
         return (key, line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
     }
 
     /// Both lines, valid: the default names one of the options (its text, any case, or its number from 1) and the
     /// deadline is from 1 minute to 7 days. Anything less is no default, and the lines stay in the question.
+    /// With no `default:` line, a `recommended:` one stands in, but only for an option that needs nobody's consent:
+    /// otherwise the card stays open (`card_defaults.rs` reads the same way).
     static func read(_ prompt: [String], options: [String]) -> ChoiceFallback? {
-        var chosen: String?, minutes: Int?
+        var chosen: String?, minutes: Int?, defaulted = false
         for line in prompt {
             guard let (key, value) = field(line) else { continue }
-            if key == "deadline" { minutes = duration(value) ; continue }
-            let wanted = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'"))
-            if let number = Int(wanted), options.indices.contains(number - 1) { chosen = options[number - 1] }
-            else { chosen = options.first { $0.caseInsensitiveCompare(wanted) == .orderedSame } }
+            switch key {
+            case "deadline": minutes = duration(value)
+            case "default": (chosen, defaulted) = (named(value, options: options), true)
+            default: break
+            }
         }
+        if !defaulted, let recommended = recommended(prompt, options: options) { chosen = recommended }
         guard let chosen, let minutes, (1...7 * 24 * 60).contains(minutes) else { return nil }
-        return ChoiceFallback(option: chosen, minutes: minutes)
+        let fallback = ChoiceFallback(option: chosen, minutes: minutes)
+        return defaulted || !fallback.needsConsent ? fallback : nil
+    }
+
+    /// The option a `recommended:` line names, if any.
+    static func recommended(_ prompt: [String], options: [String]) -> String? {
+        prompt.compactMap { line in field(line).flatMap { $0.key == "recommended" ? named($0.value, options: options) : nil } }.last
+    }
+
+    /// The option a field's value names: its text (any case, quotes dropped) or its number from 1.
+    private static func named(_ value: String, options: [String]) -> String? {
+        let wanted = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'"))
+        if let number = Int(wanted), options.indices.contains(number - 1) { return options[number - 1] }
+        return options.first { $0.caseInsensitiveCompare(wanted) == .orderedSame }
     }
 
     /// "45", "45m", "45 min", "2h", "2 hours", "1h30m" → minutes.
@@ -137,7 +155,7 @@ struct ChoiceFallback: Equatable, Hashable {
     static func blocksWork(_ content: String) -> Bool {
         guard content.contains("```"), content.range(of: "deadline", options: .caseInsensitive) != nil else { return false }
         return ChatCardParser.parseVisibleReply(content).contains {
-            if case .choices(_, _, .some) = $0 { true } else { false }
+            if case .choices(_, _, .some, _) = $0 { true } else { false }
         }
     }
 }
@@ -258,8 +276,12 @@ enum ChatCardParser {
             }
             // The default and its deadline are read only from a closed fence: a streaming card is not yet final.
             let fallback = closed ? ChoiceFallback.read(prompt, options: options) : nil
-            if fallback != nil { prompt = prompt.filter { ChoiceFallback.field($0) == nil } }
-            return language.lowercased() == "choices" && options.count >= 2 ? .choices(prompt: prompt.joined(separator: " "), options: options, fallback: fallback) : .code(language: language, body: body.joined(separator: "\n"))
+            let recommended = closed ? ChoiceFallback.recommended(prompt, options: options) : nil
+            // A card whose recommendation needs consent is a plain open question: its deadline line goes too.
+            let defaulted = prompt.contains { ChoiceFallback.field($0)?.key == "default" }
+            if fallback != nil || (recommended != nil && !defaulted) { prompt = prompt.filter { ChoiceFallback.field($0) == nil } }
+            else if recommended != nil { prompt = prompt.filter { ChoiceFallback.field($0)?.key != "recommended" } }
+            return language.lowercased() == "choices" && options.count >= 2 ? .choices(prompt: prompt.joined(separator: " "), options: options, fallback: fallback, recommended: recommended) : .code(language: language, body: body.joined(separator: "\n"))
         case "page-draft":
             let json = body.joined(separator: "\n")
             guard closed, let draft = try? JSONDecoder().decode(PageDraft.self, from: Data(json.utf8)),

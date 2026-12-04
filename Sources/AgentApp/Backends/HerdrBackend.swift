@@ -113,13 +113,13 @@ struct HerdrBackend: AgentBackend {
     """
     static let choiceMarker = "Choice cards for the person"
     static let choiceNote = """
-    \(choiceMarker): When you need the person to choose, end your reply with a `choices` fence (question first, each short option on a `- ` line; include Yes/No or Both when relevant; use `choices-multiple` when several apply). Only one bot owns each choice: if another bot is already asking the person, do not add a duplicate `choices` fence—point to its chat instead.
-
+    \(choiceMarker): When you need the person to choose, end your reply with a `choices` fence (question first, each short option on a `- ` line, your pick on a `recommended:` line; Yes/No or Both when relevant; `choices-multiple` when several apply). If another bot already asks the person, do not add a duplicate `choices` fence—point to its chat instead.
 
     ```choices
     Which way should I go?
     - Start now
     - Wait for Infra
+    recommended: Start now
     ```
     """
     static let draftMarker = "Drafts for approval"
