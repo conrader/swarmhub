@@ -2115,7 +2115,8 @@ async fn interrupt(
             .await;
         }
     }
-    // The person's Stop also ends the exchanges this bot is part of with other bots (`bots`).
+    // The person's Stop also ends the exchanges this bot is part of with other bots (`bots`): its asks and its
+    // hand-offs, sent and received. Only a session SwarmHub ends on its own keeps hand-offs open.
     bots::stopped_agent(&w, &agent);
     Ok(Json(json!({"outcome": outcome})))
 }
@@ -2171,13 +2172,32 @@ fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &
     Ok(())
 }
 
+/// What `/end` was asked: `{"relaunch": true}` ends the session only to start a fresh one (the app's Restart).
+/// No body, or one without it, is the person's End session (older apps send `{}`).
+#[derive(Deserialize, Default)]
+struct EndRequest {
+    #[serde(default)]
+    relaunch: bool,
+}
+
+fn relaunching(body: &[u8]) -> bool {
+    serde_json::from_slice::<EndRequest>(body).unwrap_or_default().relaunch
+}
+
 async fn end(
     State(w): State<Workspace>,
     Path((id, created)): Path<(String, u64)>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, Failure> {
     let agent = w.core.agent(&id, created).await?;
     let ended = w.core.end(&agent).await?;
-    bots::stopped_agent(&w, &agent);
+    if relaunching(&body) {
+        // A restart: the bot's asks end, its open hand-offs stay open and go to its next session, once.
+        bots::session_ended(&w, &agent);
+    } else {
+        // The person ended the session: every exchange of the bot ends, hand-offs included.
+        bots::stopped_agent(&w, &agent);
+    }
     Ok(Json(ended))
 }
 

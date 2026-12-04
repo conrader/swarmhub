@@ -183,6 +183,10 @@ pub(crate) enum Ask {
     TriggerCreate {
         request: Box<crate::triggers::CreateTrigger>,
     },
+    TriggerEvents {
+        event_id: i64,
+        offset: usize,
+    },
     TriggerOutcome {
         event_id: i64,
         status: String,

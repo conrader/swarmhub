@@ -891,6 +891,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-app-layout.sql"),
         include_str!("migrate-retire-gemini.sql"),
         include_str!("migrate-card-defaults.sql"),
+        include_str!("migrate-trigger-batches.sql"),
     ]
 }
 

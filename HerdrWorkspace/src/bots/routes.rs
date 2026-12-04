@@ -43,6 +43,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/stop", post(stop))
         .route("/api/bots/{id}/read", post(read))
         .route("/api/bots/{id}/exchanges", get(exchanges))
+        .route("/api/bots/{id}/exchanges/{message}/cancel", post(cancel_exchange))
         .route("/api/bots/{id}/checkins", get(checkins).post(plan))
         .route("/api/bots/{id}/checkins/{checkin}/enabled", post(checkin_enabled))
         .route("/api/bots/{id}/checkins/{checkin}/cancel", post(cancel))
@@ -841,6 +842,21 @@ async fn cancel(State(w): State<Workspace>, Path((id, checkin)): Path<(String, i
             ));
         }
         Ok(Json(json!({"cancelled":checkin})).into_response())
+    })())
+}
+
+/// The person cancels one open ask or hand-off this bot sent or received.
+async fn cancel_exchange(State(w): State<Workspace>, Path((id, message)): Path<(String, i64)>) -> Response {
+    answered((|| {
+        let said = for_bot(&w, &id, |ctx, bot| {
+            if !rules::message(ctx.db, message)?.is_some_and(|m| m.sender == bot.id || m.receiver == bot.id) {
+                return Ok(Err(format!("{} has no ask or hand-off #{message}.", bot.name)));
+            }
+            rules::cancel(ctx, message)
+        })?
+        .map_err(|why| refusal(StatusCode::CONFLICT, "exchange_closed", &why))?;
+        desk::kick();
+        Ok(Json(json!({"cancelled": message, "said": said})).into_response())
     })())
 }
 

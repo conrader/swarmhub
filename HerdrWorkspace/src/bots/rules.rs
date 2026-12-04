@@ -9,7 +9,9 @@
 //!   hand-off of it. Only the owner hands it off, and to one bot at a time.
 //! - The limits: so many messages between the same two bots about one piece of work and so many new messages per bot in a while. A reply, an acceptance or a refusal of
 //!   something that is still open always goes through, so nothing is left hanging because of a limit.
-//! - A stop ends every exchange the stopped bot is part of, and the bots that waited are told.
+//! - When the person ends a bot's exchanges, every exchange it is part of ends, and the bots that waited are
+//!   told. When only its session ends (a stop or a restart), its asks end but its hand-offs stay open: one it
+//!   received is given back to it on its next turn, and its sender is told once. The person may cancel one.
 
 use super::{Bot, Ctx, blocks, goals, missions, notes, plans};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -55,7 +57,11 @@ pub(crate) enum Closing<'a> {
 /// Why a bot was taken out of its exchanges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Why {
+    /// The person ended the bot's exchanges.
     Person,
+    /// The bot's session was restarted (the app's Restart) or SwarmHub ended it on its own (an agent left waiting
+    /// at a prompt): its asks end, its open hand-offs stay open and one it received is given back on its next turn.
+    Session,
     Switch,
     Removed,
 }
@@ -64,6 +70,7 @@ impl Why {
     fn clause(self) -> &'static str {
         match self {
             Self::Person => "was stopped by the person",
+            Self::Session => "had its session restarted",
             Self::Switch => "may no longer message other bots (the person turned that off)",
             Self::Removed => "was removed by the person",
         }
@@ -1148,6 +1155,7 @@ pub(crate) fn typed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
             seconds(ctx.set.handoff_accept_seconds)
         ],
     )?;
+    crate::triggers::batch_typed(ctx, outbox)?;
     Ok(())
 }
 
@@ -1233,6 +1241,13 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
                 entry(ctx, bot, "notice", &line, about, true, true)?;
             }
         }
+        ("outcome", None) if crate::triggers::is_batch(ctx.db, outbox)? => {
+            let line = format!(
+                "A batch of trigger events could not be typed into {name}'s agent: {why} The events still wait and go with its next batch."
+            );
+            let about = About { code: Some("undelivered"), ..About::default() };
+            entry(ctx, &bot, "notice", &line, about, true, true)?;
+        }
         ("outcome", about) => {
             let line = format!(
                 "What came back for {name} could not be typed into its agent: {why} It is in this chat above."
@@ -1317,7 +1332,7 @@ fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
 /// it. Each piece of work it has something open in is ended as a whole, what was waiting to be typed for it is
 /// not typed, and every bot that waited for an answer is told. Returns how many asks and hand-offs ended.
 pub(crate) fn stop(ctx: &Ctx<'_>, bot: &Bot, why: Why) -> rusqlite::Result<usize> {
-    if matches!(why, Why::Person | Why::Removed) {
+    if matches!(why, Why::Person | Why::Session | Why::Removed) {
         ctx.db.execute(
             "UPDATE helper_followups SET cancelled=1 WHERE bot=?1 AND (outbox IS NULL OR outbox IN
              (SELECT id FROM bot_outbox WHERE bot=?1 AND state IN ('pending','typing')))",
@@ -1345,6 +1360,34 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &Bot, why: Why) -> rusqlite::Result<usize
     let ended_why = format!("{name} {}", why.clause());
     let mut ended = 0;
     for work in works {
+        // A session SwarmHub ended on its own does not end the hand-offs it is part of: they stay open, and one
+        // it received is given back to it on its next turn. Only its asks end. The person's Stop ends them all.
+        if why == Why::Session
+            && ctx.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE work=?1 AND kind='handoff' AND state IN ('open','accepted'))",
+                [work],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            let asks: Vec<Message> = ctx
+                .db
+                .prepare_cached(&format!(
+                    "SELECT {MESSAGE} FROM bot_messages WHERE work=?1 AND kind='ask' AND state IN ('open','accepted')
+                     AND (sender=?2 OR receiver=?2) ORDER BY id"
+                ))?
+                .query_map(params![work, bot.id], read_message)?
+                .collect::<Result<_, _>>()?;
+            for about in asks {
+                ctx.db.execute(
+                    "UPDATE bot_outbox SET state='dropped',detail=?2 WHERE message=?1 AND cause='message' AND state IN ('pending','deferred')",
+                    params![about.id, ended_why],
+                )?;
+                end_stopped(ctx, bot, &about, &name, &ended_why, why)?;
+                ended += 1;
+            }
+            give_back(ctx, bot, work)?;
+            continue;
+        }
         ctx.db.execute(
             "UPDATE bot_work SET state='stopped',ended_ms=?2,ended_why=?3 WHERE id=?1",
             params![work, ctx.now, ended_why],
@@ -1362,42 +1405,225 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &Bot, why: Why) -> rusqlite::Result<usize
             .query_map([work], read_message)?
             .collect::<Result<_, _>>()?;
         for about in open {
-            close_message(ctx, about.id, "stopped")?;
+            end_stopped(ctx, bot, &about, &name, &ended_why, why)?;
             ended += 1;
-            let (from, to) = (
-                notes::line(&super::name_of(ctx.db, &about.sender)),
-                notes::line(&super::name_of(ctx.db, &about.receiver)),
-            );
-            let kind = word(&about.kind);
-            let line = format!(
-                "{ended_why}, so {from}'s {kind} #{} to {to} ended without an answer.",
-                about.id
-            );
-            for party in [&about.sender, &about.receiver] {
-                let about = About {
-                    code: Some("stopped"),
-                    message: Some(about.id),
-                    ..About::default()
-                };
-                entry(ctx, party, "notice", &line, about, false, false)?;
-            }
-            // The bot that waited for the answer must act on this: its agent is told. Nobody else's is.
-            if about.sender != bot.id {
-                post(
-                    ctx,
-                    Post {
-                        bot: &about.sender,
-                        text: &notes::stopped(&name, about.id, kind, why.clause()),
-                        cause: "outcome",
-                        message: Some(about.id),
-                        work: Some(work),
-                        ..Post::default()
-                    },
-                )?;
-            }
         }
     }
     Ok(ended)
+}
+
+/// Ends one ask or hand-off because `bot` was stopped: both histories say so, and the bot that waited is told.
+fn end_stopped(ctx: &Ctx<'_>, bot: &Bot, about: &Message, name: &str, ended_why: &str, why: Why) -> rusqlite::Result<()> {
+    close_message(ctx, about.id, "stopped")?;
+    let (from, to) = (
+        notes::line(&super::name_of(ctx.db, &about.sender)),
+        notes::line(&super::name_of(ctx.db, &about.receiver)),
+    );
+    let kind = word(&about.kind);
+    let line = format!(
+        "{ended_why}, so {from}'s {kind} #{} to {to} ended without an answer.",
+        about.id
+    );
+    for party in [&about.sender, &about.receiver] {
+        let line_about = About {
+            code: Some("stopped"),
+            message: Some(about.id),
+            ..About::default()
+        };
+        entry(ctx, party, "notice", &line, line_about, false, false)?;
+    }
+    // The bot that waited for the answer must act on this: its agent is told. Nobody else's is.
+    if about.sender != bot.id {
+        post(
+            ctx,
+            Post {
+                bot: &about.sender,
+                text: &notes::stopped(name, about.id, kind, why.clause()),
+                cause: "outcome",
+                message: Some(about.id),
+                work: Some(about.work),
+                ..Post::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Every open hand-off `bot` received that already reached its agent is given back to it on its next turn: its
+/// session ended without the person stopping it (a context rotation, a quota switch, a crash, a Browser Box
+/// restart). Its asks are left as they are.
+pub(crate) fn give_back_all(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<()> {
+    let works: Vec<i64> = ctx
+        .db
+        .prepare_cached(
+            "SELECT DISTINCT m.work FROM bot_messages m JOIN bot_work w ON w.id=m.work
+             WHERE w.state='open' AND m.kind='handoff' AND m.receiver=?1 AND m.state IN ('open','accepted') ORDER BY m.work",
+        )?
+        .query_map([&bot.id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for work in works {
+        give_back(ctx, bot, work)?;
+    }
+    Ok(())
+}
+
+/// The hand-offs `bot` received in `work` that are still open and reached its agent go back to it on its next
+/// turn, once: the row is deferred, so it rides with the bot's next task and does not start a session by
+/// itself. One it had not accepted yet gets a new accept clock when it is given back. Its sender is told now,
+/// quietly. One that never reached the agent is still on its way, and is left as it is.
+fn give_back(ctx: &Ctx<'_>, bot: &Bot, work: i64) -> rusqlite::Result<()> {
+    let open: Vec<Message> = ctx
+        .db
+        .prepare_cached(&format!(
+            "SELECT {MESSAGE} FROM bot_messages WHERE work=?1 AND kind='handoff' AND receiver=?2
+             AND (state='accepted' OR (state='open' AND delivered_ms IS NOT NULL)) ORDER BY id"
+        ))?
+        .query_map(params![work, bot.id], read_message)?
+        .collect::<Result<_, _>>()?;
+    for about in open {
+        let waiting: bool = ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_handoff_resume r JOIN bot_outbox o ON o.id=r.outbox
+             WHERE r.message=?1 AND o.state IN ('pending','deferred'))",
+            [about.id],
+            |row| row.get(0),
+        )?;
+        if waiting {
+            continue;
+        }
+        ctx.db.execute(
+            "UPDATE bot_outbox SET state='dropped',detail='It is given back on the next turn.'
+             WHERE message=?1 AND bot=?2 AND cause='message' AND state IN ('pending','deferred')",
+            params![about.id, bot.id],
+        )?;
+        let accepted = about.state == "accepted";
+        if !accepted {
+            ctx.db.execute("UPDATE bot_messages SET delivered_ms=NULL,deadline_ms=NULL WHERE id=?1", [about.id])?;
+            ctx.db.execute("DELETE FROM bot_handoff_busy WHERE message=?1", [about.id])?;
+        }
+        let from = super::name_of(ctx.db, &about.sender);
+        let text = notes::given_back(ctx.cmd, &from, about.id, &about.text, accepted, ctx.set);
+        let row = post(
+            ctx,
+            Post {
+                bot: &bot.id,
+                text: &text,
+                cause: "message",
+                message: Some(about.id),
+                work: Some(work),
+                deferred: true,
+                ..Post::default()
+            },
+        )?;
+        ctx.db.execute(
+            "INSERT INTO bot_handoff_resume(outbox,message,sender_told) VALUES (?1,?2,1)",
+            params![row, about.id],
+        )?;
+        post(
+            ctx,
+            Post {
+                bot: &about.sender,
+                text: &notes::handoff_given_back(&bot.name, about.id),
+                cause: "note",
+                deferred: true,
+                ..Post::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// How long a given-back hand-off waits for its receiver's next turn before its sender hears it still waits.
+const GIVEN_BACK_WAIT_MS: i64 = 24 * 60 * 60 * 1_000;
+
+/// Clock step: a hand-off given back a day ago whose receiver has had no turn since is still open. Its sender is
+/// told once, quietly, with how the person can cancel it. Returns how many senders were told.
+pub(crate) fn given_back_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+    let late: Vec<(i64, i64)> = ctx
+        .db
+        .prepare_cached(
+            "SELECT r.outbox,r.message FROM bot_handoff_resume r JOIN bot_outbox o ON o.id=r.outbox
+             JOIN bot_messages m ON m.id=r.message
+             WHERE r.still_open_told=0 AND o.state IN ('pending','deferred') AND o.created_ms<=?1
+               AND m.state IN ('open','accepted')",
+        )?
+        .query_map([ctx.now - GIVEN_BACK_WAIT_MS], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (outbox, id) in &late {
+        ctx.db.execute("UPDATE bot_handoff_resume SET still_open_told=1 WHERE outbox=?1", [outbox])?;
+        let Some(about) = message(ctx.db, *id)? else { continue };
+        let to = super::name_of(ctx.db, &about.receiver);
+        post(
+            ctx,
+            Post {
+                bot: &about.sender,
+                text: &notes::given_back_still_open(&to, &about.receiver, *id),
+                cause: "note",
+                deferred: true,
+                ..Post::default()
+            },
+        )?;
+    }
+    Ok(late.len())
+}
+
+/// The person cancels an open ask or hand-off: it closes, nothing of it is typed any more, the bot that
+/// sent it is told, and the bot that had it is told quietly to stop. Its work ends when nothing else in it
+/// is open.
+pub(crate) fn cancel(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<Result<String, String>> {
+    let Some(about) = message(ctx.db, id)?.filter(|m| matches!(m.kind.as_str(), "ask" | "handoff")) else {
+        return Ok(Err(format!("There is no ask or hand-off #{id}.")));
+    };
+    let kind = word(&about.kind).to_owned();
+    if !matches!(about.state.as_str(), "open" | "accepted") {
+        return Ok(Err(format!("The {kind} #{id} is no longer open, so there is nothing to cancel.")));
+    }
+    close_message(ctx, id, "stopped")?;
+    ctx.db.execute(
+        "UPDATE bot_outbox SET state='dropped',detail='The person cancelled it.'
+         WHERE message=?1 AND state IN ('pending','deferred')",
+        [id],
+    )?;
+    let ended_why = format!("The person cancelled {kind} #{id}");
+    ctx.db.execute(
+        "UPDATE bot_work SET state='stopped',ended_ms=?2,ended_why=?3 WHERE id=?1 AND state='open'
+         AND NOT EXISTS (SELECT 1 FROM bot_messages WHERE work=?1 AND state IN ('open','accepted'))",
+        params![about.work, ctx.now, ended_why],
+    )?;
+    let (from, to) = (
+        notes::line(&super::name_of(ctx.db, &about.sender)),
+        notes::line(&super::name_of(ctx.db, &about.receiver)),
+    );
+    let line = format!("The person cancelled {from}'s {kind} #{id} to {to}.");
+    for party in [&about.sender, &about.receiver] {
+        let line_about = About {
+            code: Some("stopped"),
+            message: Some(id),
+            ..About::default()
+        };
+        entry(ctx, party, "notice", &line, line_about, false, false)?;
+    }
+    post(
+        ctx,
+        Post {
+            bot: &about.sender,
+            text: &notes::cancelled_for_sender(&to, id, &kind),
+            cause: "outcome",
+            message: Some(id),
+            work: Some(about.work),
+            ..Post::default()
+        },
+    )?;
+    post(
+        ctx,
+        Post {
+            bot: &about.receiver,
+            text: &notes::cancelled_for_receiver(&from, id, &kind),
+            cause: "note",
+            deferred: true,
+            ..Post::default()
+        },
+    )?;
+    Ok(Ok(format!("Cancelled {kind} #{id} from {from} to {to}.")))
 }
 
 /// The person stopped the agent of this launch: whatever was typed into it so far got its answer or never will,
@@ -3882,6 +4108,132 @@ mod tests {
         });
         assert_eq!(state(&history, own), "stopped");
         assert!(deliver(&history, T0 + 4_000, &set).is_empty());
+    }
+
+    #[test]
+    fn an_open_hand_off_survives_a_session_end_and_is_given_back_once() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = Settings::default();
+        let handoff = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Connect the WhatsApp feed.").unwrap();
+        deliver(&history, T0, &set);
+        closed(&history, T0 + 1_000, &set, "Infra", handoff, Closing::Accept).unwrap();
+        let ask = sent(&history, T0 + 1_500, &set, "Jarvis", Kind::Ask, "Infra", "Which port?").unwrap();
+        deliver(&history, T0 + 1_500, &set);
+        let infra = testing::bot(&history, "Infra");
+        // SwarmHub ends Infra's session twice in a row: the ask ends, the hand-off does not.
+        assert_eq!(testing::at(&history, T0 + 2_000, &set, |ctx| stop(ctx, &infra, Why::Session)), 1);
+        assert_eq!(testing::at(&history, T0 + 3_000, &set, |ctx| stop(ctx, &infra, Why::Session)), 0);
+        // Jarvis is told right away, quietly, and once.
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='jarvis-id' AND state='deferred' AND text LIKE '%gives hand-off #1 back to Infra%'"), 1);
+        let ended: String = history.db().unwrap().query_row(
+            "SELECT text FROM bot_outbox WHERE bot='jarvis-id' AND cause='outcome' AND message=?1", [ask], |r| r.get(0)).unwrap();
+        assert!(ended.contains("Infra had its session restarted") && !ended.contains("stopped by the person"), "{ended}");
+        assert_eq!((state(&history, handoff), state(&history, ask)), ("accepted".to_owned(), "stopped".to_owned()));
+        assert_eq!(count(&history, &format!("SELECT count(*) FROM bot_work w JOIN bot_messages m ON m.work=w.id WHERE m.id={handoff} AND w.state='open'")), 1);
+        // It is given back once, on Infra's next turn: it waits deferred, so it starts no session by itself.
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='infra-id' AND state='deferred'"), 1);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='infra-id' AND state='pending'"), 0);
+        let typed = deliver(&history, T0 + 4_000, &set);
+        let given_back: Vec<_> = typed.iter().filter(|(bot, ..)| bot == "infra-id").collect();
+        assert_eq!(given_back.len(), 1);
+        assert!(given_back[0].2.contains("You were working on hand-off #1 from Jarvis: Connect the WhatsApp feed."), "{}", given_back[0].2);
+        assert!(given_back[0].2.contains("Continue, or report back") && given_back[0].2.contains("bot reply 1"), "{}", given_back[0].2);
+        // Jarvis's quiet note went with this round too, once.
+        assert!(typed.iter().any(|(bot, _, text)| bot == "jarvis-id" && text.contains("gives hand-off #1 back to Infra")), "{typed:?}");
+        deliver(&history, T0 + 5_000, &set);
+        assert!(deliver(&history, T0 + 6_000, &set).is_empty(), "given back and told once");
+        // Infra reports as usual.
+        closed(&history, T0 + 7_000, &set, "Infra", handoff, Closing::Reply("Connected.")).unwrap();
+        assert_eq!(state(&history, handoff), "answered");
+    }
+
+    #[test]
+    fn the_persons_stop_ends_the_hand_offs_a_bot_sent_and_received() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = Settings::default();
+        let received = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Connect the WhatsApp feed.").unwrap();
+        deliver(&history, T0, &set);
+        closed(&history, T0 + 1_000, &set, "Infra", received, Closing::Accept).unwrap();
+        let sent_by_infra = sent(&history, T0 + 1_500, &set, "Infra", Kind::Handoff, "Jarvis", "Check the mail feed.").unwrap();
+        deliver(&history, T0 + 1_500, &set);
+        let infra = testing::bot(&history, "Infra");
+        assert_eq!(testing::at(&history, T0 + 2_000, &set, |ctx| stop(ctx, &infra, Why::Person)), 2);
+        assert_eq!((state(&history, received), state(&history, sent_by_infra)), ("stopped".to_owned(), "stopped".to_owned()));
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_work WHERE state='open'"), 0);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_handoff_resume"), 0, "nothing is given back");
+        let typed = deliver(&history, T0 + 3_000, &set);
+        assert!(typed.iter().any(|(bot, _, text)| bot == "jarvis-id" && text.contains("Infra was stopped by the person")), "{typed:?}");
+    }
+
+    #[test]
+    fn an_automatic_restart_gives_open_hand_offs_back_once_and_leaves_asks_alone() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra", "Ops"]);
+        let set = Settings::default();
+        let handoff = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Connect the WhatsApp feed.").unwrap();
+        deliver(&history, T0, &set);
+        closed(&history, T0 + 1_000, &set, "Infra", handoff, Closing::Accept).unwrap();
+        let ask = sent(&history, T0 + 1_500, &set, "Jarvis", Kind::Ask, "Infra", "Which port?").unwrap();
+        deliver(&history, T0 + 1_500, &set);
+        // Sent while Infra's agent is gone: it is still on its way, so it is not given back.
+        let later = sent(&history, T0 + 1_800, &set, "Ops", Kind::Handoff, "Infra", "Rotate the keys.").unwrap();
+        let infra = testing::bot(&history, "Infra");
+        // A context rotation, then the new session's start after a crash: given back once.
+        testing::at(&history, T0 + 2_000, &set, |ctx| give_back_all(ctx, &infra));
+        testing::at(&history, T0 + 2_500, &set, |ctx| give_back_all(ctx, &infra));
+        assert_eq!((state(&history, handoff), state(&history, ask)), ("accepted".to_owned(), "open".to_owned()));
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='infra-id' AND state='deferred' AND text LIKE '%You were working on hand-off #1 %'"), 1);
+        assert_eq!(count(&history, &format!("SELECT count(*) FROM bot_handoff_resume WHERE message={later}")), 0);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='jarvis-id' AND state='deferred' AND text LIKE '%gives hand-off #1 back to Infra%'"), 1, "Jarvis is told right away, once");
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='jarvis-id' AND text LIKE '%stopped by the person%'"), 0);
+        // Infra gets no turn for a day: Jarvis hears it is still open, and how the person can cancel it. Once.
+        assert_eq!(testing::at(&history, T0 + 2_000 + GIVEN_BACK_WAIT_MS - 1, &set, given_back_waiting), 0);
+        assert_eq!(testing::at(&history, T0 + 2_000 + GIVEN_BACK_WAIT_MS, &set, given_back_waiting), 1);
+        assert_eq!(testing::at(&history, T0 + 3_000 + GIVEN_BACK_WAIT_MS, &set, given_back_waiting), 0);
+        let still: String = history.db().unwrap().query_row(
+            "SELECT text FROM bot_outbox WHERE bot='jarvis-id' AND text LIKE '%no turn in the day%'", [], |r| r.get(0)).unwrap();
+        assert!(still.contains("hand-off #1 to Infra") && still.contains("/api/bots/infra-id/exchanges/1/cancel"), "{still}");
+    }
+
+    #[test]
+    fn a_hand_off_not_yet_accepted_restarts_its_clock_when_given_back() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = Settings::default();
+        let handoff = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Rotate the keys.").unwrap();
+        deliver(&history, T0, &set);
+        let infra = testing::bot(&history, "Infra");
+        assert_eq!(testing::at(&history, T0 + 1_000, &set, |ctx| stop(ctx, &infra, Why::Session)), 0);
+        let open = message(&history.db().unwrap(), handoff).unwrap().unwrap();
+        assert_eq!((open.state.as_str(), open.deadline_ms), ("open", None), "no accept clock runs while it waits");
+        assert_eq!(testing::at(&history, T0 + 9_000_000, &set, expire), 0);
+        let typed: Vec<_> = deliver(&history, T0 + 10_000_000, &set).into_iter().filter(|(bot, ..)| bot == "infra-id").collect();
+        assert_eq!(typed.len(), 1);
+        assert!(typed[0].2.contains("hand-off #1 from Jarvis") && typed[0].2.contains("bot accept 1"), "{}", typed[0].2);
+        assert_eq!(message(&history.db().unwrap(), handoff).unwrap().unwrap().deadline_ms, Some(T0 + 10_000_000 + 300_000));
+    }
+
+    #[test]
+    fn the_person_cancelling_a_hand_off_closes_it() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = Settings::default();
+        let handoff = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Connect the mail feed.").unwrap();
+        deliver(&history, T0, &set);
+        closed(&history, T0 + 1_000, &set, "Infra", handoff, Closing::Accept).unwrap();
+        let infra = testing::bot(&history, "Infra");
+        testing::at(&history, T0 + 2_000, &set, |ctx| stop(ctx, &infra, Why::Session));
+        let said = testing::at(&history, T0 + 3_000, &set, |ctx| cancel(ctx, handoff)).unwrap();
+        assert!(said.contains("Cancelled hand-off #1"), "{said}");
+        assert_eq!(state(&history, handoff), "stopped");
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_work WHERE state='open'"), 0);
+        assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='infra-id' AND state='deferred' AND text LIKE '%You were working%'"), 0, "it is not given back");
+        let typed = deliver(&history, T0 + 4_000, &set);
+        assert!(typed.iter().any(|(bot, cause, text)| bot == "jarvis-id" && cause == "outcome" && text.contains("The person cancelled hand-off #1")), "{typed:?}");
+        assert!(typed.iter().any(|(bot, _, text)| bot == "infra-id" && text.contains("The person cancelled hand-off #1")), "{typed:?}");
+        assert!(testing::at(&history, T0 + 5_000, &set, |ctx| cancel(ctx, handoff)).is_err());
+        // An explicit end by the person (the bot's Stop exchanges) still ends everything at once.
+        let again = sent(&history, T0 + 6_000, &set, "Jarvis", Kind::Handoff, "Infra", "Try again.").unwrap();
+        deliver(&history, T0 + 6_000, &set);
+        assert_eq!(testing::at(&history, T0 + 7_000, &set, |ctx| stop(ctx, &infra, Why::Person)), 1);
+        assert_eq!(state(&history, again), "stopped");
     }
 
     #[test]

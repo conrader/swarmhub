@@ -13,6 +13,8 @@ pub(crate) const SERVER_LEAD: &str = "[From SwarmHub]";
 pub(crate) const CHECKIN_LEAD: &str = "[Planned check-in";
 pub(crate) const MAIN_LEAD: &str = "[SwarmHub note for the main bot]";
 pub(crate) const STANDING_LEAD: &str = "[SwarmHub notes for the bot";
+/// How a hand-off given back after its receiver's session ended starts.
+pub(crate) const GIVEN_BACK_LEAD: &str = "[Open hand-off, from SwarmHub]";
 const PASSED_ON: &str = "passed on by SwarmHub]";
 /// What a recurring check-in answers when there is nothing to tell the person.
 pub(crate) const QUIET: &str = "NOTHING TO REPORT";
@@ -312,6 +314,62 @@ pub(crate) fn stopped(who: &str, id: i64, kind: &str, why: &str) -> String {
     format!(
         "{SERVER_LEAD} {who} {why}, so your {kind} #{id} ended without an answer.\n\
          (Do not write to {who} about this again. Tell the person where things stand.)"
+    )
+}
+
+/// A hand-off that was still open when its receiver's session ended without the person stopping it, given back to it.
+/// `accepted`: it had taken the work over; otherwise it gets a new accept clock now.
+pub(crate) fn given_back(cmd: &str, from: &str, id: i64, text: &str, accepted: bool, set: &Settings) -> String {
+    let from = line(from);
+    let what = if accepted {
+        format!(
+            "Your session ended before you reported back. Continue, or report back with: {cmd} bot reply {id} \"RESULT\". \
+             If you cannot finish it, run: {cmd} bot decline {id} \"WHY\" and the work goes back to {from}."
+        )
+    } else {
+        format!(
+            "Your session ended before you accepted it. To continue, run: {cmd} bot accept {id}, then report back with: {cmd} bot reply {id} \"RESULT\". \
+             Or run: {cmd} bot decline {id} \"WHY\". Unaccepted, it lapses {} from now.",
+            span(set.handoff_accept_seconds)
+        )
+    };
+    format!("{GIVEN_BACK_LEAD} You were working on hand-off #{id} from {from}: {text}\n({what})")
+}
+
+/// For the bot that sent a hand-off that is given back to its receiver after the receiver's session ended.
+pub(crate) fn handoff_given_back(to: &str, id: i64) -> String {
+    let to = line(to);
+    format!(
+        "{SERVER_LEAD} {to}'s session ended while it had your hand-off #{id}, so SwarmHub gives hand-off #{id} back to {to} on its next turn. \
+         It is still open: you get {to}'s report as usual. No reply needed."
+    )
+}
+
+/// For the bot that sent a hand-off that was given back a day ago, while its receiver has had no turn since.
+/// `receiver` is the receiver's bot id, for the cancel route.
+pub(crate) fn given_back_still_open(to: &str, receiver: &str, id: i64) -> String {
+    let to = line(to);
+    format!(
+        "{SERVER_LEAD} Your hand-off #{id} to {to} is still open: {to} has had no turn in the day since SwarmHub gave it back. \
+         If it is no longer needed, ask the person to cancel it in SwarmHub (POST /api/bots/{}/exchanges/{id}/cancel). No reply needed.",
+        line(receiver)
+    )
+}
+
+/// For the bot that sent an ask or hand-off the person cancelled. `kind` is "ask" or "hand-off".
+pub(crate) fn cancelled_for_sender(to: &str, id: i64, kind: &str) -> String {
+    let to = line(to);
+    format!(
+        "{SERVER_LEAD} The person cancelled {kind} #{id} to {to}, so it ended without an answer.\n\
+         (Do not send it again unless the person asks you to.)"
+    )
+}
+
+/// For the bot that had an ask or hand-off the person cancelled.
+pub(crate) fn cancelled_for_receiver(from: &str, id: i64, kind: &str) -> String {
+    let from = line(from);
+    format!(
+        "{SERVER_LEAD} The person cancelled {kind} #{id} from {from}. Stop working on it; nothing more is needed for it. No reply needed."
     )
 }
 
