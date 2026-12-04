@@ -164,6 +164,16 @@ pub(crate) type Present = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 pub(crate) type Asked = Arc<dyn Fn(&str, i64) -> (String, bool) + Send + Sync>;
 /// The server's configured time zone (bots Settings), read at each box start.
 pub(crate) type Zone = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+/// Starts a Chrome-mode tool given the path of `cdp.sock`, with its stdin and stdout piped (tests).
+pub(crate) type ChromeSpawn = Arc<dyn Fn(&Path) -> io::Result<tokio::process::Child> + Send + Sync>;
+/// A Chrome-mode tool session: its stdin (the secret already written), its stdout, and the tool.
+pub(crate) type ChromeSession = (
+    tokio::process::ChildStdin,
+    tokio::process::ChildStdout,
+    ChromeTool,
+);
+/// How long a Chrome-mode tool's container has to end on its own once it is let go.
+const CHROME_TOOL_EXIT: Duration = Duration::from_secs(5);
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// Never prints the values.
@@ -243,6 +253,10 @@ pub(crate) struct Boxes {
     /// Which browser each bot uses; set by the bridge, unset reads as the box.
     #[allow(dead_code)]
     pub(crate) mode_of: std::sync::OnceLock<chrome::ModeOf>,
+    /// Starts a Chrome-mode tool in place of the container runtime (tests).
+    pub(crate) chrome_spawn: std::sync::OnceLock<ChromeSpawn>,
+    /// Which start each bot's current Chrome-mode tool is (`ChromeTool`); changed under the bot's start lock.
+    chrome_tools: Mutex<HashMap<String, u64>>,
 }
 
 impl Default for Boxes {
@@ -261,6 +275,8 @@ impl Default for Boxes {
             zone: std::sync::OnceLock::new(),
             chrome: Arc::default(),
             mode_of: std::sync::OnceLock::new(),
+            chrome_spawn: std::sync::OnceLock::new(),
+            chrome_tools: Mutex::default(),
         }
     }
 }
@@ -738,6 +754,99 @@ impl Boxes {
         })
     }
 
+    /// A Chrome-mode tool session for the bot: a `run -i` container of the box image in remote-Chrome mode
+    /// (`Runtime::run_chrome_tool`), with a new endpoint secret (`chrome::endpoint::mint`, which ends the
+    /// older session's). The secret is written as the first line of the returned stdin, so the caller's MCP
+    /// traffic follows it; it is in no argv, environment of the CLI, file or message. Same checks as `ensure`;
+    /// a leftover tool of the bot is removed first. Drop the stdin with the `ChromeTool`.
+    // Task 6's relay starts it in Chrome mode.
+    #[allow(dead_code)]
+    pub(crate) async fn start_chrome_tool(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+    ) -> Result<ChromeSession, String> {
+        runtime::valid_bot(bot)?;
+        if !enabled(data) {
+            return Err(OFF.into());
+        }
+        self.check_present(bot)?;
+        drop(self.startup.read().await);
+        let starting = self.start_lock(bot).lock_owned().await;
+        // In its own task, like `ensure`: a caller that goes away mid-start drops a whole `ChromeTool`, whose
+        // `Drop` removes the container, never an untracked one.
+        let (this, data, bot) = (self.clone(), data.to_path_buf(), bot.to_string());
+        tokio::spawn(async move {
+            let _starting = starting;
+            this.start_chrome_tool_locked(&data, &bot).await
+        })
+        .await
+        .map_err(|_| could_not_start("the start was interrupted.".into()))?
+    }
+
+    /// The start itself; the caller holds the bot's lock.
+    async fn start_chrome_tool_locked(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+    ) -> Result<ChromeSession, String> {
+        let (child, runtime) = match self.chrome_spawn.get() {
+            Some(spawn) => (
+                spawn(&chrome::endpoint::socket_path(data))
+                    .map_err(|e| could_not_start(e.to_string()))?,
+                None,
+            ),
+            None => {
+                let _setup = setup::lifecycle_guard(data, false).await?;
+                let set = settings(data);
+                if !set.enabled {
+                    return Err(OFF.into());
+                }
+                self.check_present(bot)?;
+                let runtime = configured_runtime(&self.folders(), &set).await?;
+                self.image_ready(&runtime).await?;
+                let owner = runtime::Owner::new(data, bot)?;
+                runtime.remove_chrome_tool(&owner).await.map_err(|why| {
+                    could_not_start(format!("removing the earlier Chrome tool: {why}"))
+                })?;
+                let args = runtime.run_chrome_tool(
+                    &owner,
+                    &self.image,
+                    &chrome::endpoint::socket_dir(data),
+                );
+                let child = runtime
+                    .spawn(args)
+                    .map_err(|e| could_not_start(e.to_string()))?;
+                (child, Some(runtime))
+            }
+        };
+        let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
+        self.chrome_tools
+            .lock()
+            .unwrap()
+            .insert(bot.to_string(), generation);
+        // From here on an error drops the tool, which ends its session and removes its container.
+        let mut tool = ChromeTool {
+            secret: chrome::endpoint::mint(&self.chrome),
+            child: Some(child),
+            boxes: self.clone(),
+            data: data.to_path_buf(),
+            bot: bot.to_string(),
+            generation,
+            runtime,
+        };
+        let child = tool.child.as_mut().expect("just set");
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(could_not_start("the tool has no stdin or stdout.".into()));
+        };
+        let first = format!("{}\n", tool.secret);
+        stdin
+            .write_all(first.as_bytes())
+            .await
+            .map_err(|_| could_not_start("the tool did not take its session.".into()))?;
+        Ok((stdin, stdout, tool))
+    }
+
     /// Writes saved passwords into the bot's Chrome profile while its box is stopped: the box stops
     /// first and stays stopped. A profile Chrome has never opened has no password database yet, so
     /// the box is started once and stopped again first. The logins reach the one-off import container
@@ -867,6 +976,10 @@ impl Boxes {
                 let lock = self.start_lock(&bot);
                 let _guard = lock.lock().await;
                 let result = async {
+                    // An earlier run's Chrome-mode tool has no session any more.
+                    runtime
+                        .remove_chrome_tool(&runtime::Owner::new(data, &bot)?)
+                        .await?;
                     let gone = self.check_present(&bot).is_err_and(|e| e == REMOVED);
                     cleanup::begin(
                         data,
@@ -982,6 +1095,73 @@ impl Drop for Held {
         if let Some(generation) = self.generation {
             self.boxes.count_down(&self.bot, self.viewer, generation);
         }
+    }
+}
+
+/// A running Chrome-mode tool session (`Boxes::start_chrome_tool`). Dropping it ends the session's endpoint
+/// secret (unless a newer session's replaced it), gives the container 5 s to end on its own after its stdin
+/// closed, then removes it, unless the bot has a newer tool by then: the CLI's death alone does not stop a
+/// `run -i` container.
+pub(crate) struct ChromeTool {
+    child: Option<tokio::process::Child>,
+    secret: String,
+    boxes: Arc<Boxes>,
+    data: PathBuf,
+    bot: String,
+    generation: u64,
+    /// None for a test's `ChromeSpawn`.
+    runtime: Option<Runtime>,
+}
+
+/// Never prints the secret.
+impl std::fmt::Debug for ChromeTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChromeTool(..)")
+    }
+}
+
+impl Drop for ChromeTool {
+    fn drop(&mut self) {
+        chrome::endpoint::revoke(&self.boxes.chrome, &self.secret);
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Outside a runtime the child is killed by its own drop, and nothing more can be done.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (boxes, data, bot, generation, runtime) = (
+            self.boxes.clone(),
+            self.data.clone(),
+            self.bot.clone(),
+            self.generation,
+            self.runtime.take(),
+        );
+        handle.spawn(async move {
+            let _ = tokio::time::timeout(CHROME_TOOL_EXIT, child.wait()).await;
+            drop(child);
+            // Under the bot's start lock: a newer tool's start (which takes the same name) is never removed.
+            let lock = boxes.start_lock(&bot);
+            let _held = lock.lock().await;
+            {
+                let mut tools = boxes.chrome_tools.lock().unwrap();
+                if tools.get(&bot) != Some(&generation) {
+                    return;
+                }
+                tools.remove(&bot);
+            }
+            let Some(runtime) = runtime else {
+                return;
+            };
+            let removed = async {
+                let owner = runtime::Owner::new(&data, &bot)?;
+                runtime.remove_chrome_tool(&owner).await
+            }
+            .await;
+            if let Err(why) = removed {
+                eprintln!("The Chrome tool of {bot} could not be removed: {why}");
+            }
+        });
     }
 }
 
@@ -1384,6 +1564,134 @@ exec python3 -S '{fixture}' "$@"
         log.iter()
             .position(|l| l.starts_with(start))
             .unwrap_or_else(|| panic!("no {start:?} in {log:#?}"))
+    }
+
+    /// The next line the Chrome tool's container wrote (the fixture echoes its stdin), without its newline.
+    async fn next_line(out: &mut BufReader<tokio::process::ChildStdout>) -> String {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), out.read_line(&mut line))
+            .await
+            .expect("a line within the wait")
+            .unwrap();
+        line.strip_suffix('\n').expect("a whole line").to_string()
+    }
+
+    async fn gone_within(f: &Fake, name: &str) {
+        for _ in 0..200 {
+            if !f.present("container", name) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{name} was not removed: {:#?}", f.log());
+    }
+
+    #[tokio::test]
+    async fn a_chrome_tool_reads_the_minted_secret_first_on_stdin() {
+        let f = fake(true, "").await;
+        let (mut stdin, stdout, tool) = f.boxes.start_chrome_tool(&f.data(), "ana").await.unwrap();
+        let mut out = BufReader::new(stdout);
+        let secret = next_line(&mut out).await;
+        assert_eq!(secret.len(), 64);
+        assert!(chrome::endpoint::admits(&f.boxes.chrome, &secret));
+        // The MCP traffic follows on the same stdin.
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1}\n")
+            .await
+            .unwrap();
+        assert_eq!(next_line(&mut out).await, "{\"jsonrpc\":\"2.0\",\"id\":1}");
+        let log = f.log();
+        let name = f.owner("ana").chrome_name();
+        let run = &log[position(&log, &format!("run -i --rm --name {name} "))];
+        assert!(run.contains(" -e SWARMHUB_MODE=remote-chrome "), "{run}");
+        assert!(
+            run.ends_with(&format!(
+                " {}:/run/swarmhub:ro local/swarmhub-browser:dev",
+                chrome::endpoint::socket_dir(&f.data()).display()
+            )),
+            "{run}"
+        );
+        // A leftover tool of the bot is looked for (and removed) before the run.
+        assert!(position(&log, &format!("container inspect {name}")) < position(&log, "run -i"));
+        // The secret is in no command line.
+        assert!(!log.iter().any(|l| l.contains(&secret)), "{log:#?}");
+        drop((stdin, out, tool));
+    }
+
+    #[tokio::test]
+    async fn a_chrome_tool_needs_the_browser_box_on() {
+        let f = fake(false, "").await;
+        let err = f
+            .boxes
+            .start_chrome_tool(&f.data(), "ana")
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, "The browser box is off on this server.");
+        assert!(f.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_chrome_tool_revokes_its_secret_and_removes_its_container() {
+        let f = fake(true, "").await;
+        let (stdin, stdout, tool) = f.boxes.start_chrome_tool(&f.data(), "ana").await.unwrap();
+        let mut out = BufReader::new(stdout);
+        let secret = next_line(&mut out).await;
+        let name = f.owner("ana").chrome_name();
+        assert!(f.present("container", &name));
+        drop(stdin);
+        drop(tool);
+        assert!(!chrome::endpoint::admits(&f.boxes.chrome, &secret));
+        gone_within(&f, &name).await;
+    }
+
+    #[tokio::test]
+    async fn an_old_chrome_tool_dropped_late_leaves_the_newer_one() {
+        let f = fake(true, "").await;
+        let (old_in, old_out, old) = f.boxes.start_chrome_tool(&f.data(), "ana").await.unwrap();
+        let mut old_out = BufReader::new(old_out);
+        let old_secret = next_line(&mut old_out).await;
+        let (new_in, new_out, new) = f.boxes.start_chrome_tool(&f.data(), "ana").await.unwrap();
+        let mut new_out = BufReader::new(new_out);
+        let new_secret = next_line(&mut new_out).await;
+        assert_ne!(old_secret, new_secret);
+        assert!(!chrome::endpoint::admits(&f.boxes.chrome, &old_secret));
+        drop((old_in, old_out, old));
+        // Long enough for the old tool's clean-up to have run.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(chrome::endpoint::admits(&f.boxes.chrome, &new_secret));
+        let name = f.owner("ana").chrome_name();
+        assert!(f.present("container", &name), "{:#?}", f.log());
+        drop((new_in, new_out, new));
+        assert!(!chrome::endpoint::admits(&f.boxes.chrome, &new_secret));
+        gone_within(&f, &name).await;
+    }
+
+    #[tokio::test]
+    async fn a_test_spawn_gets_the_socket_and_the_secret() {
+        let f = fake(true, "").await;
+        let seen = Arc::new(Mutex::new(None));
+        let saw = seen.clone();
+        let spawn: ChromeSpawn = Arc::new(move |socket: &Path| {
+            *saw.lock().unwrap() = Some(socket.to_path_buf());
+            tokio::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+        });
+        assert!(f.boxes.chrome_spawn.set(spawn).is_ok());
+        let (stdin, stdout, tool) = f.boxes.start_chrome_tool(&f.data(), "ana").await.unwrap();
+        let mut out = BufReader::new(stdout);
+        let secret = next_line(&mut out).await;
+        assert!(chrome::endpoint::admits(&f.boxes.chrome, &secret));
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some(chrome::endpoint::socket_path(&f.data()).as_path())
+        );
+        assert!(f.log().is_empty(), "{:#?}", f.log());
+        drop((stdin, tool));
+        assert!(!chrome::endpoint::admits(&f.boxes.chrome, &secret));
     }
 
     #[tokio::test]

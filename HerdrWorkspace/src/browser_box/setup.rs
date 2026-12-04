@@ -177,15 +177,18 @@ async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, Stri
     let mut errors = Vec::new();
     for bot in bots {
         let stopped = async {
-            if journal {
+            let owner = runtime::Owner::new(data, &bot)?;
+            // A Chrome-mode tool session goes too (`Runtime::remove_chrome_tool`).
+            let chrome = usize::from(runtime.remove_chrome_tool(&owner).await?);
+            let boxes = if journal {
                 cleanup::begin(data, &bot, daemon, false, false)?;
-                Ok(cleanup::reconcile(data, &bot, &runtime, false)
+                cleanup::reconcile(data, &bot, &runtime, false)
                     .await?
-                    .unwrap_or(0))
+                    .unwrap_or(0)
             } else {
-                let owner = runtime::Owner::new(data, &bot)?;
-                runtime.cleanup(&owner, false, false, false).await
-            }
+                runtime.cleanup(&owner, false, false, false).await?
+            };
+            Ok::<_, String>(chrome + boxes)
         }
         .await;
         match stopped {

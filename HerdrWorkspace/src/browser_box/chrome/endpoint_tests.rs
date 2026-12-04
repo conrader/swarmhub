@@ -303,7 +303,7 @@ async fn revoke_refuses_everyone() {
     let mut client = r.open().await;
     attach_tab(&mut client).await;
 
-    revoke(&link);
+    revoke(&link, &r.secret);
     assert!(recv(&mut client).await.get("closed").is_some());
     // Chrome is still connected: the closed client's tabs are let go.
     call_named(&mut calls, "detachAll").await;
@@ -314,6 +314,21 @@ async fn revoke_refuses_everyone() {
         Some(404)
     );
     no_calls(&mut calls).await;
+}
+
+#[tokio::test]
+async fn revoking_an_older_secret_leaves_the_current_one() {
+    let link = Arc::new(Link::default());
+    let mut r = Rig::new(&link);
+    let old = r.secret.clone();
+    r.secret = mint(&link);
+    // An older session's tool ending late does not end the newer session.
+    revoke(&link, &old);
+    let (status, _) = r.get("/json/version/").await;
+    assert!(status.contains(" 200 "), "{status}");
+    revoke(&link, &r.secret);
+    let (status, _) = r.get("/json/version/").await;
+    assert!(status.contains(" 404 "), "{status}");
 }
 
 #[tokio::test]

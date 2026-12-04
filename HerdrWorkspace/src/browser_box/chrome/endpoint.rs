@@ -76,12 +76,22 @@ impl Access {
         same(current.as_bytes(), given.as_bytes()).then(|| self.epoch.subscribe())
     }
 
-    // Task 5 mints a secret per session (`mint`, `revoke`).
-    #[allow(dead_code)]
-    fn set(&self, secret: Option<String>) {
+    fn set(&self, secret: String) {
         let mut current = self.secret.lock().unwrap();
-        *current = secret;
+        *current = Some(secret);
         self.epoch.send_modify(|epoch| *epoch += 1);
+    }
+
+    /// Ends this secret's session, only while it is still the current one.
+    fn end(&self, secret: &str) {
+        let mut current = self.secret.lock().unwrap();
+        if current
+            .as_deref()
+            .is_some_and(|current| same(current.as_bytes(), secret.as_bytes()))
+        {
+            *current = None;
+            self.epoch.send_modify(|epoch| *epoch += 1);
+        }
     }
 }
 
@@ -91,24 +101,32 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// A new secret for the holder bot's session (64 hex): the older secret stops working at once and its
-/// client is closed. Task 5 passes it to Playwright MCP as `--cdp-endpoint http://127.0.0.1:9222/s/<secret>`:
-/// playwright-core (1.66.0-alpha-2026-11-18, pinned by `@playwright/mcp` 0.0.86) adds `/` and then
-/// `json/version/` to that path, and connects to the `webSocketDebuggerUrl` it answers.
-#[allow(dead_code)]
+/// client is closed. `Boxes::start_chrome_tool` writes it as the first stdin line of the session's container,
+/// whose `box-init.sh` hands it to Playwright MCP as `PLAYWRIGHT_MCP_CDP_ENDPOINT=http://127.0.0.1:9222/s/<secret>`
+/// (never argv or docker's `-e`, which host `ps` and `docker inspect` show to every bot). playwright-core
+/// (1.66.0-alpha-2026-11-18, pinned by `@playwright/mcp` 0.0.86) adds `/` and then `json/version/` to that
+/// path, and connects to the `webSocketDebuggerUrl` it answers.
 pub(crate) fn mint(link: &Link) -> String {
     let mut raw = [0u8; 32];
     SystemRandom::new()
         .fill(&mut raw)
         .expect("system randomness");
     let secret: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-    link.cdp.set(Some(secret.clone()));
+    link.cdp.set(secret.clone());
     secret
 }
 
-/// No session may use the endpoint any more; a connected client is closed.
-#[allow(dead_code)]
-pub(crate) fn revoke(link: &Link) {
-    link.cdp.set(None);
+/// The session of this secret ends: when it is still the current one, no session may use the endpoint any
+/// more and its client is closed. A newer session's secret is left alone, so an older tool ending late
+/// cannot end it.
+pub(crate) fn revoke(link: &Link, secret: &str) {
+    link.cdp.end(secret);
+}
+
+/// Whether this secret opens the endpoint now.
+#[cfg(test)]
+pub(crate) fn admits(link: &Link, secret: &str) -> bool {
+    link.cdp.admit(secret).is_some()
 }
 
 /// The folder the box container mounts; it lists nothing to anyone but its owner.
@@ -267,6 +285,12 @@ async fn session(
     let (kick, mut kicked) = oneshot::channel();
     let generation = {
         let mut current = endpoint.current.lock().await;
+        // The secret rotated or was revoked while this client waited for an older one's tabs to be let go:
+        // it never takes over (nor lets the newer session's tabs go).
+        if revoked.has_changed().unwrap_or(true) {
+            drop(current);
+            return close(&mut socket, close_code::NORMAL, ENDED).await;
+        }
         current.generation += 1;
         if let Some(older) = current.kick.replace(kick) {
             let _ = older.send(());

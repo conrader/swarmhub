@@ -446,6 +446,47 @@ impl Runtime {
         args
     }
 
+    /// Konrad's Chrome mode: one `run -i` container per tool session from the box image, with no network.
+    /// Its Playwright MCP speaks stdio with the relay and reaches the bridge's `cdp.sock` in `socket_dir`
+    /// (mounted read-only) through socat on 127.0.0.1:9222. The session's secret goes in on stdin, never here.
+    pub(crate) fn run_chrome_tool(
+        &self,
+        owner: &Owner,
+        image: &str,
+        socket_dir: &Path,
+    ) -> Vec<OsString> {
+        let mut args = os(&["run", "-i", "--rm", "--name"]);
+        args.push(owner.chrome_name().into());
+        args.extend(owner.labels("chrome"));
+        args.extend(os(&[
+            "--network",
+            "none",
+            "--memory",
+            "1g",
+            "--cpus",
+            "1",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:size=64m",
+            "--tmpfs",
+            "/home/browser:uid=10001,gid=10001,mode=0700,size=16m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "10001:10001",
+            "-e",
+            "SWARMHUB_MODE=remote-chrome",
+            "-v",
+        ]));
+        let mut mount = socket_dir.as_os_str().to_owned();
+        mount.push(":/run/swarmhub:ro");
+        args.push(mount);
+        args.push(image.into());
+        args
+    }
+
     pub(crate) fn port_of_door(&self, owner: &Owner) -> Vec<OsString> {
         vec!["port".into(), owner.door_name().into(), "7000/tcp".into()]
     }
@@ -467,6 +508,24 @@ impl Runtime {
     /// Like `exec`, writing `input` to the command's stdin (used for the password import).
     pub(crate) async fn exec_with_input(&self, args: Vec<OsString>, input: Vec<u8>) -> Result<String, String> {
         self.exec_full(args, Vec::new(), Some(input)).await
+    }
+
+    /// Starts a long-running command (`run_chrome_tool`) with its stdin and stdout piped and stderr dropped,
+    /// on the same Docker endpoint as `exec`. Dropping the child kills the CLI; a `run -i` container outlives
+    /// that, so the caller removes it too.
+    pub(crate) fn spawn(&self, args: Vec<OsString>) -> std::io::Result<tokio::process::Child> {
+        let mut command = tokio::process::Command::new(&self.program);
+        command.env_remove(crate::TOKEN_ENV);
+        if let Some(target) = &self.target {
+            target.select(&mut command);
+        }
+        command
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
     }
 
     async fn exec_full(
@@ -612,6 +671,90 @@ mod tests {
         assert!(!a.iter().any(|x| x.contains("/var/run")));
         assert_eq!(a.last().unwrap(), IMG);
         assert_eq!(a.iter().filter(|x| *x == "--network").count(), 1);
+    }
+
+    #[test]
+    fn chrome_tool_argv() {
+        let owner = owner();
+        let dir = Path::new("/srv/data/browser-chrome");
+        let a = strs(&rt(Kind::Docker).run_chrome_tool(&owner, IMG, dir));
+        let mut expected = vec!["run", "-i", "--rm", "--name"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        expected.push(owner.chrome_name());
+        expected.extend(strs(&owner.labels("chrome")));
+        expected.extend(
+            [
+                "--network",
+                "none",
+                "--memory",
+                "1g",
+                "--cpus",
+                "1",
+                "--read-only",
+                "--tmpfs",
+                "/tmp:size=64m",
+                "--tmpfs",
+                "/home/browser:uid=10001,gid=10001,mode=0700,size=16m",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--user",
+                "10001:10001",
+                "-e",
+                "SWARMHUB_MODE=remote-chrome",
+                "-v",
+                "/srv/data/browser-chrome:/run/swarmhub:ro",
+                IMG,
+            ]
+            .map(str::to_string),
+        );
+        assert_eq!(a, expected);
+        assert!(owner.chrome_name().contains("-chrome-"));
+        assert!(has_pair(&a, "--label", "io.swarmhub.browser.role=chrome"));
+        assert!(
+            !a.iter()
+                .any(|x| x == "-p" || x == "--publish" || x == "--privileged")
+        );
+        assert_eq!(a.iter().filter(|x| *x == "--network").count(), 1);
+        // Nothing names a CDP endpoint or a secret: the secret reaches the container on stdin only.
+        assert!(
+            !a.iter()
+                .any(|x| x.contains("cdp-endpoint") || x.contains("/s/"))
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_all_removes_chrome_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = crate::browser_box::lifecycle_tests::fake_cli(dir.path(), 1234, "");
+        let data = dir.path().join("data");
+        crate::browser_box::lifecycle_tests::fake_cleanup_db(&data);
+        crate::browser_box::save(
+            &data,
+            &crate::browser_box::Settings {
+                enabled: true,
+                rootful_ok: true,
+                daemon: fixture_daemon(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r = find(std::slice::from_ref(&bin)).await.unwrap();
+        let owner = Owner::new(&data, "ana").unwrap();
+        // The fixture records the container, then echoes stdin until it ends.
+        r.exec(r.run_chrome_tool(&owner, IMG, &data.join("browser-chrome")))
+            .await
+            .unwrap();
+        let record = dir
+            .path()
+            .join("fake-docker")
+            .join(format!("container-{}.json", owner.chrome_name()));
+        assert!(record.is_file());
+        crate::browser_box::stop_all(&data, &[bin]).await.unwrap();
+        assert!(!record.exists());
     }
 
     #[test]
