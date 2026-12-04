@@ -187,6 +187,7 @@ struct ContentView: View {
         .sheet(isPresented: $store.showingActivity) { WorkspaceActivityView() }
         .modifier(WorkspaceApprovalReader())
         .modifier(HerdrVaultPrompts(anotherSheet: hasCompetingVaultSheet))
+        .modifier(OneServerNotice())
         .sheet(item: $decisionTerminal) { target in
             HerdrTerminalSheet(bot: target.bot, agent: target.agent)
         }

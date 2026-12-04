@@ -54,13 +54,15 @@ struct SetupHerdrWelcomeStep: View {
                                detail: server.kind == .ssh ? server.sshHost : server.address, selected: savedHostID == server.id,
                                select: { savedHostID = server.id }, open: { savedHostID = server.id; advance() })
                 }
-                if !saved.isEmpty { Text(WizardCopy.addHost).font(.subheadline.weight(.semibold)).padding(.top, 6) }
-                place(.local, SetupCopy.herdrLocalTitle, WizardCopy.localDetail)
-                place(.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail)
-                ReadyMadeServerNote().padding(.top, 2)
-                QuietFold(title: WizardCopy.otherWays, isOpen: Binding(get: { showOther || flow.place == .address }, set: { showOther = $0 })) {
-                    place(.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)
-                }.padding(.top, 6)
+                // One server: with THE server saved there is no path to another one here (Settings → Server changes it).
+                if saved.isEmpty {
+                    place(.local, SetupCopy.herdrLocalTitle, WizardCopy.localDetail)
+                    place(.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail)
+                    ReadyMadeServerNote().padding(.top, 2)
+                    QuietFold(title: WizardCopy.otherWays, isOpen: Binding(get: { showOther || flow.place == .address }, set: { showOther = $0 })) {
+                        place(.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)
+                    }.padding(.top, 6)
+                }
             }.frame(maxWidth: AppleMetrics.column + 40)
         }
     }

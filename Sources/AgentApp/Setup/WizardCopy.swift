@@ -25,6 +25,7 @@ enum WizardCopy {
     static func serverSetupDetail(port: Int) -> String { "Install and start the workspace for this SSH account on port " + String(port) + "." }
 
     /// The five steps, as the strip at the top of the window names them.
+    // phase 2: remove (one server: the wizard no longer offers another host).
     static let addHost = "Add a host"
     static let steps = ["Where", "Connect", "Your AIs", "Main bot", "More bots"]
     /// The optional step after the bots, on a server that can add project servers.

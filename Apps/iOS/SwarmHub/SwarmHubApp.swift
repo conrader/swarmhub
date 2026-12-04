@@ -31,7 +31,7 @@ struct RootView: View {
                 SetupView()
             }
         }
-        .alert("Connect to another server?", isPresented: Binding(get: { store.connected && store.pendingPairing != nil }, set: { if !$0 { store.pendingPairing = nil } })) {
+        .alert("Switch to a different server?", isPresented: Binding(get: { store.connected && store.pendingPairing != nil }, set: { if !$0 { store.pendingPairing = nil } })) {
             Button("Connect") {
                 if let pairing = store.pendingPairing {
                     store.pendingPairing = nil

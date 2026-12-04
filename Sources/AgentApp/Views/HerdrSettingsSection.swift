@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// Settings → Servers: the Herdr servers as a gallery, and under it the chosen server's parts,
-/// one at a time: its connection (name, access key in the Keychain, Test, starter bots, Remove), its helper settings
-/// (`HerdrHelperPolicySection`), its skill library (`HerdrSkillsSection`) and its project servers (`HerdrProjectsSection`). The last tile adds a server the same
-/// three ways the setup window offers; a ready-made server is only announced. The agent program new bots start from
-/// applies to every server.
+/// Settings → Server: THE server (one server, 0.8.154) and its parts, one at a time: its connection (name, access key
+/// in the Keychain, Test, starter bots), its helper settings (`HerdrHelperPolicySection`), its skill library
+/// (`HerdrSkillsSection`) and its project servers (`HerdrProjectsSection`). "Change server…" replaces it with another
+/// machine, over SSH or by address; nothing adds a second one. This Mac's own service, when it is not THE server, can
+/// be removed here too.
 struct HerdrSettingsSection: View {
     /// What of a server is showing.
     enum Part: String, CaseIterable, Identifiable {
@@ -21,57 +21,47 @@ struct HerdrSettingsSection: View {
     @State private var setupOffer: (draft: HerdrServerDraft, server: HerdrServer)?
     @State private var chosen: String?
     @State private var loginServer: HerdrServer?
-    @State private var moveSource: HerdrServer?
     @State private var part: Part
+    @State private var localRemoval = false
 
     /// `chosen` and `part` (renders) open the section on one server's part, or on adding (`"+"`).
     init(chosen: String? = nil, part: Part = .connection) { _chosen = State(initialValue: chosen); _part = State(initialValue: part) }
 
     var body: some View {
-        let servers = store.herdrServers, current = servers.first { $0.id == chosen } ?? (chosen == Self.addID ? nil : servers.first)
+        // One server (0.8.154): THE server only. "Change server…" opens the form that replaces it; nothing adds a second.
+        let theServer = store.theHerdrServer, current: HerdrServer? = chosen == Self.addID ? nil : theServer
         // Optional blocks mount to load their capabilities. Only visible rows add group spacing.
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                GroupHeading(title: "Servers", detail: "Where your bots run.")
-                let tiles = servers.map { NamedChoice(id: $0.id, name: $0.name, note: $0.place == $0.name ? nil : $0.place) } + [NamedChoice(id: Self.addID, name: "Add a server")]
-                TileGallery(items: tiles, minimum: 170, isSelected: { $0.id == (current?.id ?? Self.addID) }, name: \.name, select: { chosen = $0.id }) { tile in
-                    HStack(spacing: 10) {
-                        if let server = servers.first(where: { $0.id == tile.id }) { SymbolTile(symbol: server.kind.mark.symbol, colour: server.kind.mark.colour, size: 28) }
-                        else { SymbolTile(symbol: "plus", colour: AppColor.olive, size: 28) }
-                        NameTile(name: tile.name, note: tile.note)
+                GroupHeading(title: "Server", detail: "Where your bots run. From there they reach your other machines over SSH.")
+                HStack(spacing: 10) {
+                    if current == nil {
+                        Button("Cancel") { chosen = nil; addResult = ""; addFailed = false }.disabled(adding)
+                    } else {
+                        Button("Change server…") { draft = HerdrServerDraft(kind: .ssh); addResult = ""; addFailed = false; chosen = Self.addID }
+                            .help("Use another machine as your server. Your bots move with it; there is still one server.")
                     }
-                }
+                }.controlSize(.large)
             }
             .padding(.bottom, AppleMetrics.groupSpacing)
             if let current {
                 VStack(alignment: .leading, spacing: 18) {
-                    if !store.movableHerdrBots(on: current).isEmpty {
-                        Button("Move bots to another server…") { moveSource = current }
-                            .buttonStyle(.bordered).controlSize(.large)
-                    }
-                    ForEach(servers.filter { store.routineMovePending(from: current, to: $0) }) { destination in
-                        Button("Recover unfinished routine move to \(destination.name)") {
-                            Task {
-                                do { try await store.recoverRoutineMoveFromSettings(from: current, to: destination) }
-                                catch { store.errorMessage = error.localizedDescription }
-                            }
-                        }
-                    }
+                    // phase 2: remove — "Move bots to another server…" and the routine-move recovery are not offered with one server.
                     mainBotPicker(on: current)
                     SegmentedChoice(title: "Part of \(current.name)", options: Part.allCases.map { ($0, $0.rawValue) }, selection: $part).frame(maxWidth: 480)
                     switch part {
                     case .connection:
                         VStack(alignment: .leading, spacing: 0) {
-                            HerdrServerSection(server: current, canRemove: servers.count > 1) { templates = $0 }
+                            HerdrServerSection(server: current, canRemove: false) { templates = $0 }
                             PhonePairingBlock(server: current)
                         }.id(current.id)
                     case .helpers:
                         VStack(alignment: .leading, spacing: 22) {
-                            HerdrHelperPolicySection(server: current, named: servers.count > 1)
-                            HerdrFleetNotesSection(server: current, named: servers.count > 1)
+                            HerdrHelperPolicySection(server: current, named: false)
+                            HerdrFleetNotesSection(server: current, named: false)
                         }.id(current.id)
-                    case .skills: HerdrSkillsSection(server: current, named: servers.count > 1).id(current.id)
-                    case .projects: HerdrProjectsSection(server: current, named: servers.count > 1).id(current.id)
+                    case .skills: HerdrSkillsSection(server: current, named: false).id(current.id)
+                    case .projects: HerdrProjectsSection(server: current, named: false).id(current.id)
                     }
                 }
             } else { addForm }
@@ -86,8 +76,11 @@ struct HerdrSettingsSection: View {
             if let current { HerdrServerAIsBlock(server: current).id(current.id) }
             if let current { BrowserBoxServerBlock(server: current).id(current.id) }
             if let current { HerdrAlertAddressBlock(server: current).id(current.id) }
+            // This Mac's own service is no longer used once THE server is elsewhere; it is never removed by itself.
+            if theServer.kind != .local, store.localService.isPlaced || localRemoval {
+                LocalServiceRemoval(shown: $localRemoval).padding(.top, AppleMetrics.groupSpacing)
+            }
         }
-        .sheet(item: $moveSource) { HerdrMoveBotsSheet(source: $0) }
         .sheet(item: $loginServer) { server in
             SSHLoginSheet(server: server) { signedIn in
                 draft.sshDestination = signedIn.sshUser + "@" + signedIn.sshHost
@@ -121,9 +114,9 @@ struct HerdrSettingsSection: View {
     /// Adding a server: where it runs as a few large options, then that place's fields, each on its own.
     private var addForm: some View {
         VStack(alignment: .leading, spacing: 18) {
-            SettingBlock(title: "Where is it?") {
+            SettingBlock(title: "Where is the new server?", detail: "It replaces \(store.theHerdrServer.name): your bots move to it, and there is still one server.") {
                 VStack(spacing: 8) {
-                    ForEach([(HerdrServer.Kind.local, SetupCopy.herdrLocalTitle, WizardCopy.localDetail), (.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail), (.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)], id: \.0) { kind, title, detail in
+                    ForEach([(HerdrServer.Kind.ssh, SetupCopy.herdrSSHTitle, WizardCopy.sshDetail), (.address, SetupCopy.herdrAddressTitle, WizardCopy.addressDetail)], id: \.0) { kind, title, detail in
                         OptionCard(symbol: kind.mark.symbol, colour: kind.mark.colour, title: title, detail: detail, selected: draft.kind == kind, select: { draft.kind = kind })
                     }
                     ReadyMadeServerNote()
@@ -131,7 +124,7 @@ struct HerdrSettingsSection: View {
             }.disabled(adding)
             HerdrServerFields(draft: $draft, submit: add).disabled(adding).frame(maxWidth: AppleMetrics.column)
             HStack(spacing: 10) {
-                Button("Connect and add", action: add).buttonStyle(.appleProminent).controlSize(.large).disabled(adding || draft.problem != nil)
+                Button("Connect and use it", action: add).buttonStyle(.appleProminent).controlSize(.large).disabled(adding || draft.problem != nil)
                 if let offer = setupOffer, offer.draft == draft, !adding {
                     Button(WizardCopy.setUpServer) { connect(install: offer.server) }
                 }
@@ -144,7 +137,7 @@ struct HerdrSettingsSection: View {
                 StatusCard(kind: .info, title: WizardCopy.serverSetupTitle(offer.server.sshHost),
                            detail: WizardCopy.serverSetupDetail(port: offer.server.port))
             } else if !addResult.isEmpty {
-                StatusCard(kind: addFailed ? .warning : .good, title: addFailed ? "Could not add it" : "Added", detail: addResult)
+                StatusCard(kind: addFailed ? .warning : .good, title: addFailed ? "Could not connect to it" : "Changed", detail: addResult)
             }
         }
     }
@@ -176,8 +169,10 @@ struct HerdrSettingsSection: View {
             addResult = ""
             switch result {
             case .connected(let server, let key, _):
+                // A new id replaces THE server (`AppStore.replaceTheHerdrServer`): never a second one.
                 store.saveHerdrServer(server, token: key)
-                addResult = ["Added \(server.name).", warning].compactMap { $0 }.joined(separator: " "); self.draft = HerdrServerDraft(kind: draft.kind)
+                addResult = ""; self.draft = HerdrServerDraft(kind: draft.kind); chosen = nil
+                if let warning { store.errorMessage = warning }
             case .sshLoginRequired(let server):
                 if self.draft == draft && chosen == Self.addID { loginServer = server }
             case .sshSetupAvailable(let server, _):
@@ -369,7 +364,6 @@ struct HerdrAgentControls: View {
     @State private var template = ""; @State private var model = ""
     @State private var templates: [HerdrClient.Template]; @State private var models: [HerdrClient.Template.Model]
     @State private var note = ""; @State private var loaded = false; @State private var restarting = false
-    @State private var moveSource: HerdrServer?
     @State private var showAdvanced = false
     @Environment(\.inspectorStartsAdvanced) private var renderOpen
     /// The server's lists were read (a render passes them in); until then the default entries cannot be named.
@@ -474,11 +468,7 @@ struct HerdrAgentControls: View {
                     .id("\(bot.id)-\(server.id)")
             }
             Divider()
-            if store.movableHerdrBots(on: server).contains(bot) {
-                SettingBlock(title: "Server", detail: server.name) {
-                    Button("Move to another server…") { moveSource = server }.buttonStyle(.bordered)
-                }
-            }
+            // phase 2: remove — the per-bot Server block ("Move to another server…"): one server, nothing to move to.
             // What few people change: both are on for every bot.
             QuietFold(title: "Advanced", isOpen: Binding(get: { showAdvanced || renderOpen }, set: { showAdvanced = $0 })) {
                 VStack(alignment: .leading, spacing: 18) {
@@ -507,7 +497,6 @@ struct HerdrAgentControls: View {
                 note = "Switched to \(target.record.label) in this conversation."
             }
         }
-        .sheet(item: $moveSource) { HerdrMoveBotsSheet(source: $0, initialBot: bot.id) }
         .onChange(of: store.defaults.string(forKey: HerdrBackend.botTemplateKey(bot.id)) ?? "") { _, saved in
             guard loaded, template != saved else { return }
             template = saved
