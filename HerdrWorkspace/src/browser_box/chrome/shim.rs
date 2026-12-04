@@ -11,10 +11,19 @@
 //! the shim and the client (stripped before forwarding, put back on events); child session ids passed
 //! through. Changed: many tabs (the group's) instead of one, `createTarget`/`closeTarget` and tab events,
 //! unknown browser-level methods refused instead of forwarded, no session or event ever forwarded for a
-//! tab the shim did not attach, and a method policy on sessions: nothing in `Target.*`, `Browser.*`,
-//! `Storage.*`, `SystemInfo.*` or the browser-wide `Network` cookie and cache calls reaches Chrome, except
-//! `Target.setAutoAttach` and detaching the tab's own child sessions. Only iframes and dedicated or shared
-//! workers become child sessions.
+//! tab the shim did not attach, and a method policy on sessions that fails closed: only the domains in
+//! `SESSION_DOMAINS` are forwarded, minus the profile-wide `Network` cookie and cache calls
+//! (`NETWORK_DENIED`); of `Target` only `setAutoAttach`, detaching the tab's own child sessions and a local
+//! `getTargetInfo`; of `Browser` only the window calls, answered locally. Only iframes and dedicated or
+//! shared workers become child sessions.
+//!
+//! The allow list was checked against every CDP method playwright-core 1.66.0-alpha-2026-11-18 (the version
+//! `@playwright/mcp` 0.0.86 pins) sends on a Chromium page or worker session: Page, Runtime, DOM, CSS,
+//! Network, Fetch, Emulation, Input, Log, Security, Debugger, Inspector, IO, Profiler, HeapProfiler, plus
+//! the Target and Browser subsets above. Nothing had to be added beyond the reviewed list. Known gaps:
+//! `context.clearCache()` does not work (`Network.clearBrowserCache` is refused), nor do `context.cookies()`,
+//! `addCookies()` and `clearCookies()` (browser-level `Storage.*` is refused), and `Browser.setDockTile`
+//! (Playwright's app mode only) is refused.
 //!
 //! `Browser.getVersion` leaves `userAgent` empty: the extension's hello does not carry one yet (Task 4/7).
 
@@ -104,6 +113,47 @@ struct Child {
 /// Child targets offered to the client. Never a page, a service worker (it outlives the tab and sees the
 /// whole origin) or anything else.
 const CHILD_TYPES: [&str; 3] = ["iframe", "worker", "shared_worker"];
+
+/// Domains a page or worker session may use. Everything else on a session is refused (fails closed), except
+/// the `Target` and `Browser` subsets in `session_command`.
+const SESSION_DOMAINS: [&str; 24] = [
+    "Page",
+    "Runtime",
+    "DOM",
+    "CSS",
+    "Network",
+    "Fetch",
+    "Emulation",
+    "Input",
+    "Log",
+    "Accessibility",
+    "Overlay",
+    "Performance",
+    "Security",
+    "Debugger",
+    "Console",
+    "Inspector",
+    "IO",
+    "Profiler",
+    "HeapProfiler",
+    "DOMSnapshot",
+    "Animation",
+    "Audits",
+    "Media",
+    "Preload",
+];
+
+/// `Network` methods that reach the whole profile (any site's cookies, the shared cache).
+const NETWORK_DENIED: [&str; 8] = [
+    "Network.getCookies",
+    "Network.setCookie",
+    "Network.setCookies",
+    "Network.deleteCookies",
+    "Network.setCookieControls",
+    "Network.clearBrowserCookies",
+    "Network.clearBrowserCache",
+    "Network.getAllCookies",
+];
 
 /// Every attached tab reports a browser context; Playwright's `CRBrowser` asserts one. A tab whose attach did
 /// not name one gets this, which Playwright files under its default context.
@@ -238,18 +288,17 @@ impl Shim {
             }
             "Browser.getWindowBounds" => Some(json!({"bounds":{"windowState":"normal"}})),
             "Browser.setWindowBounds" => Some(json!({})),
-            "Network.getAllCookies"
-            | "Network.clearBrowserCookies"
-            | "Network.clearBrowserCache" => {
+            _ if NETWORK_DENIED.contains(&method) => {
                 return refuse(&id, Some(&session), method, out);
             }
-            _ if ["Target.", "Browser.", "Storage.", "SystemInfo."]
-                .iter()
-                .any(|domain| method.starts_with(domain)) =>
+            // Fails closed: a domain is forwarded only when it is on the allow list.
+            _ if method.split_once('.').is_some_and(|(domain, name)| {
+                !name.is_empty() && SESSION_DOMAINS.contains(&domain)
+            }) =>
             {
-                return refuse(&id, Some(&session), method, out);
+                None
             }
-            _ => None,
+            _ => return refuse(&id, Some(&session), method, out),
         };
         if let Some(result) = local {
             out.push(answer(&id, Some(&session), Ok(result)));

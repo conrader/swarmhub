@@ -718,3 +718,61 @@ fn session_ids_match_exactly() {
         assert!(calls(&out).is_empty(), "{session}");
     }
 }
+
+#[test]
+fn session_domains_outside_the_allow_list_are_refused() {
+    let mut shim = attached(&[1]);
+    event(
+        &mut shim,
+        json!({"event":"cdp","tabId":1,"method":"Target.attachedToTarget","params":{"sessionId":"W1","targetInfo":{"targetId":"W","type":"worker"}}}),
+    );
+    for session in ["tab-1", "W1"] {
+        for method in [
+            "Network.getCookies",
+            "Network.setCookie",
+            "Network.setCookies",
+            "Network.deleteCookies",
+            "Network.setCookieControls",
+            "ServiceWorker.unregister",
+            "IndexedDB.requestData",
+            "CacheStorage.requestEntries",
+            "DOMStorage.getDOMStorageItems",
+            "BackgroundService.startObserving",
+            "WebAuthn.enable",
+            "Autofill.trigger",
+            "Cast.enable",
+            "PWA.install",
+            "Extensions.loadUnpacked",
+            "Tracing.start",
+            "Memory.getDOMCounters",
+            "NoSuchDomain.method",
+            "Page",
+            "",
+        ] {
+            let out = shim.from_client(json!({"id":4,"sessionId":session,"method":method,"params":{"urls":["https://bank.example"]}}));
+            refused(&out, method);
+        }
+    }
+}
+
+#[test]
+fn session_methods_playwright_needs_are_forwarded() {
+    let mut shim = attached(&[1]);
+    for method in [
+        "Page.navigate",
+        "Runtime.callFunctionOn",
+        "DOM.setFileInputFiles",
+        "Input.dispatchMouseEvent",
+        "Network.enable",
+        "Fetch.enable",
+        "Emulation.setDeviceMetricsOverride",
+        "Accessibility.getFullAXTree",
+        "Runtime.runIfWaitingForDebugger",
+        "Network.setExtraHTTPHeaders",
+        "IO.read",
+    ] {
+        let out = shim.from_client(json!({"id":4,"sessionId":"tab-1","method":method,"params":{}}));
+        assert!(to_client(&out).is_empty(), "{method}");
+        assert_eq!(calls(&out)[0].2["method"], method);
+    }
+}
