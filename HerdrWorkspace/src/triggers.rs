@@ -370,20 +370,14 @@ pub(crate) fn create(
             if kind == "email" { "mail trigger" } else { "page watch" }
         )));
     }
-    let poll_interval = if kind == "page_watch" {
-        req.poll_interval_secs
-            .unwrap_or(PAGE_WATCH_DEFAULT_SECS)
-            .clamp(PAGE_WATCH_MIN_SECS, 86_400)
-    } else if kind == "email" {
-        req.poll_interval_secs
-            .unwrap_or(EMAIL_DEFAULT_SECS)
-            .clamp(PAGE_WATCH_MIN_SECS, 86_400)
-    } else {
-        req.poll_interval_secs.unwrap_or(60).clamp(10, 86_400)
-    };
-    let cooldown = req.cooldown_secs.unwrap_or(300).clamp(0, 86_400);
-    let max_failures = req.max_consecutive_failures.unwrap_or(2).clamp(1, 10);
-    let daily_cap = req.daily_action_cap.unwrap_or(20).clamp(1, 500);
+    let poll_interval = clamp_poll(&kind, req.poll_interval_secs.unwrap_or(match kind.as_str() {
+        "page_watch" => PAGE_WATCH_DEFAULT_SECS,
+        "email" => EMAIL_DEFAULT_SECS,
+        _ => 60,
+    }));
+    let cooldown = clamp_cooldown(req.cooldown_secs.unwrap_or(300));
+    let max_failures = clamp_max_failures(req.max_consecutive_failures.unwrap_or(2));
+    let daily_cap = clamp_daily_cap(req.daily_action_cap.unwrap_or(20));
     let (plain_secret, stored_secret) = if kind == "webhook" {
         let secret = req
             .webhook_secret
@@ -1475,10 +1469,50 @@ pub(crate) fn apply_email(
     }
 }
 
+fn clamp_poll(kind: &str, secs: i64) -> i64 {
+    match kind {
+        "page_watch" | "email" => secs.clamp(PAGE_WATCH_MIN_SECS, 86_400),
+        _ => secs.clamp(10, 86_400),
+    }
+}
+fn clamp_cooldown(secs: i64) -> i64 {
+    secs.clamp(0, 86_400)
+}
+fn clamp_max_failures(n: i64) -> i64 {
+    n.clamp(1, 10)
+}
+fn clamp_daily_cap(n: i64) -> i64 {
+    n.clamp(1, 500)
+}
+
+/// Optional new limits for an existing trigger; omitted fields stay as they are.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct TriggerLimits {
+    pub daily_action_cap: Option<i64>,
+    pub cooldown_secs: Option<i64>,
+    pub poll_interval_secs: Option<i64>,
+    pub max_consecutive_failures: Option<i64>,
+}
+
+/// Changes a trigger's limits in place (same clamps as `create`), keeping its id, secret and circuit state.
+pub(crate) fn set_limits(db: &Connection, id: i64, req: &TriggerLimits, now_ms: i64) -> rusqlite::Result<Option<Trigger>> {
+    let Some(t) = one(db, id)? else { return Ok(None) };
+    let poll = req.poll_interval_secs.map(|v| clamp_poll(&t.source_kind, v)).unwrap_or(t.poll_interval_secs);
+    let cooldown = req.cooldown_secs.map(clamp_cooldown).unwrap_or(t.cooldown_secs);
+    let failures = req.max_consecutive_failures.map(clamp_max_failures).unwrap_or(t.max_consecutive_failures);
+    let cap = req.daily_action_cap.map(clamp_daily_cap).unwrap_or(t.daily_action_cap);
+    db.execute(
+        "UPDATE triggers SET poll_interval_secs=?2,cooldown_secs=?3,max_consecutive_failures=?4,daily_action_cap=?5,updated_ms=?6 WHERE id=?1",
+        params![id, poll, cooldown, failures, cap, now_ms],
+    )?;
+    one(db, id)
+}
+
 pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
         .route("/api/triggers", get(api_list).post(api_create))
         .route("/api/triggers/{id}/enabled", post_route(api_enabled))
+        .route("/api/triggers/{id}/limits", post_route(api_limits))
         .route("/api/triggers/{id}/reset", post_route(api_reset))
         .route("/api/triggers/{id}/delete", post_route(api_delete))
         .route("/api/triggers/{id}/events", get(api_events))
@@ -1544,6 +1578,20 @@ async fn api_enabled(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Byt
     match one(&db, id) {
         Ok(Some(t)) => Json(json!({"trigger": t})).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn api_limits(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Bytes) -> Response {
+    let Ok(req) = serde_json::from_slice::<TriggerLimits>(&bytes) else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    let Ok(db) = w.history.db() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match set_limits(&db, id, &req, now()) {
+        Ok(Some(t)) => Json(json!({"trigger": t})).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -1775,6 +1823,64 @@ mod tests {
             assert_eq!(poll().await.len(), 4);
             assert_eq!(poll().await.len(), 4);
         }
+    }
+
+    fn limits_trigger(db: &Connection, kind: &str, config: &str) -> Trigger {
+        create(db, &CreateTrigger {
+            name: "Limits".into(), owner_bot: "Infra".into(), source_kind: kind.into(),
+            config_json: config.into(), remediation_scope: Some("investigate_only".into()),
+            poll_interval_secs: Some(30), cooldown_secs: Some(300),
+            max_consecutive_failures: Some(2), daily_action_cap: Some(1), webhook_secret: None,
+        }, T0).unwrap().unwrap().0
+    }
+
+    #[test]
+    fn set_limits_changes_cap_and_cooldown_and_leaves_omitted_fields() {
+        let (_scratch, history) = testing::journal(&["Infra"]);
+        let db = history.db().unwrap();
+        let t = limits_trigger(&db, "health_probe", r#"{"probe":"systemd","unit":"a.service"}"#);
+        let req = TriggerLimits { daily_action_cap: Some(100), cooldown_secs: Some(5), ..Default::default() };
+        let u = set_limits(&db, t.id, &req, T0 + 7).unwrap().unwrap();
+        assert_eq!((u.id, u.daily_action_cap, u.cooldown_secs), (t.id, 100, 5));
+        assert_eq!((u.poll_interval_secs, u.max_consecutive_failures), (30, 2));
+        assert_eq!(u.updated_ms, T0 + 7);
+        let none = set_limits(&db, t.id, &TriggerLimits::default(), T0 + 9).unwrap().unwrap();
+        assert_eq!((none.daily_action_cap, none.cooldown_secs, none.poll_interval_secs), (100, 5, 30));
+    }
+
+    #[test]
+    fn set_limits_clamps_like_create() {
+        let (_scratch, history) = testing::journal(&["Infra"]);
+        let db = history.db().unwrap();
+        let t = limits_trigger(&db, "health_probe", r#"{"probe":"systemd","unit":"a.service"}"#);
+        let hi = TriggerLimits {
+            daily_action_cap: Some(99_999), cooldown_secs: Some(999_999),
+            poll_interval_secs: Some(999_999), max_consecutive_failures: Some(99),
+        };
+        let u = set_limits(&db, t.id, &hi, T0).unwrap().unwrap();
+        assert_eq!((u.daily_action_cap, u.cooldown_secs, u.poll_interval_secs, u.max_consecutive_failures), (500, 86_400, 86_400, 10));
+        let lo = TriggerLimits {
+            daily_action_cap: Some(-3), cooldown_secs: Some(-1),
+            poll_interval_secs: Some(1), max_consecutive_failures: Some(0),
+        };
+        let u = set_limits(&db, t.id, &lo, T0).unwrap().unwrap();
+        assert_eq!((u.daily_action_cap, u.cooldown_secs, u.poll_interval_secs, u.max_consecutive_failures), (1, 0, 10, 1));
+    }
+
+    #[test]
+    fn set_limits_unknown_id_is_none_and_keeps_circuit_and_webhook_secret() {
+        let (_scratch, history) = testing::journal(&["Infra"]);
+        let db = history.db().unwrap();
+        assert!(set_limits(&db, 4242, &TriggerLimits::default(), T0).unwrap().is_none());
+        let t = limits_trigger(&db, "webhook", "{}");
+        db.execute("UPDATE triggers SET circuit_open=1,consecutive_failures=2,circuit_reason='boom' WHERE id=?1", [t.id]).unwrap();
+        let before = one(&db, t.id).unwrap().unwrap();
+        let req = TriggerLimits { daily_action_cap: Some(50), ..Default::default() };
+        let u = set_limits(&db, t.id, &req, T0 + 1).unwrap().unwrap();
+        assert!(before.webhook_secret_hash.is_some());
+        assert_eq!(u.webhook_secret_hash, before.webhook_secret_hash);
+        assert!(u.circuit_open);
+        assert_eq!((u.consecutive_failures, u.circuit_reason.as_str()), (2, "boom"));
     }
 
     #[test]
