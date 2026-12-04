@@ -9,7 +9,7 @@ pub(crate) mod runtime;
 mod secrets;
 mod setup;
 
-pub(crate) use routes::{known, routes};
+pub(crate) use routes::known;
 pub(crate) use setup::{disable, enable, status as setup_status, stop_all};
 
 use crate::Workspace;
@@ -91,6 +91,11 @@ pub(crate) fn enabled(data: &Path) -> bool {
 pub(crate) const SERVER: &str = "swarmhub_browser";
 /// Set to `1` on the agent's environment when its launch registered `SERVER` (`approvals::browser_exempt`).
 pub(crate) const TOOL_ENV: &str = "SWARMHUB_BROWSER_TOOL";
+
+/// The box's routes and Chrome mode's (`chrome::routes`).
+pub(crate) fn routes() -> axum::Router<Workspace> {
+    routes::routes().merge(chrome::routes::routes())
+}
 
 /// The one bot on this server that has the browser: the bot the person chose in the app, while it
 /// is registered, else the main bot. Every other bot hands browser work to it.
@@ -233,6 +238,11 @@ pub(crate) struct Boxes {
     present: std::sync::OnceLock<Present>,
     asked: std::sync::OnceLock<Asked>,
     zone: std::sync::OnceLock<Zone>,
+    /// The extension's connection to Konrad's Chrome (one per server).
+    pub(crate) chrome: Arc<chrome::Link>,
+    /// Which browser each bot uses; set by the bridge, unset reads as the box.
+    #[allow(dead_code)]
+    pub(crate) mode_of: std::sync::OnceLock<chrome::ModeOf>,
 }
 
 impl Default for Boxes {
@@ -249,6 +259,8 @@ impl Default for Boxes {
             present: std::sync::OnceLock::new(),
             asked: std::sync::OnceLock::new(),
             zone: std::sync::OnceLock::new(),
+            chrome: Arc::default(),
+            mode_of: std::sync::OnceLock::new(),
         }
     }
 }

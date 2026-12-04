@@ -517,11 +517,18 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .is_some_and(|value| token_matches(value, &state.token));
+    // The Chrome extension's socket: no token (it authenticates by its first message), only from the pinned
+    // extension Origin on an allowed Host. Nothing else on that path passes.
+    let extension = chrome_extension_socket(request.method(), request.uri().path(), request.headers(), state.port, remote_hosts());
+    if request.uri().path() == browser_box::chrome::SOCKET_PATH && !extension {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let forwarded = (authorized && ssh_forward(request.headers(), state.port))
         || (authorized && remote_client(request.headers(), remote_hosts()))
         || (request.method() == axum::http::Method::GET
             && terminal::forwarded_resource(request.uri().path(), request.headers()));
-    if !forwarded
+    if !extension
+        && !forwarded
         && (!local_host(request.headers(), state.port)
             || (matches!(*request.method(), axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::DELETE | axum::http::Method::PATCH)
                 && !local_hook
@@ -529,14 +536,16 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if api && !authorized {
+    if api && !authorized && !extension {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error":"Enter the workspace access token to connect."})),
         )
             .into_response();
     }
-    update::seen(request.headers());
+    if !extension {
+        update::seen(request.headers());
+    }
     let pdf_worker = request.uri().path() == "/vendor/pdfjs/pdf.worker.min.mjs";
     let page_viewer = request.uri().path() == "/view/page";
     let mut response = next.run(request).await;
@@ -614,6 +623,20 @@ fn parse_remote_hosts(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// The SwarmHub Chrome extension opening its socket: GET on exactly that path, the pinned extension Origin,
+/// and a Host that is a configured remote address (`tailscale serve`) or this loopback listener.
+fn chrome_extension_socket(method: &axum::http::Method, path: &str, headers: &HeaderMap, port: u16, hosts: &[String]) -> bool {
+    let pinned = format!("chrome-extension://{}", browser_box::chrome::EXTENSION_ID);
+    *method == axum::http::Method::GET
+        && path == browser_box::chrome::SOCKET_PATH
+        && headers.get(header::ORIGIN).is_some_and(|origin| origin.as_bytes() == pinned.as_bytes())
+        && (local_host(headers, port)
+            || headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|host| hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host))))
+}
+
 /// A native client on a configured private address. It carries the access token and no Origin: a
 /// browser page on another site cannot send either, so this opens nothing to cross-site requests.
 /// Only the API is reachable this way; the browser UI stays on loopback.
@@ -640,6 +663,44 @@ fn a_remote_client_needs_a_configured_host_and_no_origin() {
     assert!(remote_client(&headers, &hosts));
     headers.insert(header::ORIGIN, "https://other.ts.net".parse().unwrap());
     assert!(!remote_client(&headers, &hosts), "a browser page never passes");
+}
+
+#[cfg(test)]
+#[test]
+fn chrome_extension_socket_needs_the_pinned_origin_and_host() {
+    use axum::http::Method;
+    let path = browser_box::chrome::SOCKET_PATH;
+    let hosts = parse_remote_hosts("myserver.example.ts.net");
+    let pinned = format!("chrome-extension://{}", browser_box::chrome::EXTENSION_ID);
+    let headers = |origin: Option<&str>, host: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().unwrap());
+        if let Some(origin) = origin {
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+        }
+        headers
+    };
+    let pass = |method: &Method, path: &str, headers: &HeaderMap| chrome_extension_socket(method, path, headers, 8787, &hosts);
+    assert!(pass(&Method::GET, path, &headers(Some(&pinned), "myserver.example.ts.net")));
+    assert!(pass(&Method::GET, path, &headers(Some(&pinned), "MyServer.example.ts.net")));
+    assert!(pass(&Method::GET, path, &headers(Some(&pinned), "127.0.0.1:8787")));
+    assert!(pass(&Method::GET, path, &headers(Some(&pinned), "localhost:8787")));
+    // A web page, another extension, no Origin at all.
+    assert!(!pass(&Method::GET, path, &headers(Some("http://evil.test"), "myserver.example.ts.net")));
+    assert!(!pass(&Method::GET, path, &headers(Some("https://myserver.example.ts.net"), "myserver.example.ts.net")));
+    let other = format!("chrome-extension://{}", "b".repeat(32));
+    assert!(!pass(&Method::GET, path, &headers(Some(&other), "myserver.example.ts.net")));
+    assert!(!pass(&Method::GET, path, &headers(Some(&format!("{pinned}/")), "myserver.example.ts.net")));
+    assert!(!pass(&Method::GET, path, &headers(None, "myserver.example.ts.net")));
+    // A Host that is not configured, or another loopback port.
+    assert!(!pass(&Method::GET, path, &headers(Some(&pinned), "other.ts.net")));
+    assert!(!pass(&Method::GET, path, &headers(Some(&pinned), "127.0.0.1:8788")));
+    assert!(!chrome_extension_socket(&Method::GET, path, &headers(Some(&pinned), "myserver.example.ts.net"), 8787, &[]));
+    // Only this one route, only GET.
+    assert!(!pass(&Method::POST, path, &headers(Some(&pinned), "myserver.example.ts.net")));
+    assert!(!pass(&Method::GET, "/api/browser-chrome", &headers(Some(&pinned), "myserver.example.ts.net")));
+    assert!(!pass(&Method::GET, "/api/browser-chrome/socket/", &headers(Some(&pinned), "myserver.example.ts.net")));
+    assert!(!pass(&Method::GET, "/api/browser-chrome/code", &headers(Some(&pinned), "myserver.example.ts.net")));
 }
 
 /// A token-authenticated desktop client can reach this API through a loopback SSH listener on

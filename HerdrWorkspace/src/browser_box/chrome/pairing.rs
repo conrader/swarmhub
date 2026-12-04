@@ -32,13 +32,19 @@ impl Codes {
 
     /// True once for the live code; case and dash do not matter.
     pub(crate) fn take(&self, code: &str, now_ms: i64) -> bool {
+        self.take_expiry(code, now_ms).is_some()
+    }
+
+    /// As `take`, with the code's expiry: a pairing waits for the person until then.
+    pub(crate) fn take_expiry(&self, code: &str, now_ms: i64) -> Option<i64> {
         let mut slot = self.0.lock().unwrap();
-        let Some((live, expiry)) = slot.as_ref() else { return false };
-        let ok = now_ms < *expiry && verify_slices_are_equal(live.as_bytes(), normal(code).as_bytes()).is_ok();
+        let (live, expiry) = slot.as_ref()?;
+        let expiry = *expiry;
+        let ok = now_ms < expiry && verify_slices_are_equal(live.as_bytes(), normal(code).as_bytes()).is_ok();
         if ok {
             *slot = None;
         }
-        ok
+        ok.then_some(expiry)
     }
 }
 
