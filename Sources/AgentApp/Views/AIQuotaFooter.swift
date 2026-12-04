@@ -60,7 +60,7 @@ struct AIQuotaDetails: View {
                     }
                 }
             }
-            Text("Shown for AIs that report their limits. Codex reports its own; others are not shown yet.")
+            Text(AIQuota.footnote)
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(16).frame(width: 300)
