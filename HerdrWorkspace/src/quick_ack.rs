@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Semaphore;
+
+mod suggest;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -407,6 +409,7 @@ pub(crate) struct Resolved {
     runner: Runner,
     model: Option<String>,
     env: BTreeMap<String, String>,
+    instructions: String,
 }
 
 /// The sentences already given, by (bot, message): a retried request never runs the CLI twice. A failure is kept too.
@@ -476,7 +479,34 @@ fn resolve(w: &Workspace, templates: &[crate::core::Template], id: &str) -> Resu
     };
     let Some(probe) = Probe::literal(template, agent) else { return Ok(None) };
     let env = probe.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-    Ok(Some(Resolved { bot_id: bot.id.clone(), bot_name: bot.name.clone(), runner, model, env }))
+    Ok(Some(Resolved { bot_id: bot.id.clone(), bot_name: bot.name.clone(), runner, model, env, instructions: bot.instructions.clone() }))
+}
+
+/// A bot that exists but cannot be resolved (no template, a runtime without a runner) simply has no answer.
+async fn resolve_bot(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiError> {
+    match w.core.templates().await {
+        Ok(templates) => resolve(w, &templates, id),
+        Err(_) => {
+            let db = w.history.db()?;
+            if bots::one(&db, id).map_err(crate::history::StoreError::from)?.is_none() {
+                return Err(ApiError::NotFound);
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Runs the bot's own program once with the prompt.
+async fn spawn(r: Resolved, system: String, stdin: String) -> Option<String> {
+    let program = match r.runner {
+        Runner::Claude => crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN"),
+        Runner::Codex => crate::service::agent_command("codex", "SWARMHUB_CODEX_BIN"),
+        Runner::Antigravity => crate::service::agent_command("agy", "SWARMHUB_AGY_BIN"),
+    };
+    let env: BTreeMap<&str, &str> = r.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let out = Path::new("answer.txt");
+    let args = args(r.runner, r.model.as_deref(), &system, out);
+    run(program, r.runner, args, &env, &stdin, r.runner.limit()).await
 }
 
 async fn acknowledge(
@@ -487,34 +517,15 @@ async fn acknowledge(
     if let Err(message) = request.validate() {
         return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response());
     }
-    // A bot that exists but cannot be resolved (no template, a runtime without a runner) simply has no sentence.
-    let resolved = match w.core.templates().await {
-        Ok(templates) => resolve(&w, &templates, &id)?,
-        Err(_) => {
-            let db = w.history.db()?;
-            if bots::one(&db, &id).map_err(crate::history::StoreError::from)?.is_none() {
-                return Err(ApiError::NotFound);
-            }
-            None
-        }
-    };
-    let sentence = answer(resolved, &request, &CACHE, async |r, system, stdin| {
-        let program = match r.runner {
-            Runner::Claude => crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN"),
-            Runner::Codex => crate::service::agent_command("codex", "SWARMHUB_CODEX_BIN"),
-            Runner::Antigravity => crate::service::agent_command("agy", "SWARMHUB_AGY_BIN"),
-        };
-        let env: BTreeMap<&str, &str> = r.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let out = Path::new("answer.txt");
-        let args = args(r.runner, r.model.as_deref(), &system, out);
-        run(program, r.runner, args, &env, &stdin, r.runner.limit()).await
-    })
-    .await;
+    let resolved = resolve_bot(&w, &id).await?;
+    let sentence = answer(resolved, &request, &CACHE, async |r, system, stdin| spawn(r, system, stdin).await).await;
     Ok(Json(json!({ "sentence": sentence })).into_response())
 }
 
 pub fn routes() -> Router<Workspace> {
-    Router::new().route("/api/bots/{id}/acknowledge", post(acknowledge))
+    Router::new()
+        .route("/api/bots/{id}/acknowledge", post(acknowledge))
+        .route("/api/bots/{id}/suggest", post(suggest::route))
 }
 
 #[cfg(test)]
@@ -793,10 +804,10 @@ mod tests {
     }
 
     /// The tests that go through `answer` share the module's slots; `busy_slots_answer_null` holds them all.
-    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(in crate::quick_ack) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn resolved() -> Resolved {
-        Resolved { bot_id: "b".into(), bot_name: "Ada".into(), runner: Runner::Claude, model: None, env: BTreeMap::new() }
+        Resolved { bot_id: "b".into(), bot_name: "Ada".into(), runner: Runner::Claude, model: None, env: BTreeMap::new(), instructions: String::new() }
     }
     fn with_id(id: &str) -> Request {
         Request { message_id: id.into(), ..request(0, Status::Queued) }
