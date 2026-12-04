@@ -46,3 +46,9 @@ SOFTWARE.
 - Version: 1.6.0, the browser module `core/rfb.js` bundled with esbuild 0.25.12 (`--bundle --format=esm`); no upstream source files are modified. The same file as `HerdrWorkspace/web/vendor/novnc.js` (SHA-256 `7c22c71c1dbe9166b66e60fd243e3917200a7cd83926dd18ec58cf3d0691a600`).
 - Used by the Mac app's Browser Box viewer, bundled at `Contents/Resources/BrowserBox/novnc.js`.
 - Copyright (C) 2022 The noVNC authors. The noVNC core is under the Mozilla Public License 2.0; bundled dependencies (including pako) keep their own terms. The full licences and the list of authors are included in the installed app at `Contents/Resources/BrowserBox/novnc/` (`LICENSE.txt`, `LICENSE.MPL-2.0`, `LICENSE.BSD-2-Clause`, `LICENSE.BSD-3-Clause`, `LICENSE.OFL-1.1`, `LICENSE.pako`, `AUTHORS`). The MPL 2.0 source form of the covered files is available at the source link above.
+
+## Playwright MCP Bridge relay
+
+- Source: https://github.com/microsoft/playwright-mcp (`extension/`, and the relay's server side `src/extension/cdpRelay.ts`, read at commit d142f13d8011bb8b11bc90e8d468688a5ee11964), now `packages/playwright/src/mcp/extension/cdpRelay.ts` in https://github.com/microsoft/playwright.
+- Copyright (c) Microsoft Corporation. Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+- Logic ported to `HerdrWorkspace/src/browser_box/chrome/shim.rs` and `Resources/ChromeExtension/`, with changes (several tabs in one tab group instead of one tab, target creation and closing, refusal of browser-level methods it does not emulate). Each ported file carries a header comment naming its source.

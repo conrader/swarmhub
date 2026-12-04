@@ -6,6 +6,9 @@ mod pairing_tests;
 pub(crate) mod routes;
 #[cfg(test)]
 mod routes_tests;
+pub(crate) mod shim;
+#[cfg(test)]
+mod shim_tests;
 mod socket;
 
 use ring::{
