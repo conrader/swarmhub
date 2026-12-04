@@ -13,7 +13,7 @@ struct WorkspaceAttentionSnapshot {
         activity = rows
         attention = rows.filter { $0.section == .attention }
         count = attention.reduce(0) { $0 + $1.actionCount }
-        samples = SampleReview.allCases.flatMap { review in store.bots.filter { !$0.isHidden && $0.sampleReview == review } }
+        samples = SampleReview.allCases.flatMap { review in store.bots.filter { !$0.isHidden && $0.sampleReview == review && !store.isDismissed(.sample(review, in: .bot($0))) } }
         let pendingIDs = Set(attention.map(\.id))
         restoreManagers = store.bots.filter { bot in
             !bot.isHidden && !pendingIDs.contains(bot.id) && store.herdrSleepRecords(for: bot).contains(where: \.fromInbox)
@@ -30,6 +30,8 @@ struct WorkspaceAttentionSnapshot {
     private var notify: Task<Void, Never>?
     private(set) var builds = 0
     private var cardIndexes: [UUID: OpenCardIndex] = [:]
+    /// Whether each open choice has closed (`ChoiceLifecycle`), and what it was read from.
+    private var closedCards: [String: (stamp: String, closed: Bool)] = [:]
 
     init(store: AppStore) {
         self.store = store
@@ -66,7 +68,26 @@ struct WorkspaceAttentionSnapshot {
     }
 
     /// The cards in this chat that wait for the person, newest first. Cheap when nothing changed: see `OpenCardIndex`.
+    /// A choice that no longer holds (`ChoiceLifecycle`) never counts.
     func openCards(in chat: SidebarChat) -> [OpenCard] {
+        let revision: Int
+        switch chat {
+        case .bot(let bot): revision = bot.historyRevision
+        case .group(let group): revision = group.historyRevision
+        }
+        let minute = Int(store.now().timeIntervalSince1970 / 60)
+        return indexedCards(in: chat).filter { card in
+            guard card.kind.isChoice else { return true }
+            // Read again only when the chat, the card's row, the bot's sleep or the minute changed.
+            let stamp = store.choiceCardStamp(card, in: chat, revision: revision, minute: minute)
+            if let cached = closedCards[card.id], cached.stamp == stamp { return !cached.closed }
+            let closed = store.choiceCardClosed(card, in: chat)
+            closedCards[card.id] = (stamp, closed)
+            return !closed
+        }
+    }
+
+    private func indexedCards(in chat: SidebarChat) -> [OpenCard] {
         let index = cardIndexes[chat.id] ?? OpenCardIndex()
         cardIndexes[chat.id] = index
         switch chat {
@@ -126,12 +147,17 @@ struct WorkspaceAttentionSnapshot {
 extension AppStore {
     func pendingCI(on server: HerdrServer, readings: [String: WorkspaceAttentionReading]) -> [HerdrClient.CIFailure] {
         guard let reading = readings[server.id], reading.server == server else { return [] }
-        return reading.failures.filter { reviewedCI[server]?.contains($0.id) != true }
+        return reading.failures.filter { !isDismissed(.ci($0, on: server)) }
     }
 
+    /// Forgets dismissals of CI failures the server no longer reports.
     func reconcileCI(_ reading: WorkspaceAttentionReading) {
-        guard !reading.unavailable, let reviewed = reviewedCI[reading.server] else { return }
-        let remaining = reviewed.intersection(reading.failures.map(\.id))
-        if remaining != reviewed { reviewedCI[reading.server] = remaining.isEmpty ? nil : remaining }
+        guard !reading.unavailable else { return }
+        let prefix = "\(reading.server.id)|\(AttentionMark.Kind.ci.rawValue)|"
+        let live = Set(reading.failures.map { AttentionMark.ci($0, on: reading.server).key })
+        let gone = dismissedAttention.keys.filter { $0.hasPrefix(prefix) && !live.contains($0) }
+        guard !gone.isEmpty else { return }
+        for key in gone { dismissedAttention[key] = nil }
+        save()
     }
 }

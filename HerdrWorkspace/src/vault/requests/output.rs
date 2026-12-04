@@ -84,6 +84,7 @@ fn execute(
     values: &[(String, String)],
 ) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut command = Command::new(program);
+    crate::no_token(&mut command);
     command
         .args(args)
         .env_remove("SWARMHUB_LAUNCH_KEY")
@@ -145,6 +146,7 @@ pub(crate) fn run_workload(
     value: &[u8],
 ) -> io::Result<bool> {
     let mut command = Command::new(program);
+    crate::no_token(&mut command);
     command
         .args(args)
         .current_dir(cwd)

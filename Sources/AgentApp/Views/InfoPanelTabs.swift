@@ -35,12 +35,80 @@ extension AppStore {
     }
 
     /// Asks the bot's server which bot has the browser (a cheap route: no container runtime is asked). Also after
-    /// each of a bot's replies, so a browser given from the command line (whose notice the bot answers) shows.
+    /// each of a bot's replies, so a new main bot (which holds the browser by default) shows.
     func refreshBrowserBoxBot(for bot: Bot) async {
         guard bot.backend == .herdr, bot.sampleProfile == nil else { return }
-        let server = herdrServer(for: bot)
+        await refreshBrowserBoxHolder(on: herdrServer(for: bot), force: true)
+    }
+
+    /// The holder for the globe in the sidebar: read with the helpers' poll, at most once a minute per server.
+    func refreshBrowserBoxHolder(on server: HerdrServer, force: Bool = false) async {
+        if !force, let read = browserBoxHolderReads[server.id], Date.now.timeIntervalSince(read) < 60 { return }
+        browserBoxHolderReads[server.id] = .now
         guard let client = try? herdrClient(for: server), let holder = try? await client.browserBoxHolder() else { return }
         if browserBoxBots[server.id] != holder { browserBoxBots[server.id] = holder }
+    }
+
+    /// The bot that holds its server's Browser Box, which wears the globe (`BrowserBotBadge`): the bot the server
+    /// names, the main bot until it has answered, nobody on an older server (every bot has a box there).
+    func isBrowserBot(_ bot: Bot) -> Bool {
+        guard bot.backend == .herdr, bot.sampleProfile == nil else { return false }
+        if case .everyBot = browserBoxBots[herdrServer(for: bot).id] { return false }
+        return hasBrowserBox(bot)
+    }
+
+    /// The bot on `bot`'s server that holds the Browser Box (nil: nobody, or an older server).
+    func browserBot(for bot: Bot) -> Bot? {
+        let server = herdrServer(for: bot)
+        return herdrBots(on: server).first { isBrowserBot($0) }
+    }
+
+    /// What a bot's Desktop tab shows: the box's controls on the holder; on every other bot one line that points to it.
+    func browserBoxSection(for bot: Bot) -> BrowserBoxSection {
+        if hasBrowserBox(bot) { return .controls }
+        return browserBot(for: bot).map { .elsewhere($0.id) } ?? .nobody
+    }
+
+    /// "Go to Jarvis": the holder's chat, with its Desktop tab open.
+    func goToBrowserBot(from bot: Bot) {
+        guard let holder = browserBot(for: bot) else { return }
+        openAndFocusComposer(.bot(holder))
+        openInfoTab(.desktop)
+    }
+
+    /// The one screen connection of a bot's box, shared by its Desktop tab and its window, kept while the person reads
+    /// other chats (`BrowserBoxModel.detach`).
+    func browserBoxSession(bot: UUID, server: HerdrServer) -> BrowserBoxModel {
+        let key = "\(server.id)/\(bot.uuidString)"
+        if let session = browserBoxSessions[key], session.serverAddress == server.address { return session }
+        // The server's address changed: the old connection ends after this view update, not during it.
+        if let old = browserBoxSessions[key] { Task { @MainActor in old.close() } }
+        let session = BrowserBoxModel(bot: bot, serverID: server.id, serverAddress: server.address)
+        session.client = { [weak self, server] in
+            guard let self else { throw HerdrClient.Failure.invalidURL }
+            return try self.herdrClient(for: server)
+        }
+        session.onClosed = { [weak self, weak session] in
+            guard let self, let session, self.browserBoxSessions[key] === session else { return }
+            self.browserBoxSessions[key] = nil
+        }
+        browserBoxSessions[key] = session
+        return session
+    }
+
+    /// Closes the connections of bots that no longer hold their server's browser, and those hidden too long.
+    func dropBrowserBoxSessions(now: Date = .now) {
+        for (key, session) in browserBoxSessions {
+            let holder = browserBoxBots[session.serverID]
+            let stillHolds = switch holder {
+            case .bot(let id): id == session.bot.uuidString.lowercased()
+            case .everyBot, nil: true
+            }
+            if !stillHolds || session.closeIfIdle(now: now) && session.hidden {
+                session.close()
+                browserBoxSessions[key] = nil
+            }
+        }
     }
 
     /// The tab the panel shows: the chosen one when this agent has it, else Overview (`infoTab` itself is left alone so

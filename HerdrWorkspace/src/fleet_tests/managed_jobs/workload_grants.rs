@@ -419,7 +419,7 @@ fn gapplan_12_int_v58_fresh_and_seeded_v57_reopen_preserve_rows() {
         for _ in 0..3 {
             let journal = reopen_journal(&path);
             let db = journal.db().unwrap();
-            assert_eq!(super::super::schema(&db), history::migrations().len());
+            assert_eq!(super::super::schema(&db), history::latest_version());
             let grants: i64 = db.query_row("SELECT count(*) FROM vault_workload_grants", [], |row| row.get(0)).unwrap();
             assert_eq!(grants, 0);
             if seeded {

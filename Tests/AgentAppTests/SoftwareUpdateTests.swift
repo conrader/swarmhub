@@ -425,9 +425,9 @@ private final class UpdatingServer: @unchecked Sendable {
 @MainActor @Test func softwareUpdateRendersItsStates() async throws {
     let store = SetupPreview.makeStore(); store.isSetupPreview = false
     let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
-    let second = HerdrServer(id: "box1", name: "Studio server", kind: .ssh, address: HerdrServer.loopback(port: HerdrServer.defaultPort), sshHost: "studio.example.com", sshUser: "deploy")
-    store.saveHerdrServer(store.herdrServers[0], token: nil); store.saveHerdrServer(second, token: nil)
-    let states = HeadlessHerdrShots.updateStates(first: store.herdrServers[0].id, second: second.id)
+    let server = HerdrServer(id: "box1", name: "Studio server", kind: .ssh, address: HerdrServer.loopback(port: HerdrServer.defaultPort), sshHost: "studio.example.com", sshUser: "deploy")
+    store.saveHerdrServer(server, token: nil)
+    let states = HeadlessHerdrShots.updateStates(server: server.id)
     #expect(states.count == HeadlessHerdrShots.updates.count)
     var sizes: [Int] = []
     for (index, shown) in states.enumerated() {

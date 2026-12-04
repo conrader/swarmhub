@@ -117,18 +117,8 @@ struct WorkspaceTerminals: View {
                 }
                 Text(selected?.title ?? group.map { $0.name + " terminals" } ?? "Live terminals").font(.headline)
                 Spacer()
-                if selected == nil, server != SampleWorkspace.server {
-                    Picker("Workspace", selection: Binding(get: { server.id }, set: { id in
-                        if let next = store.herdrServer(id: id) {
-                            terminals = []
-                            problem = nil
-                            loaded = false
-                            navigate(to: nil, on: next)
-                        }
-                    })) {
-                        ForEach(store.herdrServers) { Text($0.name).tag($0.id) }
-                    }.labelsHidden().fixedSize()
-                } else if !docked { Text(server.name).foregroundStyle(.secondary) }
+                // One server: no workspace picker; the server's name says where these terminals are.
+                if !docked { Text(server.name).foregroundStyle(.secondary) }
                 if docked {
                     Button {
                         openWindow(value: TerminalBrowserRequest(server: server, target: selected, groupID: request.groupID, floating: true))

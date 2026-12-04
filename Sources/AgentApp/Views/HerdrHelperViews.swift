@@ -102,7 +102,6 @@ struct SidebarTerminalButton: View {
     @EnvironmentObject private var store: AppStore
     let bot: Bot
     let target: LiveTerminal
-    var avatarSize: CGFloat? = nil
 
     var body: some View {
         let server = store.herdrServer(for: bot)
@@ -110,13 +109,8 @@ struct SidebarTerminalButton: View {
         Button {
             store.previewInInspector(.init(server: server, target: target), fallbackBot: bot)
         } label: {
-            Group {
-                if let avatarSize {
-                    AvatarTerminalBadge(avatarSize: avatarSize)
-                } else {
-                    Image(systemName: "terminal").font(.caption).foregroundStyle(.secondary)
-                }
-            }.frame(width: 24, height: 24)
+            Image(systemName: "terminal").font(.caption).foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
                 .background(selected ? AppColor.selection : Color.clear, in: RoundedRectangle(cornerRadius: 4))
                 .contentShape(Rectangle())
         }
@@ -309,17 +303,17 @@ struct NativeThreadDuration: View {
             // The sidebar, header and task card change seconds on the same session boundary.
             let start = Date(timeIntervalSince1970: Double(thread.createdMs) / 1000)
             TimelineView(.periodic(from: start, by: 1)) { tick in
-                caption(state, end: (tick.date.timeIntervalSince1970 * 1000).rounded())
+                caption(state, now: Int64((tick.date.timeIntervalSince1970 * 1000).rounded()))
             }
         } else {
-            caption(state, end: thread.completedMs.map { Double($0) })
+            caption(state, now: nil)
         }
     }
 
-    @ViewBuilder private func caption(_ state: String, end: Double?) -> some View {
+    @ViewBuilder private func caption(_ state: String, now: Int64?) -> some View {
         let status = showsStatus ? HerdrClient.NativeThread.statusLabel(state) : nil
-        if thread.createdMs > 0, let end, state == "working" || end >= Double(thread.createdMs) {
-            let elapsed = ActivityCopy.duration(max(0, end - Double(thread.createdMs)) / 1000, compact: true)
+        if let ms = thread.elapsedMs(nowMs: now, state: state) {
+            let elapsed = ActivityCopy.duration(Double(ms) / 1000, compact: true)
             Text(verbatim: [status, elapsed].compactMap { $0 }.joined(separator: " · "))
         } else if let status {
             Text(verbatim: status)

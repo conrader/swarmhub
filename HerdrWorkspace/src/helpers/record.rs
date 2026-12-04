@@ -53,7 +53,7 @@ pub(super) struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) sidebar_summary: Option<String>,
     #[serde(skip)]
-    launch_key: String,
+    pub(super) launch_key: String,
     started_ms: i64,
     /// `live` in the HTTP list. For the agent's commands also `finished`, `gone` (Core no longer has the
     /// terminal), `starting` (no terminal yet) and `failed` (it never got one).
@@ -89,6 +89,14 @@ impl View {
             if self.working() { self.sidebar_summary = Some(activity.label); }
         }
         Ok(())
+    }
+
+    pub(super) fn launch_key(&self) -> &str {
+        &self.launch_key
+    }
+
+    pub(super) fn hard(&self) -> bool {
+        self.difficulty == "hard"
     }
 
     pub(super) fn answer_id(&self) -> Option<i64> {
@@ -498,18 +506,19 @@ pub(super) fn any(history: &History) -> Result<bool, StoreError> {
 
 /// The running helpers among `agents` whose time is up: the ones to stop. One that answered its latest task
 /// before `answered_before_ms` and is not working again; or one that was given its latest task before
-/// `asked_before_ms` and has not answered it, whether it is stuck at a prompt or still working. A follow-up is a
-/// new task, so both times count again from it.
+/// `asked_before_ms` (the second time for a hard helper) and has not answered it, whether it is stuck at a prompt or still working. A follow-up is a
+/// new task, so both times count again from it. With each, the task it went unanswered on and whether it is a hard
+/// helper, if that is why.
 pub(super) fn overdue<'a>(
     history: &History,
     core_id: &str,
     agents: &'a [Terminal],
     answered_before_ms: i64,
-    asked_before_ms: i64,
-) -> Result<Vec<&'a Terminal>, StoreError> {
+    asked_before_ms: (i64, i64),
+) -> Result<Vec<(&'a Terminal, Option<(i64, bool)>)>, StoreError> {
     let db = history.db()?;
     let mut helper = db.prepare_cached(
-        "SELECT j.id FROM helpers h JOIN journal j ON j.id=h.launch
+        "SELECT j.id,h.difficulty='hard' FROM helpers h JOIN journal j ON j.id=h.launch
          WHERE j.launch_key=?1 AND j.core_id=?2",
     )?;
     let mut latest_task = db.prepare_cached(
@@ -526,12 +535,13 @@ pub(super) fn overdue<'a>(
         let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else {
             continue;
         };
-        let launch: Option<i64> = helper
-            .query_row(params![key, core_id], |row| row.get(0))
+        let launch: Option<(i64, bool)> = helper
+            .query_row(params![key, core_id], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
-        let Some(launch) = launch else {
+        let Some((launch, hard)) = launch else {
             continue;
         };
+        let asked_before_ms = if hard { asked_before_ms.1 } else { asked_before_ms.0 };
         let (task, asked_ms): (i64, i64) = latest_task.query_row(
             params![launch, core_id, agent.address, agent.created_ms],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -543,12 +553,10 @@ pub(super) fn overdue<'a>(
             .status
             .as_ref()
             .is_some_and(|status| status.state == "working");
-        let up = match answered_ms {
-            Some(answered_ms) => !working && answered_ms <= answered_before_ms,
-            None => asked_ms <= asked_before_ms,
-        };
-        if up {
-            due.push(agent);
+        match answered_ms {
+            Some(answered_ms) if !working && answered_ms <= answered_before_ms => due.push((agent, None)),
+            None if asked_ms <= asked_before_ms => due.push((agent, Some((task, hard)))),
+            _ => {}
         }
     }
     Ok(due)
@@ -899,10 +907,10 @@ mod tests {
         assert!(any(&history).unwrap());
         let answered_at = listed[0].reply.as_ref().unwrap().at_ms;
         let due = |agents: &[Terminal], answered_before: i64, asked_before: i64| -> Vec<String> {
-            overdue(&history, "core", agents, answered_before, asked_before)
+            overdue(&history, "core", agents, answered_before, (asked_before, asked_before))
                 .unwrap()
                 .iter()
-                .map(|agent| agent.address.clone())
+                .map(|(agent, _)| agent.address.clone())
                 .collect()
         };
         const NEVER: i64 = i64::MIN;
@@ -969,6 +977,26 @@ mod tests {
         history.db().unwrap().execute("UPDATE journal SET state='not_sent' WHERE id=?1", [missed]).unwrap();
         let listed = views(&history, "core", &parent, &everyone, 50, 0).unwrap();
         assert_eq!(listed[0].current_task.as_deref(), Some("And the folders?"));
+    }
+
+    #[test]
+    fn a_hard_helper_has_its_own_time_without_an_answer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        let (_, parent) = history.start_launch("core", "lead", "Lead", None, "{}", "").unwrap().unwrap();
+        let mut hard = wanted(&parent, Some("deep"));
+        hard.difficulty = Difficulty::Hard;
+        let admitted = admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &hard).unwrap().unwrap();
+        let live = terminal("t8", &admitted.key, "live", Some("working"));
+        history.finish(admitted.record, DeliveryState::Sent, None, Some(&live)).unwrap();
+        let agents = [live];
+        let due = |others: i64, hard: i64| {
+            overdue(&history, "core", &agents, i64::MIN, (others, hard)).unwrap().len()
+        };
+        let later = now() + 1_000;
+        assert_eq!(due(later, i64::MIN), 0);
+        assert_eq!(due(i64::MIN, later), 1);
     }
 
     #[test]

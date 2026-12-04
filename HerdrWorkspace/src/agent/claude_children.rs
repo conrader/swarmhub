@@ -171,11 +171,18 @@ impl Record {
     }
 }
 
+/// Whether an event may add a thread for a child not seen before. Only Claude's Agent tool starts a sub-agent:
+/// its call and its SubagentStart. Claude Code's own side agents (the next message it suggests to the person,
+/// for one) stop without a start, so their stop, tools and shell output add nothing.
+#[derive(Clone, Copy, PartialEq)]
+enum Seen { Starts, Known }
+
 fn update(
     journal: &Path,
     key: &str,
     session: &str,
     child: &str,
+    seen: Seen,
     apply: impl FnOnce(&mut Record),
 ) -> rusqlite::Result<()> {
     if !identifier(session) || !identifier(child) || child == session {
@@ -202,6 +209,7 @@ fn update(
         Some(raw) => serde_json::from_str(raw).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         })?,
+        None if seen == Seen::Known => return Ok(()),
         None => Record {
             session: session.into(),
             created: history::now(),
@@ -225,13 +233,19 @@ fn update(
 pub(super) fn hook() -> Result<(), Box<dyn std::error::Error>> {
     let (journal, key) = super::session()?;
     let e: Value = serde_json::from_str(&super::read_input(super::MAX_HOOK)?)?;
+    Ok(apply(&journal, &key, &e)?)
+}
+
+/// Record one Claude Code hook event about a sub-agent of the session.
+fn apply(journal: &Path, key: &str, e: &Value) -> rusqlite::Result<()> {
     let Some(session) = e["session_id"].as_str() else {
         return Ok(());
     };
     match e["hook_event_name"].as_str() {
         Some("SubagentStart" | "SubagentStop") => {
             if let Some(child) = e["agent_id"].as_str() {
-                update(&journal, &key, session, child, |row| {
+                let seen = if e["hook_event_name"] == "SubagentStart" { Seen::Starts } else { Seen::Known };
+                update(journal, key, session, child, seen, |row| {
                     if let Some(role) = text(&e["agent_type"], 120) {
                         row.role = role;
                     }
@@ -254,7 +268,7 @@ pub(super) fn hook() -> Result<(), Box<dyn std::error::Error>> {
                 && e["tool_input"]["task_id"] == child
                 && let Some(call) = e["tool_use_id"].as_str().filter(|id| identifier(id))
             {
-                update(&journal, &key, session, child, |row| row.stop(call))?;
+                update(journal, key, session, child, Seen::Known, |row| row.stop(call))?;
             }
         }
         Some("PostToolUse") if e["tool_name"] == "SendMessage" => {
@@ -263,7 +277,7 @@ pub(super) fn hook() -> Result<(), Box<dyn std::error::Error>> {
                 && let Some(child) = result["resumedAgentId"].as_str()
                 && let Some(task) = text(&e["tool_input"]["message"], 8_000)
             {
-                update(&journal, &key, session, child, |row| {
+                update(journal, key, session, child, Seen::Known, |row| {
                     row.resume_assignment(Assignment { prompt_id: text(&e["prompt_id"], 128), task },
                                           text(&e["tool_use_id"], 128));
                 })?;
@@ -273,7 +287,7 @@ pub(super) fn hook() -> Result<(), Box<dyn std::error::Error>> {
             let result = &e["tool_response"];
             let input = &e["tool_input"];
             if let Some(child) = result["agentId"].as_str() {
-                update(&journal, &key, session, child, |row| {
+                update(journal, key, session, child, Seen::Starts, |row| {
                     if let Some(parent) = e["agent_id"]
                         .as_str()
                         .filter(|p| identifier(p) && *p != child)
@@ -293,6 +307,10 @@ pub(super) fn hook() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if let Some(model) = text(&result["resolvedModel"], 120) {
                         row.model = Some(model);
+                    }
+                    // A foreground call returns when its sub-agent is done, even if its start and stop were lost.
+                    if result["status"] == "completed" {
+                        row.ended.get_or_insert_with(history::now);
                     }
                 })?;
             }
@@ -327,9 +345,16 @@ pub(super) fn shell() -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Some(terminal) = ChildCommandOutput::new(&event.tool_input.command, &output) {
         let (journal, key) = super::session()?;
-        update(&journal, &key, &event.session_id, &child, |record| record.terminal = Some(terminal))?;
+        update(&journal, &key, &event.session_id, &child, Seen::Known, |record| record.terminal = Some(terminal))?;
     }
     Ok(())
+}
+
+/// Whether a saved thread row is shown. Before only Agent-tool sub-agents were recorded, a side agent's stop saved
+/// a row with no task that ended as it began; such a row is no sub-agent of the bot.
+pub(crate) fn listed(row: &Value) -> bool {
+    !(row["runtime"] == "claude" && row["task"] == "" && row["state"] != "working"
+        && row["created_ms"].is_i64() && row["created_ms"] == row["completed_ms"])
 }
 
 pub(crate) fn step(
@@ -344,7 +369,7 @@ pub(crate) fn step(
     if !identifier(call) {
         return;
     }
-    let _ = update(journal, key, session, child, |r| {
+    let _ = update(journal, key, session, child, Seen::Known, |r| {
         if let Some(step) = r.steps.iter_mut().find(|s| s.call == call) {
             if state != "Running" && step.state == "Running" {
                 step.state = state.into();
@@ -410,6 +435,83 @@ mod tests {
         }
     }
 
+    fn journal_with_launch(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = tmp.path().join("journal");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE journal(id INTEGER PRIMARY KEY, launch_key TEXT UNIQUE);
+                          INSERT INTO journal VALUES(1,'owner');").unwrap();
+        db.execute_batch(include_str!("../migrate-codex-children.sql")).unwrap();
+        db.execute_batch(include_str!("../migrate-claude-children.sql")).unwrap();
+        path
+    }
+
+    /// A bot's turn as Claude Code reports it: the person's messages, Claude Code's own side agents (a suggested
+    /// next message for the person, with no SubagentStart and no Agent tool call) and one real Agent-tool sub-agent.
+    #[test]
+    fn only_agent_tool_sub_agents_become_threads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = journal_with_launch(&tmp);
+        let event = |v: Value| apply(&path, "owner", &v).unwrap();
+        event(json!({"session_id":"session","hook_event_name":"UserPromptSubmit","prompt":"hand it to Jarvis"}));
+        event(json!({"session_id":"session","hook_event_name":"SubagentStart","agent_id":"real","agent_type":"general-purpose"}));
+        step(&path, "owner", "session", "real", "call-1", "Read notes.md".into(), "Running");
+        // Claude Code's side agent: stops without a start, its last message is what it suggests the person types.
+        event(json!({"session_id":"session","hook_event_name":"SubagentStop","agent_id":"aside","last_assistant_message":"hand it to Jarvis"}));
+        step(&path, "owner", "session", "aside", "call-2", "Read notes.md".into(), "Done");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        event(json!({"session_id":"session","hook_event_name":"SubagentStop","agent_id":"real","agent_type":"general-purpose",
+                     "last_assistant_message":"Found three notes."}));
+        event(json!({"session_id":"session","hook_event_name":"PostToolUse","tool_name":"Agent","tool_use_id":"toolu_1",
+                     "tool_input":{"description":"Find notes","prompt":"Find the release notes"},
+                     "tool_response":{"agentId":"real","status":"completed"}}));
+        event(json!({"session_id":"session","hook_event_name":"UserPromptSubmit","prompt":"ok"}));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let rows: Vec<Value> = db.prepare("SELECT summary FROM native_children WHERE runtime='claude'").unwrap()
+            .query_map([], |r| r.get::<_, String>(0)).unwrap()
+            .map(|s| serde_json::from_str(&s.unwrap()).unwrap()).collect();
+        assert_eq!(rows.len(), 1, "only the Agent-tool sub-agent is a thread: {rows:?}");
+        let real = &rows[0];
+        assert_eq!((real["id"].as_str(), real["name"].as_str(), real["state"].as_str()),
+                   (Some("real"), Some("Find notes"), Some("answered")));
+        assert_eq!((real["task"].as_str(), real["reply"].as_str()), (Some("Find the release notes"), Some("Found three notes.")));
+        let (created, completed) = (real["created_ms"].as_i64().unwrap(), real["completed_ms"].as_i64().unwrap());
+        assert!(completed > created, "its duration runs from SubagentStart to SubagentStop: {created}..{completed}");
+    }
+
+    /// A foreground Agent call whose SubagentStart was lost: its stop adds nothing, so the completed receipt
+    /// closes the row it creates instead of leaving it working for ever.
+    #[test]
+    fn a_completed_agent_receipt_closes_a_sub_agent_whose_start_was_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = journal_with_launch(&tmp);
+        let event = |v: Value| apply(&path, "owner", &v).unwrap();
+        event(json!({"session_id":"session","hook_event_name":"SubagentStop","agent_id":"lost","last_assistant_message":"Done."}));
+        event(json!({"session_id":"session","hook_event_name":"PostToolUse","tool_name":"Agent","tool_use_id":"toolu_2",
+                     "tool_input":{"description":"Check links","prompt":"Check the links"},
+                     "tool_response":{"agentId":"lost","status":"completed"}}));
+        event(json!({"session_id":"session","hook_event_name":"PostToolUse","tool_name":"Agent","tool_use_id":"toolu_3",
+                     "tool_input":{"description":"Watch CI","prompt":"Watch CI","run_in_background":true},
+                     "tool_response":{"agentId":"background","status":"async_launched"}}));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let state = |id: &str| db.query_row("SELECT json_extract(summary,'$.state') FROM claude_children WHERE thread=?1",
+                                            [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(state("lost"), "finished");
+        assert_eq!(state("background"), "working");
+    }
+
+    #[test]
+    fn rows_saved_for_side_agents_before_the_fix_are_not_listed() {
+        let side = json!({"runtime":"claude","name":"Claude agent","task":"","reply":"ok","state":"answered",
+                          "created_ms":1796368686508_i64,"completed_ms":1796368686508_i64});
+        assert!(!listed(&side));
+        let real = json!({"runtime":"claude","name":"Find notes","task":"Find the release notes","reply":"Done","state":"answered",
+                          "created_ms":1000,"completed_ms":6000});
+        assert!(listed(&real));
+        let working = json!({"runtime":"claude","name":"Explore","task":"","reply":"","state":"working","created_ms":1000,"completed_ms":null});
+        assert!(listed(&working));
+        assert!(listed(&json!({"runtime":"codex","task":"","created_ms":5,"completed_ms":5})));
+    }
+
     #[test]
     fn each_launch_keeps_its_own_child_and_late_receipts_preserve_the_answer() {
         let tmp = tempfile::tempdir().unwrap();
@@ -424,22 +526,22 @@ mod tests {
             .unwrap();
         db.execute_batch(include_str!("../migrate-claude-children.sql"))
             .unwrap();
-        update(&path, "owner", "session", "child", |r| {
+        update(&path, "owner", "session", "child", Seen::Starts, |r| {
             r.reply = "original".into();
             r.ended = Some(5);
         })
         .unwrap();
         for _ in 0..2 {
-            update(&path, "owner", "session", "child", |r| {
+            update(&path, "owner", "session", "child", Seen::Starts, |r| {
                 r.task = "Late assignment".into()
             })
             .unwrap();
         }
-        update(&path, "owner", "different-session", "child", |r| {
+        update(&path, "owner", "different-session", "child", Seen::Starts, |r| {
             r.reply = "wrong".into()
         })
         .unwrap();
-        update(&path, "other", "session", "child", |r| {
+        update(&path, "other", "session", "child", Seen::Starts, |r| {
             r.task = "Other task".into()
         })
         .unwrap();

@@ -265,7 +265,7 @@ private func projectsRequestBody(_ request: URLRequest) -> [String: Any] {
     let defaults = isolatedDefaults(), store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
     store.saveHerdrServer(store.herdrServers[0], token: "t")
     let box = HerdrServer(id: "box1", name: "Box", kind: .ssh, address: HerdrServer.loopback(port: 8787), sshHost: "box.example.com", sshUser: "deploy")
-    store.saveHerdrServer(box, token: "t")
+    store.addLegacyHerdrServer(box, token: "t")
     let ada = Bot(name: "Ada", backend: .herdr); store.bots = [ada]
     let plain = try store.herdrBackend(for: ada)
     #expect(store.herdrProjects(for: ada).isEmpty && !store.herdrProjectsChanged(ada) && plain.projects.isEmpty && !plain.projectsChanged, "no project unless the person chose one")

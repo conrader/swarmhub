@@ -80,7 +80,8 @@ private final class PromptBridge: @unchecked Sendable {
             case "GET /api/approvals": return (200, ["pending": []])
             case "GET /api/agents/t7/9/output": return (200, ["text": screen])
             case "POST /api/agents/t7/9/end":
-                ended = true; ends.append("t7")
+                // An end only to start again signed in says so, so the server keeps the bot's hand-offs.
+                ended = true; ends.append(promptRequestBody(request)["relaunch"] as? Bool == true ? "t7 relaunch" : "t7")
                 return (200, [String: Any]())
             case let line where line.hasPrefix("GET /api/runtime-account"): return (200, account)
             default: return (404, ["error": "no route"])
@@ -481,7 +482,7 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         #expect(bridge.ends.all.isEmpty && store.hasWaitingTurn(in: bot) && backend.calls.all == ["send:First"])
         bridge.signedIn()
         #expect(await store.resumeAfterSignIn(for: bot, in: nil, agent: ref))
-        #expect(bridge.ends.all == ["t7"] && store.herdrPrompt(for: bot, in: nil) == nil)
+        #expect(bridge.ends.all == ["t7 relaunch"] && store.herdrPrompt(for: bot, in: nil) == nil)
         try await backend.calls.wait(ceiling: .seconds(15)) { $0 == ["send:First", "send:First"] }
         await backend.emit(.token("One"), .completed); await backend.end()
         try await waitUntil { !store.anyTurnRunning && !store.hasWaitingTurn(in: bot) }

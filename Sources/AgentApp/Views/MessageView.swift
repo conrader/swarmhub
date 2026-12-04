@@ -4,7 +4,7 @@ enum UserBubbleAppearance {
     case standard, pending, unconfirmed
 
     init(_ message: ChatMessage) {
-        if message.isQueuedUserMessage { self = .pending; return }
+        if message.isQueuedUserMessage || message.isHeldForBurst { self = .pending; return }
         switch message.metadata[SteerKey.correction] {
         case "stopping": self = .pending; return
         case "stopped", "followup": self = .standard; return
@@ -65,6 +65,9 @@ struct MessageView: View {
                         Text(quote).lineLimit(2)
                     }.font(.caption).foregroundStyle(.secondary).help(quote)
                 }
+                if let automatic = ChoiceReply.automaticCaption(message) {
+                    Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
+                }
                 if let caption = SteerCopy.caption(message) {
                     Label(caption, systemImage: "arrow.turn.down.right").font(.caption2).foregroundStyle(.secondary)
                 }
@@ -83,7 +86,7 @@ struct MessageView: View {
                                 .fixedSize().help(shownDate.formatted(date: .complete, time: .standard))
                         }.accessibilityElement(children: .combine)
                         Spacer(minLength: 4)
-                        if offersActions { actions }
+                        if offersActions && !message.isHeldForBurst { actions }
                     }
                 }
                 if !message.attachments.isEmpty { AttachmentThumbnails(attachments: message.attachments) }
@@ -111,6 +114,18 @@ struct MessageView: View {
                         Text(store.busyWaitLine(for: message, now: context.date) ?? "")
                             .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     }
+                }
+                // Instant delivery status under a message just sent, and the bot's quick sentence under it.
+                let statusNow = store.now()
+                if store.deliveryStatusLine(for: message, now: statusNow) != nil {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(store.deliveryStatusLine(for: message, now: context.date) ?? "")
+                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+                if message.role == .user, let sentence = message.metadata[QuickAckKey.sentence], !sentence.isEmpty {
+                    Text("\(store.recentBot(holding: message)?.name ?? ""): \(sentence)").font(.caption.italic()).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("chat.quickAck")
                 }
                 if message.role == .system, let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer) }
                 if let bot = reviewBot, message.role == .assistant {
@@ -146,7 +161,7 @@ struct MessageView: View {
                     HStack(spacing: 3) { ForEach(message.reactions, id: \.self) { emoji in Button { store.toggleReaction(emoji, on: message) } label: { Text(emoji).font(.caption).padding(4).background(AppColor.card, in: Capsule()).overlay(Capsule().stroke(AppColor.separator)) }.buttonStyle(.plain).help("Remove tapback") } }
                 }
                 if TurnStateFooter.isShown(for: message) { TurnStateFooter(message: message) }
-                if !showsHeading && offersActions && !message.isQueuedUserMessage { actions }
+                if !showsHeading && offersActions && !message.isQueuedUserMessage && !message.isHeldForBurst { actions }
             }
             if !mine { Spacer(minLength: 80) }
         }.padding(.horizontal, 28).padding(.vertical, message.isQueuedUserMessage ? 3 : 10)
@@ -228,17 +243,15 @@ struct MessageView: View {
             if !message.content.isEmpty {
                 let bubble = UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 10,
                                                     bottomTrailingRadius: 3, topTrailingRadius: 10)
-                let appearance = UserBubbleAppearance(message)
+                let style = UserBubbleStyle(message)
                 MessageBubbleLayout { UserMessageText(projection: message.userText) }
                     .font(.body).lineSpacing(3)
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(appearance == .standard ? userBubbleFill : AnyShapeStyle(AppColor.card), in: bubble)
+                    .background(userBubbleFill, in: bubble)
                     .background(AppColor.chat, in: bubble)
                     .overlay {
-                        if appearance == .pending {
-                            bubble.strokeBorder(AppColor.separator, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                        } else if appearance == .unconfirmed {
-                            bubble.strokeBorder(AppColor.separator, lineWidth: 1)
+                        if style.outline == .failed {
+                            bubble.strokeBorder(AppColor.caution, lineWidth: 1)
                         } else {
                             bubble.strokeBorder(.tint.opacity(0.24), lineWidth: 1)
                         }

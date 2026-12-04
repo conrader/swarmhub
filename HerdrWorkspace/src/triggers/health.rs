@@ -118,7 +118,7 @@ pub(crate) async fn run_probe(client: &reqwest::Client, cfg: &HealthProbeConfig,
         HealthProbeConfig::Systemd { unit } => {
             let unit_owned = unit.clone();
             let state = tokio::task::spawn_blocking(move || {
-                Command::new("systemctl")
+                crate::no_token(&mut Command::new("systemctl"))
                     .args(["is-active", &unit_owned])
                     .output()
                     .ok()

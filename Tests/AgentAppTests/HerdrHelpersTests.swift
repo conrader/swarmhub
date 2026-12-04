@@ -389,7 +389,7 @@ private let listingJSON = """
     let store = helperStore()
     let server = HerdrServer(id: "remote", name: "Studio", kind: .ssh, address: HerdrServer.loopback(port: 8787),
                              sshHost: "studio.test", sshUser: "deployed")
-    store.saveHerdrServer(server, token: "workspace-token")
+    store.addLegacyHerdrServer(server, token: "workspace-token")
     let remote = Bot(name: "Remote", backend: .herdr), peer = Bot(name: "Peer", backend: .herdr)
     let local = Bot(name: "Local", backend: .herdr)
     store.bots = [remote, peer, local]
@@ -422,9 +422,9 @@ private let listingJSON = """
     store.bots = [parent]
     let finished = LockedValue(false)
     let raw = """
-        {"core":"c","parent":{"address":"p","created_ms":4},"helpers":[],"gemini_threads":[
-        {"id":"a","runtime":"gemini","parent":"root","name":"Reader","model":"child-model","created_ms":1,"state":"working","task":"A","reply":""},
-        {"id":"b","runtime":"gemini","parent":"root","name":"Reader","model":"child-model","created_ms":2,"state":"answered","task":"B","reply":"B finished"}]}
+        {"core":"c","parent":{"address":"p","created_ms":4},"helpers":[],"opencode_threads":[
+        {"id":"a","runtime":"opencode","parent":"root","name":"Reader","model":"child-model","created_ms":1,"state":"working","task":"A","reply":""},
+        {"id":"b","runtime":"opencode","parent":"root","name":"Reader","model":"child-model","created_ms":2,"state":"answered","task":"B","reply":"B finished"}]}
         """
     let list = try decoded(HerdrClient.Helpers.self, raw)
     let http = MockHTTPProtocol.serve { request in
@@ -432,14 +432,14 @@ private let listingJSON = """
         if path == "/api/workspace" {
             return (200, ["core":"c","agents":[],"templates":[
                 ["name":"other","runtime":["harness":"Antigravity","display_name":"Gemini"]],
-                ["name":"gemini","model_agent":"Gemini CLI","runtime":["harness":"Gemini CLI"]]]])
+                ["name":"opencode","model_agent":"OpenCode","runtime":["harness":"OpenCode"]]]])
         }
         guard request.url?.query == "core=c" else { return (400, [:]) }
         switch path {
         case "/api/agents/p/4/helpers": return (200, try! JSONSerialization.jsonObject(with: Data(raw.utf8)))
-        case "/api/agents/p/4/gemini-threads/a":
+        case "/api/agents/p/4/opencode-threads/a":
             return (200, ["state": finished.current ? "answered":"working", "transcript":finished.current ? "A finished":"A in progress"])
-        case "/api/agents/p/4/gemini-threads/b": return (200, ["state":"answered","transcript":"B finished"])
+        case "/api/agents/p/4/opencode-threads/b": return (200, ["state":"answered","transcript":"B finished"])
         default: return (404, [:])
         }
     }
@@ -454,7 +454,7 @@ private let listingJSON = """
     let first = try await store.promoteNativeHelper(a, of:parent)
     let second = try await store.promoteNativeHelper(b, of:parent)
     #expect(first !== second && first.name == "Reader" && second.name == "Reader 2")
-    #expect(store.herdrTemplate(for:first) == "gemini" && store.herdrModel(for:first) == "child-model")
+    #expect(store.herdrTemplate(for:first) == "opencode" && store.herdrModel(for:first) == "child-model")
     #expect(try await store.promoteNativeHelper(a, of:parent) === first)
     #expect(store.promotedBot(for:list.parent,core:list.core,parent:parent) == nil)
     #expect(first.promotedHelper?.awaitsReply == true && second.promotedHelper?.awaitsReply == false)

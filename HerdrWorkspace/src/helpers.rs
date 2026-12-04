@@ -37,12 +37,15 @@ pub(crate) mod cli;
 pub(crate) mod policy;
 mod record;
 mod native_threads;
+mod salvage;
 mod settings;
 mod spool;
+pub(crate) mod worktree;
 
 use record::{Admitted, RECENT_LAUNCHES, View, Wanted, admit, list_text, one_line, read_text, views};
 pub(crate) use record::{ParentRef, archived_parents, parents, session_parents};
 pub(crate) use spool::{ENV as SPOOL_ENV, directory as spool_directory};
+pub(crate) use salvage::SOURCE as STOPPED_SOURCE;
 
 #[cfg(test)]
 pub(crate) mod fixture {
@@ -63,7 +66,10 @@ pub(crate) mod fixture {
 }
 
 /// Room for a file an agent writes on a project's machine (`projects`); a helper's task is held to `TASK_LIMIT`.
-pub(crate) const REQUEST_LIMIT: usize = 256 * 1024;
+/// The most a review may carry of a branch's diff; a bigger one is refused with a message.
+pub(crate) const DIFF_LIMIT: usize = 2 * 1024 * 1024;
+/// A request line: a review's diff, which JSON may grow by escaping, and room for the rest.
+pub(crate) const REQUEST_LIMIT: usize = 2 * DIFF_LIMIT;
 pub(crate) const REPLY_LIMIT: usize = 256 * 1024;
 const TASK_LIMIT: usize = 12 * 1024;
 const NAME_LIMIT: usize = 20;
@@ -94,9 +100,22 @@ pub(crate) enum Action {
         difficulty: String,
         name: Option<String>,
         task: String,
-        /// With `--here`, the folder the command ran in. Without it the helper starts where the workspace
-        /// starts every agent.
+        /// With `--here` or `--worktree`, the folder the command ran in. Without it the helper starts where the
+        /// workspace starts every agent.
         cwd: Option<String>,
+        /// `helper start --review`: the workspace starts it on another provider than its author's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
+        /// With `review`: the branch's diff, which `task` (the base) is the name of. The workspace keeps it in
+        /// a private file, so an agent that may only write in its own folder can ask for a review too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
+        /// With `review`: the author's checkout as the agent saw it when it asked (`cli::fingerprint`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+        /// With `--worktree`: the helper starts in a new git worktree of the repository `cwd` is in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<worktree::Wanted>,
     },
     After { name: String, step: String },
     List,
@@ -130,6 +149,13 @@ pub(crate) struct Reply {
     stderr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit: Option<i32>,
+    /// For a review helper that has answered: the fingerprint of the author's checkout when it started. The
+    /// command recomputes it where the author works and refuses the verdict if the checkout changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<String>,
+    /// The author's folder the fingerprint was taken in: the check runs `git -C` there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_dir: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -142,6 +168,8 @@ pub(crate) struct Listing {
     stop_after_seconds: u64,
     /// Seconds after its latest task at which a helper that has not answered is stopped.
     stop_unanswered_after_seconds: u64,
+    /// The same for a hard helper.
+    stop_unanswered_hard_after_seconds: u64,
     /// Most recent answered assignment when its terminal has closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_result: Option<View>,
@@ -251,6 +279,16 @@ pub(crate) fn start_serving(w: Workspace) {
     if let Err(error) = spool::listen(w.clone()) {
         eprintln!("SwarmHub helper agents are unavailable to sandboxed agents: {error}");
     }
+    // Review diffs are source code: none stays more than a day. The first tick is at the start.
+    let reviews = cli::reviews_dir(w.history.file());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            cli::sweep_reviews(&reviews, Duration::from_secs(24 * 3600));
+        }
+    });
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(SWEEP);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -264,7 +302,7 @@ pub(crate) fn start_serving(w: Workspace) {
 /// Stops each helper whose time is up under the policy: it answered a while ago and is idle, or it has gone too
 /// long without answering. It goes by the saved tasks and replies and Core's terminal list alone, so a workspace
 /// restart changes nothing.
-async fn stop_answered(w: &Workspace) {
+pub(crate) async fn stop_answered(w: &Workspace) {
     if !record::any(&w.history).unwrap_or(false) {
         return;
     }
@@ -272,7 +310,8 @@ async fn stop_answered(w: &Workspace) {
     let (Ok(hello), Ok(agents)) = (w.core.identify().await, w.core.agents().await) else {
         return;
     };
-    let (answered, unanswered) = Policy::delays(w.history.file());
+    let answered = Policy::delays(w.history.file()).0;
+    let (unanswered, unanswered_hard) = Policy::unanswered(w.history.file());
     let before = |seconds: u64| {
         crate::history::now()
             .saturating_sub(i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX))
@@ -280,17 +319,50 @@ async fn stop_answered(w: &Workspace) {
     if let Err(error) = crate::bots::helper_followups::check(&w.history, &hello.core.id, &agents, followups) {
         eprintln!("Could not queue a helper follow-up: {error:?}");
     }
+    if let Err(error) = crate::session_metrics::close_ended_helpers(&w.history, &hello.core.id, &agents, &w.drafts) {
+        eprintln!("Could not record how long a helper ran: {error:?}");
+    }
     let Ok(due) = record::overdue(
         &w.history,
         &hello.core.id,
         &agents,
         before(answered),
-        before(unanswered),
+        (before(unanswered), before(unanswered_hard)),
     ) else {
         return;
     };
-    for helper in due {
+    for (helper, unanswered_task) in due {
+        if let Some((task, hard)) = unanswered_task {
+            save_last_output(w, helper, task, if hard { unanswered_hard } else { unanswered }).await;
+        }
         let _ = w.core.end(helper).await;
+    }
+}
+
+/// A helper about to be stopped for going `seconds` without an answer to `task`: what it did so far becomes its
+/// answer (`salvage`), so neither its work nor its saved follow-up is lost.
+async fn save_last_output(w: &Workspace, helper: &Terminal, task: i64, seconds: u64) {
+    let Some(key) = helper.launch_key() else { return };
+    let preview = w.drafts.preview(key).ok();
+    let draft = preview.as_ref().and_then(|preview| preview.draft.as_ref()).map(|draft| draft.text.clone());
+    let edited: Vec<String> = preview
+        .iter()
+        .flat_map(|preview| preview.tools.iter())
+        .map(crate::tool_activity::Call::label)
+        .filter(|label| label.starts_with("Edit · "))
+        .map(|label| label["Edit · ".len()..].to_owned())
+        .fold(Vec::new(), |mut names, name| {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+            names
+        });
+    let screen = w.core.output(helper).await.ok().map(|output| output.text);
+    let saved = salvage::saved_files(&w.history, key, task).unwrap_or_default();
+    // A helper's screen and draft may show a token it used; the saved answer never keeps it.
+    let text = crate::secret_mask::mask(&salvage::text(seconds, draft.as_deref(), screen.as_deref(), &saved, &edited));
+    if let Err(error) = salvage::save(&w.history, key, task, &text) {
+        eprintln!("Could not save a stopped helper's last output: {error:?}");
     }
 }
 
@@ -367,9 +439,18 @@ async fn perform(
             name,
             task,
             cwd,
+            review,
+            diff,
+            fingerprint,
+            worktree,
         } => {
-            let wanted = (difficulty.as_str(), name, task, cwd);
-            return start(w, request.launch, wanted, defer).await;
+            let diff = match (review, diff, fingerprint) {
+                (true, Some(diff), Some(fingerprint)) if valid_fingerprint(&fingerprint) => Some((diff, fingerprint)),
+                (true, ..) => return Err(NO_DIFF.into()),
+                (false, ..) => None,
+            };
+            let wanted = (difficulty.as_str(), name, task, cwd, worktree);
+            return start(w, request.launch, wanted, diff, defer).await;
         }
         Action::Project(ask) => {
             let core_id = registered(w, &request.launch).await;
@@ -474,13 +555,32 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
                 }
                 None => None,
             };
+            let saved = stored(w.history.db()).ok().and_then(|db| saved_check(&db, &helper.launch_key));
+            let mut text = read_text(
+                helper,
+                screen.as_ref().map(|(lines, text)| (*lines, &**text)),
+                {
+                    let (others, hard) = Policy::unanswered(w.history.file());
+                    if helper.hard() { hard } else { others }
+                },
+            );
+            // An ended helper's worktree that is still there (`worktree`): plain metadata, no git.
+            if !helper.live()
+                && let Some(left) = stored(w.history.db()).ok().and_then(|db| {
+                    let launch: i64 = db
+                        .query_row("SELECT id FROM journal WHERE launch_key=?1", [helper.launch_key()], |row| row.get(0))
+                        .ok()?;
+                    worktree::left_behind(&db, launch)
+                })
+            {
+                text.push('\n');
+                text.push_str(&left);
+            }
             Ok(Reply {
-                text: read_text(
-                    helper,
-                    screen.as_ref().map(|(lines, text)| (*lines, &**text)),
-                    Policy::delays(w.history.file()).1,
-                ),
+                text,
                 working: helper.working(),
+                check: saved.as_ref().map(|(check, _)| check.clone()),
+                check_dir: saved.map(|(_, folder)| folder),
                 ..Reply::default()
             })
         }
@@ -644,10 +744,82 @@ fn on_demand_candidates(
     candidates
 }
 
+/// Why no review helper was started. The bot reports it: merging unreviewed is the person's decision.
+fn no_reviewer(author: Option<&str>, tool_review: bool) -> String {
+    let cause = if author.is_none() {
+        "SwarmHub could not tell which AI provider you run on, so it cannot pick a different one".to_owned()
+    } else if tool_review {
+        format!("every tool call of yours must be reviewed, which only a Claude helper supports, and no helper the person allowed is a Claude one on another provider than your {}", author.unwrap_or_default())
+    } else {
+        "no helper tier the person allowed for helpers is on another AI provider than yours with quota left".to_owned()
+    };
+    format!("No review helper was started: {cause}. Say so in your report; whether to merge unreviewed is the person's decision, whatever your autonomy rules say.")
+}
+const NO_DIFF: &str = "A review needs the diff and a checkout fingerprint: update swarmhub-herdr; this client sent no diff or fingerprint.";
+
+/// The tier for a review helper: the first of `allowed` (the policy's tiers, easy first, then the fleet's
+/// fallback models: what the person let helpers use) on another provider than the author's (`author`, when
+/// known) that has quota and that Herdr can start. A provider that is only installed is never used: the code
+/// would go to a vendor nobody chose.
+fn review_tier(
+    author: Option<&str>,
+    allowed: &[Tier],
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+    out: &[(String, i64)],
+    tool_review: bool,
+) -> Option<Tier> {
+    allowed.iter().find(|tier| {
+        let provider = crate::bots::quota_fallback::provider(&tier.template);
+        provider.is_some()
+            && author.is_some()
+            && provider != author
+            && !crate::bots::quota_fallback::is_out(out, &tier.template)
+            && fit(templates, catalog, tier).is_ok()
+            // A bot that reviews every tool call can only have a helper whose runtime supports that.
+            && (!tool_review
+                || templates.iter().any(|t| t.name == tier.template && crate::runtimes::supports_tool_review(&t.command)))
+    }).cloned()
+}
+
+fn check_key(helper_key: &str) -> String {
+    format!("review_check:{helper_key}")
+}
+
+fn valid_fingerprint(text: &str) -> bool {
+    (1..=300).contains(&text.len()) && text.chars().all(|c| !c.is_control())
+}
+
+fn save_check(db: &rusqlite::Connection, helper_key: &str, fingerprint: &str, folder: &str) -> rusqlite::Result<()> {
+    db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![check_key(helper_key), fingerprint])?;
+    db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![format!("review_dir:{helper_key}"), folder])?;
+    Ok(())
+}
+
+/// The fingerprint and the folder kept for a review helper.
+fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<(String, String)> {
+    let get = |key: String| -> Option<String> {
+        db.query_row("SELECT value FROM bot_state WHERE key=?1", [key], |row| row.get(0)).optional().ok().flatten()
+    };
+    Some((get(check_key(helper_key))?, get(format!("review_dir:{helper_key}"))?))
+}
+
+/// Whether this launch is a review helper, whose verdict its author must read through the command.
+pub(crate) fn is_review(db: &rusqlite::Connection, helper_key: &str) -> bool {
+    saved_check(db, helper_key).is_some()
+}
+
 async fn start(
     w: &Workspace,
     key: String,
-    (difficulty, name, task, cwd): (&str, Option<String>, String, Option<String>),
+    (difficulty, name, task, cwd, worktree): (
+        &str,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<worktree::Wanted>,
+    ),
+    review: Option<(String, String)>,
     defer: bool,
 ) -> Result<(Reply, Option<Deferred>), String> {
     let core_id = registered(w, &key).await?;
@@ -696,7 +868,42 @@ async fn start(
         &templates,
         &catalog,
     );
-    let tier = tier.as_ref();
+    let reviewer;
+    let tier = if review.is_some() {
+        let db = stored(w.history.db())?;
+        let out = crate::bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
+        let settings = crate::bots::Settings::load(&db).unwrap_or_default();
+        let saved: Option<String> = db
+            .query_row("SELECT launch_template FROM journal WHERE launch_key=?1", [&key], |row| row.get(0))
+            .optional()
+            .map_err(|_| STORAGE)?
+            .flatten();
+        // The launch's own template, else the bot's runtime; unknown means no review.
+        let template = saved.or_else(|| match crate::bots::of_launch(&db, &key) {
+            Ok(crate::bots::Who::Bot(bot)) => Some(bot.template.clone()),
+            _ => None,
+        });
+        let author = template.as_deref().and_then(crate::bots::quota_fallback::provider);
+        let mut allowed: Vec<Tier> = policy.tier(Difficulty::Easy).ok().cloned().into_iter().collect();
+        allowed.extend(policy.tiers().map(|(_, tier)| tier.clone()));
+        allowed.extend(settings.fallback_models.iter().map(|m| Tier { template: m.template.clone(), model: m.model.clone() }));
+        reviewer = review_tier(author, &allowed, &templates, &catalog, &out, review_every_tool)
+            .ok_or_else(|| no_reviewer(author, review_every_tool))?;
+        &reviewer
+    } else {
+        tier.as_ref()
+    };
+    // The brief names a private file the workspace writes once the helper is admitted.
+    let (task, review_file, review_check) = match review {
+        Some((diff, check)) => {
+            if cwd.is_none() {
+                return Err("A review helper starts in the branch's folder: run `helper start --review` there.".into());
+            }
+            let (brief, file) = cli::ReviewFile::reserve(&cli::reviews_dir(w.history.file()), &task, &diff)?;
+            (brief, Some(file), Some((check, cwd.clone().unwrap_or_default())))
+        }
+        None => (task, None, None),
+    };
     let task = task.trim().to_owned();
     if task.len() > TASK_LIMIT || core::validate_task(&task).is_err() {
         return Err("Give the helper a task of up to 12 KB of plain text.".into());
@@ -710,6 +917,20 @@ async fn start(
     if cwd.as_deref().is_some_and(|path| !valid_folder(path)) {
         return Err("A helper cannot start in this folder. Leave out --here to start it in the workspace's agent folder.".into());
     }
+    // `--worktree`: the repository and branch are checked before the helper takes a place. No git runs here.
+    let worktree = match (worktree, cwd.as_deref()) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err("--worktree needs the folder the command runs in. Run it in the repository's folder.".into());
+        }
+        (Some(wanted), Some(from)) => {
+            let repo = worktree::repo(std::path::Path::new(from))?;
+            if let Some(branch) = &wanted.branch {
+                worktree::check_branch(branch)?;
+            }
+            Some((repo, wanted.branch))
+        }
+    };
     let folder = cwd
         .clone()
         .or_else(|| core::agent_cwd().ok().flatten())
@@ -791,14 +1012,46 @@ async fn start(
         template.name,
         tier.model
     );
+    // The helper makes its worktree itself, in its own sandbox: it starts in the repository's top folder.
+    let (cwd, folder, message, worktree_text) = match worktree {
+        None => (cwd, folder, message, String::new()),
+        Some((repo, branch)) => {
+            let plan = worktree::plan(repo, &name, &helper_key, branch);
+            let message = format!("{BRIEF} {} Task: {task}", plan.brief());
+            let remembered = stored(w.history.db())
+                .and_then(|db| worktree::remember(&db, record, &plan).map_err(|_| STORAGE.to_owned()));
+            if let Err(why) = remembered.and_then(|()| core::validate_task(&message).map_err(explain)) {
+                let _ = w.history.finish(record, DeliveryState::NotSent, Some(&why), None);
+                return Err(why);
+            }
+            let top = plan.repo.to_string_lossy().into_owned();
+            let text = format!(
+                "\nIt makes its own git worktree {} on the new branch {} first, works there, and removes both before it answers if it committed nothing; otherwise its answer names them for you to review and merge.",
+                plan.path().display(),
+                plan.branch
+            );
+            (Some(top.clone()), format!(" in {top}"), message, text)
+        }
+    };
     let template_name = template.name.clone();
     crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
     let stays = format!(
         "It is stopped {} seconds after it answers unless you send it a follow-up first, or after {} seconds without an answer; an answer stays readable.",
-        policy.stop_after_seconds, policy.stop_unanswered_after_seconds
+        policy.stop_after_seconds, policy.unanswered_after(difficulty)
     );
     let w = w.clone();
     let launch = async move {
+        if let Some(file) = &review_file
+            && let Err(reason) = file.write()
+        {
+            let _ = w.history.finish(record, DeliveryState::NotSent, Some(&reason), None);
+            return Err(reason);
+        }
+        if let Some((check, folder)) = &review_check
+            && let Ok(db) = w.history.db()
+        {
+            let _ = save_check(&db, &helper_key, check, folder);
+        }
         let journal = w
             .history
             .file()
@@ -845,6 +1098,9 @@ async fn start(
                 Ok::<_, String>((terminal.address, undelivered))
             }
             Err(error) => {
+                if let Some(file) = &review_file {
+                    file.remove();
+                }
                 let _ = crate::record_failure(&w.history, record, &error);
                 Err(format!(
                     "The helper could not be started: {}",
@@ -856,7 +1112,7 @@ async fn start(
     let next = next_step(&name);
     if defer {
         let text = format!(
-            "Starting helper {described}{folder}. It starts as soon as this command has returned.\n{next}\n{stays}"
+            "Starting helper {described}{folder}. It starts as soon as this command has returned.{worktree_text}\n{next}\n{stays}"
         );
         let deferred = Deferred {
             record,
@@ -878,10 +1134,10 @@ async fn start(
         .map_err(|_| "The helper launch was interrupted. Run `swarmhub-herdr helper list`.")??;
     let text = match undelivered {
         None => format!(
-            "Started helper {described} as {address}{folder}.\n{next}\n{stays}"
+            "Started helper {described} as {address}{folder}.{worktree_text}\n{next}\n{stays}"
         ),
         Some(reason) => format!(
-            "Started helper {described} as {address}{folder}, but its task was not delivered: {reason}.\nIt still counts as running. Look at it with: swarmhub-herdr helper read {name} --lines 30\nIf it waits at a prompt only a person should answer, stop it with `swarmhub-herdr helper stop {name}` and tell the user. Otherwise send the task again with `swarmhub-herdr helper send {name} TEXT`."
+            "Started helper {described} as {address}{folder}, but its task was not delivered: {reason}.{worktree_text}\nIt still counts as running. Look at it with: swarmhub-herdr helper read {name} --lines 30\nIf it waits at a prompt only a person should answer, stop it with `swarmhub-herdr helper stop {name}` and tell the user. Otherwise send the task again with `swarmhub-herdr helper send {name} TEXT`."
         ),
     };
     Ok((
@@ -948,8 +1204,10 @@ pub(crate) async fn listing(
         let mut stmt = db.prepare_cached("SELECT json_remove(c.summary,'$.details') FROM native_children c JOIN journal p ON p.id=c.launch
             WHERE p.launch_key=?1 ORDER BY c.thread DESC").map_err(StoreError::from)?;
         let rows = stmt.query_map([key], |r| r.get::<_,String>(0)).map_err(StoreError::from)?;
-        rows.map(|s| serde_json::from_str(&s.map_err(StoreError::from)?).map_err(|_| StoreError))
-            .collect::<Result<Vec<_>,_>>()
+        let mut rows = rows.map(|s| serde_json::from_str(&s.map_err(StoreError::from)?).map_err(|_| StoreError))
+            .collect::<Result<Vec<_>,_>>()?;
+        rows.retain(crate::agent::claude_children::listed);
+        Ok(rows)
     };
     let mut threads = load_threads()?;
     let native_work = threads.iter().any(|c| c["state"] == "working");
@@ -986,7 +1244,9 @@ pub(crate) async fn listing(
         .max().map(|(_, index)| index);
     let last_result = latest.filter(|&i| !helpers[i].live()).map(|i| helpers.remove(i));
     let (helpers, recent_sessions) = helpers.into_iter().partition(View::live);
-    let (stop_after_seconds, stop_unanswered_after_seconds) = Policy::delays(w.history.file());
+    let stop_after_seconds = Policy::delays(w.history.file()).0;
+    let (stop_unanswered_after_seconds, stop_unanswered_hard_after_seconds) =
+        Policy::unanswered(w.history.file());
     let (gemini_threads, threads): (Vec<_>, Vec<_>) = threads.into_iter().partition(|row| row["runtime"] == "gemini");
     let (opencode_threads, threads): (Vec<_>, Vec<_>) = threads.into_iter().partition(|row| row["runtime"] == "opencode");
     let (claude_threads, codex_threads) = threads.into_iter().partition(|row| row["runtime"] == "claude");
@@ -998,6 +1258,7 @@ pub(crate) async fn listing(
             .map(|policy| policy.max_running),
         stop_after_seconds,
         stop_unanswered_after_seconds,
+        stop_unanswered_hard_after_seconds,
         last_result,
         recent_sessions,
         codex_threads,
@@ -1063,6 +1324,76 @@ mod tests {
     }
 
     #[test]
+    fn a_review_helper_runs_on_another_provider_than_its_author() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let templates = [codex];
+        let codex_tier = Tier { template: "swarmhub-codex".into(), model: "gpt-6.1-sol".into() };
+        let allowed = [codex_tier.clone()];
+        let pick = |parent: Option<&str>, allowed: &[Tier], out: &[(String, i64)]| review_tier(parent, allowed, &templates, &catalog, out, false);
+        assert_eq!(pick(Some("Claude"), &allowed, &[]), Some(codex_tier.clone()));
+        // An author whose provider is unknown gets no review helper: it could be the same provider.
+        assert_eq!(pick(None, &allowed, &[]), None);
+        // The same provider as the author is never chosen, nor one out of quota.
+        assert_eq!(pick(Some("Codex"), &allowed, &[]), None);
+        assert_eq!(pick(Some("Claude"), &allowed, &[("Codex".into(), 1)]), None);
+        // An installed provider the person did not allow for helpers is never picked.
+        assert_eq!(pick(Some("Claude"), &[], &[]), None);
+        let claude_only = [Tier { template: "swarmhub-claude".into(), model: "sonnet".into() }];
+        assert_eq!(pick(Some("Claude"), &claude_only, &[]), None);
+        // The first allowed tier on another provider wins, whatever else is installed.
+        let both = [claude_only[0].clone(), codex_tier.clone()];
+        assert_eq!(pick(Some("Claude"), &both, &[]), Some(codex_tier));
+        // A bot that must review every tool call can only have a Claude helper: a Codex tier is skipped.
+        assert_eq!(review_tier(Some("Claude"), &allowed, &templates, &catalog, &[], true), None);
+    }
+
+    #[test]
+    fn a_refused_review_names_its_real_cause() {
+        let unknown = no_reviewer(None, false);
+        assert!(unknown.contains("could not tell which AI provider you run on"), "{unknown}");
+        let tools = no_reviewer(Some("Claude"), true);
+        assert!(tools.contains("every tool call") && tools.contains("Claude"), "{tools}");
+        let none = no_reviewer(Some("Claude"), false);
+        assert!(none.contains("allowed for helpers") && none.contains("another AI provider"), "{none}");
+        for text in [&unknown, &tools, &none] {
+            assert!(text.contains("No review helper was started") && text.contains("person's decision"), "{text}");
+            assert!(!text.contains("whether to merge before merging") && !text.contains("without"), "{text}");
+        }
+        assert!(NO_DIFF.contains("update swarmhub-herdr") && NO_DIFF.contains("sent no diff"));
+    }
+
+    #[test]
+    fn a_reviews_checkout_fingerprint_is_kept_with_the_helper_and_handed_back_on_read() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let db = history.db().unwrap();
+        assert_eq!(saved_check(&db, "helper-key"), None);
+        save_check(&db, "helper-key", "head=abc tree=def", "/work/repo").unwrap();
+        assert_eq!(saved_check(&db, "helper-key"), Some(("head=abc tree=def".to_owned(), "/work/repo".to_owned())));
+        assert!(is_review(&db, "helper-key") && !is_review(&db, "other-key"));
+        assert_eq!(saved_check(&db, "other-key"), None);
+        // Only a plain, short fingerprint is taken.
+        assert!(valid_fingerprint("head=abc ref=refs/heads/main tree=0f"));
+        assert!(!valid_fingerprint("") && !valid_fingerprint("a\nb") && !valid_fingerprint(&"x".repeat(400)));
+    }
+
+    #[test]
+    fn a_start_request_may_carry_a_review_flag() {
+        let plain: Request = serde_json::from_str(
+            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null}}"#,
+        )
+        .unwrap();
+        assert!(matches!(plain.action, Action::Start { review: false, .. }));
+        let review: Request = serde_json::from_str(
+            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null,"review":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(review.action, Action::Start { review: true, .. }));
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("review"), "{text}");
+    }
+
+    #[test]
     fn a_bots_helper_follows_its_quota_fallback() {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
         let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
@@ -1102,12 +1433,21 @@ mod tests {
             r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null}}"#,
         )
         .unwrap();
-        assert!(matches!(request.action, Action::Start { .. }));
+        assert!(matches!(request.action, Action::Start { worktree: None, .. }));
+        let request: Request = serde_json::from_str(
+            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":"/w","worktree":{"branch":"fix/a"}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            request.action,
+            Action::Start { worktree: Some(worktree::Wanted { branch: Some(ref branch) }), .. } if branch == "fix/a"
+        ));
         // The request has no place for a template or a model.
         for refused in [
             r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null,"model":"big"}}"#,
             r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null,"template":"x"}}"#,
             r#"{"launch":"k","model":"big","action":{"do":"list"}}"#,
+            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":"/w","worktree":{"path":"/x"}}}"#,
             r#"{"launch":"k","action":{"do":"launch"}}"#,
         ] {
             assert!(

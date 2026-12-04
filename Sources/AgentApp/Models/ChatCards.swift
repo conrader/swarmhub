@@ -4,13 +4,158 @@ import Foundation
 enum ChatBlock: Equatable {
     case markdown(String)
     case code(language: String, body: String)
-    /// Question with options; picking one sends it as the user's reply.
-    case choices(prompt: String, options: [String])
+    /// Question with options; picking one sends it as the user's reply. `fallback`: the option the app picks
+    /// when the person has not answered in time (`default:` and `deadline:` lines in the fence).
+    /// `recommended`: the option the bot recommends (its `recommended:` line), which the card marks.
+    case choices(prompt: String, options: [String], fallback: ChoiceFallback? = nil, recommended: String? = nil)
     case multiChoices(prompt: String, options: [String])
     /// Draft with inline Edit, Copy, and Send actions.
     case draft(DraftCard)
     case pageDraft(PageDraft)
     case image(alt: String, url: String)
+}
+
+/// What a `choices` card does when nobody answers: `minutes` after the reply that holds it ended, the workspace
+/// server sends `option` for the person, as their click would (`HerdrWorkspace/src/bots/card_defaults.rs`).
+/// Written in the fence as two lines, which do not show:
+///
+///     default: Revert #382 and release without it     (an option's text, or its number)
+///     deadline: 45m                                   (minutes; also 45, 2h, 1h30m)
+struct ChoiceFallback: Equatable, Hashable {
+    let option: String
+    let minutes: Int
+
+    func deadline(after posted: Date) -> Date { posted.addingTimeInterval(TimeInterval(minutes) * 60) }
+
+    /// "If you don't answer, Revert #382 in 45 min" — the time left, rounded up to the minute.
+    func notice(posted: Date, now: Date) -> String {
+        let left = deadline(after: posted).timeIntervalSince(now)
+        guard left > 0 else { return "If you don't answer, \(option) is sent for you now" }
+        return "If you don't answer, \(option) in \(Self.span(Int((left / 60).rounded(.up))))"
+    }
+
+    /// The only defaults the server sends for the person (`safe_default` in `HerdrWorkspace/src/bots/card_defaults.rs`,
+    /// the source of these lists; `ChoiceDeadlineTests` checks they match): exactly a safe phrase, optionally with one
+    /// reference (`#382`, `v0.8.153`), or a negated action ("Don't merge", "Nie wydawaj"). Any other default is shown
+    /// and never sent.
+    static let safe = ["hold", "wait", "do nothing", "not now", "postpone", "wstrzymaj", "poczekaj", "nic nie rób", "nie teraz", "odłóż"]
+    /// Undoing something named: safe only with its reference ("Revert #382").
+    static let undo = ["revert", "roll back", "cofnij"]
+    static let negations = ["don't", "do not"]
+    static let actions = ["merge", "release", "publish", "deploy", "push", "send"]
+    static let plNegation = "nie"
+    static let plActions = ["merguj", "wydawaj", "publikuj", "wdrażaj", "wypychaj", "wysyłaj"]
+
+    private static func reference(_ token: Substring) -> Bool {
+        if token.first == "#" { return token.count > 1 && token.dropFirst().allSatisfy { $0.isASCII && $0.isNumber } }
+        let parts = (token.first == "v" ? token.dropFirst() : token).split(separator: ".", omittingEmptySubsequences: false)
+        return (2...4).contains(parts.count) && parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }
+    }
+
+    var needsConsent: Bool {
+        // The server compares bytes: a decomposed "ó" never matches its list, so it is refused here too.
+        guard Array(option.unicodeScalars) == Array(option.precomposedStringWithCanonicalMapping.unicodeScalars) else { return true }
+        var text = option.lowercased().replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "‘", with: "'")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if text.hasSuffix(".") || text.hasSuffix("!") { text.removeLast() }
+        while text.last == " " { text.removeLast() }
+        func after(_ lead: String) -> Substring? {
+            guard text.hasPrefix(lead) else { return nil }
+            let rest = text.dropFirst(lead.count)
+            return rest.isEmpty || rest.first == " " ? rest : nil
+        }
+        func restOK(_ rest: Substring) -> Bool { rest.isEmpty || (rest.first == " " && Self.reference(rest.dropFirst())) }
+        func withReference(_ rest: Substring) -> Bool { rest.first == " " && Self.reference(rest.dropFirst()) }
+        if Self.safe.contains(where: { after($0).map(restOK) == true })
+            || Self.undo.contains(where: { after($0).map(withReference) == true }) { return false }
+        func negated(_ negations: [String], _ actions: [String]) -> Bool {
+            negations.contains { negation in
+                guard let rest = after(negation), rest.first == " " else { return false }
+                let words = rest.dropFirst().split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+                return actions.contains(String(words[0])) && (words.count == 1 || Self.reference(words[1]))
+            }
+        }
+        return !(negated(Self.negations, Self.actions) || negated([Self.plNegation], Self.plActions))
+    }
+    /// For a default that needs the person's OK: shown, never sent.
+    var consentNotice: String { "Suggested: \(option) (needs your answer; it is never chosen for you)" }
+
+    /// On a server that does not send defaults (older than level 4): the default, and no promise of when.
+    var unappliedNotice: String { "Suggested default: \(option) (this workspace server does not send it by itself)" }
+
+    /// "45 min", "2 h", "1 h 30 min".
+    static func span(_ minutes: Int) -> String {
+        let hours = minutes / 60, rest = minutes % 60
+        if hours == 0 { return "\(minutes) min" }
+        return rest == 0 ? "\(hours) h" : "\(hours) h \(rest) min"
+    }
+
+    /// The `default:`, `deadline:` or `recommended:` field a prompt line holds, with its value.
+    static func field(_ line: String) -> (key: String, value: String)? {
+        guard let colon = line.firstIndex(of: ":") else { return nil }
+        let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+        guard key == "default" || key == "deadline" || key == "recommended" else { return nil }
+        return (key, line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
+    }
+
+    /// Both lines, valid: the default names one of the options (its text, any case, or its number from 1) and the
+    /// deadline is from 1 minute to 7 days. Anything less is no default, and the lines stay in the question.
+    /// Only a `default:` line makes a default: a `recommended:` one is a mark and is never sent.
+    static func read(_ prompt: [String], options: [String]) -> ChoiceFallback? {
+        var chosen: String?, minutes: Int?
+        for line in prompt {
+            guard let (key, value) = field(line) else { continue }
+            switch key {
+            case "deadline": minutes = duration(value)
+            case "default": chosen = named(value, options: options)
+            default: break
+            }
+        }
+        guard let chosen, let minutes, (1...7 * 24 * 60).contains(minutes) else { return nil }
+        return ChoiceFallback(option: chosen, minutes: minutes)
+    }
+
+    /// The option the last `recommended:` line names, as the server reads it: a last line that names no option
+    /// means no recommendation.
+    static func recommended(_ prompt: [String], options: [String]) -> String? {
+        prompt.last { field($0)?.key == "recommended" }.flatMap { field($0).flatMap { named($0.value, options: options) } }
+    }
+
+    /// The option a field's value names: its text (any case, quotes dropped) or its number from 1.
+    private static func named(_ value: String, options: [String]) -> String? {
+        let wanted = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'"))
+        if let number = Int(wanted), options.indices.contains(number - 1) { return options[number - 1] }
+        return options.first { $0.caseInsensitiveCompare(wanted) == .orderedSame }
+    }
+
+    /// "45", "45m", "45 min", "2h", "2 hours", "1h30m" → minutes.
+    static func duration(_ text: String) -> Int? {
+        let text = text.lowercased().replacingOccurrences(of: " ", with: "")
+        if text.count <= 6, let plain = Int(text) { return plain }
+        var total = 0, number = "", rest = Substring(text)
+        var matched = false
+        while let first = rest.first {
+            if first.isASCII && first.isNumber { number.append(first); rest = rest.dropFirst(); continue }
+            guard number.count <= 6, let value = Int(number) else { return nil }
+            let units: [(String, Int)] = [("hours", 60), ("hour", 60), ("hrs", 60), ("hr", 60), ("h", 60),
+                                          ("minutes", 1), ("minute", 1), ("mins", 1), ("min", 1), ("m", 1)]
+            guard let (unit, scale) = units.first(where: { rest.hasPrefix($0.0) }) else { return nil }
+            let (product, overflowed) = value.multipliedReportingOverflow(by: scale)
+            let (sum, summed) = total.addingReportingOverflow(product)
+            guard !overflowed, !summed, sum <= 7 * 24 * 60 else { return nil }
+            total = sum; number = ""; matched = true
+            rest = rest.dropFirst(unit.count)
+        }
+        return matched && number.isEmpty ? total : nil
+    }
+
+    /// A reply that holds a card with a default: by the bots' rules, a question that blocks work.
+    static func blocksWork(_ content: String) -> Bool {
+        guard content.contains("```"), content.range(of: "deadline", options: .caseInsensitive) != nil else { return false }
+        return ChatCardParser.parseVisibleReply(content).contains {
+            if case .choices(_, _, .some, _) = $0 { true } else { false }
+        }
+    }
 }
 
 struct PageDraft: Codable, Equatable {
@@ -125,9 +270,15 @@ enum ChatCardParser {
                 if let option = listItem(line) { options.append(option) } else { prompt.append(line.trimmingCharacters(in: .whitespaces)) }
             }
             if language.lowercased() == "choices-multiple", closed, options.count >= 2, Set(options).count == options.count {
-                return .multiChoices(prompt: prompt.joined(separator: " "), options: options)
+                // Bots name a pick on every card; a multiple choice has none to mark, so the line just goes.
+                return .multiChoices(prompt: prompt.filter { ChoiceFallback.field($0)?.key != "recommended" }.joined(separator: " "), options: options)
             }
-            return language.lowercased() == "choices" && options.count >= 2 ? .choices(prompt: prompt.joined(separator: " "), options: options) : .code(language: language, body: body.joined(separator: "\n"))
+            // The default and its deadline are read only from a closed fence: a streaming card is not yet final.
+            let fallback = closed ? ChoiceFallback.read(prompt, options: options) : nil
+            let recommended = closed ? ChoiceFallback.recommended(prompt, options: options) : nil
+            if fallback != nil { prompt = prompt.filter { ChoiceFallback.field($0)?.key != "default" && ChoiceFallback.field($0)?.key != "deadline" } }
+            if recommended != nil { prompt = prompt.filter { ChoiceFallback.field($0)?.key != "recommended" } }
+            return language.lowercased() == "choices" && options.count >= 2 ? .choices(prompt: prompt.joined(separator: " "), options: options, fallback: fallback, recommended: recommended) : .code(language: language, body: body.joined(separator: "\n"))
         case "page-draft":
             let json = body.joined(separator: "\n")
             guard closed, let draft = try? JSONDecoder().decode(PageDraft.self, from: Data(json.utf8)),

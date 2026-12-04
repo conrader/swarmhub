@@ -24,6 +24,8 @@ pub(crate) const STOP_AFTER_RANGE: std::ops::RangeInclusive<u64> = 5..=86_400;
 /// How long a helper may go without answering its latest task before the workspace stops it.
 pub(crate) const STOP_UNANSWERED_AFTER_SECONDS: u64 = 1800;
 pub(crate) const STOP_UNANSWERED_AFTER_RANGE: std::ops::RangeInclusive<u64> = 60..=604_800;
+/// The same for a hard helper, unless the file says otherwise: long audits and builds take most of an hour.
+pub(crate) const STOP_UNANSWERED_HARD_AFTER_SECONDS: u64 = 7200;
 
 /// Why there is no policy to apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,11 +115,14 @@ pub(crate) struct Policy {
     /// working. Left out of the file: 1800.
     #[serde(default = "stop_unanswered_after_default")]
     pub stop_unanswered_after_seconds: u64,
+    /// The same for hard helpers. Left out of the file: the longer of `stop_unanswered_after_seconds` and 7200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_unanswered_hard_after_seconds: Option<u64>,
     difficulties: BTreeMap<Difficulty, Tier>,
 }
 
 /// Default concurrent helpers per agent when spawning on demand without a saved `helper-policy.json`.
-pub(crate) const DEFAULT_ON_DEMAND_MAX_RUNNING: usize = 3;
+pub(crate) const DEFAULT_ON_DEMAND_MAX_RUNNING: usize = 6;
 
 impl Policy {
     /// Synthesizes a safe default policy when no `helper-policy.json` has been written yet so bots
@@ -137,6 +142,7 @@ impl Policy {
             max_running: DEFAULT_ON_DEMAND_MAX_RUNNING,
             stop_after_seconds: STOP_AFTER_SECONDS,
             stop_unanswered_after_seconds: STOP_UNANSWERED_AFTER_SECONDS,
+            stop_unanswered_hard_after_seconds: None,
             difficulties,
         }
     }
@@ -176,6 +182,31 @@ impl Policy {
         )
     }
 
+    /// Seconds a helper of `difficulty` may go without answering its latest task.
+    pub(crate) fn unanswered_after(&self, difficulty: Difficulty) -> u64 {
+        match difficulty {
+            Difficulty::Hard => self.stop_unanswered_hard_after_seconds.unwrap_or(
+                self.stop_unanswered_after_seconds
+                    .max(STOP_UNANSWERED_HARD_AFTER_SECONDS),
+            ),
+            Difficulty::Easy | Difficulty::Medium => self.stop_unanswered_after_seconds,
+        }
+    }
+
+    /// How long a helper may go without an answer, for easy and medium helpers and for hard ones: also when there
+    /// is no usable policy to say so.
+    pub(crate) fn unanswered(journal: &Path) -> (u64, u64) {
+        Self::load(journal).map_or(
+            (STOP_UNANSWERED_AFTER_SECONDS, STOP_UNANSWERED_HARD_AFTER_SECONDS),
+            |policy| {
+                (
+                    policy.unanswered_after(Difficulty::Medium),
+                    policy.unanswered_after(Difficulty::Hard),
+                )
+            },
+        )
+    }
+
     /// Replaces the file in one step, in a form a person can still read and edit.
     pub(crate) fn save(&self, journal: &Path) -> io::Result<()> {
         let mut text = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
@@ -210,6 +241,9 @@ impl Policy {
         (policy.max_running <= MAX_RUNNING
             && STOP_AFTER_RANGE.contains(&policy.stop_after_seconds)
             && STOP_UNANSWERED_AFTER_RANGE.contains(&policy.stop_unanswered_after_seconds)
+            && policy
+                .stop_unanswered_hard_after_seconds
+                .is_none_or(|seconds| STOP_UNANSWERED_AFTER_RANGE.contains(&seconds))
             && policy
                 .difficulties
                 .values()
@@ -303,8 +337,44 @@ mod tests {
         for level in [Difficulty::Easy, Difficulty::Medium, Difficulty::Hard] {
             assert_eq!(fallback.tier(level).unwrap().template, "swarmhub-claude");
         }
-        assert!(fallback.admit(2).is_ok());
-        assert!(fallback.admit(3).is_err());
+        assert!(fallback.admit(5).is_ok());
+        assert!(fallback.admit(6).is_err());
+    }
+
+    #[test]
+    fn hard_helpers_may_go_longer_without_an_answer() {
+        assert_eq!(DEFAULT_ON_DEMAND_MAX_RUNNING, 6);
+        let policy = Policy::parse(SAMPLE.as_bytes()).unwrap();
+        assert_eq!(policy.unanswered_after(Difficulty::Easy), 1800);
+        assert_eq!(policy.unanswered_after(Difficulty::Medium), 1800);
+        assert_eq!(policy.unanswered_after(Difficulty::Hard), 7200);
+        // A longer limit for every helper holds for hard ones too.
+        let long = Policy::parse(br#"{"max_running":1,"stop_unanswered_after_seconds":10000,"difficulties":{}}"#).unwrap();
+        assert_eq!(long.unanswered_after(Difficulty::Hard), 10000);
+        // The owner can set the hard limit by itself, shorter as well.
+        let own = Policy::parse(
+            br#"{"max_running":1,"stop_unanswered_hard_after_seconds":900,"difficulties":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (own.unanswered_after(Difficulty::Easy), own.unanswered_after(Difficulty::Hard)),
+            (1800, 900)
+        );
+        for bad in [
+            r#"{"max_running":1,"stop_unanswered_hard_after_seconds":59,"difficulties":{}}"#,
+            r#"{"max_running":1,"stop_unanswered_hard_after_seconds":604801,"difficulties":{}}"#,
+        ] {
+            assert!(Policy::parse(bad.as_bytes()).is_none(), "{bad}");
+        }
+        // A policy saved without the hard limit is written back without it.
+        let scratch = tempfile::tempdir().unwrap();
+        let journal = scratch.path().join("workspace.sqlite3");
+        assert_eq!(Policy::unanswered(&journal), (1800, 7200));
+        policy.save(&journal).unwrap();
+        let text = std::fs::read_to_string(scratch.path().join(FILE)).unwrap();
+        assert!(!text.contains("hard_after"), "{text}");
+        own.save(&journal).unwrap();
+        assert_eq!(Policy::unanswered(&journal), (1800, 900));
     }
 
     #[test]

@@ -162,13 +162,33 @@ impl Call {
     pub(crate) fn finished(&self) -> bool {
         self.finished
     }
+
+    /// The call as a roster row shows it (`sidebar_label`).
+    pub(crate) fn label(&self) -> String {
+        sidebar_label(&self.tool, self.detail.as_deref())
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Activity {
     sessions: HashMap<String, Vec<Call>>,
     last_seq: u64,
+    /// Every call each launch made since the workspace started (`session_metrics`).
+    counts: HashMap<String, Count>,
 }
+
+#[derive(Default)]
+struct Count {
+    calls: u64,
+    /// `last_seq` when the launch last called a tool.
+    seq: u64,
+    /// The launch ended and its count was read (`take_count`): it may be let go.
+    ended: bool,
+}
+
+/// Launches whose tool calls are counted at once. Past this, ended launches go first, oldest first; a launch
+/// still running loses its count only when every counted launch is still running.
+const COUNTED: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HelperActivity {
@@ -225,6 +245,19 @@ impl Activity {
             }
         }
         self.last_seq = now_ms.max(self.last_seq + 1);
+        if !self.counts.contains_key(&key) && self.counts.len() >= COUNTED {
+            let gone = self
+                .counts
+                .iter()
+                .min_by_key(|(_, count)| (!count.ended, count.seq))
+                .map(|(key, _)| key.clone());
+            if let Some(gone) = gone {
+                self.counts.remove(&gone);
+            }
+        }
+        let count = self.counts.entry(key.clone()).or_default();
+        count.calls += 1;
+        count.seq = self.last_seq;
         let calls = self.sessions.entry(key).or_default();
         calls.push(Call {
             seq: self.last_seq,
@@ -261,6 +294,18 @@ impl Activity {
         // Hooks can overlap. A quick operation can finish while an older one still runs.
         let call = if latest.finished { recent.find(|c| !c.finished).unwrap_or(latest) } else { latest };
         Some(HelperActivity { label: sidebar_label(&call.tool, call.detail.as_deref()), running: !call.finished })
+    }
+
+    /// How many tool calls the launch made since the workspace started, when any was seen.
+    pub(crate) fn count(&self, key: &str) -> Option<u64> {
+        self.counts.get(key).map(|count| count.calls)
+    }
+
+    /// The count of a launch that ended; from now on it is among the first to go when room is needed.
+    pub(crate) fn take_count(&mut self, key: &str) -> Option<u64> {
+        let count = self.counts.get_mut(key)?;
+        count.ended = true;
+        Some(count.calls)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -464,6 +509,33 @@ mod tests {
         assert!(!activity.helper_activity(KEY, 100).unwrap().running);
         assert_eq!(sidebar_label("shell", Some("echo private-arguments")), "Shell command");
         assert_eq!(sidebar_label("unknown", Some("private-data")), "Tool call");
+    }
+
+    /// Counts for `session_metrics` are bounded, but a running launch keeps its count while ended ones can go.
+    #[test]
+    fn a_full_count_table_lets_ended_launches_go_before_running_ones() {
+        let mut activity = Activity::default();
+        let call = |activity: &mut Activity, key: &str, seq: u64| {
+            let id = seq.to_string();
+            let mut frame = frame("started", "Read", Some(&id));
+            frame.key = key.into();
+            activity.apply(frame, seq);
+        };
+        call(&mut activity, "running-first", 1);
+        call(&mut activity, "running-first", 2);
+        for n in 1..COUNTED {
+            call(&mut activity, &format!("launch-{n}"), 2 + n as u64);
+        }
+        assert_eq!(activity.take_count("launch-9"), Some(1));
+        assert_eq!(activity.take_count("launch-5"), Some(1));
+        call(&mut activity, "newcomer", 10_000);
+        assert_eq!(activity.count("running-first"), Some(2));
+        assert_eq!(activity.count("launch-5"), None);
+        assert_eq!(activity.count("launch-9"), Some(1));
+        call(&mut activity, "another", 10_001);
+        assert_eq!(activity.count("launch-9"), None);
+        assert_eq!(activity.count("running-first"), Some(2));
+        assert_eq!(activity.count("newcomer"), Some(1));
     }
 
     #[test]

@@ -201,14 +201,14 @@ private let boxServer = HerdrServer(id: "box1", name: "Box", kind: .ssh, address
 
 @MainActor @Test func herdrStartersAreAddedPerServer() {
     let store = herdrStore()
-    store.saveHerdrServer(store.herdrServers[0], token: "t"); store.saveHerdrServer(boxServer, token: "t")
+    store.saveHerdrServer(store.herdrServers[0], token: "t"); store.addLegacyHerdrServer(boxServer, token: "t")
     let starters = [HerdrStarter(template: "one", name: "Claude", title: "Claude Code on Herdr", model: "first-model"), HerdrStarter(template: "two", name: "Codex", title: "Codex on Herdr", model: nil)]
     let added = store.addHerdrStarters(starters, on: store.herdrServers[0])
     #expect(added.map(\.name) == ["Claude", "Codex"] && added.allSatisfy { $0.backend == .herdr && store.herdrServer(for: $0).id == "default" })
     #expect(store.herdrTemplate(for: added[0]) == "one" && store.herdrModel(for: added[0]) == "first-model" && store.herdrModel(for: added[1]).isEmpty)
     #expect(store.addHerdrStarters(starters, on: store.herdrServers[0]).isEmpty, "a program that has a bot on the server is skipped")
     let onBox = store.addHerdrStarters(starters, on: boxServer)
-    #expect(onBox.map(\.title) == ["Claude Code on Herdr · Box", "Codex on Herdr · Box"] && onBox.allSatisfy { store.herdrServer(for: $0).id == "box1" })
+    #expect(onBox.map(\.title) == ["Claude Code on Herdr", "Codex on Herdr"] && onBox.allSatisfy { store.herdrServer(for: $0).id == "box1" })
     #expect(store.missingHerdrStarters(starters, on: boxServer).isEmpty)
 }
 
@@ -218,7 +218,7 @@ private let boxServer = HerdrServer(id: "box1", name: "Box", kind: .ssh, address
     let first = Bot(name: "One", backend: .herdr), second = Bot(name: "Two", backend: .herdr)
     store.bots = [first, second]
     store.saveHerdrServer(store.herdrServers[0], token: "token-one")
-    store.saveHerdrServer(boxServer, token: "token-two")
+    store.addLegacyHerdrServer(boxServer, token: "token-two")
     #expect(store.herdrServers.map(\.id) == ["default", "box1"] && store.herdrConfigured)
     #expect(keys.key(for: "herdr") == "token-one" && keys.key(for: "herdr.box1") == "token-two")
     #expect(store.herdrServer(for: second).id == "default", "a bot starts on the first server")
@@ -258,7 +258,7 @@ private let boxServer = HerdrServer(id: "box1", name: "Box", kind: .ssh, address
 
 @MainActor @Test func aHerdrBotCreatesBotsOnlyAfterConfirmation() throws {
     let store = herdrStore()
-    store.saveHerdrServer(store.herdrServers[0], token: "t"); store.saveHerdrServer(boxServer, token: "t")
+    store.saveHerdrServer(store.herdrServers[0], token: "t"); store.addLegacyHerdrServer(boxServer, token: "t")
     let jarvis = Bot(name: "Jarvis", backend: .herdr), taken = Bot(name: "Writer", backend: .herdr)
     store.bots = [jarvis, taken]
     store.setHerdrServer("box1", for: jarvis); store.setHerdrServer("box1", for: taken); store.setHerdrTemplate("one", for: jarvis); store.setHerdrModel("own-model", for: jarvis)

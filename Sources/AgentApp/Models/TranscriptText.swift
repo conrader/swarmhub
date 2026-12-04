@@ -57,7 +57,7 @@ struct TranscriptText {
                 block.prose = prose(text)
                 if includeLinks { block.links = Links(text, prose: block.prose) }
             case .code(_, let code): block.run = append(AttributedString(code.trimmingCharacters(in: .newlines)))
-            case .choices(let prompt, _), .multiChoices(let prompt, _):
+            case .choices(let prompt, _, _, _), .multiChoices(let prompt, _):
                 if !prompt.isEmpty { block.run = append(AttributedString(prompt)) }
             case .pageDraft(let draft):
                 block.run = append(AttributedString(draft.title))

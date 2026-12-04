@@ -7,11 +7,20 @@ import UserNotifications
     @Published var autonomyReceipts: [HerdrServer: AutonomyReceipt] = [:]
     @Published var changingAutonomy: Set<HerdrServer> = []
     lazy var attentionCache = WorkspaceAttentionCache(store: self)
-    @Published var reviewedCI: [HerdrServer: Set<Int64>] = [:]
+    /// Needs Attention items the person dismissed, by `AttentionMark.key` (`AppStore+AttentionDismiss.swift`).
+    @Published var dismissedAttention: [String: Date] = [:]
+    /// Why the server refused to mark a CI failure reviewed, by `AttentionMark.key`; this launch only.
+    @Published var ciReviewProblems: [String: String] = [:]
     @Published var completedWorkspaceReviews: [WorkspaceReview] = []
     @Published var bots: [Bot] = []
-    /// Per server id: which bot has its Browser Box, as the server last said (`hasBrowserBox`).
-    @Published var browserBoxBots: [String: BrowserBoxHolder] = [:]
+    /// Per server id: which bot has its Browser Box, as the server last said (`hasBrowserBox`). A new holder closes the
+    /// screen connection of every other bot on that server (`dropBrowserBoxSessions`).
+    @Published var browserBoxBots: [String: BrowserBoxHolder] = [:] { didSet { dropBrowserBoxSessions() } }
+    /// The holder's Browser Box screen connection, kept here so that switching to another bot and back does not reconnect
+    /// (`browserBoxSession`). Keyed by server id and bot.
+    var browserBoxSessions: [String: BrowserBoxModel] = [:]
+    /// When each server was last asked who holds its browser (`refreshBrowserBoxHolder`).
+    var browserBoxHolderReads: [String: Date] = [:]
     /// Bots whose Browser Box window is open: their Desktop tab leaves the screen's one connection to the window.
     @Published var browserBoxWindows: Set<UUID> = []
     /// Window groups share chat selection. A headless store has no attached workspace.
@@ -121,6 +130,11 @@ import UserNotifications
     var herdrHelperPoll: Task<Void, Never>?; var herdrHelperFailures: [String: Int] = [:]
     /// The bots whose running turn is on the bridge's event stream, which owns their helper lists during the turn.
     var herdrStreamingParents: Set<HerdrHelperParent> = []
+    /// When a turn's stream last said anything about a parent's helpers (`herdrLive`): a stream quiet for longer than
+    /// `streamedHelpersLifetime` no longer keeps polling away from them.
+    var herdrStreamedHelpersAt: [HerdrHelperParent: Date] = [:]
+    /// The server whose stream holds a parent's helpers, so only that stream's end releases the hold.
+    var herdrStreamServers: [HerdrHelperParent: String] = [:]
     var herdrStreaming: Set<UUID> { Set(herdrStreamingParents.map(\.botID)) }
     /// A move can be undone while its record is still current and its source cleanup has finished.
     var herdrMoveInProgress = false
@@ -160,6 +174,13 @@ import UserNotifications
     var herdrLibraryModels: [String: HerdrLibraryModel] = [:]; var herdrLibraryServersModel: HerdrLibraryServersModel?
     /// One per Herdr server: its project servers and projects (`HerdrProjectsModel`).
     var herdrProjectModels: [String: HerdrProjectsModel] = [:]
+    /// How a server's machine is told apart (`HerdrMachineIdentity.resolve`); tests pass their own.
+    var herdrMachineIdentity: (@Sendable (HerdrServer) -> HerdrMachineIdentity?)?
+    var herdrMachineTimeout = HerdrMachineIdentity.timeout
+    /// Places (`AppStore.placeKey`) found to be THE server's machine, keyed to that server's id: `confirmSameMachine`
+    /// resolves off the main thread and records the answer on the main actor after the await; the next save reads
+    /// it and clears it.
+    var herdrSameMachine: [String: String] = [:]
     var applyingProjects: [UUID: Task<String, Error>] = [:]
     /// The setup wizard's ending (`AppStore+SetupHerdr.swift`): the bot whose composer takes the keyboard once, and the
     /// chat it ended in with the number of messages it had then, which says that the first reply takes longer.
@@ -196,6 +217,8 @@ import UserNotifications
     var sendRetrySleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     /// Unsent composer text per chat, read by the sidebar's "Draft:" line.
     let drafts = ComposerDrafts()
+    /// The suggested next message of each direct chat (`AppStore+Suggestion.swift`).
+    let suggestions = SuggestionCache()
     private var composerIntakes: [UUID: AttachmentIntake] = [:]
 
     func attachmentIntake(for conversationID: UUID) -> AttachmentIntake {
@@ -213,6 +236,13 @@ import UserNotifications
     let chatScroll = ChatScrollModel()
     let keyStore: any KeyStore; let defaults: UserDefaults
     /// Turn bookkeeping, the token autosave interval and the connectivity events (injectable).
+    /// How long lines sent in a quick burst wait for one more (`AppStore+BurstHold.swift`); `.zero` holds nothing.
+    /// Tests that do not look at bursts run with `.zero`, so their sends go out at once.
+    /// The last 200 flushed bursts (rows and how each went), for tests; the same facts go to the unified log.
+    var burstLog: [(rows: Int, outcome: BurstOutcome)] = []
+    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(2)
+    /// How long a message about to start waits for its acknowledgement sentence (`AppStore+QuickAck.swift`).
+    var forwardWait: Duration = QuickAck.forwardWait
     let turns = TurnBook(); var autosaveInterval: Duration = .seconds(2); var connectivity: (any ConnectivitySource)?
     /// The summaries being made for imported bots' handoffs (`AppStore+GrokHandoff.swift`).
     let grokHandoffs = GrokHandoffBook()
@@ -310,7 +340,7 @@ import UserNotifications
             }
         }
         // A fresh install starts empty; the setup window or "Look around with sample agents" fills it.
-        if !demoMode, !readOnly, persistenceEnabled { migrateSampleBots(); migrateRetiredGeminiTemplates(); restoreLedger() }
+        if !demoMode, !readOnly, persistenceEnabled { migrateSampleBots(); migrateRetiredGeminiTemplates(); migrateToOneServer(); restoreLedger() }
         selectVisibleChat()
         launchWorkEnabled = !demoMode && autoStart
         if connectivity != nil { listenForConnectivity() }
@@ -328,6 +358,7 @@ import UserNotifications
         bots = file.bots
         let date = now()
         recentInboxDecisions = Array((file.recentInboxDecisions ?? []).filter { $0.isRecent(at: date) }.prefix(20))
+        dismissedAttention = prunedAttentionDismissals(file.dismissedAttention ?? [:])
         restoreSampleSessions()
         groups = file.groups; removedBots = file.removedBots ?? [:]; deletedGroupIDs = file.deletedGroupIDs ?? []
         pendingHerdrEndings = file.pendingHerdrEndings ?? []
@@ -377,12 +408,15 @@ import UserNotifications
     @discardableResult func importTemplate(_ plan: TemplateImportPlan) -> Bot {
         let manifest = plan.manifest
         let bot = Bot(name: manifest.name, title: manifest.title, description: manifest.description, persona: manifest.instructions, backend: .herdr, avatarName: plan.avatarName)
-        setHerdrServer(herdrServers[0].id, for: bot)
+        setHerdrServer(theHerdrServer.id, for: bot)
         bots.insert(bot, at: 0); selectedBot = bot; rememberSelection(bot: bot); save(); return bot
     }
     /// Removes the bot and its chat from this Mac, and ends its agent on its server (`AppStore+HerdrRemoval.swift`).
     func delete(_ bot: Bot) {
         guard storeRestoreOffer == nil else { return }
+        turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
+        turns.pendingFlushes.removeValue(forKey: bot.id)?.cancel()
+        forgetSuggestion(for: bot)
         let oldBots = bots, oldMembers = groups.map(\.memberIDs), oldRemoved = removedBots
         let oldEndings = pendingHerdrEndings
         let endings = herdrEndingsForRemoval(of: bot)
@@ -419,6 +453,8 @@ import UserNotifications
         let date = now()
         let receipts = recentInboxDecisions.filter { botIDs.contains($0.botID) && $0.isRecent(at: date) }
         file.recentInboxDecisions = receipts.isEmpty ? nil : receipts
+        let dismissed = prunedAttentionDismissals(dismissedAttention)
+        file.dismissedAttention = dismissed.isEmpty ? nil : dismissed
         return file
     }
 
@@ -456,7 +492,16 @@ import UserNotifications
     @discardableResult func send(text: String, attachments: [ChatAttachment] = []) -> Bool {
         guard storeRestoreOffer == nil, let bot = selectedBot, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
         if bot.backend == .herdr, !validateHerdrDraft(text, attachments: attachments, bot: bot) { return false }
-        guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true) else { return false }
+        if burstEligible(bot, replyToID: replyTo?.id) {
+            guard holdForBurst(text: text, attachments: attachments, bot: bot, replyToID: replyTo?.id) else { return false }
+        } else {
+            flushBurst(for: bot, settle: true)
+            guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true) else { return false }
+            // No hold: each line is its own delivery, and the log says so (the "before" of the burst saving).
+            if burstQuiet == .zero, bot.backend == .herdr, bot.sampleProfile == nil, let row = bot.messages.last(where: { $0.role == .user }) {
+                didFlushBurst(row, rows: 1, bot: bot, outcome: dispatchedOutcome(of: row))
+            }
+        }
         replyTo = nil
         return true
     }
@@ -464,8 +509,21 @@ import UserNotifications
     @discardableResult func send(text: String, attachments: [ChatAttachment] = [], bot: Bot, conversation: any Conversation, replyToID: UUID?, waitWhenFull: Bool = false,
                                  metadata: [String: String] = [:]) -> Bool {
         guard storeRestoreOffer == nil, !bot.isReadOnlyArchive, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return false }
+        // Whatever else is sent to a chat must not overtake lines held from a burst.
+        if conversation === bot {
+            finishPendingFlush(for: bot)
+            if turns.bursts[bot.id] != nil { flushBurst(for: bot, settle: true) }
+        }
         let user = ChatMessage(role: .user, content: text, createdAt: now(), metadata: metadata, replyToID: replyToID, attachments: attachments)
         if bot.backend == .herdr, !validateHerdrDraft(user.modelText, attachments: attachments, bot: bot) { return false }
+        return dispatch(user, bot: bot, conversation: conversation, waitWhenFull: waitWhenFull)
+    }
+    /// Sends an already built user row: quote, goal handling, then steer, wait or start. `user` is not meant to be in
+    /// `conversation.messages`: dispatch removes it first, whatever the outcome. A refusal leaves the rest of the
+    /// conversation as it was.
+    @discardableResult func dispatch(_ user: ChatMessage, bot: Bot, conversation: any Conversation, waitWhenFull: Bool) -> Bool {
+        if conversation.messages.contains(where: { $0 === user }) { conversation.messages.removeAll { $0 === user } }
+        let attachments = user.attachments, replyToID = user.replyToID, metadata = user.metadata
         guard bots.contains(where: { $0 === bot }), conversation === bot else { return false }
         if !user.isDraftApproval, let id = replyToID, user.metadata[ChoiceReply.quoteKey] == nil,
            let source = conversation.messages.first(where: { $0.id == id }) {
@@ -489,7 +547,12 @@ import UserNotifications
         if let turn = activeTurn, !user.isDraftSend {
             return steer(user, bot: bot, turn: turn)
         }
-        if herdrWaits(bot).waits {
+        // A card's answer to a bot that waits at its terminal goes once the terminal is ready, like a message the
+        // server refused for that reason; a typed message still offers the terminal.
+        let answersChoice = user.metadata[ChoiceReply.cardKey].map { $0.hasPrefix("picked.") || $0 == ChatChoiceInference.answerKey } ?? false
+        // Only a choice is queued: a draft or page approval delivered later could go against another version.
+        let queuedAtPrompt = herdrWaits(bot).waits && answersChoice
+        if herdrWaits(bot).waits && !queuedAtPrompt {
             presentError("Open the live terminal or use the approval card if one is shown. After answering, send your message again.", reason: .decision, bot: bot)
             return false
         }
@@ -535,7 +598,8 @@ import UserNotifications
         conversation.messages.append(user)
         let accepted: Bool
         let draftWait = activeTurn == nil ? nil : TurnWaitCopy.afterAnswer
-        if let reason = full ?? draftWait ?? (hasWaitingTurn(in: conversation) ? TurnWaitCopy.behind : nil) {
+        if queuedAtPrompt { user.metadata[TurnWaitCopy.promptServer] = herdrServer(for: bot).id }
+        if let reason = (queuedAtPrompt ? TurnWaitCopy.atPrompt : nil) ?? full ?? draftWait ?? (hasWaitingTurn(in: conversation) ? TurnWaitCopy.behind : nil) {
             accepted = waitForTurn(user, in: conversation, reason: reason, predecessor: predecessorForSend(user, in: conversation),
                                    initialDraftSend: user.isDraftSend)
         } else {
@@ -551,15 +615,17 @@ import UserNotifications
         return accepted
     }
     func validateHerdrDraft(_ text: String, attachments: [ChatAttachment], bot: Bot? = nil) -> Bool {
-        do {
-            try HerdrClient.validateMessage(text)
-            try HerdrClient.TaskFile.validate(attachments.map(attachmentEncoder.taskFile(for:)))
-            if let bot, bot.messages.allSatisfy({ $0.role != .assistant }), let backend = try? herdrBackend(for: bot) {
-                try HerdrClient.validateMessage(text, limit: HerdrClient.firstMessageBudget(
-                    instructions: backend.launchInstructions, hasFiles: !attachments.isEmpty))
-            }
-            return true
-        } catch { presentError(error.localizedDescription, reason: .send, bot: bot); return false }
+        do { try checkHerdrDraft(text, attachments: attachments, bot: bot); return true }
+        catch { presentError(error.localizedDescription, reason: .send, bot: bot); return false }
+    }
+    /// What `validateHerdrDraft` checks, without telling the person.
+    func checkHerdrDraft(_ text: String, attachments: [ChatAttachment], bot: Bot? = nil) throws {
+        try HerdrClient.validateMessage(text)
+        try HerdrClient.TaskFile.validate(attachments.map(attachmentEncoder.taskFile(for:)))
+        if let bot, bot.messages.allSatisfy({ $0.role != .assistant }), let backend = try? herdrBackend(for: bot) {
+            try HerdrClient.validateMessage(text, limit: HerdrClient.firstMessageBudget(
+                instructions: backend.launchInstructions, hasFiles: !attachments.isEmpty))
+        }
     }
 
     /// Starts the turn answering `user`, a row of `conversation`. The reply goes right under it and the turn sends the

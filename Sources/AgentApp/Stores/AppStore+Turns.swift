@@ -31,6 +31,10 @@ import Foundation
     /// P32: failed steers sent as the next message once the running turn ends (`AppStore+NextMessage.swift`).
     var nextMessages: [QueuedNextMessage] = []
     var checkingPromptQueues: Set<UUID> = []
+    /// Lines the person sent to a bot in a quick burst, held until they pause (`AppStore+BurstHold.swift`).
+    var bursts: [UUID: HeldBurst] = [:]
+    /// Flushed bursts waiting for their acknowledgement sentence, by bot.
+    var pendingFlushes: [UUID: PendingFlush] = [:]
 }
 
 /// One stream consumer and one `finishTurn` for both send paths (a bot's chat and a group).
@@ -376,9 +380,11 @@ extension AppStore {
         guard reply.countsAsUnreadReply else { return }
         if !showsDirectChat(bot) { bot.unreadCount += 1 }
         AvatarReactions.shared.completed(bot)
-        // A browser given or taken from the command line comes with a notice the bot answers.
+        // A new browser bot (the person chose it, or a new main bot holds it by default) comes with a notice the bot answers.
         if bot.backend == .herdr { Task { await refreshBrowserBoxBot(for: bot) } }
-        notifyIfNeeded(bot: bot, message: displayLine(reply))
+        // A question that blocks work alerts the person even where this bot's notifications are off.
+        if ChoiceFallback.blocksWork(reply.content) { notifyBlockingCard(bot: bot, reply: reply) }
+        else { notifyIfNeeded(bot: bot, message: displayLine(reply)) }
     }
 
     /// One attempt of a turn: the stream, and how it ended.
@@ -438,7 +444,7 @@ extension AppStore {
     func chatHistory(_ conversation: any Conversation, upTo last: ChatMessage? = nil, excluding reply: ChatMessage, inlineFiles: Bool = true) -> [(role: String, content: String)] {
         var rows = (conversation as? Bot).map { readableMessages(conversation.messages, for: $0.id) } ?? conversation.messages
         if let last, let index = rows.firstIndex(where: { $0.id == last.id }) { rows = Array(rows[...index]) }
-        return rows.filter { $0.id != reply.id && !$0.isSteer && $0.metadata[TurnKey.tone] != "warning" && !AppOnlyLine.isAppOnly($0, knownBotNames: bots.map(\.name)) && !($0.role == .assistant && $0.turnState != nil && $0.content.isEmpty) }
+        return rows.filter { $0.id != reply.id && !$0.isSteer && $0.metadata[TurnKey.tone] != "warning" && $0.metadata[QuickAckKey.held] == nil && !AppOnlyLine.isAppOnly($0, knownBotNames: bots.map(\.name)) && !($0.role == .assistant && $0.turnState != nil && $0.content.isEmpty) }
             .map { (role: $0.role.rawValue, content: inlineFiles || $0.id != last?.id ? $0.outgoingText : ($0.isCorrection ? SteerCopy.lead + "\n" + $0.modelText : $0.modelText)) }
     }
 

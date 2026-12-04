@@ -39,7 +39,7 @@ import Testing
         let sample = Bot(name: "Sample", backend: .mock)
         store.bots = [open, background, ownAgent, remote, sample]
         let other = HerdrServer(id: "other", name: "Other", kind: .address, address: "http://127.0.0.1:1")
-        store.saveHerdrServer(other, token: nil)
+        store.addLegacyHerdrServer(other, token: nil)
         store.setHerdrServer(other.id, for: remote)
         store.setHerdrServer(other.id, for: sample)
         let serverID = store.herdrServer(for: open).id
@@ -165,7 +165,7 @@ import Testing
         let local = Bot(name: "Local", backend: .herdr), remote = Bot(name: "Remote", backend: .herdr)
         store.bots = [local, remote]
         let ssh = HerdrServer(id: "ssh", name: "SSH", kind: .ssh, address: HerdrServer.loopback(port: 9_000), sshHost: "remote.example")
-        store.saveHerdrServer(ssh, token: nil)
+        store.addLegacyHerdrServer(ssh, token: nil)
         store.setHerdrServer(ssh.id, for: remote)
         let localID = store.herdrServer(for: local).id
         #expect(store.herdrHelperWatch() == [localID: false])
@@ -308,7 +308,7 @@ import Testing
             return (404, [:])
         }
         let server = HerdrServer(id: "remote", name: "Remote host", kind: .address, address: "http://\(http.host)")
-        store.saveHerdrServer(server, token: nil)
+        store.addLegacyHerdrServer(server, token: nil)
         store.setHerdrServer(server.id, for: remote)
         store.herdrClientSetup = { $0.session = http.session }
         #expect(store.herdrHelperOverview.checking == [server])
@@ -533,7 +533,7 @@ import Testing
         #expect(!store.herdrHelperOverview.confirmedEmpty)
     }
 
-    @Test func pinnedMainBotShowsTerminalUnreadAndAttentionTogether() async throws {
+    @Test func pinnedMainBotShowsTheBrowserGlobeUnreadAndAttentionTogetherButNoTerminal() async throws {
         let store = makeStore()
         let bot = Bot(name: "Pinned", backend: .herdr, avatarName: .faceMint, unreadCount: 1)
         bot.messages = [ChatMessage(role: .assistant, content: "Partial reply", turnState: .incomplete)]
@@ -566,19 +566,27 @@ import Testing
             }
         }
         let star = CGRect(x: 92, y: 20, width: 24, height: 24)
-        let terminal = CGRect(x: 90, y: 56, width: 22, height: 23)
+        let corner = CGRect(x: 90, y: 56, width: 22, height: 23)
         let unread = CGRect(x: 138, y: 19, width: 12, height: 12)
         let attention = CGRect(x: 136, y: 64, width: 16, height: 16)
         let starPixels = try pixels(together, in: star)
         #expect(try starPixels == pixels(starOnly, in: star))
         #expect(try starPixels != pixels(statusOnly, in: star))
-        for region in [terminal, unread, attention] {
+        for region in [unread, attention] {
             let statusPixels = try pixels(together, in: region)
             #expect(try statusPixels == pixels(statusOnly, in: region))
             #expect(try statusPixels != pixels(starOnly, in: region))
         }
-        // Check the white terminal symbol inside its dark badge, excluding the border.
-        #expect(try lightPixels(in: CGRect(x: 94, y: 61, width: 14, height: 12), of: together) > 4)
+        // The bottom-left corner: the main bot, the default browser bot, wears the blue globe whether or not a helper
+        // runs; a helper alone puts no terminal badge there any more.
+        func blue(_ image: CGImage) throws -> Int {
+            try pixels(image, in: corner).filter { color in
+                guard let rgb = color.usingColorSpace(.sRGB) else { return false }
+                return rgb.blueComponent > 0.7 && rgb.redComponent < 0.4 && rgb.greenComponent < 0.7
+            }.count
+        }
+        #expect(try blue(together) > 20 && blue(starOnly) > 20)
+        #expect(try blue(statusOnly) == 0)
     }
 
     @Test func chatShowsOnlyLiveHelpersAndKeepsTheBotsTerminalSeparate() async throws {

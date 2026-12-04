@@ -311,3 +311,12 @@ extension URLRequest {
         return data
     }
 }
+
+extension AppStore {
+    /// A server beside THE server, as a list an older build saved it: one server's `saveHerdrServer` replaces THE
+    /// server instead (0.8.154). For tests of what still copes with such a list (migration, removal, moves).
+    func addLegacyHerdrServer(_ server: HerdrServer, token: String?) {
+        saveHerdrServers(herdrServers.filter { $0.id != server.id } + [server])
+        if let token, !token.isEmpty { setHerdrToken(token, for: server) }
+    }
+}

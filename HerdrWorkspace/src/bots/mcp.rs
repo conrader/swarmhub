@@ -244,7 +244,15 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             }
             let helper_name = optional_str(args, "name");
             let here = args.get("here").and_then(Value::as_bool).unwrap_or(false);
-            let cwd = if here {
+            let worktree = match args.get("worktree") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) => Some(crate::helpers::worktree::Wanted { branch: None }),
+                Some(Value::String(branch)) if !branch.trim().is_empty() => {
+                    Some(crate::helpers::worktree::Wanted { branch: Some(branch.trim().to_owned()) })
+                }
+                Some(_) => return Err("Argument `worktree` must be true or a new branch name.".into()),
+            };
+            let cwd = if here || worktree.is_some() {
                 Some(
                     std::env::current_dir()
                         .ok()
@@ -259,6 +267,10 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 name: helper_name,
                 task,
                 cwd,
+                review: false,
+                diff: None,
+                fingerprint: None,
+                worktree,
             });
         }
         "helper_list" => return Ok(Action::List),
@@ -382,6 +394,12 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         },
         "fleet_note_clear" => cli::Ask::FleetNoteClear { key: required_str(args, "key")?.to_owned() },
         "fleet_note_list" => cli::Ask::FleetNoteList,
+        "card_list" => cli::Ask::CardList,
+        "card_withdraw" => cli::Ask::CardWithdraw {
+            id: required_id(args, "id")?,
+            reason: required_str(args, "reason")?.to_owned(),
+        },
+        "card_keep" => cli::Ask::CardKeep { id: required_id(args, "id")? },
         "mission_report" => {
             let outcome = required_str(args, "outcome")?.to_ascii_lowercase();
             if !matches!(outcome.as_str(), "progress" | "complete" | "no_progress" | "failed" | "blocked") {
@@ -571,6 +589,10 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 }),
             }
         }
+        "trigger_events" => cli::Ask::TriggerEvents {
+            event_id: required_id(args, "event_id")?,
+            offset: args.get("offset").and_then(Value::as_u64).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+        },
         "trigger_outcome" => cli::Ask::TriggerOutcome {
             event_id: required_id(args, "event_id")?,
             status: required_str(args, "status")?.to_ascii_lowercase(),
@@ -856,6 +878,34 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
+            "name": "card_list",
+            "description": "List your `choices` cards that are still open, with their numbers.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "card_withdraw",
+            "description": "Close your own `choices` card that no longer applies (a new version, a decision made elsewhere). The person sees it greyed out with your reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "The card's number from card_list." },
+                    "reason": { "type": "string", "description": "Why it no longer applies, in a few words." }
+                },
+                "required": ["id", "reason"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "card_keep",
+            "description": "Keep your `choices` card open past 24 hours (cards close as out of date after a day).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer", "description": "The card's number from card_list." } },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "goal_status",
             "description": "Inspect this bot's current or latest server-side goal, including step count, spending budget, and active iteration token.",
             "inputSchema": {
@@ -898,7 +948,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "helper_start",
-            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Pair with `helper_after` so you are woken automatically with its answer when done.",
+            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Split independent work into tasks and start them together; for code changes give each `worktree: true` so it works in its own git worktree and branch (never use `git stash`). Pair with `helper_after` so you are woken automatically with its answer when done.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -909,7 +959,11 @@ fn tool_definitions() -> Value {
                         "description": "Task difficulty tier (default: 'medium')."
                     },
                     "name": { "type": "string", "description": "Optional short lowercase helper name (1-20 chars, e.g. 'log-probe')." },
-                    "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." }
+                    "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." },
+                    "worktree": {
+                        "type": ["boolean", "string"],
+                        "description": "true, or a new branch name: start the helper in its own git worktree of your current folder's repository, on a new branch. The helper makes the worktree itself and removes it when it finishes cleanly without commits; after a stop or timeout, or when it kept commits, you remove it once you have checked the branch."
+                    }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -1095,7 +1149,7 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["github", "health_probe", "routine_escalation", "webhook", "page_watch", "email"]
                     },
-                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. email reads an IMAP mailbox read-only over TLS and wakes the owner once per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event." },
+                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and optionally accept_sources: ['sb-codejob','diskwatch'] (only events whose top-level `source` field, or first summary line `source: X`, names one of these wake the owner; others are answered 202 and recorded as ignored, with no turn) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. email reads an IMAP mailbox read-only over TLS and records one event per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event. Events reach the owner in batches: everything that arrives while a wake waits or the owner is in a turn joins that wake, so the owner gets one message per turn listing them (up to 30, the rest with trigger_events); daily_action_cap counts those turns, not events, and events past it wait for the next turn. Events for a sleeping owner wait (7 days or 500 per trigger) and arrive as one batch when it wakes." },
                     "webhook_secret": { "type": "string", "description": "webhook only: the provider's signing secret (12+ characters). Omit to have SwarmHub generate one for senders that let you choose it." },
                     "remediation_scope": {
                         "type": "string",
@@ -1111,8 +1165,21 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "trigger_events",
+            "description": "Read the events of a trigger batch: every event that came in the same wake as `event_id`, 50 at a time, oldest first. Use it when a batch lists only its first events.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event_id": { "type": "integer", "description": "Any event ID of the batch." },
+                    "offset": { "type": "integer", "description": "How many events of the batch to skip (default 0)." }
+                },
+                "required": ["event_id"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "trigger_outcome",
-            "description": "Report the verified remediation outcome of a server trigger event (resets or trips the trigger circuit breaker).",
+            "description": "Report the verified remediation outcome of a server trigger event, or of the whole batch it came in (one call closes every event of the batch; resets or trips the trigger circuit breaker).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1134,6 +1201,37 @@ fn tool_definitions() -> Value {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn helper_start_takes_a_worktree() {
+        let tools = tool_definitions();
+        let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == "helper_start").unwrap();
+        assert!(tool["inputSchema"]["properties"]["worktree"].is_object());
+        assert!(tool["description"].as_str().unwrap().contains("worktree"));
+        let cwd = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
+        let wanted = |branch: Option<&str>| Action::Start {
+            difficulty: "medium".into(),
+            name: None,
+            task: "x".into(),
+            cwd: Some(cwd.clone()),
+            review: false,
+            diff: None,
+            fingerprint: None,
+            worktree: Some(crate::helpers::worktree::Wanted { branch: branch.map(str::to_owned) }),
+        };
+        assert_eq!(parse_tool_call("helper_start", &json!({"task":"x","worktree":true})).unwrap(), wanted(None));
+        assert_eq!(
+            parse_tool_call("helper_start", &json!({"task":"x","worktree":"fix/a"})).unwrap(),
+            wanted(Some("fix/a"))
+        );
+        assert!(matches!(
+            parse_tool_call("helper_start", &json!({"task":"x","worktree":false})).unwrap(),
+            Action::Start { worktree: None, cwd: None, .. }
+        ));
+        for bad in [json!(""), json!(3), json!({"branch":"a"})] {
+            assert!(parse_tool_call("helper_start", &json!({"task":"x","worktree":bad})).is_err());
+        }
+    }
 
     #[test]
     fn tell_schema_and_arguments() {
@@ -1190,7 +1288,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 39);
+        assert_eq!(tools.len(), 43);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "bot_list",
@@ -1218,6 +1316,9 @@ mod tests {
             "fleet_note_set",
             "fleet_note_clear",
             "fleet_note_list",
+            "card_list",
+            "card_withdraw",
+            "card_keep",
             "helper_start",
             "helper_list",
             "helper_read",
@@ -1231,6 +1332,7 @@ mod tests {
             "goal_context_read",
             "trigger_list",
             "trigger_create",
+            "trigger_events",
             "trigger_outcome",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
@@ -1360,6 +1462,10 @@ mod tests {
                 name: Some("logs".into()),
                 task: "Inspect nginx error log".into(),
                 cwd: None,
+                review: false,
+                diff: None,
+                fingerprint: None,
+                worktree: None,
             }
         );
         assert_eq!(

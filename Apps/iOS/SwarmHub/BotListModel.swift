@@ -323,6 +323,9 @@ enum BotListModel {
         let accent: String?
     }
 
+    /// The bot that holds its server's Browser Box wears the globe (`BrowserBotBadge`), as on the Mac.
+    static func isBrowserBot(_ bot: Bot, holder: String?) -> Bool { holder != nil && bot.id == holder }
+
     /// The Mac's look from the stored layout; with none (an older workspace, or a Mac that has not written one yet),
     /// the mark the Mac gave the bot when it was created, derived from its id.
     static func avatar(_ look: PhoneLayout.Look?, botID: String) -> Avatar {

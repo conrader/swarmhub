@@ -40,15 +40,26 @@ extension ChatMessage {
     var needsTurnAttention: Bool {
         !isStreaming && (stopUnconfirmed || turnState == .notSent || (turnState == .incomplete && !checkingSavedReply))
     }
+
+    /// How Needs Attention names a reply that needs the person.
+    var turnAttentionDetail: String {
+        if stopUnconfirmed { return "Stop unconfirmed" }
+        if turnState == .notSent && metadata[TurnKey.ambiguous] == "1" { return "Delivery unconfirmed" }
+        return turnState == .notSent ? "Message wasn’t sent" : "Reply is incomplete"
+    }
 }
 
 extension AppStore {
-    /// The sidebar badge covers undelivered messages, incomplete replies, unconfirmed stops and unanswered cards.
+    /// The sidebar badge covers undelivered messages, incomplete replies, unconfirmed stops and unanswered cards,
+    /// less what the person dismissed in Needs Attention.
     func needsAttention(_ bot: Bot) -> Bool {
+        let chat = SidebarChat.bot(bot)
         // An agent that waits for an answer in its terminal needs the person, whatever its last reply says.
-        if herdrPrompts[bot.id] != nil || !pendingHerdrSleepRequests(for: bot).isEmpty { return true }
+        if let prompt = herdrPrompts[bot.id], !isDismissed(.prompt(prompt, of: bot, in: chat)) { return true }
+        if pendingHerdrSleepRequests(for: bot).contains(where: { !isDismissed(.sleep($0, in: chat)) }) { return true }
         // A question, draft message or Page draft that waits for an answer, anywhere in the chat.
-        if !attentionCache.openCards(in: .bot(bot)).isEmpty { return true }
-        return bot.messages.last(where: { $0.role == .assistant })?.needsTurnAttention == true
+        if attentionCache.openCards(in: chat).contains(where: { !isDismissed(.card($0, in: chat)) }) { return true }
+        guard let last = bot.messages.last(where: { $0.role == .assistant }), last.needsTurnAttention else { return false }
+        return !isDismissed(.turn(last, in: chat))
     }
 }

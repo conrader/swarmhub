@@ -64,7 +64,10 @@ extension AppStore {
         guard bots.contains(bot), let client = try? herdrClient(for: herdrServer(for: bot)) else { return false }
         if (try? await client.runtimeAccount(template: herdrTemplate(for: bot)))?.state == .signedOut { return false }
         if let workspace = try? await client.workspace(), let live = workspace.agents.first(where: { $0.ref == agent && $0.isLive }),
-           live.status?.state == "blocked" { try? await client.end(agent) }
+           live.status?.state == "blocked" {
+            // Ended only to start again signed in: the server keeps the bot's open hand-offs for the next agent.
+            try? await client.end(agent, relaunch: true)
+        }
         guard bots.contains(bot) else { return false }
         if let group {
             herdrPromptBook.groupSignIns[group.id]?[bot.id] = nil

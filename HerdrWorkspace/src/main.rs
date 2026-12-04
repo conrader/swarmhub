@@ -10,6 +10,7 @@ mod app_layout;
 mod appearance;
 mod approval_rules;
 mod command_reviewer;
+mod quick_ack;
 mod project_command_rules;
 mod approvals;
 mod attention;
@@ -71,6 +72,8 @@ mod routine_proposals;
 mod routine_routes;
 mod routines;
 mod runtimes;
+mod secret_mask;
+mod session_metrics;
 mod search;
 mod service;
 mod session_usage;
@@ -203,7 +206,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if command == "sign-in" {
             return ai_sign_in::cli();
         }
-        if command == "codex-account" || command == "claude-account" || command == "gemini-account" {
+        if command == "codex-account" || command == "claude-account" || command == "gemini-account"
+            || command == "antigravity-account"
+        {
             return runtime_account::cli(&command.to_string_lossy()).await;
         }
         if command == codex_agent::stream::COMMAND {
@@ -235,7 +240,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if !socket.is_absolute() {
         return Err("HC_SOCKET must be an absolute path.".into());
     }
-    let token = std::env::var("SWARMHUB_ACCESS_TOKEN")
+    let token = std::env::var(TOKEN_ENV)
         .map_err(|_| "Set SWARMHUB_ACCESS_TOKEN to a random 64-character hex string.")?;
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("SWARMHUB_ACCESS_TOKEN must be a random 64-character hex string.".into());
@@ -383,6 +388,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(group_handoffs::routes())
         .merge(helpers::routes())
         .merge(bots::routes())
+        .merge(quick_ack::routes())
         .merge(triggers::routes())
         .merge(person_profile::routes())
         .merge(jobs::routes())
@@ -395,6 +401,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(routine_proposals::routes())
         .merge(memory_proposals::routes())
         .merge(email_drafts::routes())
+        .merge(session_metrics::routes())
         .merge(runtimes::model_discovery::routes())
         .merge(runtime_account::routes().merge(ai_sign_in::routes()))
         .merge(opencode_agent::models::routes())
@@ -549,6 +556,16 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     };
     headers.insert(header::CONTENT_SECURITY_POLICY, policy.parse().unwrap());
     response
+}
+
+/// The workspace access token's variable, the app's credential. This server keeps it, and so does its own re-exec
+/// (an update or a rollback starts the same server again, `update::reexec`); every other child it starts, and every
+/// agent a wrapper execs, is spawned without it (`no_token`).
+pub(crate) const TOKEN_ENV: &str = "SWARMHUB_ACCESS_TOKEN";
+
+/// A child that is not this server itself: it does not inherit the workspace access token.
+pub(crate) fn no_token(command: &mut std::process::Command) -> &mut std::process::Command {
+    command.env_remove(TOKEN_ENV)
 }
 
 fn token_matches(actual: &str, expected: &str) -> bool {
@@ -1191,10 +1208,11 @@ async fn launch_agent(
             &hints,
         )?
     } else {
+        // The agent is launched with the real task; the saved copy hides secret-shaped text (`secret_mask`).
         w.history.start_launch(
             &hello.core.id,
             &body.name,
-            &body.task,
+            &secret_mask::mask(&body.task),
             body.profile_id,
             &runtime,
             &instructions,
@@ -1667,10 +1685,11 @@ async fn send_message(
         ))
         .filter(|instruction| base.as_ref().is_some_and(|base| base.len() + instruction.len() + 32 <= 16_384));
     core::validate_task(base.as_deref().unwrap_or(&text))?;
+    // A token the person pasted is typed to the agent for this turn, but kept out of the saved history.
     let (record, token) = w.history.start_task(
         &hello.core.id,
         &agent,
-        &body.text,
+        &secret_mask::mask(&body.text),
         quote.as_ref(),
         instruction.is_some(),
         &files,
@@ -2103,7 +2122,8 @@ async fn interrupt(
             .await;
         }
     }
-    // The person's Stop also ends the exchanges this bot is part of with other bots (`bots`).
+    // The person's Stop also ends the exchanges this bot is part of with other bots (`bots`): its asks and its
+    // hand-offs, sent and received. Only a session SwarmHub ends on its own keeps hand-offs open.
     bots::stopped_agent(&w, &agent);
     Ok(Json(json!({"outcome": outcome})))
 }
@@ -2159,13 +2179,32 @@ fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &
     Ok(())
 }
 
+/// What `/end` was asked: `{"relaunch": true}` ends the session only to start a fresh one (the app's Restart).
+/// No body, or one without it, is the person's End session (older apps send `{}`).
+#[derive(Deserialize, Default)]
+struct EndRequest {
+    #[serde(default)]
+    relaunch: bool,
+}
+
+fn relaunching(body: &[u8]) -> bool {
+    serde_json::from_slice::<EndRequest>(body).unwrap_or_default().relaunch
+}
+
 async fn end(
     State(w): State<Workspace>,
     Path((id, created)): Path<(String, u64)>,
+    body: Bytes,
 ) -> Result<impl IntoResponse, Failure> {
     let agent = w.core.agent(&id, created).await?;
     let ended = w.core.end(&agent).await?;
-    bots::stopped_agent(&w, &agent);
+    if relaunching(&body) {
+        // A restart: the bot's asks end, its open hand-offs stay open and go to its next session, once.
+        bots::session_ended(&w, &agent);
+    } else {
+        // The person ended the session: every exchange of the bot ends, hand-offs included.
+        bots::stopped_agent(&w, &agent);
+    }
     Ok(Json(ended))
 }
 

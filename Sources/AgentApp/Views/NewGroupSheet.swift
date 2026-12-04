@@ -9,7 +9,6 @@ struct NewGroupSheet: View {
 
     @State private var pack: TeamPack?
     @State private var packError: String?
-    @State private var serverID: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -60,16 +59,13 @@ struct NewGroupSheet: View {
     }
 
     private func review(_ pack: TeamPack) -> some View {
-        let servers = store.herdrServers
-        let server = servers.first { $0.id == serverID } ?? servers[0]
+        // One server: a Team Pack is imported onto THE server.
+        let server = store.theHerdrServer
         return VStack(alignment: .leading, spacing: 12) {
             Text("Import Team Pack").font(.title3.weight(.semibold))
             Text(pack.name).font(.headline)
             Text("Creates a group and \(pack.members.count) new bots. Each bot starts with an empty chat and the destination workspace’s permissions.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Picker("Workspace", selection: Binding(get: { server.id }, set: { serverID = $0 })) {
-                ForEach(servers) { Text($0.name).tag($0.id) }
-            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(pack.members.indices, id: \.self) { index in

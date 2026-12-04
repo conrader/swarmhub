@@ -82,7 +82,8 @@ import SwiftUI
     }
 
     /// The states of Software Update in the order of `updates`, for a first and a second server. All made up.
-    @MainActor static func updateStates(first: String, second: String) -> [(app: SoftwareUpdatePane.AppLine, model: SoftwareUpdateModel)] {
+    /// One server (0.8.154): Software Update lists THE server only.
+    @MainActor static func updateStates(server: String) -> [(app: SoftwareUpdatePane.AppLine, model: SoftwareUpdateModel)] {
         func state(_ events: [HerdrServerUpdate.Event]) -> HerdrServerUpdate { var state = HerdrServerUpdate(); events.forEach { state.take($0) }; return state }
         let bridge = HerdrBridgeInfo(version: "0.2.0", api: 1, apiMin: 1, target: "x86_64-linux", updates: true)
         let same = HerdrClient.UpdateCheck(current: "0.2.0", available: false, latest: .init(version: "0.2.0", api: 1))
@@ -95,10 +96,10 @@ import SwiftUI
         let restarting = state([answered, .checked(newer, canUpdate: true), .installBegan(version: "0.2.1"), .accepted(.init(state: "restarting", from: "0.2.0", to: "0.2.1"))])
         let undone = state([answered, .checked(newer, canUpdate: true), .installBegan(version: "0.2.1"), .accepted(.init(state: "restarting", from: "0.2.0", to: "0.2.1")),
                             .cameBack(version: "0.2.0", last: .init(state: "rolled_back", from: "0.2.0", to: "0.2.1", error: "The journal could not be opened."))])
-        return [(app, SoftwareUpdateModel(servers: [first: current, second: current])),
-                (appBehind, SoftwareUpdateModel(servers: [first: current, second: behind])),
-                (app, SoftwareUpdateModel(servers: [first: state([.checkBegan]), second: restarting])),
-                (app, SoftwareUpdateModel(servers: [first: state([.answered(bridge: nil, core: "0.1.21")]), second: undone], staleMachines: [second: ["build-box"]]))]
+        return [(app, SoftwareUpdateModel(servers: [server: current])),
+                (appBehind, SoftwareUpdateModel(servers: [server: behind])),
+                (app, SoftwareUpdateModel(servers: [server: restarting])),
+                (app, SoftwareUpdateModel(servers: [server: undone], staleMachines: [server: ["build-box"]]))]
     }
 
     /// The states of a server's project servers, in the order of `projects`. Everything is made up: the key, the
@@ -432,7 +433,7 @@ import SwiftUI
 
         // Settings → Software Update, state by state.
         let updatesSize = NSSize(width: 570, height: 860)
-        for (name, shown) in zip(updates, updateStates(first: store.herdrServers[0].id, second: server.id)) {
+        for (name, shown) in zip(updates, updateStates(server: store.theHerdrServer.id)) {
             write(name, await png(pane(SoftwareUpdatePane(preset: shown.model, presetApp: shown.app), updatesSize), store, updatesSize))
         }
     }

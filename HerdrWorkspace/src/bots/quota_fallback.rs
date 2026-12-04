@@ -3,12 +3,14 @@
 //!
 //! - Detection is `quota_event`: one table of wordings per program, read from an agent's `error` status. Anything
 //!   else (a sign-in error, a crash that mentions a limit) is not a quota event and never switches a bot.
-//!   `status_event` also counts an `error` status whose provider has a usage reading at 100 % (`ai_quota`). A
+//!   `status_event` also counts an `error` status whose provider has a usage reading at 100 % (`ai_quota`; not
+//!   Claude, whose own error must say so). A
 //!   bot's reply is its answer and is never read for quota errors. Each agent's error counts once.
 //! - A switch is not an edit: the bot's saved template and model stay. `bot_state` `quota_fallback:<bot>`
 //!   records `{from, to, since_ms, until_ms, reason, strikes, …}` and a launch during the fallback uses `to`.
 //! - `bot_state` `quota_out:<provider>` remembers until when a provider said it is out; with a Codex reading
-//!   at 100 % that is `out_of_quota`, which fallbacks, helpers and the `quota` fleet note read.
+//!   at 100 %, or every Claude account's, that is `out_of_quota`, which fallbacks, helpers and the `quota` fleet
+//!   note read.
 use super::{Bot, Ctx, notes, rules};
 use crate::runtimes::ModelAgent;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -131,10 +133,12 @@ pub(crate) fn quota_event(template: &str, text: &str, now_ms: i64) -> Option<Quo
 }
 
 /// An agent in `error` status: the quota event its message names, or, when the message says nothing we know,
-/// a saved usage reading at 100 % for its provider (until that window resets).
+/// a saved usage reading at 100 % for its provider (until that window resets). Not for Claude: its reading can
+/// be full while extra usage keeps it working, and it may belong to another account, so only Claude's own
+/// quota error counts.
 pub(crate) fn status_event(db: &Connection, template: &str, msg: &str, now_ms: i64) -> Option<QuotaEvent> {
     quota_event(template, msg, now_ms).or_else(|| {
-        let name = provider(template)?;
+        let name = provider(template).filter(|name| *name != "Claude")?;
         let (_, until) = crate::ai_quota::exhausted(db, now_ms).ok()?.into_iter().find(|(out, _)| out == name)?;
         Some(QuotaEvent { provider: name.to_owned(), until_ms: until.min(now_ms.saturating_add(MAX_MS)), stated: true })
     })

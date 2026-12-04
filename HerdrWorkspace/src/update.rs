@@ -62,8 +62,10 @@ pub(crate) const VERSION: &str = match option_env!("SWARMHUB_BRIDGE_VERSION") {
 /// was added or changed. Level 1 is the first published server: it says what it is, can update itself, and holds
 /// the bots an app registers (`bots`). Level 2 adds the whole skillshare library: its five kinds, previews, installing
 /// after an audit, updating and removing, its Git repository, and project libraries (`skillshare`).
-/// Level 3 adds scoped Codex steering, detached activity and routine transfers.
-pub(crate) const API: u32 = 3;
+/// Level 3 adds scoped Codex steering, detached activity and routine transfers. Level 4: a `choices` card's
+/// default is sent for the person when nobody answers by its deadline (`bots::card_defaults`). Level 5: bots name a
+/// `recommended:` option on every card, a mark only that is never sent as a default.
+pub(crate) const API: u32 = 5;
 /// The oldest app level this server still serves. It goes up only when something an older app relies on is removed.
 pub(crate) const API_MIN: u32 = 1;
 /// The release key (Ed25519, base64): the Mac app's `SUPublicEDKey`. A check build may be given a throwaway one.
@@ -709,14 +711,20 @@ pub(crate) fn failed_start(error: &str) {
         record.from
     );
     if undo(&mut record, error).is_ok() {
-        let error = Command::new(&record.exe).exec();
+        let error = reexec(&record.exe).exec();
         eprintln!("The previous version could not be started: {error}");
     }
 }
 
+/// The server started again (an update, a rollback, the watcher's restart): it keeps this process's environment,
+/// the workspace access token included, which `serve` needs. Every other child goes without it (`no_token`).
+fn reexec(exe: &std::path::Path) -> Command {
+    Command::new(exe)
+}
+
 /// Becomes the program now under the server's name. Returns only when that failed.
 fn restart(mut record: Record) {
-    let error = Command::new(&record.exe).exec();
+    let error = reexec(&record.exe).exec();
     eprintln!("The new version could not be started: {error}");
     let _ = undo(
         &mut record,
@@ -1000,7 +1008,7 @@ async fn rollback() -> Response {
     }
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(600)).await;
-        let error = Command::new(&record.exe).exec();
+        let error = reexec(&record.exe).exec();
         eprintln!("The previous version could not be started: {error}");
     });
     Json(json!({"state": "restarting", "from": from, "to": to})).into_response()
@@ -1159,7 +1167,7 @@ pub(crate) fn cli_watch() -> Done {
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null())
     };
-    Command::new(&record.exe)
+    reexec(&record.exe)
         .stdin(Stdio::null())
         .stdout(log("update-restart.log"))
         .stderr(log("update-restart.log"))
@@ -1463,5 +1471,20 @@ mod tests {
             kept.iter().any(|name| name.contains("1.0.4"))
                 && !kept.iter().any(|name| name.contains("1.0.0"))
         );
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    #[test]
+    fn the_restarted_server_keeps_the_token_and_agents_go_without_it() {
+        let restart = super::reexec(std::path::Path::new("/usr/local/bin/swarmhub-herdr"));
+        assert!(!restart.get_envs().any(|(key, _)| key == crate::TOKEN_ENV), "an update or rollback keeps the token");
+        for agent in [crate::service::agent_command("codex", "SWARMHUB_NO_SUCH_SETTING"), crate::antigravity_agent::agy_command(None)] {
+            assert!(agent.get_envs().any(|(key, value)| key == crate::TOKEN_ENV && value.is_none()), "{agent:?}");
+        }
+        let mut other = std::process::Command::new("/usr/bin/git");
+        crate::no_token(&mut other);
+        assert!(other.get_envs().any(|(key, value)| key == crate::TOKEN_ENV && value.is_none()));
     }
 }

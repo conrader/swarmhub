@@ -37,6 +37,9 @@ extension AppStore {
             storeRestoreNote = StoreRestoreCopy.restored(offer.entries.count)
             errorMessage = nil
             restoreLedger()
+            turns.bursts.values.forEach { $0.timer?.cancel() }; turns.bursts = [:]
+            turns.pendingFlushes.values.forEach { $0.cancel() }; turns.pendingFlushes = [:]
+            keepHeldRowsUnsentAfterRestore()
             return true
         } catch {
             let reviewed: Date? = defaults.object(forKey: StoreRestore.decisionKey(for: fileURL)) as? Date

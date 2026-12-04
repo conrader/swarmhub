@@ -208,7 +208,7 @@ fn gapplan_07_int_closed_launch_pipe_keeps_one_detached_attempt() {
 
     let journal = reopen_journal(&journal_dir);
     let db = journal.db().unwrap();
-    assert_eq!(schema(&db), crate::history::migrations().len());
+    assert_eq!(schema(&db), crate::history::latest_version());
     assert_eq!(jobs::status(&db, &job.id).unwrap().unwrap().status, "dispatching");
 }
 
@@ -804,7 +804,7 @@ fn gapplan_09_int_claude_and_codex_collect_observed_identity_and_safe_references
         drop(journal);
         let journal = reopen_journal(&journal_dir);
         let db = journal.db().unwrap();
-        assert_eq!(schema(&db), crate::history::migrations().len());
+        assert_eq!(schema(&db), crate::history::latest_version());
         let saved = jobs::status(&db, &job.id).unwrap().unwrap();
         assert_eq!(saved.requested_runtime.model.as_deref(), Some(requested));
         assert_eq!(saved.observed_runtime, report.observed_runtime);

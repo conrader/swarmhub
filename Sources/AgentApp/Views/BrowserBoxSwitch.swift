@@ -7,9 +7,9 @@ import SwiftUI
 @MainActor final class BrowserBoxSwitch: ObservableObject {
     static let olderServer = "Update this server to use Browser Box."
     static let rootfulQuestion = "Docker on this server runs as root. The box is still isolated: its Chrome can’t reach this server or your network. Turn on?"
-    /// One bot per server has the browser: the main bot, unless it was given to another (`bot browser give`). Its
+    /// One bot per server has the browser: the main bot, unless the person chose another here ("Browser bot"). Its
     /// tool is registered whether the box is on or off (`browser_box::browser_for`), so turning on needs no restart.
-    static let turnedOn = "The Browser Box is on. The main bot has the browser; its box starts the first time it is used."
+    static let turnedOn = "The Browser Box is on. The browser bot has it; its box starts the first time it is used."
     static let turnedOff = "The Browser Box is off. Running boxes were stopped; bots keep their browser profiles for when it is on again."
 
     @Published private(set) var status: HerdrClient.BrowserBoxServer?
@@ -19,6 +19,8 @@ import SwiftUI
     @Published var problem: String?
     @Published private(set) var note: String?
     @Published var confirmingRootful = false
+    /// The bot the person picked as the browser bot, waiting for their yes (`confirmBrowserBot`).
+    @Published private(set) var proposedBrowserBot: String?
     /// The store's client for the server, set once a view is mounted.
     var client: @MainActor () throws -> HerdrClient = { throw HerdrClient.Failure.invalidURL }
 
@@ -50,6 +52,51 @@ import SwiftUI
     }
 
     func cancelRootful() { confirmingRootful = false }
+
+    // MARK: Browser bot
+
+    /// A change of holder the person confirmed: the store closes `from`'s box window and connection.
+    struct Move: Equatable { let from: String?; let to: String? }
+
+    /// A bot the picker lists, with what may suggest it for browser work.
+    struct Candidate: Equatable { let id: String; let name: String; let mission: String? }
+
+    /// The picker's choice: nothing changes until the person says yes.
+    func propose(bot: String?) {
+        guard status?.bot != bot else { return }
+        proposedBrowserBot = bot
+    }
+
+    func cancelBrowserBot() { proposedBrowserBot = nil }
+
+    /// Sends the confirmed choice over the person's route; nil when nothing changed.
+    func confirmBrowserBot() async -> Move? {
+        guard let to = proposedBrowserBot else { return nil }
+        proposedBrowserBot = nil
+        let from = status?.bot
+        busy = true
+        defer { busy = false }
+        problem = nil; note = nil
+        do {
+            status = try await client().setBrowserBoxHolder(bot: to)
+            return Move(from: from, to: status?.bot)
+        } catch BrowserBox.Failure.notOnServer {
+            problem = Self.olderServer
+        } catch {
+            problem = error.localizedDescription
+        }
+        return nil
+    }
+
+    /// A bot whose name or mission mentions browser use, offered beside the picker; never chosen by itself.
+    nonisolated static func suggestion(among bots: [Candidate], holder: String?) -> String? {
+        guard !bots.contains(where: { $0.id == holder && mentionsBrowser($0) }) else { return nil }
+        return bots.first { $0.id != holder && mentionsBrowser($0) }?.id
+    }
+
+    private nonisolated static func mentionsBrowser(_ bot: Candidate) -> Bool {
+        ([bot.name] + [bot.mission].compactMap { $0 }).contains { $0.range(of: "browser", options: .caseInsensitive) != nil }
+    }
 
     private func send(on: Bool, allowRootful: Bool) async {
         busy = true
@@ -124,6 +171,7 @@ struct BrowserBoxServerBlock: View {
                     } else if let why = status.isolationProblem, status.runtime != nil {
                         Text(BrowserBox.inAppWords(why)).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     }
+                    BrowserBotPicker(server: server, model: model)
                     BrowserBoxSwitchNotes(model: model)
                 }
                 .padding(.top, AppleMetrics.groupSpacing)
@@ -144,9 +192,59 @@ struct BrowserBoxServerBlock: View {
     }
 
     private func detail(_ status: HerdrClient.BrowserBoxServer) -> String {
-        let what = "A private Chrome each bot on \(server.name) can use. Watch it or take over in a bot’s Desktop tab."
+        let what = "A private Chrome for one bot on \(server.name), the browser bot; the others hand it browser work. Watch it or take over in its Desktop tab."
         guard let runtime = status.runtimeLabel else { return what + " No container runtime was found on this server." }
         return what + " Runs on \(runtime)."
+    }
+}
+
+/// Settings → Servers → Browser Box: "Browser bot", the one bot on the server that holds the browser. The main bot by
+/// default; a bot whose name or mission mentions browser use is suggested, never chosen by itself. A change asks first,
+/// then goes over the person's route and closes the old holder's box window.
+struct BrowserBotPicker: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismissWindow) private var dismissWindow
+    let server: HerdrServer
+    @ObservedObject var model: BrowserBoxSwitch
+
+    var body: some View {
+        let bots = store.herdrBots(on: server).filter { !$0.isReadOnlyArchive && !$0.isDemo }
+        if case .bot(let holder)? = model.status?.holder, !bots.isEmpty {
+            let candidates = bots.map { BrowserBoxSwitch.Candidate(id: $0.id.uuidString.lowercased(), name: $0.name, mission: store.herdrMissions[$0.id]?.objective) }
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Browser bot", selection: Binding(get: { holder ?? "" }, set: { model.propose(bot: $0) })) {
+                    if holder == nil { Text("None").tag("") }
+                    ForEach(bots) { bot in
+                        Text(store.createsHerdrBots(bot) ? "\(bot.name) (main bot)" : bot.name).tag(bot.id.uuidString.lowercased())
+                    }
+                }
+                .disabled(model.busy)
+                .accessibilityIdentifier("browserBox.browserBot")
+                if let suggested = BrowserBoxSwitch.suggestion(among: candidates, holder: holder),
+                   let bot = bots.first(where: { $0.id.uuidString.lowercased() == suggested }) {
+                    Button("Suggested: \(bot.name) mentions browser use") { model.propose(bot: suggested) }
+                        .buttonStyle(.link).font(.callout)
+                }
+                Text("Only this bot uses the browser; every other bot hands browser work to it.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            .confirmationDialog("Change the browser bot?", isPresented: Binding(get: { model.proposedBrowserBot != nil },
+                                                                              set: { if !$0 { model.cancelBrowserBot() } })) {
+                Button("Change") { Task { await confirm(bots: bots) } }
+                Button("Cancel", role: .cancel) { model.cancelBrowserBot() }
+            } message: {
+                let name = bots.first { $0.id.uuidString.lowercased() == model.proposedBrowserBot }?.name ?? "this bot"
+                Text("\(name) will hold the Browser Box and the other bots will hand browser work to it. The current browser bot’s Browser Box window closes.")
+            }
+        }
+    }
+
+    private func confirm(bots: [Bot]) async {
+        guard let move = await model.confirmBrowserBot() else { return }
+        store.browserBoxBots[server.id] = .bot(move.to)
+        if let old = bots.first(where: { $0.id.uuidString.lowercased() == move.from }) {
+            dismissWindow(value: BrowserBoxWindowRequest(server: server, bot: old.id, botName: old.name))
+        }
     }
 }
 

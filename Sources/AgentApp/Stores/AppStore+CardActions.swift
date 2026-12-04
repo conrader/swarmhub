@@ -86,6 +86,11 @@ extension AppStore {
                 if cards.count <= 1 { return (reply.content, false) }
             }
         }
+        // A choice that no longer holds (answered elsewhere, replaced, out of date, withdrawn) takes no answer.
+        if key.hasPrefix("picked."), ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index,
+                                                             now: now()) != nil {
+            return (nil, false)
+        }
         return (nil, true)
     }
 
@@ -97,13 +102,36 @@ extension AppStore {
               source.role == .assistant else { return false }
         if case .group = target, source.authorID != bot.id { return false }
         let blocks = ChatCardParser.parseVisibleReply(source.content)
-        guard shownContent == nil || shownContent == source.content, blocks.indices.contains(index), blocks[index] == expected else {
-            presentError("This card changed. Review the current version before answering it.", reason: .card, bot: bot); return false
+        var index = index
+        if !(shownContent == nil || shownContent == source.content) || !blocks.indices.contains(index) || blocks[index] != expected {
+            // A draft or page that changed since it was reviewed is never sent: the person reviews the new version.
+            let prompt: String? = switch expected { case .choices(let prompt, _, _, _): prompt; case .multiChoices(let prompt, _): prompt; default: nil }
+            guard let prompt else {
+                presentError("This card changed. Review the current version before answering it.", reason: .card, bot: bot); return false
+            }
+            // The reply changed since the choice was drawn. The same card, once in it, is answered where it is now,
+            // but only when it asks its own question and the prose that leads into it is the same: a marker card is
+            // only what the prose before it says ("Delete …?" must never answer "Keep …?"). Otherwise the chat says
+            // the question was replaced, instead of an alert.
+            func leadIn(_ list: [ChatBlock], before place: Int) -> String? {
+                guard place > 0, case .markdown(let prose)? = list[..<place].last else { return nil }
+                return prose.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let shown = shownContent.map(ChatCardParser.parseVisibleReply) ?? []
+            let shownLeadIn = shown.indices.contains(index) && shown[index] == expected ? leadIn(shown, before: index) : nil
+            let matches = blocks.indices.filter { blocks[$0] == expected }
+            guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let shownLeadIn, matches.count == 1,
+                  leadIn(blocks, before: matches[0]) == shownLeadIn else {
+                addWarning(CardAnswerCopy.replaced, in: conversation, after: source)
+                save()
+                return false
+            }
+            index = matches[0]
         }
         var question: String?
         let key: String, text: String, value: String
         switch expected {
-        case .choices(let prompt, let options):
+        case .choices(let prompt, let options, _, _):
             let binary = ChoiceReply.isYesNo(options)
             guard choiceStatus(source, target: target, key: "picked.\(index)", binary: binary).enabled,
                   let reply = choice?.text(options: options) else { return false }
@@ -201,4 +229,9 @@ extension AppStore {
         if accepted && !draftSend { source.metadata[key] = value; save() }
         return accepted
     }
+}
+
+/// What the chat says when a card's answer cannot go where the card was.
+enum CardAnswerCopy {
+    static let replaced = "This question was replaced. Answer the current version of it."
 }

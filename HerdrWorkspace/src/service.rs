@@ -477,6 +477,12 @@ fn search_folders(home: &Path) -> Vec<PathBuf> {
 
 /// A program added after the service started may live in a newly installed shell PATH entry.
 pub(crate) fn agent_command(name: &str, setting_name: &str) -> std::process::Command {
+    let mut command = found_agent_command(name, setting_name);
+    crate::no_token(&mut command);
+    command
+}
+
+fn found_agent_command(name: &str, setting_name: &str) -> std::process::Command {
     if let Some(exe) = setting(setting_name) { return std::process::Command::new(exe); }
     let mut command = std::process::Command::new(name);
     if let Some(path) = env::var_os("PATH") {
@@ -1502,7 +1508,7 @@ fn first_time(places: &Places, folders: &[PathBuf]) -> Value {
     let _ = private_folder(&places.data);
     let codex = find("codex", folders).map(|codex| {
         let mut command = std::process::Command::new(codex);
-        command
+        crate::no_token(&mut command)
             .env("PATH", joined(folders))
             .current_dir(&places.agents);
         command

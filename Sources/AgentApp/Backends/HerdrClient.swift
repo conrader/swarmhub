@@ -470,9 +470,11 @@ struct HerdrClient: Sendable {
     /// Closes the agent's session; its saved conversation stays in the workspace.
     func end(_ agent: Agent) async throws { try await end(agent.ref) }
 
-    func end(_ agent: AgentRef) async throws {
+    /// `relaunch`: the session is ended only to start a fresh one (the Restart button). The server then keeps the
+    /// bot's open hand-offs and gives them back to the new session, instead of ending them as a Stop does.
+    func end(_ agent: AgentRef, relaunch: Bool = false) async throws {
         struct Ended: Decodable {}
-        let _: Ended = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/end", [:])
+        let _: Ended = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/end", relaunch ? ["relaunch": true] : [:])
     }
 
     func endIfIdle(_ agent: Agent, core: String, workspace: Workspace, unusedOnly: Bool = false) async throws {

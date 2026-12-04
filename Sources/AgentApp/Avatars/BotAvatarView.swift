@@ -9,8 +9,10 @@ struct BotAvatar: View {
     var isWorking = false; var isHovered = false; var probe: String? = nil
     var facing: AvatarFacing = .sidebar; var isWaiting = false
     var isSelected = false
+    /// A running helper: the avatar moves as working. No badge marks it (the terminal stays in the chat header and Details).
     var hasActiveCodingAgent = false
-    var showsCodingBadge = true
+    /// The bot that holds its server's Browser Box (`AppStore.isBrowserBot`): a globe in the bottom-left corner.
+    var isBrowserBot = false
     var mainBotLabel: String? = nil
     @ObservedObject private var settings = AvatarMotionSettings.shared
     @ObservedObject private var activity = AvatarActivity.shared
@@ -37,10 +39,10 @@ struct BotAvatar: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            if hasActiveCodingAgent && showsCodingBadge {
-                AvatarTerminalBadge(avatarSize: size)
+            if Self.cornerBadge(isBrowserBot: isBrowserBot, hasActiveCodingAgent: hasActiveCodingAgent) == .browser {
+                BrowserBotBadge(avatarSize: size)
                     .offset(x: -1, y: 1).allowsHitTesting(false)
-                    .accessibilityLabel("Helper agent active")
+                    .accessibilityIdentifier("avatar.browserBot")
             }
         }
         .overlay(alignment: .bottomTrailing) {
@@ -74,6 +76,11 @@ struct BotAvatar: View {
             report(look, mode)
         }
         .onDisappear { if let probe { UISmokeProbe.avatarFacts.removeValue(forKey: "\(probe)|\(bot.id)") } }
+    }
+
+    /// What the bottom-left corner shows: only the browser bot's globe. A running helper no longer puts a terminal there.
+    nonisolated static func cornerBadge(isBrowserBot: Bool, hasActiveCodingAgent: Bool) -> AvatarCornerBadge? {
+        isBrowserBot ? .browser : nil
     }
 
     private func report(_ look: AvatarLook, _ mode: AvatarMotionMode) {
@@ -154,16 +161,5 @@ struct ChatWelcome: View {
     }
 }
 
-/// The same terminal mark appears as a status badge and as a pinned tile's preview button.
-struct AvatarTerminalBadge: View {
-    let avatarSize: CGFloat
-
-    var body: some View {
-        let badge = max(12, round(avatarSize * 0.35))
-        Image(systemName: "terminal")
-            .font(.system(size: badge * 0.68, weight: .semibold)).foregroundStyle(.white)
-            .frame(width: badge, height: badge)
-            .background(.black.opacity(0.88), in: RoundedRectangle(cornerRadius: badge * 0.27))
-            .overlay(RoundedRectangle(cornerRadius: badge * 0.27).strokeBorder(.white.opacity(0.65), lineWidth: 1))
-    }
-}
+/// The badge in an avatar's bottom-left corner.
+enum AvatarCornerBadge: Equatable { case browser }

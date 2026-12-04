@@ -107,7 +107,7 @@ fn replace(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
 }
 
 /// Where Claude Code keeps what it remembers per folder: `.claude.json` in `CLAUDE_CONFIG_DIR`, else in the home folder.
-fn claude_file(home: &Path) -> PathBuf {
+pub(crate) fn claude_file(home: &Path) -> PathBuf {
     env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|folder| !folder.is_empty())
         .map(PathBuf::from)

@@ -890,6 +890,11 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-bot-revision.sql"),
         include_str!("migrate-app-layout.sql"),
         include_str!("migrate-retire-gemini.sql"),
+        include_str!("migrate-card-defaults.sql"),
+        include_str!("migrate-trigger-batches.sql"),
+        include_str!("migrate-session-metrics.sql"),
+        include_str!("migrate-card-life.sql"),
+        include_str!("migrate-helper-worktrees.sql"),
     ]
 }
 
@@ -917,13 +922,17 @@ pub(crate) fn migrate(
         db.execute_batch(scripts[FLEET_STALLS_VERSION - 1])?;
         version = FLEET_STALLS_VERSION;
     }
-    for (index, script) in scripts
-        .get(version..)
-        .ok_or("This workspace database was created by a newer version.")?
-        .iter()
-        .enumerate()
-    {
-        if version + index == 61 {
+    // Each script runs once, in order, by the version it declares (`migrations_are_numbered_one_to_latest` keeps
+    // that list whole).
+    if version > latest_version() {
+        return Err("This workspace database was created by a newer version.".into());
+    }
+    for script in scripts {
+        let target = declared_version(script).ok_or("A migration does not declare its version.")?;
+        if target <= version {
+            continue;
+        }
+        if target == 62 {
             let tx = db.unchecked_transaction()?;
             tx.execute_batch(script)?;
             crate::person_profile::migrate(&tx, server_zone)?;
@@ -931,8 +940,21 @@ pub(crate) fn migrate(
         } else {
             db.execute_batch(script)?;
         }
+        version = target;
     }
     Ok(())
+}
+
+/// The `user_version` a migration script ends with.
+pub(crate) fn declared_version(script: &str) -> Option<usize> {
+    let at = script.rfind("PRAGMA user_version")? + "PRAGMA user_version".len();
+    let rest = script[at..].trim_start().strip_prefix('=')?.trim_start();
+    rest[..rest.find(|c: char| !c.is_ascii_digit())?].parse().ok()
+}
+
+/// The version a database has once every migration ran.
+pub(crate) fn latest_version() -> usize {
+    migrations().iter().filter_map(|script| declared_version(script)).max().unwrap_or(0)
 }
 
 /// Publish at most one answer for the issued follow-up, using the session's launch identity.
@@ -1159,6 +1181,46 @@ pub(crate) fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Merge gate: the scripts declare versions 1, 2, … up to the newest, each once, in that order. Two branches
+    /// that took the same number, or a number skipped, fail here before they reach a workspace.
+    #[test]
+    fn migrations_are_numbered_one_to_latest() {
+        let versions: Vec<usize> = migrations()
+            .iter()
+            .enumerate()
+            .map(|(at, script)| declared_version(script).unwrap_or_else(|| panic!("migration {} declares no version", at + 1)))
+            .collect();
+        let expected: Vec<usize> = (1..=versions.len()).collect();
+        assert_eq!(versions, expected, "migration versions must run 1..=latest with no gap and no duplicate");
+        assert_eq!(latest_version(), versions.len());
+    }
+
+    /// Migrations run by the version they declare: a database at 111 goes to the newest version, opening it again
+    /// changes nothing, and a database newer than this build is refused.
+    #[test]
+    fn migrations_run_by_declared_version() {
+        let versions: Vec<usize> = migrations().iter().map(|s| declared_version(s).unwrap()).collect();
+        assert!(versions.windows(2).all(|pair| pair[0] < pair[1]), "{versions:?}");
+        assert_eq!(declared_version("PRAGMA user_version=105;\nCOMMIT;"), Some(105));
+        assert_eq!(latest_version(), *versions.last().unwrap());
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("at-111.sqlite3");
+        {
+            let db = Connection::open(&file).unwrap();
+            for script in migrations().iter().take_while(|s| declared_version(s).unwrap() <= 111) {
+                db.execute_batch(script).unwrap();
+            }
+            let at: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(at, 111);
+            migrate(&db, None).unwrap();
+            migrate(&db, None).unwrap();
+            let now: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(now, latest_version());
+            db.execute_batch("PRAGMA user_version=999;").unwrap();
+            assert!(migrate(&db, None).is_err());
+        }
+    }
 
     #[test]
     fn thread_receipts_require_a_task_match_within_the_launch() {

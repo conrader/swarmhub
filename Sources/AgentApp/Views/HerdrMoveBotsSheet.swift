@@ -1,5 +1,6 @@
 import SwiftUI
 
+// phase 2: remove — one server (0.8.154): nothing in the app moves bots between servers any more; this is unused.
 struct HerdrMoveBotsSheet: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss

@@ -84,7 +84,13 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
     });
   }
 
-  window.swarmBox = {connect, disconnect};
+  // No view shows the screen (the person reads another chat): stop painting it. The connection stays, so the last
+  // picture is back at once; noVNC asks for the next picture only after it handled the last one.
+  function pause(paused) {
+    screen.style.visibility = paused ? "hidden" : "";
+  }
+
+  window.swarmBox = {connect, disconnect, pause};
   // noVNC finishes loading asynchronously (window.swarmRFB, set by the app's injected copy).
   Promise.resolve(window.swarmRFB).then(
     () => typeof window.RFB === "function" ? post({event: "ready"}) : post({event: "error", detail: "The screen viewer did not load."}),

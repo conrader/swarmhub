@@ -194,6 +194,10 @@ pub(crate) async fn rotate_if_due(
         return Ok(());
     }
     let result = w.core.end(&current).await;
+    if result.is_ok() {
+        // The open hand-offs that went into the old session are given back with the next one's first task.
+        super::desk::replaced_session(w, &bot);
+    }
     let message = if result.is_ok() {
         "Idle session rotated. Its next launch will receive the conversation handoff."
     } else {

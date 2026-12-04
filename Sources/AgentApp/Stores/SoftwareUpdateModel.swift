@@ -35,9 +35,13 @@ import Foundation
         UpdateNotice.shared.serversBehind = servers.values.filter(\.isBehind).count
     }
 
-    /// Asks every server at once.
+    /// What Software Update lists and updates: THE server only. This Mac's own server is not updated unless it is
+    /// THE server (one server, 0.8.154).
+    static func listed(store: AppStore) -> [HerdrServer] { [store.theHerdrServer] }
+
+    /// Asks THE server.
     func refresh(store: AppStore) async {
-        let list = store.herdrServers
+        let list = Self.listed(store: store)
         servers = servers.filter { id, _ in list.contains { $0.id == id } }
         await withTaskGroup(of: Void.self) { group in
             for server in list { group.addTask { await self.check(server, store: store) } }
@@ -162,13 +166,13 @@ import Foundation
     /// Every server with a release ready, one after another. The app itself is updated last, by Sparkle, because
     /// that ends with a relaunch.
     func updateAll(store: AppStore) async {
-        for server in store.herdrServers where state(for: server).installable != nil { await update(server, store: store) }
+        for server in Self.listed(store: store) where state(for: server).installable != nil { await update(server, store: store) }
     }
 
     func summary(store: AppStore, updater: AppUpdater) -> SoftwareUpdateSummary {
         let app = SoftwareUpdatePane.AppLine(version: "", available: updater.available, checking: updater.isChecking,
             lastCheck: updater.lastCheck, problem: updater.problem, queued: updater.manualCheckQueued,
             unavailable: updater.unavailableReason).state
-        return SoftwareUpdateSummary(app: app, servers: store.herdrServers.map(state(for:)))
+        return SoftwareUpdateSummary(app: app, servers: Self.listed(store: store).map(state(for:)))
     }
 }

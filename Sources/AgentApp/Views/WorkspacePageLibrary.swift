@@ -96,11 +96,12 @@ struct WorkspacePageLibrary: View {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Picker("Workspace", selection: $serverID) {
-                if store.bots.contains(where: { $0.sampleProfile != nil && !$0.isHidden }) {
+            // One server: THE server's Pages; the sample workspace, while its bots show, is the only other choice.
+            if store.bots.contains(where: { $0.sampleProfile != nil && !$0.isHidden }) {
+                Picker("Workspace", selection: $serverID) {
                     Text(SampleWorkspace.server.name).tag(SampleWorkspace.server.id)
+                    Text(store.theHerdrServer.name).tag(store.theHerdrServer.id)
                 }
-                ForEach(store.herdrServers) { Text($0.name).tag($0.id) }
             }
             TextField("Search Pages in this workspace", text: $query)
             if serverID == SampleWorkspace.server.id {

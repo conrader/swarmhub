@@ -1,7 +1,8 @@
 import Foundation
 
 /// How much of an AI account's usage limit is used, as its agent program last reported it to a workspace server
-/// (`ai_quota` in the workspace feed). Only programs that report a limit are listed; today that is Codex.
+/// (`ai_quota` in the workspace feed). Codex, Claude Code (its subscription windows) and Antigravity (one reading
+/// per quota group, "Antigravity Gemini") report theirs; OpenCode does not.
 struct AIQuota: Decodable, Sendable, Equatable {
     struct Window: Decodable, Sendable, Equatable {
         let usedPercent: Int
@@ -21,6 +22,9 @@ struct AIQuota: Decodable, Sendable, Equatable {
     let updatedMs: Int64
 
     static let week = 7 * 24 * 60
+
+    /// Under the list: which AIs are shown, and which report no limit.
+    static let footnote = "Shown for AIs whose agents report limits to their server once they have run: Codex, and on up-to-date servers also Claude (subscription) and Antigravity. OpenCode reports none."
 
     var updated: Date { Date(timeIntervalSince1970: TimeInterval(updatedMs) / 1000) }
 

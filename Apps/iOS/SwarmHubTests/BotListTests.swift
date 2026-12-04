@@ -256,3 +256,13 @@ private final class SlowHelpers: URLProtocol, @unchecked Sendable {
     await refresh.value
     #expect(store.bots.map(\.id) == ["j"] && store.helperLists["j"] != nil)
 }
+
+@Test func onlyTheBrowserBotWearsTheGlobe() throws {
+    let jarvis = bot("j", "Jarvis", main: true), apex = bot("a", "Apex")
+    #expect(BotListModel.isBrowserBot(apex, holder: "a") && !BotListModel.isBrowserBot(jarvis, holder: "a"))
+    // Not known yet, no main bot, or an older server without the route: no globe anywhere.
+    #expect(!BotListModel.isBrowserBot(jarvis, holder: nil) && !BotListModel.isBrowserBot(apex, holder: nil))
+    #expect(try JSONDecoder().decode(BrowserHolder.self, from: Data(#"{"bot":"a"}"#.utf8)).bot == "a")
+    #expect(try JSONDecoder().decode(BrowserHolder.self, from: Data(#"{"bot":null}"#.utf8)).bot == nil)
+    #expect(BrowserBotBadge.symbol == "globe" && BrowserBotBadge.label == "Browser bot")
+}

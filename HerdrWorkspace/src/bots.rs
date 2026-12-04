@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 
 mod blocks;
 pub(crate) mod browser;
+pub(crate) mod card_defaults;
+pub(crate) mod card_life;
 mod stalls;
 pub(crate) mod rotation;
 pub(crate) mod helper_followups;
@@ -41,7 +43,7 @@ pub(crate) mod rules;
 pub(crate) mod subtasks;
 
 pub(crate) use cli::Ask;
-pub(crate) use desk::{answer, start_serving, stopped_agent};
+pub(crate) use desk::{answer, ended_at_prompt, session_ended, start_serving, stopped_agent};
 pub(crate) use plans::rezone as rezone_plans;
 pub(crate) use routes::routes;
 

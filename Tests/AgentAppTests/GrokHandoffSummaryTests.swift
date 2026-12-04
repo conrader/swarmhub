@@ -93,6 +93,8 @@ private func permissions(_ url: URL) throws -> Int? {
     try await waitUntil { store.runningTurns.isEmpty }
     let later = Array(bridge.sent.dropFirst(beforeRestart))
     #expect(later.map(\.route) == ["end", "launch-with-files"] && later.allSatisfy { $0.agent == agent })
+    // Restart says it relaunches, so the server keeps the bot's open hand-offs for the new agent.
+    #expect(later.first?.text == "relaunch")
     #expect(later.last?.files["grok-handoff.md"]?.contains("They planned the launch.") == true && bot.messages.filter { $0.role == .system }.count == 1)
 }
 

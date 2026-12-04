@@ -43,6 +43,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/{id}/stop", post(stop))
         .route("/api/bots/{id}/read", post(read))
         .route("/api/bots/{id}/exchanges", get(exchanges))
+        .route("/api/bots/{id}/exchanges/{message}/cancel", post(cancel_exchange))
         .route("/api/bots/{id}/checkins", get(checkins).post(plan))
         .route("/api/bots/{id}/checkins/{checkin}/enabled", post(checkin_enabled))
         .route("/api/bots/{id}/checkins/{checkin}/cancel", post(cancel))
@@ -501,8 +502,10 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         let bots = super::all(&db).map_err(storage)?;
         let fallbacks = quota_fallbacks(&db, &bots);
         let revisions = revisions(&bots);
+        // Every card's state, so the app greys out the ones that no longer hold (`card_life`).
+        let cards = super::card_life::feed(&db, crate::history::now()).map_err(storage)?;
         Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
-                "quota_fallbacks":fallbacks,"bot_revisions":revisions}))
+                "quota_fallbacks":fallbacks,"bot_revisions":revisions,"cards":cards}))
             .into_response())
     })())
 }
@@ -841,6 +844,21 @@ async fn cancel(State(w): State<Workspace>, Path((id, checkin)): Path<(String, i
             ));
         }
         Ok(Json(json!({"cancelled":checkin})).into_response())
+    })())
+}
+
+/// The person cancels one open ask or hand-off this bot sent or received.
+async fn cancel_exchange(State(w): State<Workspace>, Path((id, message)): Path<(String, i64)>) -> Response {
+    answered((|| {
+        let said = for_bot(&w, &id, |ctx, bot| {
+            if !rules::message(ctx.db, message)?.is_some_and(|m| m.sender == bot.id || m.receiver == bot.id) {
+                return Ok(Err(format!("{} has no ask or hand-off #{message}.", bot.name)));
+            }
+            rules::cancel(ctx, message)
+        })?
+        .map_err(|why| refusal(StatusCode::CONFLICT, "exchange_closed", &why))?;
+        desk::kick();
+        Ok(Json(json!({"cancelled": message, "said": said})).into_response())
     })())
 }
 
@@ -1271,7 +1289,7 @@ mod tests {
     fn removing_the_browser_bot_gives_the_browser_back_to_the_main_bot() {
         let (_scratch, history) = testing::journal(&["Main", "Shop", "Infra"]);
         let data = history.file().parent().unwrap().to_path_buf();
-        crate::browser_box::set_holder(&data, Some(&testing::id_of("Shop"))).unwrap();
+        crate::browser_box::set_holder(&data, Some(&testing::id_of("Shop")), "test").unwrap();
         let notices = |name: &str| -> Vec<String> {
             let db = history.db().unwrap();
             let mut s = db.prepare("SELECT text FROM bot_outbox WHERE bot=?1 AND cause='notice' ORDER BY id").unwrap();

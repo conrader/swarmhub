@@ -110,7 +110,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let auth = display.folder.join("xauth");
     authorize(&auth)?;
     let mut server = owned_child(
-        Command::new("/usr/bin/Xvfb")
+        crate::no_token(&mut Command::new("/usr/bin/Xvfb"))
             .args([
                 "-displayfd",
                 "1",
@@ -145,6 +145,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     for control in [false, true] {
         let path = socket(&display.folder, control);
         let mut vnc = Command::new("/usr/bin/x11vnc");
+        crate::no_token(&mut vnc);
         vnc.args(["-display", &port, "-auth"])
             .arg(&auth)
             .arg("-unixsock")
@@ -191,7 +192,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         thread::sleep(Duration::from_millis(50));
     }
     let status = owned_child(
-        Command::new(command)
+        crate::no_token(&mut Command::new(command))
             .args(args)
             .env("DISPLAY", port)
             .env("XAUTHORITY", auth)

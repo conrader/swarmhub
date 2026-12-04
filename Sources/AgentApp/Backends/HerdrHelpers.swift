@@ -109,6 +109,15 @@ extension HerdrClient {
         }
         var statusLine: String { Self.statusLabel(state) }
 
+        /// How long the session ran: until `nowMs` while it works, else until its completion. Nil when unknown,
+        /// including a finished row that ended as it began (its start was never seen), never a made-up 0s.
+        func elapsedMs(nowMs: Int64?, state: String? = nil) -> Int64? {
+            let isWorking = (state ?? self.state) == "working"
+            let end = isWorking ? nowMs : completedMs
+            guard createdMs > 0, let end, isWorking || end > createdMs else { return nil }
+            return max(0, end - createdMs)
+        }
+
         static func statusLabel(_ state: String) -> String {
             switch state {
             case "working": "Working"

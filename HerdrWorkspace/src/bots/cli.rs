@@ -15,12 +15,13 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
       A tell waits for the recipient's next turn (--fyi is the default); --alert wakes it now.
       An event ID deduplicates FYI retries for any recipient.
   swarmhub-herdr bot handoff NAME TEXT        it takes the work over and reports back when done
-  swarmhub-herdr bot browser give NAME        main bot only: NAME gets this server's one browser
-  swarmhub-herdr bot browser take             main bot only: the browser comes back to you
   swarmhub-herdr bot reply ID TEXT            answer an ask, or report the result of a hand-off you accepted
   swarmhub-herdr bot final-status ID TEXT     record one final status for the work of a capped exchange
   swarmhub-herdr bot accept ID                take over the work of a hand-off
   swarmhub-herdr bot decline ID REASON        refuse an ask or a hand-off
+  swarmhub-herdr bot card list                your `choices` cards that are still open
+  swarmhub-herdr bot card withdraw ID REASON  close your card that no longer applies (the person sees why)
+  swarmhub-herdr bot card keep ID             keep your card open past 24 hours
   swarmhub-herdr bot job submit KEY -         queue a managed fixture job from JSON on stdin
   swarmhub-herdr bot job review -             record evidence or reserve a fix from JSON on stdin
   swarmhub-herdr bot job review status ID     inspect a review lineage
@@ -107,7 +108,7 @@ pub(crate) enum Ask {
         text: String,
     },
     FinalStatus { id: i64, text: String },
-    /// `bot browser give NAME` (`Some`) or `bot browser take` (`None`): main bot only.
+    /// `bot browser give NAME` / `take` from an older command line: always refused (`browser::PERSON_ONLY`).
     Browser { to: Option<String> },
     Reply {
         id: i64,
@@ -155,6 +156,10 @@ pub(crate) enum Ask {
     FleetNoteSet { key: String, text: String },
     FleetNoteClear { key: String },
     FleetNoteList,
+    /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` cards (`card_life`).
+    CardList,
+    CardWithdraw { id: i64, reason: String },
+    CardKeep { id: i64 },
     GoalStatus,
     GoalReport {
         iteration: String,
@@ -184,6 +189,10 @@ pub(crate) enum Ask {
     TriggerList,
     TriggerCreate {
         request: Box<crate::triggers::CreateTrigger>,
+    },
+    TriggerEvents {
+        event_id: i64,
+        offset: usize,
     },
     TriggerOutcome {
         event_id: i64,
@@ -415,6 +424,19 @@ fn parse(
             },
             _ => return Err("Use bot fleet-note set KEY TEXT, clear KEY or list.".into()),
         },
+        ("bot", "card") => {
+            const CARD: &str = "Use bot card list, bot card withdraw ID REASON, or bot card keep ID.";
+            let card = |word: &&str| id(Some(word)).map_err(|_| "Give the number of the card, as in `bot card keep 12` (see `bot card list`).".to_owned());
+            match rest {
+                ["list"] => Ask::CardList,
+                ["keep", number] => Ask::CardKeep { id: card(number)? },
+                ["withdraw", number, words @ ..] => Ask::CardWithdraw {
+                    id: card(number)?,
+                    reason: text(words, "Say why the card no longer applies.")?,
+                },
+                _ => return Err(CARD.into()),
+            }
+        }
         ("bot", "completion") => {
             let event_id = |id: &str| {
                 super::completions::valid_id(id)
@@ -480,11 +502,8 @@ fn parse(
                 text: text(words, "Write what to send.")?,
             }
         }
-        ("bot", "browser") => match rest {
-            ["give", name] => Ask::Browser { to: Some((*name).to_owned()) },
-            ["take"] => Ask::Browser { to: None },
-            _ => return Err("Use bot browser give NAME or bot browser take. Quote a NAME of several words.".into()),
-        },
+        // Only the person chooses which bot holds the browser; a bot hands browser work to it instead.
+        ("bot", "browser") => return Err(super::browser::PERSON_ONLY.into()),
         ("bot", "reply" | "report" | "answer") => Ask::Reply {
             id: id(rest.first())?,
             text: text(&rest[1..], "Write the answer.")?,
@@ -686,13 +705,23 @@ mod tests {
     }
 
     #[test]
-    fn reads_who_gets_the_browser() {
-        assert_eq!(ask("bot", "browser give Shop"), Ask::Browser { to: Some("Shop".into()) });
-        assert_eq!(ask("bot", "browser take"), Ask::Browser { to: None });
-        for line in ["browser", "browser give", "browser take Shop", "browser give A B"] {
+    fn reads_the_card_commands() {
+        assert_eq!(ask("bot", "card list"), Ask::CardList);
+        assert_eq!(ask("bot", "card keep #12"), Ask::CardKeep { id: 12 });
+        assert_eq!(ask("bot", "card withdraw 12 0.8.154 shipped"), Ask::CardWithdraw { id: 12, reason: "0.8.154 shipped".into() });
+        for line in ["card", "card withdraw 12", "card keep", "card keep x", "card list 3", "card drop 12"] {
             assert!(parsed("bot", line).is_err(), "{line}");
         }
-        assert!(USAGE.contains("bot browser give NAME") && USAGE.contains("bot browser take"));
+        assert!(USAGE.contains("bot card withdraw ID REASON") && USAGE.contains("bot card keep ID"));
+    }
+
+    #[test]
+    fn bots_cannot_move_the_browser() {
+        // Only the person chooses the browser bot (the app's route); the command only says so.
+        for line in ["browser", "browser give Shop", "browser take", "browser give A B"] {
+            assert_eq!(parsed("bot", line).unwrap_err(), crate::bots::browser::PERSON_ONLY, "{line}");
+        }
+        assert!(!USAGE.contains("bot browser"));
     }
 
     #[test]

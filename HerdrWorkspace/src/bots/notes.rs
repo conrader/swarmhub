@@ -13,9 +13,52 @@ pub(crate) const SERVER_LEAD: &str = "[From SwarmHub]";
 pub(crate) const CHECKIN_LEAD: &str = "[Planned check-in";
 pub(crate) const MAIN_LEAD: &str = "[SwarmHub note for the main bot]";
 pub(crate) const STANDING_LEAD: &str = "[SwarmHub notes for the bot";
+/// How a hand-off given back after its receiver's session ended starts.
+pub(crate) const GIVEN_BACK_LEAD: &str = "[Open hand-off, from SwarmHub]";
 const PASSED_ON: &str = "passed on by SwarmHub]";
 /// What a recurring check-in answers when there is nothing to tell the person.
 pub(crate) const QUIET: &str = "NOTHING TO REPORT";
+/// Said at every check-in and mission cycle: a question the person has not answered is raised again, briefly.
+/// The same in few words, for a mission cycle typed in its shortest form.
+pub(crate) const STILL_WAITING_SHORT: &str = "Re-raise unanswered blocking cards as \"Still waiting: …\" lines.";
+pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card; at its deadline SwarmHub sends you its default as the answer.";
+/// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
+/// release build), and a question that blocks work has a safe default (sent by `card_defaults` at its deadline).
+/// In the standing note of every bot (0.8.150: one unanswered card stopped the whole chain overnight): decide what
+/// is routine, leave a one-line record of it, ask only about the four kinds of thing that need the person, and name a
+/// recommendation on every card (`card_defaults` makes a safe one the default when a deadline has no `default:`).
+pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\". Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
+/// Fan-out, folded into the helper line: split, start together, a worktree each, no stash, a build cap.
+const FAN_OUT: &str = "Split work, start helpers at once, --worktree for code, no git stash, ≤2 release builds/host.";
+
+pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review`, fix FAIL/CONCERNS and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
+- Every `choices` card names `recommended: OPTION`; a blocking one ends with `default: SAFE OPTION` + `deadline: 45m`; unanswered, SwarmHub sends it only if exactly hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z). When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; they close after 24 h unless `bot card keep ID`.\n";
+
+/// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
+/// question that blocks work. The app checks the default names an option; here the two lines are enough.
+pub(crate) fn blocks_work(text: &str) -> bool {
+    let mut inside = false;
+    let (mut default, mut deadline) = (false, false);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !inside {
+            inside = trimmed.strip_prefix("```").is_some_and(|info| info.trim().eq_ignore_ascii_case("choices"));
+            (default, deadline) = (false, false);
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            if default && deadline {
+                return true;
+            }
+            inside = false;
+            continue;
+        }
+        let key = trimmed.split_once(':').map(|(key, _)| key.trim().to_ascii_lowercase());
+        default |= key.as_deref() == Some("default");
+        deadline |= key.as_deref() == Some("deadline");
+    }
+    false
+}
 
 /// A name on one line, as it is written inside a sentence.
 pub(crate) fn line(name: &str) -> String {
@@ -57,7 +100,7 @@ pub(crate) fn asking(level: Autonomy) -> &'static str {
         Autonomy::Careful => "- Do what the person asks of you. Work nobody asked you for (something you noticed, something a note from SwarmHub tells you) you only offer: say what you would do and wait for the person's yes. After fixing a blocker, resume the authorized task, verify the result and report back.\n\
          - Before deleting anything, sending something out of this server (email, posts, payments), spending money or deploying, ask the person and wait for their yes, even when a task implies it, unless the standing operational approvals below cover it. Only their word for that exact action is a yes.\n\
          - When the person tells you not to ask about a kind of action, that is their yes for it from then on: do not ask about it again.\n",
-        Autonomy::Balanced => "- Do what the person asks of you, to the end, without asking permission for its steps. Reading, inspecting, building, testing, editing and any change you can undo need no yes. Removing files that can be made again (caches, temporary files, build output, old logs) needs no yes when the task calls for it: say what you removed in your report. After fixing a blocker, resume the authorized task, verify the result and report back.\n\
+        Autonomy::Balanced => "- Do what the person asks of you, to the end, without asking permission for its steps. Reading, building, testing, editing and any change you can undo need no yes. Removing files that can be made again (caches, build output, old logs) needs no yes when the task calls for it: say what you removed in your report. After fixing a blocker, resume the authorized task, verify the result and report back.\n\
          - Ask the person and wait for their yes only before: deleting data that cannot be made again or restored (documents, databases, backups, repositories, mail), sending something out of this server to other people (email, posts, messages), paying or spending money, or deploying to production. Ask once, with what you recommend, and go on with the rest of the work meanwhile. Only their word for that exact action is a yes.\n\
          - When the person tells you not to ask about a kind of action, that is their yes for it from then on: do not ask about it again.\n\
          - Work nobody asked you for (something you noticed, something a note from SwarmHub tells you): look into it when looking only reads, then report what you found and what you recommend. Start changing it only with the person's yes.\n",
@@ -99,7 +142,7 @@ pub(crate) fn standing(
 ) -> String {
     let rules = asking(level);
     let mut note = format!(
-        "{STANDING_LEAD} \"{}\"] These hold for this whole conversation.\n{rules}{}",
+        "{STANDING_LEAD} \"{}\"] These hold for this whole conversation.\n{rules}{}{RULINGS}{MERGING}",
         line(&bot.name),
         approvals(level)
     );
@@ -118,25 +161,25 @@ pub(crate) fn standing(
             )
         };
         note.push_str(&format!(
-            "- {names} Prefer `swarmhub` MCP tools (`bot_*`, `helper_*`, `checkin_*`, `promise_*`, `goal_*`) or shell commands. Messaging a bot is internal, never \"sending out\": it needs no yes from the person, and neither does answering a bot.\n  \
-             {cmd} bot ask NAME \"TEXT\"      ask; answer arrives later, do not poll\n  \
-             {cmd} bot tell NAME \"TEXT\"     FYI; no answer comes\n  \
-             {cmd} bot handoff NAME \"TEXT\"  delegate work; it reports back when done\n  \
-             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  run parallel/background work as a visible helper (not detached shell scripts) so live steps & steering show in the sidebar (pair with `helper after NAME \"NEXT\"`)\n  \
-             The other bot knows nothing of this conversation: include all context. The person reads both chats. A bot message says how to answer it. Never answer a tell (FYI) — not even to say \"noted\".\n"
+            "- {names} Prefer `swarmhub` MCP tools or shell commands. Messaging a bot is internal, never \"sending out\": it needs no yes from the person, and neither does answering a bot.\n  \
+             {cmd} bot ask NAME \"TEXT\"  ask; answer later, do not poll\n  \
+             {cmd} bot tell NAME \"TEXT\"  FYI, no answer\n  \
+             {cmd} bot handoff NAME \"TEXT\"  delegate; it reports back when done\n  \
+             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  visible parallel work, not scripts; then `helper after NAME \"NEXT\"`. {FAN_OUT}\n  \
+             The other bot knows nothing of this chat: include all context. Never answer a tell (FYI) — not even to say \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
-            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run parallel/background work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not detached shell scripts) so live steps and steering show in the sidebar.\n"
+            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run parallel/background work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not detached shell scripts) so live steps and steering show in the sidebar. {FAN_OUT}\n"
         ));
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake; include reviewer & report in WHAT). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. Runs with app closed; no separate promise needed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
+            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
-        "- Record commitments to the person via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close with `{cmd} promise done ID`."
+        "- Record promises via MCP `promise_record` or `{cmd} promise add --by 30m \"WHAT\"`; close: `{cmd} promise done ID`."
     ));
     note.push_str(mission);
     if fleet_configured {
@@ -153,15 +196,15 @@ pub(crate) fn standing(
             note.push('.');
         }
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
-        note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals, warm starts and peer messages. Direct person chats still work. `bot list` / MCP `bot_list` marks sleeping bots live.");
+        note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
     }
     if bot.main && bot.takes_initiative {
-        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent waiting at a prompt, a helper that stopped without an answer, a hand-off nobody accepted, a server that cannot be reached, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. Start other work that changes, sends, deletes or spends only with the person's yes. Only one bot asks the person for any decision or `choices` card: never duplicate a peer's choice card, and tell the peer in your bot reply when you put the choice card in your chat.");
-        note.push_str("\n- Proactively look for ways to improve how work gets done here (clearer bot/helper splits, check-ins, automation, or fixing recurring friction) and propose concrete improvements briefly; act once the person agrees.");
+        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. At every autonomy level, unasked work that sends, deletes, spends or reaches outside SwarmHub (messages, routines that message people, code sent to another AI vendor): only with the person's yes. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
+        note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
         if connected_ais.len() >= 2 {
             let ais = connected_ais.iter().map(|name| line(name)).collect::<Vec<_>>().join(", ");
             note.push_str(&format!(
-                "\n- Multiple AIs are connected here ({ais}): for non-trivial code, plans, or risky changes, actively propose cross-AI review (a second AI reviewing the author's work via a reviewer bot, helper, or command reviewer) to catch blind spots."
+                "\n- Multiple AIs are connected here ({ais}): once the person has turned cross-AI review on, run it on merge diffs (a second AI via a reviewer bot, helper or command reviewer); otherwise offer it."
             ));
         }
     }
@@ -281,6 +324,62 @@ pub(crate) fn stopped(who: &str, id: i64, kind: &str, why: &str) -> String {
     )
 }
 
+/// A hand-off that was still open when its receiver's session ended without the person stopping it, given back to it.
+/// `accepted`: it had taken the work over; otherwise it gets a new accept clock now.
+pub(crate) fn given_back(cmd: &str, from: &str, id: i64, text: &str, accepted: bool, set: &Settings) -> String {
+    let from = line(from);
+    let what = if accepted {
+        format!(
+            "Your session ended before you reported back. Continue, or report back with: {cmd} bot reply {id} \"RESULT\". \
+             If you cannot finish it, run: {cmd} bot decline {id} \"WHY\" and the work goes back to {from}."
+        )
+    } else {
+        format!(
+            "Your session ended before you accepted it. To continue, run: {cmd} bot accept {id}, then report back with: {cmd} bot reply {id} \"RESULT\". \
+             Or run: {cmd} bot decline {id} \"WHY\". Unaccepted, it lapses {} from now.",
+            span(set.handoff_accept_seconds)
+        )
+    };
+    format!("{GIVEN_BACK_LEAD} You were working on hand-off #{id} from {from}: {text}\n({what})")
+}
+
+/// For the bot that sent a hand-off that is given back to its receiver after the receiver's session ended.
+pub(crate) fn handoff_given_back(to: &str, id: i64) -> String {
+    let to = line(to);
+    format!(
+        "{SERVER_LEAD} {to}'s session ended while it had your hand-off #{id}, so SwarmHub gives hand-off #{id} back to {to} on its next turn. \
+         It is still open: you get {to}'s report as usual. No reply needed."
+    )
+}
+
+/// For the bot that sent a hand-off that was given back a day ago, while its receiver has had no turn since.
+/// `receiver` is the receiver's bot id, for the cancel route.
+pub(crate) fn given_back_still_open(to: &str, receiver: &str, id: i64) -> String {
+    let to = line(to);
+    format!(
+        "{SERVER_LEAD} Your hand-off #{id} to {to} is still open: {to} has had no turn in the day since SwarmHub gave it back. \
+         If it is no longer needed, ask the person to cancel it in SwarmHub (POST /api/bots/{}/exchanges/{id}/cancel). No reply needed.",
+        line(receiver)
+    )
+}
+
+/// For the bot that sent an ask or hand-off the person cancelled. `kind` is "ask" or "hand-off".
+pub(crate) fn cancelled_for_sender(to: &str, id: i64, kind: &str) -> String {
+    let to = line(to);
+    format!(
+        "{SERVER_LEAD} The person cancelled {kind} #{id} to {to}, so it ended without an answer.\n\
+         (Do not send it again unless the person asks you to.)"
+    )
+}
+
+/// For the bot that had an ask or hand-off the person cancelled.
+pub(crate) fn cancelled_for_receiver(from: &str, id: i64, kind: &str) -> String {
+    let from = line(from);
+    format!(
+        "{SERVER_LEAD} The person cancelled {kind} #{id} from {from}. Stop working on it; nothing more is needed for it. No reply needed."
+    )
+}
+
 /// For a bot whose turn ended with another bot's ask or hand-off still open. `kind` is "ask" or "hand-off";
 /// `left` is how many seconds it has left.
 pub(crate) fn reminder(cmd: &str, from: &str, id: i64, kind: &str, left: Option<u64>) -> String {
@@ -322,11 +421,11 @@ pub(crate) fn checkin(
     match recurring {
         None => format!(
             "{CHECKIN_LEAD} #{id}, from SwarmHub] It was planned on {planned} for now: {what}\n\
-             (The person did not write this now. Do it and say the outcome in your reply: the person reads it. This check-in was a one-off.)"
+             (The person did not write this now. Do it and say the outcome in your reply: the person reads it. This check-in was a one-off. {STILL_WAITING})"
         ),
         Some(often) => format!(
             "{CHECKIN_LEAD} #{id}, from SwarmHub] It was planned on {planned} to recur {often}: {what}\n\
-             (The person did not write this now. If there is something new to tell the person, say it in your reply. If there is nothing new, reply with exactly: {QUIET} — then the person is shown nothing. End it with `{cmd} checkin cancel {id}` when it is no longer needed.)"
+             (The person did not write this now. If there is something new to tell the person, say it in your reply. If there is nothing new, reply with exactly: {QUIET} — then the person is shown nothing. A card still waiting is never nothing new: {STILL_WAITING} End it with `{cmd} checkin cancel {id}` when it is no longer needed.)"
         ),
     }
 }
@@ -400,6 +499,24 @@ mod tests {
     }
 
     #[test]
+    fn bots_are_told_to_split_work_into_helpers_in_their_own_worktrees() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
+        let mut alone = all[1].clone();
+        alone.may_message = false;
+        for bot in [&all[1], &alone] {
+            let note = standing(bot, &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+            for said in [
+                "Split work, start helpers at once, --worktree for code",
+                "no git stash",
+                "≤2 release builds/host",
+            ] {
+                assert!(note.contains(said), "{said}: {note}");
+            }
+        }
+    }
+
+    #[test]
     fn the_main_bot_is_told_to_use_fleet_notes() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
@@ -449,7 +566,13 @@ mod tests {
             "a bot is not told to write to itself"
         );
         assert!(!note.contains("You are the main bot"));
-        assert!(note.len() < 4_100, "{} bytes", note.len());
+        // 4,500 until 0.8.155, plus the rulings line every bot now reads.
+        assert!(note.len() < 4_800, "{} bytes", note.len());
+        // The exact grammar `card_defaults::safe_default` accepts; check-ins carry the "Still waiting" wording.
+        assert!(note.contains("`default: SAFE OPTION`") && note.contains("deadline: 45m"));
+        assert!(note.contains("hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z)"));
+        assert!(note.contains("When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply"));
+        assert!(note.contains("bot card withdraw ID") && note.contains("bot card keep ID"));
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.
@@ -496,7 +619,7 @@ mod tests {
         );
         assert!(
             main_multi.contains("Multiple AIs are connected here (Claude, Codex)")
-                && main_multi.contains("actively propose cross-AI review")
+                && main_multi.contains("turned cross-AI review on")
         );
         assert!(crate::core::validate_task(&main_multi).is_ok());
         let non_main_multi = standing(
@@ -658,5 +781,103 @@ mod tests {
         ] {
             assert!(!is_quiet(loud), "{loud}");
         }
+    }
+
+    #[test]
+    fn every_checkin_re_raises_an_unanswered_blocking_card() {
+        let once = checkin("swarmhub-herdr", 7, "Check the release.", None, 0, chrono_tz::UTC);
+        let often = checkin("swarmhub-herdr", 8, "Look at CI.", Some("every 2 hours"), 0, chrono_tz::UTC);
+        for text in [&once, &often] {
+            assert!(text.contains("Still waiting: QUESTION"), "{text}");
+            assert!(text.contains("not a new card") && text.contains("SwarmHub sends you its default"), "{text}");
+        }
+        // A quiet recurring check-in may not hide a card that still waits.
+        assert!(often.contains("A card still waiting is never nothing new"));
+    }
+
+    #[test]
+    fn the_standing_note_asks_for_a_preflight_before_merging() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
+            let note = standing(&bot, &[bot.clone()], "swarmhub-herdr", false, level, &[], "");
+            assert!(note.contains("Before merging to main, run `scripts/release-preflight.sh` if present"), "{note}");
+            assert!(note.contains("if it fails, do not merge: report the failing line, offer a fix."));
+        }
+    }
+
+    #[test]
+    fn every_bot_decides_routine_ambiguities_itself_and_names_a_recommendation() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
+        let brake = "At every autonomy level, unasked work that sends, deletes, spends or reaches outside SwarmHub (messages, routines that message people, code sent to another AI vendor): only with the person's yes.";
+        for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
+            for bot in &all {
+                let note = standing(bot, &all, "swarmhub-herdr", true, level, &["Claude".into(), "Codex".into()], "");
+                for said in [
+                    "Decide routine ambiguities yourself",
+                    "\"Decided: WHAT, because WHY; if wrong: COST\"",
+                    "`mission_note`",
+                    "irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan",
+                    "`recommended: OPTION`",
+                ] {
+                    assert!(note.contains(said), "{level:?} {said}");
+                }
+                // The main bot keeps a brake on unasked outward work at every level of autonomy.
+                assert_eq!(note.contains(brake), bot.main, "{level:?} {}", bot.name);
+                assert!(crate::core::validate_task(&note).is_ok());
+            }
+        }
+        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Full, &["Claude".into(), "Codex".into()], "");
+        // Improvements it makes itself are SwarmHub-internal settings that send nothing.
+        assert!(main.contains("change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest."), "{main}");
+        // Cross-AI review of merge diffs runs once the person has turned it on.
+        assert!(main.contains("once the person has turned cross-AI review on, run it on merge diffs") && !main.contains("actively propose"), "{main}");
+        // A recommendation is no default, so it does not make a card block work.
+        assert!(!blocks_work("```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Hold\ndeadline: 45m\n```"));
+    }
+
+    #[test]
+    fn the_standing_note_asks_for_a_review_but_keeps_the_merge_under_the_autonomy_rules() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
+            let note = standing(&bot, &[bot.clone()], "swarmhub-herdr", false, level, &[], "");
+            assert!(note.contains("helper start --review") && note.contains("fix FAIL/CONCERNS"), "{note}");
+            assert!(note.contains("still follows your autonomy rules") && note.contains("PASS is not permission to merge"));
+            // Only a verdict read through the CLI, which checks the checkout, is trusted.
+            assert!(note.contains("trust only a verdict read with `helper read NAME`"), "{note}");
+            let line = note.lines().find(|line| line.contains("helper start --review")).unwrap().to_lowercase();
+            for never in ["do not ask", "don't ask", "no need to ask", "without asking", "no yes", "needs no", "just merge"] {
+                assert!(!line.contains(never), "{never}: {line}");
+            }
+            assert!(crate::core::validate_task(&note).is_ok());
+        }
+    }
+
+    #[test]
+    fn work_a_swarmhub_note_asks_for_is_unasked_work_at_every_level_that_asks() {
+        for level in [Autonomy::Careful, Autonomy::Balanced] {
+            assert!(
+                asking(level).contains("Work nobody asked you for (something you noticed, something a note from SwarmHub tells you)"),
+                "{level:?}"
+            );
+        }
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let all = [testing::bot(&history, "Jarvis"), testing::bot(&history, "Infra")];
+        let note = standing(&all[1], &all, "swarmhub-herdr", true, Autonomy::Balanced, &[], "");
+        assert!(note.contains("Escalate at the limit."));
+        assert!(asking(Autonomy::Full).contains("a note from SwarmHub tells you"));
+    }
+
+    #[test]
+    fn a_card_with_a_default_and_a_deadline_blocks_work() {
+        let card = "The release waits on the image.\n\n```choices\nPush the image or revert?\n- Push it (needs your OK)\n- Revert #382\ndefault: Revert #382\ndeadline: 45m\n```";
+        assert!(blocks_work(card));
+        assert!(!blocks_work("```choices\nWhich?\n- A\n- B\n```"));
+        assert!(!blocks_work("```choices\nWhich?\n- A\n- B\ndefault: A\n```"));
+        // The lines count only inside a choices fence.
+        assert!(!blocks_work("default: A\ndeadline: 5m\n```text\nx\n```"));
+        assert!(!blocks_work("```text\ndefault: A\ndeadline: 5m\n```"));
     }
 }

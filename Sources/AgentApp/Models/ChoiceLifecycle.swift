@@ -1,0 +1,352 @@
+import Foundation
+
+/// Why a choice card no longer waits for the person. The workspace server decides for the cards it records
+/// (`HerdrWorkspace/src/bots/card_life.rs`, sent as `cards` in the history feed); for any other card, and on a
+/// server older than that, the app reads the same rules from the chat (`ChoiceLifecycle.local`).
+enum ChoiceClosure: Equatable {
+    case answered
+    case answeredInChat
+    case replaced
+    case outOfDate(asked: Date)
+    case sessionEnded
+    case withdrawn(String?)
+    /// A state a newer server named that this app does not know: shown in the server's words.
+    case other(String)
+
+    func reason(now: Date) -> String {
+        switch self {
+        case .answered: "Answered"
+        case .answeredInChat: "Answered in chat"
+        case .replaced: "Replaced by a newer question"
+        case .outOfDate(let asked): "Out of date (asked \(ChoiceLifecycle.ago(now.timeIntervalSince(asked))) ago)"
+        case .sessionEnded: "The bot's session ended"
+        case .withdrawn(let note?) where !note.trimmingCharacters(in: .whitespaces).isEmpty: "Withdrawn by the bot: \(note)"
+        case .withdrawn: "Withdrawn by the bot"
+        case .other(let reason): reason
+        }
+    }
+
+    /// Only an out-of-date card offers to ask its question again.
+    var asksAgain: Bool { if case .outOfDate = self { true } else { false } }
+
+    /// The server's state of a card; nil while it is open.
+    init?(server state: String, asked: Date, note: String?, reason: String) {
+        switch state {
+        case "open": return nil
+        case "answered": self = .answered
+        case "answered_in_chat": self = .answeredInChat
+        case "replaced": self = .replaced
+        case "out_of_date": self = .outOfDate(asked: asked)
+        case "session_ended": self = .sessionEnded
+        case "withdrawn": self = .withdrawn(note)
+        default: self = .other(reason.isEmpty ? "Closed" : reason)
+        }
+    }
+}
+
+enum ChoiceLifecycle {
+    /// A card older than this is out of date, unless its bot keeps it open (the server's `MAX_AGE_MS`).
+    static let maxAge: TimeInterval = 24 * 60 * 60
+    /// The server sends every open card and the cards asked in this window (`FEED_MS`): a saved "open" older than it
+    /// may have closed while this Mac was away, so the chat's own rules decide again.
+    static let feedWindow: TimeInterval = 3 * 24 * 60 * 60
+
+    /// What the person sends to ask an out-of-date question again.
+    static func askAgainText(_ question: String) -> String { "Is this still relevant? \(question)" }
+
+    /// On the reply row: the server's state of its card `key` (`picked.3`), as "state\taskedMs\tnote\treason\tseenMs"
+    /// (`seenMs`: when the feed last said so).
+    static func serverKey(_ key: String) -> String { "cardState." + key }
+
+    /// On the person's "Ask again" row: the card it asks about (not an answer, not the person moving on).
+    static let askAgainKey = "askedChoiceAgain"
+
+    static func encode(state: String, askedMs: Int64, note: String?, reason: String, seen: Date? = nil) -> String {
+        let seenMs = seen.map { Int64($0.timeIntervalSince1970 * 1000) } ?? askedMs
+        return [state, String(askedMs), note ?? "", reason, String(seenMs)].map { $0.replacingOccurrences(of: "\t", with: " ") }.joined(separator: "\t")
+    }
+
+    /// What the server last said about a card.
+    enum ServerVerdict: Equatable {
+        case none
+        case open
+        /// Open, but the feed has not said so for longer than `feedWindow`: it may have changed since.
+        case staleOpen
+        case closed(ChoiceClosure)
+    }
+
+    static func serverVerdict(_ source: ChatMessage, key: String, now: Date) -> ServerVerdict {
+        guard let saved = source.metadata[serverKey(key)] else { return .none }
+        let parts = saved.components(separatedBy: "\t")
+        guard parts.count >= 2, let askedMs = Int64(parts[1]) else { return .none }
+        let asked = Date(timeIntervalSince1970: Double(askedMs) / 1000)
+        let note = parts.count > 2 && !parts[2].isEmpty ? parts[2] : nil
+        if let closure = ChoiceClosure(server: parts[0], asked: asked, note: note, reason: parts.count > 3 ? parts[3] : "") {
+            return .closed(closure)
+        }
+        let seenMs = parts.count > 4 ? Int64(parts[4]) ?? askedMs : askedMs
+        return now.timeIntervalSince(Date(timeIntervalSince1970: Double(seenMs) / 1000)) > feedWindow ? .staleOpen : .open
+    }
+
+    /// "45 min", "26 h", "3 days".
+    static func ago(_ seconds: TimeInterval) -> String {
+        let minutes = max(1, Int(seconds / 60))
+        if minutes < 60 { return "\(minutes) min" }
+        if minutes < 48 * 60 { return "\(minutes / 60) h" }
+        return "\(minutes / (24 * 60)) days"
+    }
+
+    /// A question as asked again: same words, any case, spacing or end punctuation (the server's `same_question`).
+    static func sameQuestion(_ question: String) -> String {
+        var text = question.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        while let last = text.last, "?.!: ".contains(last) { text.removeLast() }
+        return text
+    }
+
+    /// The block index of the `ordinal`th `choices` card of a reply (the server counts its `choices` fences).
+    static func key(ofCard ordinal: Int, in content: String) -> String? {
+        var seen = 0
+        for (index, block) in ChatCardParser.parseVisibleReply(content).enumerated() {
+            guard case .choices = block else { continue }
+            if seen == ordinal { return "picked.\(index)" }
+            seen += 1
+        }
+        return nil
+    }
+
+    /// The question each choice card of a reply asks, by its key.
+    static func questions(in content: String) -> [String: String] { cards(in: content).mapValues(\.question) }
+
+    struct Card: Equatable {
+        let question: String
+        let options: [String]
+        /// The same question with the same options: a card asked again.
+        func same(as other: Card) -> Bool { sameQuestion(question) == sameQuestion(other.question) && options == other.options }
+    }
+
+    /// Parsed cards by reply text: the rules read every later reply of a chat for each card they judge, on every render.
+    private final class ParsedCards { let cards: [String: Card]; init(_ cards: [String: Card]) { self.cards = cards } }
+    nonisolated(unsafe) private static let parsed: NSCache<NSString, ParsedCards> = { let cache = NSCache<NSString, ParsedCards>(); cache.countLimit = 2000; return cache }()
+
+    /// Every choice card of a reply, by its key.
+    static func cards(in content: String) -> [String: Card] {
+        guard content.contains("```") || content.contains(ChatCardParser.choicesMarker) else { return [:] }
+        if let hit = parsed.object(forKey: content as NSString) { return hit.cards }
+        let found = parseCards(in: content)
+        parsed.setObject(ParsedCards(found), forKey: content as NSString)
+        return found
+    }
+
+    private static func parseCards(in content: String) -> [String: Card] {
+        let blocks = ChatCardParser.parseVisibleReply(content)
+        var found: [String: Card] = [:]
+        for (index, block) in blocks.enumerated() {
+            let prompt: String, options: [String]
+            switch block {
+            case .choices(let text, let choices, _, _): (prompt, options) = (text, choices)
+            case .multiChoices(let text, let choices): (prompt, options) = (text, choices)
+            default: continue
+            }
+            var question = prompt
+            if question.isEmpty, index > 0, case .markdown(let prose) = blocks[index - 1] { question = prose.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if question.isEmpty { question = "Choice \(index + 1) (\(options.joined(separator: " / ")))" }
+            found["picked.\(index)"] = Card(question: question, options: options)
+        }
+        return found
+    }
+
+    /// Whether the person typed this row: not a row the app sends for them, and not any card's button (a choice, a
+    /// multiple choice, a choice read from the bot's words, a draft's Send, a Page draft's decision, "Ask again").
+    /// The server's rule is `card_life::typed`.
+    static func personTyped(_ row: ChatMessage) -> Bool {
+        OpenCardIndex.personWrote(row) && row.metadata[ChoiceReply.cardKey] == nil && row.metadata[askAgainKey] == nil
+            && !row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// A question as both sides name it: `sameQuestion`, and a card with no question of its own by its options
+    /// ("Choice 3 (Big / Small)": the app counts every block, the server only cards). The server's `question_key`.
+    static func questionKey(_ question: String) -> String {
+        let same = sameQuestion(question)
+        guard same.hasPrefix("choice "), let open = same.range(of: " ("), same.hasSuffix(")") else { return same }
+        let number = same[same.index(same.startIndex, offsetBy: 7)..<open.lowerBound]
+        guard !number.isEmpty, number.allSatisfy(\.isASCII), number.allSatisfy(\.isNumber) else { return same }
+        return "choice (" + same[open.upperBound...]
+    }
+
+    /// The key of server card `card` in `row`, whose journal replies on this server are `journals`. A row of one
+    /// reply holds its cards in order; a turn of several holds each reply's cards after the earlier replies' (counted
+    /// from the feed), and the card found there must ask the same question with the same options, else none.
+    static func key(of card: HerdrServerCard, in row: ChatMessage, journals: [Int], feed: [HerdrServerCard]) -> String? {
+        guard journals.count > 1 else { return key(ofCard: card.card, in: row.content) }
+        guard let options = card.options, let question = card.question else { return nil }
+        let earlier = journals.filter { $0 < card.journal }.reduce(0) { sum, journal in
+            sum + (feed.filter { $0.journal == journal }.map(\.card).max().map { $0 + 1 } ?? 0)
+        }
+        guard let key = key(ofCard: earlier + card.card, in: row.content), let shown = cards(in: row.content)[key],
+              shown.options == options, questionKey(shown.question) == questionKey(question) else { return nil }
+        return key
+    }
+
+    /// The chat's own rules for card `key` of `source`, which sits at `position` in `messages` (the server's, read
+    /// from the chat). When unsure, the card stays open:
+    /// - answered by a click on it;
+    /// - replaced by a later card of the same bot with the same question and options;
+    /// - answered in chat only when the person wrote to the bot after the card's reply and before the bot's next
+    ///   reply, and that reply exists (a click on another card, "Ask again" and rows the app sends are not writing);
+    /// - out of date after a day. Sleep never closes a card: only the server says a session ended.
+    static func local(_ source: ChatMessage, key: String, messages: [ChatMessage], position: Int,
+                      now: Date) -> ChoiceClosure? {
+        if source.metadata[key] != nil { return .answered }
+        let mine = cards(in: source.content)[key]
+        let fromBot = { (row: ChatMessage) in row.role == .assistant && (source.authorID == nil || row.authorID == source.authorID) }
+        // In a group, only what went to the card's bot (a message naming no one goes to everyone it routes to).
+        let toBot = { (row: ChatMessage) -> Bool in
+            guard let author = source.authorID, let ids = row.metadata[TurnWaitCopy.recipients] else { return true }
+            return ids.split(separator: ",").contains { $0 == author.uuidString }
+        }
+        var wrote = false, replied = false
+        for row in messages.dropFirst(position + 1) {
+            if row.role == .user {
+                if row.replyToID == source.id, row.metadata[ChoiceReply.cardKey] == key { return .answered }
+                if !replied, toBot(row), personTyped(row) { wrote = true }
+                continue
+            }
+            guard fromBot(row), !row.isStreaming else { continue }
+            if let mine, row.content.contains("```") || row.content.contains(ChatCardParser.choicesMarker),
+               cards(in: row.content).values.contains(where: { $0.same(as: mine) }) { return .replaced }
+            if !replied {
+                replied = true
+                if wrote { return .answeredInChat }
+            }
+        }
+        let posted = ChoiceFallback.posted(source)
+        if now.timeIntervalSince(posted) >= maxAge { return .outOfDate(asked: posted) }
+        return nil
+    }
+
+    /// Card `key` of `source`: a click answers it at once; otherwise the server decides where it said something, and
+    /// the chat's own rules where it did not. A card the server reports open is never shown out of date.
+    static func closure(_ source: ChatMessage, key: String, messages: [ChatMessage], position: Int, now: Date) -> ChoiceClosure? {
+        if source.metadata[key] != nil { return .answered }
+        let clicked = { messages.dropFirst(position + 1).contains { $0.role == .user && $0.replyToID == source.id && $0.metadata[ChoiceReply.cardKey] == key } }
+        switch serverVerdict(source, key: key, now: now) {
+        case .closed(let closure): return closure
+        case .open: return clicked() ? .answered : nil
+        case .staleOpen:
+            let local = local(source, key: key, messages: messages, position: position, now: now)
+            if case .outOfDate = local { return nil }
+            return local
+        case .none:
+            return local(source, key: key, messages: messages, position: position, now: now)
+        }
+    }
+}
+
+/// One card's state in the workspace server's history feed (`card_life::feed`).
+struct HerdrServerCard: Decodable, Equatable, Sendable {
+    let id: Int
+    let bot: String
+    /// The journal id of the reply that holds the card, and its place among the reply's `choices` cards.
+    let journal: Int
+    let card: Int
+    let state: String
+    let reason: String
+    var note: String? = nil
+    let askedMs: Int64
+    var kept: Bool? = nil
+    /// What the card asks and offers, to find it in a reply row that holds several journal replies.
+    var question: String? = nil
+    var options: [String]? = nil
+}
+
+extension AppStore {
+    /// Why card `key` of `source` no longer waits for the person, or nil while it is open.
+    func choiceClosure(_ source: ChatMessage, target: ConversationActionTarget, key: String) -> ChoiceClosure? {
+        guard let (_, conversation) = actionConversation(target),
+              let position = conversation.messages.lastIndex(where: { $0 === source }) else { return nil }
+        return ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: position,
+                                       now: now())
+    }
+
+    /// Whether an open card of Needs Attention has closed by the lifecycle rules (only choices close this way).
+    func choiceCardClosed(_ card: OpenCard, in chat: SidebarChat) -> Bool {
+        guard card.kind.isChoice else { return false }
+        let target: ConversationActionTarget
+        switch chat {
+        case .bot(let bot): target = .bot(botID: bot.id)
+        case .group(let group):
+            guard let author = card.authorID else { return false }
+            target = .group(groupID: group.id, botID: author)
+        }
+        guard let (_, conversation) = actionConversation(target),
+              let source = conversation.messages.last(where: { $0.id == card.messageID }) else { return false }
+        return choiceClosure(source, target: target, key: card.key) != nil
+    }
+
+    /// What a Needs Attention card's state is read from, besides the chat's revision and the minute.
+    func choiceCardStamp(_ card: OpenCard, in chat: SidebarChat, revision: Int, minute: Int) -> String {
+        let messages = switch chat {
+        case .bot(let bot): bot.messages
+        case .group(let group): group.messages
+        }
+        let source = messages.last { $0.id == card.messageID }
+        return [String(revision), String(minute),
+                source?.metadata[card.key] ?? "", source?.metadata[ChoiceLifecycle.serverKey(card.key)] ?? ""].joined(separator: "|")
+    }
+
+    /// Saves the server's state of each card on its reply row. Returns whether anything changed.
+    @discardableResult func applyServerCards(_ cards: [HerdrServerCard]?, on server: HerdrServer) -> Bool {
+        guard let cards, !cards.isEmpty else { return false }
+        let byBot = Dictionary(grouping: cards, by: \.bot)
+        var changed = false
+        let prefix = server.id + ":"
+        for bot in bots where bot.backend == .herdr && herdrServer(for: bot) == server {
+            guard let mine = byBot[bot.id.uuidString.lowercased()] else { continue }
+            // Its replies in its own chat and in every group it wrote in, by journal id, with all the row's ids.
+            var rows: [Int: (row: ChatMessage, journals: [Int])] = [:]
+            let written = bot.messages.filter { $0.role == .assistant }
+                + groups.flatMap { $0.messages.filter { $0.role == .assistant && $0.authorID == bot.id } }
+            for row in written {
+                guard let ids = row.metadata["herdrJournal"] else { continue }
+                let journals = ids.split(separator: " ").filter { $0.hasPrefix(prefix) }.compactMap { Int($0.dropFirst(prefix.count)) }.sorted()
+                for journal in journals { rows[journal] = (row, journals) }
+            }
+            // A key gets one card's state per pass: two cards never take turns on the same row.
+            var done: Set<String> = []
+            for card in mine {
+                guard let (row, journals) = rows[card.journal],
+                      let key = ChoiceLifecycle.key(of: card, in: row, journals: journals, feed: mine),
+                      done.insert(row.id.uuidString + key).inserted else { continue }
+                // The time the feed said so is refreshed hourly, not on every poll (each change saves the chat).
+                let saved = row.metadata[ChoiceLifecycle.serverKey(key)]?.components(separatedBy: "\t")
+                let value = ChoiceLifecycle.encode(state: card.state, askedMs: card.askedMs, note: card.note, reason: card.reason, seen: now())
+                let fresh = value.components(separatedBy: "\t")
+                let seenMs = saved.flatMap { $0.count > 4 ? Int64($0[4]) : nil } ?? 0
+                if saved.map({ Array($0.prefix(4)) }) != Array(fresh.prefix(4))
+                    || Double(seenMs) / 1000 < now().timeIntervalSince1970 - 3600 {
+                    row.metadata[ChoiceLifecycle.serverKey(key)] = value
+                    changed = true
+                }
+            }
+        }
+        return changed
+    }
+
+    /// Whether the person already asked card `key` of `source` again: "Ask again" is offered once.
+    func askedChoiceAgain(_ source: ChatMessage, target: ConversationActionTarget, key: String) -> Bool {
+        guard let (_, conversation) = actionConversation(target) else { return false }
+        return conversation.messages.contains { $0.role == .user && $0.replyToID == source.id && $0.metadata[ChoiceLifecycle.askAgainKey] == key }
+    }
+
+    /// "Ask again" on an out-of-date card: the person asks the bot whether its question still holds.
+    /// Sent as a reply linked to the card, so it is neither an answer nor the person moving on.
+    @discardableResult func askChoiceAgain(target: ConversationActionTarget, source: ChatMessage, key: String, question: String) -> Bool {
+        guard let (bot, conversation) = actionConversation(target), !askedChoiceAgain(source, target: target, key: key) else { return false }
+        let text = ChoiceLifecycle.askAgainText(question)
+        let metadata = [ChoiceLifecycle.askAgainKey: key, ChoiceReply.quoteKey: "\(bot.name): \(String(question.suffix(1200)))"]
+        if let group = conversation as? GroupChat {
+            return send(text: text, to: group, recipientIDs: [bot.id], sourceMessageID: source.id, metadata: metadata)
+        }
+        return send(text: text, bot: bot, conversation: conversation, replyToID: source.id, waitWhenFull: true, metadata: metadata)
+    }
+}

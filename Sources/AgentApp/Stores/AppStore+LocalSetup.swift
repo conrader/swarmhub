@@ -22,6 +22,10 @@ extension AppStore {
     /// `answerFirstTime`: the person left "answer my AIs' first questions" on.
     func setUpThisMac(port: Int, answerFirstTime: Bool, retryInstall: Bool = false,
                      progress: @MainActor (HerdrLocalSetup.Step) -> Void) async throws -> HerdrLocalReport {
+        // One server: This Mac's own program is fetched, replaced or installed only while This Mac is THE server.
+        guard thisMacIsTheServer else {
+            throw HerdrLocalFailure(kind: HerdrOneServer.notTheServerKind, message: "This Mac's own server isn't used: your bots run on \(theHerdrServer.name).")
+        }
         guard !localServiceSetupInProgress else {
             throw HerdrLocalFailure(kind: "setup_busy", message: "Setup on this Mac is still running. Try again when it finishes.")
         }

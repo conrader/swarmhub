@@ -139,7 +139,7 @@ pub fn launch() -> Result<(), Box<dyn std::error::Error>> {
         let mut cmd = opencode();
         cmd.env("SWARMHUB_OPENCODE_CAP_CENTS", cap.map(|c| c.to_string()).unwrap_or_default())
             .env("SWARMHUB_OPENCODE_DOCUMENT_REVIEW", if read_only { "1" } else { "" })
-            .env_remove(crate::runtimes::MODEL_ENV)
+            .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
             .env_remove(first_task::ENV)
             .env_remove(USAGE_ROOT)
             .env("OPENCODE_CONFIG_CONTENT", &config)

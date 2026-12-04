@@ -29,18 +29,21 @@ struct MarkdownContent: View {
                                linkedFiles: helperMedia == nil ? store.linkedFiles(message, target: actionTarget) : nil)
                 case .code(_, let body):
                     if let run = rendered.run { CodeBlock(code: body, run: run) }
-                case .choices(let prompt, let options):
+                case .choices(let prompt, let options, let fallback, let recommended):
                     let key = "picked.\(index)"
                     let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
+                    let closed = index >= 0 ? actionTarget.flatMap { store.choiceClosure(message, target: $0, key: key) } : nil
                     ChoicesCard(prompt: prompt, promptRun: rendered.run, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: status?.picked ?? message.metadata[key],
-                                enabled: index >= 0 && status?.enabled == true) { answer in
+                                enabled: index >= 0 && status?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget)), fallback: fallback.map { ChoicesCard.Fallback(choice: $0, posted: ChoiceFallback.posted(message), applied: store.serverAnswersChoiceDefaults(actionTarget)) },
+                                closed: closed, askAgain: actionTarget.flatMap { target -> (() -> Void)? in store.askedChoiceAgain(message, target: target, key: key) ? nil : { store.askChoiceAgain(target: target, source: message, key: key, question: ChoiceLifecycle.questions(in: message.content)[key] ?? prompt) } }) { answer in
                         guard let actionTarget else { return }
                         store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
                                                 expected: block, choice: answer, shownContent: shownContent)
                     }
                 case .multiChoices(let prompt, let options):
                     MultipleChoiceCard(prompt: prompt, promptRun: rendered.run, options: options, picked: message.metadata["picked.\(index)"],
-                        enabled: index >= 0 && actionTarget.map { store.choiceStatus(message, target: $0, key: "picked.\(index)", binary: false).enabled } == true) { answer in
+                        enabled: index >= 0 && actionTarget.map { store.choiceStatus(message, target: $0, key: "picked.\(index)", binary: false).enabled } == true,
+                        closed: index >= 0 ? actionTarget.flatMap { store.choiceClosure(message, target: $0, key: "picked.\(index)") } : nil) { answer in
                         guard let actionTarget else { return }
                         store.performCardAction(target: actionTarget, sourceID: message.id, index: index, expected: block, choice: answer, shownContent: shownContent)
                     }.id(options)
@@ -376,6 +379,7 @@ private struct MultipleChoiceCard: View {
     let options: [String]
     let picked: String?
     let enabled: Bool
+    var closed: ChoiceClosure? = nil
     let answer: (ChatChoiceAnswer) -> Void
     @State private var selected: Set<String> = []
     @State private var other = ""
@@ -396,8 +400,9 @@ private struct MultipleChoiceCard: View {
                 TextField("Add your own answer (optional)", text: $other)
                 Button("Send") { answer(.multiple(selected, other: other)) }
                     .disabled(selected.isEmpty && other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if let closed { ClosedChoiceReason(closure: closed) }
             }
-        }.disabled(!enabled && picked == nil).appleCard(padding: 12)
+        }.disabled(!enabled && picked == nil).opacity(closed != nil && picked == nil ? 0.55 : 1).appleCard(padding: 12)
     }
 }
 
@@ -407,18 +412,45 @@ struct ChoicesCard: View {
     let options: [ChatChoiceOption]
     let picked: String?
     let enabled: Bool
+    /// The option the bot recommends (`recommended:` in the fence): marked on its button.
+    var recommended: String? = nil
+    /// The card's default, when the card came, and whether its server sends the default by itself: shown while the
+    /// card is open, with the time left only where the server keeps that promise.
+    struct Fallback { let choice: ChoiceFallback; let posted: Date; let applied: Bool }
+    var fallback: Fallback? = nil
+    /// Why the card no longer waits for the person (`ChoiceLifecycle`): shown greyed out, its buttons inert, with the
+    /// reason in small text; an out-of-date one offers to ask its question again.
+    var closed: ChoiceClosure? = nil
+    var askAgain: (() -> Void)? = nil
     let answer: (ChatChoiceAnswer) -> Void
     @State private var writingOther = false
     @State private var other = ""
     @FocusState private var otherFocused: Bool
 
+    /// Greyed out: closed for a reason other than the person's own click here.
+    private var greyed: Bool { closed != nil && picked == nil }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 9) { card }.opacity(greyed ? 0.55 : 1)
+            if greyed, let closed {
+                HStack(spacing: 8) {
+                    ClosedChoiceReason(closure: closed)
+                    if closed.asksAgain, let askAgain {
+                        Button("Ask again", action: askAgain).buttonStyle(.link).font(.caption)
+                            .accessibilityHint("Asks the bot whether this question is still relevant")
+                    }
+                }
+            }
+        }.padding(12).frame(maxWidth: 500, alignment: .leading).background(AppColor.card, in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(AppColor.separator, lineWidth: 0.5))
+    }
+
+    @ViewBuilder private var card: some View {
             if let promptRun {
                 TranscriptRunView(run: promptRun, style: .bold).font(.callout.weight(.semibold))
             } else if !prompt.isEmpty { Text(prompt).font(.callout.weight(.semibold)) }
             ForEach(Array(options.enumerated()), id: \.offset) { _, option in
-                optionButton(option.label, selected: picked == option.reply) {
+                optionButton(option.label, selected: picked == option.reply, recommended: option.reply == recommended) {
                     if isOther(option) { openOther() } else { answer(.option(option.reply)) }
                 }
             }
@@ -426,6 +458,20 @@ struct ChoicesCard: View {
                 Label(picked, systemImage: "checkmark")
             }
             if enabled && !options.contains(where: isOther) { optionButton("Other", action: openOther) }
+            if enabled, let fallback {
+                if fallback.choice.needsConsent {
+                    Label(fallback.choice.consentNotice, systemImage: "hand.raised")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if fallback.applied {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Label(fallback.choice.notice(posted: fallback.posted, now: context.date), systemImage: "clock")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Label(fallback.choice.unappliedNotice, systemImage: "clock.badge.questionmark")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if enabled && writingOther {
                 HStack {
                     TextField("Write your reply", text: $other)
@@ -433,23 +479,43 @@ struct ChoicesCard: View {
                     Button("Send", action: sendOther).disabled(other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-        }.padding(12).frame(maxWidth: 500, alignment: .leading).background(AppColor.card, in: RoundedRectangle(cornerRadius: 11)).overlay(RoundedRectangle(cornerRadius: 11).stroke(AppColor.separator, lineWidth: 0.5))
     }
 
-    private func optionButton(_ title: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
+    private func optionButton(_ title: String, selected: Bool = false, recommended: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
                 Text(title).multilineTextAlignment(.leading)
                 Spacer()
+                if recommended {
+                    Label("Recommended", systemImage: "star.fill").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                }
                 if selected { Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).accessibilityHidden(true) }
             }
         }.buttonStyle(ChoiceOptionStyle(picked: selected, answered: picked != nil))
+            .accessibilityLabel(Self.accessibilityLabel(title, recommended: recommended ? title : nil))
             .accessibilityAddTraits(selected ? .isSelected : []).disabled(!enabled)
+    }
+
+    /// What VoiceOver reads for an option: the recommended one says so.
+    static func accessibilityLabel(_ option: String, recommended: String?) -> String {
+        option == recommended ? "\(option), recommended" : option
     }
 
     private func isOther(_ option: ChatChoiceOption) -> Bool { option.label.caseInsensitiveCompare("Other") == .orderedSame }
     private func openOther() { writingOther = true; otherFocused = true }
     private func sendOther() { answer(.other(other)) }
+}
+
+/// The small line under a closed choice card: why it no longer waits for the person.
+struct ClosedChoiceReason: View {
+    let closure: ChoiceClosure
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            Label(closure.reason(now: context.date), systemImage: "clock.badge.xmark")
+                .font(.caption).foregroundStyle(.secondary)
+        }.accessibilityIdentifier("choice.closed")
+    }
 }
 
 /// Inline review and editing for a draft sent back to its author.

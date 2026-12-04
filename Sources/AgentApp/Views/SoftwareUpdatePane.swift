@@ -56,7 +56,7 @@ struct SoftwareUpdatePane: View {
     }
 
     var body: some View {
-        let servers = store.herdrServers, app = app
+        let servers = SoftwareUpdateModel.listed(store: store), app = app
         let summary = SoftwareUpdateSummary(app: app.state, servers: servers.map(model.state(for:)))
         VStack(alignment: .leading, spacing: AppleMetrics.groupSpacing) {
             VStack(spacing: 14) {

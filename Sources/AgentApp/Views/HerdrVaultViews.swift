@@ -195,7 +195,6 @@ struct HerdrVaultRequestSheet: View {
 @MainActor
 struct HerdrVaultSettings: View {
     @EnvironmentObject private var store: AppStore
-    @State private var selectedID: String?
     @State private var listing: HerdrVault.Listing?
     @State private var error: String?
     @State private var edit: Edit?
@@ -212,15 +211,11 @@ struct HerdrVaultSettings: View {
         }
     }
 
-    private var server: HerdrServer? {
-        store.herdrServer(id: selectedID) ?? store.herdrServers.first
-    }
+    /// One server: THE server's Vault.
+    private var server: HerdrServer? { store.theHerdrServer }
 
     var body: some View {
         Form {
-            Picker("Workspace", selection: Binding(get: { server?.id ?? "" }, set: { selectedID = $0 })) {
-                ForEach(store.herdrServers) { item in Text(item.name).tag(item.id) }
-            }
             Section("Saved secrets") {
                 if let listing {
                     if !listing.configured {

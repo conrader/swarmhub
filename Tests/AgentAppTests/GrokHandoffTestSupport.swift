@@ -63,6 +63,24 @@ final class HandoffBridge: @unchecked Sendable {
     var refusesFiles = false
     /// The tasks an agent takes but does not answer until `release`.
     var holds: @Sendable (String) -> Bool = { _ in false }
+    /// An agent of this name is relaunched (ended and started again) before every read of the workspace: one that
+    /// keeps changing under a message.
+    var relaunchesOnWorkspaceRead: String? = nil
+    /// The quick acknowledgement route: the sentence it returns (nil: none), how long it takes, whether this server has it.
+    var ackSentence: String? = nil
+    var ackDelay: Duration = .zero
+    var ackRoute = true
+    /// The status the route answers with (500: it fails).
+    var ackStatus = 200
+    private var ackBodies: [[String: Any]] = []
+    var acks: [[String: Any]] { lock.withLock { ackBodies } }
+    /// The suggested-message route: the line it returns (nil: none), the status it answers with, whether this server has it.
+    var suggestSentence: String? = nil
+    var suggestRoute = true
+    var suggestStatus = 200
+    private var suggestBodies: [[String: Any]] = []
+    /// The bodies the suggest route received, in order.
+    var suggests: [[String: Any]] { lock.withLock { suggestBodies } }
 
     var sent: [Sent] { lock.withLock { posts } }
     /// Every request, as "METHOD /path", in order.
@@ -165,6 +183,11 @@ final class HandoffBridge: @unchecked Sendable {
             log.append(method + " " + path)
             if method == "POST", path.hasPrefix("/api/runtime-models/") { return (200, ["models": [["id": "gpt-x", "label": "GPT X"]]]) }
             if method == "GET", path == "/api/workspace" {
+                if let name = relaunchesOnWorkspaceRead, agents.contains(where: { $0["name"] as? String == name }) {
+                    let template = agents.last { $0["name"] as? String == name }?["template"] ?? "tpl-one"
+                    agents.removeAll { $0["name"] as? String == name }
+                    _ = add(name: name, template: template, warm: false)
+                }
                 var template: [String: Any] = ["name": "tpl-one", "description": "", "error": NSNull(), "runtime": ["harness": codexSteer ? "Codex" : "Agent One", "provider": NSNull(), "model": NSNull()]]
                 if let modelAgent {
                     template["model_agent"] = modelAgent; template["models"] = [["id": "gpt-x", "label": "GPT X"]]; template["discover_models"] = true
@@ -172,6 +195,19 @@ final class HandoffBridge: @unchecked Sendable {
                 let workspace: [String: Any] = ["core": "c", "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
                                                 "codex_turn_steer": codexSteer, "bot_workspaces": true, "agents": agents, "templates": [template]]
                 return (200, workspace)
+            }
+            if method == "POST", ackRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "acknowledge" {
+                let (body, _) = Self.parts(request)
+                ackBodies.append(body)
+                if ackDelay > .zero { Thread.sleep(forTimeInterval: Double(ackDelay.components.seconds) + Double(ackDelay.components.attoseconds) / 1e18) }
+                if ackStatus != 200 { return (ackStatus, ["error": "failed"]) }
+                return (200, ["sentence": ackSentence as Any? ?? NSNull()])
+            }
+            if method == "POST", suggestRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "suggest" {
+                let (body, _) = Self.parts(request)
+                suggestBodies.append(body)
+                if suggestStatus != 200 { return (suggestStatus, ["error": "failed"]) }
+                return (200, ["suggestion": suggestSentence as Any? ?? NSNull()])
             }
             if method == "GET", path == "/api/approvals" { return (200, ["pending": []]) }
             if method == "GET", path == "/api/profiles" { return (200, [Any]()) }
@@ -221,7 +257,9 @@ final class HandoffBridge: @unchecked Sendable {
                     return (200, ["delivered": true])
                 }
                 if action == "end" || action == "end-if-idle" {
-                    posts.append(Sent(route: "end", agent: agent, text: ""))
+                    // A restart says so, so the server keeps the bot's hand-offs open.
+                    let relaunch = Self.parts(request).message["relaunch"] as? Bool == true
+                    posts.append(Sent(route: "end", agent: agent, text: relaunch ? "relaunch" : ""))
                     agents.removeAll { Self.key($0) == key }
                     return (200, [String: Any]())
                 }

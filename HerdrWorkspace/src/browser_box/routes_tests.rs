@@ -395,7 +395,7 @@ async fn the_person_gives_the_browser_to_another_bot_and_back() {
     // The old holder cannot open its desktop any more.
     let (code, refused) = rig.post(&format!("/api/browser-boxes/{}", rig.bot), json!({"control":false})).await;
     assert_eq!(code, 409);
-    assert_eq!(refused["error"], "Only one bot on this server has the browser: Shop. Hand browser work to Shop.");
+    assert_eq!(refused["error"], "Shop holds the Browser Box; hand browser work to Shop.");
     assert_eq!(rig.post("/api/browser-box/bot", json!({"bot": "no-such-bot"})).await.0, 404);
     let (code, back) = rig.post("/api/browser-box/bot", json!({"bot": null})).await;
     assert_eq!((code, back["bot"].clone()), (200, json!(rig.bot)));

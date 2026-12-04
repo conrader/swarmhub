@@ -123,7 +123,8 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             }
             None => Err("A message is an ask, a tell or a handoff.".to_owned()),
         },
-        Ask::Browser { to } => super::browser::give(ctx, &bot, to.as_deref())?,
+        // An older command line's `bot browser give/take`: no bot moves the browser, not even the main bot.
+        Ask::Browser { .. } => Err(super::browser::PERSON_ONLY.into()),
         Ask::Reply { id, text } => {
             rules::close(ctx, &bot, id, rules::Closing::Reply(&text), "command")?
         }
@@ -181,6 +182,9 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             super::missions::set_by_bot(ctx, &bot, &objective, &reason, target.as_deref())?
         }
         Ask::FleetNoteList => Ok(crate::fleet_notes::list_text(ctx.db)?),
+        Ask::CardList => Ok(super::card_life::list_text(ctx, &bot)?),
+        Ask::CardWithdraw { id, reason } => super::card_life::withdraw(ctx, &bot, id, &reason)?,
+        Ask::CardKeep { id } => super::card_life::keep(ctx, &bot, id)?,
         Ask::FleetNoteSet { .. } | Ask::FleetNoteClear { .. } if !bot.main => {
             Err(FLEET_NOTES_MAIN_ONLY.to_owned())
         }
@@ -239,6 +243,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             }
             Err(why) => Err(why),
         },
+        Ask::TriggerEvents { event_id, offset } => crate::triggers::batch_text(ctx, &bot, event_id, offset)?,
         Ask::TriggerOutcome {
             event_id,
             status,
@@ -247,9 +252,26 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
     })
 }
 
-/// The person stopped this agent, or ended it: the exchanges its bot is part of end, and the bots that waited
-/// are told.
+/// The person stopped this agent, or ended its session: every exchange its bot is part of ends, asks and
+/// hand-offs it sent or received, and the bots that waited are told.
 pub(crate) fn stopped_agent(w: &Workspace, agent: &Terminal) {
+    ended_agent(w, agent, rules::Why::Person);
+}
+
+/// This agent was ended only to start a fresh one (the app's Restart, or a sign-in): its
+/// bot's asks end, and the bots that waited are told. Its open hand-offs stay open, and one it received is given
+/// back on its next turn.
+pub(crate) fn session_ended(w: &Workspace, agent: &Terminal) {
+    ended_agent(w, agent, rules::Why::Session);
+}
+
+/// SwarmHub ended this agent because it waited at a prompt nobody can answer: as `session_ended`, and the bots
+/// that waited are told that, not that it was restarted.
+pub(crate) fn ended_at_prompt(w: &Workspace, agent: &Terminal) {
+    ended_agent(w, agent, rules::Why::Prompt);
+}
+
+fn ended_agent(w: &Workspace, agent: &Terminal, why: rules::Why) {
     let Some(key) = agent.launch_key() else {
         return;
     };
@@ -259,11 +281,17 @@ pub(crate) fn stopped_agent(w: &Workspace, agent: &Terminal) {
     let _ = super::write(&w.history, |ctx| {
         if let Who::Bot(bot) = super::of_launch(ctx.db, key)? {
             rules::floor(ctx, key)?;
-            rules::stop(ctx, &bot, rules::Why::Person)?;
+            rules::stop(ctx, &bot, why)?;
         }
         Ok(())
     });
     kick();
+}
+
+/// SwarmHub ended or replaced this bot's session (a context rotation, a quota switch, a model change): the open
+/// hand-offs it received are given back to it on its next turn. Nothing else changes.
+pub(crate) fn replaced_session(w: &Workspace, bot: &Bot) {
+    let _ = super::write(&w.history, |ctx| rules::give_back_all(ctx, bot));
 }
 
 /// Starts the clock and the watch.
@@ -338,6 +366,9 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
             plans::fire_due(ctx)?;
+            // Cards that no longer hold close first, so their defaults are not sent.
+            super::card_life::tick(ctx)?;
+            super::card_defaults::tick(ctx)?;
             plans::unanswered(ctx)?;
             plans::raise_due(ctx)?;
             super::stalls::notice(ctx)?;
@@ -347,6 +378,8 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             super::missions::advance(ctx)?;
             super::subtasks::expire_reviews(ctx)?;
             super::subtasks::dispatch_ready(ctx)?;
+            crate::triggers::release_waiting(ctx)?;
+            rules::given_back_waiting(ctx)?;
             plans::note_main(ctx)?;
             Ok(())
         });
@@ -406,7 +439,21 @@ enum Turn { Working, Ready, Prompt, Offline, Unknown }
 
 fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Result<()> {
     match turn {
-        Turn::Working => defer_busy(ctx, target),
+        Turn::Working => {
+            // A held result released at an idle moment goes back to wait for the next turn as soon as the agent
+            // is busy again, instead of queueing ahead of the bot's newer rows for another window.
+            ctx.db.execute(
+                "UPDATE bot_outbox SET state='deferred',retry_after_ms=0 WHERE bot=?1 AND state='pending'
+                   AND EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)",
+                [target],
+            )?;
+            ctx.db.execute(
+                "DELETE FROM bot_outbox_busy WHERE outbox IN (SELECT o.id FROM bot_outbox o
+                   JOIN bot_state s ON s.key='held_outcome:'||o.id WHERE o.bot=?1 AND o.state='deferred')",
+                [target],
+            )?;
+            defer_busy(ctx, target)
+        }
         Turn::Ready => {
             ctx.db.execute("UPDATE job_deliveries SET retry_ms=0,blocker=NULL
                 WHERE state!='acknowledged' AND blocker=?2 AND outbox IN
@@ -414,6 +461,17 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
                  WHERE o.bot=?1 AND o.state='pending' AND b.reason='working')",
                 params![target, Blocker::Busy.text()])?;
             ready_after_busy(ctx, target, None)?;
+            // A result held after its agent stayed busy (`rules::give_up`) goes now that the agent is free: one
+            // busy window, never past its week. A row claimed as a rider of a task being typed stays put.
+            ctx.db.execute(
+                "UPDATE bot_outbox SET state='pending',retry_after_ms=0,
+                   give_up_ms=min(?2+?3,(SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='held_outcome:'||bot_outbox.id))
+                 WHERE bot=?1 AND state='deferred'
+                   AND EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)
+                   AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='riding:'||bot_outbox.id
+                                   AND CAST(value AS INTEGER)>?2-?4)",
+                params![target, ctx.now, BUSY_WINDOW_MS, RIDING_MS],
+            )?;
             Ok(())
         }
         Turn::Prompt => {
@@ -480,7 +538,9 @@ pub(crate) async fn observe_turns(
          WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
            OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged')
-         UNION SELECT receiver FROM bot_messages WHERE kind='handoff' AND state='open' AND delivered_ms IS NOT NULL",
+         UNION SELECT receiver FROM bot_messages WHERE kind='handoff' AND state='open' AND delivered_ms IS NOT NULL
+         UNION SELECT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot JOIN bot_state s ON s.key='held_outcome:'||o.id
+         WHERE o.state='deferred' AND NOT b.sleeping",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut watching = BTreeSet::new();
     if !targets.is_empty() {
@@ -644,9 +704,11 @@ struct Merged {
 }
 
 /// Which waiting rows are notices that share one task: job wakes, helper follow-ups and SwarmHub notes. Messages,
-/// their outcomes, check-ins, completions, and steps of goals and missions each keep a turn of their own.
+/// their outcomes, check-ins, completions, and steps of goals and missions each keep a turn of their own. So does
+/// a wake that carries trigger events: its text grows while it waits, so it is only ever typed on its own.
 const MERGES: &str = "o.cause IN ('outcome','note') AND o.message IS NULL AND o.work IS NULL AND o.goal IS NULL
-    AND o.mission IS NULL AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)";
+    AND o.mission IS NULL AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)
+    AND NOT EXISTS (SELECT 1 FROM trigger_event_batches WHERE batch=o.id)";
 /// Between the sections of a merged task.
 const SECTION: &str = "\n\n---\n\n";
 
@@ -671,16 +733,43 @@ fn mergeable_behind(db: &rusqlite::Connection, bot: &str, carrier: i64) -> rusql
 
 /// A deferred row this old no longer waits for another task: it is delivered on its own.
 const DEFERRED_MS: i64 = 6 * 60 * 60 * 1_000;
+/// How long a deferred row read as a rider of a task stays claimed for it.
+const RIDING_MS: i64 = 2 * 60 * 1_000;
 const DEFERRED_LEAD: &str = "Messages from other bots (no reply needed):\n\n";
 const NOTICES_LEAD: &str = "SwarmHub notices (no reply needed):\n\n";
+const GIVEN_BACK_GROUP: &str = "Open hand-offs given back to you after your session ended (they need your report):\n\n";
 const DEFERRED_END: &str = "\n\n---\n\n";
 const TASK_LEAD: &str = "Your task:\n\n";
 
 /// The rows waiting for `bot`'s next task (quiet tells and notices), oldest first.
 pub(crate) fn take_deferred(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
-    db.prepare_cached("SELECT id,text FROM bot_outbox WHERE bot=?1 AND state='deferred' ORDER BY created_ms,id")?
-        .query_map([bot], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect()
+    // Claimed in one statement, so a held result cannot be released to go alone (`update_turn`) while it rides.
+    let at = now();
+    let claimed: Vec<i64> = db
+        .prepare_cached(
+            "INSERT OR REPLACE INTO bot_state(key,value)
+             SELECT 'riding:'||id,?2 FROM bot_outbox WHERE bot=?1 AND state='deferred' RETURNING substr(key,8)",
+        )?
+        .query_map(params![bot, at.to_string()], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    let mut rows: Vec<(i64, i64, String)> = Vec::new();
+    for id in claimed {
+        if let Some(row) = db
+            .query_row(
+                "SELECT id,created_ms,text FROM bot_outbox WHERE id=?1 AND state='deferred'",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+        {
+            rows.push(row);
+        }
+    }
+    rows.sort_by_key(|(id, created, _)| (*created, *id));
+    Ok(rows.into_iter().map(|(id, _, text)| (id, text)).collect())
 }
 
 /// A rider's text cannot pose as the layout around it: a separator line or a line that reads like a lead
@@ -691,7 +780,7 @@ fn defused(text: &str) -> String {
             let bare = line.trim();
             if bare == "---" {
                 "- - -".to_owned()
-            } else if ["FIRST run:", DEFERRED_LEAD.trim_end(), NOTICES_LEAD.trim_end(), TASK_LEAD.trim_end()]
+            } else if ["FIRST run:", DEFERRED_LEAD.trim_end(), NOTICES_LEAD.trim_end(), GIVEN_BACK_GROUP.trim_end(), TASK_LEAD.trim_end()]
                 .iter()
                 .any(|lead| bare.starts_with(lead))
             {
@@ -707,12 +796,15 @@ fn defused(text: &str) -> String {
 /// `request` with the deferred texts in front: tells from bots, then SwarmHub's own notices (empty groups are
 /// left out), then the task under its own header. A hand-off's `FIRST run:` line stays the first line.
 fn with_deferred(request: &str, texts: &[&str]) -> String {
+    let (given_back, texts): (Vec<&str>, Vec<&str>) =
+        texts.iter().partition(|text| text.starts_with(notes::GIVEN_BACK_LEAD));
     let (notices, tells): (Vec<&str>, Vec<&str>) =
-        texts.iter().partition(|text| text.starts_with(notes::SERVER_LEAD));
+        texts.into_iter().partition(|text| text.starts_with(notes::SERVER_LEAD));
     let group = |lead: &str, texts: Vec<&str>| {
         (!texts.is_empty()).then(|| format!("{lead}{}", texts.iter().map(|t| defused(t)).collect::<Vec<_>>().join("\n\n")))
     };
-    let groups: Vec<String> = [group(DEFERRED_LEAD, tells), group(NOTICES_LEAD, notices)].into_iter().flatten().collect();
+    let groups: Vec<String> = [group(GIVEN_BACK_GROUP, given_back), group(DEFERRED_LEAD, tells), group(NOTICES_LEAD, notices)]
+        .into_iter().flatten().collect();
     let block = format!("{}{DEFERRED_END}{TASK_LEAD}", groups.join("\n\n"));
     match request.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: ")) {
         Some((first, rest)) => format!("{first}\n{block}{rest}"),
@@ -781,8 +873,12 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     };
     // An old deferred row goes alone, with a fresh delivery window of its own.
     let _ = db.execute(
+        // A hand-off given back after a session ended waits for the bot's next turn however long that takes:
+        // it never starts a session that the person stopped.
         "UPDATE bot_outbox SET state='pending',give_up_ms=?1+(give_up_ms-created_ms)
-         WHERE state='deferred' AND created_ms<=?1-?2",
+         WHERE state='deferred' AND created_ms<=?1-?2
+           AND NOT EXISTS (SELECT 1 FROM bot_handoff_resume WHERE outbox=bot_outbox.id)
+           AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)",
         params![now(), DEFERRED_MS],
     );
     if completions::has_unstaged(&db).unwrap_or(false) {
@@ -1312,7 +1408,12 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let agent = match agent_of(&w.history, &hello.core.id, &agents, &bot) {
         Some(index) => agents.swap_remove(index),
         None => match start(w, &bot, None).await {
-            Ok(agent) => agent,
+            // A new session: an earlier one ended without the person stopping it (it crashed, or SwarmHub
+            // replaced it). The hand-offs that went into it are given back with this task.
+            Ok(agent) => {
+                replaced_session(w, &bot);
+                agent
+            }
             // Another start of the same bot is on its way (the app opened its chat): look again shortly.
             Err(why)
                 if why.contains("already starting") || why.contains("End the running session") =>
@@ -1760,7 +1861,9 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             super::quota_fallback::on_quota(ctx, &bot, Some(&key), &event, &reason)
         });
         if matches!(decision, Ok(super::quota_fallback::Decision::Switched(_) | super::quota_fallback::Decision::Stopped)) {
-            let _ = w.core.end(&agents[idx]).await;
+            if w.core.end(&agents[idx]).await.is_ok() {
+                replaced_session(w, &bot);
+            }
             kick();
         }
     }
@@ -2127,6 +2230,22 @@ mod tests {
     }
 
     #[test]
+    fn no_bot_moves_the_browser_not_even_the_main_bot() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let (jarvis, shop) = (testing::session(&history, "Jarvis", "t7"), testing::session(&history, "Shop", "t8"));
+        let set = Settings::default();
+        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask));
+        // An older command line's request is still refused, with where the person chooses.
+        for key in [&jarvis, &shop] {
+            assert_eq!(run(key, Ask::Browser { to: Some("Shop".into()) }).unwrap_err(), crate::bots::browser::PERSON_ONLY);
+            assert_eq!(run(key, Ask::Browser { to: None }).unwrap_err(), crate::bots::browser::PERSON_ONLY);
+        }
+        let data = history.file().parent().unwrap();
+        assert_eq!(crate::browser_box::settings(data).bot, None);
+        assert_eq!(crate::browser_box::holder(&history.db().unwrap(), data).unwrap().map(|bot| bot.name).as_deref(), Some("Jarvis"));
+    }
+
+    #[test]
     fn only_the_main_bot_may_set_or_clear() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let (jarvis, infra) = (
@@ -2364,5 +2483,31 @@ mod tests {
             run(&jarvis, Ask::Promises).unwrap(),
             "You have no open promises."
         );
+    }
+
+    #[test]
+    fn a_trigger_wake_is_never_merged_into_another_rows_task() {
+        let (_scratch, history) = testing::journal(&["Comms"]);
+        let bot = testing::bot(&history, "Comms");
+        let db = crate::history::connection(history.file()).unwrap();
+        db.execute("UPDATE bots SET takes_messages=1 WHERE id=?1", [&bot.id]).unwrap();
+        let queue = |text: &str| -> i64 {
+            db.query_row(
+                "INSERT INTO bot_outbox(bot,cause,text,created_ms,give_up_ms) VALUES(?1,'outcome',?2,1,9999999999999) RETURNING id",
+                rusqlite::params![bot.id, text],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let carrier = queue("A job finished.");
+        let wake = queue("[Server Triggers, from SwarmHub] 2 events arrived since your last turn.");
+        let job = queue("Another job finished.");
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        db.execute("INSERT INTO trigger_event_batches(event,batch) VALUES(1,?1)", [wake]).unwrap();
+        // The wake's text may still grow after another task took it as a section: it would then be typed again.
+        let merged: Vec<i64> = mergeable_behind(&db, &bot.id, carrier).unwrap().iter().map(|m| m.id).collect();
+        assert!(!merged.contains(&wake), "{merged:?}");
+        // The run of mergeable rows stops at the wake, so the job behind it keeps its FIFO place.
+        assert!(!merged.contains(&job));
     }
 }
