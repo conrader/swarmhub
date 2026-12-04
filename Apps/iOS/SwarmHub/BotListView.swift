@@ -75,7 +75,8 @@ struct BotListView: View {
         ForEach(bots) { bot in
             NavigationLink(value: BotRoute.bot(bot.id)) {
                 BotRow(bot: bot, main: bot.main || bot.id == store.mainBot, mission: store.missions[bot.id],
-                       avatar: store.avatar(of: bot), activity: store.activity(of: bot))
+                       avatar: store.avatar(of: bot), activity: store.activity(of: bot),
+                       browserBot: BotListModel.isBrowserBot(bot, holder: store.browserBot))
             }
             ForEach(store.helperRows(of: bot)) { helper in
                 if let session = helper.transcript {
@@ -143,10 +144,15 @@ struct BotRow: View {
     let mission: Mission?
     let avatar: BotListModel.Avatar
     let activity: BotActivity
+    /// It holds the server's Browser Box: a globe on its avatar, as on the Mac.
+    var browserBot = false
 
     var body: some View {
         HStack(spacing: 12) {
             BotMark(botID: bot.id, avatar: avatar, size: 40, working: activity != .idle)
+                .overlay(alignment: .bottomLeading) {
+                    if browserBot { BrowserBotBadge(avatarSize: 40).offset(x: -1, y: 1) }
+                }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text(bot.name).font(.headline).lineLimit(1)

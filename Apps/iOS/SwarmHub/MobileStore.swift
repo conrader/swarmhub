@@ -7,6 +7,8 @@ import SwiftUI
     @Published private(set) var address = ""
     @Published var bots: [Bot] = []
     @Published var mainBot: String?
+    /// The bot that holds the server's Browser Box: it wears the globe in the list.
+    @Published var browserBot: String?
     @Published var missions: [String: Mission] = [:]
     @Published var approvals: [Approvals.Pending] = []
     @Published var problem: String?
@@ -97,7 +99,7 @@ import SwiftUI
     func disconnect() {
         try? keychain.remove(Self.tokenAccount)
         defaults.removeObject(forKey: Self.addressKey)
-        api = nil; bots = []; missions = [:]; approvals = []; chats = [:]; serverVersion = nil; problem = nil
+        api = nil; bots = []; browserBot = nil; missions = [:]; approvals = []; chats = [:]; serverVersion = nil; problem = nil
         layout = nil; workspace = nil; helperLists = [:]; health = ConnectionHealth(); folds = [:]
     }
 
@@ -114,6 +116,7 @@ import SwiftUI
             async let feed = api.botHistory(bot: "", after: nil, limit: 1)
             async let agents = api.workspace(codejobs: true)
             async let arrangement = api.layout()
+            async let holder = api.browserBot()
             let found = try await directory
             bots = Self.ordered(found.bots, main: found.main)
             mainBot = found.main
@@ -129,6 +132,9 @@ import SwiftUI
             // An older workspace has no layout: the list is then newest first, as the Mac shows it unarranged.
             // A layout that can't be read this time keeps the one on screen.
             do { layout = try await arrangement } catch {}
+            // An older server without the route: nobody wears the globe.
+            let holds = (try? await holder)?.bot
+            if browserBot != holds { browserBot = holds }
             if let read = try? await agents {
                 workspace = read
                 helperLists = await Self.helpers(of: bots, in: read, api: api)

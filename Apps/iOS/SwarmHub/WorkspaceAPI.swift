@@ -125,6 +125,8 @@ struct WorkspaceAPI: Sendable {
     }
 
     func mission(bot: String) async throws -> MissionPage { try await get("/api/bots/\(Self.segment(bot))/mission?limit=60") }
+    /// Which bot holds the server's Browser Box (`GET /api/browser-box/bot`); a server without the route has none.
+    func browserBot() async throws -> BrowserHolder { try await get("/api/browser-box/bot") }
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
 
     // MARK: Acting
@@ -220,6 +222,11 @@ struct Bot: Decodable, Sendable, Identifiable, Equatable {
         let text: String
         let atMs: Int64
     }
+}
+
+/// The one bot per server that holds the Browser Box (nil: no main bot).
+struct BrowserHolder: Decodable, Sendable, Equatable {
+    let bot: String?
 }
 
 struct Directory: Decodable, Sendable {
