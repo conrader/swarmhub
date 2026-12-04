@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import AgentApp
@@ -151,7 +152,7 @@ import Testing
             steer("accepted by other member", state: "queued")
         ]
         store.save()
-        store.rememberRestoreUndo(try Data(contentsOf: url))
+        store.rememberRestoreUndo(Data(SHA256.hash(data: try Data(contentsOf: url))))
 
         let reopened = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: store.defaults)
         let data = try Data(contentsOf: url)
@@ -162,7 +163,7 @@ import Testing
         #expect(reopened.groups.first?.messages.filter(\.isSteer).compactMap { $0.metadata[SteerKey.steer] } == groupStates)
         #expect(saved.bots.first?.messages.filter(\.isSteer).compactMap { $0.metadata[SteerKey.steer] } == botStates)
         #expect(saved.groups.first?.messages.filter(\.isSteer).compactMap { $0.metadata[SteerKey.steer] } == groupStates)
-        #expect(reopened.restoreUndoRevision == data)
+        #expect(reopened.restoreUndoRevision == Data(SHA256.hash(data: data)))
     }
 
     private func queueSteer(_ text: String, in store: AppStore, bot: Bot) async throws -> ChatMessage {
