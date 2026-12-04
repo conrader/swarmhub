@@ -14,8 +14,8 @@ struct AttentionMark: Hashable {
 
     var key: String { "\(scope)|\(kind.rawValue)|\(item)" }
 
-    /// Failed sends, CI failures and job results only report something. The rest wait for an answer, so
-    /// Clear all leaves them and only "Hide until it changes" hides them.
+    /// Failed sends, CI failures and job results only report something and are dismissed. The rest wait for an
+    /// answer, so Dismiss and Clear All hide them until they change.
     var clearable: Bool { kind == .turn || kind == .ci || kind == .job }
 
     static func turn(_ message: ChatMessage, in chat: SidebarChat) -> Self {
@@ -75,6 +75,16 @@ struct AttentionClearResult: Equatable {
         if remaining > 0 { parts.append("\(remaining) still " + (remaining == 1 ? "needs" : "need") + " an answer") }
         return parts.joined(separator: " · ")
     }
+}
+
+/// What one Clear All hid, so Undo can bring exactly that back.
+struct AttentionClear: Identifiable {
+    let id = UUID()
+    let marks: [AttentionMark]
+    /// Each mark's dismissal before Clear All, if an older one was kept.
+    let previous: [String: Date]
+    let failures: [(server: HerdrServer, failure: HerdrClient.CIFailure)]
+    let result: AttentionClearResult
 }
 
 extension AppStore {
@@ -153,16 +163,57 @@ extension AppStore {
         return reading.completions.filter { !isDismissed(.job($0, on: server)) }
     }
 
-    /// Clears every failed send and CI failure. Requests that wait for an answer stay.
-    func clearAttention(inboxes: [String: WorkspaceApprovalInbox], readings: [String: WorkspaceAttentionReading]) async -> AttentionClearResult {
-        let marks = attentionCache.snapshot(inboxes).attention.flatMap(\.clearable)
+    /// Clear All: dismisses failed sends, CI failures and job results, and hides until it changes everything else
+    /// that waits for an answer. Approvals that a server waits on stay. CI failures are marked reviewed on their
+    /// server only in `finishClearing`, once Undo is no longer offered.
+    func clearAttention(inboxes: [String: WorkspaceApprovalInbox], readings: [String: WorkspaceAttentionReading]) -> AttentionClear {
+        var marks: [AttentionMark] = []
+        var previous: [String: Date] = [:]
+        func hide(_ batch: [AttentionMark]) {
+            var fresh: [AttentionMark] = []
+            for mark in batch where !marks.contains(mark) && !fresh.contains(mark) && !isDismissed(mark) {
+                previous[mark.key] = dismissedAttention[mark.key]
+                fresh.append(mark)
+            }
+            marks += fresh
+            dismiss(fresh)
+        }
         let failures = herdrServers.flatMap { server in pendingCI(on: server, readings: readings).map { (server, $0) } }
-        dismiss(marks)
+        hide(failures.map { AttentionMark.ci($0.1, on: $0.0) })
+        // Hiding a row's first item can show the next one it held back (a goal behind a question).
+        while true {
+            let before = marks.count
+            hide(attentionCache.snapshot(inboxes).attention.flatMap(hideableMarks))
+            if marks.count == before { break }
+        }
+        let result = AttentionClearResult(cleared: marks.count, remaining: attentionBadgeCount(inboxes: inboxes, readings: readings))
+        return AttentionClear(marks: marks, previous: previous, failures: failures, result: result)
+    }
+
+    /// Everything in the row but its approvals.
+    private func hideableMarks(_ row: WorkspaceActivityItem) -> [AttentionMark] {
+        var marks = row.clearable
+        if let action = row.chatAction { marks.append(action) }
+        marks += row.cards.map { AttentionMark.card($0, in: row.chat) }
+        marks += row.creations.map { AttentionMark.botRequest($0, in: row.chat) }
+        marks += row.sleeps.map { AttentionMark.sleep($0, in: row.chat) }
+        marks += row.models.map { AttentionMark.model($0, in: row.chat) }
+        return marks
+    }
+
+    /// Brings back exactly what `clear` hid; dismissals from before it stay.
+    func undoClear(_ clear: AttentionClear) {
+        for mark in clear.marks { dismissedAttention[mark.key] = clear.previous[mark.key] }
+        save()
+    }
+
+    /// Marks the cleared CI failures reviewed on their servers, unless Undo brought them back. Returns how many
+    /// the server refused: they show again with the reason.
+    func finishClearing(_ clear: AttentionClear) async -> Int {
         var unreviewed = 0
-        for (server, failure) in failures {
+        for (server, failure) in clear.failures where isDismissed(.ci(failure, on: server)) {
             do { try await dismissCI(failure, on: server) } catch { unreviewed += 1 }
         }
-        let remaining = attentionBadgeCount(inboxes: inboxes, readings: readings) - unreviewed
-        return AttentionClearResult(cleared: marks.count + failures.count - unreviewed, remaining: max(0, remaining), unreviewed: unreviewed)
+        return unreviewed
     }
 }

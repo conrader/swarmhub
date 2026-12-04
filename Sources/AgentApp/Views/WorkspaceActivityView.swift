@@ -186,8 +186,9 @@ struct WorkspaceActivityView: View {
     private var snapshot: WorkspaceAttentionSnapshot { store.attentionCache.snapshot(inboxes) }
     private var items: [WorkspaceActivityItem] { attentionOnly ? snapshot.attention : snapshot.activity }
     @State private var selectedReview: WorkspaceReview?
-    @State private var clearing = false
     @State private var clearedSummary: String?
+    /// The last Clear All while Undo is offered.
+    @State private var lastClear: AttentionClear?
 
     private func ciFailures(on server: HerdrServer) -> [HerdrClient.CIFailure] {
         store.pendingCI(on: server, readings: serverReadings)
@@ -198,20 +199,39 @@ struct WorkspaceActivityView: View {
         return store.visibleCompletions(on: server, readings: serverReadings)
     }
 
+    private var hasItems: Bool {
+        !items.isEmpty || servers.contains { !ciFailures(on: $0).isEmpty }
+    }
+
+    /// Something Clear All would dismiss or hide: everything but the approvals a server waits on.
     private var hasClearable: Bool {
-        items.contains { !$0.clearable.isEmpty } || servers.contains { !ciFailures(on: $0).isEmpty }
+        items.contains { $0.actionCount > $0.reviews.count || !$0.clearable.isEmpty } || servers.contains { !ciFailures(on: $0).isEmpty }
     }
 
     private func clearAll() {
-        clearing = true
+        let clear = store.clearAttention(inboxes: inboxes, readings: serverReadings)
+        lastClear = clear
+        clearedSummary = clear.result.summary
+        AccessibilityNotification.Announcement(clear.result.summary).post()
         Task {
-            let result = await store.clearAttention(inboxes: inboxes, readings: serverReadings)
-            clearedSummary = result.summary
-            clearing = false
-            AccessibilityNotification.Announcement(result.summary).post()
+            try? await Task.sleep(for: .seconds(8))
+            if lastClear?.id == clear.id { lastClear = nil; clearedSummary = nil }
+            let unreviewed = await store.finishClearing(clear)
+            guard unreviewed > 0 else { return }
+            let problem = "\(unreviewed) couldn’t be marked reviewed"
+            clearedSummary = problem
+            AccessibilityNotification.Announcement(problem).post()
             try? await Task.sleep(for: .seconds(6))
-            if clearedSummary == result.summary { clearedSummary = nil }
+            if clearedSummary == problem { clearedSummary = nil }
         }
+    }
+
+    private func undoClear() {
+        guard let clear = lastClear else { return }
+        store.undoClear(clear)
+        lastClear = nil
+        clearedSummary = nil
+        AccessibilityNotification.Announcement("Restored \(clear.marks.count)").post()
     }
 
     private var servers: [HerdrServer] { store.herdrServers.filter { serverReadings[$0.id]?.server == $0 || inboxes[$0.id]?.server == $0 } }
@@ -357,11 +377,16 @@ struct WorkspaceActivityView: View {
                     if let clearedSummary {
                         Text(clearedSummary).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("workspace.attention.cleared")
                     }
+                    if lastClear != nil {
+                        Button("Undo") { undoClear() }
+                            .accessibilityIdentifier("workspace.attention.undoClear")
+                    }
                     AttentionHiddenButton(inboxes: inboxes, readings: serverReadings)
-                    if hasClearable || clearing {
+                    if hasItems {
                         Button("Clear All") { clearAll() }
-                            .disabled(clearing)
-                            .help("Dismiss failed sends and failed checks. Requests that need an answer stay.")
+                            .disabled(!hasClearable)
+                            .help("Dismiss failed sends and checks, and hide the rest until it changes. Approvals waiting for you stay.")
+                            .accessibilityIdentifier("workspace.attention.clearAll")
                     }
                 }
                 Button("Done") { close() }.keyboardShortcut(.cancelAction)

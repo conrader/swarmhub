@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// One action on a Needs Attention row ("Dismiss", "Hide until it changes", "Mark as Read"): in the row's context
-/// menu, and as a trailing button that a two-finger swipe to the left reveals (a swipe to the right hides it again).
+/// One action on a Needs Attention row ("Dismiss", "Hide until it changes", "Mark as Read"): a small trailing
+/// button that shows while the pointer is over the row or the button has keyboard focus, as in Mail; in the row's
+/// context menu; and as a wider button that a two-finger swipe to the left reveals (a swipe to the right hides it).
 struct AttentionRowAction: ViewModifier {
     let title: String
     let systemImage: String
@@ -11,6 +12,7 @@ struct AttentionRowAction: ViewModifier {
     @State private var hovering = false
     @State private var monitor: Any?
     @State private var travel: CGFloat = 0
+    @FocusState private var focused: Bool
 
     static func title(for mark: AttentionMark) -> String { mark.clearable ? "Dismiss" : "Hide until it changes" }
 
@@ -23,6 +25,12 @@ struct AttentionRowAction: ViewModifier {
                     perform()
                 }.labelStyle(.titleAndIcon).controlSize(.small).buttonStyle(.borderedProminent).tint(.secondary)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else {
+                Button(title, systemImage: systemImage, action: perform)
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.secondary)
+                    .focused($focused).help(title)
+                    .opacity(hovering || focused ? 1 : 0)
+                    .accessibilityHidden(true) // VoiceOver offers the same action on the row (below).
             }
         }
         .contextMenu { Button(title, systemImage: systemImage, action: perform) }

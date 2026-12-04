@@ -78,7 +78,7 @@ import Testing
                                                                  unavailable: false)]
         #expect(store.attentionBadgeCount(inboxes: inboxes, readings: [:]) == 2)
 
-        let result = await store.clearAttention(inboxes: inboxes, readings: [:])
+        let result = store.clearAttention(inboxes: inboxes, readings: [:]).result
         #expect(result == AttentionClearResult(cleared: 1, remaining: 1))
         #expect(result.summary == "Cleared 1 · 1 still needs an answer")
         #expect(row(store, "Failing", inboxes) == nil)
@@ -116,8 +116,9 @@ import Testing
         // Clear all reviews every CI failure too.
         let other = HerdrClient.CIFailure(id: 43, bot: "Writer", pullRequest: "2", checkRun: "")
         let next = [fixture.server.id: WorkspaceAttentionReading(server: fixture.server, failures: [failure, other])]
-        let result = await store.clearAttention(inboxes: [:], readings: next)
-        #expect(result == AttentionClearResult(cleared: 1, remaining: 0))
+        let clear = store.clearAttention(inboxes: [:], readings: next)
+        #expect(clear.result == AttentionClearResult(cleared: 1, remaining: 0))
+        #expect(await store.finishClearing(clear) == 0)
         #expect(fixture.paths.contains("/api/attention/ci/43/review"))
         #expect(store.pendingCI(on: fixture.server, readings: next).isEmpty)
     }
@@ -219,9 +220,9 @@ import Testing
         let bot = Bot(name: "Writer", backend: .herdr)
         bot.messages = [failedSend()]
         store.bots = [bot]
-        let result = await store.clearAttention(inboxes: [:], readings: readings)
-        #expect(result == AttentionClearResult(cleared: 1, remaining: 0, unreviewed: 1))
-        #expect(result.summary == "Cleared 1 · 1 couldn’t be marked reviewed")
+        let clear = store.clearAttention(inboxes: [:], readings: readings)
+        #expect(await store.finishClearing(clear) == 1)
+        #expect(AttentionClearResult(cleared: 1, remaining: 0, unreviewed: 1).summary == "Cleared 1 · 1 couldn’t be marked reviewed")
         #expect(store.pendingCI(on: fixture.server, readings: readings) == [failure])
     }
 
