@@ -1,0 +1,13 @@
+SwarmHub extension for Chrome
+
+1. Open chrome://extensions.
+2. Turn on Developer mode.
+3. Load unpacked and choose this ChromeExtension folder.
+4. Click the SwarmHub icon, enter the server address and the code shown in SwarmHub → Details → Desktop.
+
+The bot works only in the tabs of its "SwarmHub · <bot>" tab group. Drag a tab into the group to hand it
+over; drag it out to take it back. Pause in the SwarmHub popup, or Cancel on Chrome's debugging bar, stops
+the bot at once.
+
+The tab and debugger code is partly ported from Microsoft's Playwright MCP Bridge extension (Apache-2.0);
+see LICENSE-playwright-mcp.txt.

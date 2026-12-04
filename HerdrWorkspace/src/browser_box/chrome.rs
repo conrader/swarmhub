@@ -29,9 +29,10 @@ use std::{
 };
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 
-/// The SwarmHub extension's id, pinned by the `key` in its manifest. Only its Origin may open the socket.
-// Task 7: replace with the id derived from the manifest `key`.
-pub(crate) const EXTENSION_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+/// The SwarmHub extension's id, pinned by the `key` in its manifest (`Resources/ChromeExtension/manifest.json`):
+/// the first 32 hex digits of the SHA-256 of the key's DER, each mapped `0-f` to `a-p`. Only its Origin may
+/// open the socket.
+pub(crate) const EXTENSION_ID: &str = "mclnbopiedbapodpihmomlpoodkmlgnc";
 /// The extension's WebSocket; the one route `main::local_browser` lets through without the workspace token.
 pub(crate) const SOCKET_PATH: &str = "/api/browser-chrome/socket";
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
