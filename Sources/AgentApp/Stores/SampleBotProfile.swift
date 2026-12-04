@@ -105,6 +105,6 @@ extension AppStore {
         bot.sampleModel = model
         bot.messages.append(AppOnlyLine.line("Switched \(bot.name) to \(model) for this sample conversation."))
         save()
-        chatScroll.toBottom(bot.id)
+        chatScroll.personSent(bot.id)
     }
 }

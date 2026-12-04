@@ -256,6 +256,8 @@ import SwiftUI
         let previous = visible
         visible = frames
         holds = !follow
+        // Sent from a card, Retry or steering: the answered card collapses or a row changes in place; back to the newest.
+        if returnIfSent() { return }
         // Both in the same layout: a scroll already in place reports no new frames to grow the page on. Heights and
         // distances between rows are what the fit reads, and the scroll does not change them.
         let placedNow = placeInLayout(frames)
@@ -352,7 +354,16 @@ import SwiftUI
     func arrived(_ count: Int, follow: Bool = true) {
         guard let conversation, count > 0 else { return }
         beginOpening()
+        if returnIfSent() { return }
         if model?.arrived(conversation, count: count) == true, follow { latest() }
+    }
+
+    /// The person sent into this chat from outside the composer (ChatScrollModel.personSent): go to the newest, even
+    /// from an earlier page or with a text selection, exactly as the composer's send does.
+    private func returnIfSent() -> Bool {
+        guard let conversation, model?.takeSent(conversation) == true else { return false }
+        latest()
+        return true
     }
 
     func grew(proxy: any ChatScrolling) {

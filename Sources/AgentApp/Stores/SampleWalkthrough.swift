@@ -179,7 +179,7 @@ extension AppStore {
             updateSampleGoal(in: bot)
             save()
         }
-        chatScroll.toBottom(bot.id)
+        chatScroll.personSent(bot.id)
         scrollTarget = ChatMessageLocation(conversation: bot.id, walkthrough: first.id)
     }
 
@@ -202,7 +202,7 @@ extension AppStore {
             return
         }
         updateSampleGoal(in: bot)
-        chatScroll.toBottom(bot.id)
+        chatScroll.personSent(bot.id)
         save()
     }
 }

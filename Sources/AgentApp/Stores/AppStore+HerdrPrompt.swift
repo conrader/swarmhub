@@ -215,7 +215,10 @@ extension AppStore {
 
     /// Opens the terminal (or the server's page). Returns false when nothing could be opened.
     @discardableResult func answerHerdrPrompt(for bot: Bot, in group: GroupChat? = nil) -> Bool {
-        openHerdrTerminal(herdrPromptAnswer(for: bot, in: group), name: bot.name)
+        let opened = openHerdrTerminal(herdrPromptAnswer(for: bot, in: group), name: bot.name)
+        // The person answers the bot's question: its chat follows the answer from the newest.
+        if opened { chatScroll.personSent(group?.id ?? bot.id) }
+        return opened
     }
 
     func liveTerminalRef(for bot: Bot, sessionID: String? = nil) async throws -> HerdrClient.AgentRef {

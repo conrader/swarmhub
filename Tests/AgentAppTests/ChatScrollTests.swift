@@ -392,3 +392,64 @@ import SwiftUI
     viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -900, bottom: 700, height: 600))
     #expect(scroller.toBottom == before + 1 && model.follows(chat))
 }
+
+// Sending from anywhere in the chat (a choice card, Retry, steering) returns it to the newest, as the composer does.
+@MainActor private func scrolledUpToRead(_ viewport: ChatViewport, _ ids: [UUID]) {
+    viewport.personScrolled(delta: 4)
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -700, bottom: 900, height: 600))
+}
+
+@MainActor @Test func aCardAnsweredWhileScrolledUpReturnsTheChatToTheBottom() async {
+    let (viewport, model, scroller, chat, initial) = await settledAtTheNewest()
+    scrolledUpToRead(viewport, initial)
+    #expect(model.jumpLabel(chat) == "Jump to latest")
+    // The card's answer and the bot's reply row arrive; a text selection may still hold the view.
+    model.personSent(chat)
+    let ids = initial + [UUID(), UUID()]
+    viewport.show(chat, order: ids, model: model)
+    viewport.arrived(2, follow: false)
+    #expect(viewport.destination == .latest && !viewport.hasLater && viewport.range.last == ids.count - 1)
+    #expect(model.jumpLabel(chat) == nil && model.follows(chat), "pinned and following, not \"2 new\"")
+    await viewport.position(proxy: scroller)
+    // The answered card collapses above the bottom: the newest stays in view.
+    let before = scroller.toBottom
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -760, bottom: 840, height: 600))
+    #expect(scroller.toBottom == before + 1 && model.follows(chat))
+}
+
+@MainActor @Test func aSendThatAddsNoRowStillReturnsTheChatToTheBottom() async {
+    // Retry fills the row it retries; an approval or steer changes rows in place: only the layout changes.
+    let (viewport, model, _, chat, ids) = await settledAtTheNewest()
+    viewport.jump(to: ids[2])
+    #expect(viewport.hasLater)
+    let revision = viewport.revision
+    model.personSent(chat)
+    viewport.measured(ChatVisibleRows(rows: [ids[2]: CGRect(x: 0, y: 100, width: 400, height: 40)], start: -50, bottom: 1400, height: 600))
+    #expect(viewport.revision > revision && viewport.destination == .latest && !viewport.hasLater)
+    #expect(model.follows(chat) && model.jumpLabel(chat) == nil)
+    // Taken once: the next measure is the person's again.
+    viewport.personScrolled(delta: 4)
+    let after = viewport.revision
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -700, bottom: 900, height: 600))
+    #expect(viewport.revision == after)
+}
+
+@MainActor @Test func aRowShrinkingAboveAPinnedChatKeepsTheNewestInView() async {
+    let (viewport, model, scroller, chat, ids) = await settledAtTheNewest()
+    // A card collapses above the viewport and the view keeps the rows' offset: the newest moves; nobody scrolled.
+    let before = scroller.toBottom, revision = viewport.revision
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: -60, width: 400, height: 80)], start: -1160, bottom: 440, height: 600))
+    #expect(model.follows(chat) && model.jumpLabel(chat) == nil, "a shrinking row is not the person leaving the bottom")
+    // Or the view keeps the top rows' place and the newest falls below the edge.
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -840, bottom: 760, height: 600))
+    #expect(scroller.toBottom > before || viewport.revision > revision)
+    #expect(model.follows(chat) && model.jumpLabel(chat) == nil)
+}
+
+@MainActor @Test func aSentMarkForAnotherChatIsDroppedWhenThatChatOpens() {
+    let model = ChatScrollModel(), chat = UUID(), row = UUID()
+    model.personSent(chat)
+    #expect(model.returnsToNewest(chat))
+    _ = model.open(chat, shown: [row])
+    #expect(!model.returnsToNewest(chat), "the chat opens at its newest anyway")
+}

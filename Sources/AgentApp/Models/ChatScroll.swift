@@ -35,6 +35,8 @@ struct ChatMessageLocation: Equatable, Sendable {
     private var pins: [UUID: ChatPin] = [:]
     /// Conversations whose opening scroll is still settling; what the view shows meanwhile is not the user's position.
     private var opening: Set<UUID> = []
+    /// Conversations the person sent into whose view has yet to go to the newest (personSent).
+    private var sent: Set<UUID> = []
     /// Conversation id → its earliest unread message, noted as the chat is selected (before its count is cleared)
     /// and taken by the chat's first page: a chat with unread replies opens at the first of them.
     private var unreadOpenings: [UUID: UnreadOpening] = [:]
@@ -56,6 +58,7 @@ struct ChatMessageLocation: Equatable, Sendable {
     /// `unread`: the earliest unread message the view opened at; the chat is away from the newest unless it is the last.
     func open(_ id: UUID, shown: [UUID], unread: UUID? = nil) -> Opening {
         opening.insert(id)
+        sent.remove(id) // Sent while another chat was shown: this one opens at its newest anyway.
         if let unread, unread != shown.last { setAway(id, away[id] ?? 0); return .message(unread) }
         guard let saved = positions[id], shown.contains(saved) else { positions[id] = nil; pins[id] = nil; setAway(id, nil); return .newest }
         setAway(id, away[id] ?? 0)
@@ -111,6 +114,14 @@ struct ChatMessageLocation: Equatable, Sendable {
 
     /// Sending a message or Jump to latest: back at the newest.
     func toBottom(_ id: UUID) { positions[id] = nil; archivePositions[id] = nil; pins[id] = nil; setAway(id, nil) }
+
+    /// The person sent into `id` from anywhere (composer, choice card, Retry, steering, an approval): the chat is back at
+    /// its newest and follows, and its view goes there at its next arrival or layout, as the composer's `latest()` does.
+    func personSent(_ id: UUID) { toBottom(id); sent.insert(id) }
+    /// `id` was sent into by the person and its view has not gone to the newest yet.
+    func returnsToNewest(_ id: UUID) -> Bool { sent.contains(id) }
+    /// Taken once by the chat's view.
+    func takeSent(_ id: UUID) -> Bool { sent.remove(id) != nil }
 
     /// "Jump to latest", plus " · N new"; nil at the bottom.
     func jumpLabel(_ id: UUID) -> String? {

@@ -344,9 +344,12 @@ extension AppStore {
         guard let (bot, conversation) = actionConversation(target), !askedChoiceAgain(source, target: target, key: key) else { return false }
         let text = ChoiceLifecycle.askAgainText(question)
         let metadata = [ChoiceLifecycle.askAgainKey: key, ChoiceReply.quoteKey: "\(bot.name): \(String(question.suffix(1200)))"]
-        if let group = conversation as? GroupChat {
-            return send(text: text, to: group, recipientIDs: [bot.id], sourceMessageID: source.id, metadata: metadata)
+        let sent = if let group = conversation as? GroupChat {
+            send(text: text, to: group, recipientIDs: [bot.id], sourceMessageID: source.id, metadata: metadata)
+        } else {
+            send(text: text, bot: bot, conversation: conversation, replyToID: source.id, waitWhenFull: true, metadata: metadata)
         }
-        return send(text: text, bot: bot, conversation: conversation, replyToID: source.id, waitWhenFull: true, metadata: metadata)
+        if sent { chatScroll.personSent(conversation.id) }
+        return sent
     }
 }

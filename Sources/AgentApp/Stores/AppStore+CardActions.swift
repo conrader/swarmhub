@@ -181,7 +181,7 @@ extension AppStore {
                 bot.messages.append(ChatMessage(role: .user, content: pageDecision.reply, replyToID: source.id))
                 let reply = pageDecision == .approve ? ChatMessage(role: .assistant, content: "Release notes approved in this sample.") : SampleWalkthrough.draft(short: true)
                 bot.messages.append(reply)
-                chatScroll.toBottom(bot.id)
+                chatScroll.personSent(bot.id)
                 save()
                 return true
             }
@@ -249,6 +249,8 @@ extension AppStore {
         }
         if !accepted && draftSend { source.metadata[key] = nil }
         if accepted && !draftSend { source.metadata[key] = value; save() }
+        // The person answered: the chat goes to the newest as their answer lands and the card collapses above it.
+        if accepted { chatScroll.personSent(conversation.id) }
         return accepted
     }
 }
