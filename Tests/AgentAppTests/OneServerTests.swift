@@ -157,6 +157,7 @@ private let ovh = HerdrServer(id: "ovh1", name: "ovh", kind: .address, address: 
         #expect(store.herdrServers.map(\.id) == ["dmt1"] && store.theHerdrServer.sshHost == "203.0.113.7")
         #expect(store.herdrProjects(for: bots[0]) == projects && store.retiredHerdrServers.servers.isEmpty)
         #expect(store.defaults.stringArray(forKey: "herdrSleepingBots.dmt1") == ["x"])
+        #expect(store.herdrSameMachine.isEmpty, "a save uses up the check, so a later edit cannot reuse it")
         var draft = HerdrServerDraft(kind: .ssh); draft.sshDestination = "konrad@203.0.113.7"
         #expect(await store.resolveSetupHerdrID(for: draft) == "dmt1", "Change server's Test runs under THE server's id too")
     }

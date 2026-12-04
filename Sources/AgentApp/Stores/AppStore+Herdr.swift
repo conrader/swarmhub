@@ -132,6 +132,8 @@ extension AppStore {
     func saveHerdrServer(_ server: HerdrServer, token: String?) {
         var servers = herdrServers
         var server = server, sameMachine = false
+        // A check is for one save: an edit afterwards must not reuse an old "same machine" answer.
+        defer { herdrSameMachine = [:] }
         if !servers.contains(where: { $0.id == server.id }), herdrConfigured, reachesSameMachine(server, as: theHerdrServer) {
             // The same machine typed another way (an ssh alias, user@address): it stays THE server, with its id,
             // projects, team and everything else kept under that id.

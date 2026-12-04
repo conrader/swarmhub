@@ -163,8 +163,9 @@ import UserNotifications
     /// How a server's machine is told apart (`HerdrMachineIdentity.resolve`); tests pass their own.
     var herdrMachineIdentity: (@Sendable (HerdrServer) -> HerdrMachineIdentity?)?
     var herdrMachineTimeout = HerdrMachineIdentity.timeout
-    /// Places (`HerdrServer.placeKey`) found to be THE server's machine, keyed to that server's id; set off the main
-    /// thread by `confirmSameMachine`, read when saving.
+    /// Places (`AppStore.placeKey`) found to be THE server's machine, keyed to that server's id: `confirmSameMachine`
+    /// resolves off the main thread and records the answer on the main actor after the await; the next save reads
+    /// it and clears it.
     var herdrSameMachine: [String: String] = [:]
     var applyingProjects: [UUID: Task<String, Error>] = [:]
     /// The setup wizard's ending (`AppStore+SetupHerdr.swift`): the bot whose composer takes the keyboard once, and the
