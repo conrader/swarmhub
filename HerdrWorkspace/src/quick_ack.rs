@@ -35,6 +35,10 @@ pub(crate) enum Runner {
 }
 
 impl Runner {
+    /// How long one run may take. Antigravity is slower (p50 about 15 s); its sentence is display-only.
+    pub(crate) fn limit(self) -> Duration {
+        Duration::from_secs(if self == Self::Antigravity { 30 } else { 15 })
+    }
     pub(crate) fn for_target(target: Option<ModelTarget>) -> Option<Self> {
         match target? {
             ModelTarget::Builtin(ModelAgent::Claude) => Some(Self::Claude),
@@ -393,7 +397,6 @@ pub(crate) async fn run(
     timeout(limit, work).await.ok().flatten()
 }
 
-const LIMIT: Duration = Duration::from_secs(15);
 const CACHE_SIZE: usize = 256;
 static SLOTS: Semaphore = Semaphore::const_new(4);
 static CACHE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Cache::default);
@@ -504,7 +507,7 @@ async fn acknowledge(
         let env: BTreeMap<&str, &str> = r.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let out = Path::new("answer.txt");
         let args = args(r.runner, r.model.as_deref(), &system, out);
-        run(program, r.runner, args, &env, &stdin, LIMIT).await
+        run(program, r.runner, args, &env, &stdin, r.runner.limit()).await
     })
     .await;
     Ok(Json(json!({ "sentence": sentence })).into_response())
@@ -542,6 +545,13 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::process::Command::new(path)
+    }
+
+    #[test]
+    fn antigravity_gets_30_seconds_and_the_others_15() {
+        assert_eq!(Runner::Antigravity.limit(), Duration::from_secs(30));
+        assert_eq!(Runner::Claude.limit(), Duration::from_secs(15));
+        assert_eq!(Runner::Codex.limit(), Duration::from_secs(15));
     }
 
     #[test]
