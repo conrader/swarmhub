@@ -802,6 +802,10 @@ mod job_delivery {
             self.state.lock().unwrap().writes.clone()
         }
 
+        pub(super) fn reject_next_send(&self, kind: &'static str) {
+            self.state.lock().unwrap().reject_next_send = Some(kind);
+        }
+
         pub(super) fn stages_files(&self) {
             self.state.lock().unwrap().stages_files = true;
         }
@@ -1024,6 +1028,14 @@ mod job_delivery {
             rusqlite::params![bot,text,created], |r| r.get(0)).unwrap()
     }
 
+    /// A background outcome tied to a piece of work: it waits like any other, but is never merged into the turn
+    /// of the outcome ahead of it, so it keeps a delivery window of its own.
+    fn queue_unmerged(db: &Connection, bot: &str, text: &str, created: i64) -> i64 {
+        db.query_row("INSERT INTO bot_outbox(bot,cause,text,work,created_ms,give_up_ms)
+            VALUES(?1,'outcome',?2,1,?3,?3+600000) RETURNING id",
+            rusqlite::params![bot,text,created], |r| r.get(0)).unwrap()
+    }
+
     async fn observe(w: &Workspace) {
         desk::observe_turns(w, &mut Default::default()).await.unwrap();
     }
@@ -1057,12 +1069,14 @@ mod job_delivery {
             |r| r.get::<_,i64>(0)).unwrap(), 0);
         drain(&w).await;
         assert_eq!(core.writes().len(), 2);
-        assert!(core.writes()[1]["text"].as_str().unwrap().contains("older outcome"));
+        // Both outcomes waited for the same agent: they are one turn, the head first.
+        let text = core.writes()[1]["text"].as_str().unwrap().to_owned();
+        assert!(text.find("older outcome").unwrap() < text.find("newer outcome").unwrap(), "{text}");
         let mut agents = core.state.lock().unwrap().agents.clone();
         agents[0]["status"]["state"] = json!("idle");
         core.agents(agents);
         drain(&w).await;
-        assert!(core.writes()[2]["text"].as_str().unwrap().contains("newer outcome"));
+        assert_eq!(core.writes().len(), 2, "nothing is typed twice");
     }
 
     #[tokio::test]
@@ -1073,7 +1087,7 @@ mod job_delivery {
         core.agents(vec![agent.clone()]);
         let created = history::now();
         let head = queue_outcome(&db, OWNER, "long turn", created);
-        let tail = queue_outcome(&db, OWNER, "next turn", created + 1);
+        let tail = queue_unmerged(&db, OWNER, "next turn", created + 1);
         observe(&w).await;
         // Move the persisted timestamps back together to simulate a 19-minute turn.
         db.execute("UPDATE bot_outbox SET created_ms=created_ms-1140000,give_up_ms=give_up_ms-1140000", []).unwrap();
@@ -1123,7 +1137,7 @@ mod job_delivery {
         let settings = bots::Settings::default();
         bots::testing::set_sleeping(&db, &bot, true, created).unwrap();
         let head = queue_outcome(&db, OWNER, "older sleeping outcome", created);
-        let tail = queue_outcome(&db, OWNER, "newer sleeping outcome", created + 1);
+        let tail = queue_unmerged(&db, OWNER, "newer sleeping outcome", created + 1);
         assert_eq!(bots::testing::at(&w.history, wake - 1, &settings, bots::rules::give_up), 0);
 
         let mut agent = session(&w.history, OWNER, "t1", 1, "working");
@@ -2331,3 +2345,6 @@ mod team_registration;
 mod bot_final_status;
 mod current_turn_files;
 mod fleet_stalls;
+mod quiet_tells;
+mod merged_notices;
+mod quota_replies;

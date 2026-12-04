@@ -65,7 +65,11 @@ struct HerdrSettingsSection: View {
                             HerdrServerSection(server: current, canRemove: servers.count > 1) { templates = $0 }
                             PhonePairingBlock(server: current)
                         }.id(current.id)
-                    case .helpers: HerdrHelperPolicySection(server: current, named: servers.count > 1).id(current.id)
+                    case .helpers:
+                        VStack(alignment: .leading, spacing: 22) {
+                            HerdrHelperPolicySection(server: current, named: servers.count > 1)
+                            HerdrFleetNotesSection(server: current, named: servers.count > 1)
+                        }.id(current.id)
                     case .skills: HerdrSkillsSection(server: current, named: servers.count > 1).id(current.id)
                     case .projects: HerdrProjectsSection(server: current, named: servers.count > 1).id(current.id)
                     }

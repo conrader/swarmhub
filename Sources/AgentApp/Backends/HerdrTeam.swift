@@ -1,19 +1,22 @@
 import Foundation
 
 extension HerdrClient {
-    struct TeamMember: Codable, Equatable {
-        let id, name, agentName, template: String
-        var model: String
-        let instructions: String
-        let projects: [Int]
-        let main, takesMessages, takesInitiative, notifications: Bool
+    struct TeamMember: Codable, Equatable, Sendable {
+        let id: String
+        var name, agentName, template, model, instructions: String
+        var projects: [Int]
+        var main, takesMessages, takesInitiative, notifications: Bool
         // Ordinary registration omits this field, preserving the workspace's state on every device.
         private(set) var sleepState: Bool? = nil
         var sleeping: Bool { sleepState ?? false }
+        /// The bot's revision as the server last answered it (`TeamSync`); nil on the app's own copy and from a server
+        /// that has none. Never sent: a member the app registers whole is built without one.
+        var revision: Int64? = nil
 
         enum CodingKeys: String, CodingKey {
             case id, name, agentName, template, model, instructions, projects, main, takesMessages, takesInitiative, notifications
             case sleepState = "sleeping"
+            case revision
         }
     }
 
@@ -42,6 +45,11 @@ extension HerdrClient {
         var goals: [ServerGoal]? = nil
         /// Every bot's newest mission, from a workspace that keeps missions. An older workspace sends none.
         var missions: [ServerMission]? = nil
+        /// Every bot's quota fallback setting and the fallback it is on, from a workspace that has one.
+        var quotaFallbacks: [HerdrQuotaFallbackEntry]? = nil
+        /// Every bot's revision, from a workspace that keeps them: the app reads the directory again only when one
+        /// is newer than its synced copy (`TeamSync`).
+        var botRevisions: [String: Int64]? = nil
     }
 
     struct ServerSubtask: Decodable, Sendable, Equatable, Identifiable {
@@ -118,13 +126,34 @@ extension HerdrClient {
 
     struct TeamOK: Decodable {}
 
+    /// The bots as `GET /api/bots` lists them.
+    struct TeamDirectoryRead: Decodable { let bots: [TeamMember] }
+
+    /// What `POST /api/bots` answers: the directory after the write, and each bot refused because a field it
+    /// changes was changed on the server too, with the server's copy. An older server answers neither.
+    struct TeamSyncAnswer: Decodable {
+        /// `removed`: a bot removed on the server, sent by a client that never read it; it stays removed.
+        struct Conflict: Decodable { let id: String; let bot: TeamMember; var removed: Bool? = nil }
+        var bots: [TeamMember]? = nil
+        var conflicts: [Conflict]? = nil
+    }
+
     struct TeamRegistrationBatch {
         let body: Data
         let ids: [String]
     }
 
-    /// Measure and send the same bytes, including JSON escapes, delimiters and the outer object.
     static func teamRegistrationBatches(_ members: [TeamMember]) throws -> [TeamRegistrationBatch] {
+        try teamRegistrationBatches(items: members)
+    }
+
+    /// Only the changes of each bot (`TeamSync`), in the same batches.
+    static func teamChangeBatches(_ changes: [TeamSync.PartialMember]) throws -> [TeamRegistrationBatch] {
+        try teamRegistrationBatches(items: changes)
+    }
+
+    /// Measure and send the same bytes, including JSON escapes, delimiters and the outer object.
+    private static func teamRegistrationBatches<Item: TeamRegistrationItem>(items members: [Item]) throws -> [TeamRegistrationBatch] {
         let limit = 128 * 1024
         let prefix = Data(#"{"bots":["#.utf8)
         let suffix = Data("]}".utf8)
@@ -138,7 +167,7 @@ extension HerdrClient {
         for member in members.filter(\.main) + members.filter({ !$0.main }) {
             let encoded = try encoder.encode(member)
             guard prefix.count + encoded.count + suffix.count <= limit else {
-                throw BackendError.unavailable("Team registration for \(member.name) exceeds the 128 KiB limit for POST /api/bots.")
+                throw BackendError.unavailable("Team registration for \(member.label) exceeds the 128 KiB limit for POST /api/bots.")
             }
             if ids.count == 200 || body.count + (ids.isEmpty ? 0 : 1) + encoded.count + suffix.count > limit {
                 body.append(suffix)
@@ -157,11 +186,24 @@ extension HerdrClient {
         return batches
     }
 
-    func registerTeam(_ batch: TeamRegistrationBatch) async throws {
+    @discardableResult
+    func registerTeam(_ batch: TeamRegistrationBatch) async throws -> TeamSyncAnswer {
         do {
-            let _: TeamOK = try await send(request("/api/bots", method: "POST", body: batch.body))
+            return try await send(request("/api/bots", method: "POST", body: batch.body))
         } catch Failure.http(let status, let reason) {
             throw Failure.http(status, "Team registration (POST /api/bots, \(batch.body.count) bytes) failed. \(reason)")
         }
     }
 }
+
+/// One bot in a registration batch: a whole member, or the fields the person changed (`TeamSync.PartialMember`).
+protocol TeamRegistrationItem: Encodable {
+    var id: String { get }
+    var main: Bool { get }
+    /// How a refusal names it.
+    var label: String { get }
+}
+
+extension HerdrClient.TeamMember: TeamRegistrationItem { var label: String { name } }
+
+extension TeamSync.PartialMember: TeamRegistrationItem { var label: String { fields.name ?? id } }

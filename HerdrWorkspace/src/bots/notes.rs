@@ -79,7 +79,7 @@ pub(crate) fn approvals(level: Autonomy) -> String {
 /// What a bot whose level the person just changed is told at once: a session keeps the notes it started with.
 pub(crate) fn autonomy_changed(level: Autonomy) -> String {
     format!(
-        "{SERVER_LEAD} The person changed how much you ask before you act. These replace the earlier notes about asking, from now on:\n{}{}(The person did not write this now. Answer with one short sentence that says what changes.)",
+        "{SERVER_LEAD} The person changed how much you ask before you act. These replace the earlier notes about asking, from now on:\n{}{}(The person did not write this now.)",
         asking(level),
         approvals(level)
     )
@@ -123,7 +123,7 @@ pub(crate) fn standing(
              {cmd} bot tell NAME \"TEXT\"     FYI; no answer comes\n  \
              {cmd} bot handoff NAME \"TEXT\"  delegate work; it reports back when done\n  \
              {cmd} helper start --difficulty easy|medium|hard \"TASK\"  run parallel/background work as a visible helper (not detached shell scripts) so live steps & steering show in the sidebar (pair with `helper after NAME \"NEXT\"`)\n  \
-             The other bot knows nothing of this conversation: include all context. The person reads both chats. A bot message says how to answer it.\n"
+             The other bot knows nothing of this conversation: include all context. The person reads both chats. A bot message says how to answer it. Never answer a tell (FYI) — not even to say \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
@@ -132,7 +132,7 @@ pub(crate) fn standing(
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake; include reviewer & report in WHAT). Runs with app closed; no separate promise needed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
+            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake; include reviewer & report in WHAT). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. Runs with app closed; no separate promise needed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
@@ -152,6 +152,7 @@ pub(crate) fn standing(
             }
             note.push('.');
         }
+        note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals, warm starts and peer messages. Direct person chats still work. `bot list` / MCP `bot_list` marks sleeping bots live.");
     }
     if bot.main && bot.takes_initiative {
@@ -191,7 +192,7 @@ pub(crate) fn tell(from: &str, id: i64, text: &str) -> String {
     let from = line(from);
     format!(
         "{MESSAGE_LEAD} {from}, {PASSED_ON} tell #{id}\n{text}\n\
-         (For your information: {from} expects no answer, so do not write back to it. {})",
+         (For your information: {from} expects no answer, so do not write back to it. {}) No reply needed.",
         unseen()
     )
 }
@@ -346,6 +347,8 @@ pub(crate) fn promise(cmd: &str, id: i64, what: &str, due_ms: i64, zone: chrono_
     )
 }
 
+const MAIN_NOTE_END: &str = "(Look into this first when looking only reads: a terminal, a status, a log. Do not ask whether you may look. Triage this alert under the standing approvals. Report the verified outcome or the specific decision still needed.)";
+
 pub(crate) fn main_note(lines: &[String]) -> String {
     let mut note = format!("{MAIN_LEAD} The person did not write this.\n");
     for line in lines {
@@ -353,8 +356,19 @@ pub(crate) fn main_note(lines: &[String]) -> String {
         note.push_str(line);
         note.push('\n');
     }
-    note.push_str("(Look into this first when looking only reads: a terminal, a status, a log. Do not ask whether you may look. Triage this alert under the standing approvals. Report the verified outcome or the specific decision still needed.)");
+    note.push_str(MAIN_NOTE_END);
     note
+}
+
+/// The lines of a note `main_note` wrote, or `None` for any other text (also one whose lines it cannot tell apart).
+pub(crate) fn main_note_lines(note: &str) -> Option<Vec<String>> {
+    let body = note
+        .strip_prefix(MAIN_LEAD)?
+        .strip_prefix(" The person did not write this.\n")?
+        .strip_suffix(MAIN_NOTE_END)?;
+    body.split_terminator('\n')
+        .map(|line| line.strip_prefix("- ").map(str::to_owned))
+        .collect()
 }
 
 /// Whether a reply to a recurring check-in says that there is nothing to tell.
@@ -375,6 +389,26 @@ pub(crate) fn is_quiet(reply: &str) -> bool {
 mod tests {
     use super::*;
     use crate::bots::testing;
+
+    #[test]
+    fn checkin_guidance_mentions_jobs_that_notify() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let note = standing(&bot, &[bot.clone()], "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        assert!(note.contains("Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job."));
+        assert!(note.contains("checkin cancel ID"));
+    }
+
+    #[test]
+    fn the_main_bot_is_told_to_use_fleet_notes() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
+        let line = "For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"swarmhub-herdr bot fleet-note set KEY TEXT\") instead of telling each bot.";
+        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        assert!(all[0].main && main.contains(line));
+        let other = standing(&all[1], &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        assert!(!other.contains("fleet note"));
+    }
 
     #[test]
     fn the_standing_note_says_how_to_behave_and_only_the_commands_a_bot_may_use() {
@@ -415,7 +449,7 @@ mod tests {
             "a bot is not told to write to itself"
         );
         assert!(!note.contains("You are the main bot"));
-        assert!(note.len() < 3_900, "{} bytes", note.len());
+        assert!(note.len() < 4_100, "{} bytes", note.len());
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.
@@ -492,6 +526,18 @@ mod tests {
         };
         let note = standing(&all[1], &[all[0].clone(), all[1].clone(), closed], "x", false, Autonomy::Careful, &[], "");
         assert!(note.contains("\"Jarvis\"") && !note.contains("\"Shop\""));
+    }
+
+    #[test]
+    fn tell_text_says_no_reply_needed() {
+        let told = tell("Infra", 7, "The build server moved.");
+        assert!(told.contains("The build server moved."));
+        assert!(told.ends_with("No reply needed."), "{told}");
+        let (_scratch, history) = testing::journal(&["Manager", "Writer"]);
+        let all = super::super::all(&history.db().unwrap()).unwrap();
+        let note = standing(&all[1], &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
+        assert!(note.contains("Never answer a tell (FYI) — not even to say \"noted\"."), "{note}");
+        assert!(!autonomy_changed(Autonomy::Full).contains("Answer with one short sentence"));
     }
 
     #[test]

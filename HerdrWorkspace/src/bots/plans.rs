@@ -441,6 +441,9 @@ pub(crate) fn cancel(ctx: &Ctx<'_>, bot: &str, id: i64) -> rusqlite::Result<bool
 /// Fires the check-ins whose time has come: what to do is put into the outbox for the bot's agent. One whose
 /// bot fired another less than the gap ago waits for the gap to pass; one whose bot has "Takes initiative" off
 /// waits for the switch. Returns how many fired.
+/// A turn typed into a bot's agent this recently postpones a check-in that came due.
+const CHECKIN_TURN_WINDOW_SECONDS: u64 = 600;
+
 pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let due: Vec<Checkin> = ctx
         .db
@@ -464,6 +467,52 @@ pub(crate) fn fire_due(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             |row| row.get(0),
         )?;
         if last.is_some_and(|last| ctx.now - last < seconds(ctx.set.checkin_gap_seconds)) {
+            continue;
+        }
+        // A bot with a message on its way (not a deferred tell, which rides with the next turn) is busy.
+        let busy: bool = ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?1 AND state IN ('pending','typing'))",
+            [&bot.id],
+            |row| row.get(0),
+        )?;
+        if busy {
+            continue;
+        }
+        // A turn typed into the agent since the check-in was made, last fired or last postponed, within the
+        // last ten minutes, means the bot just worked: the check-in moves back by the gap, once per turn.
+        let key = format!("checkin_postponed:{}", checkin.id);
+        let postponed: Option<i64> = ctx
+            .db
+            .query_row("SELECT CAST(value AS INTEGER) FROM bot_state WHERE key=?1", [&key], |row| row.get(0))
+            .optional()?;
+        let since = checkin
+            .created_ms
+            .max(checkin.last_fired_ms.unwrap_or(0))
+            .max(postponed.unwrap_or(0));
+        let turn: Option<i64> = ctx.db.query_row(
+            "SELECT max(t.at_ms) FROM journal l JOIN journal t
+               ON t.id=l.id OR (t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms)
+             WHERE l.launch_key IS NOT NULL AND l.agent=?1 AND t.kind='task' AND t.state!='not_sent' AND t.text!=''
+               AND t.text NOT LIKE ?2 AND t.at_ms>?3 AND t.at_ms>?4 AND t.at_ms<=?5",
+            params![
+                bot.agent_name,
+                format!("{}%", notes::CHECKIN_LEAD),
+                since,
+                ctx.now - seconds(CHECKIN_TURN_WINDOW_SECONDS),
+                ctx.now
+            ],
+            |row| row.get(0),
+        )?;
+        if turn.is_some() {
+            ctx.db.execute(
+                "UPDATE bot_checkins SET next_ms=?2 WHERE id=?1",
+                params![checkin.id, ctx.now + seconds(ctx.set.checkin_gap_seconds)],
+            )?;
+            ctx.db.execute(
+                "INSERT INTO bot_state (key,value) VALUES (?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key, ctx.now],
+            )?;
             continue;
         }
         let recurring = checkin.schedule.recurring();
@@ -924,29 +973,54 @@ pub(crate) fn note_main(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     if ctx.now - last < seconds(ctx.set.initiative_seconds) {
         return Ok(0);
     }
+    // A note that still waits to be typed takes the new lines, up to its five, instead of costing another turn.
+    let waiting: Option<(i64, Vec<String>)> = ctx
+        .db
+        .query_row(
+            "SELECT id,text FROM bot_outbox WHERE bot=?1 AND cause='note' AND state='pending'
+               AND goal IS NULL AND mission IS NULL AND substr(text,1,length(?2))=?2
+             ORDER BY id DESC LIMIT 1",
+            params![main.id, notes::MAIN_LEAD],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .and_then(|(id, text)| notes::main_note_lines(&text).map(|lines| (id, lines)))
+        .filter(|(_, lines)| lines.len() < FLAGS_PER_NOTE);
+    let room = FLAGS_PER_NOTE - waiting.as_ref().map_or(0, |(_, lines)| lines.len());
     let flags: Vec<(i64, String)> = ctx
         .db
         .prepare_cached(
             "SELECT id,text FROM bot_flags WHERE told_ms IS NULL AND at_ms>?1 ORDER BY id LIMIT ?2",
         )?
         .query_map(
-            params![ctx.now - FLAG_AGE_MS, FLAGS_PER_NOTE as i64],
+            params![ctx.now - FLAG_AGE_MS, room as i64],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?
         .collect::<Result<_, _>>()?;
     if flags.is_empty() {
         return Ok(0);
     }
-    let lines: Vec<String> = flags.iter().map(|(_, text)| text.clone()).collect();
-    post(
-        ctx,
-        Post {
-            bot: &main.id,
-            text: &notes::main_note(&lines),
-            cause: "note",
-            ..Post::default()
-        },
-    )?;
+    let new = flags.iter().map(|(_, text)| text.clone());
+    match waiting {
+        Some((id, mut lines)) => {
+            lines.extend(new);
+            ctx.db.execute(
+                "UPDATE bot_outbox SET text=?2 WHERE id=?1 AND state='pending'",
+                params![id, notes::main_note(&lines)],
+            )?;
+        }
+        None => {
+            post(
+                ctx,
+                Post {
+                    bot: &main.id,
+                    text: &notes::main_note(&new.collect::<Vec<_>>()),
+                    cause: "note",
+                    ..Post::default()
+                },
+            )?;
+        }
+    }
     for (id, _) in &flags {
         ctx.db.execute(
             "UPDATE bot_flags SET told_ms=?2 WHERE id=?1",
@@ -1186,8 +1260,10 @@ mod tests {
         });
         assert_eq!(testing::at(&history, returned_at, &warsaw, fire_due), 0);
         assert_eq!(slot(), (Some(next_in_warsaw), 1));
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
         assert_eq!(testing::at(&history, next_in_warsaw, &warsaw, fire_due), 1);
-        assert_eq!(outbox(&history).len(), 2);
+        let rows: i64 = history.db().unwrap().query_row("SELECT count(*) FROM bot_outbox", [], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 2);
     }
 
     #[test]
@@ -1665,6 +1741,7 @@ mod tests {
             let (_scratch, history) = testing::journal(&["Jarvis"]);
             let set = utc();
             let key = testing::session(&history, "Jarvis", "t7");
+            history.db().unwrap().execute("UPDATE journal SET at_ms=0", []).unwrap();
             let due = crate::history::now();
             let plan = planned(&history, due - MINUTE, &set, "Jarvis", When::In { seconds: 60 }, "Check backup").unwrap();
             assert_eq!(testing::at(&history, due, &set, fire_due), 1);
@@ -1854,6 +1931,7 @@ mod tests {
         // The server was down until both are due: they do not fire together.
         assert_eq!(testing::at(&history, NOON + 20 * MINUTE, &set, fire_due), 1);
         assert_eq!(testing::at(&history, NOON + 24 * MINUTE, &set, fire_due), 0);
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
         assert_eq!(testing::at(&history, NOON + 25 * MINUTE, &set, fire_due), 1);
         let fired: Vec<i64> = history
             .db()
@@ -1929,7 +2007,78 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='typed'", []).unwrap();
         assert_eq!(testing::at(&history, NOON + 61 * MINUTE, &set, fire_due), 1);
+    }
+
+    fn turn_at(history: &History, key: &str, at: i64) {
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 SELECT core_id,address,created_ms,agent,'task','sent','The person asks something.',?2
+                 FROM journal WHERE launch_key=?1",
+                params![key, at],
+            )
+            .unwrap();
+    }
+
+    fn next_ms(history: &History) -> Option<i64> {
+        checkins(&history.db().unwrap(), Some("jarvis-id"), false).unwrap()[0].next_ms
+    }
+
+    #[test]
+    fn a_checkin_waits_while_a_message_is_pending() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let set = utc();
+        testing::session(&history, "Jarvis", "t7");
+        history.db().unwrap().execute("UPDATE journal SET at_ms=0", []).unwrap();
+        planned(&history, NOON, &set, "Jarvis", When::In { seconds: 1_800 }, "Check.").unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms) VALUES('jarvis-id','message','Hi','pending',1,2)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(testing::at(&history, NOON + 31 * MINUTE, &set, fire_due), 0);
+        assert_eq!(next_ms(&history), Some(NOON + 30 * MINUTE), "left planned, unchanged");
+        // A deferred tell is not busy; a typing message is.
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='typing'", []).unwrap();
+        assert_eq!(testing::at(&history, NOON + 32 * MINUTE, &set, fire_due), 0);
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='deferred'", []).unwrap();
+        assert_eq!(testing::at(&history, NOON + 33 * MINUTE, &set, fire_due), 1);
+    }
+
+    #[test]
+    fn a_checkin_is_postponed_after_a_recent_turn_and_fires_later() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let set = utc();
+        let key = testing::session(&history, "Jarvis", "t7");
+        history.db().unwrap().execute("UPDATE journal SET at_ms=0", []).unwrap();
+        planned(&history, NOON, &set, "Jarvis", When::In { seconds: 1_800 }, "Check.").unwrap();
+        turn_at(&history, &key, NOON + 28 * MINUTE);
+        assert_eq!(testing::at(&history, NOON + 30 * MINUTE, &set, fire_due), 0);
+        assert_eq!(next_ms(&history), Some(NOON + 35 * MINUTE), "moved by the gap");
+        assert_eq!(testing::at(&history, NOON + 34 * MINUTE, &set, fire_due), 0);
+        // Another turn in between postpones again; with none it fires.
+        turn_at(&history, &key, NOON + 34 * MINUTE);
+        assert_eq!(testing::at(&history, NOON + 35 * MINUTE, &set, fire_due), 0);
+        assert_eq!(next_ms(&history), Some(NOON + 40 * MINUTE));
+        assert_eq!(testing::at(&history, NOON + 41 * MINUTE, &set, fire_due), 1);
+    }
+
+    #[test]
+    fn an_old_turn_does_not_postpone() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let set = utc();
+        let key = testing::session(&history, "Jarvis", "t7");
+        history.db().unwrap().execute("UPDATE journal SET at_ms=0", []).unwrap();
+        planned(&history, NOON, &set, "Jarvis", When::In { seconds: 1_800 }, "Check.").unwrap();
+        turn_at(&history, &key, NOON + 15 * MINUTE);
+        assert_eq!(testing::at(&history, NOON + 30 * MINUTE, &set, fire_due), 1);
     }
 
     #[test]
@@ -2147,6 +2296,8 @@ mod tests {
                 .contains("Triage this alert under the standing approvals.")
         );
         // At most one note in five minutes: what is flagged meanwhile waits and goes out together.
+        // (The first note was typed meanwhile: a note still waiting would take the new lines instead.)
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='typed' WHERE id=?1", [waiting[0].0]).unwrap();
         testing::at(&history, NOON + 2_000, &set, |ctx| {
             flag(
                 ctx,
@@ -2165,7 +2316,7 @@ mod tests {
             0,
             "told once"
         );
-        assert_eq!(outbox(&history).len(), 2);
+        assert_eq!(outbox(&history).len(), 1, "a second note, behind the typed one");
 
         // "Takes initiative" off: the main bot is told nothing, and old news is not told later.
         crate::bots::register(
@@ -2231,5 +2382,44 @@ mod tests {
             testing::at(&history, NOON + 210 * MINUTE, &set, note_main),
             0
         );
+    }
+
+    #[test]
+    fn a_waiting_main_note_absorbs_new_flags() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = utc();
+        let lines = |range: std::ops::Range<usize>| {
+            range.map(|n| format!("Problem {n} needs a look.")).collect::<Vec<_>>()
+        };
+        let raise = |at: i64, range: std::ops::Range<usize>| {
+            testing::at(&history, at, &set, |ctx| {
+                for (n, line) in range.clone().zip(lines(range.clone())) {
+                    flag(ctx, "machine", &format!("machine:{n}"), &line)?;
+                }
+                Ok(())
+            })
+        };
+        raise(NOON, 0..2);
+        assert_eq!(testing::at(&history, NOON + 1_000, &set, note_main), 2);
+        // Three more while the first note still waits: they join it, and no second row is posted.
+        raise(NOON + 2_000, 2..5);
+        assert_eq!(testing::at(&history, NOON + 5 * MINUTE + 1_000, &set, note_main), 3);
+        let waiting = outbox(&history);
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].3, notes::main_note(&lines(0..5)));
+        // The note holds five flags at most: the sixth starts a new note.
+        raise(NOON + 6 * MINUTE, 5..6);
+        assert_eq!(testing::at(&history, NOON + 11 * MINUTE + 2_000, &set, note_main), 1);
+        let waiting = outbox(&history);
+        assert_eq!(waiting.len(), 2, "{waiting:?}");
+        assert_eq!(waiting[0].3, notes::main_note(&lines(0..5)));
+        assert_eq!(waiting[1].3, notes::main_note(&lines(5..6)));
+        // A note already on its way is not changed: the next flag gets a note of its own.
+        history.db().unwrap().execute("UPDATE bot_outbox SET state='typed' WHERE id=?1", [waiting[1].0]).unwrap();
+        raise(NOON + 12 * MINUTE, 6..7);
+        assert_eq!(testing::at(&history, NOON + 17 * MINUTE + 3_000, &set, note_main), 1);
+        let waiting = outbox(&history);
+        assert_eq!(waiting.len(), 2, "{waiting:?}");
+        assert_eq!(waiting[1].3, notes::main_note(&lines(6..7)));
     }
 }

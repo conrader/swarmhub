@@ -372,6 +372,19 @@ private final class ModelBridge: @unchecked Sendable {
     #expect(HerdrModelRecordRow.title(second, by: "Jarvis") == "Jarvis switched 1 bot to Claude · Opus 5.5")
 }
 
+@MainActor @Test func aPersonsModelChangeWaitsForABotOnAQuotaFallback() async throws {
+    let (store, jarvis, legal, infra, bridge) = modelStore()
+    let server = store.herdrServer(for: jarvis)
+    bridge.run(legal.herdrAgentName)
+    store.herdrQuotaFallbacks[legal.id] = HerdrQuotaFallback(to: .init(template: "tpl-codex", model: "gpt-6.2-sol"), until: nil, provider: "Claude")
+    let all = try await store.herdrTemplates(on: server), codex = try #require(all.first { $0.name == "tpl-codex" })
+    let record = try #require(await store.setHerdrModelForAll(on: server, template: codex, model: "gpt-6.2-terra", label: "Codex", templates: all))
+    #expect(!record.fresh.contains(legal.id) && record.fresh.contains(infra.id))
+    #expect(store.modelSwitchPending(legal), "the switch applies when the server takes the bot back")
+    #expect(!bridge.ended.contains(legal.herdrAgentName) && store.herdrCarryOver(for: legal) == nil)
+    #expect(record.rolloverSummary?.contains("1 bot is on a quota fallback. Applies when the quota resets.") == true)
+}
+
 /// Follow the selected chat while keeping the same Details panel mounted, as the sidebar does.
 private struct SelectedBotDetails: View {
     @ObservedObject var store: AppStore
