@@ -122,7 +122,7 @@ extension AppStore {
             let reply = ChatMessage(role: .assistant, content: "I saved your instruction with the \(target.name) sample session.",
                                     metadata: [TurnKey.forUser: user.id.uuidString])
             bot.messages.append(contentsOf: [user, reply])
-            save()
+            saveNow()
             if turns.saveFailing {
                 bot.messages.removeAll { $0 === user || $0 === reply }
                 return false

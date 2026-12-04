@@ -114,7 +114,7 @@ extension AppStore {
             guard outcome != .unreachable else { continue }
             if let index = pendingHerdrEndings.firstIndex(of: ending) {
                 pendingHerdrEndings.remove(at: index)
-                save()
+                saveNow()
                 if turns.saveFailing { pendingHerdrEndings.insert(ending, at: index) }
             }
             let legacy = legacyHerdrEndings

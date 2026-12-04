@@ -10,6 +10,7 @@ extension AppStore {
             storeRestoreNote = StoreRestoreCopy.failed
             return false
         }
+        flushPendingSave()
         let staged = fileURL.appendingPathExtension("restoring-\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: staged) }
         do {
@@ -24,12 +25,14 @@ extension AppStore {
             encoder.outputFormatting = .sortedKeys
             let restored = try encoder.encode(file)
             try restored.write(to: staged, options: .withoutOverwriting)
+            let stamp = try StoreDiskStamp.of(staged)   // our private file, before it becomes store.json
             // Publish only to a vacant path, including when another writer saved during review.
             guard renamex_np(staged.path, fileURL.path, UInt32(RENAME_EXCL)) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            storeRevision = restored
-            rememberRestoreUndo(restored)
+            let digest = Data(SHA256.hash(data: restored))
+            storeWriter.adopt(restored, stamp: stamp, digest: digest)
+            rememberRestoreUndo(digest)
             resolveStoreRecovery()
             defaults.set(true, forKey: Self.samplesMigrationKey)
             adoptRestoredStore(file)
@@ -53,27 +56,28 @@ extension AppStore {
 
     private var restoreUndoKey: String { StoreRestore.decisionKey(for: fileURL) + ".undoDigest" }
 
-    func rememberRestoreUndo(_ data: Data) {
-        restoreUndoRevision = data
-        defaults.set(Data(SHA256.hash(data: data)), forKey: restoreUndoKey)
+    /// `digest`: SHA-256 of the restored store.json.
+    func rememberRestoreUndo(_ digest: Data) {
+        restoreUndoRevision = digest
+        defaults.set(digest, forKey: restoreUndoKey)
     }
 
     func recoverRestoreUndoIfAvailable(_ data: Data) {
-        if defaults.data(forKey: restoreUndoKey) == Data(SHA256.hash(data: data)) {
-            restoreUndoRevision = data
-            storeRestoreNote = "Restored backup."
-        }
+        guard let saved = defaults.data(forKey: restoreUndoKey), saved == Data(SHA256.hash(data: data)) else { return }
+        restoreUndoRevision = saved
+        storeRestoreNote = "Restored backup."
     }
 
     func undoStoreRestore() {
         guard let restored = restoreUndoRevision else { return }
+        flushPendingSave()
         do {
-            guard try currentStoreRevision() == restored, storeRevision == restored, runningTurns.isEmpty else {
+            guard storeWriter.diskMatchesLastWrite, storeRevision == restored, runningTurns.isEmpty else {
                 throw CocoaError(.fileWriteUnknown)
             }
             // Move the adopted copy aside so Undo is recoverable as well.
             try FileManager.default.moveItem(at: fileURL, to: fileURL.appendingPathExtension("before-restore-\(UUID().uuidString)"))
-            storeRevision = nil
+            storeWriter.adopt(nil, stamp: nil)
             restoreUndoRevision = nil
             defaults.removeObject(forKey: restoreUndoKey)
             adoptRestoredStore(StoreFile(bots: [], groups: []))
@@ -99,11 +103,12 @@ extension AppStore {
     }
 
     var canReviewStoreBackups: Bool {
-        writerLeaseAvailable && bots.isEmpty && groups.isEmpty && (try? currentStoreRevision()) == nil
+        writerLeaseAvailable && bots.isEmpty && groups.isEmpty && !FileManager.default.fileExists(atPath: fileURL.path)
             && !StoreRestore.candidates(for: fileURL).isEmpty
     }
 
     func reviewStoreBackups() {
+        flushPendingSave()
         guard canReviewStoreBackups else { return }
         storeRestoreOffer = StoreRestore.offer(store: fileURL, resolvedThrough: nil, hideSamples: herdrConfigured)
         if storeRestoreOffer != nil { pauseSavingForRecovery() }

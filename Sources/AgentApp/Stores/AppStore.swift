@@ -252,7 +252,28 @@ import UserNotifications
     var runtime: (any RuntimeStoring)?
     let fileURL: URL
     private var writerLease: StoreWriterLease?
-    var storeRevision: Data?
+    /// Writes store.json off the main thread (`StoreWriter.swift`).
+    let storeWriter: StoreWriter
+    /// How long `save()` waits to gather more changes into one write. A window coalesces for 2 s; tests and headless
+    /// commands write at once (a command can exit right after it saves).
+    var saveDelay: Duration = .zero
+    /// The open save window. While one is open, App Nap may not stretch its timer (`saveActivity`).
+    private var pendingSave: Task<Void, Never>? {
+        didSet {
+            if pendingSave != nil, saveActivity == nil {
+                saveActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Saving chats")
+            } else if pendingSave == nil, let activity = saveActivity {
+                ProcessInfo.processInfo.endActivity(activity); saveActivity = nil
+            }
+        }
+    }
+    private var saveActivity: NSObjectProtocol?
+    /// Quit, sleep and an update relaunch write an open save window at once (`watchForQuitWhileSaving`).
+    private var saveFlushObservers: [NSObjectProtocol] = []
+    private var saveSequence = 0, appliedSaveSequence = 0
+    /// SHA-256 of store.json as this window last wrote or loaded it; the file itself is not kept in memory.
+    var storeRevision: Data? { storeWriter.digest }
+    /// The digest of a restored store, while Undo is still possible.
     var restoreUndoRevision: Data?
     /// Pins, sections and folds of the sidebar (`AppStore+SidebarSections.swift`).
     @Published var sidebar = SidebarOrganisation()
@@ -288,6 +309,8 @@ import UserNotifications
         self.didCancelLocalStream = didCancelLocalStream
         let directory = storeURL?.deletingLastPathComponent() ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appending(path: "AgentApp", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); fileURL = storeURL ?? directory.appending(path: "store.json")
+        storeWriter = StoreWriter(url: fileURL)
+        if autoStart, !TestRunGuard.isTestRun { saveDelay = .seconds(2) }
         var liveStoreIsHealthy = false
         if !readOnly, !demoMode, storeURL == nil || exclusiveWriter {
             do { writerLease = try StoreWriterLease(store: fileURL) }
@@ -303,8 +326,9 @@ import UserNotifications
             loadDemoData()
         } else if FileManager.default.fileExists(atPath: fileURL.path) {
             do {
-                let data = try Data(contentsOf: fileURL)
-                storeRevision = data
+                // The stamp comes from the descriptor that was read (`StoreWriter.read`), not a later stat.
+                let (data, stamp) = try StoreWriter.read(fileURL)
+                storeWriter.adopt(data, stamp: stamp)
                 let file = try StoreFile.decode(data)
                 if !readOnly, file.bots.contains(where: \.needsRetiredBackendMigration) {
                     do { try data.write(to: fileURL.appendingPathExtension("before-herdr-only-\(UUID().uuidString)"), options: .atomic) }
@@ -324,7 +348,7 @@ import UserNotifications
                 } else {
                     let stamp = ISO8601DateFormatter().string(from: .now).replacingOccurrences(of: ":", with: "-")
                     let backup = fileURL.appendingPathExtension("corrupt-\(stamp)-\(UUID().uuidString)")
-                    do { try FileManager.default.moveItem(at: fileURL, to: backup); unreadableStoreSetAside = true; storeRevision = nil }
+                    do { try FileManager.default.moveItem(at: fileURL, to: backup); unreadableStoreSetAside = true; storeWriter.adopt(nil, stamp: nil) }
                     catch { errorMessage = "Could not read or back up store.json: \(error.localizedDescription)" }
                     if unreadableStoreSetAside { errorMessage = "The saved store could not be decoded. It was moved to \(backup.lastPathComponent)." }
                 }
@@ -378,7 +402,7 @@ import UserNotifications
     }
     /// A recovery choice can conflict with another launch that has already saved a store.
     var writerLeaseAvailable: Bool { writerLease != nil }
-    func pauseSavingForRecovery() { persistenceEnabled = false }
+    func pauseSavingForRecovery() { flushPendingSave(); persistenceEnabled = false }
 
     func resumeSavingAfterRecovery() {
         guard !FileManager.default.fileExists(atPath: fileURL.path) else { return }
@@ -431,7 +455,7 @@ import UserNotifications
         bots.removeAll { $0.id == bot.id }; groups.forEach { $0.removeWorkflowMember(bot.id) }
         if selectedBot == bot { if selectedGroup == nil { selectVisibleChat() } else { selectedBot = nil } }
         if persistenceEnabled {
-            save()
+            saveNow()
             if turns.saveFailing {
                 for other in duplicateMains { other.canManageBots = true }
                 bots = oldBots; removedBots = oldRemoved; pendingHerdrEndings = oldEndings
@@ -460,34 +484,89 @@ import UserNotifications
         return file
     }
 
-    func writeStore() throws {
+    /// The store as values, taken on the main actor; any partial replies are in it.
+    func storeSnapshot() -> StoreSnapshot {
         // All conversations contribute their latest partial reply to the same atomic snapshot.
         for buffer in turns.textBuffers.values { buffer.flush() }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        let data = try encoder.encode(storeFile)
-        guard try currentStoreRevision() == storeRevision else {
-            throw BackendError.unavailable("The store changed on disk. Reopen SwarmHub before saving.")
-        }
-        if data != storeRevision {
-            try data.write(to: fileURL, options: .atomic)
-            storeRevision = data
-        }
+        return StoreSnapshot(storeFile)
     }
 
-    func currentStoreRevision() throws -> Data? {
-        do { return try Data(contentsOf: fileURL) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+    /// Writes store.json now and throws what went wrong; for callers that report the failure themselves.
+    func writeStore() throws {
+        pendingSave?.cancel(); pendingSave = nil
+        saveSequence += 1; let sequence = saveSequence
+        try storeWriter.write(storeSnapshot())
+        appliedSaveSequence = max(appliedSaveSequence, sequence)
     }
 
+    /// Saves soon: the first call opens a `saveDelay` window, later calls in it change nothing, and at its end the
+    /// store as it is then is written off the main thread. A failed write is reported once per streak.
     func save() {
         guard persistenceEnabled else { return }
-        do {
-            try writeStore()
-            turns.saveFailing = false
-        } catch {
-            if !turns.saveFailing { errorMessage = "Could not save your chats: \(error.localizedDescription)" }
+        guard saveDelay > .zero else { saveNow(); return }
+        guard pendingSave == nil else { return }
+        watchForQuitWhileSaving()
+        let delay = saveDelay
+        pendingSave = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.commitPendingSave()
+        }
+    }
+
+    /// Ends the save window: the snapshot is taken now, encoded and written on the writer's queue.
+    func commitPendingSave() {
+        pendingSave?.cancel(); pendingSave = nil
+        guard persistenceEnabled else { return }
+        saveSequence += 1; let sequence = saveSequence
+        storeWriter.enqueue(storeSnapshot()) { [weak self] failure in
+            Task { @MainActor in self?.applySaveOutcome(sequence, failure: failure) }
+        }
+    }
+
+    /// Writes at once and waits. For terminate, an update relaunch, and a save the caller checks right after
+    /// (`turns.saveFailing`): those order store.json before the runtime ledger or undo a change that did not save.
+    func saveNow() {
+        pendingSave?.cancel(); pendingSave = nil
+        guard persistenceEnabled else { return }
+        saveSequence += 1; let sequence = saveSequence
+        do { try storeWriter.write(storeSnapshot()); applySaveOutcome(sequence, failure: nil) }
+        catch { applySaveOutcome(sequence, failure: error.localizedDescription) }
+    }
+
+    var hasPendingSave: Bool { pendingSave != nil }
+    var savingActivityHeld: Bool { saveActivity != nil }
+
+    /// Registered by the first coalesced save, whatever ran before it (launch work, store recovery): quit, sleep and
+    /// Sparkle's relaunch write the open window synchronously on the main thread, before the app goes.
+    private func watchForQuitWhileSaving() {
+        guard saveFlushObservers.isEmpty else { return }
+        let flush: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { if self?.hasPendingSave == true { self?.saveNow() } }
+        }
+        let center = NotificationCenter.default
+        saveFlushObservers = [
+            center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main, using: flush),
+            center.addObserver(forName: AppUpdater.willRelaunchNotification, object: nil, queue: .main, using: flush),
+            NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: flush),
+        ]
+    }
+
+    /// A save still waiting for its window is written now, and queued writes finish.
+    func flushPendingSave() {
+        if pendingSave != nil { saveNow() }
+        storeWriter.drain()
+    }
+
+    /// The newest save's outcome wins; an older write finishing late does not undo it.
+    private func applySaveOutcome(_ sequence: Int, failure: String?) {
+        guard sequence > appliedSaveSequence else { return }
+        appliedSaveSequence = sequence
+        if let failure {
+            if !turns.saveFailing { errorMessage = "Could not save your chats: \(failure)" }
             turns.saveFailing = true
+        } else {
+            turns.saveFailing = false
         }
     }
     /// Dispatch from the selected composer, retaining the draft on refusal.
@@ -585,7 +664,7 @@ import UserNotifications
             user.metadata[SteerKey.steer] = "goalContext"
             bot.goal = goal
             conversation.messages.append(user)
-            objectWillChange.send(); save()
+            objectWillChange.send(); saveNow()
             return true
         }
         let previousGoal = bot.goal
@@ -645,7 +724,8 @@ import UserNotifications
         turn.awaitingSteerCapability = (activeBackend as? HerdrBackend)?.steers == true
         turn.goalAttempt = user.metadata[GoalKey.attempt].flatMap(UUID.init(uuidString:))
         assistant.metadata[GoalKey.attempt] = user.metadata[GoalKey.attempt]
-        objectWillChange.send(); save()
+        // The sent row and its reply placeholder are on disk before the message can reach the server.
+        objectWillChange.send(); saveNow()
         let streamToken = turn.token
         let history = chatHistory(conversation, upTo: conversation.messages.contains { $0 === user } ? user : nil, excluding: assistant, inlineFiles: !herdr)
         turn.task = Task { [weak self] in

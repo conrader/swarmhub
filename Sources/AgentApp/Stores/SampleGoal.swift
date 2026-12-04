@@ -41,7 +41,7 @@ extension AppStore {
             bot.messages.append(user)
             bot.goal = goal
             updateSampleGoal(in: bot, user: user)
-            save()
+            saveNow()
             if turns.saveFailing {
                 bot.goal = previous
                 bot.messages.removeLast(bot.messages.count - count)

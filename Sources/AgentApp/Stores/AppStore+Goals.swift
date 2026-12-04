@@ -50,7 +50,7 @@ extension AppStore {
             guard validateHerdrDraft(goal.request(for: probe), attachments: attachments, bot: bot) else { return "The goal could not be sent. Check the message length." }
             let previous = bot.goal
             bot.goal = goal
-            save()
+            saveNow()
             guard !turns.saveFailing else { bot.goal = previous; return "The goal could not be saved." }
             turns.scheduledGoals.insert(goal.id)
             sendQueuedNextMessage()
@@ -90,7 +90,7 @@ extension AppStore {
         goal.serverGoal = 0
         let previous = bot.goal
         bot.goal = goal
-        save()
+        saveNow()
         guard !turns.saveFailing else { bot.goal = previous; return "The goal could not be saved." }
         let id = goal.id, server = herdrServer(for: bot)
         Task {
@@ -199,7 +199,7 @@ extension AppStore {
         guard let goal = bot.goal, goal.state.active else { return }
         if goal.serverGoal != nil {
             bot.goal?.stop()
-            save()
+            saveNow()
             askServer(about: bot, resume: false)
             return
         }
@@ -211,7 +211,7 @@ extension AppStore {
         }
         bot.goal?.stop()
         turns.scheduledGoals.remove(goal.id)
-        save()
+        saveNow()
         if ownedTurn { stop(bot) }
     }
 
@@ -285,7 +285,7 @@ extension AppStore {
             let token = goal.begin()
             bot.goal = goal
             // Commit ownership before scheduling anything that can reach the workspace.
-            save()
+            saveNow()
             guard !turns.saveFailing else {
                 bot.goal?.wait("The iteration could not be saved.")
                 continue

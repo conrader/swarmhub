@@ -213,7 +213,7 @@ import Testing
         let pack = try TeamPack.decode(data)
         let previousBotIDs = destination.bots.map(\.id), previousGroupIDs = destination.groups.map(\.id)
         // Another writer changes the revision after we have opened the destination.
-        let old = try destination.currentStoreRevision()
+        let old = FileManager.default.fileExists(atPath: destination.fileURL.path) ? try Data(contentsOf: destination.fileURL) : nil
         try Data("changed".utf8).write(to: destination.fileURL)
         #expect(throws: (any Error).self) { try destination.importTeamPack(pack, on: destination.herdrServers[0]) }
         #expect(destination.bots.map(\.id) == previousBotIDs && destination.groups.map(\.id) == previousGroupIDs)
