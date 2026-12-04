@@ -7,7 +7,8 @@ enum QueuePredecessor: Codable, Equatable, Sendable {
     case conversation
 }
 
-enum QueuePredecessorResolution { case ready, waiting, giveBack }
+/// `failed`: the predecessor certainly never reached the bot and no Retry runs; the follower goes without it.
+enum QueuePredecessorResolution { case ready, waiting, failed, giveBack }
 
 /// P38 E: one queued next message in the run ledger (kind `nextMessage`), written before it joins the queue and again
 /// before it is sent, so interrupted dispatch can be surfaced without blind replay. `anchorID` is the row that offered it: the failed steer
@@ -206,8 +207,10 @@ extension AppStore {
         case .independent, .conversation: return .ready
         case .unknown: return .giveBack
         case .message(let id):
+            // Runs on every drain: search from the end, where a queued message's predecessor almost always is.
             let rows = next.conversation.messages
-            guard let user = rows.first(where: { $0.id == id && $0.role == .user }) else { return .giveBack }
+            guard let index = rows.lastIndex(where: { $0.id == id }), rows[index].role == .user else { return .giveBack }
+            let user = rows[index]
             // Only an earlier queue entry can still run before this one.
             if turns.nextMessages.prefix(while: { $0.id != next.id }).contains(where: { $0.bubble === user && !removed.contains($0.id) }) ||
                 turns.inFlightSteers.contains(id) { return .waiting }
@@ -216,7 +219,8 @@ extension AppStore {
                 guard user.metadata[SteerKey.steer] == "delivered", let origin = user.metadata[TurnReplyText.origin] else { return .giveBack }
                 replies = rows.filter { $0.role == .assistant && ($0.id.uuidString == origin || $0.metadata[TurnReplyText.origin] == origin) }
             } else {
-                replies = rows.filter { $0.role == .assistant && $0.metadata[TurnKey.forUser] == id.uuidString }
+                // A direct message's reply rows (a Retry reuses one) always come after it.
+                replies = rows[index...].filter { $0.role == .assistant && $0.metadata[TurnKey.forUser] == id.uuidString }
             }
             guard let last = replies.last else { return .giveBack }
             let origin = last.metadata[TurnReplyText.origin] ?? last.id.uuidString
@@ -226,7 +230,11 @@ extension AppStore {
             if !last.isStreaming, last.turnState == .finished || (last.turnState == .stopped && last.metadata[TurnKey.why] == "stopped") {
                 return .ready
             }
-            if canRetry(last) { return .waiting }
+            if canRetry(last, in: next.conversation) {
+                // A Retry in flight owns `last` as its turn's assistant (above). Without one, a reply that certainly
+                // never reached the bot cannot hold the chat; one the server may have (`ambiguous`) still does.
+                return last.metadata[TurnKey.ambiguous] == "1" || last.isStreaming ? .waiting : .failed
+            }
             if let bot = next.conversation as? Bot, canRecoverSavedReply(last, in: bot) { return .waiting }
             return .giveBack
         }
