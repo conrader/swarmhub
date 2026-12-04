@@ -103,6 +103,8 @@ extension AppStore {
             return
         }
         if let key = runningTurns.first(where: { $0.value === turn })?.key { runningTurns[key] = nil }
+        // The slot is free: the open chat may get a suggestion for the reply that just ended.
+        if let bot = turn.conversation as? Bot { refreshSuggestion(for: bot) }
     }
 
     /// Sets the running turn's steer flag (the composer of that chat reads it).

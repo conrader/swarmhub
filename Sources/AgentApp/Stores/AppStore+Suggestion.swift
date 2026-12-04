@@ -5,8 +5,8 @@ import Foundation
     struct Entry: Equatable { let lastID: UUID; let text: String? }
     @Published fileprivate(set) var entries: [UUID: Entry] = [:]
     /// The message each bot was last asked about (answered or not), so one message is asked about once.
-    fileprivate var asked: [UUID: UUID] = [:]
-    fileprivate var missionTried: Set<UUID> = []
+    var asked: [UUID: UUID] = [:]
+    var missionTried: Set<UUID> = []
 }
 
 enum SuggestedMessage {
@@ -17,7 +17,7 @@ enum SuggestedMessage {
 extension AppStore {
     /// The suggestion for what the chat ends with now (nil: none, or it is for an older message).
     func suggestion(for bot: Bot) -> String? {
-        guard let entry = suggestions.entries[bot.id], entry.lastID == suggestionRows(bot).last?.id else { return nil }
+        guard let entry = suggestions.entries[bot.id], entry.lastID == bot.messages.last?.id else { return nil }
         return entry.text
     }
 
@@ -29,13 +29,13 @@ extension AppStore {
               selectedGroup == nil, selectedBot === bot, openConversation != nil,
               drafts.text(for: bot.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               turn(in: bot) == nil, !bot.messages.contains(where: \.isStreaming),
-              let last = suggestionRows(bot).last, last.role == .assistant,
+              let last = suggestionRows(bot).last, last.role == .assistant, last.turnState == nil || last.turnState == .finished,
               suggestions.asked[bot.id] != last.id,
               let client = try? herdrClient(for: herdrServer(for: bot)) else { return }
         suggestions.asked[bot.id] = last.id
         if opened { suggestions.missionTried.remove(bot.id) }
         let before = suggestionRows(bot).suffix(SuggestedMessage.lineLimit).map {
-            (role: $0.role == .user ? "person" : "bot", text: String($0.content.prefix(SuggestedMessage.lineCharacters)))
+            (role: $0.role == .user ? "person" : "bot", text: Self.cut($0.content, SuggestedMessage.lineCharacters))
         }
         let choice = suggestionChoice(last, in: bot)
         let lastID = last.id, botID = bot.id
@@ -45,10 +45,15 @@ extension AppStore {
                 self.suggestions.missionTried.insert(botID)
                 _ = await self.loadMission(in: bot)
             }
-            let mission = self.liveMission(for: bot)?.objective.trimmingCharacters(in: .whitespacesAndNewlines)
-                .prefix(SuggestedMessage.missionLimit).description
-            let answer = try? await client.suggest(bot: botID, lastID: lastID, mission: mission?.isEmpty == false ? mission : nil, before: before, choice: choice)
-            if answer == nil, self.suggestions.asked[botID] == lastID { self.suggestions.asked[botID] = nil }
+            let mission = self.liveMission(for: bot).map { Self.cut($0.objective.trimmingCharacters(in: .whitespacesAndNewlines), SuggestedMessage.missionLimit) }
+            let answer: String?
+            do {
+                answer = try await client.suggest(bot: botID, lastID: lastID, mission: mission?.isEmpty == false ? mission : nil, before: before, choice: choice)
+            } catch {
+                // A failure may be passing: the next trigger asks again. An empty answer is an answer and stays asked.
+                if self.suggestions.asked[botID] == lastID { self.suggestions.asked[botID] = nil }
+                return
+            }
             let line = answer?.trimmingCharacters(in: .whitespacesAndNewlines)
             let usable = line.flatMap { $0.isEmpty || $0.count > SuggestedMessage.sentenceLimit || $0.contains(where: \.isNewline) ? nil : $0 }
             // Only the message that was asked about may be shown, and only if the chat still ends with it.
@@ -56,6 +61,14 @@ extension AppStore {
             self.suggestions.entries[botID] = SuggestionCache.Entry(lastID: lastID, text: usable)
         }
     }
+
+    /// At most `limit` Unicode scalars (the server counts `chars()`).
+    private static func cut(_ text: String, _ limit: Int) -> String {
+        text.unicodeScalars.count <= limit ? text : String(String.UnicodeScalarView(text.unicodeScalars.prefix(limit)))
+    }
+
+    /// Forgets what was cached for a bot that is gone.
+    func forgetSuggestion(for bot: Bot) { suggestions.entries[bot.id] = nil; suggestions.asked[bot.id] = nil; suggestions.missionTried.remove(bot.id) }
 
     /// The person/bot messages of the chat, without steers and the app's own waiting lines.
     private func suggestionRows(_ bot: Bot) -> [ChatMessage] {
@@ -79,7 +92,7 @@ extension AppStore {
             default: break
             }
         }
-        let cut = options.prefix(SuggestedMessage.choiceCount).map { String($0.prefix(SuggestedMessage.choiceCharacters)) }
+        let cut = options.prefix(SuggestedMessage.choiceCount).map { Self.cut($0, SuggestedMessage.choiceCharacters) }
         return cut.isEmpty ? nil : cut
     }
 }

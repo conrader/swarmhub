@@ -98,3 +98,48 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(300)) }
     #expect((body["before"] as? [Any])?.count == 6)
     #expect(body["choice"] as? [String] == ["Ship it", "Wait"])
 }
+
+@Test @MainActor func anEmptyAnswerIsNotAskedAgain() async throws {
+    let bridge = HandoffBridge()
+    let (store, bot) = try suggestStore(bridge)
+    bridge.suggestSentence = nil
+    store.refreshSuggestion(for: bot, opened: true)
+    try await waitUntil { !bridge.suggests.isEmpty }
+    await settle()
+    store.refreshSuggestion(for: bot, opened: true)
+    await settle()
+    #expect(bridge.suggests.count == 1)
+    #expect(store.suggestion(for: bot) == nil)
+}
+
+@Test @MainActor func aFinishedDirectTurnAsksOnceWithTheNewLastID() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try suggestStore(bridge, rows: [])
+    store.launchWorkEnabled = true
+    store.burstQuiet = .zero
+    #expect(store.send(text: "add the homebrew step"))
+    try await waitUntil { store.runningTurns.isEmpty && !bridge.suggests.isEmpty }
+    await settle()
+    #expect(bridge.suggests.count == 1)
+    #expect(bridge.suggests[0]["last_id"] as? String == bot.messages.last?.id.uuidString.lowercased())
+    #expect(bot.messages.last?.role == .assistant)
+}
+
+@Test @MainActor func linesMissionAndChoicesAreCutToTheServersLimits() async throws {
+    let bridge = HandoffBridge()
+    let long = String(repeating: "é", count: 1500)
+    let options = (0..<10).map { "\($0)" + String(repeating: "o", count: 400) }
+    let card = "```choices\nPick\n" + options.map { "- " + $0 }.joined(separator: "\n") + "\n```"
+    let (store, bot) = try suggestStore(bridge, rows: [ChatMessage(role: .user, content: long), ChatMessage(role: .assistant, content: card)])
+    store.herdrMissions[bot.id] = HerdrClient.ServerMission(
+        id: 1, bot: bot.id.uuidString, objective: String(repeating: "m", count: 2500), state: "active", intervalSeconds: 3600, spentTodayUsd: 0,
+        cycle: 1, nextMs: 0, running: false, stalls: 0, missed: 0, detail: "", nextStep: "")
+    store.refreshSuggestion(for: bot)
+    try await waitUntil { !bridge.suggests.isEmpty }
+    let body = try #require(bridge.suggests.first)
+    #expect((body["mission"] as? String)?.unicodeScalars.count == 2000)
+    #expect(((body["before"] as? [[String: String]])?.first?["text"])?.unicodeScalars.count == 1000)
+    let choice = try #require(body["choice"] as? [String])
+    #expect(choice.count == 8 && choice.allSatisfy { $0.unicodeScalars.count <= 300 })
+}

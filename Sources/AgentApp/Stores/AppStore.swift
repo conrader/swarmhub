@@ -416,6 +416,7 @@ import UserNotifications
         guard storeRestoreOffer == nil else { return }
         turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
         turns.pendingFlushes.removeValue(forKey: bot.id)?.cancel()
+        forgetSuggestion(for: bot)
         let oldBots = bots, oldMembers = groups.map(\.memberIDs), oldRemoved = removedBots
         let oldEndings = pendingHerdrEndings
         let endings = herdrEndingsForRemoval(of: bot)

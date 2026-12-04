@@ -253,10 +253,6 @@ extension AppStore {
             addWarning("\(bot.name): \(text)", in: conversation, after: assistant)
         }
         if case .stopsRest = outcome.round { turns.failureStreak += 1 } else if outcome.state == .finished { noteTurnSuccess() }
-        if outcome.state == .finished, !(conversation is GroupChat) {
-            // The slot is still held here: ask once it is released.
-            Task { @MainActor [weak self, weak bot] in await Task.yield(); if let bot { self?.refreshSuggestion(for: bot) } }
-        }
         return outcome
     }
 
