@@ -1704,11 +1704,14 @@ pub(crate) fn on_reply(
     // What a bot says after a plain ask or tell is in its chat without an alert; the rest is news for the person.
     // A goal step is shown without its report line and without an alert: the goal's end is the news.
     // A mission cycle is shown the same way, unmarked: cycles come around the clock. Its weekly report is news.
-    let notify = match &cycle {
-        Some(cycle) if step.is_none() => cycle.notify,
-        _ => step.is_none() && !matches!(code.as_str(), "ask" | "tell" | "notice"),
-    };
-    let unread = step.is_some() || cycle.as_ref().is_none_or(|cycle| cycle.unread);
+    // A question that blocks work (a card with a default and a deadline) alerts the person whatever the turn was.
+    let blocking = notes::blocks_work(text);
+    let notify = blocking
+        || match &cycle {
+            Some(cycle) if step.is_none() => cycle.notify,
+            _ => step.is_none() && !matches!(code.as_str(), "ask" | "tell" | "notice"),
+        };
+    let unread = blocking || step.is_some() || cycle.as_ref().is_none_or(|cycle| cycle.unread);
     let code = match (&step, &cycle) {
         (Some(_), _) => "goal".to_owned(),
         (None, Some(_)) => "mission".to_owned(),

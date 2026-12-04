@@ -29,11 +29,11 @@ struct MarkdownContent: View {
                                linkedFiles: helperMedia == nil ? store.linkedFiles(message, target: actionTarget) : nil)
                 case .code(_, let body):
                     if let run = rendered.run { CodeBlock(code: body, run: run) }
-                case .choices(let prompt, let options):
+                case .choices(let prompt, let options, let fallback):
                     let key = "picked.\(index)"
                     let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
                     ChoicesCard(prompt: prompt, promptRun: rendered.run, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: status?.picked ?? message.metadata[key],
-                                enabled: index >= 0 && status?.enabled == true) { answer in
+                                enabled: index >= 0 && status?.enabled == true, fallback: fallback.map { ($0, message.createdAt) }) { answer in
                         guard let actionTarget else { return }
                         store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
                                                 expected: block, choice: answer, shownContent: shownContent)
@@ -407,6 +407,8 @@ struct ChoicesCard: View {
     let options: [ChatChoiceOption]
     let picked: String?
     let enabled: Bool
+    /// The card's default and when the card came: shown, with the time left, while the card is open.
+    var fallback: (ChoiceFallback, Date)? = nil
     let answer: (ChatChoiceAnswer) -> Void
     @State private var writingOther = false
     @State private var other = ""
@@ -426,6 +428,12 @@ struct ChoicesCard: View {
                 Label(picked, systemImage: "checkmark")
             }
             if enabled && !options.contains(where: isOther) { optionButton("Other", action: openOther) }
+            if enabled, let (fallback, posted) = fallback {
+                TimelineView(.periodic(from: .now, by: 30)) { context in
+                    Label(fallback.notice(posted: posted, now: context.date), systemImage: "clock")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if enabled && writingOther {
                 HStack {
                     TextField("Write your reply", text: $other)

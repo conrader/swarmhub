@@ -88,6 +88,8 @@ extension AppStore {
         teamPolling = Task { [weak self] in
             while !Task.isCancelled {
                 guard let servers = self?.herdrServers else { return }
+                // A card whose default is due is answered here too: this loop runs as long as the app does.
+                await self?.answerOverdueChoices()
                 await withTaskGroup(of: Void.self) { group in
                     for server in servers {
                         group.addTask { [weak self] in await self?.syncTeam(server) }
@@ -442,7 +444,9 @@ extension AppStore {
                            turns.scheduledGoals.insert(goal.id).inserted { goalCheck = true }
                         if checkReportedCompletion(in: bot, reply: row) { goalCheck = true }
                         if item.unread, !row.isSilent, !showsDirectChat(bot) { bot.unreadCount += 1 }
-                        if item.notify { notifyIfNeeded(bot: bot, message: row.content) }
+                        if item.kind == "said", item.unread || item.notify, ChoiceFallback.blocksWork(row.content) {
+                            notifyBlockingCard(bot: bot, reply: row)
+                        } else if item.notify { notifyIfNeeded(bot: bot, message: row.content) }
                         if item.kind == "said", !followup, createsHerdrBots(bot) { herdrReplyEnded(row, from: bot, finished: true) }
                         changed = true
                     }

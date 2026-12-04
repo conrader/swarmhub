@@ -41,6 +41,14 @@ enum ManagementIntent {
     }
 
     /// Lowercased words; letters, digits, `.`, `-` and `'` stay inside a word, everything else separates.
+    private static let mergeAndReleaseWords = ["merge", "merged", "merging", "release", "releases", "releasing", "ship", "publish",
+                                               "zmerguj", "merguj", "mergnij", "wydaj", "wydanie", "wydania", "release'uj", "opublikuj"]
+
+    /// The message may ask to merge a pull request or make a release ("merge it", "after that release new version").
+    static func mergesOrReleases(_ text: String) -> Bool {
+        tokens(text).contains { word in mergeAndReleaseWords.contains(word) || word.hasPrefix("releas") }
+    }
+
     static func tokens(_ text: String) -> [String] {
         text.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "'") }
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".-'")) }.filter { !$0.isEmpty }

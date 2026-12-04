@@ -115,6 +115,7 @@ struct HerdrBackend: AgentBackend {
     static let choiceNote = """
     \(choiceMarker): When you need the person to choose, end your reply with a `choices` fence (question first, each short option on a `- ` line; include Yes/No or Both when relevant; use `choices-multiple` when several apply). Only one bot owns each choice: if another bot is already asking the person, do not add a duplicate `choices` fence—point to its chat instead.
 
+
     ```choices
     Which way should I go?
     - Start now
@@ -161,9 +162,16 @@ struct HerdrBackend: AgentBackend {
 
     static let documentReviewNote = "Your workspace role is read-only document review. Use the read tool to inspect documents and reply with your findings. When answering a request from another bot, send its named requester a tell block with the answer."
 
+    /// Said with a message that asks to merge or release (the standing notes have no room left for it): 0.8.150 lost
+    /// nine hours to a merge that broke the release build and seven to a release question nobody saw overnight.
+    static let releaseNote = """
+    Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it; if it fails, do not merge: report the failing line and offer to fix it. A question that blocks the release or other requested work must offer a safe option that needs no consent (hold, revert, skip) as its default, with a deadline: add `default: OPTION` and `deadline: 45m` lines to the `choices` fence. The app answers with the default when the deadline passes; also plan a check-in for that time that does the default if no answer came (the app may be closed). At each check-in, re-raise an unanswered blocking card with one line, "Still waiting: …", not a new card.
+    """
+
     func managementReminder(for text: String) -> String? {
         let notes = [ManagementIntent.changesModel(text) ? modelHow : nil,
-                     ManagementIntent.createsBot(text) ? creationNote ?? askNote : nil].compactMap { $0 }
+                     ManagementIntent.createsBot(text) ? creationNote ?? askNote : nil,
+                     ManagementIntent.mergesOrReleases(text) ? Self.releaseNote : nil].compactMap { $0 }
         return notes.isEmpty ? nil : notes.joined(separator: "\n\n")
     }
 

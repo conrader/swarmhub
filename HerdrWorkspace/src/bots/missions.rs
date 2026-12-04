@@ -460,7 +460,8 @@ impl Mission {
              End your reply with one JSON line for this cycle (or call the `mission_report` MCP tool):\n\
              {{\"cycle\":\"{token}\",\"outcome\":\"progress|no_progress|blocked\",\"did\":\"what you did and its concrete result\",\"next\":\"what the next cycle should start with\",\"learned\":\"optional: a fact or decision worth keeping\",\"question\":\"only when blocked: the one decision you need\",\"metrics\":[{{\"name\":\"GitHub stars\",\"value\":14,\"unit\":\"stars\"}}]}}\n\
              progress needs a concrete new result; requests, handoffs and status checks alone are no_progress. blocked means a decision is needed: ask once in `question` and still do other work. Report the numbers the mission is judged by in `metrics`, under the same names every cycle.\n\
-             Keep durable facts and decisions with MCP `mission_note`: a later session of yours remembers only what the journal holds. If the person's interest calls for a different direction, change the mission with `mission_set` and say why."
+             Keep durable facts and decisions with MCP `mission_note`: a later session of yours remembers only what the journal holds. If the person's interest calls for a different direction, change the mission with `mission_set` and say why.\n{}",
+            super::notes::STILL_WAITING
         ));
         if self.stalls >= STALL_REVIEW {
             text.push_str(&format!(
@@ -500,10 +501,11 @@ impl Mission {
         if text.len() > budget {
             // The objective or metrics alone can take thousands of UTF-8 bytes.
             return Ok(format!(
-                "[Mission cycle {}, from SwarmHub] Read `mission_status` for your direction, journal and numbers{}. Follow your standing rules, do the next authorized action and call `mission_report` with cycle \"{token}\", outcome and did.{}{}",
+                "[Mission cycle {}, from SwarmHub] Read `mission_status` for your direction, journal and numbers{}. Follow your standing rules, do the next authorized action and call `mission_report` with cycle \"{token}\", outcome and did.{}{} {}",
                 self.cycle, if bot.main { " and `mission_board` for the team" } else { "" },
                 if self.reporting { " Write the weekly report for the person." } else { "" },
-                if self.stalls >= STALL_REVIEW { " Review the stalled approach first." } else { "" }
+                if self.stalls >= STALL_REVIEW { " Review the stalled approach first." } else { "" },
+                super::notes::STILL_WAITING_SHORT
             ));
         }
         let kept: Vec<Entry> = db
@@ -1418,6 +1420,23 @@ mod tests {
     fn person(f: &Fixture, name: &str, objective: &str, options: Options) -> Mission {
         let bot = f.bot(name);
         f.at(NOON, |ctx| set(ctx, &bot, objective, &options, Author::Person)).unwrap()
+    }
+
+    #[test]
+    fn a_cycle_re_raises_waiting_cards_and_a_blocking_card_alerts_the_person() {
+        let f = Fixture::new(&["Growth"]);
+        person(&f, "Growth", "Ship the release", Options::default());
+        assert_eq!(f.at(NOON, advance), 1, "a cycle is due");
+        let (text, token) = f.typed("Growth", NOON);
+        assert!(text.contains("Still waiting: QUESTION") && text.contains("do its default now"), "{text}");
+        // A cycle's words are normally shown without an alert; a card that blocks work alerts the person.
+        f.replies("Growth", NOON + MINUTE, &format!(
+            "The release waits on the image.\n```choices\nPush or revert?\n- Push it\n- Revert #382\ndefault: Revert #382\ndeadline: 45m\n```\n{{\"cycle\":\"{token}\",\"outcome\":\"blocked\",\"did\":\"Asked\",\"question\":\"Push or revert?\"}}"
+        ));
+        let said = lines(&f.history, "Growth", "said");
+        let (code, text, notify) = said.last().unwrap();
+        assert_eq!(code.as_deref(), Some("mission"));
+        assert!(text.contains("default: Revert #382") && *notify, "{said:?}");
     }
 
     #[test]

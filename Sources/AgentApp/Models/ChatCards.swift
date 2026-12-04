@@ -4,13 +4,92 @@ import Foundation
 enum ChatBlock: Equatable {
     case markdown(String)
     case code(language: String, body: String)
-    /// Question with options; picking one sends it as the user's reply.
-    case choices(prompt: String, options: [String])
+    /// Question with options; picking one sends it as the user's reply. `fallback`: the option the app picks
+    /// when the person has not answered in time (`default:` and `deadline:` lines in the fence).
+    case choices(prompt: String, options: [String], fallback: ChoiceFallback? = nil)
     case multiChoices(prompt: String, options: [String])
     /// Draft with inline Edit, Copy, and Send actions.
     case draft(DraftCard)
     case pageDraft(PageDraft)
     case image(alt: String, url: String)
+}
+
+/// What a `choices` card does when nobody answers: after `minutes` from when it was posted the app answers it with
+/// `option`, as if the person had clicked it. Written in the fence as two lines, which do not show:
+///
+///     default: Revert #382 and release without it     (an option's text, or its number)
+///     deadline: 45m                                   (minutes; also 45, 2h, 1h30m)
+struct ChoiceFallback: Equatable, Hashable {
+    let option: String
+    let minutes: Int
+
+    /// A card answered this long after its deadline is left for the person: the bot has moved on by then.
+    static let lateLimit: TimeInterval = 12 * 60 * 60
+
+    func deadline(after posted: Date) -> Date { posted.addingTimeInterval(TimeInterval(minutes) * 60) }
+
+    /// "If you don't answer, Revert #382 in 45 min" — the time left, rounded up to the minute.
+    func notice(posted: Date, now: Date) -> String {
+        let left = deadline(after: posted).timeIntervalSince(now)
+        guard left > 0 else { return "If you don't answer, \(option) is chosen now" }
+        return "If you don't answer, \(option) in \(Self.span(Int((left / 60).rounded(.up))))"
+    }
+
+    /// "45 min", "2 h", "1 h 30 min".
+    static func span(_ minutes: Int) -> String {
+        let hours = minutes / 60, rest = minutes % 60
+        if hours == 0 { return "\(minutes) min" }
+        return rest == 0 ? "\(hours) h" : "\(hours) h \(rest) min"
+    }
+
+    /// The `default:` or `deadline:` field a prompt line holds, with its value.
+    static func field(_ line: String) -> (key: String, value: String)? {
+        guard let colon = line.firstIndex(of: ":") else { return nil }
+        let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+        guard key == "default" || key == "deadline" else { return nil }
+        return (key, line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
+    }
+
+    /// Both lines, valid: the default names one of the options (its text, any case, or its number from 1) and the
+    /// deadline is from 1 minute to 7 days. Anything less is no default, and the lines stay in the question.
+    static func read(_ prompt: [String], options: [String]) -> ChoiceFallback? {
+        var chosen: String?, minutes: Int?
+        for line in prompt {
+            guard let (key, value) = field(line) else { continue }
+            if key == "deadline" { minutes = duration(value) ; continue }
+            let wanted = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'"))
+            if let number = Int(wanted), options.indices.contains(number - 1) { chosen = options[number - 1] }
+            else { chosen = options.first { $0.caseInsensitiveCompare(wanted) == .orderedSame } }
+        }
+        guard let chosen, let minutes, (1...7 * 24 * 60).contains(minutes) else { return nil }
+        return ChoiceFallback(option: chosen, minutes: minutes)
+    }
+
+    /// "45", "45m", "45 min", "2h", "2 hours", "1h30m" → minutes.
+    static func duration(_ text: String) -> Int? {
+        let text = text.lowercased().replacingOccurrences(of: " ", with: "")
+        if let plain = Int(text) { return plain }
+        var total = 0, number = "", rest = Substring(text)
+        var matched = false
+        while let first = rest.first {
+            if first.isASCII && first.isNumber { number.append(first); rest = rest.dropFirst(); continue }
+            guard let value = Int(number) else { return nil }
+            let units: [(String, Int)] = [("hours", 60), ("hour", 60), ("hrs", 60), ("hr", 60), ("h", 60),
+                                          ("minutes", 1), ("minute", 1), ("mins", 1), ("min", 1), ("m", 1)]
+            guard let (unit, scale) = units.first(where: { rest.hasPrefix($0.0) }) else { return nil }
+            total += value * scale; number = ""; matched = true
+            rest = rest.dropFirst(unit.count)
+        }
+        return matched && number.isEmpty ? total : nil
+    }
+
+    /// A reply that holds a card with a default: by the bots' rules, a question that blocks work.
+    static func blocksWork(_ content: String) -> Bool {
+        guard content.contains("```"), content.range(of: "deadline", options: .caseInsensitive) != nil else { return false }
+        return ChatCardParser.parseVisibleReply(content).contains {
+            if case .choices(_, _, .some) = $0 { true } else { false }
+        }
+    }
 }
 
 struct PageDraft: Codable, Equatable {
@@ -127,7 +206,10 @@ enum ChatCardParser {
             if language.lowercased() == "choices-multiple", closed, options.count >= 2, Set(options).count == options.count {
                 return .multiChoices(prompt: prompt.joined(separator: " "), options: options)
             }
-            return language.lowercased() == "choices" && options.count >= 2 ? .choices(prompt: prompt.joined(separator: " "), options: options) : .code(language: language, body: body.joined(separator: "\n"))
+            // The default and its deadline are read only from a closed fence: a streaming card is not yet final.
+            let fallback = closed ? ChoiceFallback.read(prompt, options: options) : nil
+            if fallback != nil { prompt = prompt.filter { ChoiceFallback.field($0) == nil } }
+            return language.lowercased() == "choices" && options.count >= 2 ? .choices(prompt: prompt.joined(separator: " "), options: options, fallback: fallback) : .code(language: language, body: body.joined(separator: "\n"))
         case "page-draft":
             let json = body.joined(separator: "\n")
             guard closed, let draft = try? JSONDecoder().decode(PageDraft.self, from: Data(json.utf8)),

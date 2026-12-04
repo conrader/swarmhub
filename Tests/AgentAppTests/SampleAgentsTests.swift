@@ -10,7 +10,7 @@ import Testing
     #expect(!messages.isEmpty && messages.allSatisfy { $0.presentation == .text }, "no fixed-presentation sample cards")
     let blocks = messages.flatMap { ChatCardParser.parse($0.content) }
     #expect(blocks.contains { if case .draft(let draft) = $0 { draft.to?.contains("maya@") == true && draft.subject?.contains(AppConstants.name) == true } else { false } })
-    #expect(blocks.contains { if case .choices(let prompt, let options) = $0 { !prompt.isEmpty && options.count == 3 } else { false } })
+    #expect(blocks.contains { if case .choices(let prompt, let options, _) = $0 { !prompt.isEmpty && options.count == 3 } else { false } })
 }
 
 
