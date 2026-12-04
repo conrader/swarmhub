@@ -113,7 +113,7 @@ struct BotRow: View {
         Button { store.openAndFocusComposer(.bot(bot)) } label: {
             HStack(spacing: SidebarMetrics.markGap) {
                 BotAvatar(bot: bot, size: SidebarMetrics.mark, motion: .list, isWorking: answering, isHovered: hovering,
-                          probe: "sidebar", hasActiveCodingAgent: coding)
+                          probe: "sidebar", hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot))
                     .overlay(alignment: .bottomTrailing) {
                         if attention {
                             Circle().fill(AppColor.caution).frame(width: SidebarMetrics.badge, height: SidebarMetrics.badge)

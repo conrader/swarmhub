@@ -48,13 +48,12 @@ private struct PinnedBotTile: View {
 
     var body: some View {
         let selected = !store.showOnlyAttention && store.selectedBot?.id == bot.id && store.selectedGroup == nil && store.openHerdrHelper?.botID != bot.id
-        let terminal = store.herdrTerminalSession(for: bot)
         let coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
         let main = store.herdrMainBotLabel(bot)
         Button { store.openAndFocusComposer(.bot(bot)) } label: {
             PinnedTileFrame(name: bot.name, unread: bot.isUnread, selected: selected, hovering: hovering) {
                 BotAvatar(bot: bot, size: SidebarMetrics.pinnedMark, motion: .list, isWorking: store.isAnswering(bot), isHovered: hovering,
-                          probe: "sidebar", hasActiveCodingAgent: coding, showsCodingBadge: terminal == nil, mainBotLabel: main)
+                          probe: "sidebar", hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: main)
                     .overlay(alignment: .topLeading) {
                         if store.isSleeping(bot) {
                             Image(systemName: "moon.zzz.fill").foregroundStyle(.secondary).accessibilityHidden(true)
@@ -69,17 +68,10 @@ private struct PinnedBotTile: View {
                     }
             }.onHover { hovering = $0 }
         }.buttonStyle(.plain)
-            .accessibilityLabel([bot.name, "pinned", main, coding ? "coding agent active" : nil].compactMap { $0 }.joined(separator: ", "))
+            .accessibilityLabel([bot.name, "pinned", main, store.isBrowserBot(bot) ? BrowserBotBadge.label : nil, coding ? "coding agent active" : nil].compactMap { $0 }.joined(separator: ", "))
             .accessibilityValue([store.isSleeping(bot) ? "Sleeping" : nil, attention ? "Needs attention" : nil, bot.isUnread ? "Unread" : nil].compactMap { $0 }.joined(separator: ", "))
             .accessibilityAddTraits(selected ? .isSelected : [])
             .contextMenu { SidebarChatMenu(chat: .bot(bot), askNewSection: askNewSection, requestDelete: requestDelete) }
-            .overlay(alignment: .top) {
-                if let terminal {
-                    SidebarTerminalButton(bot: bot, target: LiveTerminal(agent: terminal, title: bot.name), avatarSize: SidebarMetrics.pinnedMark)
-                        .frame(width: SidebarMetrics.pinnedMark, height: SidebarMetrics.pinnedMark, alignment: .bottomLeading)
-                        .padding(.top, SidebarMetrics.pinnedTopInset)
-                }
-            }
     }
 }
 

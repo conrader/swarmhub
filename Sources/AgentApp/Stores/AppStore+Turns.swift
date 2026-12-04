@@ -376,7 +376,7 @@ extension AppStore {
         guard reply.countsAsUnreadReply else { return }
         if !showsDirectChat(bot) { bot.unreadCount += 1 }
         AvatarReactions.shared.completed(bot)
-        // A browser given or taken from the command line comes with a notice the bot answers.
+        // A new browser bot (the person chose it, or a new main bot holds it by default) comes with a notice the bot answers.
         if bot.backend == .herdr { Task { await refreshBrowserBoxBot(for: bot) } }
         // A question that blocks work alerts the person even where this bot's notifications are off.
         if ChoiceFallback.blocksWork(reply.content) { notifyBlockingCard(bot: bot, reply: reply) }

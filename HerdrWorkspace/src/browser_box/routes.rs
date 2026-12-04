@@ -53,7 +53,9 @@ async fn holder(State(w): State<Workspace>) -> Json<serde_json::Value> {
     Json(with_holder(&w, json!({})))
 }
 
-/// The person gives the browser to another bot, or back to the main bot (`bots::browser::give_to`).
+/// The person gives the browser to another bot, or back to the main bot (`bots::browser::give_to`). Person only:
+/// like every `/api/` route it needs the workspace access token (`main::local_browser`), the app's credential; a
+/// bot's own path, `swarmhub-herdr bot browser …`, is refused (`bots::browser::PERSON_ONLY`).
 async fn give(State(w): State<Workspace>, Json(give): Json<Give>) -> Result<Response, ApiError> {
     let target = match give.bot {
         Some(bot) => {

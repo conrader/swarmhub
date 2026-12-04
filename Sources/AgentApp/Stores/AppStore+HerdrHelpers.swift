@@ -393,6 +393,10 @@ extension AppStore {
                 let watch = store.herdrHelperWatch(servers: servers, sshIsOpen: store.herdrTunnels.isOpen)
                 store.expireHerdrHelperRosters(watching: watch, at: clock.now)
                 last = last.filter { watch[$0.key] != nil }
+                // Who holds each server's browser, for the globe on its avatar (once a minute at most).
+                for server in watch.keys {
+                    if let found = store.herdrServer(id: server) { Task { await store.refreshBrowserBoxHolder(on: found) } }
+                }
                 for (server, busy) in watch where reading[server] == nil {
                     guard last[server].map({ clock.now - $0 >= (busy ? often : seldom) }) ?? true else { continue }
                     reading[server] = Task {

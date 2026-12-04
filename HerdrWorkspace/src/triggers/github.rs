@@ -96,7 +96,7 @@ pub(crate) fn resolve_token() -> Option<String> {
             }
         }
     }
-    let output = Command::new("gh").args(["auth", "token"]).output().ok()?;
+    let output = crate::no_token(&mut Command::new("gh")).args(["auth", "token"]).output().ok()?;
     if !output.status.success() {
         return None;
     }

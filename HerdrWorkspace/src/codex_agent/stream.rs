@@ -219,7 +219,7 @@ pub(super) fn start(journal: &Path, key: &str, exe: &str, hooks: &[String]) -> O
             "the workspace's data folder has a name Codex cannot be given as a socket address.",
         );
     }
-    let Ok(mut follower) = Command::new(exe)
+    let Ok(mut follower) = crate::no_token(&mut Command::new(exe))
         .arg(COMMAND)
         .arg(launcher.to_string())
         .arg(&socket)
@@ -341,7 +341,7 @@ pub async fn run() -> Result<(), Failed> {
     }
     let _ = fs::remove_file(&socket);
     let mut command = super::executable();
-    command.env_remove(crate::runtimes::MODEL_ENV);
+    command.env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV);
     for hook in &hooks {
         command.arg("-c").arg(hook);
     }

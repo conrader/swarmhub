@@ -237,7 +237,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if !socket.is_absolute() {
         return Err("HC_SOCKET must be an absolute path.".into());
     }
-    let token = std::env::var("SWARMHUB_ACCESS_TOKEN")
+    let token = std::env::var(TOKEN_ENV)
         .map_err(|_| "Set SWARMHUB_ACCESS_TOKEN to a random 64-character hex string.")?;
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("SWARMHUB_ACCESS_TOKEN must be a random 64-character hex string.".into());
@@ -551,6 +551,16 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     };
     headers.insert(header::CONTENT_SECURITY_POLICY, policy.parse().unwrap());
     response
+}
+
+/// The workspace access token's variable, the app's credential. This server keeps it, and so does its own re-exec
+/// (an update or a rollback starts the same server again, `update::reexec`); every other child it starts, and every
+/// agent a wrapper execs, is spawned without it (`no_token`).
+pub(crate) const TOKEN_ENV: &str = "SWARMHUB_ACCESS_TOKEN";
+
+/// A child that is not this server itself: it does not inherit the workspace access token.
+pub(crate) fn no_token(command: &mut std::process::Command) -> &mut std::process::Command {
+    command.env_remove(TOKEN_ENV)
 }
 
 fn token_matches(actual: &str, expected: &str) -> bool {

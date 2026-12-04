@@ -56,6 +56,12 @@ pub(crate) struct Settings {
     /// The id of the one bot that has this server's browser; none (or a bot since removed) means the main bot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bot: Option<String>,
+    /// Who last changed `bot`, and when (ms): the app's route or the workspace. A change made any other way (a bot
+    /// writing this file, as it runs under the same user) shows by having none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_at_ms: Option<i64>,
 }
 
 pub(crate) fn settings(data: &Path) -> Settings {
@@ -85,7 +91,7 @@ pub(crate) const SERVER: &str = "swarmhub_browser";
 /// Set to `1` on the agent's environment when its launch registered `SERVER` (`approvals::browser_exempt`).
 pub(crate) const TOOL_ENV: &str = "SWARMHUB_BROWSER_TOOL";
 
-/// The one bot on this server that has the browser: the bot given it (`bot browser give`, the app), while it
+/// The one bot on this server that has the browser: the bot the person chose in the app, while it
 /// is registered, else the main bot. Every other bot hands browser work to it.
 pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result<Option<crate::bots::Bot>> {
     if let Some(id) = settings(data).bot
@@ -96,21 +102,21 @@ pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result
     crate::bots::main_bot(db)
 }
 
-/// Gives the browser to `bot` (`None`: back to the main bot). The previous holder's calls are refused from
-/// now on and its box stops at the next sweep (its profile stays).
-pub(crate) fn set_holder(data: &Path, bot: Option<&str>) -> io::Result<()> {
+/// Gives the browser to `bot` (`None`: back to the main bot), recording `by` (who changed it) and when. The previous
+/// holder's calls are refused from now on and its box stops at the next sweep (its profile stays).
+pub(crate) fn set_holder(data: &Path, bot: Option<&str>, by: &str) -> io::Result<()> {
     let mut set = settings(data);
     set.bot = bot.map(str::to_owned);
+    set.bot_by = Some(by.to_owned());
+    set.bot_at_ms = Some(crate::history::now());
+    eprintln!("Browser Box: browser bot set to {} by {by}", bot.unwrap_or("the main bot"));
     save(data, &set)
 }
 
 /// What a bot that does not have the browser is told when it tries to use it.
 pub(crate) fn not_holder(holder: Option<&crate::bots::Bot>) -> String {
     match holder {
-        Some(bot) => {
-            let name = crate::bots::notes::line(&bot.name);
-            format!("Only one bot on this server has the browser: {name}. Hand browser work to {name}.")
-        }
+        Some(bot) => format!("{}.", crate::bots::browser::holds(&bot.name)),
         None => "No bot on this server has the browser.".into(),
     }
 }
@@ -1098,6 +1104,8 @@ mod tests {
             rootful_ok: true,
             daemon: None,
             bot: Some("ana".into()),
+            bot_by: Some("the person".into()),
+            bot_at_ms: Some(5),
         };
         save(dir.path(), &saved).unwrap();
         assert!(enabled(dir.path()));
@@ -1868,6 +1876,8 @@ exec python3 -S '{fixture}' "$@"
                 rootful_ok: false,
                 daemon: None,
                 bot: None,
+                bot_by: None,
+                bot_at_ms: None,
             },
         )
         .unwrap();
@@ -1897,6 +1907,8 @@ exec python3 -S '{fixture}' "$@"
                 rootful_ok: false,
                 daemon: None,
                 bot: None,
+                bot_by: None,
+                bot_at_ms: None,
             },
         )
         .unwrap();
@@ -2008,6 +2020,8 @@ exec python3 -S '{fixture}' "$@"
                 rootful_ok: false,
                 daemon: None,
                 bot: None,
+                bot_by: None,
+                bot_at_ms: None,
             },
         )
         .unwrap();
@@ -2034,6 +2048,8 @@ exec python3 -S '{fixture}' "$@"
                 rootful_ok: false,
                 daemon: None,
                 bot: None,
+                bot_by: None,
+                bot_at_ms: None,
             },
         )
         .unwrap();

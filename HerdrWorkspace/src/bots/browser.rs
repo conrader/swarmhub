@@ -1,10 +1,22 @@
-//! Which bot has the server's one browser (`browser_box::holder`): the main bot, unless the main bot or the
-//! person gave it to another bot. `bot browser give NAME` / `bot browser take`, and the app's route.
+//! Which bot has the server's one browser (`browser_box::holder`): the main bot, unless the person chose another
+//! bot in the app (Settings → Browser Box, the route `POST /api/browser-box/bot`). No bot can move it: the
+//! holder changes only when the person changes it, so it is always in one place.
 
 use super::{Bot, Ctx, notes, rules};
 use std::path::{Path, PathBuf};
 
-const MAIN_ONLY: &str = "Only the main bot can give the browser to another bot. Ask the main bot or the person.";
+/// What a bot is told when it tries to move the browser (`bot browser …`): only the person chooses the browser bot.
+pub(crate) const PERSON_ONLY: &str = "Only the person can choose which bot holds the Browser Box (Settings → Browser Box).";
+
+/// Who changed the holder, as `browser-box.json` and the log record it.
+pub(crate) const BY_PERSON: &str = "the person (POST /api/browser-box/bot)";
+const BY_REMOVAL: &str = "the workspace (the browser bot was removed)";
+
+/// The one line every bot reads about the browser: in its standing note, the fleet note and a refused call.
+pub(crate) fn holds(name: &str) -> String {
+    let name = notes::line(name);
+    format!("{name} holds the Browser Box; hand browser work to {name}")
+}
 
 /// The workspace's data folder: the journal's.
 fn data(ctx: &Ctx<'_>) -> PathBuf {
@@ -26,13 +38,13 @@ pub(crate) fn given_note() -> String {
 
 fn taken_note(holder: &Bot) -> String {
     format!(
-        "{} You no longer have this server's browser. For anything in a browser, hand it to \"{}\". (The person did not write this now. Answer with one short sentence.)",
+        "{} You no longer have this server's browser. {}. (The person did not write this now. Answer with one short sentence.)",
         notes::SERVER_LEAD,
-        notes::line(&holder.name)
+        holds(&holder.name)
     )
 }
 
-/// After anything that can move the browser (a give, a take, a new main bot): tells the new holder it has it
+/// After anything that can move the browser (the person's choice, a new main bot): tells the new holder it has it
 /// and the previous one that it no longer does. The previous holder's calls are refused from now on, and its
 /// box stops at the next sweep (`Boxes::sweep`), keeping its profile.
 pub(crate) fn moved(ctx: &Ctx<'_>, before: Option<&str>) -> rusqlite::Result<()> {
@@ -56,7 +68,7 @@ pub(crate) fn removed(ctx: &Ctx<'_>, bot: &str, held: Option<&str>) -> rusqlite:
         return Ok(());
     }
     if crate::browser_box::settings(&data(ctx)).bot.as_deref() == Some(bot)
-        && let Err(why) = crate::browser_box::set_holder(&data(ctx), None)
+        && let Err(why) = crate::browser_box::set_holder(&data(ctx), None, BY_REMOVAL)
     {
         // `holder` skips a removed bot anyway: the main bot has the browser either way.
         eprintln!("Browser Box: could not clear the removed browser bot: {why}");
@@ -64,13 +76,14 @@ pub(crate) fn removed(ctx: &Ctx<'_>, bot: &str, held: Option<&str>) -> rusqlite:
     moved(ctx, held)
 }
 
-/// Gives the browser to `to` (`None`: back to the main bot), from the person or the main bot.
+/// Gives the browser to `to` (`None`: back to the main bot). The person's choice only: the app's route, behind the
+/// workspace access token (`main::local_browser`), is its one caller; a bot's `bot browser …` is refused (`desk`).
 pub(crate) fn give_to(ctx: &Ctx<'_>, to: Option<&Bot>) -> rusqlite::Result<Result<String, String>> {
     let before = holder_id(ctx)?;
     let main = super::main_bot(ctx.db)?;
     // The main bot is the default: naming it stores nothing, so a later main bot has it by itself.
     let stored = to.filter(|bot| main.as_ref().is_none_or(|main| main.id != bot.id)).map(|bot| bot.id.as_str());
-    if let Err(why) = crate::browser_box::set_holder(&data(ctx), stored) {
+    if let Err(why) = crate::browser_box::set_holder(&data(ctx), stored, BY_PERSON) {
         return Ok(Err(format!("SwarmHub could not save who has the browser: {why}")));
     }
     moved(ctx, before.as_deref())?;
@@ -83,27 +96,6 @@ pub(crate) fn give_to(ctx: &Ctx<'_>, to: Option<&Bot>) -> rusqlite::Result<Resul
     }))
 }
 
-/// `bot browser give NAME` / `bot browser take`, which only the main bot may run.
-pub(super) fn give(ctx: &Ctx<'_>, caller: &Bot, to: Option<&str>) -> rusqlite::Result<Result<String, String>> {
-    if !caller.main {
-        return Ok(Err(MAIN_ONLY.into()));
-    }
-    let Some(to) = to else { return give_to(ctx, None) };
-    let wanted = notes::line(to).to_lowercase();
-    let bots = super::all(ctx.db)?;
-    let found = bots
-        .iter()
-        .find(|bot| notes::line(&bot.name).to_lowercase() == wanted)
-        .or_else(|| bots.iter().find(|bot| bot.agent_name == to || bot.id == to));
-    match found {
-        Some(bot) => give_to(ctx, Some(bot)),
-        None => Ok(Err(format!(
-            "No bot named \"{}\" here. `bot list` shows the bots.",
-            notes::line(to).chars().take(40).collect::<String>()
-        ))),
-    }
-}
-
 /// The lines about the browser in a bot's standing note: how to use it for the bot that has it, and whom to
 /// hand browser work to for every other bot. Nothing while no bot has it.
 pub(crate) fn standing(bot: &Bot, holder: Option<&Bot>, cmd: &str) -> String {
@@ -111,7 +103,7 @@ pub(crate) fn standing(bot: &Bot, holder: Option<&Bot>, cmd: &str) -> String {
         Some(holder) if holder.id == bot.id => "\n- You have a browser: the swarmhub_browser tools (navigate, click, type, screenshot…). It is your own Browser Box; it starts by itself the first time you use it (allow ~30 s). The person can watch or take over from the Desktop tab. If a tool says Browser Box is off, tell them to turn it on in Settings → Servers. If something is off-screen, scroll it into view (or scroll the panel it's in: browser_mouse_move_xy over it, then browser_mouse_wheel); if that's not enough, resize the browser with browser_resize (up to 2560×1600). While the person has taken over, only looking works; when they ask you to go on, browser_take_back ends their take-over.".into(),
         Some(holder) => {
             let name = notes::line(&holder.name);
-            format!("\n- You have no browser. For anything in a browser, hand it to \"{name}\" with `{cmd} bot handoff \"{name}\" \"TEXT\"` (or ask the person).")
+            format!("\n- You have no browser. {}: `{cmd} bot handoff \"{name}\" \"TEXT\"`. Only the person chooses which bot holds it.", holds(&holder.name))
         }
         None => String::new(),
     }
@@ -122,9 +114,9 @@ mod tests {
     use super::*;
     use crate::bots::{testing, write};
 
-    fn run(history: &crate::history::History, caller: &str, to: Option<&str>) -> Result<String, String> {
-        let caller = testing::bot(history, caller);
-        write(history, |ctx| give(ctx, &caller, to)).unwrap()
+    fn choose(history: &crate::history::History, to: Option<&str>) -> Result<String, String> {
+        let to = to.map(|name| testing::bot(history, name));
+        write(history, |ctx| give_to(ctx, to.as_ref())).unwrap()
     }
 
     fn notices(history: &crate::history::History, name: &str) -> Vec<String> {
@@ -139,30 +131,39 @@ mod tests {
     }
 
     #[test]
-    fn the_main_bot_gives_the_browser_away_and_takes_it_back() {
+    fn the_main_bot_holds_the_browser_by_default() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Shop", "Infra"]);
         assert_eq!(holder(&history).as_deref(), Some("Jarvis"));
-        // Only the main bot may give it.
-        assert_eq!(run(&history, "Shop", Some("Shop")), Err(MAIN_ONLY.into()));
-        assert_eq!(run(&history, "Shop", None), Err(MAIN_ONLY.into()));
-        assert_eq!(holder(&history).as_deref(), Some("Jarvis"));
-        assert!(run(&history, "Jarvis", Some("Nobody")).unwrap_err().starts_with("No bot named \"Nobody\""));
+        assert_eq!(crate::browser_box::settings(history.file().parent().unwrap()).bot, None);
+    }
 
-        let said = run(&history, "Jarvis", Some("shop")).unwrap();
+    #[test]
+    fn the_person_moves_the_browser_and_the_bots_are_told() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop", "Infra"]);
+        let said = choose(&history, Some("Shop")).unwrap();
         assert!(said.starts_with("\"Shop\" has the browser now."), "{said}");
         assert_eq!(holder(&history).as_deref(), Some("Shop"));
         assert_eq!(notices(&history, "Shop"), vec![given_note()]);
-        assert!(notices(&history, "Jarvis")[0].contains("You no longer have this server's browser. For anything in a browser, hand it to \"Shop\""));
-        // Giving it to the bot that has it tells nobody again.
-        run(&history, "Jarvis", Some("Shop")).unwrap();
+        let taken = &notices(&history, "Jarvis")[0];
+        assert!(taken.contains("You no longer have this server's browser. Shop holds the Browser Box; hand browser work to Shop."), "{taken}");
+        // Choosing the bot that has it tells nobody again.
+        choose(&history, Some("Shop")).unwrap();
         assert_eq!(notices(&history, "Shop").len(), 1);
 
-        run(&history, "Jarvis", None).unwrap();
+        choose(&history, None).unwrap();
         assert_eq!(holder(&history).as_deref(), Some("Jarvis"));
         assert_eq!(notices(&history, "Jarvis").last(), Some(&given_note()));
-        // Back to the main bot stores nothing: a later main bot has it by itself.
-        assert_eq!(crate::browser_box::settings(history.file().parent().unwrap()).bot, None);
+        // Back to the main bot stores nothing: a later main bot has it by itself. Who changed it, and when, is kept.
+        let set = crate::browser_box::settings(history.file().parent().unwrap());
+        assert_eq!((set.bot, set.bot_by.as_deref()), (None, Some(BY_PERSON)));
+        assert!(set.bot_at_ms.is_some_and(|ms| ms > 0));
         assert!(notices(&history, "Infra").is_empty());
+    }
+
+    #[test]
+    fn the_holder_line_is_the_same_everywhere() {
+        assert_eq!(holds("Jarvis"), "Jarvis holds the Browser Box; hand browser work to Jarvis");
+        assert_eq!(PERSON_ONLY, "Only the person can choose which bot holds the Browser Box (Settings → Browser Box).");
     }
 
     #[test]
@@ -188,7 +189,7 @@ mod tests {
         let other = standing(&shop, Some(&jarvis), "swarmhub-herdr");
         assert_eq!(
             other,
-            "\n- You have no browser. For anything in a browser, hand it to \"Jarvis\" with `swarmhub-herdr bot handoff \"Jarvis\" \"TEXT\"` (or ask the person)."
+            "\n- You have no browser. Jarvis holds the Browser Box; hand browser work to Jarvis: `swarmhub-herdr bot handoff \"Jarvis\" \"TEXT\"`. Only the person chooses which bot holds it."
         );
         assert_eq!(standing(&shop, None, "swarmhub-herdr"), "");
     }

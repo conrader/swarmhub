@@ -43,7 +43,7 @@ struct ChatView: View {
             HStack(spacing: 11) {
                 ShowSidebarItem()
                 BotAvatar(bot: bot, size: 30, motion: .focus, isWorking: answering, probe: "chat_header",
-                          hasActiveCodingAgent: coding, mainBotLabel: store.herdrMainBotLabel(bot))
+                          hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
                 Button { if compact { store.compactPane = store.compactPane == .details ? nil : .details } else { store.showInfo = !(windowVisibility ?? store.showInfo) } } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(bot.name).font(.system(size: 14, weight: .semibold))

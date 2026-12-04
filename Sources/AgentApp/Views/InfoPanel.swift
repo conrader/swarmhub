@@ -120,7 +120,7 @@ struct InfoPanel: View {
     private var identity: some View {
         HStack(alignment: .center, spacing: 9) {
             BotAvatar(bot: bot, size: 36, motion: .focus, isWorking: store.isWorking(bot), probe: "overview", facing: .left,
-                      mainBotLabel: store.herdrMainBotLabel(bot))
+                      isBrowserBot: store.isBrowserBot(bot), mainBotLabel: store.herdrMainBotLabel(bot))
             VStack(alignment: .leading, spacing: 2) {
                 Text(bot.name).font(.headline)
                 if !bot.title.isEmpty, bot.title != Bot.placeholderTitle {

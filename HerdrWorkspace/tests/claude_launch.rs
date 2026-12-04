@@ -199,7 +199,7 @@ fn the_main_bots_launch_has_the_browser_with_the_box_off_too() {
     assert!(!mcp_config(&args).contains("mcp-browser"));
     assert!(!settings["permissions"]["allow"].as_array().is_some_and(|a| a.contains(&json!("mcp__swarmhub_browser__*"))));
     assert!(!args.iter().any(|arg| arg == "SWARMHUB_BROWSER_TOOL=1"));
-    // Given the browser by name (`bot browser give`), it has it again.
+    // Chosen by the person (Settings → Browser Box), it has it again.
     fs::write(root.path().join("browser-box.json"), r#"{"enabled":false,"bot":"jarvis-id"}"#).unwrap();
     let (_, args) = launch(&mut claude(root.path()));
     assert!(mcp_config(&args).contains("mcp-browser"));

@@ -1271,7 +1271,7 @@ mod tests {
     fn removing_the_browser_bot_gives_the_browser_back_to_the_main_bot() {
         let (_scratch, history) = testing::journal(&["Main", "Shop", "Infra"]);
         let data = history.file().parent().unwrap().to_path_buf();
-        crate::browser_box::set_holder(&data, Some(&testing::id_of("Shop"))).unwrap();
+        crate::browser_box::set_holder(&data, Some(&testing::id_of("Shop")), "test").unwrap();
         let notices = |name: &str| -> Vec<String> {
             let db = history.db().unwrap();
             let mut s = db.prepare("SELECT text FROM bot_outbox WHERE bot=?1 AND cause='notice' ORDER BY id").unwrap();

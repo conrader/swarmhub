@@ -368,6 +368,16 @@ extension HerdrClient {
         return try JSONDecoder().decode(BrowserBoxServer.self, from: data)
     }
 
+    /// `POST /api/browser-box/bot`: the person chooses which bot holds the browser (`nil`: back to the main bot). The
+    /// server accepts it only with the workspace token, the app's own; bots cannot move the browser.
+    func setBrowserBoxHolder(bot: String?) async throws -> BrowserBoxServer {
+        let body = try JSONSerialization.data(withJSONObject: ["bot": bot.map { $0 as Any } ?? NSNull()])
+        let (data, status) = try await raw(request("/api/browser-box/bot", method: "POST", body: body))
+        if status == 404, (try? JSONSerialization.jsonObject(with: data)) == nil { throw BrowserBox.Failure.notOnServer }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(BrowserBoxServer.self, from: data)
+    }
+
     /// Turns the box on (pulling its image can take minutes) or off (stops every running box). A refusal is a 409
     /// carrying the server's reason (`HerdrClient.Failure.http`).
     func setBrowserBox(enabled: Bool, allowRootful: Bool) async throws -> BrowserBoxServer {

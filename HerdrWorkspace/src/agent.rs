@@ -490,7 +490,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     Err(command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
         .env(claude_control::ENABLED, "1")
-        .env_remove(crate::runtimes::MODEL_ENV)
+        .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
         .args(["--settings", &settings.to_string()])
         .args(args)
         .exec()
@@ -761,14 +761,14 @@ mod auto_tests {
         assert!(crate::browser_box::browser_for(&journal, &jarvis));
         assert!(!crate::browser_box::browser_for(&journal, &shop));
         // Given to another bot: only that bot has it now; given back, the main bot again.
-        crate::browser_box::set_holder(data, Some(&testing::id_of("Shop"))).unwrap();
+        crate::browser_box::set_holder(data, Some(&testing::id_of("Shop")), "test").unwrap();
         assert!(crate::browser_box::browser_for(&journal, &shop));
         assert!(!crate::browser_box::browser_for(&journal, &jarvis));
         assert!(crate::browser_box::settings(data).enabled, "the switch is kept");
-        crate::browser_box::set_holder(data, None).unwrap();
+        crate::browser_box::set_holder(data, None, "test").unwrap();
         assert!(crate::browser_box::browser_for(&journal, &jarvis));
         // A bot given the browser and then removed: the main bot has it.
-        crate::browser_box::set_holder(data, Some("no-such-bot")).unwrap();
+        crate::browser_box::set_holder(data, Some("no-such-bot"), "test").unwrap();
         assert!(crate::browser_box::browser_for(&journal, &jarvis));
         let key = jarvis;
         // Not a bot's launch: a key nobody launched, and a helper.

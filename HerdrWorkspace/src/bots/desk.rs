@@ -123,7 +123,8 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             }
             None => Err("A message is an ask, a tell or a handoff.".to_owned()),
         },
-        Ask::Browser { to } => super::browser::give(ctx, &bot, to.as_deref())?,
+        // An older command line's `bot browser give/take`: no bot moves the browser, not even the main bot.
+        Ask::Browser { .. } => Err(super::browser::PERSON_ONLY.into()),
         Ask::Reply { id, text } => {
             rules::close(ctx, &bot, id, rules::Closing::Reply(&text), "command")?
         }
@@ -2125,6 +2126,22 @@ mod tests {
             ),
             "Standing instructions for this whole conversation:\nBe brief.\n\n[Message from the bot Infra, passed on by SwarmHub] ask #1\nHi"
         );
+    }
+
+    #[test]
+    fn no_bot_moves_the_browser_not_even_the_main_bot() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let (jarvis, shop) = (testing::session(&history, "Jarvis", "t7"), testing::session(&history, "Shop", "t8"));
+        let set = Settings::default();
+        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask));
+        // An older command line's request is still refused, with where the person chooses.
+        for key in [&jarvis, &shop] {
+            assert_eq!(run(key, Ask::Browser { to: Some("Shop".into()) }).unwrap_err(), crate::bots::browser::PERSON_ONLY);
+            assert_eq!(run(key, Ask::Browser { to: None }).unwrap_err(), crate::bots::browser::PERSON_ONLY);
+        }
+        let data = history.file().parent().unwrap();
+        assert_eq!(crate::browser_box::settings(data).bot, None);
+        assert_eq!(crate::browser_box::holder(&history.db().unwrap(), data).unwrap().map(|bot| bot.name).as_deref(), Some("Jarvis"));
     }
 
     #[test]
