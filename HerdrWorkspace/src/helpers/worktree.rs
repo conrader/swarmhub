@@ -247,25 +247,93 @@ mod tests {
         assert_eq!(left_behind(&db, record), None);
     }
 
-    /// The workspace never runs a program, git included, nor deletes anything, from the worktree code or from the
-    /// helper start that uses it.
+    /// Code outside `#[cfg(test)] mod …` blocks.
+    fn without_tests(source: &str) -> String {
+        let mut code = String::new();
+        let mut rest = source;
+        while let Some(at) = rest.find("#[cfg(test)]\nmod ") {
+            code.push_str(&rest[..at]);
+            let open = at + rest[at..].find('{').unwrap();
+            let mut depth = 0;
+            let mut end = rest.len();
+            for (offset, c) in rest[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = open + offset + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            rest = &rest[end..];
+        }
+        code.push_str(rest);
+        code
+    }
+
+    /// The workspace never runs a program, git included, nor deletes anything for helpers, worktrees or their
+    /// follow-ups. The deletes it does make are of its own files, allowed line by line.
     #[test]
     fn the_workspace_runs_no_git_and_deletes_nothing_for_worktrees() {
-        let sources = [include_str!("worktree.rs"), include_str!("../helpers.rs")];
-        let forbidden = [
-            concat!("Command", "::new"),
-            concat!("process", "::Command"),
-            concat!("remove_", "dir"),
-            concat!("remove_", "file"),
-            concat!("\"g", "it\""),
+        let sources = [
+            ("helpers/worktree.rs", include_str!("worktree.rs")),
+            ("helpers.rs", include_str!("../helpers.rs")),
+            ("bots/helper_followups.rs", include_str!("../bots/helper_followups.rs")),
+            ("helpers/cli.rs", include_str!("cli.rs")),
+            ("helpers/native_threads.rs", include_str!("native_threads.rs")),
+            ("helpers/policy.rs", include_str!("policy.rs")),
+            ("helpers/record.rs", include_str!("record.rs")),
+            ("helpers/salvage.rs", include_str!("salvage.rs")),
+            ("helpers/settings.rs", include_str!("settings.rs")),
+            ("helpers/spool.rs", include_str!("spool.rs")),
         ];
-        for (index, source) in sources.iter().enumerate() {
-            // Outside the tests; helpers.rs replaces a stale socket file of its own, the one call allowed.
-            let code = source.split(concat!("#[cfg(", "test)]\nmod tests")).next().unwrap();
-            let code = code.replace(concat!("fs::remove_", "file(&path)?"), "");
-            for word in forbidden {
-                assert!(!code.contains(word), "source {index} uses {word}");
+        // Every file in helpers/ is scanned, also one added later.
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/helpers");
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let name = format!("helpers/{}", entry.unwrap().file_name().to_string_lossy());
+            assert!(sources.iter().any(|(known, _)| *known == name), "{name} is not scanned");
+        }
+        // The workspace's own files: the helper socket, the policy's temporary file, and the spool's request and
+        // answer files.
+        let allowed = [
+            ("helpers.rs", "Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,"),
+            ("helpers/policy.rs", "match fs::remove_file(&fresh) {"),
+            ("helpers/spool.rs", "let _ = fs::remove_file(file(\"new\"));"),
+            ("helpers/spool.rs", "match fs::remove_file(file(\"req\")) {"),
+            ("helpers/spool.rs", "let _ = fs::remove_file(path);"),
+            // `helper start --review` (cli.rs): `git diff` and the checkout fingerprint run in the agent's own
+            // process, the CLI, never in the workspace's; the diff files it removes are its private review copies.
+            ("helpers/cli.rs", "let out = std::process::Command::new(\"git\")"),
+            ("helpers/cli.rs", "if name.starts_with(\"swarmhub-review-\") && name.ends_with(\".diff\") && old && std::fs::remove_file(entry.path()).is_ok() {"),
+            ("helpers/cli.rs", "let _ = std::fs::remove_file(&self.path);"),
+        ];
+        let forbidden = [
+            "Command::new",
+            "Command::from(",
+            "process::Command",
+            "run_tool(",
+            "agent_command(",
+            "remove_dir",
+            "remove_file",
+            "\"git\"",
+        ];
+        for (name, source) in sources {
+            for line in without_tests(source).lines().map(str::trim) {
+                if allowed.contains(&(name, line)) {
+                    continue;
+                }
+                for word in forbidden {
+                    assert!(!line.contains(word), "{name} uses {word}: {line}");
+                }
             }
         }
+        // The guard sees what it looks for.
+        assert!(without_tests("fn a() { Command::new(\"git\"); }\n#[cfg(test)]\nmod t { fn b() {} }\nfn c() {}")
+            .contains("Command::new"));
+        assert!(!without_tests("#[cfg(test)]\nmod t { fn b() { remove_dir(); } }\nfn c() {}").contains("remove_dir"));
     }
 }
