@@ -66,6 +66,12 @@ final class HandoffBridge: @unchecked Sendable {
     /// An agent of this name is relaunched (ended and started again) before every read of the workspace: one that
     /// keeps changing under a message.
     var relaunchesOnWorkspaceRead: String? = nil
+    /// The quick acknowledgement route: the sentence it returns (nil: none), how long it takes, whether this server has it.
+    var ackSentence: String? = nil
+    var ackDelay: Duration = .zero
+    var ackRoute = true
+    private var ackBodies: [[String: Any]] = []
+    var acks: [[String: Any]] { lock.withLock { ackBodies } }
 
     var sent: [Sent] { lock.withLock { posts } }
     /// Every request, as "METHOD /path", in order.
@@ -180,6 +186,12 @@ final class HandoffBridge: @unchecked Sendable {
                 let workspace: [String: Any] = ["core": "c", "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
                                                 "codex_turn_steer": codexSteer, "bot_workspaces": true, "agents": agents, "templates": [template]]
                 return (200, workspace)
+            }
+            if method == "POST", ackRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "acknowledge" {
+                let (body, _) = Self.parts(request)
+                ackBodies.append(body)
+                if ackDelay > .zero { Thread.sleep(forTimeInterval: Double(ackDelay.components.seconds) + Double(ackDelay.components.attoseconds) / 1e18) }
+                return (200, ["sentence": ackSentence as Any? ?? NSNull()])
             }
             if method == "GET", path == "/api/approvals" { return (200, ["pending": []]) }
             if method == "GET", path == "/api/profiles" { return (200, [Any]()) }
