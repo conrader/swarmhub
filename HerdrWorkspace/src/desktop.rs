@@ -54,6 +54,13 @@ static CONTROLLERS: LazyLock<Mutex<HashMap<String, Held>>> =
 /// next take-over. Shown by the app once its control connection closes.
 static NOTES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Changes whenever a person takes control of any screen, so the browser relays let go of the box at once.
+static TAKEN: LazyLock<tokio::sync::watch::Sender<u64>> = LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// Wakes on each take-over of any screen; check `controlled` for the one you care about.
+pub(crate) fn take_overs() -> tokio::sync::watch::Receiver<u64> {
+    TAKEN.subscribe()
+}
 
 /// One person's hold on a screen: since when, and how a bot ends it (`take_back`).
 struct Held {
@@ -169,6 +176,8 @@ pub(crate) fn acquire(key: String) -> Result<Control, StatusCode> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
     held.insert(key.clone(), Held { since_ms, generation, release: release.clone() });
+    drop(held);
+    TAKEN.send_modify(|n| *n += 1);
     if let Ok(mut notes) = NOTES.lock() {
         notes.remove(&key);
     }

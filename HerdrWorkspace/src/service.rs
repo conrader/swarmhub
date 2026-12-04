@@ -2142,7 +2142,7 @@ mod tests {
         let runtime = runtime::find(folders).await.unwrap();
         let owner = Owner::new(&places(root).data, "ab").unwrap();
         runtime.prepare_resources(&owner).await.unwrap();
-        runtime.exec(runtime.create_box(&owner, PUBLISHED)).await.unwrap();
+        runtime.exec(runtime.create_box(&owner, PUBLISHED, &crate::browser_box::runtime::Locale::default())).await.unwrap();
         runtime.exec(runtime.create_door(&owner, PUBLISHED, &[])).await.unwrap();
     }
 

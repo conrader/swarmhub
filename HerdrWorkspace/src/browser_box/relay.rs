@@ -74,10 +74,6 @@ fn with_take_back(mut result: Value) -> Value {
     result
 }
 
-/// The one tool that works while the person has taken over: a picture of the screen. Other looking tools
-/// (snapshot, network, console, find) would show what the person types (a password, a code, a login form's
-/// request), which is not an imported password and so not masked.
-const WHILE_TAKEN: &str = "browser_take_screenshot";
 const NO_WORKSPACE: &str = "The SwarmHub workspace is not running, so the browser is unavailable.";
 const NO_ANSWER: &str = "The SwarmHub workspace did not answer the browser tool.";
 /// Every call's answer while the server's switch is off; the tool stays registered, so turning it on is enough.
@@ -377,12 +373,18 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
         initialized: None,
         pending: HashMap::new(),
     };
+    let mut take_overs = crate::desktop::take_overs();
     loop {
         tokio::select! {
             biased;
             line = box_lines.recv() => {
                 let Some(line) = line else { return };
                 if !relay.from_box(line).await {
+                    return;
+                }
+            }
+            Ok(()) = take_overs.changed() => {
+                if !relay.let_go_while_taken().await {
                     return;
                 }
             }
@@ -653,10 +655,13 @@ impl Relay {
                         self.remember(|o| o.tools = Some(tools.clone()));
                         let mut reply = reply.clone();
                         reply["result"] = with_take_back(tools);
-                        return self.to_client(&reply).await;
+                        let sent = self.to_client(&reply).await;
+                        return sent && (!self.pending.is_empty() || self.let_go_while_taken().await);
                     }
                 }
-                send_line(&mut self.write, &line).await.is_ok()
+                let sent = send_line(&mut self.write, &line).await.is_ok();
+                // A connection opened during a take-over (a tool list) is let go once nothing is owed.
+                sent && (!self.pending.is_empty() || self.let_go_while_taken().await)
             }
             Line::Closed => self.drop_upstream(STOPPED, None).await,
             Line::TooLong { head, tail } => {
@@ -670,9 +675,21 @@ impl Relay {
         }
     }
 
+    /// While the person has control, no box connection stays open: closing it ends the box's Playwright
+    /// MCP, so no DevTools session is attached to the pages (a captcha checks for one). A call still in
+    /// flight gets the take-over answer. The next call after the take-over connects and replays the opening.
+    async fn let_go_while_taken(&mut self) -> bool {
+        if self.upstream.is_none() || !crate::desktop::controlled(&self.key) {
+            return true;
+        }
+        self.drop_upstream(PAUSED, None).await
+    }
+
     /// While the person has taken over: `None` lets the call go on, else the answer to give instead.
-    /// A call that only looks always goes on. `browser_take_back`, or any action after the person wrote to the
-    /// bot since taking over, ends the take-over (their screen goes back to watching, with a note).
+    /// No tool works meanwhile, not even a screenshot: looking tools would show what the person types (not
+    /// masked, it is no imported password), and any call attaches DevTools to the pages, which a captcha checks
+    /// for. `browser_take_back`, or any call after the person wrote to the bot since taking over, ends the
+    /// take-over (their screen goes back to watching, with a note).
     fn take_over(&self, tool: &str) -> Option<Box<dyn Fn(&Value) -> Value + Send>> {
         let answer = |text: &'static str| -> Option<Box<dyn Fn(&Value) -> Value + Send>> {
             Some(Box::new(move |id: &Value| json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})))
@@ -683,9 +700,6 @@ impl Relay {
         let Some(since) = crate::desktop::controlled_since(&self.key) else {
             return if tool == TAKE_BACK { answer(NOT_TAKEN) } else { None };
         };
-        if tool == WHILE_TAKEN {
-            return None;
-        }
         // Acting, or taking the browser back, only once the person has asked the bot for something since.
         let (name, asked) = self.boxes.asked(&self.bot, since);
         if !asked {

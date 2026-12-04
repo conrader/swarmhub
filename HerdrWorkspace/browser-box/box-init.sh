@@ -7,6 +7,14 @@ export HOME="${HOME:-/home/browser}"
 [ -w "$HOME" ] || export HOME=/tmp/home
 export DISPLAY=:1
 export XAUTHORITY="$HOME/.Xauthority"
+# Zone and languages come from the bridge (`runtime::Locale`): the server's, so pages see a browser that
+# matches the address its traffic leaves from. Chrome reads TZ itself; on Linux its language is LANGUAGE's.
+export TZ="${TZ:-UTC}"
+SWARMHUB_LANG="${SWARMHUB_LANG:-en-US}"
+SWARMHUB_ACCEPT_LANGUAGES="${SWARMHUB_ACCEPT_LANGUAGES:-en-US,en}"
+export LANGUAGE="${SWARMHUB_ACCEPT_LANGUAGES//-/_}"
+LANGUAGE="${LANGUAGE//,/:}"
+export LANG="${SWARMHUB_LANG//-/_}.UTF-8"
 
 mkdir -p /tmp/.X11-unix "$HOME" 2>/dev/null || true
 cookie="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -48,7 +56,27 @@ CHROME_FLAGS=(
   --test-type
   # A wheel scroll is one jump, not a dozen animation frames each sent over VNC to the screen.
   --disable-smooth-scrolling
+  # The box has no GPU, and Chrome no longer falls back to SwiftShader for WebGL on its own: without
+  # these a page has no WebGL at all, which a captcha (Cloudflare Turnstile) takes for a bot.
+  --use-angle=swiftshader
+  --enable-unsafe-swiftshader
+  --lang="$SWARMHUB_LANG"
+  --accept-lang="$SWARMHUB_ACCEPT_LANGUAGES"
 )
+# The languages pages are told (navigator.languages, Accept-Language) live in the profile once it
+# exists, so they are written there before each start; Chrome keeps the rest of the file.
+set_languages() {
+  node - "$SWARMHUB_ACCEPT_LANGUAGES" <<'JS' || echo "box-init: could not set the profile's languages" >&2
+const fs = require("fs");
+const file = "/profile/Default/Preferences";
+let prefs = {};
+try { prefs = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { if (e.code !== "ENOENT") process.exit(1); }
+prefs.intl = { ...(prefs.intl || {}), accept_languages: process.argv[2], selected_languages: process.argv[2] };
+fs.mkdirSync("/profile/Default", { recursive: true });
+fs.writeFileSync(file + ".swarmhub", JSON.stringify(prefs));
+fs.renameSync(file + ".swarmhub", file);
+JS
+}
 # Chrome is started again whenever it exits, so a crash costs the agent one call, not the box:
 # Xvfb, VNC and the tool port stay up and Playwright reconnects to the new Chrome. (Chrome 158
 # crashes, for one, on a policy-blocked chrome:// page opened while an error page is still
@@ -59,6 +87,7 @@ run_chrome() {
   while :; do
     # A restarted box has a new hostname; Chrome would treat the old profile lock as foreign.
     rm -f /profile/SingletonLock /profile/SingletonCookie /profile/SingletonSocket
+    set_languages
     started=$SECONDS
     google-chrome-stable "${CHROME_FLAGS[@]}" about:blank &
     child=$!

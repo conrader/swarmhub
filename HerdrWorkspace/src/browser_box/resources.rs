@@ -524,7 +524,7 @@ mod tests {
     async fn pair(rt: &Runtime, owner: &Owner) {
         rt.prepare_resources(owner).await.unwrap();
         rt.exec(rt.create_door(owner, "image", &[])).await.unwrap();
-        rt.exec(rt.create_box(owner, "image")).await.unwrap();
+        rt.exec(rt.create_box(owner, "image", &crate::browser_box::runtime::Locale::default())).await.unwrap();
     }
 
     #[tokio::test]
