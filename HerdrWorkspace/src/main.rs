@@ -203,7 +203,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if command == "sign-in" {
             return ai_sign_in::cli();
         }
-        if command == "codex-account" || command == "claude-account" || command == "gemini-account" {
+        if command == "codex-account" || command == "claude-account" || command == "gemini-account"
+            || command == "antigravity-account"
+        {
             return runtime_account::cli(&command.to_string_lossy()).await;
         }
         if command == codex_agent::stream::COMMAND {

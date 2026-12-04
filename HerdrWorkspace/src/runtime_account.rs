@@ -112,6 +112,16 @@ impl Account {
         if chosen { Self::signed_in(None) } else { Self::signed_out() }
     }
 
+    /// Antigravity CLI keeps its sign-in in a 0600 token file; only whether it is a non-empty regular file is
+    /// checked, the contents are never read.
+    fn antigravity(home: Option<&std::path::Path>) -> Self {
+        let present = home
+            .map(|h| h.join(".gemini/antigravity-cli/antigravity-oauth-token"))
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|m| m.is_file() && m.len() > 0);
+        if present { Self::signed_in(None) } else { Self::signed_out() }
+    }
+
     fn signed_out() -> Self {
         Self {
             state: SignIn::SignedOut,
@@ -127,7 +137,7 @@ impl Account {
     }
 }
 
-/// `swarmhub-herdr codex-account|claude-account|gemini-account`, in the template's environment.
+/// `swarmhub-herdr codex-account|claude-account|gemini-account|antigravity-account`, in the template's environment.
 pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os().nth(2).is_some() {
         return Err("Account status takes no arguments.".into());
@@ -135,6 +145,9 @@ pub(crate) async fn cli(command: &str) -> Result<(), Box<dyn std::error::Error>>
     let account = match command {
         "codex-account" => crate::codex_agent::account().unwrap_or_default(),
         "gemini-account" => Account::gemini(crate::gemini_agent::sign_in::chosen()),
+        "antigravity-account" => {
+            Account::antigravity(std::env::var_os("HOME").map(std::path::PathBuf::from).as_deref())
+        }
         _ => tokio::time::timeout(Duration::from_secs(6), claude_status())
             .await
             .ok()
@@ -268,7 +281,8 @@ fn account_command(agent: ModelAgent) -> Option<&'static str> {
         ModelAgent::Claude => Some("claude-account"),
         ModelAgent::Codex => Some("codex-account"),
         ModelAgent::Gemini => Some("gemini-account"),
-        ModelAgent::OpenCode | ModelAgent::Antigravity => None,
+        ModelAgent::Antigravity => Some("antigravity-account"),
+        ModelAgent::OpenCode => None,
     }
 }
 
@@ -308,6 +322,27 @@ mod tests {
         assert_eq!(Account::gemini(false), Account::signed_out());
         assert_eq!(account_command(ModelAgent::Gemini), Some("gemini-account"));
         assert_eq!(account_command(ModelAgent::OpenCode), None);
+        assert_eq!(account_command(ModelAgent::Antigravity), Some("antigravity-account"));
         assert_eq!(account_command(ModelAgent::Claude), Some("claude-account"));
+    }
+
+    fn token_path(home: &std::path::Path) -> std::path::PathBuf {
+        home.join(".gemini/antigravity-cli/antigravity-oauth-token")
+    }
+
+    #[test]
+    fn antigravity_is_signed_in_only_with_a_non_empty_token_file() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(Account::antigravity(Some(home.path())), Account::signed_out());
+        assert_eq!(Account::antigravity(None), Account::signed_out());
+        let path = token_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(Account::antigravity(Some(home.path())), Account::signed_out());
+        std::fs::write(&path, b"x").unwrap();
+        assert_eq!(Account::antigravity(Some(home.path())), Account::signed_in(None));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(Account::antigravity(Some(home.path())), Account::signed_out());
     }
 }
