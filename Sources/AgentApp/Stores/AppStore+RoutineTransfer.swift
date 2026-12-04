@@ -1,5 +1,6 @@
 import Foundation
 
+// phase 2: remove — one server (0.8.154): nothing in the app moves bots between servers any more; this is unused.
 /// The recovery journal contains only server/core identifiers and operation IDs.
 /// Both bridges fence late requests with those IDs, including cancellation before creation.
 struct RoutineMoveReceipt: Codable {

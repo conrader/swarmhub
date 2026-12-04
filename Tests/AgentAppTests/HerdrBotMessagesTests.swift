@@ -160,7 +160,7 @@ private func pair(_ one: Bot, _ other: Bot) -> String { HerdrBotRelay.pair(id(on
     #expect(try store.herdrBackend(for: boppy).roster == HerdrBotMessage.roster(["Jarvis", "Legal"]) && store.herdrBackend(for: tax).roster == HerdrBotMessage.roster(["Jarvis", "Boppy", "Legal"]), "a bot that takes no messages is not offered, and still writes itself")
     // A bot on another server is not on the list, and has its own.
     let box = HerdrServer(id: "box1", name: "Box", kind: .ssh, address: HerdrServer.loopback(port: 8787), sshHost: "box.example.com")
-    store.saveHerdrServer(box, token: "t")
+    store.addLegacyHerdrServer(box, token: "t")
     let far = Bot(name: "Far", backend: .herdr); store.bots.append(far); store.setHerdrServer("box1", for: far)
     backend = try store.herdrBackend(for: boppy)
     let alone = try store.herdrBackend(for: far)

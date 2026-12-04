@@ -4,18 +4,11 @@ import UniformTypeIdentifiers
 
 struct SettingsPersonSection: View {
     @EnvironmentObject private var store: AppStore
-    @State private var serverID: String?
-
     var body: some View {
-        let servers = store.herdrServers
-        let server = servers.first { $0.id == serverID } ?? servers[0]
+        // One server: the settings of THE server.
+        let server = store.theHerdrServer
         VStack(alignment: .leading, spacing: 12) {
             GroupHeading(title: "Time zone & location")
-            if servers.count > 1 {
-                Picker("Workspace", selection: Binding(get: { server.id }, set: { serverID = $0 })) {
-                    ForEach(servers) { Text($0.name).tag($0.id) }
-                }
-            }
             Editor(server: server, model: store.personSettings(for: server)).id(server.place + server.id + server.address)
         }
     }

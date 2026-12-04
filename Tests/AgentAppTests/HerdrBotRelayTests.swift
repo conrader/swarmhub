@@ -83,7 +83,7 @@ private func block(_ json: String) -> String { "```swarmhub\n\(json)\n```" }
 @MainActor @Test func eachServerHasOneMainBot() throws {
     let (store, jarvis, boppy) = relayStore()
     let box = HerdrServer(id: "box1", name: "Box", kind: .ssh, address: HerdrServer.loopback(port: 8787), sshHost: "box.example.com")
-    store.saveHerdrServer(box, token: "t")
+    store.addLegacyHerdrServer(box, token: "t")
     let far = Bot(name: "Far", backend: .herdr); store.bots.append(far); store.setHerdrServer("box1", for: far)
     #expect(store.herdrMainBot(on: store.herdrServers[0]) === jarvis && store.herdrMainBot(on: box) == nil && store.createsHerdrBots(jarvis) && !store.createsHerdrBots(boppy))
     // Only a server's main bot wears the star; a sample agent with the flag does not.
@@ -109,9 +109,9 @@ func removingAServerLeavesOneBotWithTheStarAndCreationActions(rehomedFirst: Bool
     let (store, jarvis, boppy) = relayStore()
     let local = store.herdrServers[0]
     let box = HerdrServer(id: "box", name: "Box", kind: .address, address: HerdrServer.loopback(port: 8788))
-    store.saveHerdrServer(box, token: "t")
+    store.addLegacyHerdrServer(box, token: "t")
     let studio = HerdrServer(id: "studio", name: "Studio", kind: .address, address: HerdrServer.loopback(port: 8789))
-    store.saveHerdrServer(studio, token: "t")
+    store.addLegacyHerdrServer(studio, token: "t")
     let far = Bot(name: "Far", backend: .herdr)
     store.bots.append(far)
     store.setHerdrServer(studio.id, for: far)
@@ -161,7 +161,7 @@ func removingAServerLeavesOneBotWithTheStarAndCreationActions(rehomedFirst: Bool
     let (store, jarvis, boppy) = relayStore()
     let local = store.herdrServers[0]
     let box = HerdrServer(id: "box", name: "Box", kind: .address, address: HerdrServer.loopback(port: 8788))
-    store.saveHerdrServer(box, token: "t")
+    store.addLegacyHerdrServer(box, token: "t")
     boppy.canManageBots = true
     let archive = Bot(name: "Archive", backend: .herdr)
     archive.archivedMembers = ["Old bot"]
@@ -179,7 +179,7 @@ func vacatingASavedMainRoleLeavesItsServerWithoutAMain(deleteOwner: Bool) throws
     let (original, jarvis, boppy) = relayStore()
     let local = original.herdrServers[0]
     let box = HerdrServer(id: "box", name: "Box", kind: .address, address: HerdrServer.loopback(port: 8788))
-    original.saveHerdrServer(box, token: "t")
+    original.addLegacyHerdrServer(box, token: "t")
     let far = Bot(name: "Far", backend: .herdr)
     original.bots.append(far)
     original.setHerdrServer(box.id, for: far)

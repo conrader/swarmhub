@@ -66,7 +66,7 @@ import Testing
         let foreign = Bot(name: "Elsewhere", backend: .herdr)
         var other = fixture.server
         other.id = "other"
-        store.saveHerdrServer(other, token: nil)
+        store.addLegacyHerdrServer(other, token: nil)
         store.setHerdrServer(other.id, for: foreign)
         let fourth = Bot(name: "Fourth", backend: .herdr)
         store.bots = [first, next, rejected, fourth, hidden, archive, foreign, Bot(name: "Sample", backend: .herdr, isDemo: true)]

@@ -168,6 +168,13 @@ import UserNotifications
     var herdrLibraryModels: [String: HerdrLibraryModel] = [:]; var herdrLibraryServersModel: HerdrLibraryServersModel?
     /// One per Herdr server: its project servers and projects (`HerdrProjectsModel`).
     var herdrProjectModels: [String: HerdrProjectsModel] = [:]
+    /// How a server's machine is told apart (`HerdrMachineIdentity.resolve`); tests pass their own.
+    var herdrMachineIdentity: (@Sendable (HerdrServer) -> HerdrMachineIdentity?)?
+    var herdrMachineTimeout = HerdrMachineIdentity.timeout
+    /// Places (`AppStore.placeKey`) found to be THE server's machine, keyed to that server's id: `confirmSameMachine`
+    /// resolves off the main thread and records the answer on the main actor after the await; the next save reads
+    /// it and clears it.
+    var herdrSameMachine: [String: String] = [:]
     var applyingProjects: [UUID: Task<String, Error>] = [:]
     /// The setup wizard's ending (`AppStore+SetupHerdr.swift`): the bot whose composer takes the keyboard once, and the
     /// chat it ended in with the number of messages it had then, which says that the first reply takes longer.
@@ -318,7 +325,7 @@ import UserNotifications
             }
         }
         // A fresh install starts empty; the setup window or "Look around with sample agents" fills it.
-        if !demoMode, !readOnly, persistenceEnabled { migrateSampleBots(); migrateRetiredGeminiTemplates(); restoreLedger() }
+        if !demoMode, !readOnly, persistenceEnabled { migrateSampleBots(); migrateRetiredGeminiTemplates(); migrateToOneServer(); restoreLedger() }
         selectVisibleChat()
         launchWorkEnabled = !demoMode && autoStart
         if connectivity != nil { listenForConnectivity() }
@@ -386,7 +393,7 @@ import UserNotifications
     @discardableResult func importTemplate(_ plan: TemplateImportPlan) -> Bot {
         let manifest = plan.manifest
         let bot = Bot(name: manifest.name, title: manifest.title, description: manifest.description, persona: manifest.instructions, backend: .herdr, avatarName: plan.avatarName)
-        setHerdrServer(herdrServers[0].id, for: bot)
+        setHerdrServer(theHerdrServer.id, for: bot)
         bots.insert(bot, at: 0); selectedBot = bot; rememberSelection(bot: bot); save(); return bot
     }
     /// Removes the bot and its chat from this Mac, and ends its agent on its server (`AppStore+HerdrRemoval.swift`).
