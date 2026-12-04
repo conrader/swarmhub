@@ -78,9 +78,9 @@ struct MessageView: View {
                             }
                             Text(author?.name ?? "Removed bot").font(.caption.weight(.semibold))
                                 .foregroundStyle(author?.tintInk ?? .primary).lineLimit(1)
-                            Text(message.createdAt, format: timestampFormat)
+                            Text(shownDate, format: timestampFormat)
                                 .font(.caption.monospacedDigit()).foregroundStyle(AppColor.secondaryText)
-                                .fixedSize().help(message.createdAt.formatted(date: .complete, time: .standard))
+                                .fixedSize().help(shownDate.formatted(date: .complete, time: .standard))
                         }.accessibilityElement(children: .combine)
                         Spacer(minLength: 4)
                         if offersActions { actions }
@@ -105,6 +105,13 @@ struct MessageView: View {
                         }
                     }
                 } else { content }
+                // A message waiting for its busy bot says so on its own row, with how long it has waited.
+                if store.busyWaitLine(for: message, now: store.now()) != nil {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        Text(store.busyWaitLine(for: message, now: context.date) ?? "")
+                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
                 if message.role == .system, let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer) }
                 if let bot = reviewBot, message.role == .assistant {
                     if let review = bot.sampleReview, review.belongs(to: message) {
@@ -147,8 +154,12 @@ struct MessageView: View {
 
     private var showsHeading: Bool { message.role == .assistant && (author != nil || showsRemovedAuthor) }
 
+    /// A reply that continued after the person's follow-ups sits below them, so it shows when it continued, not when
+    /// its turn started.
+    private var shownDate: Date { message.continuedAt ?? message.createdAt }
+
     private var timestampFormat: Date.FormatStyle {
-        Calendar.current.isDateInToday(message.createdAt) ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day().hour().minute()
+        Calendar.current.isDateInToday(shownDate) ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day().hour().minute()
     }
 
     private var offersActions: Bool {

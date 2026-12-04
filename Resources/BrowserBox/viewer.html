@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
+#screen { width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<div id="screen"></div>
+<script>
+// The app's Browser Box viewer. noVNC is injected by the app as a plain script before this page runs.
+// The app passes only a single-use ticket path; the socket goes to this page's own origin, the app's connection.
+(function () {
+  "use strict";
+  let rfb = null;
+  const screen = document.getElementById("screen");
+  const post = (message) => { try { window.webkit.messageHandlers.box.postMessage(message); } catch (e) {} };
+  const valid = /^\/desktop\/session\/[A-Za-z0-9_-]{43}$/;
+
+  function disconnect() {
+    const current = rfb;
+    rfb = null;
+    if (current) { try { current.disconnect(); } catch (e) {} }
+    screen.replaceChildren();
+  }
+
+  function connect(path, control) {
+    disconnect();
+    if (typeof path !== "string" || !valid.test(path)) { post({event: "error", detail: "The screen link was invalid."}); return; }
+    if (typeof window.RFB !== "function") { post({event: "error", detail: "The screen viewer did not load."}); return; }
+    const url = new URL(path, location.origin);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    let current;
+    try {
+      current = rfb = new window.RFB(screen, url.href, {shared: true});
+    } catch (e) {
+      post({event: "error", detail: "The screen could not be opened."});
+      return;
+    }
+    current.viewOnly = !control;
+    current.scaleViewport = true;
+    current.resizeSession = false;
+    current.focusOnClick = !!control;
+    current.addEventListener("connect", () => {
+      if (rfb !== current) return;
+      post({event: "connect", control: !!control});
+      if (control) current.focus();
+    });
+    current.addEventListener("disconnect", (e) => {
+      if (rfb !== current) return;
+      rfb = null;
+      post({event: "disconnect", clean: !!(e.detail && e.detail.clean)});
+    });
+  }
+
+  window.swarmBox = {connect, disconnect};
+  // noVNC finishes loading asynchronously (window.swarmRFB, set by the app's injected copy).
+  Promise.resolve(window.swarmRFB).then(
+    () => typeof window.RFB === "function" ? post({event: "ready"}) : post({event: "error", detail: "The screen viewer did not load."}),
+    () => post({event: "error", detail: "The screen viewer did not load."}));
+})();
+</script>
+</body>
+</html>

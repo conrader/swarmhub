@@ -10,6 +10,7 @@ extension AgentInfoTab {
         case .routines: "clock.arrow.2.circlepath"
         case .skills: "puzzlepiece.extension"
         case .media: "photo.on.rectangle"
+        case .desktop: "macwindow"
         }
     }
 

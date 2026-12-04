@@ -6,7 +6,6 @@ struct GroupChatView: View {
     @Environment(\.workspaceApprovals) private var approvalInboxes
     @EnvironmentObject private var store: AppStore; @ObservedObject var group: GroupChat
     @State private var draft: String; private var intake: AttachmentIntake { store.attachmentIntake(for: group.id) }
-    @State private var verifyingAttachmentSupport = false
     @StateObject private var viewport = ChatViewport()
     @State private var selection = MessageSelection()
     @Environment(\.visibleWorkspaceDetails) private var windowVisibility
@@ -170,26 +169,18 @@ struct GroupChatView: View {
             Button("Send to everyone") {
                 guard draft == presented else { return }
                 send(confirmed: ids)
-            }.disabled(ids.isEmpty || verifyingAttachmentSupport || intake.isReading)
+            }.disabled(ids.isEmpty || intake.isReading)
         }
     }
 
     private func send(confirmed: [UUID]? = nil) {
         let value = draft, items = intake.items
-        guard !verifyingAttachmentSupport, !intake.isReading,
-              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else { return }
+        guard !intake.isReading, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else { return }
         if let confirmed {
             guard mentionAudience == .unresolved(confirmed) else { return }
         } else if case .unresolved = mentionAudience { return }
-        if items.isEmpty || !store.isIdle(group) { submit(value, items: items, confirmed: confirmed); return }
-        verifyingAttachmentSupport = true
-        Task {
-            defer { verifyingAttachmentSupport = false }
-            guard await store.confirmHerdrAttachments(store.groupRecipients(of: value, in: group)), store.selectedGroup?.id == group.id,
-                  value == draft, items == intake.items else { return }
-            if let confirmed, mentionAudience != .unresolved(confirmed) { return }
-            submit(value, items: items, confirmed: confirmed)
-        }
+        // As in a bot's chat: no workspace read before the bubble; each member's turn checks that its server takes files.
+        submit(value, items: items, confirmed: confirmed)
     }
 
     private func submit(_ value: String, items: [ChatAttachment], confirmed: [UUID]?) {

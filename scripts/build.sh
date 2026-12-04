@@ -72,6 +72,8 @@ else
   rm -rf "$BUILD_DIR/AgentApp.resources/Samples"
   cp Resources/OperationalApprovals.txt "$BUILD_DIR/AgentApp.resources/"
   cp -R Resources/Samples "$BUILD_DIR/AgentApp.resources/Samples"
+  rm -rf "$BUILD_DIR/AgentApp.resources/BrowserBox"
+  cp -R Resources/BrowserBox "$BUILD_DIR/AgentApp.resources/BrowserBox"
   rm -rf "$BUILD_DIR/AgentApp.resources/ThemeIcons"
   cp -R Resources/AppIcon/ThemeIcons "$BUILD_DIR/AgentApp.resources/ThemeIcons"
   cp Resources/AppIcon/SwarmHub-dark.icns "$BUILD_DIR/AgentApp.resources/AppIcon-dark.icns"

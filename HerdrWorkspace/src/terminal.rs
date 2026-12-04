@@ -92,7 +92,8 @@ pub(super) fn forwarded_resource(path: &str, headers: &HeaderMap) -> bool {
         return headers.get("x-swarmhub-terminal-preview").is_some_and(|v| v == "1")
             && headers.get(header::ORIGIN).is_none_or(|v| v == format!("http://{host}").as_str());
     }
-    if path.starts_with("/attach/") {
+    // The Mac app's Browser Box viewer, on a fallback port: the same rule as the terminal's attach.
+    if path.starts_with("/attach/") || path.starts_with("/desktop/session/") {
         return headers.get(header::ORIGIN).is_some_and(|v| v == format!("http://{host}").as_str());
     }
     matches!(path, "/terminal-preview" | "/terminal-preview.js" | "/chat-terminal" | "/terminal.js" | "/chat-model.js"
@@ -116,6 +117,10 @@ fn forwarded_terminal_accepts_its_assets_and_same_origin_attach() {
     assert!(!forwarded_resource("/attach/t1/5", &headers));
     headers.insert(header::ORIGIN, "http://127.0.0.1:49152".parse().unwrap());
     assert!(forwarded_resource("/attach/t1/5", &headers));
+    assert!(forwarded_resource("/desktop/session/abc", &headers));
+    headers.insert(header::ORIGIN, "http://127.0.0.1:8787".parse().unwrap());
+    assert!(!forwarded_resource("/desktop/session/abc", &headers));
+    headers.insert(header::ORIGIN, "http://127.0.0.1:49152".parse().unwrap());
     headers.insert(header::HOST, "external.test:49152".parse().unwrap());
     assert!(!forwarded_resource("/chat-terminal", &headers));
 }

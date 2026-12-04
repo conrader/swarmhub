@@ -6,7 +6,6 @@ struct ChatView: View {
     @EnvironmentObject private var store: AppStore; @ObservedObject var bot: Bot; @State private var draft: String
     @State private var headerWidth: CGFloat = .infinity
     private var intake: AttachmentIntake { store.attachmentIntake(for: bot.id) }
-    @State private var verifyingAttachmentSupport = false
     @StateObject private var viewport = ChatViewport()
     @State private var selection = MessageSelection()
     @State private var terminal: HerdrTerminalTarget?
@@ -306,16 +305,10 @@ struct ChatView: View {
     private func send() {
         guard store.openConversation === bot else { return }
         let value = draft, items = intake.items
-        guard !verifyingAttachmentSupport, !intake.isReading,
-              !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else { return }
-        if items.isEmpty || !store.isIdle(bot) { submit(value, items: items); return }
-        verifyingAttachmentSupport = true
-        Task {
-            defer { verifyingAttachmentSupport = false }
-            guard await store.confirmHerdrAttachments([bot]), store.selectedGroup == nil && store.selectedBot?.id == bot.id,
-                  value == draft, items == intake.items else { return }
-            submit(value, items: items)
-        }
+        guard !intake.isReading, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty else { return }
+        // The bubble shows at once. Whether the server takes files is checked by the turn itself, which reads the
+        // workspace anyway (`HerdrClient.deliver`), and a refusal shows on the message's row.
+        submit(value, items: items)
     }
 
     private func submit(_ value: String, items: [ChatAttachment]) {
