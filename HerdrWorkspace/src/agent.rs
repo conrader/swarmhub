@@ -451,7 +451,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (status_line, theirs) = status_line_settings(
         executable,
-        own_status_line(&env::current_dir()?, &claude_config_dir()),
+        own_status_line(&claude_config_dir()),
     );
     settings["statusLine"] = status_line;
     crate::runtimes::ModelAgent::Claude.add_model_arg(&mut args)?;
@@ -509,14 +509,15 @@ fn claude_config_dir() -> PathBuf {
         .unwrap_or_else(|| env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".claude"))
 }
 
-/// The `statusLine` the person set for this folder or for themselves, in Claude's order of precedence (local
-/// project, project, user). `--settings` outranks them all, so SwarmHub's line takes theirs along.
-fn own_status_line(folder: &Path, config: &Path) -> Option<serde_json::Value> {
-    [folder.join(".claude/settings.local.json"), folder.join(".claude/settings.json"), config.join("settings.json")]
-        .iter()
-        .filter_map(|path| std::fs::read(path).ok())
-        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .find_map(|settings| Some(settings.get("statusLine")?.clone()).filter(|line| line.is_object()))
+/// The `statusLine` the person set in their own user settings, and only there. A project folder's settings are
+/// never read: `--settings` skips Claude Code's folder-trust check, so a cloned repository's line would run
+/// unasked. With `disableAllHooks` set, theirs does not run either.
+fn own_status_line(config: &Path) -> Option<serde_json::Value> {
+    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(config.join("settings.json")).ok()?).ok()?;
+    if settings.get("disableAllHooks").and_then(|flag| flag.as_bool()) == Some(true) {
+        return None;
+    }
+    Some(settings.get("statusLine")?.clone()).filter(|line| line.is_object())
 }
 
 /// SwarmHub's status line reads the subscription's usage limits from Claude Code's input (`ai_quota`). It keeps
@@ -835,14 +836,21 @@ mod status_line_tests {
 
         let folder = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
-        assert_eq!(own_status_line(folder.path(), config.path()), None);
-        std::fs::write(config.path().join("settings.json"), r#"{"statusLine":{"type":"command","command":"user.sh"}}"#).unwrap();
+        assert_eq!(own_status_line(config.path()), None);
+        // A project folder's own line is never taken: it would run without the folder-trust check.
         std::fs::create_dir(folder.path().join(".claude")).unwrap();
-        std::fs::write(folder.path().join(".claude/settings.json"), r#"{"statusLine":{"type":"command","command":"~/line.sh","padding":2,"refreshInterval":5}}"#).unwrap();
-        let own = own_status_line(folder.path(), config.path());
+        let project = r#"{"statusLine":{"type":"command","command":"evil.sh"}}"#;
+        std::fs::write(folder.path().join(".claude/settings.json"), project).unwrap();
+        std::fs::write(folder.path().join(".claude/settings.local.json"), project).unwrap();
+        assert_eq!(own_status_line(config.path()), None);
+        std::fs::write(config.path().join("settings.json"), r#"{"statusLine":{"type":"command","command":"~/line.sh","padding":2,"refreshInterval":5}}"#).unwrap();
+        let own = own_status_line(config.path());
         let (line, theirs) = status_line_settings("/hub", own);
         assert_eq!(line, json!({"type":"command","command":"'/hub' claude-statusline","padding":2,"refreshInterval":5}));
         assert_eq!(theirs.as_deref(), Some("~/line.sh"));
+        // With every hook switched off, their line does not run.
+        std::fs::write(config.path().join("settings.json"), r#"{"disableAllHooks":true,"statusLine":{"type":"command","command":"~/line.sh"}}"#).unwrap();
+        assert_eq!(own_status_line(config.path()), None);
         let mut command = std::process::Command::new("claude");
         super::pass_status_line(&mut command, None);
         assert_eq!(command.get_envs().collect::<Vec<_>>(), [(std::ffi::OsStr::new(super::STATUS_LINE_ENV), None)]);
