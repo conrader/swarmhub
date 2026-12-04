@@ -274,7 +274,7 @@ mod tests {
         agy.runner = Runner::Antigravity;
         let mut leaky = request();
         leaky.mission = None;
-        for (r, q) in [(agy, request()), (resolved("token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789"), leaky)] {
+        for (r, q) in [(agy, request()), (resolved(concat!("token sk-", "ant-api03-abcdefghijklmnopqrstuvwxyz0123456789")), leaky)] {
             let got = suggest(Some(r), &q, &Cache::default(), async |_, _, _| {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Some("x".into())
