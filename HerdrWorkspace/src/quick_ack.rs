@@ -28,8 +28,11 @@ impl Runner {
             ModelTarget::Builtin(ModelAgent::Antigravity) => Some(Self::Antigravity),
             // Codex has no tool-less mode. Residual risk, accepted: `--disable shell_tool` turns one shell off but
             // `unified_exec` stays on (`--disable unified_exec` is accepted yet not applied), so a prompt-injected
-            // model may still run commands. They run read-only in an empty cwd with a throwaway HOME and CODEX_HOME
-            // (auth.json only) and a minimal environment, so they see the temp dir and world-readable files only.
+            // model may still run commands, and tools may read any world-readable file. They run read-only in an empty
+            // cwd with a throwaway HOME and a CODEX_HOME (auth.json only) kept outside both, and a minimal
+            // environment. Secrets cannot leave through the sentence: `run` drops any answer that carries a known
+            // secret or secret-shaped text. Real isolation (a separate low-privilege user or a container) is a
+            // follow-up.
             ModelTarget::Builtin(ModelAgent::Codex) => Some(Self::Codex),
             _ => None,
         }
@@ -231,11 +234,66 @@ pub(crate) fn environment(
 }
 
 /// A throwaway CODEX_HOME holding only the sign-in (`auth.json`), never the user's config, history or rules.
-fn private_codex_home(source: Option<&Path>, temp: &Path) -> Option<PathBuf> {
-    let home = temp.join("codex-home");
+/// `place` is its own temp dir, neither the child's cwd nor its HOME. Returns the home and the sign-in's secret strings.
+fn private_codex_home(source: Option<&Path>, place: &Path) -> Option<(PathBuf, Vec<String>)> {
+    use std::os::unix::fs::PermissionsExt;
+    let home = place.join("codex-home");
     std::fs::create_dir(&home).ok()?;
-    std::fs::copy(source?.join("auth.json"), home.join("auth.json")).ok()?;
-    Some(home)
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).ok()?;
+    let text = std::fs::read_to_string(source?.join("auth.json")).ok()?;
+    let file = home.join("auth.json");
+    std::fs::write(&file, &text).ok()?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).ok()?;
+    let mut known = Vec::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+        strings_in(&value, &mut known);
+    }
+    Some((home, known))
+}
+
+/// Every string value of 12 or more characters, however deeply nested.
+fn strings_in(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) if s.chars().count() >= 12 => out.push(s.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|v| strings_in(v, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|v| strings_in(v, out)),
+        _ => {}
+    }
+}
+
+/// True when the sentence carries a known secret value or text shaped like a credential.
+pub(crate) fn leaks_secret(sentence: &str, known: &[String]) -> bool {
+    if known.iter().any(|k| !k.is_empty() && sentence.contains(k.as_str())) {
+        return true;
+    }
+    if sentence.contains("-----BEGIN") {
+        return true;
+    }
+    let key = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    // A prefix counts at the start of a word, followed by at least 8 key characters.
+    let prefixed = |prefix: &str, rest: &dyn Fn(char) -> bool| {
+        sentence.match_indices(prefix).any(|(at, _)| {
+            let before = sentence[..at].chars().next_back();
+            before.is_none_or(|c| !c.is_ascii_alphanumeric())
+                && sentence[at + prefix.len()..].chars().take_while(|c| rest(*c)).count() >= 8
+        })
+    };
+    if ["sk-", "sk-ant-", "ghp_", "gho_", "xoxb-", "xoxp-"].iter().any(|p| prefixed(p, &key))
+        || prefixed("AKIA", &|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return true;
+    }
+    // JWT: eyJ, 10+ base64url characters, then a dot.
+    let jwt = sentence.match_indices("eyJ").any(|(at, _)| {
+        let rest = &sentence[at + 3..];
+        let n = rest.chars().take_while(|c| key(*c)).count();
+        n >= 10 && rest[n..].starts_with('.')
+    });
+    // A long unbroken run of base64 or hex that mixes in digits ('/' ends a run, so paths and URLs pass).
+    let blob = sentence
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '+' || c == '='))
+        .any(|run| run.len() >= 32 && run.bytes().any(|b| b.is_ascii_digit()));
+    jwt || blob
 }
 
 pub(crate) async fn run(
@@ -259,10 +317,20 @@ pub(crate) async fn run(
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
-        let codex_home = (runner == Runner::Codex)
-            .then(|| private_codex_home(source.as_deref(), dir.path()))
+        // Secret values the server knows: its own SWARMHUB_/HC_ variables (the access token) and the copied sign-in.
+        let mut known: Vec<String> = std::env::vars()
+            .filter(|(k, v)| secret(k) && v.chars().count() >= 12)
+            .map(|(_, v)| v)
+            .collect();
+        let place = tempfile::tempdir().ok()?;
+        let private = (runner == Runner::Codex)
+            .then(|| private_codex_home(source.as_deref(), place.path()))
             .flatten();
-        let vars = environment(runner, std::env::vars_os(), &carried, env, dir.path(), codex_home.as_deref());
+        let codex_home = private.as_ref().map(|(home, found)| {
+            known.extend(found.iter().cloned());
+            home.as_path()
+        });
+        let vars = environment(runner, std::env::vars_os(), &carried, env, dir.path(), codex_home);
         // The provider needs its own sign-in, never the workspace token, Core socket or the bot's home.
         command.env_clear().envs(vars);
         let mut args = args;
@@ -307,7 +375,7 @@ pub(crate) async fn run(
                 std::fs::read_to_string(dir.path().join(args.get(at + 1)?)).ok()?
             }
         };
-        clean(&raw)
+        clean(&raw).filter(|sentence| !leaks_secret(sentence, &known))
     };
     timeout(limit, work).await.ok().flatten()
 }
@@ -435,8 +503,52 @@ mod tests {
         let got = run(p, Runner::Codex, a, &env, "hi", Duration::from_secs(5)).await.unwrap();
         let (h, rest) = got.strip_prefix("H=").unwrap().split_once(" C=").unwrap();
         let (c, f) = rest.split_once(" F=").unwrap();
-        assert!(c.starts_with(h) && !c.starts_with(src.path().to_str().unwrap()), "{got}");
+        assert!(!c.starts_with(h) && !h.starts_with(c) && !c.starts_with(src.path().to_str().unwrap()), "{got}");
         assert_eq!(f, "auth.json,");
+    }
+
+    #[test]
+    fn leaks_secret_catches_known_values_and_credential_shapes() {
+        let known = vec!["tok-abcdef123456".to_string()];
+        for bad in [
+            "Here: tok-abcdef123456 ok",
+            "token eyJhbGciOiJIUzI1NiJ9.payload",
+            "key sk-abcdefgh12345",
+            "key sk-ant-api03-abcdefgh",
+            "ghp_abcdefghijkl and more",
+            "gho_abcdefghijkl",
+            "xoxb-12345678-abc",
+            "xoxp-12345678-abc",
+            "AKIAABCDEFGH12345",
+            "-----BEGIN PRIVATE KEY-----",
+            "blob 0123456789abcdef0123456789abcdef0123 end",
+            "blob QWxhZGRpbjpvcGVuIHNlc2FtZQ12345678901234567890== end",
+        ] {
+            assert!(leaks_secret(bad, &known), "{bad}");
+        }
+        for fine in [
+            "I'll add it after signing.",
+            "I will look at /Users/konradsierzputowski/swarmhub-agents/ada/notes now.",
+            "See https://example.com/docs/getting-started/quick-install-guide?x=1 soon.",
+            "I will handle the task-list and ask-me items; sk-i is fine.",
+            "I'll check the supercalifragilisticexpialidocious file now.",
+        ] {
+            assert!(!leaks_secret(fine, &known), "{fine}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_drops_an_answer_that_echoes_the_codex_sign_in() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("auth.json"), r#"{"tokens":{"access_token":"plainsecretvalue99"}}"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = script(
+            dir.path(),
+            "cat >/dev/null; while [ \"$1\" != -o ]; do shift; done; echo \"I will use $(cat $CODEX_HOME/auth.json | tr -d '{}\\\"' | cut -d: -f3)\" > \"$2\"",
+        );
+        let a = args(Runner::Codex, None, "SYS", Path::new("out"));
+        let env = BTreeMap::from([("CODEX_HOME", src.path().to_str().unwrap())]);
+        assert_eq!(run(p, Runner::Codex, a, &env, "hi", Duration::from_secs(5)).await, None);
     }
 
     #[test]
