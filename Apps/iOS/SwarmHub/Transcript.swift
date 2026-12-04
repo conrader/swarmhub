@@ -199,6 +199,8 @@ enum Transcript {
 
     /// A workspace notice or a bot's words to a turn the workspace started, from the bot's history.
     static func line(_ entry: BotHistory.Entry) -> ChatLine? {
+        // A remediated trigger event is a routine success, not a chat line.
+        if entry.code == "trigger_remediated" { return nil }
         switch entry.kind {
         case "notice":
             return ChatLine(id: "b\(entry.id)", role: .system, text: entry.text, atMs: entry.atMs)

@@ -401,6 +401,12 @@ extension AppStore {
             }
             var changed = false, held = false, goalCheck = false
             let before = cursor
+            // Lines the server no longer writes and the chats no longer show: cached ones go once per server.
+            let purgeKey = "herdrHiddenHistoryPurged.\(server.id)"
+            if !defaults.bool(forKey: purgeKey) {
+                for bot in bots where bot.backend == .herdr && herdrServer(for: bot) == server { if Self.purgeHiddenHistory(from: bot) { changed = true } }
+                defaults.set(true, forKey: purgeKey)
+            }
             // One lookup per page: the server's bots by id, and each chat's rows by entry and journal id.
             var rowIndex = TeamHistoryRows()
             var serverBots: [String: Bot] = [:], indexedBots = -1
@@ -412,6 +418,10 @@ extension AppStore {
                         if serverBots[id] == nil { serverBots[id] = bot }
                     }
                     indexedBots = bots.count
+                }
+                if Self.herdrHiddenHistoryCodes.contains(item.code ?? "") {
+                    if !held { cursor = item.id }
+                    continue
                 }
                 if let bot = serverBots[item.bot] {
                     if item.kind == "said", !isIdle(bot) { held = true; continue }
@@ -486,6 +496,19 @@ extension AppStore {
                 defaults.set(readThrough, forKey: readKey)
             }
         }
+    }
+
+    /// History lines that are never shown: a remediated trigger event is a routine success, not a message.
+    static let herdrHiddenHistoryCodes: Set<String> = ["trigger_remediated"]
+    private static let remediationNoticeLead = "Autonomous remediation succeeded for trigger"
+
+    /// Drops the cached team-history rows of hidden codes (the cache keeps the text, not the code). True when any went.
+    @discardableResult
+    static func purgeHiddenHistory(from bot: Bot) -> Bool {
+        let hidden = bot.messages.filter { $0.role == .system && $0.metadata["herdrTeamEntry"] != nil && $0.content.hasPrefix(remediationNoticeLead) }
+        guard !hidden.isEmpty else { return false }
+        bot.messages.removeAll { row in hidden.contains { $0 === row } }
+        return true
     }
 
     private static let herdrWarningHistoryCodes: Set<String> = [
