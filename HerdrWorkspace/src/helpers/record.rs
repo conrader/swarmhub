@@ -53,7 +53,7 @@ pub(super) struct View {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) sidebar_summary: Option<String>,
     #[serde(skip)]
-    launch_key: String,
+    pub(super) launch_key: String,
     started_ms: i64,
     /// `live` in the HTTP list. For the agent's commands also `finished`, `gone` (Core no longer has the
     /// terminal), `starting` (no terminal yet) and `failed` (it never got one).

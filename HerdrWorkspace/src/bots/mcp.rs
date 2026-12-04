@@ -259,6 +259,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 name: helper_name,
                 task,
                 cwd,
+                review: false,
+                diff: None,
+                fingerprint: None,
             });
         }
         "helper_list" => return Ok(Action::List),
@@ -1415,6 +1418,9 @@ mod tests {
                 name: Some("logs".into()),
                 task: "Inspect nginx error log".into(),
                 cwd: None,
+                review: false,
+                diff: None,
+                fingerprint: None,
             }
         );
         assert_eq!(

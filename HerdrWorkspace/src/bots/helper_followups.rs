@@ -104,6 +104,13 @@ struct Ready {
     answer: Option<String>,
     source: Option<String>,
     shared: bool,
+    launch: i64,
+}
+
+/// Whether the helper launched as journal row `launch` is a review helper.
+fn is_review(db: &rusqlite::Connection, launch: i64) -> bool {
+    db.query_row("SELECT launch_key FROM journal WHERE id=?1", [launch], |row| row.get::<_, String>(0))
+        .is_ok_and(|key| crate::helpers::is_review(db, &key))
 }
 
 fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
@@ -121,6 +128,7 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
                 answer: row.get(4)?,
                 source: row.get(6)?,
                 shared: row.get(8)?,
+                launch: row.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -138,7 +146,12 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
                 } else {
                     format!("Your helper {name} finished its assignment.")
                 };
-                format!("[From SwarmHub] {opening} {steps}\n\nHelper reply (up to 2,000 characters):\n{reply}")
+                let unverified = if is_review(ctx.db, item.launch) {
+                    format!("\n\nThis review verdict is UNVERIFIED: run `swarmhub-herdr helper read {name}` in your repo before merging; trust only what that prints.")
+                } else {
+                    String::new()
+                };
+                format!("[From SwarmHub] {opening} {steps}\n\nHelper reply (up to 2,000 characters):\n{reply}{unverified}")
             }
             None if item.shared => format!(
                 "[From SwarmHub] Your helper {name} closed without a separate answer to your later message. The answer it gave after that message (already sent to you) may cover it. {steps}"
@@ -247,6 +260,42 @@ mod tests {
             .unwrap();
         assert_eq!(dropped, 1);
         assert!(delivery.check_outbox(&history).is_err());
+    }
+
+    #[test]
+    fn the_wake_for_a_review_helper_says_its_verdict_is_unverified_until_read_through_the_cli() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        history.db().unwrap().execute_batch(
+            "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+             INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                  (1,'parent-key','core','t1',1,'parent','task','sent','parent work',1),
+                  (2,'review-key','core','t2',2,'helper','task','sent','Review the change',2),
+                  (3,'plain-key','core','t3',3,'helper','task','sent','Count lines',3);
+             INSERT INTO helpers(launch,parent_key,name,difficulty,template,model) VALUES
+                  (2,'parent-key','reviewer','easy','code','default'),
+                  (3,'parent-key','counter','easy','code','default');
+             INSERT INTO bot_state(key,value) VALUES('review_check:review-key','head=1'),('review_dir:review-key','/work/repo');
+             INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms) VALUES
+                  ('core','review-key','helper','reply','received','PASS',4),
+                  ('core','plain-key','helper','reply','received','42 lines',4);",
+        ).unwrap();
+        register(&history, "parent-key", "reviewer", "merge if it passes").unwrap();
+        register(&history, "parent-key", "counter", "use the count").unwrap();
+        super::super::write(&history, |ctx| stage(ctx, "core", "[]")).unwrap();
+        let rows = history
+            .db()
+            .unwrap()
+            .prepare("SELECT text FROM bot_outbox WHERE bot='owner' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let review = rows.iter().find(|text| text.contains("PASS")).unwrap();
+        assert!(review.contains("UNVERIFIED") && review.contains("swarmhub-herdr helper read reviewer"), "{review}");
+        let plain = rows.iter().find(|text| text.contains("42 lines")).unwrap();
+        assert!(!plain.contains("UNVERIFIED"), "{plain}");
     }
 
     /// On DMT (2 to 4 Dec) most "closed or moved on without a saved answer" notes came seconds after the bot sent
