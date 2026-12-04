@@ -1241,6 +1241,45 @@ mod job_delivery {
     }
 
     #[tokio::test]
+    async fn ending_a_session_to_relaunch_keeps_its_hand_offs_and_a_plain_end_ends_them() {
+        for relaunch in [true, false] {
+            let (temp, w, core) = new_fixture();
+            let db = history::connection(w.history.file()).unwrap();
+            let agent = session(&w.history, OWNER, "t1", 1, "idle");
+            core.agents(vec![agent.clone()]);
+            let (sender, _) = bots::register(&db, &bots::Registration {
+                id: "sender".into(), name: Some("Sender".into()), ..Default::default()
+            }, 1).unwrap().unwrap();
+            let id = bots::write(&w.history, |ctx| bots::rules::send(ctx, &sender, None,
+                bots::rules::Kind::Handoff, OWNER, "Connect the mail feed.", "test")).unwrap().unwrap().id;
+            let outbox: i64 = db.query_row("SELECT id FROM bot_outbox WHERE message=?1", [id], |r| r.get(0)).unwrap();
+            bots::write(&w.history, |ctx| bots::rules::typed(ctx, outbox)).unwrap();
+            let api = TestApi::start(temp.path(), &w);
+            for _ in 0..2 {
+                core.agents(vec![agent.clone()]);
+                let request = api.client.post(format!("{ORIGIN}/api/agents/t1/1/end")).bearer_auth(AUTH)
+                    .header("origin", ORIGIN);
+                let request = if relaunch {
+                    request.header("content-type", "application/json").body(r#"{"relaunch":true}"#)
+                } else {
+                    // What older apps send.
+                    request.header("content-type", "application/json").body("{}")
+                };
+                assert_eq!(request.send().await.unwrap().status(), StatusCode::OK);
+            }
+            let state: String = db.query_row("SELECT state FROM bot_messages WHERE id=?1", [id], |r| r.get(0)).unwrap();
+            let given_back: i64 = db.query_row("SELECT count(*) FROM bot_handoff_resume WHERE message=?1", [id], |r| r.get(0)).unwrap();
+            if relaunch {
+                // The app's Restart: the hand-off stays open and is given back to the next session, once.
+                assert_eq!((state.as_str(), given_back), ("open", 1));
+            } else {
+                // The person's End session ends it.
+                assert_eq!((state.as_str(), given_back), ("stopped", 0));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn delivered_handoff_loses_grace_when_idle_or_offline() {
         for offline in [false, true] {
             let (_temp, w, core) = new_fixture();

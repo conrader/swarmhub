@@ -229,7 +229,9 @@ final class HandoffBridge: @unchecked Sendable {
                     return (200, ["delivered": true])
                 }
                 if action == "end" || action == "end-if-idle" {
-                    posts.append(Sent(route: "end", agent: agent, text: ""))
+                    // A restart says so, so the server keeps the bot's hand-offs open.
+                    let relaunch = Self.parts(request).message["relaunch"] as? Bool == true
+                    posts.append(Sent(route: "end", agent: agent, text: relaunch ? "relaunch" : ""))
                     agents.removeAll { Self.key($0) == key }
                     return (200, [String: Any]())
                 }

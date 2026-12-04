@@ -59,8 +59,8 @@ pub(crate) enum Closing<'a> {
 pub(crate) enum Why {
     /// The person ended the bot's exchanges.
     Person,
-    /// SwarmHub ended the bot's session on its own (an agent left waiting at a prompt): its asks end, its open
-    /// hand-offs stay open and one it received is given back to it on its next turn.
+    /// The bot's session was restarted (the app's Restart) or SwarmHub ended it on its own (an agent left waiting
+    /// at a prompt): its asks end, its open hand-offs stay open and one it received is given back on its next turn.
     Session,
     Switch,
     Removed,
@@ -70,7 +70,7 @@ impl Why {
     fn clause(self) -> &'static str {
         match self {
             Self::Person => "was stopped by the person",
-            Self::Session => "had its session ended by SwarmHub",
+            Self::Session => "had its session restarted",
             Self::Switch => "may no longer message other bots (the person turned that off)",
             Self::Removed => "was removed by the person",
         }
@@ -4127,7 +4127,7 @@ mod tests {
         assert_eq!(count(&history, "SELECT count(*) FROM bot_outbox WHERE bot='jarvis-id' AND state='deferred' AND text LIKE '%gives hand-off #1 back to Infra%'"), 1);
         let ended: String = history.db().unwrap().query_row(
             "SELECT text FROM bot_outbox WHERE bot='jarvis-id' AND cause='outcome' AND message=?1", [ask], |r| r.get(0)).unwrap();
-        assert!(ended.contains("Infra had its session ended by SwarmHub") && !ended.contains("stopped by the person"), "{ended}");
+        assert!(ended.contains("Infra had its session restarted") && !ended.contains("stopped by the person"), "{ended}");
         assert_eq!((state(&history, handoff), state(&history, ask)), ("accepted".to_owned(), "stopped".to_owned()));
         assert_eq!(count(&history, &format!("SELECT count(*) FROM bot_work w JOIN bot_messages m ON m.work=w.id WHERE m.id={handoff} AND w.state='open'")), 1);
         // It is given back once, on Infra's next turn: it waits deferred, so it starts no session by itself.
