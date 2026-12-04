@@ -161,7 +161,11 @@ import UserNotifications
     /// One per Herdr server: its project servers and projects (`HerdrProjectsModel`).
     var herdrProjectModels: [String: HerdrProjectsModel] = [:]
     /// How a server's machine is told apart (`HerdrMachineIdentity.resolve`); tests pass their own.
-    var herdrMachineIdentity: ((HerdrServer) -> HerdrMachineIdentity?)?
+    var herdrMachineIdentity: (@Sendable (HerdrServer) -> HerdrMachineIdentity?)?
+    var herdrMachineTimeout = HerdrMachineIdentity.timeout
+    /// Places (`HerdrServer.placeKey`) found to be THE server's machine, keyed to that server's id; set off the main
+    /// thread by `confirmSameMachine`, read when saving.
+    var herdrSameMachine: [String: String] = [:]
     var applyingProjects: [UUID: Task<String, Error>] = [:]
     /// The setup wizard's ending (`AppStore+SetupHerdr.swift`): the bot whose composer takes the keyboard once, and the
     /// chat it ended in with the number of messages it had then, which says that the first reply takes longer.

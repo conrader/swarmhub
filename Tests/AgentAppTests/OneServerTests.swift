@@ -141,7 +141,7 @@ private let ovh = HerdrServer(id: "ovh1", name: "ovh", kind: .address, address: 
     }
 
     /// The same machine typed another way (an ssh alias, then user@address) stays THE server: same id, projects kept.
-    @MainActor @Test func theSameMachineTypedDifferentlyKeepsItsIdAndProjects() {
+    @MainActor @Test func theSameMachineTypedDifferentlyKeepsItsIdAndProjects() async {
         let (store, bots) = olderInstall([dmt], bots: [("Jarvis", "dmt1", true)])
         store.migrateToOneServer()
         store.herdrMachineIdentity = { server in
@@ -152,12 +152,13 @@ private let ovh = HerdrServer(id: "ovh1", name: "ovh", kind: .address, address: 
         store.setHerdrProjects(projects, for: bots[0])
         store.defaults.set(["x"], forKey: "herdrSleepingBots.dmt1")
         let typed = HerdrServer(id: "fresh", name: "dmt", kind: .ssh, address: HerdrServer.loopback(port: 8787), sshHost: "203.0.113.7", sshUser: "konrad")
+        #expect(await store.confirmSameMachine(typed, as: store.theHerdrServer), "found off the main thread before saving")
         store.saveHerdrServer(typed, token: nil)
         #expect(store.herdrServers.map(\.id) == ["dmt1"] && store.theHerdrServer.sshHost == "203.0.113.7")
         #expect(store.herdrProjects(for: bots[0]) == projects && store.retiredHerdrServers.servers.isEmpty)
         #expect(store.defaults.stringArray(forKey: "herdrSleepingBots.dmt1") == ["x"])
         var draft = HerdrServerDraft(kind: .ssh); draft.sshDestination = "konrad@203.0.113.7"
-        #expect(store.setupHerdrID(for: draft) == "dmt1", "Change server's Test runs under THE server's id too")
+        #expect(await store.resolveSetupHerdrID(for: draft) == "dmt1", "Change server's Test runs under THE server's id too")
     }
 
     /// A different machine: the bots' projects are kept in the retired record and the old server's values stay.
@@ -169,8 +170,36 @@ private let ovh = HerdrServer(id: "ovh1", name: "ovh", kind: .address, address: 
         store.defaults.set(["x"], forKey: "herdrSleepingBots.dmt1")
         store.saveHerdrServer(ovh, token: "t")
         #expect(store.herdrServers == [ovh] && store.herdrProjects(for: bots[0]).isEmpty)
-        #expect(store.retiredHerdrServers.projects[bots[0].id.uuidString.lowercased()] == projects)
+        #expect(store.retiredHerdrServers.projects["dmt1"]?[bots[0].id.uuidString.lowercased()] == projects, "kept by the server they were on")
         #expect(store.defaults.stringArray(forKey: "herdrSleepingBots.dmt1") == ["x"], "kept under the old id")
+    }
+
+    /// `ssh -G` that hangs (a `Match exec`, say) does not hold up the app: past the limit the machines count as different.
+    @MainActor @Test func aMachineCheckThatTakesTooLongMeansADifferentMachine() async {
+        let store = oneServerStore()
+        store.saveHerdrServer(dmt, token: "t")
+        store.herdrMachineIdentity = { server in
+            Thread.sleep(forTimeInterval: 2)
+            return HerdrMachineIdentity(kind: .ssh, host: "same", user: "u", sshPort: 22, bridgePort: server.port)
+        }
+        store.herdrMachineTimeout = .milliseconds(200)
+        let typed = HerdrServer(id: "fresh", name: "x", kind: .ssh, address: HerdrServer.loopback(port: 8787), sshHost: "alias")
+        let started = ContinuousClock.now
+        #expect(await !store.confirmSameMachine(typed, as: dmt))
+        #expect(ContinuousClock.now - started < .seconds(1.5))
+        store.saveHerdrServer(typed, token: nil)
+        #expect(store.herdrServers.map(\.id) == ["fresh"], "a different machine replaces THE server")
+    }
+
+    /// The same address through another jump host, proxy command or host-key alias is another machine.
+    @Test func aDifferentProxyIsADifferentMachine() {
+        let plain = "hostname 203.0.113.7\nuser konrad\nport 22\n"
+        let jumped = plain + "proxyjump bastion.example.com\n"
+        let one = HerdrMachineIdentity.parse(plain, bridgePort: 8787), two = HerdrMachineIdentity.parse(jumped, bridgePort: 8787)
+        #expect(one != nil && one == HerdrMachineIdentity.parse(plain, bridgePort: 8787))
+        #expect(two?.proxyJump == "bastion.example.com" && one != two)
+        #expect(HerdrMachineIdentity.parse(plain + "proxycommand nc %h %p\n", bridgePort: 8787) != one)
+        #expect(HerdrMachineIdentity.parse(plain + "hostkeyalias other\n", bridgePort: 8787) != one)
     }
 
     /// While This Mac's retired service is still installed, an SSH forward keeps off its port.

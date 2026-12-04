@@ -168,11 +168,16 @@ struct HerdrServerDraft: Equatable, Sendable {
 }
 
 /// Which machine a server is, however its place was typed: an ssh alias and the user@address it stands for resolve
-/// alike through ssh's own configuration (`ssh -G`, which reads the config and connects nowhere).
+/// alike through ssh's own configuration (`ssh -G` with the tunnel's own options; it reads the config and connects
+/// nowhere). A different jump host, proxy command or host-key alias counts as a different machine.
 struct HerdrMachineIdentity: Equatable, Sendable {
     let kind: HerdrServer.Kind
     let host: String, user: String, sshPort: Int
     let bridgePort: Int
+    var proxyJump = "", proxyCommand = "", hostKeyAlias = ""
+
+    /// How long `ssh -G` may take (a `Match exec` or canonicalisation can hang): past it, the machines count as different.
+    static let timeout: Duration = .seconds(3)
 
     static func resolve(_ server: HerdrServer) -> HerdrMachineIdentity? {
         switch server.kind {
@@ -181,31 +186,50 @@ struct HerdrMachineIdentity: Equatable, Sendable {
             guard let url = HerdrClient.validatedBaseURL(server.address) else { return nil }
             return .init(kind: .address, host: (url.host ?? "").lowercased(), user: "", sshPort: 0, bridgePort: server.port)
         case .ssh:
-            guard let endpoint = server.sshEndpoint, HerdrTunnel.isSafe(user: server.sshUser) else { return nil }
-            var arguments = ["-G"]
-            if let port = endpoint.port { arguments += ["-p", String(port)] }
-            if !server.sshUser.isEmpty { arguments += ["-l", server.sshUser] }
-            guard let config = run(HerdrTunnel.program, arguments + ["--", endpoint.host]) else { return nil }
+            guard let endpoint = server.sshEndpoint, let options = HerdrTunnel.options(for: server) else { return nil }
+            guard let config = run(HerdrTunnel.program, ["-G"] + options + ["--", endpoint.host], timeout: timeout) else { return nil }
             return parse(config, bridgePort: server.port)
         }
     }
 
-    /// The `hostname`, `user` and `port` lines of `ssh -G`.
+    /// The `hostname`, `user`, `port`, `proxyjump`, `proxycommand` and `hostkeyalias` lines of `ssh -G`.
     static func parse(_ config: String, bridgePort: Int) -> HerdrMachineIdentity? {
+        let wanted: Set<String> = ["hostname", "user", "port", "proxyjump", "proxycommand", "hostkeyalias"]
         var values: [String: String] = [:]
         for line in config.split(whereSeparator: \.isNewline) {
             let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
-            if parts.count == 2, ["hostname", "user", "port"].contains(parts[0]), values[parts[0]] == nil { values[parts[0]] = parts[1] }
+            if parts.count == 2, wanted.contains(parts[0]), values[parts[0]] == nil { values[parts[0]] = parts[1] }
         }
         guard let host = values["hostname"], !host.isEmpty else { return nil }
-        return .init(kind: .ssh, host: host.lowercased(), user: values["user"] ?? "", sshPort: Int(values["port"] ?? "") ?? 22, bridgePort: bridgePort)
+        return .init(kind: .ssh, host: host.lowercased(), user: values["user"] ?? "", sshPort: Int(values["port"] ?? "") ?? 22, bridgePort: bridgePort,
+                     proxyJump: values["proxyjump"] ?? "", proxyCommand: values["proxycommand"] ?? "", hostKeyAlias: values["hostkeyalias"] ?? "")
     }
 
-    private static func run(_ program: String, _ arguments: [String]) -> String? {
+    /// Both servers' identities, resolved off the caller's thread; nil when that takes longer than `timeout`.
+    static func resolve(_ servers: [HerdrServer], with resolve: @escaping @Sendable (HerdrServer) -> HerdrMachineIdentity?,
+                        timeout: Duration = timeout) async -> [HerdrMachineIdentity?]? {
+        final class Once: @unchecked Sendable {
+            private let lock = NSLock(); private var done = false
+            func take() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+        }
+        let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
+        return await withCheckedContinuation { continuation in
+            let once = Once()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let found = servers.map(resolve)
+                if once.take() { continuation.resume(returning: found) }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { if once.take() { continuation.resume(returning: nil) } }
+        }
+    }
+
+    private static func run(_ program: String, _ arguments: [String], timeout: Duration) -> String? {
         let process = Process(), out = Pipe()
         process.executableURL = URL(fileURLWithPath: program); process.arguments = arguments
         process.standardOutput = out; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { return nil }
+        let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { if process.isRunning { process.terminate() } }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         return process.terminationStatus == 0 ? String(data: data, encoding: .utf8) : nil

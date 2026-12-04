@@ -7,8 +7,9 @@ struct HerdrRetiredServers: Codable, Equatable, Sendable {
     var servers: [HerdrServer] = []
     /// Bot id (lowercased) to the server id it was bound to when its server was retired.
     var bindings: [String: String] = [:]
-    /// Bot id (lowercased) to the projects it was granted there; a new machine has projects of its own.
-    var projects: [String: [HerdrBotProject]] = [:]
+    /// Retired server id, then bot id (lowercased), to the projects the bot was granted there; a new machine has
+    /// projects of its own.
+    var projects: [String: [String: [HerdrBotProject]]] = [:]
     /// Bot ids (lowercased) whose main-bot role was taken so that one main bot remains.
     var revokedMainBots: [String] = []
     var retiredIn = HerdrOneServer.version
@@ -19,7 +20,7 @@ struct HerdrRetiredServers: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         servers = try c.decodeIfPresent([HerdrServer].self, forKey: .servers) ?? []
         bindings = try c.decodeIfPresent([String: String].self, forKey: .bindings) ?? [:]
-        projects = try c.decodeIfPresent([String: [HerdrBotProject]].self, forKey: .projects) ?? [:]
+        projects = try c.decodeIfPresent([String: [String: [HerdrBotProject]]].self, forKey: .projects) ?? [:]
         revokedMainBots = try c.decodeIfPresent([String].self, forKey: .revokedMainBots) ?? []
         retiredIn = try c.decodeIfPresent(String.self, forKey: .retiredIn) ?? HerdrOneServer.version
     }
@@ -71,14 +72,26 @@ extension AppStore {
         bots.filter { $0.backend == .herdr && !$0.isDemo && !$0.isReadOnlyArchive && herdrServer(for: $0, in: servers).id == server.id }.count
     }
 
-    /// Whether `server` reaches the machine THE server already is, however it was typed (an ssh alias or
-    /// user@address resolve alike, `HerdrMachineIdentity`).
+    /// Whether `server` was found to reach the machine `current` is (`confirmSameMachine`). Reads only what was
+    /// found: saving never waits for ssh.
     func reachesSameMachine(_ server: HerdrServer, as current: HerdrServer) -> Bool {
         if server.kind == current.kind, server.address == current.address, server.sshHost == current.sshHost, server.sshUser == current.sshUser { return true }
-        let resolve = herdrMachineIdentity ?? HerdrMachineIdentity.resolve
-        guard let one = resolve(server), let other = resolve(current) else { return false }
-        return one == other
+        return herdrSameMachine[Self.placeKey(server)] == current.id
     }
+
+    /// Finds out, off the main thread and within `herdrMachineTimeout`, whether `server` reaches the machine `current`
+    /// is, however it was typed (`HerdrMachineIdentity`), and remembers it for saving. A check that fails or takes too
+    /// long counts as a different machine.
+    @discardableResult func confirmSameMachine(_ server: HerdrServer, as current: HerdrServer) async -> Bool {
+        if reachesSameMachine(server, as: current) { return true }
+        let resolve: @Sendable (HerdrServer) -> HerdrMachineIdentity? = herdrMachineIdentity ?? { HerdrMachineIdentity.resolve($0) }
+        guard let found = await HerdrMachineIdentity.resolve([server, current], with: resolve, timeout: herdrMachineTimeout),
+              let one = found[0], let other = found[1], one == other else { return false }
+        herdrSameMachine[Self.placeKey(server)] = current.id
+        return true
+    }
+
+    static func placeKey(_ server: HerdrServer) -> String { [server.kind.rawValue, server.address, server.sshHost, server.sshUser].joined(separator: "|") }
 
     var retiredHerdrServers: HerdrRetiredServers {
         defaults.data(forKey: HerdrOneServer.retiredKey).flatMap { try? JSONDecoder().decode(HerdrRetiredServers.self, from: $0) } ?? HerdrRetiredServers()
@@ -86,10 +99,10 @@ extension AppStore {
 
     /// Adds servers to the retired record (and the bindings their bots had), closes what the app had open to them,
     /// and deletes nothing: the records and their Keychain tokens stay.
-    func retireHerdrServers(_ servers: [HerdrServer], bindings: [String: String], projects: [String: [HerdrBotProject]] = [:], revoked: [Bot] = []) {
+    func retireHerdrServers(_ servers: [HerdrServer], bindings: [String: String], projects: [String: [String: [HerdrBotProject]]] = [:], revoked: [Bot] = []) {
         guard !servers.isEmpty else { return }
         var retired = retiredHerdrServers
-        retired.projects.merge(projects) { _, new in new }
+        for (server, granted) in projects { retired.projects[server, default: [:]].merge(granted) { _, new in new } }
         for bot in revoked where !retired.revokedMainBots.contains(bot.id.uuidString.lowercased()) { retired.revokedMainBots.append(bot.id.uuidString.lowercased()) }
         for server in servers {
             retired.servers.removeAll { $0.id == server.id }
@@ -110,10 +123,13 @@ extension AppStore {
         return bindings
     }
 
-    /// The projects each of `bots` has, as `HerdrRetiredServers.projects` keeps them.
-    private func savedProjects(of bots: [Bot]) -> [String: [HerdrBotProject]] {
-        var projects: [String: [HerdrBotProject]] = [:]
-        for bot in bots { let granted = herdrProjects(for: bot); if !granted.isEmpty { projects[bot.id.uuidString.lowercased()] = granted } }
+    /// The projects each of `bots` has, by the server it had them on, as `HerdrRetiredServers.projects` keeps them.
+    private func savedProjects(of bots: [Bot], in servers: [HerdrServer]) -> [String: [String: [HerdrBotProject]]] {
+        var projects: [String: [String: [HerdrBotProject]]] = [:]
+        for bot in bots {
+            let granted = herdrProjects(for: bot)
+            if !granted.isEmpty { projects[herdrServer(for: bot, in: servers).id, default: [:]][bot.id.uuidString.lowercased()] = granted }
+        }
         return projects
     }
 
@@ -158,7 +174,7 @@ extension AppStore {
             let flags = Array(flaggedHerdrBots(on: the)) + retired.flatMap { Array(flaggedHerdrBots(on: $0)) }
             guard let revoked = keepOneMainBot(flags) else { return }
             let moving = bots.filter { herdrServer(for: $0, in: servers).id != the.id }
-            let bindings = savedBindings(of: moving), projects = savedProjects(of: moving)
+            let bindings = savedBindings(of: moving), projects = savedProjects(of: moving, in: servers)
             _ = rebindHerdrBots(to: the, from: servers)
             retireHerdrServers(retired, bindings: bindings, projects: projects, revoked: revoked)
             saveHerdrServers([the])
@@ -183,7 +199,7 @@ extension AppStore {
                 revoked = taken
             }
             let moving = bots.filter { $0.backend == .herdr }
-            retireHerdrServers(servers, bindings: savedBindings(of: moving), projects: savedProjects(of: moving), revoked: revoked)
+            retireHerdrServers(servers, bindings: savedBindings(of: moving), projects: savedProjects(of: moving, in: servers), revoked: revoked)
         }
         for bot in bots where bot.backend == .herdr && !(bot.isDemo && bot.sampleRole != nil) {
             setHerdrProjects([], for: bot)

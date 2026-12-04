@@ -17,13 +17,24 @@ extension AppStore {
         } ?? (herdrConfigured && reachesSameMachine(candidate, as: theHerdrServer) ? theHerdrServer : nil)
     }
 
+    /// `setupHerdrID`, after finding out (off the main thread, `confirmSameMachine`) whether the draft is THE server's
+    /// machine typed another way; then it keeps THE server's id.
+    func resolveSetupHerdrID(for draft: HerdrServerDraft) async -> String {
+        if herdrConfigured, matchingHerdrServer(for: draft) == nil, let candidate = draft.server(id: "") {
+            await confirmSameMachine(candidate, as: theHerdrServer)
+        }
+        return setupHerdrID(for: draft)
+    }
+
     /// Connect's Test, and the reading of a server that is already set up. "This Mac" first looks whether anything
     /// answers on the port at all, so a Mac with no Herdr running gets the how-to-start lines instead of an error.
     /// Every other failure comes back as its own plain line (`HerdrSetupProblem`): a server that cannot be reached, an
     /// access key it does not accept, Herdr Core not running beside it. A server with no agent program is `connected`
     /// with an empty offer, which the wizard does not let through.
     func testSetupHerdr(_ draft: HerdrServerDraft, serverID: String? = nil, discoverModels: Bool = true) async -> HerdrSetupOutcome {
-        guard let server = draft.server(id: serverID ?? setupHerdrID(for: draft)) else { return .failed(draft.problem ?? SetupCopy.failed) }
+        var id = serverID
+        if id == nil { id = await resolveSetupHerdrID(for: draft) }
+        guard let server = draft.server(id: id ?? setupHerdrID(for: draft)) else { return .failed(draft.problem ?? SetupCopy.failed) }
         if server.kind == .local, await !HerdrTunnels.answers(port: server.port) { return .nothingHere(port: server.port) }
         var found: String?
         if server.kind == .ssh, draft.typedKey.isEmpty, herdrToken(for: server).isEmpty {
