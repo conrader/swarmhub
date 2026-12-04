@@ -240,6 +240,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             }
             Err(why) => Err(why),
         },
+        Ask::TriggerEvents { event_id, offset } => crate::triggers::batch_text(ctx, &bot, event_id, offset)?,
         Ask::TriggerOutcome {
             event_id,
             status,
@@ -349,6 +350,7 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             super::missions::advance(ctx)?;
             super::subtasks::expire_reviews(ctx)?;
             super::subtasks::dispatch_ready(ctx)?;
+            crate::triggers::release_waiting(ctx)?;
             plans::note_main(ctx)?;
             Ok(())
         });

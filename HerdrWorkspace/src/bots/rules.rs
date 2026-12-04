@@ -1148,6 +1148,7 @@ pub(crate) fn typed(ctx: &Ctx<'_>, outbox: i64) -> rusqlite::Result<()> {
             seconds(ctx.set.handoff_accept_seconds)
         ],
     )?;
+    crate::triggers::batch_typed(ctx, outbox)?;
     Ok(())
 }
 
@@ -1232,6 +1233,13 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
                 };
                 entry(ctx, bot, "notice", &line, about, true, true)?;
             }
+        }
+        ("outcome", None) if crate::triggers::is_batch(ctx.db, outbox)? => {
+            let line = format!(
+                "A batch of trigger events could not be typed into {name}'s agent: {why} The events still wait and go with its next batch."
+            );
+            let about = About { code: Some("undelivered"), ..About::default() };
+            entry(ctx, &bot, "notice", &line, about, true, true)?;
         }
         ("outcome", about) => {
             let line = format!(

@@ -166,9 +166,23 @@ pub(crate) struct WebhookFilter {
 pub(crate) struct WebhookConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<WebhookFilter>,
+    /// The senders this trigger acts on, by the event's `source` (a top-level `source` field, or a first
+    /// summary line `source: X`). Empty: every source. Events from any other source are recorded as
+    /// `ignored`: no turn, no note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept_sources: Vec<String>,
 }
 
 pub(crate) fn validate_config(cfg: &WebhookConfig) -> Result<(), String> {
+    if cfg.accept_sources.len() > 16 {
+        return Err("A webhook trigger takes at most 16 accept_sources.".into());
+    }
+    if cfg.accept_sources.iter().any(|source| {
+        let source = source.trim();
+        source.is_empty() || source.chars().count() > 80 || source.chars().any(char::is_control)
+    }) {
+        return Err("Each accept_sources entry must be a source name of 1 to 80 plain characters, such as \"sb-codejob\".".into());
+    }
     if cfg.filters.len() > 8 {
         return Err("A webhook trigger takes at most 8 filters.".into());
     }
@@ -209,6 +223,23 @@ pub(crate) fn filters_match(filters: &[WebhookFilter], payload: &Value) -> bool 
             _ => false,
         }
     })
+}
+
+/// Who sent an event: the payload's top-level `source` field, or else a first summary line `source: X`.
+pub(crate) fn event_source(payload: &Value, summary: &str) -> Option<String> {
+    let named = payload.get("source").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let from_summary = || {
+        let first = summary.lines().next()?.trim();
+        let (key, value) = first.split_once(':')?;
+        (key.trim().eq_ignore_ascii_case("source") && !value.trim().is_empty()).then(|| value.trim())
+    };
+    named.or_else(from_summary).map(str::to_owned)
+}
+
+/// True when the trigger acts on events from `source`: it lists no sources, or this one (any letter case).
+pub(crate) fn source_accepted(cfg: &WebhookConfig, source: Option<&str>) -> bool {
+    cfg.accept_sources.is_empty()
+        || source.is_some_and(|source| cfg.accept_sources.iter().any(|ok| ok.trim().eq_ignore_ascii_case(source)))
 }
 
 /// True when the delivery came from a Microsoft Teams outgoing webhook, which shows the
@@ -622,7 +653,7 @@ mod tests {
     #[test]
     fn webhook_filter_config_is_validated() {
         assert!(validate_config(&WebhookConfig::default()).is_ok());
-        let bad = WebhookConfig { filters: vec![WebhookFilter { field: "a..b".into(), equals: "x".into() }] };
+        let bad = WebhookConfig { filters: vec![WebhookFilter { field: "a..b".into(), equals: "x".into() }], ..WebhookConfig::default() };
         assert!(validate_config(&bad).is_err());
         assert!(serde_json::from_str::<WebhookConfig>(r#"{"filters":[],"extra":1}"#).is_err());
     }
