@@ -29,4 +29,15 @@ final class AppStoreLookupCaches: @unchecked Sendable {
     var pendingBots: [UUID: PendingBots] = [:]
     /// How often the requests were worked out rather than reused (tests read it).
     var pendingBotBuilds = 0
+
+    // MARK: Servers (`herdrServers`, `herdrServer(for:)`)
+
+    var serverList: (generation: Int, servers: [HerdrServer])?
+    /// Each bot's saved server id (nil: none saved), with the generation it was read at.
+    var botServers: [UUID: String?] = [:]
+    var botServersGeneration = -1
+    /// How often the list was parsed and a bot's server read from the settings (tests read them).
+    var serverListBuilds = 0, botServerReads = 0
+
+    func forgetServers() { serverList = nil; botServers = [:] }
 }
