@@ -667,17 +667,39 @@ impl FakeBridge {
     }
 }
 
+/// The agent's stdin as a channel: it ends when the sender is dropped. A socket pair would end only
+/// when every copy of its write end is closed, and a program another test starts at that moment can
+/// briefly inherit one (macOS sets close-on-exec after creating the pair), which kept the client's
+/// input open for a long time and made `the_client_survives_a_bridge_restart` flaky.
+struct ChannelInput(std::sync::mpsc::Receiver<Vec<u8>>, std::io::Cursor<Vec<u8>>);
+
+impl std::io::Read for ChannelInput {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = std::io::Read::read(&mut self.1, out)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            match self.0.recv() {
+                Ok(bytes) => self.1 = std::io::Cursor::new(bytes),
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
 #[test]
 fn the_client_survives_a_bridge_restart() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
     let first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    let (mut agent_in, client_in) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (agent_in, input) = std::sync::mpsc::channel::<Vec<u8>>();
+    let client_in = ChannelInput(input, std::io::Cursor::new(Vec::new()));
     let (client_out, agent_out) = std::os::unix::net::UnixStream::pair().unwrap();
     agent_out.set_read_timeout(Some(WAIT)).unwrap();
     let mut agent_out = std::io::BufReader::new(agent_out);
-    let mut to_client = move |message: Value| {
-        std::io::Write::write_all(&mut agent_in, &[serde_json::to_vec(&message).unwrap(), b"\n".to_vec()].concat()).unwrap();
+    let to_client = move |message: Value| {
+        agent_in.send([serde_json::to_vec(&message).unwrap(), b"\n".to_vec()].concat()).unwrap();
     };
     let mut from_client = || {
         let mut line = String::new();
