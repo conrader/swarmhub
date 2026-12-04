@@ -268,3 +268,88 @@ extension HerdrClient {
         return total
     }
 }
+
+// MARK: The server's switch
+
+extension HerdrClient {
+    /// `GET /api/browser-box`: whether the Browser Box is on for this server and what it would run on
+    /// (`HerdrWorkspace/src/browser_box/setup.rs`, the same as `service browser status`).
+    struct BrowserBoxServer: Decodable, Equatable, Sendable {
+        let enabled: Bool
+        /// `docker`, `podman` or `apple-container`; nil when no container runtime was found.
+        let runtime: String?
+        /// nil when the runtime's daemon did not answer (or there is none).
+        let rootless: Bool?
+        /// nil when boxes are isolated; otherwise the server's reason they can't be.
+        let isolationProblem: String?
+        let image: String?
+        /// What to install when no runtime was found, in the server's command-line words.
+        let install: String?
+
+        private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: Keys.self)
+            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
+            rootless = try c.decodeIfPresent(Bool.self, forKey: .rootless)
+            image = try c.decodeIfPresent(String.self, forKey: .image)
+            install = try c.decodeIfPresent(String.self, forKey: .install)
+            // `isolates` is `true`, or the sentence saying why the box can't be kept apart.
+            if (try? c.decodeIfPresent(Bool.self, forKey: .isolates)) == true {
+                isolationProblem = nil
+            } else if let why = try? c.decodeIfPresent(String.self, forKey: .isolates) {
+                isolationProblem = why
+            } else {
+                isolationProblem = runtime == nil ? "No container runtime is installed." : "This server can’t keep the box isolated."
+            }
+        }
+
+        /// Docker or Podman running as root: turning on needs the person's yes (`allow_rootful`).
+        var rootful: Bool { runtime != nil && rootless == false }
+        var canTurnOn: Bool { runtime != nil && isolationProblem == nil }
+
+        var runtimeLabel: String? {
+            guard let runtime else { return nil }
+            let name = switch runtime {
+            case "docker": "Docker"
+            case "podman": "Podman"
+            case "apple-container": "Apple container"
+            default: runtime
+            }
+            return rootful ? "\(name) (runs as root)" : name
+        }
+
+        /// The install hint in the app's words (the server's ends with "then run this again").
+        var installAdvice: String? { install.map(BrowserBox.inAppWords) }
+    }
+
+    /// nil when the server has no such route (older than workspace server 0.2.60).
+    func browserBoxServer() async throws -> BrowserBoxServer? {
+        let (data, status) = try await raw(request("/api/browser-box", method: "GET", body: nil))
+        if status == 404 { return nil }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(BrowserBoxServer.self, from: data)
+    }
+
+    /// Turns the box on (pulling its image can take minutes) or off (stops every running box). A refusal is a 409
+    /// carrying the server's reason (`HerdrClient.Failure.http`).
+    func setBrowserBox(enabled: Bool, allowRootful: Bool) async throws -> BrowserBoxServer {
+        let body = try JSONSerialization.data(withJSONObject: ["enabled": enabled, "allow_rootful": allowRootful])
+        let (data, status) = try await raw(request("/api/browser-box", method: "POST", body: body, timeout: BrowserBox.startSeconds))
+        if status == 404 { throw BrowserBox.Failure.notOnServer }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(BrowserBoxServer.self, from: data)
+    }
+}
+
+extension BrowserBox {
+    /// The server's refusals and hints are written for `swarmhub-herdr service browser enable`; in the app the person
+    /// turns the box on with the switch instead of running a command again.
+    static func inAppWords(_ text: String) -> String {
+        text.replacingOccurrences(of: "then run this again", with: "then turn the Browser Box on here")
+    }
+
+    /// The server's refusal of rootful Docker without `allow_rootful` (`setup.rs`, `rootful_refusal`).
+    static func isRootfulRefusal(_ text: String) -> Bool { text.contains("--allow-rootful") }
+}

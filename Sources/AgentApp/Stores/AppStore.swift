@@ -89,6 +89,13 @@ import UserNotifications
     var teamPolling: Task<Void, Never>?
     var teamRegistrations: [String: Task<Bool, Error>] = [:]
     var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]
+    /// Each server's bot revisions as its history feed last listed them (`TeamSync`).
+    var teamFeedRevisions: [String: [String: Int64]] = [:]
+    /// Servers without bot revisions: the app sends them every bot whole, as before.
+    var teamLegacyServers: Set<String> = []
+    /// What a bot's settings say about its sync with the server: an edit the person made while the server changed the
+    /// same setting was kept (`TeamSync.keptNotice`), until the server takes it; or the bot was removed on the server.
+    @Published var teamSyncNotices: [UUID: (text: String, at: Date)] = [:]
     @Published var sleepChanges: Set<UUID> = []
     @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]
@@ -118,6 +125,12 @@ import UserNotifications
     /// panel and the chat header show it by name.
     var herdrReadingUpdated: [UUID: ContinuousClock.Instant] = [:]
     @Published var herdrAgentReadings: [UUID: HerdrAgentReading] = [:]
+    /// Each Herdr bot's quota fallback while it lasts, and whether the bot uses one at all, as its server's bot
+    /// directory last said (`AppStore+HerdrQuotaFallback.swift`). A server without the fallback fills neither.
+    @Published var herdrQuotaFallbacks: [UUID: HerdrQuotaFallback] = [:]
+    @Published var herdrFallbackFlags: [UUID: Bool] = [:]
+    /// The program name of each template, by server, for a fallback that names a template without a model.
+    var herdrTemplateLabels: [String: [String: String]] = [:]
     /// Whether each Herdr bot's agent is running, and ready for a message or still starting (`AppStore+HerdrWarm.swift`):
     /// the chat header says it. `herdrWarming`: the starts ahead of time that are on their way, by bot; a message to
     /// such a bot waits for its start. `herdrNoWarmStarts`: the servers and agent programs that refused such a start.

@@ -73,9 +73,10 @@ const RELEASE_KEY: &str = match option_env!("SWARMHUB_UPDATE_PUBLIC_KEY") {
 };
 /// Check builds only: `start` fails every start of the server, `hang` never finishes one.
 const FAULT: Option<&str> = option_env!("SWARMHUB_BRIDGE_TEST_FAULT");
-/// Where the newest manifest and its signature are published.
-const FEED: &str = "https://github.com/conrader/swarmhub/releases/latest/download/";
-/// The only place a manifest from `FEED` may send the server for the program itself.
+/// Where the newest manifest and its signature are published: the fixed `updates` release (docs/updates.md).
+const FEED: &str = "https://github.com/conrader/swarmhub/releases/download/updates/";
+/// The only place a manifest from `FEED` may send the server for the program itself: the `updates` release, or a
+/// tagged one that a carried-over manifest still names.
 const ASSETS: &str = "https://github.com/conrader/swarmhub/releases/download/";
 const MANIFEST: &str = "workspace-manifest.json";
 const MAX_MANIFEST: usize = 64 * 1024;
@@ -1299,8 +1300,18 @@ mod tests {
         let asset = read.assets[0].clone();
         let own = feed_from(None).unwrap();
         assert_eq!(
+            own.base,
+            "https://github.com/conrader/swarmhub/releases/download/updates/"
+        );
+        assert_eq!(
             program_address(&own, &read, &asset).unwrap(),
             format!("{ASSETS}v9.9.9/prog")
+        );
+        // New releases put the programs in the fixed `updates` release.
+        read.base = format!("{ASSETS}updates/");
+        assert_eq!(
+            program_address(&own, &read, &asset).unwrap(),
+            "https://github.com/conrader/swarmhub/releases/download/updates/prog"
         );
         for base in [
             "https://example.com/",

@@ -13,6 +13,7 @@
 
 use super::{
     Ask, Bot, Who,
+    Settings,
     cli::NOT_A_BOT,
     completions::{self, Blocker},
     goals, notes, plans, rules,
@@ -40,6 +41,8 @@ const STORAGE: &str = "The workspace could not use its saved history. Nothing wa
 static WAKE: Notify = Notify::const_new();
 /// Bots with a delivery on its way: one message at a time is typed into an agent.
 static BUSY: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+
+const FLEET_NOTES_MAIN_ONLY: &str = "Only the main bot or the person can change fleet notes.";
 
 /// Has the clock look now instead of at its next tick.
 pub(crate) fn kick() {
@@ -176,6 +179,21 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
         Ask::MissionSet { objective, reason, bot: target } => {
             super::missions::set_by_bot(ctx, &bot, &objective, &reason, target.as_deref())?
         }
+        Ask::FleetNoteList => Ok(crate::fleet_notes::list_text(ctx.db)?),
+        Ask::FleetNoteSet { .. } | Ask::FleetNoteClear { .. } if !bot.main => {
+            Err(FLEET_NOTES_MAIN_ONLY.to_owned())
+        }
+        Ask::FleetNoteSet { key, text } => {
+            match crate::fleet_notes::set(ctx.db, &key, &text, &notes::line(&bot.name), ctx.now) {
+                Ok(()) => Ok(format!("Fleet note {key} is set. Every bot sees it on its next turn.")),
+                Err(refusal) => Err(refusal.0),
+            }
+        }
+        Ask::FleetNoteClear { key } => Ok(if crate::fleet_notes::clear(ctx.db, &key)? {
+            format!("Fleet note {key} is cleared.")
+        } else {
+            format!("There is no fleet note {key}.")
+        }),
         Ask::GoalReport {
             iteration,
             outcome,
@@ -512,7 +530,8 @@ pub(crate) async fn observe_turns(
 
 /// Reads the replies saved since the last look. An agent's hook saves a reply straight into the journal, also
 /// while the workspace is stopped, so they are found by their place in the journal and none is read twice.
-fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreError> {
+/// A reply is the bot's answer, never a quota signal: a quota error is read from the agent's error status.
+pub(crate) fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreError> {
     let behind: bool = w.history.db()?.query_row(
         "SELECT coalesce((SELECT max(id) FROM journal),0) >
                 min(coalesce((SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='reply_cursor'),0),
@@ -566,7 +585,6 @@ fn read_replies(w: &Workspace) -> Result<(), crate::history::StoreError> {
         Ok(())
     })
 }
-
 /// Independently catch up old and new follow-ups without replaying bot commands or outbox actions.
 fn sync_direct_followups(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     let cursor: i64 = db.query_row(
@@ -612,6 +630,147 @@ struct Waiting {
     id: i64,
     bot: String,
     text: String,
+    /// Notices waiting right behind this one that go into the same task, one section each (oldest first).
+    merged: Vec<Merged>,
+}
+
+/// A notice typed as a section of another's task.
+struct Merged {
+    id: i64,
+    text: String,
+    /// A job or helper outcome: it needs a turn of its own and is not typed into a working agent.
+    outcome: bool,
+}
+
+/// Which waiting rows are notices that share one task: job wakes, helper follow-ups and SwarmHub notes. Messages,
+/// their outcomes, check-ins, completions, and steps of goals and missions each keep a turn of their own.
+const MERGES: &str = "o.cause IN ('outcome','note') AND o.message IS NULL AND o.work IS NULL AND o.goal IS NULL
+    AND o.mission IS NULL AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)";
+/// Between the sections of a merged task.
+const SECTION: &str = "\n\n---\n\n";
+
+/// The notices queued right behind `carrier` that can share its task: the run of mergeable rows that are ready
+/// to type, up to the first row that is not (FIFO order stays as it was).
+fn mergeable_behind(db: &rusqlite::Connection, bot: &str, carrier: i64) -> rusqlite::Result<Vec<Merged>> {
+    let rows = db
+        .prepare_cached(&format!(
+            "SELECT o.id,o.text,o.cause='outcome',
+                    {MERGES} AND o.state='pending' AND o.give_up_ms>?3 AND o.retry_after_ms<=?3
+                    AND coalesce(f.cancelled,0)=0 AND (o.cause='note' OR b.takes_messages OR f.task IS NOT NULL)
+             FROM bot_outbox_undelivered u JOIN bot_outbox o ON o.id=u.id JOIN bots b ON b.id=o.bot
+             LEFT JOIN helper_followups f ON f.outbox=o.id
+             WHERE u.bot=?1 AND u.id>?2 ORDER BY u.id LIMIT 64"
+        ))?
+        .query_map(params![bot, carrier, now()], |row| {
+            Ok((Merged { id: row.get(0)?, text: row.get(1)?, outcome: row.get(2)? }, row.get::<_, bool>(3)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().map_while(|(row, merges)| merges.then_some(row)).collect())
+}
+
+/// A deferred row this old no longer waits for another task: it is delivered on its own.
+const DEFERRED_MS: i64 = 6 * 60 * 60 * 1_000;
+const DEFERRED_LEAD: &str = "Messages from other bots (no reply needed):\n\n";
+const NOTICES_LEAD: &str = "SwarmHub notices (no reply needed):\n\n";
+const DEFERRED_END: &str = "\n\n---\n\n";
+const TASK_LEAD: &str = "Your task:\n\n";
+
+/// The rows waiting for `bot`'s next task (quiet tells and notices), oldest first.
+pub(crate) fn take_deferred(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
+    db.prepare_cached("SELECT id,text FROM bot_outbox WHERE bot=?1 AND state='deferred' ORDER BY created_ms,id")?
+        .query_map([bot], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+/// A rider's text cannot pose as the layout around it: a separator line or a line that reads like a lead
+/// (`FIRST run:`, a group header, the task header) is defused.
+fn defused(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let bare = line.trim();
+            if bare == "---" {
+                "- - -".to_owned()
+            } else if ["FIRST run:", DEFERRED_LEAD.trim_end(), NOTICES_LEAD.trim_end(), TASK_LEAD.trim_end()]
+                .iter()
+                .any(|lead| bare.starts_with(lead))
+            {
+                format!("> {line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `request` with the deferred texts in front: tells from bots, then SwarmHub's own notices (empty groups are
+/// left out), then the task under its own header. A hand-off's `FIRST run:` line stays the first line.
+fn with_deferred(request: &str, texts: &[&str]) -> String {
+    let (notices, tells): (Vec<&str>, Vec<&str>) =
+        texts.iter().partition(|text| text.starts_with(notes::SERVER_LEAD));
+    let group = |lead: &str, texts: Vec<&str>| {
+        (!texts.is_empty()).then(|| format!("{lead}{}", texts.iter().map(|t| defused(t)).collect::<Vec<_>>().join("\n\n")))
+    };
+    let groups: Vec<String> = [group(DEFERRED_LEAD, tells), group(NOTICES_LEAD, notices)].into_iter().flatten().collect();
+    let block = format!("{}{DEFERRED_END}{TASK_LEAD}", groups.join("\n\n"));
+    match request.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: ")) {
+        Some((first, rest)) => format!("{first}\n{block}{rest}"),
+        None => block + request,
+    }
+}
+
+/// The deferred rows that ride in front of `request`, oldest first: as many as fit into `room` more bytes, then
+/// fewer until `accept` takes their composition. Gives the riding ids and what `accept` made of it, or nothing
+/// when no rider fits.
+fn fit_riders<T, E>(
+    deferred: &[(i64, String)],
+    request: &str,
+    room: usize,
+    mut accept: impl FnMut(&str) -> Result<Option<T>, E>,
+) -> Result<Option<(Vec<i64>, T)>, E> {
+    let mut riding: Vec<&(i64, String)> = Vec::new();
+    for row in deferred {
+        let mut texts: Vec<&str> = riding.iter().map(|(_, deferred)| deferred.as_str()).collect();
+        texts.push(&row.1);
+        if with_deferred(request, &texts).len().saturating_sub(request.len()) > room {
+            break;
+        }
+        riding.push(row);
+    }
+    while !riding.is_empty() {
+        let texts: Vec<&str> = riding.iter().map(|(_, deferred)| deferred.as_str()).collect();
+        if let Some(task) = accept(&with_deferred(request, &texts))? {
+            return Ok(Some((riding.into_iter().map(|(id, _)| *id).collect(), task)));
+        }
+        riding.pop();
+    }
+    Ok(None)
+}
+
+/// The person's message to a bot's agent is a turn of that bot: its quiet tells and notices ride in front, as
+/// they do with a desk task. Gives the text to type and the rows riding with it. An agent of no bot, or a bot
+/// with nothing waiting, types `prompt` as it is.
+pub(crate) fn with_person_riders(history: &crate::history::History, agent: &Terminal, prompt: String) -> (String, Vec<i64>) {
+    let deferred = history.db().ok().and_then(|db| {
+        let key = agent.launch_key()?;
+        let Ok(Who::Bot(bot)) = super::of_launch(&db, key) else { return None };
+        take_deferred(&db, &bot.id).ok()
+    }).unwrap_or_default();
+    let room = crate::core::MAX_TASK_BYTES.saturating_sub(prompt.len());
+    let fitted = fit_riders(&deferred, &prompt, room, |composed| {
+        Ok::<_, std::convert::Infallible>(crate::core::validate_task(composed).is_ok().then(|| composed.to_owned()))
+    });
+    match fitted {
+        Ok(Some((riding, text))) => (text, riding),
+        _ => (prompt, Vec::new()),
+    }
+}
+
+/// The rows that rode with the person's `task` are typed with it, once the journal confirms it was sent.
+pub(crate) fn person_rode(history: &crate::history::History, rows: &[i64], task: i64) {
+    if !rows.is_empty() {
+        let _ = super::write(history, |ctx| rules::rode(ctx, rows, None, task));
+    }
 }
 
 /// Starts typing the oldest waiting message of every bot that has none on its way.
@@ -619,6 +778,12 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     let Ok(mut db) = w.history.db() else {
         return Vec::new();
     };
+    // An old deferred row goes alone, with a fresh delivery window of its own.
+    let _ = db.execute(
+        "UPDATE bot_outbox SET state='pending',give_up_ms=?1+(give_up_ms-created_ms)
+         WHERE state='deferred' AND created_ms<=?1-?2",
+        params![now(), DEFERRED_MS],
+    );
     if completions::has_unstaged(&db).unwrap_or(false) {
         drop(db);
         let _ = super::write(&w.history, completions::stage_waiting);
@@ -628,9 +793,9 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
         db = reopened;
     }
     let waiting: Vec<Waiting> = db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
-                    o.cause='outcome' AND o.message IS NULL,o.mission
+                    o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES}
              FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
              WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
                AND NOT EXISTS (
@@ -638,10 +803,10 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                AND ((d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
                 OR (d.state!='acknowledged' AND d.retry_ms<=?1))
              ORDER BY CASE WHEN d.outbox IS NULL THEN o.created_ms ELSE d.retry_ms END, o.id LIMIT 200",
-        )
+        ))
         .and_then(|mut rows| {
             rows.query_map([now()], |row| {
-                Ok(Waiting {
+                Ok((Waiting {
                     id: row.get(0)?,
                     bot: row.get(1)?,
                     text: row.get(2)?,
@@ -649,8 +814,15 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     recoverable: row.get(4)?,
                     background_outcome: row.get(5)?,
                     mission: row.get(6)?,
-                })
+                    merged: Vec::new(),
+                }, row.get::<_, bool>(7)?))
             })?
+            .map(|row| row.map(|(mut item, merges)| {
+                if merges && !item.completion {
+                    item.merged = mergeable_behind(&db, &item.bot, item.id).unwrap_or_default();
+                }
+                item
+            }))
             .collect()
         })
         .unwrap_or_default();
@@ -712,6 +884,13 @@ fn explain(error: ApiError) -> String {
 }
 
 /// Where the running agent of `bot` is among Core's terminals: one this workspace started, under the bot's name.
+/// The quota error a bot's agent stopped on, when its status is one.
+fn quota_error(db: &rusqlite::Connection, bot: &Bot, agent: &Terminal, at: i64) -> Option<super::quota_fallback::QuotaEvent> {
+    let status = agent.status.as_ref().filter(|status| status.state == "error")?;
+    let template = agent.template.clone().unwrap_or_else(|| super::quota_fallback::launch_as(db, bot).template);
+    super::quota_fallback::status_event(db, &template, &status.msg, at)
+}
+
 pub(crate) fn agent_of(history: &crate::history::History, core_id: &str, agents: &[Terminal], bot: &Bot) -> Option<usize> {
     let db = history.db().ok()?;
     agents.iter().position(|agent| {
@@ -889,23 +1068,61 @@ pub(crate) fn configured_template<'a>(
     }
 }
 
-pub(crate) fn bot_model(bot: &Bot, template: &crate::core::Template, catalog: &crate::runtimes::Catalog) -> Option<String> {
-    // A bot with no model of its own starts on the first one the server lists, as in the app.
+/// The fleet's default model for this template's program, when there is one the program accepts.
+pub(crate) fn fleet_default(
+    template: &crate::core::Template,
+    catalog: &crate::runtimes::Catalog,
+    defaults: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    let (target, _) = catalog.models(template)?;
+    defaults
+        .get(catalog.kind(template)?)
+        .filter(|model| target.accepts(model))
+        .cloned()
+}
+
+pub(crate) fn bot_model(
+    bot: &Bot,
+    template: &crate::core::Template,
+    catalog: &crate::runtimes::Catalog,
+    defaults: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    // A bot with no model of its own starts on the fleet's default for its program, then on the first model
+    // the server lists, as in the app.
     match catalog.models(template) {
         Some(_) if bot.model == "@provider-default" => None,
         Some(_) if !bot.model.is_empty() => Some(bot.model.clone()),
-        Some((_, offered)) => offered.first().map(|model| model.id.clone()),
+        Some((_, offered)) => fleet_default(template, catalog, defaults)
+            .or_else(|| offered.first().map(|model| model.id.clone())),
         None => None,
     }
+}
+
+/// The template and model a new agent of `bot` starts on: during a quota fallback the fallback's
+/// (`quota_fallback::active`), else the bot's own as `bot_template` and `bot_model` resolve them.
+pub(crate) fn launch_template_model<'a>(
+    db: &rusqlite::Connection,
+    bot: &Bot,
+    templates: &'a [crate::core::Template],
+    catalog: &crate::runtimes::Catalog,
+    defaults: &std::collections::BTreeMap<String, String>,
+) -> Result<(&'a crate::core::Template, Option<String>), String> {
+    let bot = super::quota_fallback::launch_as(db, bot);
+    let template = bot_template(&bot, templates, catalog)
+        .ok_or_else(|| format!("Herdr has no template {:?} to start its agent from.", bot.template))?;
+    Ok((template, bot_model(&bot, template, catalog, defaults)))
 }
 
 /// Starts a bot using its saved profile, registered model, instructions and projects.
 async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result<Terminal, String> {
     let templates = w.core.templates().await.map_err(crate::helpers::explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
-    let template = bot_template(bot, &templates, &catalog)
-        .ok_or_else(|| format!("Herdr has no template {:?} to start its agent from.", bot.template))?;
-    let model_id = bot_model(bot, template, &catalog);
+    // During a quota fallback the agent starts on the fallback's template and model; the saved ones stay.
+    let (template, model_id) = {
+        let db = w.history.db().map_err(|_| STORAGE)?;
+        let defaults = Settings::load(&db).map_err(|_| STORAGE)?.default_models;
+        launch_template_model(&db, bot, &templates, &catalog, &defaults)?
+    };
     let (profile, name, projects) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
         let profiles: Vec<(i64, String)> = db
@@ -1034,6 +1251,8 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         _ => return Outcome::Later,
     };
     if bot.sleeping { return Outcome::Later; }
+    // Its provider and every fallback are out of quota: it waits for the quota to reset.
+    if w.history.db().is_ok_and(|db| super::quota_fallback::held(&db, &bot.id)) { return Outcome::Later; }
     if item.mission.is_some() && !bot.takes_initiative {
         let _ = super::write(&w.history, |ctx| super::missions::hold_untyped(ctx.db, &bot.id));
         return Outcome::Later;
@@ -1060,6 +1279,11 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     } else { agent };
     // A pending desk review can precede the terminal's blocked status.
     let Some(launch) = agent.launch_key() else { return Outcome::Later; };
+    // Its agent stopped on a quota error, and the switch to a fallback is still to come (one watch tick, or up to
+    // ten minutes while the switch is held back): a task typed now would be lost with that agent.
+    if bot.fallback && w.history.db().is_ok_and(|db| quota_error(&db, &bot, &agent, now()).is_some()) {
+        return Outcome::Later;
+    }
     if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
         || w.approvals.waits_on(launch).unwrap_or(true)
     {
@@ -1071,7 +1295,8 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         });
         return Outcome::Deferred;
     }
-    if item.background_outcome && agent.status.as_ref().is_some_and(|s| s.state == "working") {
+    let working = agent.status.as_ref().is_some_and(|s| s.state == "working");
+    if item.background_outcome && working {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
         return Outcome::Deferred;
     }
@@ -1146,19 +1371,79 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             _ => return Outcome::Later,
         }
     }
-    let text = if unread {
-        match first_outbox_task(&w.history, &key, prefix, &request, item.id,
-                                || compact_notes(&bot, auto, needs_instructions, "team")) {
-            Ok(Some((task, full))) => { sent_full_notes &= full; task }
-            Ok(None) => return Outcome::Failed("it does not fit into one task.".into()),
-            Err(_) => return Outcome::Later,
-        }
+    // A new agent of a bot that switched models for a quota reads the chat so far first.
+    let carry = w.history.db().ok().and_then(|db| {
+        let room = crate::core::MAX_TASK_BYTES.saturating_sub(prefix.len() + request.len() + 1_024);
+        super::quota_fallback::carry_for(&db, &bot, &key, room)
+    });
+    if let Some(carry) = &carry {
+        request = super::quota_fallback::with_carry(carry, &request);
+    }
+    let compose = |request: &str| if unread {
+        first_outbox_task(&w.history, &key, prefix.clone(), request, item.id,
+                          || compact_notes(&bot, auto, needs_instructions, "team"))
     } else {
-        outbox_with_notes(prefix, &request)
+        Ok(Some((outbox_with_notes(prefix.clone(), request), true)))
+    };
+    let (mut text, mut full) = match compose(&request) {
+        Ok(Some(task)) => task,
+        Ok(None) => return Outcome::Failed("it does not fit into one task.".into()),
+        Err(_) => return Outcome::Later,
     };
     if crate::core::validate_task(&text).is_err() {
         return Outcome::Failed("it does not fit into one task.".into());
     }
+    // Notices queued behind this one become sections of the same task, oldest first, as many as fit. An outcome
+    // is not typed into a working agent: it and everything behind it wait for a turn of their own.
+    let room = crate::core::MAX_TASK_BYTES.saturating_sub(text.len());
+    let mut merging: Vec<&Merged> = Vec::new();
+    let mut extra = 0;
+    for row in item.merged.iter().take_while(|row| !(working && row.outcome)) {
+        extra += SECTION.len() + row.text.len();
+        if extra > room {
+            break;
+        }
+        merging.push(row);
+    }
+    while !merging.is_empty() {
+        let sections = std::iter::once(request.as_str())
+            .chain(merging.iter().map(|row| row.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(SECTION);
+        match compose(&sections) {
+            // Every section is typed inline (`delivery-read` shows only the carrier), and merging never costs the
+            // agent its full standing notes.
+            Ok(Some((task, whole))) if task.contains(&sections) && (whole || !full)
+                && crate::core::validate_task(&task).is_ok() => {
+                (text, full, request) = (task, whole, sections);
+                break;
+            }
+            Ok(_) => { merging.pop(); }
+            Err(_) => return Outcome::Later,
+        }
+    }
+    let merging: Vec<(i64, &str)> = merging.into_iter().map(|row| (row.id, row.text.as_str())).collect();
+    // Quiet tells and notices ride in front, oldest first, as many as fit into the task.
+    let deferred = w.history.db().ok().and_then(|db| take_deferred(&db, &bot.id).ok()).unwrap_or_default();
+    let room = crate::core::MAX_TASK_BYTES.saturating_sub(text.len());
+    let fitted = fit_riders(&deferred, &request, room, |composed| {
+        Ok::<_, crate::StoreError>(match compose(composed)? {
+            // A task too long to type inline is read with `delivery-read`, which shows only this row. Riders never
+            // cost the agent its full standing notes.
+            Some((task, whole)) if task.contains(TASK_LEAD) && (whole || !full)
+                && crate::core::validate_task(&task).is_ok() => Some((task, whole)),
+            _ => None,
+        })
+    });
+    let riding: Vec<i64> = match fitted {
+        Ok(Some((riding, (task, whole)))) => {
+            (text, full) = (task, whole);
+            riding
+        }
+        Ok(None) => Vec::new(),
+        Err(_) => return Outcome::Later,
+    };
+    sent_full_notes &= full;
     let Ok((record, _)) = w
         .history
         .start_task(&hello.core.id, &agent, &text, None, false, &[])
@@ -1168,9 +1453,11 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let claimed = w.history.db().is_ok_and(|db| {
         db.execute(
             "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND retry_after_ms<=?3
+               AND (?5 IS NULL OR text=?5)
                AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
                AND NOT EXISTS (SELECT 1 FROM bot_outbox_undelivered older WHERE older.bot=bot_outbox.bot AND older.id<?1)",
-            params![item.id, record,now(),item.recoverable],
+            // A main note that took new flags since it was read is read again (a mission's request was resized).
+            params![item.id, record,now(),item.recoverable,item.mission.is_none().then_some(&item.text)],
         ) == Ok(1)
     });
     if !claimed {
@@ -1189,6 +1476,15 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         warm::Wait::Background { queued: true }
     };
     let sent = crate::deliver_task_waiting(w.clone(), agent, record, text, wait).await;
+    if sent.is_ok() && carry.is_some() {
+        let _ = w.history.db().map(|db| super::quota_fallback::carried(&db, &bot.id));
+    }
+    if sent.is_ok() && !merging.is_empty() {
+        let _ = super::write(&w.history, |ctx| rules::merged(ctx, &merging, item.id, record));
+    }
+    if sent.is_ok() && !riding.is_empty() {
+        let _ = super::write(&w.history, |ctx| rules::rode(ctx, &riding, Some(item.id), record));
+    }
     if item.recoverable {
         let settled = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));
         if sent.as_ref().is_ok_and(|receipt| receipt.started != Some(false)) && sent_full_notes { let _ = super::noted(&w.history,&bot.id,&key); }
@@ -1245,6 +1541,7 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     let at = now();
     let mut flags: Vec<(&str, String, String)> = Vec::new();
     let mut gemini_probes: Vec<(usize, String, Option<(String, bool)>)> = Vec::new();
+    let mut quota_errors: Vec<(usize, Bot, String, super::quota_fallback::QuotaEvent, String)> = Vec::new();
     {
         let Ok(db) = w.history.db() else {
             return;
@@ -1275,6 +1572,13 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else {
                 continue;
             };
+            // A bot's agent stopped on its provider's quota error.
+            if let Some(status) = agent.status.as_ref().filter(|status| status.state == "error")
+                && let Ok(Who::Bot(bot)) = super::of_launch(&db, key)
+                && let Some(event) = quota_error(&db, &bot, agent, at)
+            {
+                quota_errors.push((idx, *bot, key.to_owned(), event, status.msg.clone()));
+            }
             if crate::gemini_agent::status::known(w.history.file(), key)
                 && let Some(status) = agent.status.as_ref()
                 && (status.state == "working"
@@ -1402,6 +1706,39 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
         }
     }
 
+    for (idx, bot, key, event, reason) in quota_errors {
+        let decision = super::write(&w.history, |ctx| {
+            super::quota_fallback::on_quota(ctx, &bot, Some(&key), &event, &reason)
+        });
+        if matches!(decision, Ok(super::quota_fallback::Decision::Switched(_) | super::quota_fallback::Decision::Stopped)) {
+            let _ = w.core.end(&agents[idx]).await;
+            kick();
+        }
+    }
+    // Bots whose quota wait is over go back to their own model once idle: their fallback agent is ended, and the
+    // next delivery starts the saved one. An agent that works or waits at a prompt keeps its bot where it is.
+    let working: Vec<String> = w.history.db().ok().map(|db| {
+        agents.iter()
+            .filter(|agent| agent.require_live().is_ok()
+                && agent.status.as_ref().is_some_and(|status| matches!(status.state.as_str(), "working" | "running" | "blocked")))
+            .filter_map(|agent| match super::of_launch(&db, agent.launch_key()?) {
+                Ok(Who::Bot(bot)) => Some(bot.id),
+                _ => None,
+            })
+            .collect()
+    }).unwrap_or_default();
+    let back = super::write(&w.history, |ctx| super::quota_fallback::due_back(ctx, &working)).unwrap_or_default();
+    for id in &back {
+        if let Ok(Some(bot)) = w.history.db().map(|db| super::one(&db, id)).unwrap_or(Ok(None))
+            && let Some(index) = agent_of(&w.history, &hello.core.id, &agents, &bot)
+        {
+            let _ = w.core.end(&agents[index]).await;
+        }
+    }
+    if !back.is_empty() {
+        kick();
+    }
+
     // Recover Gemini CLI sessions stuck working after a cancelled/refused turn, or detect mid-session expired auth.
     for (idx, key, owned) in gemini_probes {
         let agent = &agents[idx];
@@ -1498,6 +1835,28 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
 mod tests {
     use super::*;
     use crate::bots::{Settings, plans::When, testing};
+
+    #[test]
+    fn bot_without_a_model_uses_the_fleet_default() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let (template, catalog) = testing::codex_catalog(&history);
+        let bot = testing::bot(&history, "Main");
+        let none = Default::default();
+        let defaults = [("codex".to_owned(), "gpt-6.2-sol".to_owned())].into();
+        assert_eq!(bot_model(&bot, &template, &catalog, &none).as_deref(), Some("gpt-6.1-sol"));
+        assert_eq!(bot_model(&bot, &template, &catalog, &defaults).as_deref(), Some("gpt-6.2-sol"));
+        let provider = Bot { model: "@provider-default".into(), ..bot };
+        assert_eq!(bot_model(&provider, &template, &catalog, &defaults), None);
+    }
+
+    #[test]
+    fn a_bots_own_model_beats_the_fleet_default() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        let (template, catalog) = testing::codex_catalog(&history);
+        let bot = Bot { model: "gpt-6.1-sol".into(), ..testing::bot(&history, "Main") };
+        let defaults = [("codex".to_owned(), "gpt-6.2-sol".to_owned())].into();
+        assert_eq!(bot_model(&bot, &template, &catalog, &defaults).as_deref(), Some("gpt-6.1-sol"));
+    }
 
     #[test]
     fn delayed_direct_replies_reach_chat_once_without_replaying_the_task() {
@@ -1715,6 +2074,27 @@ mod tests {
             ),
             "Standing instructions for this whole conversation:\nBe brief.\n\n[Message from the bot Infra, passed on by SwarmHub] ask #1\nHi"
         );
+    }
+
+    #[test]
+    fn only_the_main_bot_may_set_or_clear() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let (jarvis, infra) = (
+            testing::session(&history, "Jarvis", "t7"),
+            testing::session(&history, "Infra", "t8"),
+        );
+        let set = Settings::default();
+        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask));
+        let put = || Ask::FleetNoteSet { key: "model".into(), text: "Use gpt-6.2-sol".into() };
+        let only = "Only the main bot or the person can change fleet notes.";
+        assert_eq!(run(&infra, put()).unwrap_err(), only);
+        assert_eq!(run(&infra, Ask::FleetNoteClear { key: "model".into() }).unwrap_err(), only);
+        assert!(run(&jarvis, put()).is_ok());
+        assert_eq!(run(&infra, Ask::FleetNoteList).unwrap(), "model: Use gpt-6.2-sol (Jarvis)");
+        assert_eq!(run(&infra, Ask::FleetNoteClear { key: "model".into() }).unwrap_err(), only);
+        assert!(run(&jarvis, Ask::FleetNoteClear { key: "model".into() }).is_ok());
+        assert_eq!(run(&infra, Ask::FleetNoteList).unwrap(), "There are no fleet notes.");
+        assert_eq!(run(&jarvis, Ask::FleetNoteSet { key: "BAD".into(), text: "x".into() }).unwrap_err(), "A fleet note key is 1 to 32 lowercase letters, digits or dashes.");
     }
 
     #[test]

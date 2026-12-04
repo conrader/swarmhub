@@ -117,6 +117,29 @@ pub(crate) fn readings(db: &Connection, core: &str) -> rusqlite::Result<Vec<Quot
     })?.collect()
 }
 
+/// The providers whose saved reading says a window is used up, and when that window resets (ms). A full
+/// window without a reset time, or one whose reset has passed, counts no more.
+pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut query = db.prepare("SELECT reading FROM codex_quota")?;
+    let readings = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for quota in readings.iter().filter_map(|json| serde_json::from_str::<Quota>(json).ok()) {
+        let resets = [&quota.primary, &quota.secondary]
+            .into_iter()
+            .flatten()
+            .filter(|window| window.used_percent >= 100)
+            .filter_map(|window| window.resets_at?.checked_mul(1_000))
+            .filter(|ms| *ms > now_ms)
+            .max();
+        if let Some(until) = resets {
+            out.push((quota.provider, until));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +172,17 @@ mod tests {
         let db = history.db().unwrap();
         let saved = readings(&db, "core").unwrap();
         assert_eq!((saved.len(), saved[0].provider.as_str(), saved[0].secondary.as_ref().unwrap().used_percent), (1, "Codex", 7));
+    }
+
+    #[test]
+    fn a_codex_reading_at_100_percent_counts_until_its_window_resets() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let launch = crate::bots::testing::session(&history, "Agent", "t1");
+        save_codex(history.file(), &launch, &json!({"accountId":"A","rateLimitsByLimitId":{"codex":{
+            "primary":{"usedPercent":100,"resetsAt":2_000},"secondary":{"usedPercent":40,"resetsAt":9_000}}}})).unwrap();
+        let db = history.db().unwrap();
+        assert_eq!(exhausted(&db, 1_000_000).unwrap(), [("Codex".to_owned(), 2_000_000)]);
+        assert!(exhausted(&db, 2_000_000).unwrap().is_empty(), "the window has reset");
     }
 
     #[test]

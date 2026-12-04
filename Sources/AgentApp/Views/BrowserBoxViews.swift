@@ -227,6 +227,8 @@ struct BrowserBoxContent: View {
     let openWindow: (() -> Void)?
     @EnvironmentObject private var store: AppStore
     @StateObject private var model: BrowserBoxModel
+    /// The server's On/Off, offered while the box is off there.
+    @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
     @State private var importProblem: String?
 
@@ -238,17 +240,23 @@ struct BrowserBoxContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
-            if let state = model.state, state == .unavailable || state == .unknownBot || state == .off {
-                Text(state == .off ? "Turn on the Browser Box for this server with `swarmhub-herdr service browser enable`." : state.label)
-                    .font(.callout).foregroundStyle(.secondary)
+            if model.state == .off {
+                BrowserBoxTurnOn(model: serverSwitch)
+            } else if let state = model.state, state == .unavailable || state == .unknownBot {
+                Text(state.label).font(.callout).foregroundStyle(.secondary)
             } else {
                 controls
                 screen
             }
+            BrowserBoxSwitchNotes(model: serverSwitch)
             if let problem = model.problem { Text(problem).font(.caption).foregroundStyle(.red) }
         }
+        .browserBoxRootfulQuestion(serverSwitch)
+        // Read the bot's box at once when the server's box was just turned on, instead of at the next poll.
+        .onChange(of: serverSwitch.status?.enabled) { _, on in if on == true { Task { await model.refresh() } } }
         .task {
             model.client = { [store, server] in try store.herdrClient(for: server) }
+            serverSwitch.client = model.client
             await model.follow()
         }
         .onDisappear { model.viewer.disconnect() }
