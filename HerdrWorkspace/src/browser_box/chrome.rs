@@ -1,5 +1,9 @@
-//! Konrad's own Chrome as the holder bot's browser: the per-bot mode and the pairing store.
+//! Konrad's own Chrome as the holder bot's browser: the per-bot mode, the pairing store, the extension's
+//! connection (`Link`), and the CDP shim with its endpoint on `cdp.sock`.
 
+pub(crate) mod endpoint;
+#[cfg(test)]
+mod endpoint_tests;
 pub(crate) mod pairing;
 #[cfg(test)]
 mod pairing_tests;
@@ -45,9 +49,7 @@ pub(crate) enum Mode {
 #[allow(dead_code)]
 pub(crate) type ModeOf = Arc<dyn Fn(&str) -> Mode + Send + Sync>;
 
-#[allow(dead_code)]
 pub(crate) const NOT_CONNECTED: &str = "Konrad's Chrome isn't connected (open Chrome on the Mac).";
-#[allow(dead_code)]
 pub(crate) const DISCONNECTED: &str = "Konrad's Chrome disconnected during this call; try again.";
 #[allow(dead_code)]
 pub(crate) const NO_UPLOAD: &str = "browser_file_upload is not available in Konrad's Chrome yet.";
@@ -134,6 +136,8 @@ struct State {
     attached: usize,
     unpause_note: Option<String>,
     request: Option<(PairingRequest, oneshot::Sender<bool>)>,
+    /// Chrome's user agent, from the connected extension's first message.
+    user_agent: Option<String>,
 }
 
 /// The extension's connection, one per server (`Boxes.chrome`). The state sits behind a plain mutex that is
@@ -207,6 +211,11 @@ impl Link {
                 Err(DISCONNECTED.into())
             }
         }
+    }
+
+    /// The connected Chrome's user agent, when its extension said it.
+    pub(crate) fn user_agent(&self) -> Option<String> {
+        self.state.lock().unwrap().user_agent.clone()
     }
 
     /// The extension's events, and `{"event":"gone"}` each time its socket drops.
@@ -309,7 +318,10 @@ impl Link {
 
     /// An authenticated socket starts: it replaces (closes) the older one. Returns its generation and what to
     /// send it. Also a test's fake extension.
-    pub(super) fn connect(&self) -> (u64, mpsc::UnboundedReceiver<String>) {
+    pub(super) fn connect(
+        &self,
+        user_agent: Option<String>,
+    ) -> (u64, mpsc::UnboundedReceiver<String>) {
         let (out, receiver) = mpsc::unbounded_channel();
         let mut state = self.state.lock().unwrap();
         self.drop_conn(&mut state);
@@ -320,6 +332,7 @@ impl Link {
             out,
             pending: HashMap::new(),
         });
+        state.user_agent = user_agent;
         (generation, receiver)
     }
 
@@ -380,6 +393,7 @@ impl Link {
             state.paused = false;
             state.paused_since_ms = None;
             state.attached = 0;
+            state.user_agent = None;
             let _ = self.events.send(json!({"event":"gone"}));
         }
     }

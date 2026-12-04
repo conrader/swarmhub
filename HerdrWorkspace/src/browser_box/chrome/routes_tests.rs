@@ -249,14 +249,20 @@ async fn hello_with_a_token_connects() {
     let r = rig(&["ana"]).await;
     let token = r.paired_token();
     let mut socket = r.open().await;
+    let agent = "Mozilla/5.0 (Macintosh) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.86 Safari/537.36";
     send(
         &mut socket,
-        json!({"type":"hello","token":token,"version":"1.0.0"}),
+        json!({"type":"hello","token":token,"version":"1.0.0","userAgent":agent}),
     )
     .await;
     assert_eq!(
         recv(&mut socket).await,
         Some(json!({"type":"welcome","bot":"ana","group":"SwarmHub · ana"}))
+    );
+    // Chrome's user agent is kept for the CDP endpoint (`Browser.getVersion`, `/json/version`).
+    assert_eq!(
+        r.w.browser_boxes.chrome.user_agent().as_deref(),
+        Some(agent)
     );
     let status = r.status().await;
     assert_eq!(status["connected"], true, "{status}");
@@ -619,7 +625,7 @@ async fn calls_go_over_the_socket() {
 #[tokio::test(start_paused = true)]
 async fn call_times_out_and_drop_fails_pending() {
     let link = Arc::new(super::Link::default());
-    let (generation, mut out) = link.connect();
+    let (generation, mut out) = link.connect(None);
     let call = |method: &'static str| {
         let link = link.clone();
         tokio::spawn(async move { link.call(method, json!({})).await })
@@ -667,6 +673,7 @@ async fn silence_closes_after_sixty_seconds() {
         incoming,
         outgoing,
         json!({"type":"welcome"}),
+        None,
     ));
     assert!(matches!(from_server.recv().await, Some(Frame::Text(_))));
     assert!(link.status().connected);

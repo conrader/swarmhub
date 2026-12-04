@@ -1096,8 +1096,8 @@ pub(crate) fn asked(history: crate::history::History) -> Asked {
     })
 }
 
-/// Opens the agents' browser socket, stops boxes left by an earlier run (starts wait for that), then
-/// stops idle boxes every minute.
+/// Opens the agents' browser socket and Chrome's CDP endpoint (`cdp.sock`), stops boxes left by an earlier
+/// run (starts wait for that), then stops idle boxes every minute.
 pub(crate) fn start_serving(w: Workspace) {
     w.browser_boxes.set_present(present(w.history.clone(), data(&w).to_path_buf()));
     w.browser_boxes.set_asked(asked(w.history.clone()));
@@ -1110,6 +1110,9 @@ pub(crate) fn start_serving(w: Workspace) {
     let cleanup = w.browser_boxes.cleanup_at_start(data(&w).to_path_buf());
     if let Err(error) = relay::listen(w.clone()) {
         eprintln!("SwarmHub agents have no browser tool: {error}");
+    }
+    if let Err(error) = chrome::endpoint::listen(data(&w), w.browser_boxes.chrome.clone()) {
+        eprintln!("Konrad's Chrome cannot be a bot's browser: {error}");
     }
     tokio::spawn(async move {
         cleanup.await;

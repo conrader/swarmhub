@@ -27,6 +27,7 @@ const FIRST_MESSAGE: Duration = Duration::from_secs(10);
 /// The extension pings every 20 s; a socket silent this long is closed (a sleeping Mac).
 const SILENCE: Duration = Duration::from_secs(60);
 const MAC_CHARS: usize = 64;
+const USER_AGENT_CHARS: usize = 512;
 
 pub(crate) const NOT_PAIRED: &str =
     "This Chrome is not paired with this server any more. Pair it again in the SwarmHub app.";
@@ -45,11 +46,25 @@ enum First {
         #[allow(dead_code)]
         #[serde(default)]
         version: String,
+        /// Chrome's `navigator.userAgent`, for the CDP endpoint's `Browser.getVersion`.
+        #[serde(default, rename = "userAgent")]
+        user_agent: Option<String>,
     },
     Pair {
         code: String,
         mac: String,
+        #[serde(default, rename = "userAgent")]
+        user_agent: Option<String>,
     },
+}
+
+/// The user agent as the extension said it, when it is plausible: 1 to 512 characters, no control characters.
+fn user_agent(said: Option<String>) -> Option<String> {
+    said.map(|agent| agent.trim().to_owned()).filter(|agent| {
+        !agent.is_empty()
+            && agent.chars().count() <= USER_AGENT_CHARS
+            && !agent.chars().any(char::is_control)
+    })
 }
 
 pub(super) async fn upgrade(
@@ -128,7 +143,11 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
         return refuse(socket, BAD_FIRST).await;
     };
     match first {
-        First::Hello { token, .. } => {
+        First::Hello {
+            token,
+            user_agent: agent,
+            ..
+        } => {
             let paired = w
                 .history
                 .db()
@@ -148,10 +167,15 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
                 stream,
                 sink,
                 json!({"type":"welcome","bot":name,"group":group_title(&name)}),
+                user_agent(agent),
             )
             .await;
         }
-        First::Pair { code, mac } => {
+        First::Pair {
+            code,
+            mac,
+            user_agent: agent,
+        } => {
             let mac = mac.trim().to_owned();
             if mac.is_empty()
                 || mac.chars().count() > MAC_CHARS
@@ -212,6 +236,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
                 stream,
                 sink,
                 json!({"type":"paired","token":token,"bot":name,"group":group_title(&name)}),
+                user_agent(agent),
             )
             .await;
         }
@@ -220,12 +245,17 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
 
 /// The authenticated session: calls out, answers and events in, closed when the extension goes silent, when
 /// a newer socket takes over, or on unpair. Generic over the socket's halves so a test can drive it in memory.
-pub(super) async fn run<I, O>(link: Arc<Link>, mut incoming: I, mut outgoing: O, hello: Value)
-where
+pub(super) async fn run<I, O>(
+    link: Arc<Link>,
+    mut incoming: I,
+    mut outgoing: O,
+    hello: Value,
+    user_agent: Option<String>,
+) where
     I: Stream<Item = Result<Message, axum::Error>> + Unpin,
     O: Sink<Message> + Unpin,
 {
-    let (generation, mut out) = link.connect();
+    let (generation, mut out) = link.connect(user_agent);
     if outgoing
         .send(Message::Text(hello.to_string().into()))
         .await

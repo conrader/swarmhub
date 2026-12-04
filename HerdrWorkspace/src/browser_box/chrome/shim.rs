@@ -1,5 +1,5 @@
 //! The CDP shim: makes the extension's per-tab `chrome.debugger` sessions look like a whole browser to
-//! Playwright's `connectOverCDP`. A pure state machine; the endpoint on `cdp.sock` (Task 4) does the IO.
+//! Playwright's `connectOverCDP`. A pure state machine; the endpoint on `cdp.sock` (`endpoint`) does the IO.
 //!
 //! Ported from the Playwright MCP Bridge relay, `CDPRelayServer` in `src/extension/cdpRelay.ts` of
 //! https://github.com/microsoft/playwright-mcp (commit d142f13d8011bb8b11bc90e8d468688a5ee11964; now
@@ -25,10 +25,7 @@
 //! `addCookies()` and `clearCookies()` (browser-level `Storage.*` is refused), and `Browser.setDockTile`
 //! (Playwright's app mode only) is refused.
 //!
-//! `Browser.getVersion` leaves `userAgent` empty: the extension's hello does not carry one yet (Task 4/7).
-
-// Task 4 wires the shim to its endpoint on `cdp.sock`.
-#![allow(dead_code)]
+//! `Browser.getVersion` answers the user agent the extension's first message named (`userAgent`), or "".
 
 use super::DISCONNECTED;
 use serde_json::{Map, Value, json};
@@ -161,6 +158,7 @@ const DEFAULT_CONTEXT: &str = "swarmhub-chrome";
 
 pub(crate) struct Shim {
     product: String,
+    user_agent: String,
     auto_attach: bool,
     /// Attached tabs, by tab id. Only these are ever named to the extension or the client.
     tabs: BTreeMap<u64, Tab>,
@@ -188,6 +186,7 @@ impl Shim {
     pub(crate) fn new(product: &str) -> Self {
         Shim {
             product: product.to_owned(),
+            user_agent: String::new(),
             auto_attach: false,
             tabs: BTreeMap::new(),
             children: HashMap::new(),
@@ -198,6 +197,12 @@ impl Shim {
             next_token: 0,
             next_request: 0,
         }
+    }
+
+    /// The user agent `Browser.getVersion` answers.
+    pub(crate) fn with_user_agent(mut self, user_agent: &str) -> Self {
+        user_agent.clone_into(&mut self.user_agent);
+        self
     }
 
     /// A CDP message from the client (Playwright).
@@ -321,7 +326,7 @@ impl Shim {
                 "protocolVersion": "1.3",
                 "product": self.product,
                 "revision": "",
-                "userAgent": "",
+                "userAgent": self.user_agent,
                 "jsVersion": "",
             }),
             // Downloads stay in the Mac's Downloads folder.
