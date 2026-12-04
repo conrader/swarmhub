@@ -100,27 +100,25 @@ struct ChoiceFallback: Equatable, Hashable {
 
     /// Both lines, valid: the default names one of the options (its text, any case, or its number from 1) and the
     /// deadline is from 1 minute to 7 days. Anything less is no default, and the lines stay in the question.
-    /// With no `default:` line, a `recommended:` one stands in, but only for an option that needs nobody's consent:
-    /// otherwise the card stays open (`card_defaults.rs` reads the same way).
+    /// Only a `default:` line makes a default: a `recommended:` one is a mark and is never sent.
     static func read(_ prompt: [String], options: [String]) -> ChoiceFallback? {
-        var chosen: String?, minutes: Int?, defaulted = false
+        var chosen: String?, minutes: Int?
         for line in prompt {
             guard let (key, value) = field(line) else { continue }
             switch key {
             case "deadline": minutes = duration(value)
-            case "default": (chosen, defaulted) = (named(value, options: options), true)
+            case "default": chosen = named(value, options: options)
             default: break
             }
         }
-        if !defaulted, let recommended = recommended(prompt, options: options) { chosen = recommended }
         guard let chosen, let minutes, (1...7 * 24 * 60).contains(minutes) else { return nil }
-        let fallback = ChoiceFallback(option: chosen, minutes: minutes)
-        return defaulted || !fallback.needsConsent ? fallback : nil
+        return ChoiceFallback(option: chosen, minutes: minutes)
     }
 
-    /// The option a `recommended:` line names, if any.
+    /// The option the last `recommended:` line names, as the server reads it: a last line that names no option
+    /// means no recommendation.
     static func recommended(_ prompt: [String], options: [String]) -> String? {
-        prompt.compactMap { line in field(line).flatMap { $0.key == "recommended" ? named($0.value, options: options) : nil } }.last
+        prompt.last { field($0)?.key == "recommended" }.flatMap { field($0).flatMap { named($0.value, options: options) } }
     }
 
     /// The option a field's value names: its text (any case, quotes dropped) or its number from 1.
@@ -272,15 +270,14 @@ enum ChatCardParser {
                 if let option = listItem(line) { options.append(option) } else { prompt.append(line.trimmingCharacters(in: .whitespaces)) }
             }
             if language.lowercased() == "choices-multiple", closed, options.count >= 2, Set(options).count == options.count {
-                return .multiChoices(prompt: prompt.joined(separator: " "), options: options)
+                // Bots name a pick on every card; a multiple choice has none to mark, so the line just goes.
+                return .multiChoices(prompt: prompt.filter { ChoiceFallback.field($0)?.key != "recommended" }.joined(separator: " "), options: options)
             }
             // The default and its deadline are read only from a closed fence: a streaming card is not yet final.
             let fallback = closed ? ChoiceFallback.read(prompt, options: options) : nil
             let recommended = closed ? ChoiceFallback.recommended(prompt, options: options) : nil
-            // A card whose recommendation needs consent is a plain open question: its deadline line goes too.
-            let defaulted = prompt.contains { ChoiceFallback.field($0)?.key == "default" }
-            if fallback != nil || (recommended != nil && !defaulted) { prompt = prompt.filter { ChoiceFallback.field($0) == nil } }
-            else if recommended != nil { prompt = prompt.filter { ChoiceFallback.field($0)?.key != "recommended" } }
+            if fallback != nil { prompt = prompt.filter { ChoiceFallback.field($0)?.key != "default" && ChoiceFallback.field($0)?.key != "deadline" } }
+            if recommended != nil { prompt = prompt.filter { ChoiceFallback.field($0)?.key != "recommended" } }
             return language.lowercased() == "choices" && options.count >= 2 ? .choices(prompt: prompt.joined(separator: " "), options: options, fallback: fallback, recommended: recommended) : .code(language: language, body: body.joined(separator: "\n"))
         case "page-draft":
             let json = body.joined(separator: "\n")

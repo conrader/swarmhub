@@ -27,12 +27,12 @@ pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks
 /// In the standing note of every bot (0.8.150: one unanswered card stopped the whole chain overnight): decide what
 /// is routine, leave a one-line record of it, ask only about the four kinds of thing that need the person, and name a
 /// recommendation on every card (`card_defaults` makes a safe one the default when a deadline has no `default:`).
-pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\". Beyond the yeses above, ask only about the irreversible, security, outward acts (push to main, publish, live servers) or a broken plan.\n";
+pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\". Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix.\n\
 - Every `choices` card names `recommended: OPTION`; a blocking one ends with `default: SAFE OPTION` + `deadline: 45m`; unanswered, SwarmHub sends it only if exactly hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z). When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; they close after 24 h unless `bot card keep ID`.\n";
 
-/// A reply that holds a `choices` card with both a `default:` (or `recommended:`) and a `deadline:` line: by the
-/// standing note, a question that blocks work. The app checks the default names an option; here the two lines are enough.
+/// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
+/// question that blocks work. The app checks the default names an option; here the two lines are enough.
 pub(crate) fn blocks_work(text: &str) -> bool {
     let mut inside = false;
     let (mut default, mut deadline) = (false, false);
@@ -51,7 +51,7 @@ pub(crate) fn blocks_work(text: &str) -> bool {
             continue;
         }
         let key = trimmed.split_once(':').map(|(key, _)| key.trim().to_ascii_lowercase());
-        default |= matches!(key.as_deref(), Some("default" | "recommended"));
+        default |= key.as_deref() == Some("default");
         deadline |= key.as_deref() == Some("deadline");
     }
     false
@@ -172,7 +172,7 @@ pub(crate) fn standing(
     }
     if bot.takes_initiative {
         note.push_str(&format!(
-            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake; include reviewer & report in WHAT). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. Runs with app closed; no separate promise needed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
+            "- Plan a check-in via MCP `checkin_schedule` or `{cmd} checkin in 30m \"WHAT\"` (at 17:00, every 2h, every weekday at 9:00, or `ci PR_URL` for zero-token GitHub CI failure wake; include reviewer & report in WHAT). Jobs started with sb-codejob and helpers tell you when they end: do not plan a check-in for them, except one late backstop (about twice the expected time) for a long job. Works with the app closed. `{cmd} checkin list`, `{cmd} checkin cancel ID`.\n"
         ));
     }
     note.push_str(&format!(
@@ -193,15 +193,15 @@ pub(crate) fn standing(
             note.push('.');
         }
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
-        note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals, warm starts and peer messages. Direct person chats still work. `bot list` / MCP `bot_list` marks sleeping bots live.");
+        note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
     }
     if bot.main && bot.takes_initiative {
-        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent waiting at a prompt, a helper that stopped without an answer, a hand-off nobody accepted, a server that cannot be reached, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. Only one bot asks the person for any decision or `choices` card: never duplicate a peer's choice card, and tell the peer in your bot reply when you put the choice card in your chat.");
-        note.push_str("\n- Proactively look for ways to improve how work gets done here (clearer bot/helper splits, check-ins, automation, or fixing recurring friction): make reversible ones yourself (a ruling); propose the rest.");
+        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. At every autonomy level, unasked work that sends, deletes, spends or reaches outside SwarmHub (messages, routines that message people, code sent to another AI vendor): only with the person's yes. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
+        note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
         if connected_ais.len() >= 2 {
             let ais = connected_ais.iter().map(|name| line(name)).collect::<Vec<_>>().join(", ");
             note.push_str(&format!(
-                "\n- Multiple AIs are connected here ({ais}): for non-trivial code, plans, or risky changes, run a cross-AI review (a second AI reviewing the author's work via a reviewer bot, helper, or command reviewer) to catch blind spots; it needs no yes."
+                "\n- Multiple AIs are connected here ({ais}): once the person has turned cross-AI review on, run it on merge diffs (a second AI via a reviewer bot, helper or command reviewer); otherwise offer it."
             ));
         }
     }
@@ -598,7 +598,7 @@ mod tests {
         );
         assert!(
             main_multi.contains("Multiple AIs are connected here (Claude, Codex)")
-                && main_multi.contains("run a cross-AI review")
+                && main_multi.contains("turned cross-AI review on")
         );
         assert!(crate::core::validate_task(&main_multi).is_ok());
         let non_main_multi = standing(
@@ -789,28 +789,31 @@ mod tests {
     fn every_bot_decides_routine_ambiguities_itself_and_names_a_recommendation() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
+        let brake = "At every autonomy level, unasked work that sends, deletes, spends or reaches outside SwarmHub (messages, routines that message people, code sent to another AI vendor): only with the person's yes.";
         for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
             for bot in &all {
-                let note = standing(bot, &all, "swarmhub-herdr", true, level, &[], "");
+                let note = standing(bot, &all, "swarmhub-herdr", true, level, &["Claude".into(), "Codex".into()], "");
                 for said in [
                     "Decide routine ambiguities yourself",
                     "\"Decided: WHAT, because WHY; if wrong: COST\"",
                     "`mission_note`",
-                    "irreversible, security, outward acts (push to main, publish, live servers) or a broken plan",
+                    "irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan",
                     "`recommended: OPTION`",
                 ] {
                     assert!(note.contains(said), "{level:?} {said}");
                 }
+                // The main bot keeps a brake on unasked outward work at every level of autonomy.
+                assert_eq!(note.contains(brake), bot.main, "{level:?} {}", bot.name);
                 assert!(crate::core::validate_task(&note).is_ok());
             }
         }
-        // The main bot runs a cross-AI review and makes small reversible improvements itself.
-        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Balanced, &["Claude".into(), "Codex".into()], "");
-        assert!(main.contains("run a cross-AI review") && !main.contains("propose cross-AI review"), "{main}");
-        assert!(main.contains("make reversible ones yourself (a ruling); propose the rest.") && !main.contains("Start other work that changes"), "{main}");
-        // A card whose recommendation stands in for its default blocks work too.
-        assert!(blocks_work("```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Hold\ndeadline: 45m\n```"));
-        assert!(!blocks_work("```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Hold\n```"));
+        let main = standing(&all[0], &all, "swarmhub-herdr", false, Autonomy::Full, &["Claude".into(), "Codex".into()], "");
+        // Improvements it makes itself are SwarmHub-internal settings that send nothing.
+        assert!(main.contains("change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest."), "{main}");
+        // Cross-AI review of merge diffs runs once the person has turned it on.
+        assert!(main.contains("once the person has turned cross-AI review on, run it on merge diffs") && !main.contains("actively propose"), "{main}");
+        // A recommendation is no default, so it does not make a card block work.
+        assert!(!blocks_work("```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Hold\ndeadline: 45m\n```"));
     }
 
     #[test]

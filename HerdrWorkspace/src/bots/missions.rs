@@ -1259,7 +1259,7 @@ pub(crate) fn standing(db: &rusqlite::Connection, bot: &Bot) -> rusqlite::Result
         None => "\n- You have no standing mission. A mission is a lasting direction you work on in cycles around the clock; unlike a goal it does not end. When the person gives you one, record it with MCP `mission_set` (objective, reason).".into(),
     };
     if bot.main {
-        line.push_str("\n- You are the person's chief of staff: the other bots' mission questions and stalled missions come to you first. `mission_board` shows every bot's mission. Answer what is yours to decide, bring the person only what he must decide, in one batch, and set or change a bot's mission with `mission_set` (`bot`, `objective`, `reason`) when his interest calls for it.");
+        line.push_str("\n- You are the person's chief of staff: the other bots' mission questions and stalled missions come to you first. `mission_board` shows every bot's mission. Answer what is yours to decide, bring the person only what he must decide, in one batch, and set or change a bot's mission with `mission_set` when his interest calls for it.");
     }
     Ok(line)
 }
