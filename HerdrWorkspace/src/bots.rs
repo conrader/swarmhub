@@ -113,6 +113,11 @@ pub(crate) struct Settings {
     pub auto_rotate_idle_context_tokens: u64,
     pub auto_rotate_idle_seconds: u64,
     pub stuck_waiting_goal_seconds: u64,
+    /// Chat-type trigger events wait until their trigger has had no new one for this long, then reach the owner as
+    /// one batch (`docs/superpowers/specs/2026-12-04-trigger-quiet-period-design.md`). 0: they never wait.
+    pub trigger_quiet_seconds: u64,
+    /// The longest a trigger event waits for the quiet period, so constant chatter cannot hold it forever.
+    pub trigger_quiet_max_seconds: u64,
     /// The fallback IANA time zone when the workspace person has no saved zone.
     pub timezone: String,
     /// The model a bot or helper of each program starts on when it has none of its own. Key: the program kind
@@ -150,6 +155,8 @@ impl Default for Settings {
             auto_rotate_idle_context_tokens: 150_000,
             auto_rotate_idle_seconds: 7200,
             stuck_waiting_goal_seconds: 7200,
+            trigger_quiet_seconds: 120,
+            trigger_quiet_max_seconds: 600,
             timezone: configured_server_timezone().unwrap_or_else(|| "UTC".to_owned()),
             default_models: std::collections::BTreeMap::new(),
             fallback_models: vec![FallbackModel {
@@ -161,7 +168,7 @@ impl Default for Settings {
 }
 
 /// The lowest and highest value each number may be set to.
-pub(crate) const BOUNDS: [(&str, u64, u64); 16] = [
+pub(crate) const BOUNDS: [(&str, u64, u64); 18] = [
     ("auto_rotate_context_tokens", 1, 100_000_000),
     ("auto_rotate_idle_context_tokens", 1, 100_000_000),
     ("auto_rotate_idle_seconds", 1, 31_536_000),
@@ -178,6 +185,8 @@ pub(crate) const BOUNDS: [(&str, u64, u64); 16] = [
     ("promises_per_bot", 0, 100),
     ("promise_grace_seconds", 30, 86_400),
     ("initiative_seconds", 30, 86_400),
+    ("trigger_quiet_seconds", 0, 600),
+    ("trigger_quiet_max_seconds", 60, 3_600),
 ];
 
 pub(crate) fn configured_server_timezone() -> Option<String> {

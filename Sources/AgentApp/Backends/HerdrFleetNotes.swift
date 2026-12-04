@@ -25,6 +25,10 @@ struct HerdrBotSettings: Decodable, Sendable, Equatable {
     struct Settings: Decodable, Sendable, Equatable {
         var defaultModels: [String: String]? = nil
         var fallbackModels: [HerdrFallbackModel]? = nil
+        /// How long chat-type trigger events wait for quiet before they wake their bot (0: off); nil on a server
+        /// from before 0.8.156.
+        var triggerQuietSeconds: Int? = nil
+        var triggerQuietMaxSeconds: Int? = nil
     }
     var settings: Settings
 }
@@ -55,6 +59,13 @@ extension HerdrClient {
     }
 
     nonisolated static func defaultModelsBody(_ models: [String: String]) -> [String: Any] { ["default_models": models] }
+
+    /// Sets the trigger quiet period. Only this setting is sent; the server merges it into the rest.
+    func saveTriggerQuiet(seconds: Int) async throws -> HerdrBotSettings {
+        try await post("/api/bots/settings", Self.triggerQuietBody(seconds: seconds))
+    }
+
+    nonisolated static func triggerQuietBody(seconds: Int) -> [String: Any] { ["trigger_quiet_seconds": seconds] }
 }
 
 /// The default model per program as a form edits them. Programs the app does not list are kept as the server has them.

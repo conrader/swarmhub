@@ -54,6 +54,31 @@ struct HerdrFleetNotesTests {
         #expect(older.settings.defaultModels == nil)
     }
 
+    // MARK: Trigger quiet period (0.8.156)
+
+    @Test func theQuietPeriodReadsFromSettingsAndHidesOnOlderServers() throws {
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let newer = try decoder.decode(HerdrBotSettings.self, from: Data(#"{"settings":{"trigger_quiet_seconds":120,"trigger_quiet_max_seconds":600},"bounds":{}}"#.utf8))
+        #expect(newer.settings.triggerQuietSeconds == 120 && newer.settings.triggerQuietMaxSeconds == 600)
+        let older = try decoder.decode(HerdrBotSettings.self, from: Data(#"{"settings":{"ask_seconds":600},"bounds":{}}"#.utf8))
+        #expect(older.settings.triggerQuietSeconds == nil)
+        let body = HerdrClient.triggerQuietBody(seconds: 90)
+        #expect(body.keys.sorted() == ["trigger_quiet_seconds"])
+        #expect(body["trigger_quiet_seconds"] as? Int == 90)
+    }
+
+    @Test func theQuietPeriodGetsTheServersSentence() {
+        let sentence = "trigger_quiet_seconds must be between 0 and 600."
+        #expect(HerdrFleetNotesSection.quietSeconds("120") == 120)
+        #expect(HerdrFleetNotesSection.quietSeconds(" 0 ") == 0)
+        #expect(HerdrFleetNotesSection.quietSeconds("601") == nil)
+        #expect(HerdrFleetNotesSection.quietSeconds("-1") == nil)
+        #expect(HerdrFleetNotesSection.quietSeconds("two") == nil)
+        #expect(HerdrFleetNotesSection.quietValidationMessage("601") == sentence)
+        #expect(HerdrFleetNotesSection.quietValidationMessage("") == sentence)
+        #expect(HerdrFleetNotesSection.quietValidationMessage("600") == nil)
+    }
+
     @Test func defaultModelsDraftKeepsUnknownProgramsAndDropsBlanks() {
         var draft = HerdrDefaultModelsDraft(["codex": "gpt-6", "future": "x-1"])
         draft.set("claude", " opus-5 ")
