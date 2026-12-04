@@ -167,3 +167,28 @@ extension AppStore {
     /// Called after every flush; the acknowledgement and the status line hang on it.
     func didFlushBurst(_ row: ChatMessage, rows: Int, bot: Bot, outcome: BurstOutcome) {}
 }
+
+/// The line under a message that was just sent: what became of it and how long it has been. It follows the message
+/// from the held burst to the first words of the reply and then goes, so a finished exchange looks as it always did.
+extension AppStore {
+    func deliveryStatusLine(for message: ChatMessage, now: Date) -> String? {
+        guard message.role == .user, !message.isDraftApproval, message.metadata[GoalKey.attempt] == nil,
+              message.metadata[HerdrBotRelay.Key.kind] == nil,
+              let bot = conversation(containing: message.id) as? Bot, bot.backend == .herdr, bot.sampleProfile == nil,
+              busyWaitLine(for: message, now: now) == nil else { return nil }
+        let elapsed = " · " + ActivityCopy.duration(now.timeIntervalSince(message.createdAt))
+        if message.metadata[QuickAckKey.held] != nil { return QuickAckCopy.received + elapsed }
+        let steer = message.metadata[SteerKey.steer]
+        if let steer, ["sent", "delivered", "server"].contains(steer) {
+            // A steer has no reply of its own: its line stays while the bot is still answering.
+            guard bot.messages.contains(where: \.isStreaming) else { return nil }
+            return QuickAckCopy.steered(bot.name) + (steer == "sent" ? elapsed : "")
+        }
+        if message.metadata[TurnWaitCopy.key] == "waiting" { return QuickAckCopy.queued + elapsed }
+        if let reply = bot.messages.first(where: { $0.role == .assistant && $0.metadata[TurnKey.forUser] == message.id.uuidString }),
+           reply.isStreaming, reply.content.isEmpty {
+            return QuickAckCopy.starting(bot.name) + elapsed
+        }
+        return nil
+    }
+}

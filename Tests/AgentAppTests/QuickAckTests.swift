@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -204,4 +206,71 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     bridge.release("Done.")
     try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty && ackPosts(bridge).count == 2 }
     #expect(ackPosts(bridge)[1].text.hasSuffix(QuickAckCopy.forward(ackLine)))
+}
+
+// MARK: - The status line and the sentence under the message
+
+@Test @MainActor func statusLineFollowsTheMessage() {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Ada", backend: .herdr); store.bots = [bot]
+    let start = Date(timeIntervalSince1970: 1_000_000)
+    let user = ChatMessage(role: .user, content: "go", createdAt: start)
+    bot.messages = [user]
+    let at = { (seconds: TimeInterval) in start.addingTimeInterval(seconds) }
+    let elapsed = { (seconds: TimeInterval) in " · " + ActivityCopy.duration(seconds) }
+
+    user.metadata[QuickAckKey.held] = "1"
+    #expect(store.deliveryStatusLine(for: user, now: at(0)) == "Received" + elapsed(0))
+    user.metadata[QuickAckKey.held] = nil
+    #expect(store.deliveryStatusLine(for: user, now: at(5)) == nil, "an idle row looks as it always did")
+
+    let reply = ChatMessage(role: .assistant, content: "", isStreaming: true, metadata: [TurnKey.forUser: user.id.uuidString])
+    bot.messages = [user, reply]
+    #expect(store.deliveryStatusLine(for: user, now: at(2)) == "Received → Ada is starting" + elapsed(2))
+    reply.content = "Sure"
+    #expect(store.deliveryStatusLine(for: user, now: at(3)) == nil, "the reply has begun")
+    reply.content = ""; reply.isStreaming = false; reply.turnState = .finished
+    #expect(store.deliveryStatusLine(for: user, now: at(3)) == nil, "the reply has finished")
+
+    let streaming = ChatMessage(role: .assistant, content: "working", isStreaming: true)
+    bot.messages = [streaming, user]
+    user.metadata[SteerKey.steer] = "sent"
+    #expect(store.deliveryStatusLine(for: user, now: at(4)) == "Received → added to Ada's current work" + elapsed(4))
+    user.metadata[SteerKey.steer] = "server"
+    #expect(store.deliveryStatusLine(for: user, now: at(4)) == "Received → added to Ada's current work")
+    user.metadata[SteerKey.steer] = "delivered"
+    #expect(store.deliveryStatusLine(for: user, now: at(9)) == "Received → added to Ada's current work")
+    user.metadata[SteerKey.steer] = nil
+
+    bot.messages = [user]
+    user.metadata[TurnWaitCopy.key] = "waiting"
+    #expect(store.deliveryStatusLine(for: user, now: at(3)) == "Queued · starts after its current step" + elapsed(3))
+    user.metadata[TurnWaitCopy.busyCore] = "1"
+    user.metadata[TurnWaitCopy.turnStarted] = String(start.timeIntervalSince1970)
+    #expect(store.busyWaitLine(for: user, now: at(3)) != nil)
+    #expect(store.deliveryStatusLine(for: user, now: at(3)) == nil, "the busy-wait line shows instead")
+    user.metadata[TurnWaitCopy.busyCore] = nil
+
+    // Not a direct Herdr chat message.
+    bot.messages = [ChatMessage(role: .assistant, content: "x"), user]
+    let other = ChatMessage(role: .assistant, content: "held", metadata: [QuickAckKey.held: "1"])
+    bot.messages.append(other)
+    #expect(store.deliveryStatusLine(for: other, now: at(1)) == nil)
+    user.metadata[GoalKey.attempt] = UUID().uuidString
+    #expect(store.deliveryStatusLine(for: user, now: at(3)) == nil)
+}
+
+@Test @MainActor func theRowShowsTheStatusAndTheBotsSentence() async throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Ada", backend: .herdr); store.bots = [bot]
+    let user = ChatMessage(role: .user, content: "add the step", metadata: [QuickAckKey.held: "1", QuickAckKey.sentence: ackLine])
+    bot.messages = [user]
+    let host = NSHostingView(rootView: MessageView(message: user).environmentObject(store).defaultAppStorage(store.defaults)
+        .environment(\.colorScheme, .dark).frame(width: 640, height: 160))
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 160), styleMask: [.borderless], backing: .buffered, defer: true)
+    window.isReleasedWhenClosed = false; window.contentView = host; host.frame = window.contentLayoutRect
+    let rendered = try await mountedText(host)
+    window.contentView = nil; window.close()
+    #expect(rendered.contains("Received"), "Rendered: \(rendered)")
+    #expect(rendered.contains("Homebrew step"), "Rendered: \(rendered)")
 }
