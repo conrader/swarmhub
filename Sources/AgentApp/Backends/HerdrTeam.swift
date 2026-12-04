@@ -50,6 +50,9 @@ extension HerdrClient {
         /// Every bot's revision, from a workspace that keeps them: the app reads the directory again only when one
         /// is newer than its synced copy (`TeamSync`).
         var botRevisions: [String: Int64]? = nil
+        /// Every open card and the recently asked ones, with why each closed, from a workspace that decides
+        /// (`card_life`). An older workspace sends none: the app reads the same rules from the chat.
+        var cards: [HerdrServerCard]? = nil
     }
 
     struct ServerSubtask: Decodable, Sendable, Equatable, Identifiable {

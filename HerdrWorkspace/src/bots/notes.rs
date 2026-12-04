@@ -25,7 +25,7 @@ pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks
 /// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
 /// release build), and a question that blocks work has a safe default (sent by `card_defaults` at its deadline).
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix.\n\
-- A `choices` card that blocks work gets two last lines, `default: SAFE OPTION` and `deadline: 45m`; if nobody answers, SwarmHub sends that option for the person, only if exactly hold|wait|postpone|not now [#N|vX.Y.Z], revert|roll back #N|vX.Y.Z, or \"don't merge|release|deploy|push|send [#N]\". Re-raise it at check-ins as \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card.\n";
+- Blocking `choices` card: end it with `default: SAFE OPTION` + `deadline: 45m`; unanswered, SwarmHub sends it only if exactly hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z). When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; they close after 24 h unless `bot card keep ID`.\n";
 
 /// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
 /// question that blocks work. The app checks the default names an option; here the two lines are enough.
@@ -158,7 +158,7 @@ pub(crate) fn standing(
              {cmd} bot ask NAME \"TEXT\"      ask; answer arrives later, do not poll\n  \
              {cmd} bot tell NAME \"TEXT\"     FYI; no answer comes\n  \
              {cmd} bot handoff NAME \"TEXT\"  delegate work; it reports back when done\n  \
-             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  run parallel/background work as a visible helper (not detached shell scripts) so live steps & steering show in the sidebar (pair with `helper after NAME \"NEXT\"`)\n  \
+             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  parallel/background work as a visible helper, not detached scripts; pair with `helper after NAME \"NEXT\"`\n  \
              The other bot knows nothing of this conversation: include all context. The person reads both chats. A bot message says how to answer it. Never answer a tell (FYI) — not even to say \"noted\".\n"
         ));
     } else {
@@ -542,7 +542,11 @@ mod tests {
         );
         assert!(!note.contains("You are the main bot"));
         assert!(note.len() < 4_500, "{} bytes", note.len());
-        assert!(note.contains("`default: SAFE OPTION`") && note.contains("deadline: 45m") && note.contains("Still waiting: QUESTION"));
+        // The exact grammar `card_defaults::safe_default` accepts; check-ins carry the "Still waiting" wording.
+        assert!(note.contains("`default: SAFE OPTION`") && note.contains("deadline: 45m"));
+        assert!(note.contains("hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z)"));
+        assert!(note.contains("When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply"));
+        assert!(note.contains("bot card withdraw ID") && note.contains("bot card keep ID"));
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.

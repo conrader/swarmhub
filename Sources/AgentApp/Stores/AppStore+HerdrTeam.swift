@@ -458,6 +458,8 @@ extension AppStore {
                 }
                 if !held { cursor = item.id }
             }
+            // After the page's replies are in: each card's state goes on its reply row.
+            if applyServerCards(page.cards, on: server) { changed = true }
             if changed || turns.saveFailing { save() }
             guard !turns.saveFailing else { return }
             if cursor != before { defaults.set(cursor, forKey: key) }

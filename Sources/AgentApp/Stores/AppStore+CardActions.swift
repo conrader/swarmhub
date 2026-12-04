@@ -86,6 +86,11 @@ extension AppStore {
                 if cards.count <= 1 { return (reply.content, false) }
             }
         }
+        // A choice that no longer holds (answered elsewhere, replaced, out of date, withdrawn) takes no answer.
+        if key.hasPrefix("picked."), ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index,
+                                                             now: now()) != nil {
+            return (nil, false)
+        }
         return (nil, true)
     }
 

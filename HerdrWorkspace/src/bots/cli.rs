@@ -19,6 +19,9 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot final-status ID TEXT     record one final status for the work of a capped exchange
   swarmhub-herdr bot accept ID                take over the work of a hand-off
   swarmhub-herdr bot decline ID REASON        refuse an ask or a hand-off
+  swarmhub-herdr bot card list                your `choices` cards that are still open
+  swarmhub-herdr bot card withdraw ID REASON  close your card that no longer applies (the person sees why)
+  swarmhub-herdr bot card keep ID             keep your card open past 24 hours
   swarmhub-herdr bot job submit KEY -         queue a managed fixture job from JSON on stdin
   swarmhub-herdr bot job review -             record evidence or reserve a fix from JSON on stdin
   swarmhub-herdr bot job review status ID     inspect a review lineage
@@ -153,6 +156,10 @@ pub(crate) enum Ask {
     FleetNoteSet { key: String, text: String },
     FleetNoteClear { key: String },
     FleetNoteList,
+    /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` cards (`card_life`).
+    CardList,
+    CardWithdraw { id: i64, reason: String },
+    CardKeep { id: i64 },
     GoalStatus,
     GoalReport {
         iteration: String,
@@ -417,6 +424,19 @@ fn parse(
             },
             _ => return Err("Use bot fleet-note set KEY TEXT, clear KEY or list.".into()),
         },
+        ("bot", "card") => {
+            const CARD: &str = "Use bot card list, bot card withdraw ID REASON, or bot card keep ID.";
+            let card = |word: &&str| id(Some(word)).map_err(|_| "Give the number of the card, as in `bot card keep 12` (see `bot card list`).".to_owned());
+            match rest {
+                ["list"] => Ask::CardList,
+                ["keep", number] => Ask::CardKeep { id: card(number)? },
+                ["withdraw", number, words @ ..] => Ask::CardWithdraw {
+                    id: card(number)?,
+                    reason: text(words, "Say why the card no longer applies.")?,
+                },
+                _ => return Err(CARD.into()),
+            }
+        }
         ("bot", "completion") => {
             let event_id = |id: &str| {
                 super::completions::valid_id(id)
@@ -682,6 +702,17 @@ mod tests {
                      "tell --fyi --event-id bad/key B x", "tell --fyi --event-id"] {
             assert!(parsed("bot", line).is_err());
         }
+    }
+
+    #[test]
+    fn reads_the_card_commands() {
+        assert_eq!(ask("bot", "card list"), Ask::CardList);
+        assert_eq!(ask("bot", "card keep #12"), Ask::CardKeep { id: 12 });
+        assert_eq!(ask("bot", "card withdraw 12 0.8.154 shipped"), Ask::CardWithdraw { id: 12, reason: "0.8.154 shipped".into() });
+        for line in ["card", "card withdraw 12", "card keep", "card keep x", "card list 3", "card drop 12"] {
+            assert!(parsed("bot", line).is_err(), "{line}");
+        }
+        assert!(USAGE.contains("bot card withdraw ID REASON") && USAGE.contains("bot card keep ID"));
     }
 
     #[test]

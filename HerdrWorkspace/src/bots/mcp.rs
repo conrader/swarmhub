@@ -382,6 +382,12 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         },
         "fleet_note_clear" => cli::Ask::FleetNoteClear { key: required_str(args, "key")?.to_owned() },
         "fleet_note_list" => cli::Ask::FleetNoteList,
+        "card_list" => cli::Ask::CardList,
+        "card_withdraw" => cli::Ask::CardWithdraw {
+            id: required_id(args, "id")?,
+            reason: required_str(args, "reason")?.to_owned(),
+        },
+        "card_keep" => cli::Ask::CardKeep { id: required_id(args, "id")? },
         "mission_report" => {
             let outcome = required_str(args, "outcome")?.to_ascii_lowercase();
             if !matches!(outcome.as_str(), "progress" | "complete" | "no_progress" | "failed" | "blocked") {
@@ -860,6 +866,34 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
+            "name": "card_list",
+            "description": "List your `choices` cards that are still open, with their numbers.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "card_withdraw",
+            "description": "Close your own `choices` card that no longer applies (a new version, a decision made elsewhere). The person sees it greyed out with your reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "The card's number from card_list." },
+                    "reason": { "type": "string", "description": "Why it no longer applies, in a few words." }
+                },
+                "required": ["id", "reason"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "card_keep",
+            "description": "Keep your `choices` card open past 24 hours (cards close as out of date after a day).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "integer", "description": "The card's number from card_list." } },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "goal_status",
             "description": "Inspect this bot's current or latest server-side goal, including step count, spending budget, and active iteration token.",
             "inputSchema": {
@@ -1207,7 +1241,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 40);
+        assert_eq!(tools.len(), 43);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "bot_list",
@@ -1235,6 +1269,9 @@ mod tests {
             "fleet_note_set",
             "fleet_note_clear",
             "fleet_note_list",
+            "card_list",
+            "card_withdraw",
+            "card_keep",
             "helper_start",
             "helper_list",
             "helper_read",
