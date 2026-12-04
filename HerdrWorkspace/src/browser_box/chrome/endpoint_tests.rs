@@ -1,4 +1,4 @@
-use super::endpoint::{listen, socket_dir, socket_path};
+use super::endpoint::{listen, mint, revoke, socket_dir, socket_path};
 use super::{DISCONNECTED, Link, NOT_CONNECTED};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -10,20 +10,48 @@ use tokio::{
 };
 use tokio_tungstenite::{
     WebSocketStream, client_async,
-    tungstenite::{Message, protocol::frame::coding::CloseCode},
+    tungstenite::{self, Message, protocol::frame::coding::CloseCode},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.86 Safari/537.36";
-const BROWSER_URL: &str = "ws://127.0.0.1:9222/devtools/browser/swarmhub";
+const BROWSER_PATH: &str = "/devtools/browser/swarmhub";
 
 type Client = WebSocketStream<UnixStream>;
 
-/// The data folder and the endpoint listening in it.
-fn serve(link: &Arc<Link>) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    listen(dir.path(), link.clone()).unwrap();
-    dir
+/// The endpoint listening in a data folder, and the secret the session's `--cdp-endpoint` carries.
+struct Rig {
+    dir: tempfile::TempDir,
+    secret: String,
+}
+
+impl Rig {
+    fn new(link: &Arc<Link>) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        listen(dir.path(), link.clone()).unwrap();
+        Rig {
+            dir,
+            secret: mint(link),
+        }
+    }
+    fn data(&self) -> &Path {
+        self.dir.path()
+    }
+    /// A path under the current secret, as Playwright builds it from `http://127.0.0.1:9222/s/<secret>`.
+    fn under(&self, path: &str) -> String {
+        format!("/s/{}{path}", self.secret)
+    }
+    fn browser_url(&self) -> String {
+        format!("ws://127.0.0.1:9222{}", self.under(BROWSER_PATH))
+    }
+    async fn get(&self, path: &str) -> (String, String) {
+        get(self.data(), &self.under(path)).await
+    }
+    async fn open(&self) -> Client {
+        open_at(self.data(), &self.under(BROWSER_PATH))
+            .await
+            .expect("the browser socket opens")
+    }
 }
 
 /// A fake extension on the `Link`: it reports each call and answers it with `answer(method, params)`, the
@@ -83,9 +111,20 @@ async fn get(data: &Path, path: &str) -> (String, String) {
     (head.lines().next().unwrap().to_owned(), body.to_owned())
 }
 
-async fn open(data: &Path) -> Client {
+/// The browser socket at this path, or the HTTP status that refused it.
+async fn open_at(data: &Path, path: &str) -> Result<Client, u16> {
     let stream = UnixStream::connect(socket_path(data)).await.unwrap();
-    client_async(BROWSER_URL, stream).await.unwrap().0
+    match client_async(format!("ws://127.0.0.1:9222{path}"), stream).await {
+        Ok((client, _)) => Ok(client),
+        Err(tungstenite::Error::Http(response)) => Err(response.status().as_u16()),
+        Err(error) => panic!("unexpected handshake error: {error}"),
+    }
+}
+
+/// Nothing reached the fake extension.
+async fn no_calls(calls: &mut mpsc::UnboundedReceiver<(String, Value)>) {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(calls.try_recv().is_err(), "a call reached Chrome");
 }
 
 async fn send(client: &mut Client, message: Value) {
@@ -159,38 +198,130 @@ async fn attach_tab(client: &mut Client) {
 #[tokio::test]
 async fn json_version_names_the_browser_socket() {
     let link = Arc::new(Link::default());
-    let data = serve(&link);
+    let r = Rig::new(&link);
+    let version = |browser: &str| json!({"Browser":browser,"Protocol-Version":"1.3","webSocketDebuggerUrl":r.browser_url()});
 
     // Before the extension has said who it is, the version is unknown but the endpoint answers.
-    let (status, body) = get(data.path(), "/json/version").await;
+    let (status, body) = r.get("/json/version/").await;
     assert!(status.contains(" 200 "), "{status}");
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap(),
-        json!({"Browser":"Chrome/0","Protocol-Version":"1.3","webSocketDebuggerUrl":BROWSER_URL})
+        version("Chrome/0")
     );
 
     let _calls = fake_extension(&link, one_tab);
     for path in ["/json/version", "/json/version/"] {
-        let (status, body) = get(data.path(), path).await;
+        let (status, body) = r.get(path).await;
         assert!(status.contains(" 200 "), "{status}");
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap(),
-            json!({"Browser":"Chrome/131.0.6778.86","Protocol-Version":"1.3","webSocketDebuggerUrl":BROWSER_URL})
+            version("Chrome/131.0.6778.86")
         );
     }
     for path in ["/json/list", "/json"] {
-        let (status, body) = get(data.path(), path).await;
+        let (status, body) = r.get(path).await;
         assert!(status.contains(" 200 "), "{status}");
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!([]));
     }
 }
 
 #[tokio::test]
+async fn a_wrong_or_missing_secret_is_not_found() {
+    let link = Arc::new(Link::default());
+    let data = tempfile::tempdir().unwrap();
+    listen(data.path(), link.clone()).unwrap();
+    let mut calls = fake_extension(&link, one_tab);
+    let wrong = "0".repeat(64);
+
+    // No session has a secret yet: nothing is served.
+    let (status, _) = get(data.path(), &format!("/s/{wrong}/json/version/")).await;
+    assert!(status.contains(" 404 "), "{status}");
+    assert_eq!(
+        open_at(data.path(), &format!("/s/{wrong}{BROWSER_PATH}"))
+            .await
+            .err(),
+        Some(404)
+    );
+
+    let secret = mint(&link);
+    assert_eq!(secret.len(), 64);
+    assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
+    let near = format!("{}0", &secret[..63]);
+    for path in [
+        "/json/version".to_owned(),
+        "/json/list".to_owned(),
+        format!("/s/{wrong}/json/version/"),
+        format!("/s/{near}/json/version/"),
+        format!("/s/{secret}x/json/version/"),
+        "/s//json/version/".to_owned(),
+    ] {
+        let (status, _) = get(data.path(), &path).await;
+        assert!(status.contains(" 404 "), "{path}: {status}");
+    }
+    for path in [
+        BROWSER_PATH.to_owned(),
+        format!("/s/{wrong}{BROWSER_PATH}"),
+        format!("/s/{near}{BROWSER_PATH}"),
+    ] {
+        assert_eq!(open_at(data.path(), &path).await.err(), Some(404), "{path}");
+    }
+    no_calls(&mut calls).await;
+}
+
+#[tokio::test]
+async fn minting_again_rotates_the_secret() {
+    let link = Arc::new(Link::default());
+    let mut r = Rig::new(&link);
+    let mut calls = fake_extension(&link, one_tab);
+    let mut old_client = r.open().await;
+    attach_tab(&mut old_client).await;
+    let old = r.under("/json/version/");
+
+    r.secret = mint(&link);
+    // The client of the old secret is closed and its tabs are let go.
+    assert!(recv(&mut old_client).await.get("closed").is_some());
+    call_named(&mut calls, "detachAll").await;
+    let (status, _) = get(r.data(), &old).await;
+    assert!(status.contains(" 404 "), "{status}");
+
+    let mut client = r.open().await;
+    attach_tab(&mut client).await;
+    send(
+        &mut client,
+        json!({"id":2,"sessionId":"tab-1","method":"Runtime.evaluate","params":{"expression":"1+1"}}),
+    )
+    .await;
+    let (_, answer) = answer_to(&mut client, 2).await;
+    assert_eq!(answer["result"]["result"]["value"], 2);
+}
+
+#[tokio::test]
+async fn revoke_refuses_everyone() {
+    let link = Arc::new(Link::default());
+    let r = Rig::new(&link);
+    let mut calls = fake_extension(&link, one_tab);
+    let mut client = r.open().await;
+    attach_tab(&mut client).await;
+
+    revoke(&link);
+    assert!(recv(&mut client).await.get("closed").is_some());
+    // Chrome is still connected: the closed client's tabs are let go.
+    call_named(&mut calls, "detachAll").await;
+    let (status, _) = r.get("/json/version/").await;
+    assert!(status.contains(" 404 "), "{status}");
+    assert_eq!(
+        open_at(r.data(), &r.under(BROWSER_PATH)).await.err(),
+        Some(404)
+    );
+    no_calls(&mut calls).await;
+}
+
+#[tokio::test]
 async fn browser_socket_round_trips_a_page_command() {
     let link = Arc::new(Link::default());
-    let data = serve(&link);
+    let r = Rig::new(&link);
     let mut calls = fake_extension(&link, one_tab);
-    let mut client = open(data.path()).await;
+    let mut client = r.open().await;
 
     // The browser version comes from the extension's user agent.
     send(&mut client, json!({"id":7,"method":"Browser.getVersion"})).await;
@@ -239,12 +370,12 @@ async fn browser_socket_round_trips_a_page_command() {
 #[tokio::test]
 async fn a_second_client_replaces_the_first() {
     let link = Arc::new(Link::default());
-    let data = serve(&link);
+    let r = Rig::new(&link);
     let mut calls = fake_extension(&link, one_tab);
-    let mut first = open(data.path()).await;
+    let mut first = r.open().await;
     attach_tab(&mut first).await;
 
-    let mut second = open(data.path()).await;
+    let mut second = r.open().await;
     assert_eq!(
         recv(&mut first).await["closed"],
         u16::from(CloseCode::Normal)
@@ -264,9 +395,9 @@ async fn a_second_client_replaces_the_first() {
 #[tokio::test]
 async fn client_close_detaches_everything() {
     let link = Arc::new(Link::default());
-    let data = serve(&link);
+    let r = Rig::new(&link);
     let mut calls = fake_extension(&link, one_tab);
-    let mut client = open(data.path()).await;
+    let mut client = r.open().await;
     attach_tab(&mut client).await;
     client.close(None).await.unwrap();
     assert_eq!(call_named(&mut calls, "detachAll").await, json!({}));
@@ -275,14 +406,14 @@ async fn client_close_detaches_everything() {
 #[tokio::test]
 async fn offline_extension_closes_the_socket_with_the_reason() {
     let link = Arc::new(Link::default());
-    let data = serve(&link);
-    let mut client = open(data.path()).await;
+    let r = Rig::new(&link);
+    let mut client = r.open().await;
     assert_eq!(
         recv(&mut client).await,
         json!({"closed":u16::from(CloseCode::Error),"reason":NOT_CONNECTED})
     );
     // `/json/version` still answers.
-    let (status, _) = get(data.path(), "/json/version").await;
+    let (status, _) = r.get("/json/version/").await;
     assert!(status.contains(" 200 "), "{status}");
 }
 
@@ -290,13 +421,13 @@ async fn offline_extension_closes_the_socket_with_the_reason() {
 #[tokio::test]
 async fn extension_drop_mid_call_answers_and_closes_the_client() {
     let link = Arc::new(Link::default());
-    let data = serve(&link);
+    let r = Rig::new(&link);
     // The page command is never answered.
     let mut calls = fake_extension(&link, |method, params| match method {
         "cdp" if params["method"] == "Runtime.evaluate" => None,
         _ => one_tab(method, params),
     });
-    let mut client = open(data.path()).await;
+    let mut client = r.open().await;
     attach_tab(&mut client).await;
     send(
         &mut client,
@@ -313,18 +444,18 @@ async fn extension_drop_mid_call_answers_and_closes_the_client() {
     );
 }
 
-/// A call Chrome does not answer within 30 s fails with the fixed text (`Link::call`); the endpoint then
-/// closes the client too, though the extension's socket is still open (a sleeping Mac).
+/// A call Chrome does not answer within 30 s fails with the fixed text (`Link::call`). While the extension's
+/// socket stays up only that call fails; the client keeps its session.
 #[tokio::test]
-async fn a_call_that_times_out_closes_the_client() {
+async fn a_call_that_times_out_fails_alone() {
     let link = Arc::new(Link::default());
-    let data = serve(&link);
+    let r = Rig::new(&link);
     // `Link::call` maps the 30 s timeout to `DISCONNECTED`; the fake answers it at once.
     let _calls = fake_extension(&link, |method, params| match method {
         "cdp" if params["method"] == "Runtime.evaluate" => Some(json!({"error":DISCONNECTED})),
         _ => one_tab(method, params),
     });
-    let mut client = open(data.path()).await;
+    let mut client = r.open().await;
     attach_tab(&mut client).await;
     send(
         &mut client,
@@ -333,11 +464,13 @@ async fn a_call_that_times_out_closes_the_client() {
     .await;
     let (_, failed) = answer_to(&mut client, 2).await;
     assert_eq!(failed["error"]["message"], DISCONNECTED, "{failed}");
-    assert_eq!(
-        recv(&mut client).await,
-        json!({"closed":u16::from(CloseCode::Error),"reason":DISCONNECTED})
-    );
-    assert!(link.status().connected, "the extension's socket stays");
+    send(
+        &mut client,
+        json!({"id":3,"sessionId":"tab-1","method":"Page.reload","params":{}}),
+    )
+    .await;
+    let (_, reloaded) = answer_to(&mut client, 3).await;
+    assert_eq!(reloaded, json!({"id":3,"sessionId":"tab-1","result":{}}));
 }
 
 #[test]

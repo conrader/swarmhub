@@ -148,6 +148,8 @@ pub(crate) struct Link {
     pub(crate) codes: pairing::Codes,
     /// One permit per socket that has not authenticated yet (`socket::upgrade`).
     pub(super) handshakes: Arc<Semaphore>,
+    /// Who may use the CDP endpoint on `cdp.sock` (`endpoint::mint`).
+    pub(super) cdp: endpoint::Access,
 }
 
 impl Default for Link {
@@ -157,6 +159,7 @@ impl Default for Link {
             events: broadcast::channel(4096).0,
             codes: pairing::Codes::default(),
             handshakes: Arc::new(Semaphore::new(HANDSHAKES)),
+            cdp: endpoint::Access::default(),
         }
     }
 }
