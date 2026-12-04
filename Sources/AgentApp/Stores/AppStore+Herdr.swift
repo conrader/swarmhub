@@ -89,7 +89,7 @@ extension AppStore {
         var client: HerdrClient
         if server.kind == .ssh {
             let tunnels = herdrTunnels
-            let reserved = Set(herdrServers.filter { $0.kind != .ssh }.map(\.port))
+            let reserved = herdrReservedPorts
             let port = try tunnels.forwardPort(for: server, avoiding: reserved)
             guard let forwardedURL = URL(string: HerdrServer.loopback(port: port)) else { throw HerdrClient.Failure.invalidURL }
             client = HerdrClient(baseURL: forwardedURL, token: token)
@@ -100,6 +100,17 @@ extension AppStore {
         }
         herdrClientSetup?(&client)
         return client
+    }
+
+    /// Ports an SSH forward must not take: the other servers' own, and This Mac's retired server's while its service
+    /// is still installed (it keeps answering there until it is removed).
+    var herdrReservedPorts: Set<Int> { herdrReservedPorts(localServicePlaced: localService.isPlaced) }
+
+    func herdrReservedPorts(localServicePlaced: Bool) -> Set<Int> {
+        var ports = Set(herdrServers.filter { $0.kind != .ssh }.map(\.port))
+        let retiredLocal = retiredHerdrServers.servers.filter { $0.kind == .local }
+        if !retiredLocal.isEmpty, localServicePlaced { ports.formUnion(retiredLocal.map(\.port)) }
+        return ports
     }
 
     /// An idle bot on another server must never interrupt the current conversation to request a password.
@@ -113,13 +124,19 @@ extension AppStore {
     }
 
     /// The first server's client, for callers that have no bot at hand.
-    func herdrClient() throws -> HerdrClient { try herdrClient(for: herdrServers[0]) }
+    func herdrClient() throws -> HerdrClient { try herdrClient(for: theHerdrServer) }
 
     /// Saves THE server, or a change to it, and its token when one was typed. A server with another id takes THE
     /// server's place (`replaceTheHerdrServer`): the app keeps one server. The first server an install sets up has
     /// the id `default` (`newHerdrServerID`), so it takes the place of the stand-in.
     func saveHerdrServer(_ server: HerdrServer, token: String?) {
         var servers = herdrServers
+        var server = server, sameMachine = false
+        if !servers.contains(where: { $0.id == server.id }), herdrConfigured, reachesSameMachine(server, as: theHerdrServer) {
+            // The same machine typed another way (an ssh alias, user@address): it stays THE server, with its id,
+            // projects, team and everything else kept under that id.
+            server.id = theHerdrServer.id; sameMachine = true
+        }
         guard servers.contains(where: { $0.id == server.id }) else {
             if let token, !token.isEmpty { setHerdrToken(token, for: server) }
             replaceTheHerdrServer(with: server)
@@ -128,8 +145,8 @@ extension AppStore {
         }
         if let index = servers.firstIndex(where: { $0.id == server.id }) {
             let old = servers[index]
-            if old.kind != server.kind || old.address != server.address ||
-                old.sshHost != server.sshHost || old.sshUser != server.sshUser {
+            let moved = old.kind != server.kind || old.address != server.address || old.sshHost != server.sshHost || old.sshUser != server.sshUser
+            if moved, !sameMachine, !reachesSameMachine(server, as: old) {
                 for bot in herdrBots(on: old) {
                     setHerdrProjects([], for: bot)
                     forgetHerdrAgentState(for: bot)
@@ -429,7 +446,7 @@ extension AppStore {
     /// One ready-to-use bot per agent program the server can start, each on its starter model. A program that
     /// already has a Herdr bot on that server is skipped. Returns the names it added.
     func addHerdrStarterBots(on server: HerdrServer? = nil) async throws -> [String] {
-        let server = server ?? herdrServers[0]
+        let server = server ?? theHerdrServer
         let added = addHerdrStarters(try await herdrStarters(client: try herdrClient(for: server)), on: server)
         if !added.isEmpty { removeSampleBots(); objectWillChange.send(); save() }
         return added.map(\.name)

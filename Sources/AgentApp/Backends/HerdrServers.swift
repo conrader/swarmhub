@@ -167,6 +167,51 @@ struct HerdrServerDraft: Equatable, Sendable {
     }
 }
 
+/// Which machine a server is, however its place was typed: an ssh alias and the user@address it stands for resolve
+/// alike through ssh's own configuration (`ssh -G`, which reads the config and connects nowhere).
+struct HerdrMachineIdentity: Equatable, Sendable {
+    let kind: HerdrServer.Kind
+    let host: String, user: String, sshPort: Int
+    let bridgePort: Int
+
+    static func resolve(_ server: HerdrServer) -> HerdrMachineIdentity? {
+        switch server.kind {
+        case .local: return .init(kind: .local, host: "", user: "", sshPort: 0, bridgePort: server.port)
+        case .address:
+            guard let url = HerdrClient.validatedBaseURL(server.address) else { return nil }
+            return .init(kind: .address, host: (url.host ?? "").lowercased(), user: "", sshPort: 0, bridgePort: server.port)
+        case .ssh:
+            guard let endpoint = server.sshEndpoint, HerdrTunnel.isSafe(user: server.sshUser) else { return nil }
+            var arguments = ["-G"]
+            if let port = endpoint.port { arguments += ["-p", String(port)] }
+            if !server.sshUser.isEmpty { arguments += ["-l", server.sshUser] }
+            guard let config = run(HerdrTunnel.program, arguments + ["--", endpoint.host]) else { return nil }
+            return parse(config, bridgePort: server.port)
+        }
+    }
+
+    /// The `hostname`, `user` and `port` lines of `ssh -G`.
+    static func parse(_ config: String, bridgePort: Int) -> HerdrMachineIdentity? {
+        var values: [String: String] = [:]
+        for line in config.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+            if parts.count == 2, ["hostname", "user", "port"].contains(parts[0]), values[parts[0]] == nil { values[parts[0]] = parts[1] }
+        }
+        guard let host = values["hostname"], !host.isEmpty else { return nil }
+        return .init(kind: .ssh, host: host.lowercased(), user: values["user"] ?? "", sshPort: Int(values["port"] ?? "") ?? 22, bridgePort: bridgePort)
+    }
+
+    private static func run(_ program: String, _ arguments: [String]) -> String? {
+        let process = Process(), out = Pipe()
+        process.executableURL = URL(fileURLWithPath: program); process.arguments = arguments
+        process.standardOutput = out; process.standardError = FileHandle.nullDevice; process.standardInput = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return process.terminationStatus == 0 ? String(data: data, encoding: .utf8) : nil
+    }
+}
+
 /// The SSH endpoint and the workspace's HTTP port are independent. Bare IPv6 addresses have no port suffix.
 struct SSHEndpoint {
     let host: String

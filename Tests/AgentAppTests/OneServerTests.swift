@@ -86,6 +86,29 @@ private let ovh = HerdrServer(id: "ovh1", name: "ovh", kind: .address, address: 
         #expect(store.herdrMainBot(on: dmt)?.name == "Jarvis")
         #expect(store.retiredHerdrServers.servers == [ovh])
         #expect(store.retiredHerdrServers.bindings[bots[0].id.uuidString.lowercased()] == "ovh1")
+        #expect(store.retiredHerdrServers.revokedMainBots == [bots[0].id.uuidString.lowercased()], "the role that was taken is recorded")
+    }
+
+    /// Before the migration runs (a store-restore offer pauses it), THE server is already the one it will keep.
+    @MainActor @Test func theServerIsRightBeforeTheMigrationRuns() async {
+        let (store, _) = olderInstall([thisMac, dmt], bots: [("Jarvis", "dmt1", true)])
+        #expect(store.herdrServers.count == 2 && store.theHerdrServer == dmt)
+        #expect(SoftwareUpdateModel.listed(store: store) == [dmt] && !store.thisMacIsTheServer)
+        do { _ = try await store.setUpThisMac(port: 8787, answerFirstTime: false) { _ in }; Issue.record("must be refused") }
+        catch { #expect((error as? HerdrLocalFailure)?.kind == HerdrOneServer.notTheServerKind) }
+    }
+
+    /// Saving the main-bot change fails: nothing changes, the next launch tries again, and THE server is right meanwhile.
+    @MainActor @Test func aMigrationThatCannotSaveChangesNothingAndTriesAgain() throws {
+        let (store, bots) = olderInstall([ovh, dmt], bots: [("OvhMain", "ovh1", true), ("Jarvis", "dmt1", true), ("Writer", "dmt1", false)])
+        let folder = store.fileURL.deletingLastPathComponent()
+        try FileManager.default.removeItem(at: folder)
+        try Data("not a folder".utf8).write(to: folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        store.migrateToOneServer()
+        #expect(!store.defaults.bool(forKey: HerdrOneServer.migratedKey), "the next launch tries again")
+        #expect(store.herdrServers == [ovh, dmt] && bots[0].canManageBots && bots[1].canManageBots)
+        #expect(store.theHerdrServer == dmt && SoftwareUpdateModel.listed(store: store) == [dmt])
     }
 
     @MainActor @Test func theMigrationRunsOnceAtLaunch() {
@@ -115,6 +138,47 @@ private let ovh = HerdrServer(id: "ovh1", name: "ovh", kind: .address, address: 
         var renamed = ovh; renamed.name = "New home"
         store.saveHerdrServer(renamed, token: nil)
         #expect(store.herdrServers == [renamed])
+    }
+
+    /// The same machine typed another way (an ssh alias, then user@address) stays THE server: same id, projects kept.
+    @MainActor @Test func theSameMachineTypedDifferentlyKeepsItsIdAndProjects() {
+        let (store, bots) = olderInstall([dmt], bots: [("Jarvis", "dmt1", true)])
+        store.migrateToOneServer()
+        store.herdrMachineIdentity = { server in
+            let host = ["dmt.example.com": "203.0.113.7", "203.0.113.7": "203.0.113.7"][server.sshHost] ?? server.sshHost
+            return HerdrMachineIdentity(kind: server.kind, host: host, user: "konrad", sshPort: 22, bridgePort: server.port)
+        }
+        let projects = [HerdrBotProject(id: 4, name: "shop", machine: "web-1")]
+        store.setHerdrProjects(projects, for: bots[0])
+        store.defaults.set(["x"], forKey: "herdrSleepingBots.dmt1")
+        let typed = HerdrServer(id: "fresh", name: "dmt", kind: .ssh, address: HerdrServer.loopback(port: 8787), sshHost: "203.0.113.7", sshUser: "konrad")
+        store.saveHerdrServer(typed, token: nil)
+        #expect(store.herdrServers.map(\.id) == ["dmt1"] && store.theHerdrServer.sshHost == "203.0.113.7")
+        #expect(store.herdrProjects(for: bots[0]) == projects && store.retiredHerdrServers.servers.isEmpty)
+        #expect(store.defaults.stringArray(forKey: "herdrSleepingBots.dmt1") == ["x"])
+        var draft = HerdrServerDraft(kind: .ssh); draft.sshDestination = "konrad@203.0.113.7"
+        #expect(store.setupHerdrID(for: draft) == "dmt1", "Change server's Test runs under THE server's id too")
+    }
+
+    /// A different machine: the bots' projects are kept in the retired record and the old server's values stay.
+    @MainActor @Test func aDifferentMachineKeepsTheOldValues() {
+        let (store, bots) = olderInstall([dmt], bots: [("Jarvis", "dmt1", true)])
+        store.migrateToOneServer()
+        let projects = [HerdrBotProject(id: 4, name: "shop", machine: "web-1")]
+        store.setHerdrProjects(projects, for: bots[0])
+        store.defaults.set(["x"], forKey: "herdrSleepingBots.dmt1")
+        store.saveHerdrServer(ovh, token: "t")
+        #expect(store.herdrServers == [ovh] && store.herdrProjects(for: bots[0]).isEmpty)
+        #expect(store.retiredHerdrServers.projects[bots[0].id.uuidString.lowercased()] == projects)
+        #expect(store.defaults.stringArray(forKey: "herdrSleepingBots.dmt1") == ["x"], "kept under the old id")
+    }
+
+    /// While This Mac's retired service is still installed, an SSH forward keeps off its port.
+    @MainActor @Test func thisMacsPortStaysReservedWhileItsServiceIsInstalled() {
+        let (store, _) = olderInstall([thisMac, dmt], bots: [("Jarvis", "dmt1", true)])
+        store.migrateToOneServer()
+        #expect(store.herdrReservedPorts(localServicePlaced: true) == [8787])
+        #expect(store.herdrReservedPorts(localServicePlaced: false).isEmpty)
     }
 
     @MainActor @Test func theWizardNeverOffersToAddAServer() throws {

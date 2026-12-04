@@ -14,7 +14,7 @@ extension AppStore {
         guard let candidate = draft.server(id: "") else { return nil }
         return herdrServers.first {
             $0.kind == candidate.kind && $0.address == candidate.address && $0.sshHost == candidate.sshHost && $0.sshUser == candidate.sshUser
-        }
+        } ?? (herdrConfigured && reachesSameMachine(candidate, as: theHerdrServer) ? theHerdrServer : nil)
     }
 
     /// Connect's Test, and the reading of a server that is already set up. "This Mac" first looks whether anything
