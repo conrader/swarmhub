@@ -147,6 +147,7 @@ extension AppStore {
         if launchWorkEnabled { personSettings(for: server).refresh() }
     }
 
+    // phase 2: remove — one server: Settings no longer removes a server (its rule for main bots is reused by the migration).
     /// Forgets a server, its token and its forward. Its bots stay and move to the first server left. The last server
     /// cannot be removed.
     func removeHerdrServer(_ server: HerdrServer) {

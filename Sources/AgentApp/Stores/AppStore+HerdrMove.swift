@@ -1,5 +1,6 @@
 import Foundation
 
+// phase 2: remove — one server (0.8.154): nothing in the app moves bots between servers any more; this is unused.
 /// The source must answer before staging routines or interrupting any work.
 struct HerdrMoveSourceUnavailable: LocalizedError {
     let server: HerdrServer

@@ -36,7 +36,7 @@ struct HerdrSettingsSection: View {
                 GroupHeading(title: "Server", detail: "Where your bots run. From there they reach your other machines over SSH.")
                 HStack(spacing: 10) {
                     if current == nil {
-                        Button("Cancel") { chosen = nil; addResult = ""; addFailed = false }.disabled(adding)
+                        Button(addResult.isEmpty || addFailed ? "Cancel" : "Done") { chosen = nil; addResult = ""; addFailed = false }.disabled(adding)
                     } else {
                         Button("Change server…") { draft = HerdrServerDraft(kind: .ssh); addResult = ""; addFailed = false; chosen = Self.addID }
                             .help("Use another machine as your server. Your bots move with it; there is still one server.")
@@ -171,8 +171,7 @@ struct HerdrSettingsSection: View {
             case .connected(let server, let key, _):
                 // A new id replaces THE server (`AppStore.replaceTheHerdrServer`): never a second one.
                 store.saveHerdrServer(server, token: key)
-                addResult = ""; self.draft = HerdrServerDraft(kind: draft.kind); chosen = nil
-                if let warning { store.errorMessage = warning }
+                addResult = ["Your bots now run on \(server.name).", warning].compactMap { $0 }.joined(separator: " "); self.draft = HerdrServerDraft(kind: draft.kind)
             case .sshLoginRequired(let server):
                 if self.draft == draft && chosen == Self.addID { loginServer = server }
             case .sshSetupAvailable(let server, _):
