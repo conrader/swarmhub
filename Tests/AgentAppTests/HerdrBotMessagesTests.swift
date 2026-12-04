@@ -386,6 +386,20 @@ private final class SlowClock: @unchecked Sendable {
     try await waitUntil { script.heard("Legal").count == limit + 1 && relayed(boppy, HerdrBotRelay.answer).count == limit + 1 && store.isIdle(boppy) && store.isIdle(legal) }
 }
 
+/// A remediated trigger event is not a chat line: its code is hidden and cached lines of it are dropped.
+@MainActor @Test func herdrRemediationNoticesAreHiddenAndPurgedFromTheCache() {
+    #expect(AppStore.herdrHiddenHistoryCodes.contains("trigger_remediated"))
+    #expect(!AppStore.herdrHiddenHistoryCodes.contains("limit_rate"))
+    let bot = Bot(name: "Comms", backend: .herdr)
+    let cached = ChatMessage(role: .system, content: "Autonomous remediation succeeded for trigger \"SB intake\" (event #339): Logged.", metadata: ["herdrTeamEntry": "s:1"])
+    let kept = ChatMessage(role: .system, content: "Infra's message was not sent.", metadata: ["herdrTeamEntry": "s:2"])
+    let own = ChatMessage(role: .system, content: "Autonomous remediation succeeded for trigger typed by hand")
+    bot.messages = [cached, kept, own]
+    #expect(AppStore.purgeHiddenHistory(from: bot))
+    #expect(bot.messages.map(\.id) == [kept.id, own.id])
+    #expect(!AppStore.purgeHiddenHistory(from: bot))
+}
+
 /// Refused, rate-limited, undelivered, or timed-out server team history notices get a warning tone, not a checkmark.
 @MainActor @Test func herdrTeamHistoryWarningToneMatchesBlockedAndFailedNotices() {
     for code in ["limit_rate", "limit_pair", "not_sent", "undelivered", "expired", "stopped", "job_completion_blocked", "checkin_unanswered", "promise_overdue"] {

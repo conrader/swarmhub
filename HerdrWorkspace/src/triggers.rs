@@ -1019,25 +1019,9 @@ fn outcome_for(
                 "UPDATE triggers SET consecutive_failures=0,updated_ms=?2 WHERE id=?1",
                 params![trigger.id, ctx.now],
             )?;
-            // Completed autonomous work rolls into Digest (notify = 0, no alert spam).
-            entry(
-                ctx,
-                &trigger.owner_bot,
-                "notice",
-                &format!(
-                    "Autonomous remediation succeeded for trigger \"{}\" (event #{event_id}): {}",
-                    trigger.name,
-                    plans::one_line(summary, 300)
-                ),
-                About {
-                    code: Some("trigger_remediated"),
-                    ..About::default()
-                },
-                false,
-                false,
-            )?;
+            // Completed work leaves no chat line (it flooded the bot's chat); the event row itself records it.
             Ok(Ok(format!(
-                "Recorded verified remediation for trigger event #{event_id} (logged for Digest; failure counter reset)."
+                "Recorded verified remediation for trigger event #{event_id} (failure counter reset)."
             )))
         }
         "failed" => {
@@ -1964,7 +1948,9 @@ mod tests {
             record_outcome(ctx, &infra, ev3, "remediated", "Restarted cleanly and healthcheck returned 200")
         })
         .unwrap();
-        assert!(ok.contains("Digest"));
+        assert!(ok.contains("failure counter reset"));
+        let lines: i64 = history.db().unwrap().query_row("SELECT COUNT(*) FROM bot_history WHERE code='trigger_remediated'", [], |r| r.get(0)).unwrap();
+        assert_eq!(lines, 0, "a remediated event adds no chat line");
     }
 
     fn webhook(history: &crate::history::History, owner: &str, name: &str, cap: Option<i64>) -> Trigger {
