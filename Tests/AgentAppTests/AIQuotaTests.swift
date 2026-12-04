@@ -50,3 +50,26 @@ import Testing
     #expect(AIQuota.rows([legacy], server: server, core: nil)[0].id != AIQuota.rows([legacy], server: other, core: nil)[0].id)
     #expect(AIQuota.level(79) == .normal && AIQuota.level(80) == .high && AIQuota.level(95) == .critical)
 }
+
+@Test func aiQuotaListsClaudeAndAntigravityGroupsBesideCodex() throws {
+    let server = HerdrServer(id: "one", name: "dmt", kind: .local, address: "")
+    let feed = Data("""
+    [{"provider":"Codex","account_id":"A","primary":{"used_percent":33,"window_mins":300},"updated_ms":1},
+     {"provider":"Claude","account_id":"7699d417","plan":"Ultra","primary":{"used_percent":24,"window_mins":300,"resets_at":1738425600},
+      "secondary":{"used_percent":48,"window_mins":10080,"resets_at":1796590800},"updated_ms":2},
+     {"provider":"Antigravity Gemini","primary":{"used_percent":0,"window_mins":300,"resets_at":1796377409},
+      "secondary":{"used_percent":99,"window_mins":10080,"resets_at":1796714527},"updated_ms":3},
+     {"provider":"Antigravity Claude and GPT","primary":{"used_percent":0,"window_mins":300},
+      "secondary":{"used_percent":0,"window_mins":10080},"updated_ms":3}]
+    """.utf8)
+    let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+    let rows = AIQuota.rows(try decoder.decode([AIQuota].self, from: feed), server: server, core: "core")
+    #expect(rows.map(\.id.provider) == ["Antigravity Claude and GPT", "Antigravity Gemini", "Claude", "Codex"])
+    let claude = try #require(rows.first { $0.id.provider == "Claude" })
+    #expect(claude.sourceLabel == "dmt · 7699d417" && claude.quota.planLabel == "Ultra")
+    #expect(claude.quota.weekly?.usedPercent == 48 && AIQuota.name(of: claude.quota.shortWindow!) == "5-hour")
+    let gemini = try #require(rows.first { $0.id.provider == "Antigravity Gemini" })
+    #expect(gemini.sourceLabel == "dmt" && gemini.quota.weekly?.usedPercent == 99 && AIQuota.level(99) == .critical)
+    #expect(gemini.quota.weekly?.resetDate == Date(timeIntervalSince1970: 1_796_714_527))
+    #expect(!AIQuota.footnote.contains("not shown yet") && AIQuota.footnote.contains("Antigravity"))
+}

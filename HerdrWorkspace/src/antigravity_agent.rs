@@ -386,6 +386,7 @@ impl Session {
 pub fn session_hook() -> Result<(), Error> {
     // Start telemetry is optional. A busy database must not veto a user prompt.
     let _ = record_session_hook();
+    refresh_usage();
     println!("{{}}");
     Ok(())
 }
@@ -649,9 +650,72 @@ struct Stop {
 }
 
 pub fn capture() -> Result<(), Error> {
-    capture_from_env()?;
+    let captured = capture_from_env();
+    refresh_usage();
+    captured?;
     println!("{{}}");
     Ok(())
+}
+
+/// Readings younger than this are not asked for again.
+const USAGE_EVERY_MS: i64 = 60_000;
+/// `agy usage` answered in about 4 s on a Mac; one that hangs is ended.
+const USAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Asks for the account's usage limits in the background (`read_usage`): the hook answers at once, and
+/// a slow or failed reading changes nothing for the agent.
+fn refresh_usage() {
+    if agent::session().is_err() {
+        return;
+    }
+    let Ok(exe) = env::current_exe() else { return };
+    let _ = std::process::Command::new(exe)
+        .arg("antigravity-usage")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn();
+}
+
+/// `antigravity-usage`: runs `agy usage --json`, which reads the signed-in account's quota without a model call,
+/// and saves its groups for this launch's core (`ai_quota`). At most once a minute per core.
+pub fn read_usage() -> Result<(), Error> {
+    let (journal, launch) = agent::session()?;
+    if crate::ai_quota::antigravity_fresh(&journal, &launch, history::now(), USAGE_EVERY_MS)? {
+        return Ok(());
+    }
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let mut child = agy_command(home.as_deref())
+        .args(["usage", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().ok_or("No usage output.")?;
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = (&mut stdout).take(1024 * 1024).read_to_end(&mut text);
+        text
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() > USAGE_WAIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("agy usage did not answer.".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let text = reader.join().map_err(|_| "Could not read agy usage.")?;
+    if !status.success() {
+        return Err("agy usage failed.".into());
+    }
+    let usage: Value = serde_json::from_slice(&text)?;
+    crate::ai_quota::save_antigravity(&journal, &launch, &usage)
 }
 
 fn capture_from_env() -> Result<(), Error> {

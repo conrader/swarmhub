@@ -45,6 +45,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("run-antigravity") => crate::antigravity_agent::launch(),
         Some("antigravity-session") => crate::antigravity_agent::session_hook(),
         Some("antigravity-reply") => crate::antigravity_agent::capture(),
+        Some("antigravity-usage") => crate::antigravity_agent::read_usage(),
         Some("run-gemini") => crate::gemini_agent::launch(),
         Some("gemini-hook") => {
             crate::gemini_agent::hook();
@@ -65,6 +66,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Some("capture-claude-reply") => capture_claude(),
+        Some("claude-statusline") => claude_status_line(),
         Some("capture-claude-shell") => claude_children::shell(),
         Some("scope-claude-stop") => claude_control::prompt(),
         Some("capture-claude-child") => claude_children::hook(),
@@ -447,6 +449,11 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         settings["hooks"]["PermissionRequest"] =
             json!([{"hooks":[{"type":"command","command":command,"timeout":55}]}]);
     }
+    let (status_line, theirs) = status_line_settings(
+        executable,
+        own_status_line(&env::current_dir()?, &claude_config_dir()),
+    );
+    settings["statusLine"] = status_line;
     crate::runtimes::ModelAgent::Claude.add_model_arg(&mut args)?;
     // A one-time settings notice would hold the task at a dialog nobody sees (`first_time::NOTICES`).
     crate::first_time::answer_claude_notices(&journal);
@@ -479,6 +486,9 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
             command.env(crate::browser_box::TOOL_ENV, "1");
         }
     }
+    if let Some(theirs) = theirs {
+        command.env(STATUS_LINE_ENV, theirs);
+    }
     Err(command
         .env("SWARMHUB_CLAUDE_CHILD_HOOKS", "1")
         .env(claude_control::ENABLED, "1")
@@ -487,6 +497,70 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         .args(args)
         .exec()
         .into())
+}
+
+/// The person's own status line command, which SwarmHub's status line runs on the same input and shows.
+const STATUS_LINE_ENV: &str = "SWARMHUB_CLAUDE_STATUS_LINE";
+
+/// Claude Code's settings folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+fn claude_config_dir() -> PathBuf {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+        .filter(|folder| folder.is_absolute())
+        .unwrap_or_else(|| env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".claude"))
+}
+
+/// The `statusLine` the person set for this folder or for themselves, in Claude's order of precedence (local
+/// project, project, user). `--settings` outranks them all, so SwarmHub's line takes theirs along.
+fn own_status_line(folder: &Path, config: &Path) -> Option<serde_json::Value> {
+    [folder.join(".claude/settings.local.json"), folder.join(".claude/settings.json"), config.join("settings.json")]
+        .iter()
+        .filter_map(|path| std::fs::read(path).ok())
+        .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .find_map(|settings| Some(settings.get("statusLine")?.clone()).filter(|line| line.is_object()))
+}
+
+/// SwarmHub's status line reads the subscription's usage limits from Claude Code's input (`ai_quota`). It keeps
+/// the person's own line's options and shows its output; their command goes back as the second value.
+fn status_line_settings(executable: &str, own: Option<serde_json::Value>) -> (serde_json::Value, Option<String>) {
+    let ours = format!("{} claude-statusline", shell_quote(executable));
+    let theirs = own.as_ref().and_then(|line| line["command"].as_str()).map(str::to_owned)
+        .filter(|command| !command.trim().is_empty() && !command.contains("claude-statusline"));
+    let mut line = own.filter(|_| theirs.is_some()).unwrap_or_else(|| json!({}));
+    line["type"] = json!("command");
+    line["command"] = json!(ours);
+    (line, theirs)
+}
+
+/// The status line command: saves the usage limits in its input, then prints the person's own line or a
+/// short summary. It never fails Claude's footer; a reading that cannot be saved is skipped.
+fn claude_status_line() -> Result<(), Box<dyn std::error::Error>> {
+    let raw = read_input(MAX_HOOK)?;
+    let status: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+    if status["rate_limits"].is_object()
+        && let Ok((journal, launch)) = session()
+        && let Some(home) = env::var_os("HOME").map(PathBuf::from)
+    {
+        let config = std::fs::read(crate::first_time::claude_file(&home)).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let _ = crate::ai_quota::save_claude(&journal, &launch, &status, &config);
+    }
+    if let Some(theirs) = env::var_os(STATUS_LINE_ENV) {
+        use std::io::Write;
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c").arg(theirs)
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(raw.as_bytes());
+        }
+        child.wait()?;
+    } else if let Some(summary) = crate::ai_quota::claude_summary(&status) {
+        println!("{summary}");
+    }
+    Ok(())
 }
 
 fn claude_mcp_config(executable: &str, browser: bool) -> String {
@@ -731,5 +805,32 @@ mod auto_tests {
         assert!(!crate::approvals::browser_exempt(tool, Some("0"), || true));
         assert!(!crate::approvals::browser_exempt(tool, Some("1"), || false));
         assert!(!crate::approvals::browser_exempt("mcp__browser__click", Some("1"), || true));
+    }
+}
+
+#[cfg(test)]
+mod status_line_tests {
+    use super::{own_status_line, status_line_settings};
+    use serde_json::json;
+
+    #[test]
+    fn swarmhub_status_line_keeps_the_persons_own_line_and_its_options() {
+        let (line, theirs) = status_line_settings("/opt/sh hub", None);
+        assert_eq!(line, json!({"type":"command","command":"'/opt/sh hub' claude-statusline"}));
+        assert_eq!(theirs, None);
+
+        let folder = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        assert_eq!(own_status_line(folder.path(), config.path()), None);
+        std::fs::write(config.path().join("settings.json"), r#"{"statusLine":{"type":"command","command":"user.sh"}}"#).unwrap();
+        std::fs::create_dir(folder.path().join(".claude")).unwrap();
+        std::fs::write(folder.path().join(".claude/settings.json"), r#"{"statusLine":{"type":"command","command":"~/line.sh","padding":2,"refreshInterval":5}}"#).unwrap();
+        let own = own_status_line(folder.path(), config.path());
+        let (line, theirs) = status_line_settings("/hub", own);
+        assert_eq!(line, json!({"type":"command","command":"'/hub' claude-statusline","padding":2,"refreshInterval":5}));
+        assert_eq!(theirs.as_deref(), Some("~/line.sh"));
+        // A line that is already SwarmHub's is not run twice.
+        let (_, theirs) = status_line_settings("/hub", Some(json!({"command":"'/hub' claude-statusline"})));
+        assert_eq!(theirs, None);
     }
 }
