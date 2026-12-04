@@ -732,14 +732,37 @@ struct RemoteOrDataImage: View {
             if url.lowercased().hasPrefix("data:") {
                 PreparedImage(source: .embedded(url), bounds: CGSize(width: maxWidth, height: maxHeight), fullResolution: fullResolution)
             } else {
-                AsyncImage(url: URL(string: url)) { phase in
-                    if let image = phase.image { image.resizable().scaledToFit() } else { placeholder }
-                }
+                RemoteImage(url: URL(string: url), bounds: CGSize(width: maxWidth, height: maxHeight), fullResolution: fullResolution) { placeholder }
             }
         }.frame(maxWidth: maxWidth, maxHeight: maxHeight).clipShape(RoundedRectangle(cornerRadius: 10))
     }
     private var placeholder: some View { RoundedRectangle(cornerRadius: 10).fill(AppColor.raised).frame(width: 220, height: 140).overlay(Image(systemName: "photo").foregroundStyle(.secondary)) }
 
+}
+
+/// An http(s) image through `PreparedImageCache`: fetched once, scaled to the space it is shown in, and kept with the
+/// other prepared images. It shows `placeholder` while it loads or when it cannot be read, as `AsyncImage` did.
+private struct RemoteImage<Placeholder: View>: View {
+    let url: URL?; let bounds: CGSize; let fullResolution: Bool
+    @ViewBuilder let placeholder: () -> Placeholder
+    @Environment(\.displayScale) private var scale
+    @State private var bitmap: CGImage?
+
+    private struct Request: Equatable { let url: URL?; let pixels: Int }
+
+    var body: some View {
+        let request = Request(url: url, pixels: fullResolution ? 0 : Int(ceil(max(bounds.width, bounds.height) * scale)))
+        Group {
+            if let bitmap { Image(decorative: bitmap, scale: scale).resizable().scaledToFit() } else { placeholder() }
+        }
+        .task(id: request) {
+            bitmap = nil
+            guard let url = request.url else { return }
+            let result = await PreparedImageCache.shared.image(.remote(url), pixels: request.pixels)
+            guard !Task.isCancelled else { return }
+            bitmap = result
+        }
+    }
 }
 
 /// One option of a question a bot asks in its reply. The one that was picked is filled with the accent and ticked,
