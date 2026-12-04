@@ -162,12 +162,21 @@ import Sparkle
     }
 }
 
+extension AppUpdater {
+    /// Posted on the main thread just before Sparkle quits SwarmHub to relaunch into an update.
+    nonisolated static let willRelaunchNotification = Notification.Name("SwarmHubUpdaterWillRelaunch")
+}
+
 /// Sparkle's delegate callbacks, passed on to the updater. Sparkle calls all of them on the main thread.
 @MainActor private final class UpdaterEvents: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUserDriverDelegate {
     weak var owner: AppUpdater?
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) { owner?.found(item.displayVersionString) }
     func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: any Error) { owner?.noUpdate() }
+    /// Unsaved chats are written before the relaunch (`SystemConnectivity.observeUpdateRelaunch`).
+    func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        NotificationCenter.default.post(name: AppUpdater.willRelaunchNotification, object: nil)
+    }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
         owner?.finished(error.flatMap(UpdateConfiguration.problem(from:)))

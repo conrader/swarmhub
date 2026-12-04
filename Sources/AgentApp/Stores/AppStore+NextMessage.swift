@@ -122,7 +122,7 @@ extension AppStore {
                     .contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == id }
                 if hasReply || next.bubble.metadata[TurnWaitCopy.key] != "waiting" {
                     endWait(next.bubble, in: next.conversation)
-                    objectWillChange.send(); save()
+                    objectWillChange.send(); saveNow()
                     guard !turns.saveFailing, recordNextMessage(next, .removed) else { break }
                     turns.nextMessages.remove(at: index)
                     continue
@@ -142,7 +142,7 @@ extension AppStore {
                 objectWillChange.send(); save()
             case .giveBack:
                 giveBackBubble(next, warning: TurnWaitCopy.predecessorNotConfirmed)
-                save()
+                saveNow()
                 guard !turns.saveFailing, recordNextMessage(next, .removed) else { return }
                 turns.nextMessages.remove(at: index)
                 continue
@@ -159,7 +159,7 @@ extension AppStore {
             if startNextMessage(next) {
                 // Retire the queue claim only after the local turn and its retry path are durable.
                 // A crash before the save leaves the submission uncertain.
-                save()
+                saveNow()
                 guard !turns.saveFailing, recordNextMessage(next, .removed) else { continue }
                 held.insert(key); continue
             }
@@ -263,7 +263,7 @@ extension AppStore {
             turns.nextMessages[follower].predecessor = .independent
             recordNextMessage(turns.nextMessages[follower], .waiting)
         }
-        objectWillChange.send(); save()
+        objectWillChange.send(); saveNow()
         if !turns.saveFailing { recordNextMessage(next, .removed) }
     }
 
@@ -347,7 +347,7 @@ extension AppStore {
         if let index = conversation.messages.firstIndex(where: { $0 === user }) {
             conversation.messages.insert(ChatMessage(role: .system, content: reason, metadata: [TurnWaitCopy.key: "line"]), at: index + 1)
         }
-        objectWillChange.send(); save()
+        objectWillChange.send(); saveNow()
         if turns.saveFailing {
             turns.nextMessages.removeAll { $0.id == next.id }
             endWait(user, in: conversation)

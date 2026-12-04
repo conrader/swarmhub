@@ -54,6 +54,13 @@ struct ConnectivityPath: Sendable, Equatable {
             MainActor.assumeIsolated { store?.flushNow(); store?.herdrTunnels.closeAll() }
         }
     }
+
+    /// Sparkle is about to quit and relaunch into an update: the pending save is written first.
+    static func observeUpdateRelaunch(_ store: AppStore) -> NSObjectProtocol {
+        NotificationCenter.default.addObserver(forName: AppUpdater.willRelaunchNotification, object: nil, queue: .main) { [weak store] _ in
+            MainActor.assumeIsolated { store?.flushNow() }
+        }
+    }
 }
 
 final class LockedValue<Value: Sendable>: @unchecked Sendable {
@@ -89,7 +96,10 @@ extension AppStore {
         guard launchWorkEnabled, persistenceEnabled, !turns.didLaunchRecovery else { return }
         turns.didLaunchRecovery = true
         if connectivity == nil { connectivity = makeConnectivity(); listenForConnectivity() }
-        if connectivity is SystemConnectivity { turns.terminateObserver = SystemConnectivity.observeTerminate(self) }
+        if connectivity is SystemConnectivity {
+            turns.terminateObserver = SystemConnectivity.observeTerminate(self)
+            updateRelaunchObserver = SystemConnectivity.observeUpdateRelaunch(self)
+        }
         startPersonSettings()
         if !bots.isEmpty || !groups.isEmpty {
             recoverAcceptedReplies()

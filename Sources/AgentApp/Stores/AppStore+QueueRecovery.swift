@@ -100,7 +100,7 @@ extension AppStore {
                         conversation.messages.append(ReconcileNote.line(warning))
                         changed = true
                     }
-                    if changed { save() }
+                    if changed { saveNow() }
                     if record.state == .submitting {
                         try journal().put(with(record, state: .uncertain), kind: Self.nextMessageKind, id: record.id.uuidString)
                     }
@@ -113,7 +113,7 @@ extension AppStore {
                     endWait(anchor, in: conversation)
                     anchor.metadata[SteerKey.steer] = "failed"
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
-                    save()
+                    saveNow()
                     continue
                 }
                 let bubble: ChatMessage
@@ -131,7 +131,7 @@ extension AppStore {
                         if anchor.metadata[TurnWaitCopy.key] == "waiting" {
                             giveBackBubble(QueuedNextMessage(id: record.id, conversation: conversation, bubble: anchor, kind: .turn),
                                            warning: "The queued message changed before it could be sent.")
-                            save()
+                            saveNow()
                         }
                         try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                     }
@@ -163,9 +163,10 @@ extension AppStore {
             }
         }
         guard changed else { return }
+        storeWriter.drain()   // the loaded store's digest
         let preserveRestoreUndo = restoreUndoRevision != nil && restoreUndoRevision == storeRevision
         objectWillChange.send()
-        save()
+        saveNow()
         if preserveRestoreUndo, !turns.saveFailing, let storeRevision { rememberRestoreUndo(storeRevision) }
     }
 

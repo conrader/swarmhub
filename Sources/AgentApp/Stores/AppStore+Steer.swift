@@ -125,7 +125,7 @@ extension AppStore {
             } catch {
                 message.metadata[SteerKey.steer] = "failed"
                 addWarning(error.localizedDescription, in: conversation, after: message)
-                save()
+                saveNow()
                 if !turns.saveFailing { recordNextMessage(next, .removed) }
             }
         }
@@ -199,7 +199,7 @@ extension AppStore {
                 for key in turns.steers.keys { turns.steers[key]?.bubbles.removeAll { $0 === message } }
                 addWarning(error.localizedDescription, in: conversation, after: message)
             }
-            objectWillChange.send(); save()
+            objectWillChange.send(); saveNow()
             if let queued, !turns.saveFailing { recordNextMessage(queued, state) }
         }
         slot?.lastSteerDelivery = delivery
