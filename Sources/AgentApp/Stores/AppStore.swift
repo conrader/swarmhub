@@ -89,6 +89,10 @@ import UserNotifications
     var teamPolling: Task<Void, Never>?
     var teamRegistrations: [String: Task<Bool, Error>] = [:]
     var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]
+    /// Servers whose sidebar layout is being read or written now (`AppStore+SidebarLayoutSync.swift`).
+    var sidebarLayoutSyncing: Set<String> = []
+    /// Servers without `/api/app/layout`, and when to look again.
+    var sidebarLayoutUnsupported: [String: Date] = [:]
     /// Each server's bot revisions as its history feed last listed them (`TeamSync`).
     var teamFeedRevisions: [String: [String: Int64]] = [:]
     /// Servers without bot revisions: the app sends them every bot whole, as before.

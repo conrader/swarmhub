@@ -6,7 +6,8 @@
 - Licence: MIT, Jakub Antalik (`LICENSE` beside this file, `packages/bot-avatars/LICENSE` at the pin; repeated in the
   repo's `THIRD-PARTY-NOTICES.md`). No Pro or Studio content is used.
 - Built as its own target in Swift 5 language mode (`Package.swift`; `scripts/build.sh` compiles it as a separate
-  module on the swiftc path). Torvli itself stays Swift 6.
+  module on the swiftc path). Torvli itself stays Swift 6. SwarmHub for iPhone uses it through the small
+  `Vendor/BotAvatarsKit/Package.swift` (a local package of `Apps/iOS/SwarmHub.xcodeproj`), also in Swift 5 mode.
 
 ## Blob SHAs at the pin (`git hash-object`)
 

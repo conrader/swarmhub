@@ -586,7 +586,8 @@ Every route needs the access token, and a `POST` the `Origin` header, as everywh
       "template": "swarmhub-claude", "model": "sonnet", "instructions": "…", "projects": [1, 2],
       "may_message": true, "takes_messages": true, "takes_initiative": true, "notifications": true,
       "read_through": 812, "created_ms": 1794830400000, "updated_ms": 1794830400000, "revision": 7,
-      "unread": 2, "checkins": 1, "promises": 0, "open_exchanges": 1
+      "unread": 2, "checkins": 1, "promises": 0, "open_exchanges": 1,
+      "last": { "kind": "reply", "state": "received", "text": "Done: 20 GB free.", "at_ms": 1794830460000 }
     }
   ],
   "main": "a79b16c2-…",
@@ -595,7 +596,22 @@ Every route needs the access token, and a `POST` the `Origin` header, as everywh
 }
 ```
 
-`unread` counts the bot's history lines with `unread` set and an id above `read_through`. `revision` grows with every change to the bot's settings; `GET /api/bots/history` carries every bot's in `bot_revisions` (`{"<id>": 7}`), so a client reads the directory again only when one grew. `checkins` counts planned check-ins, `promises` open promises, `open_exchanges` asks and hand-offs that have not ended. `command` is how an agent's shell runs the commands on this server.
+`unread` counts the bot's history lines with `unread` set and an id above `read_through`. `revision` grows with every change to the bot's settings; `GET /api/bots/history` carries every bot's in `bot_revisions` (`{"<id>": 7}`), so a client reads the directory again only when one grew. `checkins` counts planned check-ins, `promises` open promises, `open_exchanges` asks and hand-offs that have not ended. `command` is how an agent's shell runs the commands on this server. `last` is the newest line of the bot's conversation, for a list: a `task` or `reply` of its agent (a first task without the standing instructions before the person's words, and a task without the workspace's `[SwarmHub notes` before or after them; a task that is only notes keeps just that lead) or the newest `notice` of its history (with an empty `state`), whichever is later, cut to 600 characters after the notes are off; `null` when there is none. An older workspace leaves it out.
+
+#### The app's layout
+
+`GET /api/app/layout` answers `{"revision": 3, "layout": {…}}`, or `{"revision": 0, "layout": null}` while nothing is stored. The Mac app keeps its sidebar arrangement here so SwarmHub for iPhone can show the same list; the phone only reads it.
+
+```json
+{
+  "pinned": ["a79b16c2-…"],
+  "sections": [{ "id": "6C1F…", "name": "Infra", "collapsed": false, "bots": ["801d2dcf-…"] }],
+  "unsectioned_collapsed": false,
+  "bots": { "801d2dcf-…": { "avatar_name": "faceSky", "avatar_mark": { "shape": "blob", "colour": "green" }, "colour": null } }
+}
+```
+
+Bot ids are the registered ids. At most 9 pins; a section name is 1 to 48 characters. Fields the workspace does not know are kept as they came. `PUT /api/app/layout` with `{"base_revision": 3, "layout": {…}}` keeps the layout when `base_revision` is the stored revision and answers `{"revision": 4, "layout": {…}}`. Based on any other revision it is refused with 409 and the current copy, `{"kind": "revision_conflict", "revision": 4, "layout": {…}}`: the client takes it, applies its own change again and retries. A body over 64 KiB is refused with 413, a malformed layout with 422. A workspace without the route answers 404; a client then keeps its layout to itself.
 
 #### A bot's history
 

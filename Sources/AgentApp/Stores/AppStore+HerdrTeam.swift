@@ -103,6 +103,7 @@ extension AppStore {
             guard try await ensureTeam(server), let client = try? herdrClient(for: server) else { return }
             try await importTeamHistory(client, server: server)
             if teamErrors[server.id] != nil { teamErrors[server.id] = nil }
+            await syncSidebarLayout(server)
         } catch {
             let reason = error.localizedDescription
             if teamErrors[server.id] != reason { teamErrors[server.id] = reason }

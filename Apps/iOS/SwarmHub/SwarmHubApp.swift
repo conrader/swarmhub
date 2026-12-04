@@ -47,7 +47,8 @@ struct RootView: View {
             // While the app is open, the list, missions and approvals stay current.
             while !Task.isCancelled {
                 await store.refresh()
-                try? await Task.sleep(for: .seconds(15))
+                // Sooner after a failed refresh, so a short drop is over before the banner would show.
+                try? await Task.sleep(for: .seconds(store.health.failuresInARow > 0 ? 5 : 10))
             }
         }
     }

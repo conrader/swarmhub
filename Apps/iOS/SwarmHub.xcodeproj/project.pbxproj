@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		A10000000000000000000062 /* BotAvatarsKit in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000061 /* BotAvatarsKit */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		A10000000000000000000020 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -32,6 +36,12 @@
 			path = SwarmHubTests;
 			sourceTree = "<group>";
 		};
+		A10000000000000000000007 /* SharedAvatars */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			name = SharedAvatars;
+			path = ../../Sources/AgentApp/Avatars/Shared;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -39,6 +49,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A10000000000000000000062 /* BotAvatarsKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -57,6 +68,7 @@
 			children = (
 				A10000000000000000000003 /* SwarmHub */,
 				A10000000000000000000004 /* SwarmHubTests */,
+				A10000000000000000000007 /* SharedAvatars */,
 				A10000000000000000000005 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -87,8 +99,12 @@
 			);
 			fileSystemSynchronizedGroups = (
 				A10000000000000000000003 /* SwarmHub */,
+				A10000000000000000000007 /* SharedAvatars */,
 			);
 			name = SwarmHub;
+			packageProductDependencies = (
+				A10000000000000000000061 /* BotAvatarsKit */,
+			);
 			productName = SwarmHub;
 			productReference = A10000000000000000000011 /* SwarmHub.app */;
 			productType = "com.apple.product-type.application";
@@ -139,6 +155,9 @@
 			knownRegions = (
 				en,
 				Base,
+			);
+			packageReferences = (
+				A10000000000000000000060 /* XCLocalSwiftPackageReference "../../Vendor/BotAvatarsKit" */,
 			);
 			mainGroup = A10000000000000000000002;
 			minimizedProjectReferenceProxies = 1;
@@ -361,6 +380,21 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A10000000000000000000060 /* XCLocalSwiftPackageReference "../../Vendor/BotAvatarsKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../../Vendor/BotAvatarsKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A10000000000000000000061 /* BotAvatarsKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000060 /* XCLocalSwiftPackageReference "../../Vendor/BotAvatarsKit" */;
+			productName = BotAvatarsKit;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = A10000000000000000000001 /* Project object */;
 }
