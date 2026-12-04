@@ -31,6 +31,9 @@ struct HerdrBotSettings: Decodable, Sendable, Equatable {
         var triggerQuietMaxSeconds: Int? = nil
     }
     var settings: Settings
+    /// Who last changed the trigger quiet period and when: `person` or a bot's name. nil when nobody did yet.
+    struct QuietChange: Decodable, Sendable, Equatable { let by: String; let atMs: Int64 }
+    var triggerQuietChanged: QuietChange? = nil
 }
 
 extension HerdrClient {

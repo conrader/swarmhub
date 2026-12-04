@@ -36,6 +36,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot fleet-note set KEY TEXT   main bot: a fact every bot sees on its next turn, once per change
   swarmhub-herdr bot fleet-note clear KEY      main bot: remove a fleet note
   swarmhub-herdr bot fleet-note list           the fleet notes
+  swarmhub-herdr bot trigger-quiet [SECONDS [MAX]]   show or set the chat quiet period (0 off); the person is told
   swarmhub-herdr bot park status ID         inspect your park and its receipt
   swarmhub-herdr bot park judge -           submit a delegated execute signature as JSON
   swarmhub-herdr bot park backstop -        submit a delegated auto_execute signature as JSON
@@ -156,6 +157,8 @@ pub(crate) enum Ask {
     FleetNoteSet { key: String, text: String },
     FleetNoteClear { key: String },
     FleetNoteList,
+    /// `bot trigger-quiet [SECONDS [MAX]]`: show or set the chat quiet period of trigger events.
+    TriggerQuiet { seconds: Option<u64>, max_seconds: Option<u64> },
     /// `bot card list|withdraw ID REASON|keep ID`: the bot's own `choices` cards (`card_life`).
     CardList,
     CardWithdraw { id: i64, reason: String },
@@ -414,6 +417,16 @@ fn parse(
                 _ => return Err("Use bot job submit KEY -, list, status ID, cancel ID, result ID REF, review -, review status ID, or review abandon ID REASON.".into()),
             };
             Ask::Job { command: Box::new(command) }
+        }
+        ("bot", "trigger-quiet") => {
+            const QUIET: &str = "Use bot trigger-quiet, bot trigger-quiet SECONDS, or bot trigger-quiet SECONDS MAX.";
+            let number = |word: &&str| word.parse::<u64>().map_err(|_| QUIET.to_owned());
+            match rest {
+                [] => Ask::TriggerQuiet { seconds: None, max_seconds: None },
+                [seconds] => Ask::TriggerQuiet { seconds: Some(number(seconds)?), max_seconds: None },
+                [seconds, max] => Ask::TriggerQuiet { seconds: Some(number(seconds)?), max_seconds: Some(number(max)?) },
+                _ => return Err(QUIET.into()),
+            }
         }
         ("bot", "fleet-note") => match rest {
             ["list"] => Ask::FleetNoteList,
@@ -788,6 +801,11 @@ mod tests {
             assert!(parsed("bot", refused).is_err(), "{refused}");
         }
         assert_eq!(parse("bot", &[], || unreachable!()), Ok(Command::Help));
+        let quiet = |words: &[&str]| parse("bot", &words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(), || unreachable!());
+        assert_eq!(quiet(&["trigger-quiet"]), Ok(Command::Ask(Ask::TriggerQuiet { seconds: None, max_seconds: None })));
+        assert_eq!(quiet(&["trigger-quiet", "300"]), Ok(Command::Ask(Ask::TriggerQuiet { seconds: Some(300), max_seconds: None })));
+        assert_eq!(quiet(&["trigger-quiet", "60", "900"]), Ok(Command::Ask(Ask::TriggerQuiet { seconds: Some(60), max_seconds: Some(900) })));
+        assert!(quiet(&["trigger-quiet", "two"]).is_err());
         assert_eq!(parsed("bot", "--help"), Ok(Command::Help));
         // The command has no place for a sender: who asks is the launch that runs it.
         assert!(

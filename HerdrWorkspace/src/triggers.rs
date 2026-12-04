@@ -77,8 +77,6 @@ pub(crate) struct Trigger {
     pub waiting_dropped: i64,
     /// Waiting events dropped past the keep limits, ever.
     pub dropped_total: i64,
-    /// Its events skip the quiet period (config `immediate`; by default every kind but `webhook`).
-    pub immediate: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -130,16 +128,13 @@ fn read_trigger(db: &Connection, row: &Row<'_>) -> rusqlite::Result<Trigger> {
     let config_raw: String = row.get(4)?;
     let enabled: i64 = row.get(6)?;
     let circuit_open: i64 = row.get(12)?;
-    let source_kind: String = row.get(3)?;
-    let config: Value = serde_json::from_str(&config_raw).unwrap_or_else(|_| json!({}));
     Ok(Trigger {
-        immediate: immediate(&source_kind, &config),
         id: row.get(0)?,
         name: row.get(1)?,
         owner_name: bots::name_of(db, &owner_bot),
         owner_bot,
-        source_kind,
-        config,
+        source_kind: row.get(3)?,
+        config: serde_json::from_str(&config_raw).unwrap_or_else(|_| json!({})),
         remediation_scope: row.get(5)?,
         enabled: enabled != 0,
         poll_interval_secs: row.get(7)?,
@@ -198,25 +193,16 @@ const ONLY_IF: &str = "only_if";
 /// The key under a page watch's config naming its `watch <host> …` Vault token.
 const AUTH_ENTRY: &str = "auth_entry";
 
-/// The key under a trigger's config that says whether its events skip the quiet period.
-const IMMEDIATE: &str = "immediate";
-
-/// A trigger's source config without the keys every kind takes, for the source parser.
+/// A trigger's source config without the plain-language condition, for the source parser.
 fn source_config(config: &Value) -> Value {
     let mut config = config.clone();
     if let Some(object) = config.as_object_mut() {
         object.remove(ONLY_IF);
         object.remove(AUTH_ENTRY);
-        object.remove(IMMEDIATE);
     }
     config
 }
 
-/// Whether a trigger's events skip the quiet period: its config says so, or else it is not a webhook (webhooks
-/// carry chat; mail, page watches, GitHub, health probes and routine findings do not).
-fn immediate(kind: &str, config: &Value) -> bool {
-    config.get(IMMEDIATE).and_then(Value::as_bool).unwrap_or(kind != "webhook")
-}
 
 /// A page watch's Vault token entry, if it has one.
 fn auth_entry(config: &Value) -> Option<&str> {
@@ -315,9 +301,6 @@ pub(crate) fn create(
             ));
         }
     }
-    if config_val.get(IMMEDIATE).is_some_and(|flag| !flag.is_boolean()) {
-        return Ok(Err("immediate must be true or false.".into()));
-    }
     let source_val = source_config(&config_val);
     let auth = match config_val.get(AUTH_ENTRY) {
         None => None,
@@ -395,6 +378,9 @@ pub(crate) fn create(
     }));
     let cooldown = clamp_cooldown(req.cooldown_secs.unwrap_or(300));
     let max_failures = clamp_max_failures(req.max_consecutive_failures.unwrap_or(2));
+    if let Some(why) = daily_cap_problem(req.daily_action_cap) {
+        return Ok(Err(why.into()));
+    }
     let daily_cap = clamp_daily_cap(req.daily_action_cap.unwrap_or(20));
     let (plain_secret, stored_secret) = if kind == "webhook" {
         let secret = req
@@ -537,13 +523,10 @@ pub(crate) fn fire_event(
         |row| row.get(0),
     )?;
     if waits {
-        let held = ctx.set.trigger_quiet_seconds > 0
-            && !trigger.immediate
-            && severity != "urgent"
-            && payload.get(IMMEDIATE) != Some(&Value::Bool(true));
+        let held = ctx.set.trigger_quiet_seconds > 0 && severity != "urgent" && payload.get(QUIET) == Some(&Value::Bool(true));
         let why = if held {
             format!(
-                "Held for the quiet period: it goes to the owner with the events around it once this trigger has had no new event for {} s (at most {} s).",
+                "{HELD} it goes to the owner with the events around it once this trigger has had no new event for {} s (at most {} s).",
                 ctx.set.trigger_quiet_seconds, ctx.set.trigger_quiet_max_seconds
             )
         } else {
@@ -635,14 +618,34 @@ const LOOSE: &str = "e.trigger_id IN (SELECT id FROM triggers WHERE owner_bot=?1
     AND (b.batch IS NULL OR NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=b.batch
          AND (o.state IN ('pending','typing','typed') OR o.delivery_receipt IS 'uncertain')))";
 
-/// Over `trigger_events e`, of a trigger that is not immediate: the event waits for the quiet period. An urgent
-/// event, or one whose payload says `"immediate": true`, does not.
-const QUIET_EVENT: &str = "NOT (e.severity='urgent' OR json_type(e.payload_json,'$.immediate') IS 'true')";
+/// The top-level field of a delivery body that asks for the quiet period (a JSON `true`).
+const QUIET: &str = "quiet";
+/// How a held event's outcome text starts, while it is held.
+const HELD: &str = "Held for the quiet period:";
+
+/// Over `trigger_events e`: the event waits for the quiet period. Only a delivery that asks for it does
+/// (`"quiet": true` at the top of its body), and never an urgent one; everything else goes at once.
+const QUIET_EVENT: &str = "(e.severity!='urgent' AND json_type(e.payload_json,'$.quiet') IS 'true')";
 
 /// Whether the loose quiet events of `trigger` (owned by `owner`) are still in their quiet window: its newest came
-/// less than `trigger_quiet_seconds` ago, and its oldest less than `trigger_quiet_max_seconds` ago.
+/// less than `trigger_quiet_seconds` ago, and its oldest less than `trigger_quiet_max_seconds` ago. Once the
+/// trigger's quiet events are released into a wake that is not typed yet, a new one joins that wake instead of
+/// starting a new window.
 fn in_quiet_window(ctx: &Ctx<'_>, owner: &str, trigger: i64) -> rusqlite::Result<bool> {
     if ctx.set.trigger_quiet_seconds == 0 {
+        return Ok(false);
+    }
+    let riding: bool = ctx.db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id
+             JOIN bot_outbox o ON o.id=b.batch
+             WHERE e.trigger_id=?2 AND o.bot=?1 AND o.state='pending' AND o.delivery_receipt IS NOT 'uncertain'
+               AND b.delivered_ms IS NULL AND {QUIET_EVENT})"
+        ),
+        params![owner, trigger],
+        |row| row.get(0),
+    )?;
+    if riding {
         return Ok(false);
     }
     let (newest, oldest): (Option<i64>, Option<i64>) = ctx.db.query_row(
@@ -661,21 +664,20 @@ fn in_quiet_window(ctx: &Ctx<'_>, owner: &str, trigger: i64) -> rusqlite::Result
 /// Puts the loose waiting events of `owner` into its waiting wake, or into a new one, and writes the wake's
 /// text. Only the events of triggers under their daily turn cap join: a capped trigger's events wait, and never
 /// ride in a wake that another trigger started. A trigger's quiet events in their quiet window wait too, and join
-/// no wake, not even one already waiting; its immediate events go on. Returns the wake, or `None` when every loose
+/// no wake, not even one already waiting; its other events go on. Returns the wake, or `None` when every loose
 /// event waits and no wake waits.
 fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
-    let triggers: Vec<(i64, i64, String, String)> = ctx
+    let triggers: Vec<(i64, i64)> = ctx
         .db
         .prepare_cached(&format!(
-            "SELECT DISTINCT t.id,t.daily_action_cap,t.source_kind,t.config_json FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id JOIN triggers t ON t.id=e.trigger_id
+            "SELECT DISTINCT t.id,t.daily_action_cap FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id JOIN triggers t ON t.id=e.trigger_id
              WHERE {LOOSE} ORDER BY t.id"
         ))?
-        .query_map([owner], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+        .query_map([owner], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let mut open = Vec::new();
-    for (id, cap, kind, config) in triggers {
-        let config = serde_json::from_str(&config).unwrap_or_else(|_| json!({}));
-        let held = !immediate(&kind, &config) && in_quiet_window(ctx, owner, id)?;
+    for (id, cap) in triggers {
+        let held = in_quiet_window(ctx, owner, id)?;
         let joinable = !held
             || ctx.db.query_row(
                 &format!(
@@ -712,6 +714,15 @@ fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
             params![owner, row, trigger, held],
         )?;
     }
+    // Released events are no longer held.
+    ctx.db.execute(
+        &format!(
+            "UPDATE trigger_events SET outcome_summary='' WHERE substr(outcome_summary,1,{})=?2
+             AND id IN (SELECT event FROM trigger_event_batches WHERE batch=?1)",
+            HELD.len()
+        ),
+        params![row, HELD],
+    )?;
     let text = batch_wake_text(ctx, row)?;
     ctx.db.execute(
         "UPDATE bot_outbox SET text=?2 WHERE id=?1 AND text!=?2",
@@ -936,6 +947,104 @@ pub(crate) fn batch_typed(ctx: &Ctx<'_>, row: i64) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Where the last change of the quiet period is recorded: who, when, and to what.
+const QUIET_CHANGED: &str = "trigger_quiet_changed";
+
+/// The last recorded change of the quiet period: `{by, bot, at_ms, seconds, max_seconds}` (`bot` is null for the
+/// person).
+pub(crate) fn quiet_changed(db: &Connection) -> rusqlite::Result<Option<Value>> {
+    Ok(db
+        .query_row("SELECT value FROM bot_state WHERE key=?1", [QUIET_CHANGED], |row| row.get::<_, String>(0))
+        .optional()?
+        .and_then(|text| serde_json::from_str(&text).ok()))
+}
+
+/// Records who set the quiet period to what `set` holds.
+pub(crate) fn record_quiet_change(
+    db: &Connection,
+    by: &str,
+    bot: Option<&str>,
+    at_ms: i64,
+    set: &bots::Settings,
+) -> rusqlite::Result<()> {
+    let value = json!({
+        "by": by, "bot": bot, "at_ms": at_ms,
+        "seconds": set.trigger_quiet_seconds, "max_seconds": set.trigger_quiet_max_seconds,
+    });
+    db.execute(
+        "INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![QUIET_CHANGED, value.to_string()],
+    )?;
+    Ok(())
+}
+
+/// A bot shows or changes the chat quiet period. A change is recorded with its name, and the person is told with
+/// an unread notice in that bot's history.
+pub(crate) fn set_quiet_by_bot(
+    ctx: &Ctx<'_>,
+    bot: &bots::Bot,
+    seconds: Option<u64>,
+    max_seconds: Option<u64>,
+) -> rusqlite::Result<Result<String, String>> {
+    if seconds.is_none() && max_seconds.is_none() {
+        let last = quiet_changed(ctx.db)?
+            .and_then(|change| {
+                let by = change["by"].as_str()?.to_owned();
+                Some(format!(" Last changed by {} at {}.", notes::line(&by), notes::clock(change["at_ms"].as_i64()?, ctx.zone)))
+            })
+            .unwrap_or_default();
+        return Ok(Ok(format!(
+            "The chat quiet period is {} s, at most {} s (0 turns it off).{last}",
+            ctx.set.trigger_quiet_seconds, ctx.set.trigger_quiet_max_seconds
+        )));
+    }
+    let mut set = ctx.set.clone();
+    if let Some(seconds) = seconds {
+        set.trigger_quiet_seconds = seconds;
+    }
+    if let Some(max_seconds) = max_seconds {
+        set.trigger_quiet_max_seconds = max_seconds;
+    }
+    if let Some(problem) = set.problem() {
+        return Ok(Err(problem));
+    }
+    set.save(ctx.db)?;
+    record_quiet_change(ctx.db, &bot.name, Some(&bot.id), ctx.now, &set)?;
+    let line = format!(
+        "{} set the chat quiet period to {} s (at most {} s).",
+        notes::line(&bot.name),
+        set.trigger_quiet_seconds,
+        set.trigger_quiet_max_seconds
+    );
+    entry(ctx, &bot.id, "notice", &line, About::default(), true, true)?;
+    Ok(Ok(format!(
+        "The chat quiet period is now {} s (at most {} s). The person was told.",
+        set.trigger_quiet_seconds, set.trigger_quiet_max_seconds
+    )))
+}
+
+/// Whether the event waits for the quiet period.
+pub(crate) fn is_held(db: &Connection, event_id: i64) -> rusqlite::Result<bool> {
+    db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id
+             WHERE e.id=?1 AND b.batch IS NULL AND substr(e.outcome_summary,1,{})=?2)",
+            HELD.len()
+        ),
+        params![event_id, HELD],
+        |row| row.get(0),
+    )
+}
+
+/// What the ingress answers for a recorded delivery: `held` while it waits for the quiet period.
+fn ingress_answer(db: &Connection, event_id: i64, dispatched: bool) -> rusqlite::Result<Value> {
+    Ok(if dispatched && is_held(db, event_id)? {
+        json!({"event_id": event_id, "held": true})
+    } else {
+        json!({"event_id": event_id, "dispatched": dispatched})
+    })
 }
 
 /// Whether this outbox row is a wake that carries trigger events.
@@ -1524,6 +1633,18 @@ fn clamp_cooldown(secs: i64) -> i64 {
 fn clamp_max_failures(n: i64) -> i64 {
     n.clamp(1, 10)
 }
+/// A daily cap is at least one turn: 0 would silently become 1, so it is refused. Pausing a trigger stops its turns.
+const DAILY_CAP_BELOW_ONE: &str = "daily_action_cap must be at least 1 turn a day. To stop a trigger's turns, pause it.";
+
+fn daily_cap_problem(cap: Option<i64>) -> Option<&'static str> {
+    cap.is_some_and(|cap| cap < 1).then_some(DAILY_CAP_BELOW_ONE)
+}
+
+/// Why `/limits` refuses these limits, as `create` refuses the same values.
+pub(crate) fn limits_problem(req: &TriggerLimits) -> Option<String> {
+    daily_cap_problem(req.daily_action_cap).map(str::to_owned)
+}
+
 fn clamp_daily_cap(n: i64) -> i64 {
     n.clamp(1, 500)
 }
@@ -1535,8 +1656,6 @@ pub(crate) struct TriggerLimits {
     pub cooldown_secs: Option<i64>,
     pub poll_interval_secs: Option<i64>,
     pub max_consecutive_failures: Option<i64>,
-    /// Its events skip the quiet period. Saved in its config as `immediate`.
-    pub immediate: Option<bool>,
 }
 
 /// Changes a trigger's limits in place (same clamps as `create`), keeping its id, secret and circuit state.
@@ -1546,13 +1665,9 @@ pub(crate) fn set_limits(db: &Connection, id: i64, req: &TriggerLimits, now_ms: 
     let cooldown = req.cooldown_secs.map(clamp_cooldown).unwrap_or(t.cooldown_secs);
     let failures = req.max_consecutive_failures.map(clamp_max_failures).unwrap_or(t.max_consecutive_failures);
     let cap = req.daily_action_cap.map(clamp_daily_cap).unwrap_or(t.daily_action_cap);
-    let mut config = t.config.clone();
-    if let (Some(flag), Some(object)) = (req.immediate, config.as_object_mut()) {
-        object.insert(IMMEDIATE.into(), Value::Bool(flag));
-    }
     db.execute(
-        "UPDATE triggers SET poll_interval_secs=?2,cooldown_secs=?3,max_consecutive_failures=?4,daily_action_cap=?5,updated_ms=?6,config_json=?7 WHERE id=?1",
-        params![id, poll, cooldown, failures, cap, now_ms, serde_json::to_string(&config).unwrap_or_else(|_| "{}".into())],
+        "UPDATE triggers SET poll_interval_secs=?2,cooldown_secs=?3,max_consecutive_failures=?4,daily_action_cap=?5,updated_ms=?6 WHERE id=?1",
+        params![id, poll, cooldown, failures, cap, now_ms],
     )?;
     one(db, id)
 }
@@ -1634,6 +1749,9 @@ async fn api_limits(State(w): State<Workspace>, Path(id): Path<i64>, bytes: Byte
     let Ok(req) = serde_json::from_slice::<TriggerLimits>(&bytes) else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
     };
+    if let Some(why) = limits_problem(&req) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": why}))).into_response();
+    }
     let Ok(db) = w.history.db() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1807,11 +1925,13 @@ async fn webhook_ingress(
             if dispatched {
                 bots::desk::kick();
             }
-            (
-                StatusCode::ACCEPTED,
-                Json(json!({"event_id": event_id, "dispatched": dispatched})),
-            )
-                .into_response()
+            let answer = w
+                .history
+                .db()
+                .ok()
+                .and_then(|db| ingress_answer(&db, event_id, dispatched).ok())
+                .unwrap_or_else(|| json!({"event_id": event_id, "dispatched": dispatched}));
+            (StatusCode::ACCEPTED, Json(answer)).into_response()
         }
         Ok(None) => (
             StatusCode::ACCEPTED,
@@ -1898,19 +2018,41 @@ mod tests {
     }
 
     #[test]
+    fn a_daily_cap_below_one_is_refused_by_create_and_limits_alike() {
+        let (_scratch, history) = testing::journal(&["Infra"]);
+        let db = history.db().unwrap();
+        let said = "daily_action_cap must be at least 1 turn a day. To stop a trigger's turns, pause it.";
+        for cap in [0, -3] {
+            let refused = create(&db, &CreateTrigger {
+                name: "Zero".into(), owner_bot: "Infra".into(), source_kind: "webhook".into(),
+                config_json: "{}".into(), remediation_scope: None, poll_interval_secs: None,
+                cooldown_secs: None, max_consecutive_failures: None, daily_action_cap: Some(cap), webhook_secret: None,
+            }, T0).unwrap();
+            assert_eq!(refused.unwrap_err(), said);
+            assert_eq!(limits_problem(&TriggerLimits { daily_action_cap: Some(cap), ..Default::default() }).as_deref(), Some(said));
+        }
+        assert_eq!(limits_problem(&TriggerLimits { daily_action_cap: Some(1), ..Default::default() }), None);
+        assert_eq!(limits_problem(&TriggerLimits::default()), None);
+        // Above the top it is still clamped, as before.
+        let t = limits_trigger(&db, "webhook", "{}");
+        assert!(limits_problem(&TriggerLimits { daily_action_cap: Some(9_999), ..Default::default() }).is_none());
+        assert_eq!(set_limits(&db, t.id, &TriggerLimits { daily_action_cap: Some(9_999), ..Default::default() }, T0).unwrap().unwrap().daily_action_cap, 500);
+    }
+
+    #[test]
     fn set_limits_clamps_like_create() {
         let (_scratch, history) = testing::journal(&["Infra"]);
         let db = history.db().unwrap();
         let t = limits_trigger(&db, "health_probe", r#"{"probe":"systemd","unit":"a.service"}"#);
         let hi = TriggerLimits {
             daily_action_cap: Some(99_999), cooldown_secs: Some(999_999),
-            poll_interval_secs: Some(999_999), max_consecutive_failures: Some(99), immediate: None,
+            poll_interval_secs: Some(999_999), max_consecutive_failures: Some(99),
         };
         let u = set_limits(&db, t.id, &hi, T0).unwrap().unwrap();
         assert_eq!((u.daily_action_cap, u.cooldown_secs, u.poll_interval_secs, u.max_consecutive_failures), (500, 86_400, 86_400, 10));
         let lo = TriggerLimits {
             daily_action_cap: Some(-3), cooldown_secs: Some(-1),
-            poll_interval_secs: Some(1), max_consecutive_failures: Some(0), immediate: None,
+            poll_interval_secs: Some(1), max_consecutive_failures: Some(0),
         };
         let u = set_limits(&db, t.id, &lo, T0).unwrap().unwrap();
         assert_eq!((u.daily_action_cap, u.cooldown_secs, u.poll_interval_secs, u.max_consecutive_failures), (1, 0, 10, 1));
@@ -2018,11 +2160,10 @@ mod tests {
         assert_eq!(lines, 0, "a remediated event adds no chat line");
     }
 
-    /// A webhook trigger that skips the quiet period, so its events reach a wake as soon as they arrive.
     fn webhook(history: &crate::history::History, owner: &str, name: &str, cap: Option<i64>) -> Trigger {
         create(&history.db().unwrap(), &CreateTrigger {
             name: name.into(), owner_bot: owner.into(), source_kind: "webhook".into(),
-            config_json: r#"{"immediate":true}"#.into(), remediation_scope: None, poll_interval_secs: None,
+            config_json: "{}".into(), remediation_scope: None, poll_interval_secs: None,
             cooldown_secs: Some(0), max_consecutive_failures: Some(2), daily_action_cap: cap,
             webhook_secret: None,
         }, T0).unwrap().unwrap().0
@@ -2053,14 +2194,11 @@ mod tests {
             [trigger], |r| r.get(0)).unwrap()
     }
 
-    /// A webhook trigger as created by default: its events wait for the quiet period.
-    fn chat(history: &crate::history::History, owner: &str, name: &str) -> Trigger {
-        create(&history.db().unwrap(), &CreateTrigger {
-            name: name.into(), owner_bot: owner.into(), source_kind: "webhook".into(),
-            config_json: "{}".into(), remediation_scope: None, poll_interval_secs: None,
-            cooldown_secs: Some(0), max_consecutive_failures: Some(2), daily_action_cap: None,
-            webhook_secret: None,
-        }, T0).unwrap().unwrap().0
+    /// A delivery that asks for the quiet period, as a WhatsApp chunk from the DMT sender does.
+    fn fire_quiet(history: &crate::history::History, at: i64, trigger: &Trigger, key: &str, summary: &str) -> i64 {
+        testing::at(history, at, &Settings::default(), |ctx| {
+            fire_event(ctx, trigger.id, key, "normal", summary, &json!({"key": key, "quiet": true}))
+        }).unwrap().0
     }
 
     fn fire_with(history: &crate::history::History, at: i64, trigger: &Trigger, key: &str, severity: &str, payload: Value) -> i64 {
@@ -2081,6 +2219,10 @@ mod tests {
         assert_eq!(Settings { trigger_quiet_seconds: 600, ..Settings::default() }.problem(), None);
         assert!(Settings { trigger_quiet_seconds: 601, ..Settings::default() }.problem().unwrap().contains("trigger_quiet_seconds"));
         assert!(Settings { trigger_quiet_max_seconds: 59, ..Settings::default() }.problem().unwrap().contains("trigger_quiet_max_seconds"));
+        assert_eq!(
+            Settings { trigger_quiet_seconds: 300, trigger_quiet_max_seconds: 200, ..Settings::default() }.problem().as_deref(),
+            Some("trigger_quiet_max_seconds must be at least trigger_quiet_seconds.")
+        );
         // Settings saved before 0.8.156 have neither field.
         let older: Settings = serde_json::from_value(json!({"ask_seconds": 600})).unwrap();
         assert_eq!((older.trigger_quiet_seconds, older.trigger_quiet_max_seconds), (120, 600));
@@ -2089,15 +2231,17 @@ mod tests {
     #[test]
     fn a_chat_burst_wakes_the_owner_once_after_the_quiet_period() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
-        let whatsapp = chat(&history, "Comms", "WhatsApp intake");
-        assert!(!whatsapp.immediate, "a webhook waits for the quiet period by default");
-        let first = fire(&history, T0, &whatsapp, "m0", "Hi");
-        fire(&history, T0 + 20_000, &whatsapp, "m1", "can you check");
-        fire(&history, T0 + 50_000, &whatsapp, "m2", "the invoice for Ana");
+        let whatsapp = webhook(&history, "Comms", "WhatsApp intake", None);
+        let first = fire_quiet(&history, T0, &whatsapp, "m0", "Hi");
+        fire_quiet(&history, T0 + 20_000, &whatsapp, "m1", "can you check");
+        let last = fire_quiet(&history, T0 + 50_000, &whatsapp, "m2", "the invoice for Ana");
         assert!(wakes(&history, "comms-id").is_empty(), "nothing wakes the owner while the burst goes on");
         assert_eq!(waiting(&history, whatsapp.id), 3);
-        let held = events(&history.db().unwrap(), whatsapp.id, 1).unwrap();
-        assert!(held[0].outcome_summary.contains("quiet period"), "{}", held[0].outcome_summary);
+        let db = crate::history::connection(history.file()).unwrap();
+        assert!(is_held(&db, last).unwrap());
+        assert_eq!(ingress_answer(&db, last, true).unwrap(), json!({"event_id": last, "held": true}));
+        let held = events(&db, whatsapp.id, 1).unwrap();
+        assert!(held[0].outcome_summary.starts_with("Held for the quiet period"), "{}", held[0].outcome_summary);
         // Each event restarts the timer: 119 s after the last one it still waits.
         tick(&history, T0 + 50_000 + 119_000);
         assert!(wakes(&history, "comms-id").is_empty());
@@ -2107,6 +2251,11 @@ mod tests {
         assert!(rows[0].3.contains("3 events arrived since your last turn"), "{}", rows[0].3);
         assert!(["Hi", "can you check", "the invoice for Ana"].iter().all(|line| rows[0].3.contains(line)));
         assert!(rows[0].3.contains(&format!("`event_id: {first}`")));
+        // Released: the status says held no more.
+        let db = crate::history::connection(history.file()).unwrap();
+        assert!(!is_held(&db, last).unwrap());
+        assert!(events(&db, whatsapp.id, 3).unwrap().iter().all(|e| !e.outcome_summary.contains("quiet period")));
+        assert_eq!(ingress_answer(&db, last, true).unwrap(), json!({"event_id": last, "dispatched": true}));
         tick(&history, T0 + 50_000 + 130_000);
         assert_eq!(wakes(&history, "comms-id").len(), 1, "a later tick writes no second wake");
     }
@@ -2114,10 +2263,10 @@ mod tests {
     #[test]
     fn constant_chatter_is_released_at_the_max_hold() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
-        let whatsapp = chat(&history, "Comms", "WhatsApp intake");
+        let whatsapp = webhook(&history, "Comms", "WhatsApp intake", None);
         // A line every 100 s never leaves 120 s of quiet.
         for n in 0..6 {
-            fire(&history, T0 + n * 100_000, &whatsapp, &format!("m{n}"), &format!("Line {n}"));
+            fire_quiet(&history, T0 + n * 100_000, &whatsapp, &format!("m{n}"), &format!("Line {n}"));
             tick(&history, T0 + n * 100_000 + 99_000);
             assert!(wakes(&history, "comms-id").is_empty(), "line {n}");
         }
@@ -2126,81 +2275,67 @@ mod tests {
         let rows = wakes(&history, "comms-id");
         assert_eq!(rows.len(), 1);
         assert!(rows[0].3.contains("6 events"), "{}", rows[0].3);
-        // A line after the release starts a new quiet window.
-        fire(&history, T0 + 610_000, &whatsapp, "m6", "Line 6");
-        assert!(!wakes(&history, "comms-id")[0].3.contains("Line 6"), "a held line does not join a waiting wake");
-        assert_eq!(waiting(&history, whatsapp.id), 7);
     }
 
     #[test]
-    fn immediate_events_skip_the_quiet_period_and_leave_the_held_chat_alone() {
+    fn a_line_after_release_joins_the_wake_until_it_is_typed() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
-        let intake = chat(&history, "Comms", "Comms intake");
-        fire(&history, T0, &intake, "wa1", "WhatsApp line");
-        // One webhook, two feeds: the mail event says it may not wait.
-        let mail = fire_with(&history, T0 + 1_000, &intake, "mail1", "normal", json!({"immediate": true, "kind": "batch"}));
+        let whatsapp = webhook(&history, "Comms", "WhatsApp intake", None);
+        fire_quiet(&history, T0, &whatsapp, "m0", "Line 0");
+        tick(&history, T0 + 120_000);
+        // The owner is busy: the wake waits, and a new line rides along instead of starting a window.
+        fire_quiet(&history, T0 + 130_000, &whatsapp, "m1", "Line 1");
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].3.contains("Line 0") && rows[0].3.contains("Line 1"), "{}", rows[0].3);
+        type_row(&history, T0 + 140_000, rows[0].0);
+        // Once it is typed, the next line waits for quiet again.
+        fire_quiet(&history, T0 + 150_000, &whatsapp, "m2", "Line 2");
+        assert_eq!(wakes(&history, "comms-id").len(), 1);
+        tick(&history, T0 + 270_000);
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].3.contains("Line 2"), "{}", rows[1].3);
+    }
+
+    #[test]
+    fn only_events_that_ask_for_quiet_wait_and_urgent_ones_never_do() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let intake = webhook(&history, "Comms", "Comms intake", None);
+        fire_quiet(&history, T0, &intake, "wa1", "WhatsApp line");
+        // One webhook, two feeds: mail carries no `quiet` and wakes the owner at once, without the held chat.
+        let mail = fire_with(&history, T0 + 1_000, &intake, "mail1", "normal", json!({"kind": "batch"}));
         let rows = wakes(&history, "comms-id");
         assert_eq!(rows.len(), 1, "the email wakes the owner at once");
         assert!(rows[0].3.contains(&format!("Event #{mail}")) && !rows[0].3.contains("WhatsApp line"), "{}", rows[0].3);
-        // Only a JSON true marks an event immediate.
-        fire_with(&history, T0 + 2_000, &intake, "wa2", "normal", json!({"immediate": "yes"}));
-        assert_eq!(wakes(&history, "comms-id").len(), 1);
+        assert_eq!(ingress_answer(&history.db().unwrap(), mail, true).unwrap(), json!({"event_id": mail, "dispatched": true}));
+        // Only a JSON true asks for quiet.
+        let loose = fire_with(&history, T0 + 2_000, &intake, "wa2", "normal", json!({"quiet": "yes"}));
+        assert!(wakes(&history, "comms-id")[0].3.contains(&format!("Event #{loose} ")));
         // An urgent event never waits for chatter to stop.
-        let alarm = fire_with(&history, T0 + 3_000, &intake, "alarm", "urgent", json!({}));
-        assert!(wakes(&history, "comms-id")[0].3.contains(&format!("Event #{alarm}")));
+        let alarm = fire_with(&history, T0 + 3_000, &intake, "alarm", "urgent", json!({"quiet": true}));
+        assert!(wakes(&history, "comms-id")[0].3.contains(&format!("Event #{alarm} ")));
         type_row(&history, T0 + 4_000, wakes(&history, "comms-id")[0].0);
-        tick(&history, T0 + 2_000 + 120_000);
+        tick(&history, T0 + 120_000);
         let rows = wakes(&history, "comms-id");
         assert_eq!(rows.len(), 2);
-        assert!(rows[1].3.contains("WhatsApp line") && rows[1].3.contains("2 events"), "{}", rows[1].3);
-        assert!(!rows[1].3.contains(&format!("Event #{mail} ")));
-    }
-
-    #[test]
-    fn an_immediate_trigger_and_every_other_kind_skip_the_quiet_period() {
-        let (_scratch, history) = testing::journal(&["Jarvis", "Comms", "Infra"]);
-        let fast = webhook(&history, "Comms", "Fast", None);
-        assert!(fast.immediate);
-        fire(&history, T0, &fast, "f1", "Fast event");
-        assert_eq!(wakes(&history, "comms-id").len(), 1);
-        let db = history.db().unwrap();
-        let probe = limits_trigger(&db, "health_probe", r#"{"probe":"systemd","unit":"a.service"}"#);
-        assert!(probe.immediate, "only webhooks wait by default");
-        let refused = create(&db, &CreateTrigger {
-            name: "Bad".into(), owner_bot: "Comms".into(), source_kind: "webhook".into(),
-            config_json: r#"{"immediate":"yes"}"#.into(), remediation_scope: None, poll_interval_secs: None,
-            cooldown_secs: None, max_consecutive_failures: None, daily_action_cap: None, webhook_secret: None,
-        }, T0).unwrap();
-        assert!(refused.unwrap_err().contains("immediate"));
-        // `/limits` turns it on and off later, keeping the rest of the config.
-        let slow = create(&db, &CreateTrigger {
-            name: "Jobs".into(), owner_bot: "Comms".into(), source_kind: "webhook".into(),
-            config_json: r#"{"accept_sources":["sb-codejob"]}"#.into(), remediation_scope: None, poll_interval_secs: None,
-            cooldown_secs: None, max_consecutive_failures: None, daily_action_cap: None, webhook_secret: None,
-        }, T0).unwrap().unwrap().0;
-        let on = set_limits(&db, slow.id, &TriggerLimits { immediate: Some(true), ..Default::default() }, T0 + 1).unwrap().unwrap();
-        assert!(on.immediate);
-        assert_eq!(on.config["accept_sources"], json!(["sb-codejob"]));
-        let kept = set_limits(&db, slow.id, &TriggerLimits { daily_action_cap: Some(5), ..Default::default() }, T0 + 2).unwrap().unwrap();
-        assert!(kept.immediate, "an omitted flag stays as it is");
-        let off = set_limits(&db, slow.id, &TriggerLimits { immediate: Some(false), ..Default::default() }, T0 + 3).unwrap().unwrap();
-        assert!(!off.immediate);
+        assert!(rows[1].3.contains("WhatsApp line"), "{}", rows[1].3);
     }
 
     #[test]
     fn a_zero_quiet_period_turns_it_off() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
-        let whatsapp = chat(&history, "Comms", "WhatsApp intake");
+        let whatsapp = webhook(&history, "Comms", "WhatsApp intake", None);
         let off = Settings { trigger_quiet_seconds: 0, ..Settings::default() };
-        testing::at(&history, T0, &off, |ctx| fire_event(ctx, whatsapp.id, "m0", "normal", "Hi", &json!({})));
+        testing::at(&history, T0, &off, |ctx| fire_event(ctx, whatsapp.id, "m0", "normal", "Hi", &json!({"quiet": true})));
         assert_eq!(wakes(&history, "comms-id").len(), 1);
     }
 
     #[test]
     fn held_events_survive_a_restart() {
         let (scratch, history) = testing::journal(&["Jarvis", "Comms"]);
-        let whatsapp = chat(&history, "Comms", "WhatsApp intake");
-        fire(&history, T0, &whatsapp, "m0", "Before the restart");
+        let whatsapp = webhook(&history, "Comms", "WhatsApp intake", None);
+        fire_quiet(&history, T0, &whatsapp, "m0", "Before the restart");
         drop(history);
         let reopened = crate::history::History::open_at(&scratch.path().join("workspace")).unwrap();
         tick(&reopened, T0 + 60_000);
@@ -2214,16 +2349,42 @@ mod tests {
     #[test]
     fn a_held_chat_burst_still_waits_for_the_daily_cap() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
-        let whatsapp = chat(&history, "Comms", "WhatsApp intake");
-        set_limits(&history.db().unwrap(), whatsapp.id, &TriggerLimits { daily_action_cap: Some(1), ..Default::default() }, T0).unwrap();
-        fire(&history, T0, &whatsapp, "m0", "First burst");
+        let whatsapp = webhook(&history, "Comms", "WhatsApp intake", Some(1));
+        fire_quiet(&history, T0, &whatsapp, "m0", "First burst");
         tick(&history, T0 + 120_000);
         type_row(&history, T0 + 121_000, wakes(&history, "comms-id")[0].0);
-        fire(&history, T0 + 200_000, &whatsapp, "m1", "Second burst");
+        fire_quiet(&history, T0 + 200_000, &whatsapp, "m1", "Second burst");
         tick(&history, T0 + 400_000);
         assert_eq!(wakes(&history, "comms-id").len(), 1, "the cap still counts turns");
         tick(&history, T0 + DAY_MS + 200_000);
         assert_eq!(wakes(&history, "comms-id").len(), 2);
+    }
+
+    #[test]
+    fn a_bot_that_changes_the_quiet_period_is_recorded_and_the_person_is_told() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let comms = testing::bot(&history, "Comms");
+        let said = testing::at(&history, T0, &Settings::default(), |ctx| set_quiet_by_bot(ctx, &comms, Some(300), None)).unwrap();
+        assert!(said.contains("300 s") && said.contains("The person was told"), "{said}");
+        let db = crate::history::connection(history.file()).unwrap();
+        assert_eq!(Settings::load(&db).unwrap().trigger_quiet_seconds, 300);
+        let changed = quiet_changed(&db).unwrap().unwrap();
+        assert_eq!(changed, json!({"by": "Comms", "bot": "comms-id", "at_ms": T0, "seconds": 300, "max_seconds": 600}));
+        let (text, unread, notify): (String, bool, bool) = db.query_row(
+            "SELECT text,unread,notify FROM bot_history WHERE bot='comms-id' AND kind='notice' ORDER BY id DESC LIMIT 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(text, "Comms set the chat quiet period to 300 s (at most 600 s).");
+        assert!(unread && notify);
+        // Refused like the settings route, and nothing changes.
+        let set = Settings::load(&db).unwrap();
+        let refused = testing::at(&history, T0 + 1, &set, |ctx| set_quiet_by_bot(ctx, &comms, Some(601), None)).unwrap_err();
+        assert_eq!(refused, "trigger_quiet_seconds must be between 0 and 600.");
+        let refused = testing::at(&history, T0 + 2, &set, |ctx| set_quiet_by_bot(ctx, &comms, None, Some(200))).unwrap_err();
+        assert_eq!(refused, "trigger_quiet_max_seconds must be at least trigger_quiet_seconds.");
+        // Nothing asked: it says what is set.
+        let shown = testing::at(&history, T0 + 3, &set, |ctx| set_quiet_by_bot(ctx, &comms, None, None)).unwrap();
+        assert!(shown.contains("300 s") && shown.contains("Comms"), "{shown}");
+        assert_eq!(quiet_changed(&history.db().unwrap()).unwrap().unwrap()["at_ms"], T0);
     }
 
     #[test]
@@ -2485,7 +2646,7 @@ mod tests {
         assert!(bad.unwrap_err().contains("accept_sources"));
         let (trigger, _) = create(&history.db().unwrap(), &CreateTrigger {
             name: "sb-codejob · Jarvis".into(), owner_bot: "Jarvis".into(), source_kind: "webhook".into(),
-            config_json: r#"{"accept_sources":["sb-codejob","diskwatch"],"immediate":true}"#.into(), remediation_scope: None,
+            config_json: r#"{"accept_sources":["sb-codejob","diskwatch"]}"#.into(), remediation_scope: None,
             poll_interval_secs: None, cooldown_secs: Some(0), max_consecutive_failures: None,
             daily_action_cap: None, webhook_secret: None,
         }, T0).unwrap().unwrap();

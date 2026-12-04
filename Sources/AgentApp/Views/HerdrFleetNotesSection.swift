@@ -19,6 +19,7 @@ struct HerdrFleetNotesSection: View {
     @State private var newKey = ""; @State private var newText = ""
     @State private var failure = ""; @State private var defaultsNote = ""; @State private var busy = false
     @State private var quiet: String?; @State private var savedQuiet = ""; @State private var quietMax: Int?; @State private var quietNote = ""
+    @State private var quietChanged: HerdrBotSettings.QuietChange?
 
     init(server: HerdrServer, named: Bool = false, preset: [FleetNote]? = nil, presetDefaults: [String: String]? = nil) {
         self.server = server; self.named = named
@@ -121,7 +122,7 @@ struct HerdrFleetNotesSection: View {
     private var quietBlock: some View {
         VStack(alignment: .leading, spacing: 10) {
             GroupHeading(title: "Quiet period for chat messages",
-                         detail: "Messages that arrive through a webhook (WhatsApp and other communicators) wait until no new one came for this long, then wake their bot once with all of them" + (quietMax.map { ", or after \($0 / 60) minutes at most." } ?? ".") + " Email and urgent events do not wait. 0 turns it off.")
+                         detail: "Chat messages that arrive through a webhook marked as quiet (WhatsApp and other communicators) wait until no new one came for this long, then wake their bot once with all of them" + (quietMax.map { ", or after \($0 / 60) minutes at most." } ?? ".") + " Email and urgent events do not wait. 0 turns it off.")
             let text = Binding(get: { quiet ?? "" }, set: { quiet = $0 })
             let problem = Self.quietValidationMessage(quiet ?? "")
             HStack(spacing: 10) {
@@ -131,7 +132,16 @@ struct HerdrFleetNotesSection: View {
                 if quiet != savedQuiet { Button("Revert") { quiet = savedQuiet; quietNote = "" }.disabled(busy) }
                 Text(problem ?? quietNote).font(.callout).foregroundStyle(.secondary)
             }.controlSize(.large)
+            if let line = Self.quietChangedLine(quietChanged) { Text(line).font(.caption).foregroundStyle(.secondary) }
         }
+    }
+
+    /// "Last changed by Comms, 5 minutes ago"; nil when nobody changed it yet.
+    nonisolated static func quietChangedLine(_ change: HerdrBotSettings.QuietChange?, now: Date = Date()) -> String? {
+        guard let change else { return nil }
+        let at = Date(timeIntervalSince1970: Double(change.atMs) / 1_000)
+        let who = change.by == "person" ? "you" : change.by
+        return "Last changed by \(who), \(at.formatted(.relative(presentation: .named, unitsStyle: .wide)))"
     }
 
     /// The server's programs by name; a template the server no longer offers stays listed so it can be seen and changed.
@@ -151,7 +161,8 @@ struct HerdrFleetNotesSection: View {
         guard let client = try? store.herdrClient(for: server) else { return }
         // An older server answers 404 (or something else we cannot read): the block is simply not shown.
         notes = try? await client.fleetNotes()
-        let settings = try? await client.botSettings().settings
+        let answer = try? await client.botSettings()
+        let settings = answer?.settings
         if let models = settings?.defaultModels {
             defaults = HerdrDefaultModelsDraft(models); savedDefaults = defaults ?? savedDefaults
         } else { defaults = nil }
@@ -161,6 +172,7 @@ struct HerdrFleetNotesSection: View {
         } else { fallbacks = nil }
         if let seconds = settings?.triggerQuietSeconds {
             quiet = String(seconds); savedQuiet = String(seconds); quietMax = settings?.triggerQuietMaxSeconds
+            quietChanged = answer?.triggerQuietChanged
         } else { quiet = nil }
     }
 
@@ -172,6 +184,7 @@ struct HerdrFleetNotesSection: View {
                 let saved = try await store.herdrClient(for: server).saveTriggerQuiet(seconds: seconds)
                 let now = String(saved.settings.triggerQuietSeconds ?? seconds)
                 quiet = now; savedQuiet = now; quietMax = saved.settings.triggerQuietMaxSeconds ?? quietMax
+                quietChanged = saved.triggerQuietChanged ?? quietChanged
                 quietNote = "Saved. It applies to the next message."
             } catch { quietNote = error.localizedDescription }
             busy = false

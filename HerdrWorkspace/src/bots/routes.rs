@@ -920,7 +920,8 @@ async fn settings(State(w): State<Workspace>) -> Response {
     answered((|| {
         let db = w.history.db().map_err(storage)?;
         let set = Settings::load(&db).map_err(storage)?;
-        Ok(Json(json!({"settings":set,"bounds":bounds()})).into_response())
+        let changed = crate::triggers::quiet_changed(&db).map_err(storage)?;
+        Ok(Json(json!({"settings":set,"bounds":bounds(),"trigger_quiet_changed":changed})).into_response())
     })())
 }
 
@@ -928,7 +929,8 @@ async fn set_settings(State(w): State<Workspace>, bytes: Bytes) -> Response {
     answered((|| {
         let set = save_settings(&w.history, &bytes)?;
         desk::kick();
-        Ok(Json(json!({"settings":set,"bounds":bounds()})).into_response())
+        let changed = w.history.db().ok().and_then(|db| crate::triggers::quiet_changed(&db).ok().flatten());
+        Ok(Json(json!({"settings":set,"bounds":bounds(),"trigger_quiet_changed":changed})).into_response())
     })())
 }
 
@@ -950,6 +952,11 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
             return Ok(Err(problem));
         }
         set.save(ctx.db)?;
+        if (set.trigger_quiet_seconds, set.trigger_quiet_max_seconds)
+            != (ctx.set.trigger_quiet_seconds, ctx.set.trigger_quiet_max_seconds)
+        {
+            crate::triggers::record_quiet_change(ctx.db, "person", None, ctx.now, &set)?;
+        }
         if set.default_models != ctx.set.default_models {
             ctx.db.execute(
                 "INSERT INTO bot_state(key,value) VALUES('default_models_ms',?1)
@@ -1378,6 +1385,19 @@ mod tests {
         // Removing the bot ends its mission.
         crate::bots::write(&history, |ctx| forget(ctx, &bot)).unwrap();
         assert_eq!(missions::latest(&history.db().unwrap(), &bot.id, 0).unwrap().unwrap().state, "stopped");
+    }
+
+    #[test]
+    fn the_person_changing_the_quiet_period_is_recorded_and_max_must_cover_it() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        save_settings(&history, br#"{"timezone":"UTC"}"#).unwrap();
+        assert_eq!(crate::triggers::quiet_changed(&history.db().unwrap()).unwrap(), None, "other settings record nothing");
+        let saved = save_settings(&history, br#"{"trigger_quiet_seconds":90}"#).unwrap();
+        assert_eq!((saved.trigger_quiet_seconds, saved.trigger_quiet_max_seconds), (90, 600));
+        let changed = crate::triggers::quiet_changed(&history.db().unwrap()).unwrap().unwrap();
+        assert_eq!((changed["by"].as_str(), changed["bot"].is_null(), changed["seconds"].as_u64()), (Some("person"), true, Some(90)));
+        assert!(save_settings(&history, br#"{"trigger_quiet_seconds":300,"trigger_quiet_max_seconds":200}"#).is_err());
+        assert_eq!(Settings::load(&history.db().unwrap()).unwrap().trigger_quiet_seconds, 90);
     }
 
     #[test]

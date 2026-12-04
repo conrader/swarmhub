@@ -231,6 +231,9 @@ impl Settings {
                 return Some(format!("{name} must be between {low} and {high}."));
             }
         }
+        if self.trigger_quiet_max_seconds < self.trigger_quiet_seconds {
+            return Some("trigger_quiet_max_seconds must be at least trigger_quiet_seconds.".into());
+        }
         if self.timezone.parse::<chrono_tz::Tz>().is_err() {
             return Some("timezone must be an IANA time zone such as Europe/Warsaw.".into());
         }
