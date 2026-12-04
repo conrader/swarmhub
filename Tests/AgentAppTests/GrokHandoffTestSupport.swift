@@ -63,6 +63,9 @@ final class HandoffBridge: @unchecked Sendable {
     var refusesFiles = false
     /// The tasks an agent takes but does not answer until `release`.
     var holds: @Sendable (String) -> Bool = { _ in false }
+    /// An agent of this name is relaunched (ended and started again) before every read of the workspace: one that
+    /// keeps changing under a message.
+    var relaunchesOnWorkspaceRead: String? = nil
 
     var sent: [Sent] { lock.withLock { posts } }
     /// Every request, as "METHOD /path", in order.
@@ -165,6 +168,11 @@ final class HandoffBridge: @unchecked Sendable {
             log.append(method + " " + path)
             if method == "POST", path.hasPrefix("/api/runtime-models/") { return (200, ["models": [["id": "gpt-x", "label": "GPT X"]]]) }
             if method == "GET", path == "/api/workspace" {
+                if let name = relaunchesOnWorkspaceRead, agents.contains(where: { $0["name"] as? String == name }) {
+                    let template = agents.last { $0["name"] as? String == name }?["template"] ?? "tpl-one"
+                    agents.removeAll { $0["name"] as? String == name }
+                    _ = add(name: name, template: template, warm: false)
+                }
                 var template: [String: Any] = ["name": "tpl-one", "description": "", "error": NSNull(), "runtime": ["harness": codexSteer ? "Codex" : "Agent One", "provider": NSNull(), "model": NSNull()]]
                 if let modelAgent {
                     template["model_agent"] = modelAgent; template["models"] = [["id": "gpt-x", "label": "GPT X"]]; template["discover_models"] = true

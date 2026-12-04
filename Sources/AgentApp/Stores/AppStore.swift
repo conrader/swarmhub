@@ -121,6 +121,11 @@ import UserNotifications
     var herdrHelperPoll: Task<Void, Never>?; var herdrHelperFailures: [String: Int] = [:]
     /// The bots whose running turn is on the bridge's event stream, which owns their helper lists during the turn.
     var herdrStreamingParents: Set<HerdrHelperParent> = []
+    /// When a turn's stream last said anything about a parent's helpers (`herdrLive`): a stream quiet for longer than
+    /// `streamedHelpersLifetime` no longer keeps polling away from them.
+    var herdrStreamedHelpersAt: [HerdrHelperParent: Date] = [:]
+    /// The server whose stream holds a parent's helpers, so only that stream's end releases the hold.
+    var herdrStreamServers: [HerdrHelperParent: String] = [:]
     var herdrStreaming: Set<UUID> { Set(herdrStreamingParents.map(\.botID)) }
     /// A move can be undone while its record is still current and its source cleanup has finished.
     var herdrMoveInProgress = false
@@ -489,7 +494,12 @@ import UserNotifications
         if let turn = activeTurn, !user.isDraftSend {
             return steer(user, bot: bot, turn: turn)
         }
-        if herdrWaits(bot).waits {
+        // A card's answer to a bot that waits at its terminal goes once the terminal is ready, like a message the
+        // server refused for that reason; a typed message still offers the terminal.
+        let answersChoice = user.metadata[ChoiceReply.cardKey].map { $0.hasPrefix("picked.") || $0 == ChatChoiceInference.answerKey } ?? false
+        // Only a choice is queued: a draft or page approval delivered later could go against another version.
+        let queuedAtPrompt = herdrWaits(bot).waits && answersChoice
+        if herdrWaits(bot).waits && !queuedAtPrompt {
             presentError("Open the live terminal or use the approval card if one is shown. After answering, send your message again.", reason: .decision, bot: bot)
             return false
         }
@@ -535,7 +545,8 @@ import UserNotifications
         conversation.messages.append(user)
         let accepted: Bool
         let draftWait = activeTurn == nil ? nil : TurnWaitCopy.afterAnswer
-        if let reason = full ?? draftWait ?? (hasWaitingTurn(in: conversation) ? TurnWaitCopy.behind : nil) {
+        if queuedAtPrompt { user.metadata[TurnWaitCopy.promptServer] = herdrServer(for: bot).id }
+        if let reason = (queuedAtPrompt ? TurnWaitCopy.atPrompt : nil) ?? full ?? draftWait ?? (hasWaitingTurn(in: conversation) ? TurnWaitCopy.behind : nil) {
             accepted = waitForTurn(user, in: conversation, reason: reason, predecessor: predecessorForSend(user, in: conversation),
                                    initialDraftSend: user.isDraftSend)
         } else {

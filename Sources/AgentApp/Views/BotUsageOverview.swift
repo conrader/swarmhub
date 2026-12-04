@@ -82,7 +82,7 @@ final class RuntimeSignInState: ObservableObject {
     }
 }
 
-private struct RuntimeAccountRow: View {
+struct RuntimeAccountRow: View {
     @EnvironmentObject private var store: AppStore
     let server: HerdrServer
     let template: String?
@@ -92,6 +92,17 @@ private struct RuntimeAccountRow: View {
     @State private var startRequested = false
     @State private var legacyStatus = false
     @State private var checks = 0
+
+    /// "Sign in…" is for a program that is signed out or whose status cannot be read; an account the server does
+    /// not report (Antigravity before the server checks its sign-in file) is not a reason to ask for a sign-in.
+    nonisolated static func showsSignIn(state: HerdrClient.RuntimeAccount.State?, hasAccount: Bool, unavailable: Bool, legacyStatus: Bool) -> Bool {
+        if hasAccount { return state == .signedOut }
+        return unavailable || legacyStatus
+    }
+
+    /// What the account reading is of: a row shown again for another server or AI reads afresh instead of keeping the
+    /// last one's state.
+    private struct AccountCheck: Hashable { let server: String; let template: String?; let checks: Int }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -104,7 +115,7 @@ private struct RuntimeAccountRow: View {
                     case .unreported: Text("CLI account unreported")
                     }
                 } else if unavailable { Text("CLI status unavailable") }
-                if account?.state != .signedIn && (account != nil || unavailable || legacyStatus) {
+                if Self.showsSignIn(state: account?.state, hasAccount: account != nil, unavailable: unavailable, legacyStatus: legacyStatus) {
                     Spacer(minLength: 2)
                     Button("Sign in…") { startRequested = true }.buttonStyle(.link)
                         .disabled(startRequested)
@@ -134,7 +145,8 @@ private struct RuntimeAccountRow: View {
         .sheet(item: $signIn.sheet) { start in
             AISignInSheet(server: server, start: start) { checks += 1 }
         }
-        .task(id: checks) {
+        .task(id: AccountCheck(server: server.id, template: template, checks: checks)) {
+            legacyStatus = false
             while !Task.isCancelled {
                 do {
                     let next = try await store.herdrClient(for: server).runtimeAccount(template: template)

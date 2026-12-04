@@ -343,6 +343,8 @@ extension AppStore {
         archivedHelperRevisions = archivedHelperRevisions.filter { $0.key.botID != bot.id }
         helperGroupNames = helperGroupNames.filter { $0.key.botID != bot.id }
         herdrStreamingParents = herdrStreamingParents.filter { $0.botID != bot.id }
+        herdrStreamedHelpersAt = herdrStreamedHelpersAt.filter { $0.key.botID != bot.id }
+        herdrStreamServers = herdrStreamServers.filter { $0.key.botID != bot.id }
         herdrHelpers = herdrHelpers.filter { $0.key.botID != bot.id }
         herdrHelperReads = herdrHelperReads.filter { $0.key.botID != bot.id }
         herdrAgentPresence[bot.id] = nil
@@ -689,17 +691,33 @@ extension AppStore {
         }
     }
 
+    /// How long a turn's stream holds a bot's helper list after it last said anything about it (`herdrLive`). A
+    /// stream whose end never reached the store (a hung turn, a dropped last note) would otherwise hold it for good,
+    /// and the sidebar showed helpers "Working" hours after they answered.
+    static let streamedHelpersLifetime: TimeInterval = 60
+
     private func streamOwnsHerdrHelpers(_ parent: HerdrHelperParent) -> Bool {
-        herdrStreamingParents.contains(parent) && herdrHelperReads[parent] == .streamed
+        guard herdrStreamingParents.contains(parent), herdrHelperReads[parent] == .streamed else { return false }
+        guard let at = herdrStreamedHelpersAt[parent] else { return true }
+        return now().timeIntervalSince(at) < Self.streamedHelpersLifetime
     }
 
     /// What a running turn on the event stream says beside its reply: whether the stream is delivering, and the
     /// agent's helpers whenever they change. Helpers the stream no longer lists leave the screen like polled ones.
-    func herdrLive(_ note: HerdrClient.LiveNote, botID: UUID, groupRuntime: String? = nil) {
+    func herdrLive(_ note: HerdrClient.LiveNote, botID: UUID, groupRuntime: String? = nil, server: String? = nil) {
         let parent = HerdrHelperParent(botID: botID, groupRuntime: groupRuntime)
         switch note {
-        case .following(let on): if on { herdrStreamingParents.insert(parent) } else { herdrStreamingParents.remove(parent) }
+        case .following(let on):
+            if on {
+                herdrStreamingParents.insert(parent); herdrStreamedHelpersAt[parent] = now()
+                herdrStreamServers[parent] = server
+            } else {
+                // A stream's end releases only the hold its own server took (a bot that moved may stream on the new one).
+                if let server, let holder = herdrStreamServers[parent], holder != server { return }
+                herdrStreamingParents.remove(parent); herdrStreamedHelpersAt[parent] = nil; herdrStreamServers[parent] = nil
+            }
         case .helpers(let list):
+            herdrStreamedHelpersAt[parent] = now()
             guard let list else {
                 // No listing was available. Retain the rows and let polling retry this parent.
                 if herdrHelperReads[parent] != .unavailable { herdrHelperReads[parent] = .unavailable }

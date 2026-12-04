@@ -231,17 +231,15 @@ struct MessageView: View {
             if !message.content.isEmpty {
                 let bubble = UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 10,
                                                     bottomTrailingRadius: 3, topTrailingRadius: 10)
-                let appearance = UserBubbleAppearance(message)
+                let style = UserBubbleStyle(message)
                 MessageBubbleLayout { UserMessageText(projection: message.userText) }
                     .font(.body).lineSpacing(3)
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(appearance == .standard ? userBubbleFill : AnyShapeStyle(AppColor.card), in: bubble)
+                    .background(userBubbleFill, in: bubble)
                     .background(AppColor.chat, in: bubble)
                     .overlay {
-                        if appearance == .pending {
-                            bubble.strokeBorder(AppColor.separator, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                        } else if appearance == .unconfirmed {
-                            bubble.strokeBorder(AppColor.separator, lineWidth: 1)
+                        if style.outline == .failed {
+                            bubble.strokeBorder(AppColor.caution, lineWidth: 1)
                         } else {
                             bubble.strokeBorder(.tint.opacity(0.24), lineWidth: 1)
                         }
