@@ -160,7 +160,7 @@ test("a refused token is forgotten", async () => {
   await link.connect();
   const ws = FakeWebSocket.last();
   ws._open();
-  ws._message({ type: "refused", reason: "This Chrome is not paired with this server any more. Pair it again in the SwarmHub app." });
+  ws._message({ type: "refused", code: "not_paired", reason: "This Chrome is not paired with this server any more. Pair it again in the SwarmHub app." });
   ws.close();
   await flush();
   assert.equal(chrome._store.token, undefined);
@@ -229,4 +229,78 @@ test("unpair forgets the token and closes the socket", async () => {
   assert.equal(env.chrome._store.token, undefined);
   assert.equal(env.link.state().status, "Not paired");
   assert.deepEqual(env.timers.pending(), []);
+});
+
+test("other refusals keep the token and back off", async () => {
+  for (const refusal of [
+    { type: "refused", code: "no_holder", reason: "No bot on this server has the browser." },
+    { type: "refused", code: "unavailable", reason: "The server could not check this Chrome right now." },
+    { type: "refused", reason: "An older server without a code." },
+  ]) {
+    FakeWebSocket.reset();
+    const { chrome, timers, link } = setup();
+    await link.connect();
+    const ws = FakeWebSocket.last();
+    ws._open();
+    ws._message(refusal);
+    ws.close();
+    await flush();
+    assert.equal(chrome._store.token, TOKEN, refusal.reason);
+    assert.equal(link.state().status, "Connecting");
+    assert.equal(link.state().reason, refusal.reason);
+    assert.deepEqual(timers.pending(), [1000]);
+  }
+});
+
+test("a refused frame inside a session is ignored", async () => {
+  const env = setup();
+  const ws = await welcomed(env);
+  ws._message({ type: "refused", code: "not_paired", reason: "x" });
+  await flush();
+  assert.equal(env.chrome._store.token, TOKEN);
+  assert.equal(env.link.state().status, "Connected");
+});
+
+test("an attach racing the socket's drop leaves nothing attached", async () => {
+  const env = setup();
+  const group = env.chrome._addGroup("SwarmHub · Ada");
+  env.chrome._addTab({ id: 1, groupId: group });
+  const ws = await welcomed(env);
+  let open;
+  env.chrome.debugger.gate = new Promise((resolve) => { open = resolve; });
+  ws._message({ id: 1, method: "attach", params: { tabId: 1 } });
+  await flush();
+  ws._drop();
+  await flush();
+  env.chrome.debugger.gate = null;
+  open();
+  await flush();
+  assert.equal(env.chrome.debugger._attached.size, 0);
+  assert.equal(env.tabs.status().attached, 0);
+});
+
+test("answers and events too large for the link are not sent", async () => {
+  const env = setup();
+  const group = env.chrome._addGroup("SwarmHub · Ada");
+  env.chrome._addTab({ id: 1, groupId: group });
+  const ws = await welcomed(env);
+  await env.tabs.attach(1);
+  const big = "A".repeat(Math.round(4.2 * 1024 * 1024));
+  env.chrome.debugger.responses["Page.captureScreenshot"] = { data: big };
+  ws.sent.length = 0;
+  ws._message({ id: 7, method: "cdp", params: { tabId: 1, method: "Page.captureScreenshot", params: {} } });
+  await flush();
+  assert.deepEqual(ws.messages(), [
+    { id: 7, error: "The answer is too large for the link (4.2 MiB). Try a smaller screenshot or element." },
+  ]);
+  ws.sent.length = 0;
+  env.chrome.debugger.onEvent.fire({ tabId: 1 }, "Network.dataReceived", { data: big });
+  env.chrome.debugger.onEvent.fire({ tabId: 1 }, "Page.loadEventFired", {});
+  assert.deepEqual(ws.messages().map((m) => m.method), ["Page.loadEventFired"]);
+  // Just under the cap still goes through.
+  env.chrome.debugger.responses["Page.captureScreenshot"] = { data: "A".repeat(3 * 1024 * 1024) };
+  ws.sent.length = 0;
+  ws._message({ id: 8, method: "cdp", params: { tabId: 1, method: "Page.captureScreenshot", params: {} } });
+  await flush();
+  assert.equal(ws.messages()[0].result.data.length, 3 * 1024 * 1024);
 });

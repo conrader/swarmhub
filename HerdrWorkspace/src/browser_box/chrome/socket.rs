@@ -37,6 +37,41 @@ const BAD_MAC: &str = "The Mac's name must be 1 to 64 characters.";
 const NOT_SAVED: &str = "The pairing could not be saved on this server.";
 const HOLDER_CHANGED: &str =
     "The browser moved to another bot while the pairing waited. Pair again in the SwarmHub app.";
+const UNAVAILABLE: &str = "The server could not check this Chrome right now. It will try again.";
+
+/// The machine code of a refusal (`code` in the refused frame). The extension forgets its token only on
+/// `not_paired`; on any other code it keeps the token and tries again later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Code {
+    /// The token is unknown or revoked.
+    NotPaired,
+    /// No bot has the browser.
+    NoHolder,
+    /// The first message was not a well-formed hello or pair.
+    BadFirst,
+    /// The server could not read or write its store; try again later.
+    Unavailable,
+    /// The pairing code is used, expired or unknown.
+    CodeInvalid,
+    /// The person denied the pairing, or a newer one replaced it.
+    Denied,
+    /// The holder changed while the pairing waited.
+    HolderChanged,
+}
+
+impl Code {
+    fn as_str(self) -> &'static str {
+        match self {
+            Code::NotPaired => "not_paired",
+            Code::NoHolder => "no_holder",
+            Code::BadFirst => "bad_first",
+            Code::Unavailable => "unavailable",
+            Code::CodeInvalid => "code_invalid",
+            Code::Denied => "denied",
+            Code::HolderChanged => "holder_changed",
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -97,13 +132,21 @@ pub(super) async fn upgrade(
         .on_upgrade(move |socket| session(w, socket, permit))
 }
 
-/// The holder's id and name, if any bot has the browser.
-fn holder(w: &Workspace) -> Option<(String, String)> {
-    let db = w.history.db().ok()?;
+/// The holder's id and name, if any bot has the browser; Err when the store cannot be read.
+fn holder(w: &Workspace) -> Result<Option<(String, String)>, ()> {
+    let db = w.history.db().map_err(|_| ())?;
     crate::browser_box::holder(&db, crate::browser_box::data(w))
-        .ok()
-        .flatten()
-        .map(|bot| (bot.id, bot.name))
+        .map(|bot| bot.map(|bot| (bot.id, bot.name)))
+        .map_err(|_| ())
+}
+
+/// The holder, or the refusal to send: `no_holder` when no bot has the browser, `unavailable` on a store error.
+fn holder_or_refusal(w: &Workspace) -> Result<(String, String), (Code, String)> {
+    match holder(w) {
+        Ok(Some(holder)) => Ok(holder),
+        Ok(None) => Err((Code::NoHolder, crate::browser_box::not_holder(None))),
+        Err(()) => Err((Code::Unavailable, UNAVAILABLE.to_owned())),
+    }
 }
 
 async fn send(socket: &mut WebSocket, message: Value) -> bool {
@@ -113,8 +156,12 @@ async fn send(socket: &mut WebSocket, message: Value) -> bool {
         .is_ok()
 }
 
-async fn refuse(mut socket: WebSocket, reason: &str) {
-    let _ = send(&mut socket, json!({"type":"refused","reason":reason})).await;
+async fn refuse(mut socket: WebSocket, code: Code, reason: &str) {
+    let _ = send(
+        &mut socket,
+        json!({"type":"refused","code":code.as_str(),"reason":reason}),
+    )
+    .await;
     let _ = socket.send(Message::Close(None)).await;
 }
 
@@ -137,10 +184,10 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
         return;
     };
     if first.len() > FIRST_LIMIT {
-        return refuse(socket, BAD_FIRST).await;
+        return refuse(socket, Code::BadFirst, BAD_FIRST).await;
     }
     let Ok(first) = serde_json::from_str::<First>(&first) else {
-        return refuse(socket, BAD_FIRST).await;
+        return refuse(socket, Code::BadFirst, BAD_FIRST).await;
     };
     match first {
         First::Hello {
@@ -148,17 +195,21 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             user_agent: agent,
             ..
         } => {
+            // Only a token the store does not know is "not paired"; a store error is not.
             let paired = w
                 .history
                 .db()
-                .ok()
-                .and_then(|db| pairing::check(&db, &token).ok().flatten());
+                .map_err(|_| ())
+                .and_then(|db| pairing::check(&db, &token).map_err(|_| ()));
             drop(token);
-            if paired.is_none() {
-                return refuse(socket, NOT_PAIRED).await;
+            match paired {
+                Ok(Some(_)) => {}
+                Ok(None) => return refuse(socket, Code::NotPaired, NOT_PAIRED).await,
+                Err(()) => return refuse(socket, Code::Unavailable, UNAVAILABLE).await,
             }
-            let Some((_, name)) = holder(&w) else {
-                return refuse(socket, &crate::browser_box::not_holder(None)).await;
+            let name = match holder_or_refusal(&w) {
+                Ok((_, name)) => name,
+                Err((code, reason)) => return refuse(socket, code, &reason).await,
             };
             drop(permit);
             let (sink, stream) = socket.split();
@@ -181,14 +232,15 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
                 || mac.chars().count() > MAC_CHARS
                 || mac.chars().any(char::is_control)
             {
-                return refuse(socket, BAD_MAC).await;
+                return refuse(socket, Code::BadFirst, BAD_MAC).await;
             }
-            let Some((id, name)) = holder(&w) else {
-                return refuse(socket, &crate::browser_box::not_holder(None)).await;
+            let (id, name) = match holder_or_refusal(&w) {
+                Ok(holder) => holder,
+                Err((code, reason)) => return refuse(socket, code, &reason).await,
             };
             let now = crate::history::now();
             let Some(expiry) = link.codes.take_expiry(&code, now) else {
-                return refuse(socket, CODE_INVALID).await;
+                return refuse(socket, Code::CodeInvalid, CODE_INVALID).await;
             };
             drop(code);
             let (request, answer) = link.request_pairing(&mac, &name);
@@ -204,7 +256,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
                     Ok(Err(_)) => false,
                     Err(_) => {
                         link.cancel_pairing(&request);
-                        return refuse(socket, CODE_INVALID).await;
+                        return refuse(socket, Code::CodeInvalid, CODE_INVALID).await;
                     }
                 },
                 // Anything the extension says while it waits is ignored; it may only go away.
@@ -213,11 +265,13 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
                 }
             };
             if !allowed {
-                return refuse(socket, DENIED).await;
+                return refuse(socket, Code::Denied, DENIED).await;
             }
             // The person allowed pairing with this bot; it must still have the browser.
-            if holder(&w).is_none_or(|(now, _)| now != id) {
-                return refuse(socket, HOLDER_CHANGED).await;
+            match holder(&w) {
+                Ok(Some((now, _))) if now == id => {}
+                Ok(_) => return refuse(socket, Code::HolderChanged, HOLDER_CHANGED).await,
+                Err(()) => return refuse(socket, Code::Unavailable, UNAVAILABLE).await,
             }
             // Pairing again revokes the older token; `run` closes the older socket.
             let token = match w
@@ -227,7 +281,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
                 .and_then(|db| pairing::pair(&db, &mac, &id).map_err(|_| ()))
             {
                 Ok(token) => token,
-                Err(()) => return refuse(socket, NOT_SAVED).await,
+                Err(()) => return refuse(socket, Code::Unavailable, NOT_SAVED).await,
             };
             eprintln!("Browser Box: Chrome on {mac} paired with {name}");
             let (sink, stream) = socket.split();

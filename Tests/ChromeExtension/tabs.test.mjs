@@ -88,6 +88,10 @@ test("tab_leaving_the_group_is_detached", async () => {
   await tabs.attach(2);
   sent.length = 0;
   chrome._setGroup(1, -1);
+  // Forgotten before any await: an event that follows at once is not forwarded.
+  assert.equal(tabs.status().attached, 1);
+  chrome.debugger.onEvent.fire({ tabId: 1 }, "Runtime.consoleAPICalled", { type: "log" });
+  assert.ok(!sent.some((m) => m.event === "cdp"));
   await flush();
   assert.ok(!chrome.debugger._attached.has(1), "detached at once");
   assert.ok(chrome.debugger._attached.has(2));
@@ -199,4 +203,61 @@ test("detachAll detaches every tab", async () => {
   chrome.debugger._attached.delete(1);
   await tabs.detachAll();
   assert.equal(chrome.debugger._attached.size, 0);
+});
+
+test("an attach racing detachAll or Pause leaves nothing attached", async () => {
+  for (const cancel of [(tabs) => tabs.detachAll(), (tabs) => tabs.setPaused(true)]) {
+    const { chrome, tabs } = setup();
+    let open;
+    chrome.debugger.gate = new Promise((resolve) => { open = resolve; });
+    const attach = tabs.attach(1);
+    await flush();
+    await cancel(tabs);
+    chrome.debugger.gate = null;
+    open();
+    await assert.rejects(attach);
+    assert.equal(chrome.debugger._attached.size, 0);
+    assert.equal(tabs.status().attached, 0);
+  }
+});
+
+test("a woken worker lets go of debuggers it left attached", async () => {
+  const chrome = fakeChrome();
+  chrome._addTab({ id: 1 });
+  chrome._addTab({ id: 2 });
+  chrome.debugger._attached.add(1);
+  const tabs = createTabs({ chrome, send: () => {} });
+  await tabs.restore();
+  assert.equal(chrome.debugger._attached.size, 0);
+  assert.deepEqual(chrome.debugger.calls.filter(([op]) => op === "detach").map(([, t]) => t), [{ tabId: 1 }]);
+});
+
+test("the group createTab made is pinned; a look-alike group is not the bot's", async () => {
+  const chrome = fakeChrome();
+  const tabs = createTabs({ chrome, send: () => {} });
+  tabs.setBot("Ada");
+  const { tabId } = await tabs.createTab("about:blank");
+  const pinned = chrome._tabs.get(tabId).groupId;
+  assert.equal(chrome._session.group.groupId, pinned);
+  // Another group with the same title (made by hand, or by a page that names a group) is not adopted.
+  const lookalike = chrome._addGroup("SwarmHub · Ada");
+  chrome._addTab({ id: 9, groupId: lookalike });
+  await assert.rejects(tabs.attach(9), { message: NOT_IN_GROUP });
+  assert.deepEqual((await tabs.listTabs()).map((t) => t.tabId), [tabId]);
+  await tabs.attach(tabId);
+  // The pinned group goes away (its last tab closed): a same-title group may be adopted again.
+  await tabs.closeTab(tabId);
+  assert.ok(!chrome._groups.has(pinned));
+  assert.equal((await tabs.attach(9)).targetId, "T9");
+  assert.equal(chrome._session.group.groupId, lookalike);
+  // A worker that wakes up keeps the pin.
+  const again = createTabs({ chrome, send: () => {} });
+  again.setBot("Ada");
+  const other = chrome._addGroup("SwarmHub · Ada");
+  chrome._addTab({ id: 10, groupId: other });
+  await assert.rejects(again.attach(10), { message: NOT_IN_GROUP });
+  // Konrad renames the pinned group to take it back: a look-alike is still not adopted.
+  await chrome.tabGroups.update(lookalike, { title: "Mine" });
+  await assert.rejects(again.attach(10), { message: NOT_IN_GROUP });
+  await assert.rejects(again.attach(9), { message: NOT_IN_GROUP });
 });

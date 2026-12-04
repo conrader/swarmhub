@@ -17,6 +17,16 @@ const PING_MS = 20000;
 /// A socket that has not been welcomed (or told to wait) by then is closed and tried again.
 const HANDSHAKE_MS = 15000;
 const VERSION = "1";
+/// The server takes messages up to 4 MiB; anything larger would close the socket.
+const MAX_BYTES = 3.9 * 1024 * 1024;
+const encoder = new TextEncoder();
+
+/// The UTF-8 size of a string, measured only when it could be over the cap.
+function bytes(text) {
+  return text.length * 3 <= MAX_BYTES ? text.length : encoder.encode(text).length;
+}
+
+const mib = (n) => (n / (1024 * 1024)).toFixed(1);
 
 /// The server's origin and its socket URL; throws BAD_SERVER for anything but https (or http on loopback).
 export function checkServer(raw) {
@@ -59,8 +69,12 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     return null;
   };
 
+  /// Sends an event; one too large for the link is dropped.
   function send(message) {
-    if (ws && mode === "session" && ws.readyState === 1) ws.send(JSON.stringify(message));
+    if (!ws || mode !== "session" || ws.readyState !== 1) return;
+    const text = JSON.stringify(message);
+    if (bytes(text) > MAX_BYTES) return;
+    ws.send(text);
   }
 
   function ping() {
@@ -161,12 +175,20 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
         return;
       }
       case "refused":
+        // Refusals come only before the welcome.
+        if (mode === "session") return;
         reason = typeof message.reason === "string" ? message.reason : "The server refused this Chrome.";
-        status = "Not paired";
         if (mode === "hello") {
-          forget = true;
-          await chrome.storage.local.remove(["token"]);
+          // Only an unknown or revoked token is forgotten; on any other refusal (no bot has the browser,
+          // the server's store is unavailable, an older server without a code) the token is kept and the
+          // link backs off.
+          if (message.code === "not_paired") {
+            forget = true;
+            status = "Not paired";
+            await chrome.storage.local.remove(["token"]);
+          }
         } else if (pairing) {
+          status = "Not paired";
           pairing.reject(new Error(reason));
           pairing = null;
         }
@@ -212,7 +234,15 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     } catch (e) {
       reply = { id, error: String(e?.message ?? e) };
     }
-    if (ws === socket && socket.readyState === 1) socket.send(JSON.stringify(reply));
+    let text = JSON.stringify(reply);
+    const size = bytes(text);
+    if (size > MAX_BYTES) {
+      text = JSON.stringify({
+        id,
+        error: `The answer is too large for the link (${mib(size)} MiB). Try a smaller screenshot or element.`,
+      });
+    }
+    if (ws === socket && socket.readyState === 1) socket.send(text);
   }
 
   function closed(socket) {

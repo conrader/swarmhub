@@ -1,47 +1,78 @@
-// The extension's own deny list, a second gate behind the server's CDP shim (which forwards only an allow
-// list of session methods). Whatever the server sends, these never reach chrome.debugger.
+// The extension's own method policy: a second gate behind the server's CDP shim, with the same policy so
+// both fail closed. It is an ALLOW list, copied from `HerdrWorkspace/src/browser_box/chrome/shim.rs`
+// (Tests/ChromeExtension/deny.test.mjs compares the lists, so they cannot drift):
 //
-// Denied:
-// - Browser.*                        the whole browser (close, crash, permissions, downloads)
-// - Target.*                         other targets, except on the tab's own session:
-//     Target.setAutoAttach             (iframes and workers of this tab),
-//     Target.getTargetInfo             without a targetId (this tab's own info),
-//     Target.detachFromTarget          by sessionId (one of this tab's child sessions)
-// - Storage.*                        profile-wide storage and cookies (clearDataForOrigin, clearCookies,
-//                                    clearDataForStorageKey, getCookies, setCookies, ...)
-// - Network.clearBrowserCookies, Network.clearBrowserCache, and the profile-wide cookie calls
-//   Network.getAllCookies, getCookies, setCookie, setCookies, deleteCookies, setCookieControls
-//   (the same list as the shim's NETWORK_DENIED)
-// - SystemInfo.*, Tracing.*, IO.*
-// - anything that is not "Domain.method"
+// - a method of a domain in SESSION_DOMAINS (the shim's), except the profile-wide Network cookie and cache
+//   calls in NETWORK_DENIED (the shim's) and Page.setDownloadBehavior (downloads stay where Konrad set them);
+// - of Target, only the tab's own session: Target.setAutoAttach, Target.getTargetInfo without a targetId,
+//   Target.detachFromTarget by sessionId (one of the tab's child sessions);
+// - of Browser, only the window calls the shim allows on a session (BROWSER_ALLOWED; the shim answers them
+//   itself, so they are allowed here only to keep one policy).
 //
-// IO.* is denied as the Task 7 brief says, although the shim allows it: Playwright reads streams with
-// IO.read for PDFs and response bodies taken as streams, which Playwright MCP 0.0.86 with --caps vision
-// does not use. Revisit after the end-to-end run (Task 8) shows what a page session sends.
+// Everything else is refused: Browser.close and the rest of Browser, Target.createTarget / attachToTarget /
+// getTargets and other targets, Storage.*, ServiceWorker.*, IndexedDB.*, CacheStorage.*, SystemInfo.*,
+// Tracing.*, unknown domains, and anything that is not "Domain.method".
 
-const DENIED_DOMAINS = new Set(["Browser", "Storage", "SystemInfo", "Tracing", "IO"]);
+export const SESSION_DOMAINS = Object.freeze([
+  "Page",
+  "Runtime",
+  "DOM",
+  "CSS",
+  "Network",
+  "Fetch",
+  "Emulation",
+  "Input",
+  "Log",
+  "Accessibility",
+  "Overlay",
+  "Performance",
+  "Security",
+  "Debugger",
+  "Console",
+  "Inspector",
+  "IO",
+  "Profiler",
+  "HeapProfiler",
+  "DOMSnapshot",
+  "Animation",
+  "Audits",
+  "Media",
+  "Preload",
+]);
 
-const DENIED_METHODS = new Set([
-  "Network.clearBrowserCookies",
-  "Network.clearBrowserCache",
-  "Network.getAllCookies",
+export const NETWORK_DENIED = Object.freeze([
   "Network.getCookies",
   "Network.setCookie",
   "Network.setCookies",
   "Network.deleteCookies",
   "Network.setCookieControls",
+  "Network.clearBrowserCookies",
+  "Network.clearBrowserCache",
+  "Network.getAllCookies",
 ]);
+
+/// Refused here although the domain is allowed.
+const EXTENSION_DENIED = Object.freeze(["Page.setDownloadBehavior"]);
+
+export const BROWSER_ALLOWED = Object.freeze([
+  "Browser.getWindowForTarget",
+  "Browser.getWindowBounds",
+  "Browser.setWindowBounds",
+]);
+
+const DOMAINS = new Set(SESSION_DOMAINS);
+const DENIED = new Set([...NETWORK_DENIED, ...EXTENSION_DENIED]);
+const BROWSER = new Set(BROWSER_ALLOWED);
 
 /// Why a CDP method may not be sent to a group tab, or null when it may.
 export function denied(method, params = {}) {
-  const refusal = `${method} is not available in Konrad's Chrome`;
   if (typeof method !== "string") return "A CDP method must be a string.";
-  const dot = method.indexOf(".");
-  if (dot <= 0 || dot === method.length - 1) return refusal;
-  const domain = method.slice(0, dot);
-  if (DENIED_DOMAINS.has(domain) || DENIED_METHODS.has(method)) return refusal;
+  const refusal = `${method} is not available in Konrad's Chrome`;
+  const match = /^([A-Za-z]+)\.([A-Za-z]+)$/.exec(method);
+  if (!match) return refusal;
+  const domain = match[1];
+  const p = params && typeof params === "object" ? params : {};
   if (domain === "Target") {
-    const p = params ?? {};
     if (method === "Target.setAutoAttach") return null;
     if (method === "Target.getTargetInfo" && p.targetId === undefined) return null;
     if (method === "Target.detachFromTarget" && typeof p.sessionId === "string" && p.targetId === undefined) {
@@ -49,5 +80,7 @@ export function denied(method, params = {}) {
     }
     return refusal;
   }
+  if (domain === "Browser") return BROWSER.has(method) ? null : refusal;
+  if (!DOMAINS.has(domain) || DENIED.has(method)) return refusal;
   return null;
 }

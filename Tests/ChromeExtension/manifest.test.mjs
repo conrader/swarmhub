@@ -10,7 +10,7 @@ test("manifest pins permissions and the id", () => {
   const manifest = JSON.parse(read("Resources/ChromeExtension/manifest.json"));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.name, "SwarmHub");
-  assert.equal(manifest.minimum_chrome_version, "116");
+  assert.equal(manifest.minimum_chrome_version, "125");
   assert.deepEqual(manifest.permissions, ["debugger", "tabs", "tabGroups", "storage", "alarms"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.optional_permissions, undefined);

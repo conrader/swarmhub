@@ -3,7 +3,7 @@
   "name": "SwarmHub",
   "description": "Lets the SwarmHub bot that holds your server's browser work in the tabs of its own SwarmHub tab group.",
   "version": "1.0.0",
-  "minimum_chrome_version": "116",
+  "minimum_chrome_version": "125",
   "permissions": ["debugger", "tabs", "tabGroups", "storage", "alarms"],
   "background": { "service_worker": "background.js", "type": "module" },
   "action": { "default_title": "SwarmHub", "default_popup": "popup.html" },

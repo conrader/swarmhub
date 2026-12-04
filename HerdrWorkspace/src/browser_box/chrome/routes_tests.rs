@@ -234,14 +234,54 @@ async fn socket_refuses_a_bad_token() {
     .await;
     let refused = recv(&mut socket).await.unwrap();
     assert_eq!(refused["type"], "refused", "{refused}");
+    assert_eq!(refused["code"], "not_paired", "{refused}");
     assert!(refused["reason"].as_str().is_some_and(|r| !r.is_empty()));
     assert_eq!(recv(&mut socket).await, None);
     assert_eq!(r.status().await["connected"], false);
     // Anything but hello or pair is refused too.
     let mut socket = r.open().await;
     send(&mut socket, json!({"type":"hi"})).await;
-    assert_eq!(recv(&mut socket).await.unwrap()["type"], "refused");
+    let refused = recv(&mut socket).await.unwrap();
+    assert_eq!(
+        (refused["type"].clone(), refused["code"].clone()),
+        (json!("refused"), json!("bad_first"))
+    );
     assert_eq!(recv(&mut socket).await, None);
+}
+
+/// Only an unknown or revoked token is `not_paired` (the extension forgets its token only then): no holder and
+/// a store that cannot be read have their own codes.
+#[tokio::test]
+async fn refusals_say_why_in_a_code() {
+    let r = rig(&["ana"]).await;
+    let token = r.paired_token();
+    let hello = || json!({"type":"hello","token":token,"version":"1"});
+
+    r.w.history
+        .db()
+        .unwrap()
+        .execute("UPDATE bots SET main=0", [])
+        .unwrap();
+    let mut socket = r.open().await;
+    send(&mut socket, hello()).await;
+    let refused = recv(&mut socket).await.unwrap();
+    assert_eq!(refused["code"], "no_holder", "{refused}");
+    assert_eq!(refused["reason"], "No bot on this server has the browser.");
+
+    r.w.history
+        .db()
+        .unwrap()
+        .execute("ALTER TABLE bot_state RENAME TO bot_state_away", [])
+        .unwrap();
+    let mut socket = r.open().await;
+    send(&mut socket, hello()).await;
+    let refused = recv(&mut socket).await.unwrap();
+    assert_eq!(refused["code"], "unavailable", "a store error is not 'not paired': {refused}");
+    let code = r.code().await;
+    let mut socket = r.open().await;
+    send(&mut socket, json!({"type":"pair","code":code,"mac":"Mac"})).await;
+    let refused = recv(&mut socket).await.unwrap();
+    assert_eq!(refused["code"], "no_holder", "{refused}");
 }
 
 #[tokio::test]
@@ -423,7 +463,7 @@ async fn a_used_code_is_refused() {
     .await;
     assert_eq!(
         recv(&mut second).await,
-        Some(json!({"type":"refused","reason":CODE_INVALID}))
+        Some(json!({"type":"refused","code":"code_invalid","reason":CODE_INVALID}))
     );
     assert_eq!(recv(&mut second).await, None);
     // A Mac name that is too long is refused before the code is used.

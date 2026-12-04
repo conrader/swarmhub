@@ -58,14 +58,23 @@ export function fakeChrome() {
     async remove(ids) {
       for (const id of Array.isArray(ids) ? ids : [ids]) {
         if (!tabs.has(id)) throw new Error(`No tab with id: ${id}.`);
+        const groupId = tabs.get(id).groupId;
         tabs.delete(id);
         if (chrome.debugger._attached.has(id)) {
           chrome.debugger._attached.delete(id);
           chrome.debugger.onDetach.fire({ tabId: id }, "target_closed");
         }
         tabsApi.onRemoved.fire(id, { windowId: 1, isWindowClosing: false });
+        removeGroupIfEmpty(groupId);
       }
     },
+  };
+
+  const removeGroupIfEmpty = (groupId) => {
+    if (groupId < 0 || !groups.has(groupId)) return;
+    if ([...tabs.values()].some((t) => t.groupId === groupId)) return;
+    groups.delete(groupId);
+    tabGroupsApi.onRemoved.fire({ id: groupId });
   };
 
   const tabGroupsApi = {
@@ -96,10 +105,13 @@ export function fakeChrome() {
     calls: [],
     /// Answers by method; a function gets (target, params).
     responses: {},
+    /// While set to a promise, attach waits for it (an attach racing something else).
+    gate: null,
     onEvent: event(),
     onDetach: event(),
     async attach(target, version) {
       debuggerApi.calls.push(["attach", target, version]);
+      if (debuggerApi.gate) await debuggerApi.gate;
       if (!tabs.has(target.tabId)) throw new Error(`No tab with given id ${target.tabId}.`);
       if (debuggerApi._attached.has(target.tabId)) {
         throw new Error(`Another debugger is already attached to the tab with id: ${target.tabId}.`);
@@ -112,6 +124,12 @@ export function fakeChrome() {
         throw new Error(`Debugger is not attached to the tab with id: ${target.tabId}.`);
       }
       debuggerApi._attached.delete(target.tabId);
+    },
+    async getTargets() {
+      return [...tabs.values()].map((t) => ({
+        id: `T${t.id}`, tabId: t.id, type: "page", url: t.url, title: t.title,
+        attached: debuggerApi._attached.has(t.id),
+      }));
     },
     async sendCommand(target, method, params) {
       debuggerApi.calls.push(["sendCommand", target, method, params]);
@@ -134,19 +152,19 @@ export function fakeChrome() {
     },
   };
 
-  const store = {};
-  const storageApi = {
-    local: {
-      async get(keys) {
-        const list = keys == null ? Object.keys(store) : Array.isArray(keys) ? keys : [keys];
-        const out = {};
-        for (const k of list) if (k in store) out[k] = structuredClone(store[k]);
-        return out;
-      },
-      async set(items) { Object.assign(store, structuredClone(items)); },
-      async remove(keys) { for (const k of Array.isArray(keys) ? keys : [keys]) delete store[k]; },
+  const area = (store) => ({
+    async get(keys) {
+      const list = keys == null ? Object.keys(store) : Array.isArray(keys) ? keys : [keys];
+      const out = {};
+      for (const k of list) if (k in store) out[k] = structuredClone(store[k]);
+      return out;
     },
-  };
+    async set(items) { Object.assign(store, structuredClone(items)); },
+    async remove(keys) { for (const k of Array.isArray(keys) ? keys : [keys]) delete store[k]; },
+  });
+  const store = {};
+  const session = {};
+  const storageApi = { local: area(store), session: area(session) };
 
   const alarmsApi = {
     created: new Map(),
@@ -178,6 +196,7 @@ export function fakeChrome() {
     action: actionApi,
     runtime: runtimeApi,
     _store: store,
+    _session: session,
     _tabs: tabs,
     _groups: groups,
     /// A tab that is already open (Konrad's own, or one in a group).

@@ -24,6 +24,11 @@ export function createTabs({ chrome, send }) {
   const attached = new Set();
   /// Attaches in flight, by tab id.
   const attaching = new Map();
+  /// Bumped by detachAll and by Pause: an attach that started before it lets go of its tab.
+  let generation = 0;
+  /// The bot's group: {bot, groupId}, pinned in chrome.storage.session when createTab made or adopted it.
+  /// `undefined` until read from storage.
+  let pin;
 
   const emit = (message) => {
     try {
@@ -38,12 +43,33 @@ export function createTabs({ chrome, send }) {
     return `SwarmHub · ${name}`;
   }
 
-  /// The ids of the bot's groups (normally one), matched by exact title.
+  async function setPin(value) {
+    pin = value;
+    if (value) await chrome.storage.session.set({ group: value });
+    else await chrome.storage.session.remove(["group"]);
+  }
+
+  /// The bot's group, as a one-element list (or empty). The pinned group while it exists, and only while it
+  /// keeps its title (a renamed group is Konrad's again). A group with the bot's title is adopted (and pinned)
+  /// only when none is pinned or the pinned one is gone, so a look-alike group never becomes the bot's.
   async function groupIds() {
     if (!bot) return [];
     const title = groupTitle(bot);
-    const groups = await chrome.tabGroups.query({ title });
-    return groups.filter((g) => g.title === title).map((g) => g.id);
+    if (pin === undefined) {
+      const { group } = await chrome.storage.session.get(["group"]);
+      if (pin === undefined) pin = group ?? null;
+    }
+    if (pin && pin.bot === bot) {
+      let group = null;
+      try {
+        group = await chrome.tabGroups.get(pin.groupId);
+      } catch {}
+      if (group) return group.title === title ? [group.id] : [];
+    }
+    const groups = (await chrome.tabGroups.query({ title })).filter((g) => g.title === title);
+    if (groups.length === 0) return [];
+    await setPin({ bot, groupId: groups[0].id });
+    return [groups[0].id];
   }
 
   async function inGroup(tabId) {
@@ -76,7 +102,8 @@ export function createTabs({ chrome, send }) {
     }
   }
 
-  /// Lets go of a tab this extension attached; `event` ("detached" / "tabRemoved") tells the server.
+  /// Lets go of a tab this extension attached; `event` ("detached" / "tabRemoved") tells the server. The tab
+  /// is forgotten before the first await, so no event of it is forwarded after this call starts.
   async function release(tabId, event) {
     if (!attached.delete(tabId)) return;
     if (event) emit({ event, tabId });
@@ -93,15 +120,17 @@ export function createTabs({ chrome, send }) {
     await check(tabId);
     if (attached.has(tabId)) return targetInfo(tabId);
     if (attaching.has(tabId)) return attaching.get(tabId);
+    const started = generation;
     const attempt = (async () => {
       await chrome.debugger.attach({ tabId }, "1.3");
-      // It may have left the group, or Pause may have come on, while Chrome attached.
-      const stillOurs = !paused && (await inGroup(tabId));
+      // It may have left the group, Pause may have come on, or everything was let go (the socket dropped)
+      // while Chrome attached.
+      const stillOurs = started === generation && !paused && (await inGroup(tabId)) && started === generation;
       if (!stillOurs) {
         try {
           await chrome.debugger.detach({ tabId });
         } catch {}
-        throw new Error(paused ? PAUSED : NOT_IN_GROUP);
+        throw new Error(paused ? PAUSED : started !== generation ? "The attach was cancelled." : NOT_IN_GROUP);
       }
       attached.add(tabId);
       sendState();
@@ -121,6 +150,7 @@ export function createTabs({ chrome, send }) {
   }
 
   async function detachAll() {
+    generation += 1;
     await Promise.all([...attached].map((tabId) => release(tabId, null)));
     return {};
   }
@@ -156,6 +186,7 @@ export function createTabs({ chrome, send }) {
     }
     const tab = await chrome.tabs.create({ url: address, active: true });
     const created = await chrome.tabs.group({ tabIds: [tab.id] });
+    await setPin({ bot, groupId: created });
     await chrome.tabGroups.update(created, { title: groupTitle(bot), color: "blue" });
     return { tabId: tab.id };
   }
@@ -180,6 +211,7 @@ export function createTabs({ chrome, send }) {
 
   async function setPaused(value) {
     paused = Boolean(value);
+    if (paused) generation += 1;
     await chrome.storage.local.set({ paused });
     if (paused) {
       await Promise.all([...attached].map((tabId) => release(tabId, "detached")));
@@ -187,10 +219,21 @@ export function createTabs({ chrome, send }) {
     sendState();
   }
 
-  /// A woken worker starts in the Pause state Konrad left it in.
+  /// A woken worker starts in the Pause state Konrad left it in, and lets go of any debugger it left attached
+  /// before it slept (it no longer knows those tabs). Detaching only ever affects this extension's own
+  /// sessions; other debuggers' tabs answer an error, which is ignored.
   async function restore() {
     const { paused: stored } = await chrome.storage.local.get(["paused"]);
     paused = stored === true;
+    let targets = [];
+    try {
+      targets = await chrome.debugger.getTargets();
+    } catch {}
+    await Promise.all(
+      targets
+        .filter((t) => t.attached && Number.isInteger(t.tabId) && !attached.has(t.tabId))
+        .map((t) => chrome.debugger.detach({ tabId: t.tabId }).catch(() => {})),
+    );
   }
 
   /// Detaches attached tabs that are no longer in the group (a renamed or removed group).
@@ -230,6 +273,11 @@ export function createTabs({ chrome, send }) {
 
   chrome.tabs.onUpdated.addListener(async (tabId, change) => {
     if (!("groupId" in change)) return;
+    // Out of every group: forgotten at once, before any await.
+    if (change.groupId < 0) {
+      if (attached.has(tabId)) await release(tabId, "detached");
+      return;
+    }
     const inside = change.groupId >= 0 && (await groupIds()).includes(change.groupId);
     if (!inside && attached.has(tabId)) {
       await release(tabId, "detached");

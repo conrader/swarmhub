@@ -33,7 +33,7 @@ function show(state) {
   $("ask").hidden = !state.ask;
   $("ask").textContent = state.ask ?? "";
 
-  const error = state.error ?? (state.status === "Not paired" ? state.reason : null);
+  const error = state.error ?? (state.status === "Connected" ? null : state.reason);
   $("error").hidden = !error;
   $("error").textContent = error ?? "";
 }

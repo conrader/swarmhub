@@ -1,11 +1,33 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { denied } from "../../Resources/ChromeExtension/deny.js";
+import { readFileSync } from "node:fs";
+import { denied, SESSION_DOMAINS, NETWORK_DENIED, BROWSER_ALLOWED } from "../../Resources/ChromeExtension/deny.js";
+
+const shim = readFileSync(new URL("../../HerdrWorkspace/src/browser_box/chrome/shim.rs", import.meta.url), "utf8");
+
+/// The quoted strings of `const NAME: [&str; N] = [ ... ];` in shim.rs.
+function rustList(name) {
+  const found = shim.match(new RegExp(`const ${name}: \\[&str; (\\d+)\\] = \\[([^\\]]*)\\];`));
+  assert.ok(found, `${name} in shim.rs`);
+  const items = [...found[2].matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+  assert.equal(items.length, Number(found[1]));
+  return items;
+}
+
+test("the allow list is the shim's", () => {
+  assert.deepEqual([...SESSION_DOMAINS], rustList("SESSION_DOMAINS"));
+  assert.deepEqual([...NETWORK_DENIED], rustList("NETWORK_DENIED"));
+  for (const method of BROWSER_ALLOWED) assert.ok(shim.includes(`"${method}" =>`), `${method} in the shim's session subset`);
+  for (const method of ["Target.setAutoAttach", "Target.detachFromTarget", "Target.getTargetInfo"]) {
+    assert.ok(shim.includes(`"${method}"`), method);
+  }
+});
 
 test("deny list", () => {
   for (const method of [
     "Browser.close",
     "Browser.crash",
+    "Browser.grantPermissions",
     "Target.createTarget",
     "Target.closeTarget",
     "Target.attachToTarget",
@@ -21,11 +43,18 @@ test("deny list", () => {
     "Network.getCookies",
     "Network.setCookie",
     "Network.deleteCookies",
+    "Page.setDownloadBehavior",
     "SystemInfo.getInfo",
     "Tracing.start",
-    "IO.read",
+    "ServiceWorker.enable",
+    "IndexedDB.requestDatabase",
+    "CacheStorage.requestEntries",
+    "Unknown.method",
+    "page.navigate",
+    "Page.",
     "",
     "Page",
+    undefined,
   ]) {
     assert.ok(denied(method), `${method} is denied`);
   }
@@ -35,7 +64,10 @@ test("deny list", () => {
     "Target.setAutoAttach",
     "Target.getTargetInfo",
     "Network.enable",
+    "Fetch.enable",
+    "IO.read",
     "Input.dispatchMouseEvent",
+    "Browser.getWindowForTarget",
   ]) {
     assert.equal(denied(method), null, `${method} is allowed`);
   }
