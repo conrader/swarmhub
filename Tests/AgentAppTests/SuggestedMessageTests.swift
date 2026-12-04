@@ -155,3 +155,23 @@ private func settle() async { try? await Task.sleep(for: .milliseconds(300)) }
     await settle()
     #expect(bridge.suggests.count == 1)
 }
+
+// The composer's ghost text: Tab takes the suggestion only into an empty composer with no menu open; Enter never does.
+
+@Test func tabInsertsTheSuggestionIntoAnEmptyComposer() {
+    #expect(ComposerSuggestion.tabInsertion(text: "", suggestion: line, menuOpen: false) == line)
+    #expect(ComposerSuggestion.tabInsertion(text: "", suggestion: "  ", menuOpen: false) == nil)
+    #expect(ComposerSuggestion.tabInsertion(text: "", suggestion: nil, menuOpen: false) == nil)
+}
+
+@Test func tabLeavesATypedDraftOrAnOpenMenuAlone() {
+    #expect(ComposerSuggestion.tabInsertion(text: "hi", suggestion: line, menuOpen: false) == nil)
+    #expect(ComposerSuggestion.tabInsertion(text: " ", suggestion: line, menuOpen: false) == nil)
+    #expect(ComposerSuggestion.tabInsertion(text: "", suggestion: line, menuOpen: true) == nil)
+}
+
+@Test func theGhostTextShowsOnlyWhenEmptyAndIdle() {
+    #expect(ComposerSuggestion.ghost(text: "", suggestion: line, streaming: false) == line)
+    #expect(ComposerSuggestion.ghost(text: "a", suggestion: line, streaming: false) == nil)
+    #expect(ComposerSuggestion.ghost(text: "", suggestion: line, streaming: true) == nil)
+}

@@ -295,7 +295,7 @@ struct ChatView: View {
                      manageActions: store.createsHerdrBots(bot) ? [.newBot, .getToKnowMe] : [],
                      manage: { action in if let updated = action.insertingRequest(in: draft) { draft = updated } else { store.chatScroll.toBottom(bot.id); store.startHerdrIntro(for: bot, again: true) } },
                      wantsFocus: store.composerFocus == bot.id, tookFocus: { store.composerFocus = nil }, recipient: bot.name,
-                     offersGoal: bot.offersChatGoal, sampleChat: bot.sampleProfile != nil,
+                     offersGoal: bot.offersChatGoal, suggestion: store.suggestion(for: bot), sampleChat: bot.sampleProfile != nil,
                      makeSampleScreenshot: bot.sampleProfile == nil ? nil : {
                          SampleScreenshot.png.flatMap { store.prepareAttachment(imageData: $0, name: SampleScreenshot.name) }
                      },
