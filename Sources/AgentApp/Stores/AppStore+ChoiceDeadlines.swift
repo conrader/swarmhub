@@ -30,6 +30,12 @@ extension ChoiceReply {
 extension ChoiceFallback {
     /// The server level that answers a card's default by itself (`API` 4 in `update.rs`).
     static let serverLevel = 4
+    /// The server level from which bots name a `recommended:` option (a mark only, never a default).
+    static let recommendationLevel = 5
+    /// The recommendation a card marks: none on an older server, whose bots were never told what it means.
+    static func marked(_ recommended: String?, serverLevel: Int?) -> String? {
+        (serverLevel ?? 0) >= recommendationLevel ? recommended : nil
+    }
 
     /// When the server counts the deadline from: the reply's end, not its start (a long turn would eat into it).
     static func posted(_ message: ChatMessage) -> Date {
@@ -41,8 +47,13 @@ extension AppStore {
     /// Whether the workspace server of the bot a card belongs to sends the card's default when nobody answers.
     /// An older (or not yet checked) server does not: the card then promises no countdown.
     func serverAnswersChoiceDefaults(_ target: ConversationActionTarget?) -> Bool {
-        guard case .bot(let botID)? = target, let bot = bots.first(where: { $0.id == botID }), bot.backend == .herdr else { return false }
-        return (SoftwareUpdateModel.shared.state(for: herdrServer(for: bot)).bridge?.api ?? 0) >= ChoiceFallback.serverLevel
+        (serverLevel(target) ?? 0) >= ChoiceFallback.serverLevel
+    }
+
+    /// The API level of the workspace server of the bot a card belongs to, once checked.
+    func serverLevel(_ target: ConversationActionTarget?) -> Int? {
+        guard case .bot(let botID)? = target, let bot = bots.first(where: { $0.id == botID }), bot.backend == .herdr else { return nil }
+        return SoftwareUpdateModel.shared.state(for: herdrServer(for: bot)).bridge?.api
     }
 
     /// Shows a default the server sent for the person as their answer to the card: the row a click makes (same
@@ -79,7 +90,7 @@ extension AppStore {
     static func defaultCard(in source: ChatMessage, option: String) -> (index: Int, question: String)? {
         let blocks = ChatCardParser.parseVisibleReply(source.content)
         let cards = blocks.enumerated().compactMap { index, block -> (index: Int, question: String)? in
-            guard case .choices(let prompt, let options, let fallback?) = block, fallback.option == option else { return nil }
+            guard case .choices(let prompt, let options, let fallback?, _) = block, fallback.option == option else { return nil }
             if !prompt.isEmpty { return (index, prompt) }
             if index > 0, case .markdown(let prose) = blocks[index - 1] { return (index, prose.trimmingCharacters(in: .whitespacesAndNewlines)) }
             return (index, "Choice \(index + 1) (\(options.joined(separator: " / ")))")
@@ -103,7 +114,7 @@ extension AppStore {
     static func blockingCardLine(_ content: String) -> String {
         let blocks = ChatCardParser.parseVisibleReply(content)
         for (index, block) in blocks.enumerated() {
-            guard case .choices(let prompt, _, let fallback?) = block else { continue }
+            guard case .choices(let prompt, _, let fallback?, _) = block else { continue }
             var question = prompt
             if question.isEmpty, index > 0, case .markdown(let prose) = blocks[index - 1] {
                 question = prose.split(separator: "\n").last.map(String.init) ?? ""

@@ -20,6 +20,10 @@
 //!
 //! The app parses the same lines (`ChoiceFallback` in `ChatCards.swift`); both accept the default as an option's
 //! text (any case) or its number, and a deadline of 1 minute to 7 days.
+//!
+//! Every card names the option its bot recommends in a `recommended:` line (an option's text or number; the last such
+//! line counts), which the app marks. It is only a mark: a default comes from an explicit `default:` line alone, so a
+//! recommended "Revert #382" with a deadline never reverts by itself.
 
 use super::rules::{self, About, Post};
 use super::{Bot, Ctx};
@@ -90,13 +94,23 @@ fn option(line: &str) -> Option<&str> {
     (!rest.is_empty()).then_some(rest)
 }
 
-/// The `default:` or `deadline:` field a line holds, and its value.
+/// The `default:`, `deadline:` or `recommended:` field a line holds, and its value.
 fn field(line: &str) -> Option<(&'static str, &str)> {
     let (key, value) = line.split_once(':')?;
     match key.trim().to_lowercase().as_str() {
         "default" => Some(("default", value.trim())),
         "deadline" => Some(("deadline", value.trim())),
+        "recommended" => Some(("recommended", value.trim())),
         _ => None,
+    }
+}
+
+/// The option a `default:` or `recommended:` value names: its text (any case, quotes dropped) or its number.
+fn named<'a>(options: &[&'a str], value: &str) -> Option<&'a str> {
+    let wanted = value.trim_matches(|c| matches!(c, '"' | '“' | '”' | '\''));
+    match wanted.parse::<usize>() {
+        Ok(number) if (1..=options.len()).contains(&number) => Some(options[number - 1]),
+        _ => options.iter().copied().find(|option| option.to_lowercase() == wanted.to_lowercase()),
     }
 }
 
@@ -118,6 +132,8 @@ pub(crate) struct Asked {
     pub ordinal: i64,
     pub question: String,
     pub options: Vec<String>,
+    /// The option its `recommended:` line names, if any.
+    pub recommended: Option<String>,
     /// Its valid default and deadline in minutes, if any.
     pub default: Option<(String, i64)>,
 }
@@ -161,17 +177,12 @@ pub(crate) fn asked(text: &str) -> Vec<Asked> {
             .map(|line| line.trim())
             .filter(|line| !line.is_empty() && option(line).is_none())
             .collect();
-        let (mut chosen, mut minutes) = (None, None);
+        let (mut chosen, mut minutes, mut recommended) = (None, None, None);
         for line in &prompt {
             match field(line) {
                 Some(("deadline", value)) => minutes = duration(value),
-                Some((_, value)) => {
-                    let wanted = value.trim_matches(|c| matches!(c, '"' | '“' | '”' | '\''));
-                    chosen = match wanted.parse::<usize>() {
-                        Ok(number) if (1..=options.len()).contains(&number) => Some(options[number - 1]),
-                        _ => options.iter().copied().find(|option| option.to_lowercase() == wanted.to_lowercase()),
-                    };
-                }
+                Some(("recommended", value)) => recommended = named(&options, value),
+                Some((_, value)) => chosen = named(&options, value),
                 None => {}
             }
         }
@@ -183,7 +194,7 @@ pub(crate) fn asked(text: &str) -> Vec<Asked> {
         let question = if asked.is_empty() { prose.trim().to_owned() } else { asked.join(" ") };
         let question = if question.is_empty() { format!("Choice {} ({})", this + 1, options.join(" / ")) } else { question };
         let options = options.iter().map(|option| (*option).to_owned()).collect();
-        found.push(Asked { ordinal: this, question, options, default });
+        found.push(Asked { ordinal: this, question, options, recommended: recommended.map(str::to_owned), default });
     }
     found
 }
@@ -522,6 +533,33 @@ mod tests {
         assert_eq!((duration("45"), duration("2 hours"), duration("soon"), duration("5x")), (Some(45), Some(120), None, None));
         assert_eq!((duration("99999999999999999h"), duration("99999999999999999999"), duration("9999999m"), duration("10081m")), (None, None, None, None));
         assert_eq!((span(45), span(120), span(150)), ("45 min".into(), "2 h".into(), "2 h 30 min".into()));
+    }
+
+    #[test]
+    fn a_recommended_option_is_only_a_mark_and_never_a_default() {
+        // The recommendation names an option (its text, any case, or its number) and leaves the question.
+        let card = "```choices\nMerge #412 now?\n- Merge #412\n- Hold #412\nRecommended: hold #412\ndeadline: 45m\n```";
+        let read = &asked(card)[0];
+        assert_eq!(read.question, "Merge #412 now?");
+        assert_eq!(read.recommended.as_deref(), Some("Hold #412"));
+        // A default comes only from an explicit `default:` line: a safe recommendation with a deadline is none,
+        // and "Revert #382" recommended with a deadline never reverts by itself.
+        assert_eq!(read.default, None);
+        let revert = "```choices\nPush the image or revert?\n- Push it\n- Revert #382\nrecommended: Revert #382\ndeadline: 45m\n```";
+        assert!(cards(card).is_empty() && cards(revert).is_empty());
+        // An explicit default stays the default.
+        let both = "```choices\nGo?\n- Merge #412\n- Hold\nrecommended: 1\ndefault: Hold\ndeadline: 5m\n```";
+        assert_eq!((asked(both)[0].recommended.as_deref(), cards(both)[0].option.as_str()), (Some("Merge #412"), "Hold"));
+        // The last `recommended:` line wins, even one that names no option.
+        assert_eq!(asked("```choices\nGo?\n- A\n- B\nrecommended: A\nrecommended: Maybe\n```")[0].recommended, None);
+        assert_eq!(asked("```choices\nGo?\n- A\n- B\nrecommended: Maybe\nrecommended: 2\n```")[0].recommended.as_deref(), Some("B"));
+        // Nothing is recorded and the bot is told nothing.
+        let f = Fixture::new();
+        f.reply(revert, NOON);
+        f.reply(card, NOON + MINUTE);
+        assert!(f.states().is_empty() && f.outbox().is_empty());
+        assert_eq!(f.fire(NOON + 50 * MINUTE), 0);
+        assert!(f.shown().is_empty());
     }
 
     #[test]

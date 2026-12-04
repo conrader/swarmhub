@@ -23,7 +23,7 @@ enum HerdrCompatibility {
     /// on a level-1 server the app keeps the list of switches it had.
     /// Level 3 adds scoped Codex steering and routine transfers. Level 4: the server sends a `choices` card's default
     /// when nobody answers by its deadline (`ChoiceFallback.serverLevel`); on an older server the card promises no time.
-    static let level = 4
+    static let level = 5
     /// The oldest server level this app still works with.
     static let oldestServer = 1
     /// What this app says it is with every request (`X-SwarmHub-App`, `X-SwarmHub-Api`).

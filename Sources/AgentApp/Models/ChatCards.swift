@@ -6,7 +6,8 @@ enum ChatBlock: Equatable {
     case code(language: String, body: String)
     /// Question with options; picking one sends it as the user's reply. `fallback`: the option the app picks
     /// when the person has not answered in time (`default:` and `deadline:` lines in the fence).
-    case choices(prompt: String, options: [String], fallback: ChoiceFallback? = nil)
+    /// `recommended`: the option the bot recommends (its `recommended:` line), which the card marks.
+    case choices(prompt: String, options: [String], fallback: ChoiceFallback? = nil, recommended: String? = nil)
     case multiChoices(prompt: String, options: [String])
     /// Draft with inline Edit, Copy, and Send actions.
     case draft(DraftCard)
@@ -89,27 +90,42 @@ struct ChoiceFallback: Equatable, Hashable {
         return rest == 0 ? "\(hours) h" : "\(hours) h \(rest) min"
     }
 
-    /// The `default:` or `deadline:` field a prompt line holds, with its value.
+    /// The `default:`, `deadline:` or `recommended:` field a prompt line holds, with its value.
     static func field(_ line: String) -> (key: String, value: String)? {
         guard let colon = line.firstIndex(of: ":") else { return nil }
         let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-        guard key == "default" || key == "deadline" else { return nil }
+        guard key == "default" || key == "deadline" || key == "recommended" else { return nil }
         return (key, line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces))
     }
 
     /// Both lines, valid: the default names one of the options (its text, any case, or its number from 1) and the
     /// deadline is from 1 minute to 7 days. Anything less is no default, and the lines stay in the question.
+    /// Only a `default:` line makes a default: a `recommended:` one is a mark and is never sent.
     static func read(_ prompt: [String], options: [String]) -> ChoiceFallback? {
         var chosen: String?, minutes: Int?
         for line in prompt {
             guard let (key, value) = field(line) else { continue }
-            if key == "deadline" { minutes = duration(value) ; continue }
-            let wanted = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'"))
-            if let number = Int(wanted), options.indices.contains(number - 1) { chosen = options[number - 1] }
-            else { chosen = options.first { $0.caseInsensitiveCompare(wanted) == .orderedSame } }
+            switch key {
+            case "deadline": minutes = duration(value)
+            case "default": chosen = named(value, options: options)
+            default: break
+            }
         }
         guard let chosen, let minutes, (1...7 * 24 * 60).contains(minutes) else { return nil }
         return ChoiceFallback(option: chosen, minutes: minutes)
+    }
+
+    /// The option the last `recommended:` line names, as the server reads it: a last line that names no option
+    /// means no recommendation.
+    static func recommended(_ prompt: [String], options: [String]) -> String? {
+        prompt.last { field($0)?.key == "recommended" }.flatMap { field($0).flatMap { named($0.value, options: options) } }
+    }
+
+    /// The option a field's value names: its text (any case, quotes dropped) or its number from 1.
+    private static func named(_ value: String, options: [String]) -> String? {
+        let wanted = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'"))
+        if let number = Int(wanted), options.indices.contains(number - 1) { return options[number - 1] }
+        return options.first { $0.caseInsensitiveCompare(wanted) == .orderedSame }
     }
 
     /// "45", "45m", "45 min", "2h", "2 hours", "1h30m" → minutes.
@@ -137,7 +153,7 @@ struct ChoiceFallback: Equatable, Hashable {
     static func blocksWork(_ content: String) -> Bool {
         guard content.contains("```"), content.range(of: "deadline", options: .caseInsensitive) != nil else { return false }
         return ChatCardParser.parseVisibleReply(content).contains {
-            if case .choices(_, _, .some) = $0 { true } else { false }
+            if case .choices(_, _, .some, _) = $0 { true } else { false }
         }
     }
 }
@@ -254,12 +270,15 @@ enum ChatCardParser {
                 if let option = listItem(line) { options.append(option) } else { prompt.append(line.trimmingCharacters(in: .whitespaces)) }
             }
             if language.lowercased() == "choices-multiple", closed, options.count >= 2, Set(options).count == options.count {
-                return .multiChoices(prompt: prompt.joined(separator: " "), options: options)
+                // Bots name a pick on every card; a multiple choice has none to mark, so the line just goes.
+                return .multiChoices(prompt: prompt.filter { ChoiceFallback.field($0)?.key != "recommended" }.joined(separator: " "), options: options)
             }
             // The default and its deadline are read only from a closed fence: a streaming card is not yet final.
             let fallback = closed ? ChoiceFallback.read(prompt, options: options) : nil
-            if fallback != nil { prompt = prompt.filter { ChoiceFallback.field($0) == nil } }
-            return language.lowercased() == "choices" && options.count >= 2 ? .choices(prompt: prompt.joined(separator: " "), options: options, fallback: fallback) : .code(language: language, body: body.joined(separator: "\n"))
+            let recommended = closed ? ChoiceFallback.recommended(prompt, options: options) : nil
+            if fallback != nil { prompt = prompt.filter { ChoiceFallback.field($0)?.key != "default" && ChoiceFallback.field($0)?.key != "deadline" } }
+            if recommended != nil { prompt = prompt.filter { ChoiceFallback.field($0)?.key != "recommended" } }
+            return language.lowercased() == "choices" && options.count >= 2 ? .choices(prompt: prompt.joined(separator: " "), options: options, fallback: fallback, recommended: recommended) : .code(language: language, body: body.joined(separator: "\n"))
         case "page-draft":
             let json = body.joined(separator: "\n")
             guard closed, let draft = try? JSONDecoder().decode(PageDraft.self, from: Data(json.utf8)),

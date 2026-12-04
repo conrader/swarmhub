@@ -29,12 +29,12 @@ struct MarkdownContent: View {
                                linkedFiles: helperMedia == nil ? store.linkedFiles(message, target: actionTarget) : nil)
                 case .code(_, let body):
                     if let run = rendered.run { CodeBlock(code: body, run: run) }
-                case .choices(let prompt, let options, let fallback):
+                case .choices(let prompt, let options, let fallback, let recommended):
                     let key = "picked.\(index)"
                     let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
                     let closed = index >= 0 ? actionTarget.flatMap { store.choiceClosure(message, target: $0, key: key) } : nil
                     ChoicesCard(prompt: prompt, promptRun: rendered.run, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: status?.picked ?? message.metadata[key],
-                                enabled: index >= 0 && status?.enabled == true, fallback: fallback.map { ChoicesCard.Fallback(choice: $0, posted: ChoiceFallback.posted(message), applied: store.serverAnswersChoiceDefaults(actionTarget)) },
+                                enabled: index >= 0 && status?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget)), fallback: fallback.map { ChoicesCard.Fallback(choice: $0, posted: ChoiceFallback.posted(message), applied: store.serverAnswersChoiceDefaults(actionTarget)) },
                                 closed: closed, askAgain: actionTarget.flatMap { target -> (() -> Void)? in store.askedChoiceAgain(message, target: target, key: key) ? nil : { store.askChoiceAgain(target: target, source: message, key: key, question: ChoiceLifecycle.questions(in: message.content)[key] ?? prompt) } }) { answer in
                         guard let actionTarget else { return }
                         store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
@@ -412,6 +412,8 @@ struct ChoicesCard: View {
     let options: [ChatChoiceOption]
     let picked: String?
     let enabled: Bool
+    /// The option the bot recommends (`recommended:` in the fence): marked on its button.
+    var recommended: String? = nil
     /// The card's default, when the card came, and whether its server sends the default by itself: shown while the
     /// card is open, with the time left only where the server keeps that promise.
     struct Fallback { let choice: ChoiceFallback; let posted: Date; let applied: Bool }
@@ -448,7 +450,7 @@ struct ChoicesCard: View {
                 TranscriptRunView(run: promptRun, style: .bold).font(.callout.weight(.semibold))
             } else if !prompt.isEmpty { Text(prompt).font(.callout.weight(.semibold)) }
             ForEach(Array(options.enumerated()), id: \.offset) { _, option in
-                optionButton(option.label, selected: picked == option.reply) {
+                optionButton(option.label, selected: picked == option.reply, recommended: option.reply == recommended) {
                     if isOther(option) { openOther() } else { answer(.option(option.reply)) }
                 }
             }
@@ -479,15 +481,24 @@ struct ChoicesCard: View {
             }
     }
 
-    private func optionButton(_ title: String, selected: Bool = false, action: @escaping () -> Void) -> some View {
+    private func optionButton(_ title: String, selected: Bool = false, recommended: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
                 Text(title).multilineTextAlignment(.leading)
                 Spacer()
+                if recommended {
+                    Label("Recommended", systemImage: "star.fill").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                }
                 if selected { Image(systemName: "checkmark").font(.system(size: 12, weight: .bold)).accessibilityHidden(true) }
             }
         }.buttonStyle(ChoiceOptionStyle(picked: selected, answered: picked != nil))
+            .accessibilityLabel(Self.accessibilityLabel(title, recommended: recommended ? title : nil))
             .accessibilityAddTraits(selected ? .isSelected : []).disabled(!enabled)
+    }
+
+    /// What VoiceOver reads for an option: the recommended one says so.
+    static func accessibilityLabel(_ option: String, recommended: String?) -> String {
+        option == recommended ? "\(option), recommended" : option
     }
 
     private func isOther(_ option: ChatChoiceOption) -> Bool { option.label.caseInsensitiveCompare("Other") == .orderedSame }

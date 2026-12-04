@@ -65,7 +65,7 @@ import Testing
     let note = HerdrBackend.choiceNote
     let fence = try #require(note.range(of: "```choices"))
     #expect(ChatCardParser.parse(String(note[fence.lowerBound...])) == [
-        .choices(prompt: "Which way should I go?", options: ["Start now", "Wait for Infra"])
+        .choices(prompt: "Which way should I go?", options: ["Start now", "Wait for Infra"], recommended: "Start now")
     ])
     let entry = (marker: HerdrBackend.choiceMarker, note: note)
     #expect(note.contains("do not add a duplicate `choices` fence"))
