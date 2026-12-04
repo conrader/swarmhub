@@ -22,5 +22,5 @@ CREATE TABLE IF NOT EXISTS bot_outbox_rides (
 CREATE INDEX IF NOT EXISTS bot_outbox_deferred ON bot_outbox(bot,id) WHERE state='deferred';
 -- Every tell without alert is quiet now, so the per-recipient opt-in to quiet tells has no use.
 DELETE FROM bot_state WHERE key='silent_tell_recipients';
-PRAGMA user_version=104;
+PRAGMA user_version=105;
 COMMIT;

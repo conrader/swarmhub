@@ -330,8 +330,10 @@ extension AppStore {
         }
         reading?.catalogServer = server
         if let reading {
+            // A refresh that started later and finished first keeps its reading on screen. This one is still fresh
+            // for a caller that asked for one: dropping it failed the message being sent.
             if let newer = herdrReadingUpdated[bot.id], newer > started {
-                return requireFresh ? nil : herdrAgentReadings[bot.id]
+                return requireFresh ? reading : herdrAgentReadings[bot.id]
             }
             herdrReadingUpdated[bot.id] = started
             if herdrAgentReadings[bot.id] != reading { herdrAgentReadings[bot.id] = reading }

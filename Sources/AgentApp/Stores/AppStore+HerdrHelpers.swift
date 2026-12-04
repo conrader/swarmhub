@@ -190,7 +190,27 @@ extension AppStore {
             || codejobs(for: bot, on: herdrServer(for: bot)).contains { $0.job.isWorking }
     }
 
-    /// Keep workers on the bot and workspace that own their registration.
+    /// Notes when each ended job was first seen; forgets the ones a server no longer reports. A failed read
+    /// (no hosts) forgets nothing, so an old ended job does not come back as new.
+    func noteEndedCodejobs() {
+        let current = now()
+        var reported = Set<HerdrCodejobRow.ID>(), readServers = Set<String>()
+        for read in herdrCodejobReads.values {
+            guard let hosts = read.hosts else { continue }
+            readServers.insert(read.server.id)
+            for host in hosts {
+                for job in host.jobs where job.state == .ended {
+                    let id = HerdrCodejobRow.ID(server: read.server.id, host: host.host, owner: job.owner, job: job.job)
+                    reported.insert(id)
+                    if codejobsSeenEnded[id] == nil { codejobsSeenEnded[id] = current }
+                }
+            }
+        }
+        codejobsSeenEnded = codejobsSeenEnded.filter { reported.contains($0.key) || !readServers.contains($0.key.server) }
+    }
+
+    /// Keep workers on the bot and workspace that own their registration. An ended job follows the finished-helper
+    /// setting: hidden once it has been ended for its delay.
     var sidebarCodejobs: [UUID: [HerdrCodejobRow]] {
         let owners = Set(herdrCodejobReads.values.filter(\.isFresh).flatMap { read in
             (read.hosts ?? []).flatMap { $0.jobs.map(\.owner) }
@@ -198,10 +218,21 @@ extension AppStore {
         guard !owners.isEmpty else { return [:] }
         let servers = herdrServers
         var rows: [UUID: [HerdrCodejobRow]] = [:]
+        let current = now(), delay = TimeInterval(autoHideFinishedHelpersMinutes * 60)
+        var nextExpiry: Date?
+        func shown(_ row: HerdrCodejobRow) -> Bool {
+            guard row.job.state == .ended, autoHideFinishedHelpers else { return true }
+            guard delay > 0 else { return false }
+            let hideAt = (codejobsSeenEnded[row.id] ?? current).addingTimeInterval(delay)
+            if current >= hideAt { return false }
+            if nextExpiry == nil || hideAt < nextExpiry! { nextExpiry = hideAt }
+            return true
+        }
         for bot in bots where owners.contains(bot.id) && bot.backend == .herdr && !bot.isReadOnlyArchive {
-            let jobs = codejobs(for: bot, on: herdrServer(for: bot, in: servers))
+            let jobs = codejobs(for: bot, on: herdrServer(for: bot, in: servers)).filter(shown)
             if !jobs.isEmpty { rows[bot.id] = jobs }
         }
+        if let nextExpiry { scheduleFinishedHelperAutoHide(at: nextExpiry, now: current) }
         return rows
     }
 

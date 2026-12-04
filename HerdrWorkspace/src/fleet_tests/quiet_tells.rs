@@ -287,7 +287,7 @@ fn the_deferred_state_is_accepted_after_every_migration() {
     let file = tmp.path().join("v103.sqlite3");
     let migrations = history::migrations();
     let db = rusqlite::Connection::open(&file).unwrap();
-    for script in &migrations[..103] { db.execute_batch(script).unwrap(); }
+    for script in &migrations[..104] { db.execute_batch(script).unwrap(); }
     db.execute("INSERT INTO bot_outbox(bot,cause,text,created_ms,give_up_ms) VALUES('b','message','old',1,2)", []).unwrap();
     assert!(insert(&db).is_err(), "the old CHECK refuses the state");
     // Another connection, open across the upgrade, that has read the old schema.
@@ -297,7 +297,7 @@ fn the_deferred_state_is_accepted_after_every_migration() {
     insert(&db).unwrap();
     insert(&other).unwrap();
     history::migrate(&db, None).unwrap();
-    db.execute_batch(migrations[103]).unwrap(); // A replay changes nothing.
+    db.execute_batch(migrations[104]).unwrap(); // A replay changes nothing.
     insert(&db).unwrap();
     let count: i64 = db.query_row("SELECT count(*) FROM bot_outbox WHERE state='deferred'", [], |r| r.get(0)).unwrap();
     assert_eq!(count, 3);
@@ -307,14 +307,14 @@ fn the_deferred_state_is_accepted_after_every_migration() {
     // migration has nothing left to create.
     let file = tmp.path().join("edit-only.sqlite3");
     let db = rusqlite::Connection::open(&file).unwrap();
-    for script in &migrations[..103] { db.execute_batch(script).unwrap(); }
+    for script in &migrations[..104] { db.execute_batch(script).unwrap(); }
     db.execute_batch(
         "CREATE TABLE bot_outbox_rides(outbox INTEGER PRIMARY KEY,carrier INTEGER NOT NULL,task INTEGER NOT NULL);
          CREATE INDEX bot_outbox_deferred ON bot_outbox(bot,id);",
     ).unwrap();
     let other = rusqlite::Connection::open(&file).unwrap();
     assert!(insert(&other).is_err());
-    db.execute_batch(migrations[103]).unwrap();
+    db.execute_batch(migrations[104]).unwrap();
     insert(&other).unwrap();
 }
 

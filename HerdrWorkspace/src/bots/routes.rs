@@ -209,6 +209,7 @@ fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<
 }
 
 fn forget(ctx: &super::Ctx<'_>, bot: &Bot) -> rusqlite::Result<()> {
+    ctx.db.execute("UPDATE browser_box_cleanup SET pending=1,remove_network=1,remove_profile=1,deleted=1 WHERE bot=?1", [&bot.id])?;
     rules::stop(ctx, bot, rules::Why::Removed)?;
     missions::stop(ctx, &bot.id)?;
     ctx.db.execute(
@@ -255,7 +256,11 @@ fn conflict(bot: &Bot, removed: bool) -> Value {
 
 async fn sync(State(w): State<Workspace>, bytes: Bytes) -> Response {
     answered((|| {
-        let saved = sync_bots(&w.history, &body(&bytes, SYNC_SHAPE)?)?;
+        let (saved, removed) = sync_bots(&w.history, &body(&bytes, SYNC_SHAPE)?)?;
+        // The removal has committed: a removed bot's browser box, network and profile go with it.
+        for bot in removed {
+            crate::browser_box::finish_bot_removal(w.clone(), bot);
+        }
         desk::kick();
         Ok(Json(saved).into_response())
     })())
@@ -263,7 +268,7 @@ async fn sync(State(w): State<Workspace>, bytes: Bytes) -> Response {
 
 /// Saves the bots and answers the directory. A bot refused for a conflict (`base_revision`) is listed in
 /// `conflicts` and the others are saved; any other refusal saves none.
-fn sync_bots(history: &crate::history::History, wanted: &Sync) -> Result<Value, Refusal> {
+fn sync_bots(history: &crate::history::History, wanted: &Sync) -> Result<(Value, Vec<String>), Refusal> {
     if wanted.bots.len() > 200 {
         return Err(invalid("A server takes at most 200 bots."));
     }
@@ -280,10 +285,12 @@ fn sync_bots(history: &crate::history::History, wanted: &Sync) -> Result<Value, 
                 Err(Refused::Invalid(why)) => return Ok(Err(format!("{} ({why})", bot.id))),
             }
         }
+        let mut removed = Vec::new();
         if wanted.replace {
             for bot in super::all(ctx.db)? {
                 if !kept.contains(&bot.id) {
                     forget(ctx, &bot)?;
+                    removed.push(bot.id);
                 }
             }
         }
@@ -291,7 +298,7 @@ fn sync_bots(history: &crate::history::History, wanted: &Sync) -> Result<Value, 
         if !conflicts.is_empty() {
             answer["conflicts"] = conflicts.into();
         }
-        Ok(Ok(answer))
+        Ok(Ok((answer, removed)))
     })
     .map_err(storage)?
     .map_err(|why| invalid(&format!("This bot could not be saved: {why}")))
@@ -340,9 +347,11 @@ fn for_bot<T>(
 
 async fn remove(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     answered((|| {
-        for_bot(&w, &id, forget)?;
+        let bot = for_bot(&w, &id, |ctx, bot| forget(ctx, bot).map(|()| bot.id.clone()))?;
+        // The removal has committed: the bot's browser box, network and profile go with it.
+        crate::browser_box::finish_bot_removal(w.clone(), bot.clone());
         desk::kick();
-        Ok(Json(json!({"removed":id.to_ascii_lowercase()})).into_response())
+        Ok(Json(json!({"removed":bot})).into_response())
     })())
 }
 
@@ -1079,7 +1088,7 @@ mod tests {
             {"id":"infra-id","instructions":"Use gpt-6.1","base_revision":infra,"base":{"instructions":""}},
             {"id":"main-id","model":"gpt-6.2-sol","base_revision":main,"base":{"model":""}}
         ]})).unwrap();
-        let answer = sync_bots(&history, &wanted).unwrap();
+        let (answer, _) = sync_bots(&history, &wanted).unwrap();
         assert_eq!(answer["conflicts"].as_array().unwrap().len(), 1);
         assert_eq!(answer["conflicts"][0]["id"], "infra-id");
         assert_eq!(answer["conflicts"][0]["conflict"], true);

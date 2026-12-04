@@ -6,5 +6,5 @@ CREATE TABLE IF NOT EXISTS bot_message_groups (
   message INTEGER PRIMARY KEY REFERENCES bot_messages(id) ON DELETE CASCADE,
   group_id INTEGER NOT NULL
 );
-PRAGMA user_version=105;
+PRAGMA user_version=106;
 COMMIT;

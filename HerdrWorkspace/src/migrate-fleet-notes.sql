@@ -5,5 +5,5 @@ CREATE TABLE IF NOT EXISTS fleet_notes (
 CREATE TABLE IF NOT EXISTS fleet_note_seen (
     launch TEXT PRIMARY KEY, seen_ms INTEGER NOT NULL, seen_key TEXT NOT NULL DEFAULT ''
 );
-PRAGMA user_version=103;
+PRAGMA user_version=104;
 COMMIT;

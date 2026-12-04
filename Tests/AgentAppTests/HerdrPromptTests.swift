@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import AgentApp
 
@@ -10,6 +12,10 @@ private final class PromptBridge: @unchecked Sendable {
     private var kind = "permission"
     private var childAnswered: Bool?
     private var currentSteer = false
+    /// The server's Core stages files (`attachments`), so a message with files may join the current turn too.
+    private var stagesFiles = false
+    /// The names of files steered into the current turn, in order.
+    let steeredFiles = AwaitableLog<String>()
     /// The app ended the agent (after a sign-in), and what the server says about the program's account.
     private var ended = false
     private var account: [String: Any] = ["state": "signed_out", "sign_in": true]
@@ -29,6 +35,7 @@ private final class PromptBridge: @unchecked Sendable {
     func helper(answered: Bool) { lock.withLock { state = "idle"; childAnswered = answered } }
     func move() { lock.withLock { state = "working" } }
     func takesCurrentSteer() { lock.withLock { currentSteer = true } }
+    func takesFiles() { lock.withLock { stagesFiles = true } }
     func signedIn() { lock.withLock { account = ["state": "signed_in", "sign_in": true] } }
 
     func session() -> (address: String, session: URLSession) {
@@ -49,13 +56,21 @@ private final class PromptBridge: @unchecked Sendable {
                                    "status": ["state": "done"], "parent": ["address": "t7", "created_ms": 9]])
                 }
                 return (200, ["core": "c", "version": "1", "agents": agents, "end_if_idle": true, "templates": [template],
-                              "current_turn_steer": currentSteer])
+                              "current_turn_steer": currentSteer, "attachments": stagesFiles])
             case "POST /api/agents/t7/9/steer":
                 let body = promptRequestBody(request)
                 guard currentSteer, state == "working", body["reference"] as? String == "current", body["expected_core"] as? String == "c" else {
                     return (409, ["error": "The intended turn is no longer available."])
                 }
                 steered.append(body["text"] as? String ?? "")
+                return steerResponse(steered.all.count)
+            case "POST /api/agents/t7/9/steer/with-files":
+                let body = String(decoding: promptRawBody(request), as: UTF8.self)
+                guard stagesFiles, currentSteer, state == "working", body.contains("\"reference\":\"current\"") else {
+                    return (409, ["error": "The selected workspace cannot receive this follow-up."])
+                }
+                for name in body.components(separatedBy: "filename=\"").dropFirst() { steeredFiles.append(String(name.prefix { $0 != "\"" })) }
+                steered.append(body.contains("look") ? "look" : "")
                 return steerResponse(steered.all.count)
             case "GET /api/agents/t7/9/helpers":
                 workspaceReads.append(childAnswered == true ? "helper answered" : "waiting for helper")
@@ -72,6 +87,16 @@ private final class PromptBridge: @unchecked Sendable {
             }
         }
     }
+}
+
+private func promptRawBody(_ request: URLRequest) -> Data {
+    var data = request.httpBody ?? Data()
+    if data.isEmpty, let stream = request.httpBodyStream {
+        stream.open(); defer { stream.close() }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable { let read = stream.read(&buffer, maxLength: buffer.count); if read <= 0 { break }; data.append(buffer, count: read) }
+    }
+    return data
 }
 
 private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
@@ -214,6 +239,86 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         #expect(users.allSatisfy { SteerCopy.caption($0) == "Sent into the bot's current task" })
         #expect(!bot.messages.contains { $0.role == .system && $0.content == TurnWaitCopy.busy })
         #expect(first.calls.all == ["send:First", "send:Second"])
+    }
+
+    /// An image message finds its bot busy with work the app did not start. It cannot join that work (files do not go
+    /// into a turn in progress), so it waits, and its reply row is made again when the bot is free. That row said the
+    /// time it was made again (23:06 above messages from 22:51), not when the message started its turn (22:50).
+    @Test func aReplyRowMadeAgainAfterABusyWaitKeepsTheTimeItsTurnStarted() async throws {
+        let backend = ScriptedTurnBackend(steerless: true)
+        let (store, bot) = steerStore(backend)
+        let bridge = PromptBridge(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id))
+        bridge.takesCurrentSteer()
+        let served = bridge.session()
+        store.saveHerdrServer(.init(id: HerdrServer.defaultID, name: "Studio", kind: .address, address: served.address), token: "t")
+        store.herdrClientSetup = { $0.session = served.session }
+        bridge.move()
+        let started = Date(timeIntervalSince1970: 1_000_000)
+        store.now = { started }
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
+        let image = try #require(store.prepareAttachment(imageData: png, name: "Pasted image.png"))
+        #expect(store.send(text: "look", attachments: [image]))
+        try await backend.calls.wait { $0 == ["send:look"] }
+        await backend.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9)))
+        try await waitUntil { store.hasWaitingTurn(in: bot) && !store.anyTurnRunning }
+        #expect(!bot.messages.contains { $0.role == .assistant }, "the empty row goes while the message waits")
+        #expect(bridge.steered.all.isEmpty, "a message with files does not join the bot's current task")
+
+        // The waiting message's own row says what it waits for, and for how long.
+        let waiting = try #require(bot.messages.first { $0.content == "look" })
+        #expect(store.busyWaitLine(for: waiting, now: started.addingTimeInterval(5)) == "Waiting for \(bot.name) to finish what it's doing · 5 s")
+        #expect(store.busyWaitLine(for: waiting, now: started.addingTimeInterval(16 * 60)) == "Waiting for \(bot.name) to finish what it's doing · 16 m 0 s")
+
+        let host = NSHostingView(rootView: MessageView(message: waiting).environmentObject(store).defaultAppStorage(store.defaults)
+            .environment(\.colorScheme, .dark).frame(width: 640, height: 160))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 160), styleMask: [.borderless], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false; window.contentView = host; host.frame = window.contentLayoutRect
+        let rendered = try await mountedText(host)
+        window.contentView = nil; window.close()
+        #expect(rendered.contains("Waiting for \(bot.name) to finish"), "Rendered: \(rendered)")
+
+        store.now = { started.addingTimeInterval(16 * 60) }
+        #expect(store.send(text: "and moment later"))
+        bridge.ready()
+        store.sendQueuedNextMessage()
+        try await backend.calls.wait { $0 == ["send:look", "send:look"] }
+        let user = try #require(bot.messages.first { $0.content == "look" })
+        let index = try #require(bot.messages.firstIndex { $0 === user })
+        let reply = bot.messages[index + 1]
+        #expect(reply.role == .assistant && reply.metadata[TurnKey.forUser] == user.id.uuidString)
+        #expect(reply.createdAt == started)
+        #expect(store.busyWaitLine(for: user, now: started.addingTimeInterval(17 * 60)) == nil, "gone once the turn restarts")
+        await backend.emit(.token("Seen"), .completed); await backend.end()
+        try await backend.calls.wait { $0.contains("send:and moment later") }
+        await backend.emit(.token("Ok"), .completed); await backend.end()
+        try await waitUntil { !store.anyTurnRunning && !store.hasWaitingTurn(in: bot) }
+    }
+
+    /// On a server whose Core stages files, an image message to a bot busy with work the app did not start joins that
+    /// work with its file, like text, instead of waiting for it to end; the text sent after it follows it in.
+    @Test func anImageMessageJoinsTheBotsCurrentWorkWhenTheServerTakesFiles() async throws {
+        let backend = ScriptedTurnBackend(steerless: true)
+        let (store, bot) = steerStore(backend)
+        let bridge = PromptBridge(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id))
+        bridge.takesCurrentSteer(); bridge.takesFiles()
+        let served = bridge.session()
+        store.saveHerdrServer(.init(id: HerdrServer.defaultID, name: "Studio", kind: .address, address: served.address), token: "t")
+        store.herdrClientSetup = { $0.session = served.session }
+        bridge.move()
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
+        let image = try #require(store.prepareAttachment(imageData: png, name: "Pasted image.png"))
+        #expect(store.send(text: "look", attachments: [image]))
+        try await backend.calls.wait { $0 == ["send:look"] }
+        #expect(store.send(text: "and moment later"))
+        await backend.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9)))
+        try await bridge.steered.wait(ceiling: .seconds(20)) { $0 == ["look"] }
+        #expect(bridge.steeredFiles.all.count == 1)
+        try await backend.calls.wait(ceiling: .seconds(20)) { $0.contains("send:and moment later") }
+        await backend.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9)))
+        try await bridge.steered.wait(ceiling: .seconds(20)) { $0 == ["look", "and moment later"] }
+        try await waitUntil { store.turns.nextMessages.isEmpty && !store.anyTurnRunning }
+        let users = bot.messages.filter { $0.role == .user }
+        #expect(users.allSatisfy { $0.metadata[SteerKey.steer] == "server" && $0.metadata[TurnWaitCopy.key] == nil })
     }
 
     private func queueServerMessage(withFollower: Bool = false, response: @escaping @Sendable (Int) -> (Int, Any)) async throws

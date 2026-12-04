@@ -34,5 +34,5 @@ CREATE TRIGGER IF NOT EXISTS bot_revision_fallback_on AFTER DELETE ON bot_fallba
     WHERE NOT EXISTS(SELECT 1 FROM bot_revisions WHERE bot=OLD.bot);
   UPDATE bot_revisions SET revision=revision+1 WHERE bot=OLD.bot;
 END;
-PRAGMA user_version=107;
+PRAGMA user_version=108;
 COMMIT;
