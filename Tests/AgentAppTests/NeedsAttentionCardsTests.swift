@@ -115,6 +115,23 @@ import Testing
         #expect(cards(store)["Prose"]?.map(\.kind) == [.choice, .message])
     }
 
+    /// Rows the app sends for the person don't count as the person writing.
+    @Test func automaticRowsDontMakeAChoiceStale() {
+        let (fixture, _) = fixture()
+        let store = fixture.store
+        let bot = Bot(name: "Goal", backend: .herdr)
+        store.bots = [bot]
+        let question = ChatMessage(role: .assistant, content: Self.choice("Which supplier?"))
+        bot.messages = [question,
+                        ChatMessage(role: .user, content: "Goal step 2 · Order parts", metadata: [GoalKey.request: "Order parts", GoalKey.attempt: UUID().uuidString]),
+                        ChatMessage(role: .user, content: "Hello", metadata: [HerdrIntro.Key.kind: HerdrIntro.first]),
+                        ChatMessage(role: .user, content: "[Request from the bot Scout]", metadata: [HerdrBotRelay.Key.kind: HerdrBotRelay.request]),
+                        ChatMessage(role: .assistant, content: "Step done.")]
+        #expect(cards(store)["Goal"]?.map(\.messageID) == [question.id])
+        bot.messages.append(ChatMessage(role: .user, content: "Use the cheaper one."))
+        #expect(cards(store)["Goal"] == nil)
+    }
+
     @Test func streamingAndUnfinishedRepliesWait() {
         let (fixture, _) = fixture()
         let store = fixture.store

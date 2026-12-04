@@ -48,7 +48,7 @@ final class OpenCardIndex {
         var candidates: [Candidate]
         /// More than one card in the row: a reply that names no card can't answer any of them.
         var cardCount: Int
-        /// Questions are inferred from prose only for replies after the person's last message (no other can be open).
+        /// Questions are inferred from prose only for replies after the person's last written message (no other can be open).
         var inferred = false
     }
 
@@ -72,7 +72,7 @@ final class OpenCardIndex {
             lastUserPosition = -1
             for (position, message) in messages.enumerated() {
                 if message.role == .user {
-                    lastUserPosition = position
+                    if Self.personWrote(message) { lastUserPosition = position }
                     if let reply = message.replyToID {
                         if let key = message.metadata[ChoiceReply.cardKey] { cardReplies.insert(reply.uuidString + "#" + key) }
                         else if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { plainReplies.insert(reply) }
@@ -128,6 +128,13 @@ final class OpenCardIndex {
         }
         dirty.removeAll(keepingCapacity: true)
         return changed
+    }
+
+    /// Rows the app sends on the person's behalf (goal steps, the setup intro, bot relays, a promoted helper's
+    /// assignment) don't make a choice stale; only what the person wrote does.
+    static func personWrote(_ message: ChatMessage) -> Bool {
+        let automatic = [GoalKey.attempt, GoalKey.request, HerdrIntro.Key.kind, HerdrBotRelay.Key.kind, PromotedHelper.rowKey]
+        return message.role == .user && !automatic.contains { message.metadata[$0] != nil }
     }
 
     private static func candidates(in content: String, infer: Bool) -> ([Candidate], Int) {
