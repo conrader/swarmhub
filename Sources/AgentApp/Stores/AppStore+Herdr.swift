@@ -293,7 +293,10 @@ extension AppStore {
         if let warming = herdrWarming[botID] { backend.starting = .init(program: herdrProgramName(for: bot), settled: { await warming.value }) }
         backend.onLive = { [weak self] note, groupRuntime in
             Task { @MainActor in
-                guard let self, let current = self.bots.first(where: { $0.id == botID }), self.herdrServer(for: current) == liveServer else { return }
+                guard let self else { return }
+                // The end of a stream always releases its hold on the helper list, even after the bot moved server.
+                if note == .following(false) { self.herdrLive(note, botID: botID, groupRuntime: groupRuntime); return }
+                guard let current = self.bots.first(where: { $0.id == botID }), self.herdrServer(for: current) == liveServer else { return }
                 self.herdrLive(note, botID: botID, groupRuntime: groupRuntime)
             }
         }
