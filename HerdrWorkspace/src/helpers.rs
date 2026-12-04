@@ -948,8 +948,10 @@ pub(crate) async fn listing(
         let mut stmt = db.prepare_cached("SELECT json_remove(c.summary,'$.details') FROM native_children c JOIN journal p ON p.id=c.launch
             WHERE p.launch_key=?1 ORDER BY c.thread DESC").map_err(StoreError::from)?;
         let rows = stmt.query_map([key], |r| r.get::<_,String>(0)).map_err(StoreError::from)?;
-        rows.map(|s| serde_json::from_str(&s.map_err(StoreError::from)?).map_err(|_| StoreError))
-            .collect::<Result<Vec<_>,_>>()
+        let mut rows = rows.map(|s| serde_json::from_str(&s.map_err(StoreError::from)?).map_err(|_| StoreError))
+            .collect::<Result<Vec<_>,_>>()?;
+        rows.retain(crate::agent::claude_children::listed);
+        Ok(rows)
     };
     let mut threads = load_threads()?;
     let native_work = threads.iter().any(|c| c["state"] == "working");

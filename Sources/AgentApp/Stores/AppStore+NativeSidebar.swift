@@ -163,9 +163,26 @@ extension AppStore {
     /// A pin only needs a full-width parent row if there is something to unfold.
     func sidebarSessionGroups(for bot: Bot, roots: [HerdrHelperParent]) -> [SidebarSessionGroup] {
         Self.sortedSidebarRoots(roots).compactMap { root in
-            let rows = sidebarRows(under: root, for: bot, includeNestedFolds: !sessionsExpanded(for: bot))
+            var rows = sidebarRows(under: root, for: bot, includeNestedFolds: !sessionsExpanded(for: bot))
+            if showOnlyAttention { rows = Self.unfinishedSessions(rows) }
             return rows.isEmpty ? nil : SidebarSessionGroup(id: root, rows: rows)
         }
+    }
+
+    /// Needs Attention lists no answered, stopped or finished session; a finished one stays only as the path to an
+    /// unfinished child. The normal sidebar keeps them for the stop window.
+    static func unfinishedSessions(_ rows: [SidebarSessionItem]) -> [SidebarSessionItem] {
+        var keep = Set<SidebarSessionID>(), parents = Set<SidebarSessionID>()
+        var ancestors: [SidebarSessionItem] = []
+        for item in rows {
+            while let last = ancestors.last, last.depth >= item.depth { ancestors.removeLast() }
+            if !item.finished {
+                keep.insert(item.sidebarID)
+                for ancestor in ancestors { keep.insert(ancestor.sidebarID); parents.insert(ancestor.sidebarID) }
+            }
+            ancestors.append(item)
+        }
+        return rows.compactMap { keep.contains($0.sidebarID) ? $0.withVisibleChildren(parents.contains($0.sidebarID)) : nil }
     }
 
     static func sortedSidebarRoots(_ roots: [HerdrHelperParent]) -> [HerdrHelperParent] {
