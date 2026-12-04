@@ -40,6 +40,7 @@ mod native_threads;
 mod salvage;
 mod settings;
 mod spool;
+pub(crate) mod worktree;
 
 use record::{Admitted, RECENT_LAUNCHES, View, Wanted, admit, list_text, one_line, read_text, views};
 pub(crate) use record::{ParentRef, archived_parents, parents, session_parents};
@@ -99,8 +100,8 @@ pub(crate) enum Action {
         difficulty: String,
         name: Option<String>,
         task: String,
-        /// With `--here`, the folder the command ran in. Without it the helper starts where the workspace
-        /// starts every agent.
+        /// With `--here` or `--worktree`, the folder the command ran in. Without it the helper starts where the
+        /// workspace starts every agent.
         cwd: Option<String>,
         /// `helper start --review`: the workspace starts it on another provider than its author's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -112,6 +113,9 @@ pub(crate) enum Action {
         /// With `review`: the author's checkout as the agent saw it when it asked (`cli::fingerprint`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fingerprint: Option<String>,
+        /// With `--worktree`: the helper starts in a new git worktree of the repository `cwd` is in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<worktree::Wanted>,
     },
     After { name: String, step: String },
     List,
@@ -438,13 +442,14 @@ async fn perform(
             review,
             diff,
             fingerprint,
+            worktree,
         } => {
             let diff = match (review, diff, fingerprint) {
                 (true, Some(diff), Some(fingerprint)) if valid_fingerprint(&fingerprint) => Some((diff, fingerprint)),
                 (true, ..) => return Err(NO_DIFF.into()),
                 (false, ..) => None,
             };
-            let wanted = (difficulty.as_str(), name, task, cwd);
+            let wanted = (difficulty.as_str(), name, task, cwd, worktree);
             return start(w, request.launch, wanted, diff, defer).await;
         }
         Action::Project(ask) => {
@@ -551,15 +556,28 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
                 None => None,
             };
             let saved = stored(w.history.db()).ok().and_then(|db| saved_check(&db, &helper.launch_key));
+            let mut text = read_text(
+                helper,
+                screen.as_ref().map(|(lines, text)| (*lines, &**text)),
+                {
+                    let (others, hard) = Policy::unanswered(w.history.file());
+                    if helper.hard() { hard } else { others }
+                },
+            );
+            // An ended helper's worktree that is still there (`worktree`): plain metadata, no git.
+            if !helper.live()
+                && let Some(left) = stored(w.history.db()).ok().and_then(|db| {
+                    let launch: i64 = db
+                        .query_row("SELECT id FROM journal WHERE launch_key=?1", [helper.launch_key()], |row| row.get(0))
+                        .ok()?;
+                    worktree::left_behind(&db, launch)
+                })
+            {
+                text.push('\n');
+                text.push_str(&left);
+            }
             Ok(Reply {
-                text: read_text(
-                    helper,
-                    screen.as_ref().map(|(lines, text)| (*lines, &**text)),
-                    {
-                        let (others, hard) = Policy::unanswered(w.history.file());
-                        if helper.hard() { hard } else { others }
-                    },
-                ),
+                text,
                 working: helper.working(),
                 check: saved.as_ref().map(|(check, _)| check.clone()),
                 check_dir: saved.map(|(_, folder)| folder),
@@ -794,7 +812,13 @@ pub(crate) fn is_review(db: &rusqlite::Connection, helper_key: &str) -> bool {
 async fn start(
     w: &Workspace,
     key: String,
-    (difficulty, name, task, cwd): (&str, Option<String>, String, Option<String>),
+    (difficulty, name, task, cwd, worktree): (
+        &str,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<worktree::Wanted>,
+    ),
     review: Option<(String, String)>,
     defer: bool,
 ) -> Result<(Reply, Option<Deferred>), String> {
@@ -893,6 +917,20 @@ async fn start(
     if cwd.as_deref().is_some_and(|path| !valid_folder(path)) {
         return Err("A helper cannot start in this folder. Leave out --here to start it in the workspace's agent folder.".into());
     }
+    // `--worktree`: the repository and branch are checked before the helper takes a place. No git runs here.
+    let worktree = match (worktree, cwd.as_deref()) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err("--worktree needs the folder the command runs in. Run it in the repository's folder.".into());
+        }
+        (Some(wanted), Some(from)) => {
+            let repo = worktree::repo(std::path::Path::new(from))?;
+            if let Some(branch) = &wanted.branch {
+                worktree::check_branch(branch)?;
+            }
+            Some((repo, wanted.branch))
+        }
+    };
     let folder = cwd
         .clone()
         .or_else(|| core::agent_cwd().ok().flatten())
@@ -974,6 +1012,27 @@ async fn start(
         template.name,
         tier.model
     );
+    // The helper makes its worktree itself, in its own sandbox: it starts in the repository's top folder.
+    let (cwd, folder, message, worktree_text) = match worktree {
+        None => (cwd, folder, message, String::new()),
+        Some((repo, branch)) => {
+            let plan = worktree::plan(repo, &name, &helper_key, branch);
+            let message = format!("{BRIEF} {} Task: {task}", plan.brief());
+            let remembered = stored(w.history.db())
+                .and_then(|db| worktree::remember(&db, record, &plan).map_err(|_| STORAGE.to_owned()));
+            if let Err(why) = remembered.and_then(|()| core::validate_task(&message).map_err(explain)) {
+                let _ = w.history.finish(record, DeliveryState::NotSent, Some(&why), None);
+                return Err(why);
+            }
+            let top = plan.repo.to_string_lossy().into_owned();
+            let text = format!(
+                "\nIt makes its own git worktree {} on the new branch {} first, works there, and removes both before it answers if it committed nothing; otherwise its answer names them for you to review and merge.",
+                plan.path().display(),
+                plan.branch
+            );
+            (Some(top.clone()), format!(" in {top}"), message, text)
+        }
+    };
     let template_name = template.name.clone();
     crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
     let stays = format!(
@@ -1053,7 +1112,7 @@ async fn start(
     let next = next_step(&name);
     if defer {
         let text = format!(
-            "Starting helper {described}{folder}. It starts as soon as this command has returned.\n{next}\n{stays}"
+            "Starting helper {described}{folder}. It starts as soon as this command has returned.{worktree_text}\n{next}\n{stays}"
         );
         let deferred = Deferred {
             record,
@@ -1075,10 +1134,10 @@ async fn start(
         .map_err(|_| "The helper launch was interrupted. Run `swarmhub-herdr helper list`.")??;
     let text = match undelivered {
         None => format!(
-            "Started helper {described} as {address}{folder}.\n{next}\n{stays}"
+            "Started helper {described} as {address}{folder}.{worktree_text}\n{next}\n{stays}"
         ),
         Some(reason) => format!(
-            "Started helper {described} as {address}{folder}, but its task was not delivered: {reason}.\nIt still counts as running. Look at it with: swarmhub-herdr helper read {name} --lines 30\nIf it waits at a prompt only a person should answer, stop it with `swarmhub-herdr helper stop {name}` and tell the user. Otherwise send the task again with `swarmhub-herdr helper send {name} TEXT`."
+            "Started helper {described} as {address}{folder}, but its task was not delivered: {reason}.{worktree_text}\nIt still counts as running. Look at it with: swarmhub-herdr helper read {name} --lines 30\nIf it waits at a prompt only a person should answer, stop it with `swarmhub-herdr helper stop {name}` and tell the user. Otherwise send the task again with `swarmhub-herdr helper send {name} TEXT`."
         ),
     };
     Ok((
@@ -1374,12 +1433,21 @@ mod tests {
             r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null}}"#,
         )
         .unwrap();
-        assert!(matches!(request.action, Action::Start { .. }));
+        assert!(matches!(request.action, Action::Start { worktree: None, .. }));
+        let request: Request = serde_json::from_str(
+            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":"/w","worktree":{"branch":"fix/a"}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            request.action,
+            Action::Start { worktree: Some(worktree::Wanted { branch: Some(ref branch) }), .. } if branch == "fix/a"
+        ));
         // The request has no place for a template or a model.
         for refused in [
             r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null,"model":"big"}}"#,
             r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":null,"template":"x"}}"#,
             r#"{"launch":"k","model":"big","action":{"do":"list"}}"#,
+            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":"/w","worktree":{"path":"/x"}}}"#,
             r#"{"launch":"k","action":{"do":"launch"}}"#,
         ] {
             assert!(

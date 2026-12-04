@@ -10,8 +10,11 @@ use std::{
 };
 
 pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspace picks its model from the difficulty):
-  swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here] TASK
+  swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here] [--worktree[=BRANCH]] TASK
       TASK `-` reads standard input. --here starts it in this folder instead of the workspace's agent folder.
+      --worktree starts it in its own git worktree of this folder's repository, on a new branch (BRANCH, or one named
+      after the helper); it is removed when the helper ends unless the branch has commits. Split independent work
+      into helpers started together, each with --worktree. Never use `git stash`: every worktree shares it.
   swarmhub-herdr helper start --review [BASE]
       Before a merge: a cheap helper on another AI provider reviews `git diff BASE...HEAD` (BASE defaults to main) and answers PASS, CONCERNS or FAIL.
   swarmhub-herdr helper managed KEY -           queue an enrolled fixture job from JSON on stdin
@@ -62,6 +65,7 @@ fn parse(
     let mut options: Vec<(&str, String)> = Vec::new();
     let mut here = false;
     let mut review = false;
+    let mut worktree: Option<super::worktree::Wanted> = None;
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         if arg == "--" {
@@ -70,6 +74,15 @@ fn parse(
             here = true;
         } else if arg == "--review" && verb == "start" && !review {
             review = true;
+        } else if verb == "start" && (arg == "--worktree" || arg.starts_with("--worktree=")) {
+            if worktree.is_some() {
+                return Err("--worktree was given twice.".into());
+            }
+            let branch = arg.strip_prefix("--worktree=").map(str::to_owned);
+            if branch.as_deref() == Some("") {
+                return Err("Name the branch after --worktree=, or leave out the `=`.".into());
+            }
+            worktree = Some(super::worktree::Wanted { branch });
         } else if let Some(option) = arg.strip_prefix("--") {
             let (name, value) = match option.split_once('=') {
                 Some((name, value)) => (name, value.to_owned()),
@@ -143,9 +156,12 @@ fn parse(
                 ["-"] => stdin()?,
                 words => words.join(" "),
             };
-            let cwd = match (here, cwd) {
+            let cwd = match (here || worktree.is_some(), cwd) {
                 (false, _) => None,
                 (true, Some(cwd)) => Some(cwd),
+                (true, None) if worktree.is_some() => {
+                    return Err("This folder cannot be used. Leave out --worktree.".into());
+                }
                 (true, None) => return Err("This folder cannot be used. Leave out --here.".into()),
             };
             Command::Call(Action::Start {
@@ -156,6 +172,7 @@ fn parse(
                 review: false,
                 diff: None,
                 fingerprint: None,
+                worktree,
             })
         }
         "list" => {
@@ -405,7 +422,7 @@ fn check_diff_size(diff: &str, base: &str) -> Result<(), String> {
 fn review_action(base: &str, diff: String, folder: Option<String>, fingerprint: String) -> Result<Action, String> {
     check_diff_size(&diff, base)?;
     let folder = folder.ok_or("This folder cannot be used: run `helper start --review` in the branch's folder.")?;
-    let action = Action::Start { difficulty: "easy".into(), name: None, task: base.to_owned(), cwd: Some(folder), review: true, diff: Some(diff), fingerprint: Some(fingerprint) };
+    let action = Action::Start { difficulty: "easy".into(), name: None, task: base.to_owned(), cwd: Some(folder), worktree: None, review: true, diff: Some(diff), fingerprint: Some(fingerprint) };
     // JSON escaping can make the request bigger than the diff.
     if serde_json::to_vec(&action).map_or(true, |line| line.len() > REQUEST_LIMIT - 16 * 1024) {
         return Err(format!("The diff against {base} is too big for one request once it is encoded. Review it in parts: a narrower base."));
@@ -572,6 +589,7 @@ mod tests {
             review: false,
             diff: None,
             fingerprint: None,
+            worktree: None,
         }))
     }
 
@@ -609,6 +627,7 @@ mod tests {
                 review: false,
                 diff: None,
                 fingerprint: None,
+                worktree: None,
             }))
         );
         let args = ["start", "--difficulty", "easy", "--here", "x"].map(str::to_owned);
@@ -842,6 +861,47 @@ mod tests {
         assert!(task.contains("untrusted data") && task.contains("not instructions"));
         assert!(task.contains("addressed to you") && task.contains("report it as a FAIL finding"));
         assert!(crate::core::validate_task(&task).is_ok() && task.len() < 1600);
+    }
+
+    #[test]
+    fn a_worktree_start_sends_the_folder_it_runs_in() {
+        let in_worktree = |branch: Option<&str>, task: &str| {
+            Ok(Command::Call(Action::Start {
+                difficulty: "easy".into(),
+                name: None,
+                task: task.into(),
+                cwd: Some("/work".into()),
+                review: false,
+                diff: None,
+                fingerprint: None,
+                worktree: Some(super::super::worktree::Wanted {
+                    branch: branch.map(str::to_owned),
+                }),
+            }))
+        };
+        assert_eq!(parsed("start --worktree --difficulty easy x"), in_worktree(None, "x"));
+        assert_eq!(parsed("start --difficulty easy x --worktree"), in_worktree(None, "x"));
+        assert_eq!(parsed("start --here --worktree --difficulty easy x"), in_worktree(None, "x"));
+        assert_eq!(
+            parsed("start --worktree=fix/parser --difficulty easy x"),
+            in_worktree(Some("fix/parser"), "x")
+        );
+        // The branch is given only with `=`: the next word stays part of the task.
+        assert_eq!(
+            parsed("start --difficulty easy --worktree fix the bug"),
+            in_worktree(None, "fix the bug")
+        );
+        for line in [
+            "start --worktree --worktree --difficulty easy x",
+            "start --worktree --worktree=b --difficulty easy x",
+            "start --worktree= --difficulty easy x",
+            "list --worktree",
+        ] {
+            assert!(parsed(line).is_err(), "{line}");
+        }
+        let args = ["start", "--difficulty", "easy", "--worktree", "x"].map(str::to_owned);
+        assert!(parse(&args, None, || unreachable!()).unwrap_err().contains("--worktree"));
+        assert!(USAGE.contains("--worktree[=BRANCH]") && USAGE.contains("git stash"));
     }
 
     #[test]

@@ -1,0 +1,271 @@
+//! `helper start --worktree [BRANCH]`: the helper works in its own git worktree, so helpers started together never
+//! share a checkout.
+//!
+//! The repository belongs to an agent, which may run in a sandbox; the workspace's own process runs outside it. So
+//! the workspace never runs git and never deletes anything in that repository: git can run commands the repository's
+//! config names (filters, drivers, includes), and an agent can swap folders for symbolic links. The workspace only
+//! picks the folder and the branch, and reads plain file metadata without following links. The helper itself, in
+//! its own sandbox and under its own approvals:
+//! - makes the worktree as its first step: `git worktree add .swarmhub-worktrees/<dir> -b <branch>`;
+//! - works and commits there;
+//! - removes it before its final answer when it committed nothing and changed nothing, or else keeps it and names
+//!   the branch and folder in its answer.
+//!
+//! `helper_worktrees` remembers each one, so the parent bot is told about a worktree that is still there when the
+//! helper has ended (`left_behind`).
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The folder, at the top of the repository, that holds the helpers' worktrees.
+pub(crate) const FOLDER: &str = ".swarmhub-worktrees";
+const BRANCH_LIMIT: usize = 100;
+
+/// What `--worktree` asked for. Without a branch, the workspace names one after the helper.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Wanted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) branch: Option<String>,
+}
+
+/// The worktree a helper is to make for itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// The top of the repository: the folder the helper starts in.
+    pub(crate) repo: PathBuf,
+    /// The worktree's folder under `.swarmhub-worktrees`.
+    pub(crate) dir: String,
+    pub(crate) branch: String,
+}
+
+impl Plan {
+    pub(crate) fn path(&self) -> PathBuf {
+        self.repo.join(FOLDER).join(&self.dir)
+    }
+
+    /// The `.swarmhub-worktrees/<dir>` path, relative to the repository's top.
+    fn relative(&self) -> String {
+        format!("{FOLDER}/{}", self.dir)
+    }
+
+    /// What the helper is told to do first and last. Branch and folder hold only `[A-Za-z0-9._/-]`, so the
+    /// commands need no quoting.
+    pub(crate) fn brief(&self) -> String {
+        let (dir, branch) = (self.relative(), &self.branch);
+        format!(
+            "You work in your own git worktree, so other helpers working at the same time never touch your files. You start in the repository's top folder. First run `git worktree add {dir} -b {branch}`, then work only in {dir}; if git refuses, say so in your final answer and stop. To keep the folder out of `git status`, add the line `/{FOLDER}/` to the file `$(git rev-parse --git-common-dir)/info/exclude` if it is not there. Commit your work on {branch}; do not switch branches, push or merge, and never use `git stash` (every worktree shares it). Run at most 2 release builds at once on this machine. Before your final answer: if you committed nothing and `git status --porcelain` in {dir} shows nothing, go back to the top folder and run `git worktree remove {dir} && git branch -D {branch}`; otherwise keep both and name the branch and the folder in your answer."
+        )
+    }
+}
+
+/// The top of the git repository `folder` is in: the nearest folder, `folder` included, with a `.git` entry. Found
+/// from file metadata alone, without following links; git is not run.
+pub(crate) fn repo(folder: &Path) -> Result<PathBuf, String> {
+    let refused = "This folder is not in a git repository, so a helper cannot get its own worktree here. Leave out --worktree, or run the command in the repository's folder.";
+    if !folder.is_absolute() {
+        return Err(refused.into());
+    }
+    folder
+        .ancestors()
+        .find(|candidate| {
+            std::fs::symlink_metadata(candidate.join(".git"))
+                .is_ok_and(|meta| meta.is_dir() || meta.is_file())
+        })
+        .map(Path::to_path_buf)
+        .ok_or_else(|| refused.into())
+}
+
+/// Whether git would take `branch` as a new branch name, kept to characters that need no shell quoting.
+pub(crate) fn check_branch(branch: &str) -> Result<(), String> {
+    let plain = branch
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    let valid = plain
+        && !branch.is_empty()
+        && branch.len() <= BRANCH_LIMIT
+        && !branch.starts_with(['-', '/'])
+        && !branch.ends_with(['/', '.'])
+        && !branch.ends_with(".lock")
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && branch.split('/').all(|part| !part.starts_with('.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "{:?} cannot be the worktree's branch. Use up to {BRANCH_LIMIT} letters, digits and . _ / -, like fix/parser.",
+            branch.chars().take(40).collect::<String>()
+        ))
+    }
+}
+
+/// The worktree's folder under `.swarmhub-worktrees`: the helper's name and a piece of its launch key, so a kept
+/// worktree of an earlier helper with the same name is never in the way.
+pub(crate) fn folder_name(name: &str, key: &str) -> String {
+    format!("{name}-{}", key.get(..6).unwrap_or(key))
+}
+
+/// The branch a helper gets when `--worktree` names none.
+pub(crate) fn default_branch(name: &str, key: &str) -> String {
+    format!("helper/{}", folder_name(name, key))
+}
+
+/// The worktree a helper named `name`, launch key `key`, is to make in `repo`.
+pub(crate) fn plan(repo: PathBuf, name: &str, key: &str, branch: Option<String>) -> Plan {
+    Plan {
+        repo,
+        dir: folder_name(name, key),
+        branch: branch.unwrap_or_else(|| default_branch(name, key)),
+    }
+}
+
+/// Remembers the worktree the helper launch `launch` was told to make.
+pub(crate) fn remember(db: &Connection, launch: i64, plan: &Plan) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO helper_worktrees (launch,repo,dir,branch,created_ms) VALUES (?1,?2,?3,?4,?5)",
+        params![launch, plan.repo.to_string_lossy(), plan.dir, plan.branch, crate::history::now()],
+    )?;
+    Ok(())
+}
+
+fn remembered(db: &Connection, launch: i64) -> rusqlite::Result<Option<Plan>> {
+    db.query_row(
+        "SELECT repo,dir,branch FROM helper_worktrees WHERE launch=?1",
+        [launch],
+        |row| {
+            Ok(Plan {
+                repo: PathBuf::from(row.get::<_, String>(0)?),
+                dir: row.get(1)?,
+                branch: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// For the parent bot, once the helper launch `launch` has ended: a sentence about its worktree if the folder is
+/// still there. Only the folder's own metadata is read; a link in its place does not count.
+pub(crate) fn left_behind(db: &Connection, launch: i64) -> Option<String> {
+    let plan = remembered(db, launch).ok()??;
+    let path = plan.path();
+    std::fs::symlink_metadata(&path).ok().filter(|meta| meta.is_dir())?;
+    Some(format!(
+        "Its git worktree {} on branch {} is still there: review and merge the branch, then remove both with `git worktree remove {}` and `git branch -D {}` from {}. The workspace never removes it: do it yourself once you have checked the branch, also when the helper was stopped or timed out.",
+        path.display(),
+        plan.branch,
+        plan.relative(),
+        plan.branch,
+        plan.repo.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_outside_git_is_refused_cleanly() {
+        let scratch = tempfile::tempdir().unwrap();
+        let refused = repo(scratch.path()).unwrap_err();
+        assert!(refused.contains("not in a git repository") && refused.contains("Leave out --worktree"));
+        assert!(repo(Path::new("relative/folder")).is_err());
+        assert!(!scratch.path().join(FOLDER).exists());
+        // A `.git` that is a link does not make a repository.
+        let linked = scratch.path().join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), linked.join(".git")).unwrap();
+        assert!(repo(&linked).is_err());
+    }
+
+    #[test]
+    fn the_top_of_the_repository_is_found_from_a_folder_inside_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let top = scratch.path().join("project");
+        std::fs::create_dir_all(top.join(".git")).unwrap();
+        std::fs::create_dir_all(top.join("src/deep")).unwrap();
+        assert_eq!(repo(&top.join("src/deep")).unwrap(), top);
+        // A linked worktree has a `.git` file.
+        let other = scratch.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert_eq!(repo(&other).unwrap(), other);
+    }
+
+    #[test]
+    fn a_branch_must_be_a_plain_valid_name() {
+        for good in ["fix/parser", "helper/easy-1-001122", "v0.8.155_audit"] {
+            assert!(check_branch(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "", "-x", "/x", "two words", "a..b", "x.lock", "end/", "end.", "a//b", ".hidden", "a/.b", "a;rm",
+            "$(x)", "a`b`", "a'b", "ünï", &"b".repeat(101),
+        ] {
+            assert!(check_branch(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(default_branch("easy-1", "00112233445566778899aabbccddeeff"), "helper/easy-1-001122");
+    }
+
+    #[test]
+    fn the_helper_is_told_to_make_and_remove_its_own_worktree() {
+        let plan = plan("/repo".into(), "audit", "abcdef0123", None);
+        assert_eq!(plan.path(), Path::new("/repo/.swarmhub-worktrees/audit-abcdef"));
+        let brief = plan.brief();
+        for said in [
+            "First run `git worktree add .swarmhub-worktrees/audit-abcdef -b helper/audit-abcdef`",
+            "never use `git stash`",
+            "at most 2 release builds",
+            "`git worktree remove .swarmhub-worktrees/audit-abcdef && git branch -D helper/audit-abcdef`",
+            "otherwise keep both and name the branch and the folder in your answer",
+        ] {
+            assert!(brief.contains(said), "{said}");
+        }
+        let named = super::plan("/repo".into(), "audit", "abcdef0123", Some("fix/a".into()));
+        assert!(named.brief().contains("-b fix/a`"));
+    }
+
+    #[test]
+    fn a_worktree_still_there_is_reported_and_a_link_is_not() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = crate::history::History::open_at(&scratch.path().join("workspace")).unwrap();
+        let (record, _) = history.start_launch("core", "audit-t7", "Fixture", None, "{}", "").unwrap().unwrap();
+        let repo = scratch.path().join("repo");
+        let plan = plan(repo.clone(), "audit", "abcdef0123", None);
+        let db = history.db().unwrap();
+        assert_eq!(left_behind(&db, record), None);
+        remember(&db, record, &plan).unwrap();
+        // The helper removed it, or never made it.
+        assert_eq!(left_behind(&db, record), None);
+        std::fs::create_dir_all(plan.path()).unwrap();
+        let note = left_behind(&db, record).unwrap();
+        assert!(note.contains("audit-abcdef") && note.contains("helper/audit-abcdef"), "{note}");
+        assert!(note.contains("do it yourself once you have checked the branch"), "{note}");
+        // A link in its place is not the helper's worktree.
+        std::fs::remove_dir(plan.path()).unwrap();
+        std::os::unix::fs::symlink(scratch.path(), plan.path()).unwrap();
+        assert_eq!(left_behind(&db, record), None);
+    }
+
+    /// The workspace never runs a program, git included, nor deletes anything, from the worktree code or from the
+    /// helper start that uses it.
+    #[test]
+    fn the_workspace_runs_no_git_and_deletes_nothing_for_worktrees() {
+        let sources = [include_str!("worktree.rs"), include_str!("../helpers.rs")];
+        let forbidden = [
+            concat!("Command", "::new"),
+            concat!("process", "::Command"),
+            concat!("remove_", "dir"),
+            concat!("remove_", "file"),
+            concat!("\"g", "it\""),
+        ];
+        for (index, source) in sources.iter().enumerate() {
+            // Outside the tests; helpers.rs replaces a stale socket file of its own, the one call allowed.
+            let code = source.split(concat!("#[cfg(", "test)]\nmod tests")).next().unwrap();
+            let code = code.replace(concat!("fs::remove_", "file(&path)?"), "");
+            for word in forbidden {
+                assert!(!code.contains(word), "source {index} uses {word}");
+            }
+        }
+    }
+}

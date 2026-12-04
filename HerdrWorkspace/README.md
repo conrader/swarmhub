@@ -243,7 +243,7 @@ A running agent can hand one task to another agent: a helper. The agent says how
 
 ```json
 {
-  "max_running": 3,
+  "max_running": 6,
   "stop_after_seconds": 60,
   "stop_unanswered_after_seconds": 1800,
   "difficulties": {
@@ -258,6 +258,9 @@ A running agent can hand one task to another agent: a helper. The agent says how
 - `max_running` is how many helpers one agent can have running at once, from 0 to 16.
 - `stop_after_seconds` is how long a helper stays after it answers, from 5 to 86400. Leave it out for 60.
 - `stop_unanswered_after_seconds` is how long a helper may go without answering its task, from 60 to 604800. Leave it out for 1800.
+- `stop_unanswered_hard_after_seconds` is the same for hard helpers, from 60 to 604800. Leave it out for the longer of `stop_unanswered_after_seconds` and 7200 (2 hours): audits and builds often take most of an hour.
+
+When there is no policy file and the workspace starts a helper on the agent’s own model, it allows 6 running at once.
 
 The workspace reads the file again for every request, so an edit applies to the next helper without a restart. A file it cannot read as a policy turns helpers off; the agent is told so.
 
@@ -265,7 +268,7 @@ Tell an agent about the command in its task or standing instructions, for exampl
 
 | Command | What it does |
 | --- | --- |
-| `swarmhub-herdr helper start --difficulty easy\|medium\|hard [--name NAME] [--here] TASK` | Starts a helper and gives it the task. `-` as the task reads standard input. The helper starts in the folder where the workspace starts every agent; with `--here` it starts in the folder the command runs in. |
+| `swarmhub-herdr helper start --difficulty easy\|medium\|hard [--name NAME] [--here] [--worktree[=BRANCH]] TASK` | Starts a helper and gives it the task. `-` as the task reads standard input. The helper starts in the folder where the workspace starts every agent; with `--here` it starts in the folder the command runs in; with `--worktree` in its own git worktree ([Helpers in their own worktrees](#helpers-in-their-own-worktrees)). |
 | `swarmhub-herdr helper list` | Lists the agent’s running helpers, and names the ended ones whose answers it can still read. |
 | `swarmhub-herdr helper wait NAME [--seconds N]` | Waits for the helper’s answer (100 seconds unless you say otherwise), then prints it. |
 | `swarmhub-herdr helper read NAME [--lines N]` | Prints the helper’s latest answer, also after the helper has ended, or the last lines of its terminal screen. |
@@ -279,12 +282,23 @@ The agent chooses the difficulty, the task, an optional name and, with `--here`,
 - a helper that tries to start its own helpers;
 - a start that would give one agent more than `max_running` running helpers.
 
+### Helpers in their own worktrees
+
+Helpers started together in one checkout would change the same files. With `--worktree`, each gets its own:
+
+- The workspace picks the folder, `<repo>/.swarmhub-worktrees/<name>-<id>`, and the branch: the one named with `--worktree=BRANCH` (letters, digits and `. _ / -`), or `helper/<name>-<id>`. The MCP tool `helper_start` takes `worktree: true` or a branch name.
+- The helper starts in the repository's top folder. Its first message tells it to run `git worktree add .swarmhub-worktrees/<name>-<id> -b <branch>` itself, work and commit there, and before its final answer remove the worktree and branch if it committed and changed nothing, or else keep both and name them in its answer.
+- The workspace runs no git and deletes nothing in the repository: git there can run commands the repository's config names, and the agent may be sandboxed while the workspace is not. It finds the repository by looking for a `.git` entry (not a link) in the folder or above it, and refuses `--worktree` cleanly when there is none or the branch name is not plain.
+- When the helper has ended and its worktree folder is still there, the parent bot's outcome message (`helper after`) and `helper read` say so, with the commands to remove it.
+
+The bots' standing note tells them to split independent work into tasks, start them together, each in its own worktree, never to use `git stash` (every worktree shares it), and to run at most 2 release builds at once per machine.
+
 ### When a helper goes away
 
 The workspace stops a helper in two cases:
 
 - It answered and has stayed idle for `stop_after_seconds` since the answer was saved. A follow-up sent before then keeps it, and the time counts again from its next answer.
-- It has not answered `stop_unanswered_after_seconds` after its task was sent, whether it waits at a prompt or is still working. A follow-up is a new task and starts this time again. `helper list` and `helper read` say that it was stopped without an answer.
+- It has not answered `stop_unanswered_after_seconds` (`stop_unanswered_hard_after_seconds` for a hard helper) after its task was sent, whether it waits at a prompt or is still working. A follow-up is a new task and starts this time again. `helper list` and `helper read` say that it was stopped without an answer.
 
 Herdr Core also ends a helper when the agent that started it ends.
 
@@ -315,11 +329,11 @@ Either way, if the workspace server is not running, the command changes nothing 
 A helper is an ordinary session: its replies, tool activity, terminal and history work as for any agent. It has no profile of its own.
 
 - `GET /api/agents/{address}/{created_ms}/events` sends the same list whenever it changes ([Follow a session without polling](#follow-a-session-without-polling)).
-- `GET /api/agents/{address}/{created_ms}/helpers` lists an agent’s running helpers, newest first, with each one’s name, difficulty, template, model, `model_label` (the catalog’s label for that model, such as “Sonnet 5.5”, when it lists the model), task, status and latest saved reply, plus `limit`, `stop_after_seconds` and `stop_unanswered_after_seconds`.
+- `GET /api/agents/{address}/{created_ms}/helpers` lists an agent’s running helpers, newest first, with each one’s name, difficulty, template, model, `model_label` (the catalog’s label for that model, such as “Sonnet 5.5”, when it lists the model), task, status and latest saved reply, plus `limit`, `stop_after_seconds`, `stop_unanswered_after_seconds` and `stop_unanswered_hard_after_seconds`.
 - When the newest helper answer belongs to a closed terminal, the listing includes that helper separately as `last_result`. The `helpers` array still counts only live sessions. Clients can discover this support through the workspace’s `helper_results` flag.
 - A helper’s `task` is its launch assignment. The listing and the parent’s event stream include the latest follow-up assignment in `current_task`, skipping attempts recorded as unsent. The `open_task` flag uses the same completion rules as the helper wait command.
 - In `/api/workspace`, a running helper carries `parent` with the address and creation time of the agent that started it.
-- `GET /api/helper-policy` returns `policy` (the file’s four fields, or `null`), `problem` (why helpers cannot start as things are, or `null`) and `bounds` for the three numbers.
+- `GET /api/helper-policy` returns `policy` (the file’s fields, or `null`), `problem` (why helpers cannot start as things are, or `null`) and `bounds` for the numbers, with their defaults.
 - `POST /api/helper-policy` takes the policy as its body and saves the file. It answers like `GET`, or with status 422 and an `error` when a number is out of bounds, Herdr has no such template, or the template cannot take the model.
 
 ## Bots on the server

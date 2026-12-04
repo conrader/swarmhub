@@ -91,6 +91,10 @@ impl View {
         Ok(())
     }
 
+    pub(super) fn launch_key(&self) -> &str {
+        &self.launch_key
+    }
+
     pub(super) fn hard(&self) -> bool {
         self.difficulty == "hard"
     }
