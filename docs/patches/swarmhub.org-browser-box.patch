@@ -1,0 +1,337 @@
+diff --git a/dist/demo.js b/dist/demo.js
+index 7f25f61992797518279922cdd0984a323e89abbe..180dd6f1215baeed34ad647a2e24919014f4bf1d 100644
+--- a/dist/demo.js
++++ b/dist/demo.js
+@@ -34,7 +34,7 @@
+       star: false,
+       role: 'Releases & pull requests',
+       shortRuntime: 'Codex',
+-      models: ['Codex · Sol', 'Claude · Sonnet', 'Gemini CLI · Beta'],
++      models: ['Codex · Sol', 'Claude · Sonnet', 'Antigravity · Beta'],
+       modelIndex: 0,
+       ctxPct: 34,
+       spend: 'Subscription',
+@@ -218,7 +218,7 @@
+                 title: 'v0.8.140 release notes',
+                 tag: 'Draft · Page',
+                 lines: [
+-                  'Paste screenshots straight into Claude Code, Codex, Gemini CLI, or OpenCode.',
++                  'Paste screenshots straight into Claude Code, Codex, Antigravity CLI (beta), or OpenCode.',
+                   'Triage pending approvals and proposals from one unified `Inbox`.',
+                   'Run scheduled `Routines` and keep `/goal` loops within spend caps.'
+                 ]
+diff --git a/dist/features/index.html b/dist/features/index.html
+index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c37cf313fc 100644
+--- a/dist/features/index.html
++++ b/dist/features/index.html
+@@ -6,7 +6,7 @@
+   <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)">
+   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+   <title>SwarmHub features | One Mac chat app for AI agent teams</title>
+-  <meta name="description" content="Explore unified Inbox approvals, scoped rules, cross-model reviewer bots, multimodal screenshots, scheduled routines, interactive helpers, and SSH servers in SwarmHub for Mac.">
++  <meta name="description" content="Explore Browser Box, the Needs Attention inbox, missions, fleet notes, and helpers in SwarmHub for Mac.">
+   <link rel="canonical" href="https://swarmhub.org/features/">
+   <meta name="robots" content="index, follow">
+   <meta property="og:title" content="SwarmHub features">
+@@ -71,15 +71,45 @@
+   <section class="wrap inner-head">
+     <div>
+       <h1>Features</h1>
+-      <p>Follow a command, review a handoff, or inspect a helper’s work. Open any screenshot to see the Mac app at full size with sample data.</p>
++      <p>Watch a bot browse, pick up at the first unread reply, or see what needs your input.</p>
+     </div>
+-    <div class="segmented" role="group" aria-label="Screenshot appearance">
+-      <button type="button" data-preview-theme="dark" aria-pressed="true">Dark</button>
+-      <button type="button" data-preview-theme="light" aria-pressed="false">Light</button>
++  </section>
++
++  <section class="wrap sec-block" id="browser-box" aria-labelledby="browser-box-title">
++    <div class="sec-head">
++      <div>
++        <h2 id="browser-box-title">Browser Box</h2>
++        <p>When enabled, Browser Box gives one bot per workspace server a private Chrome. Watch it live or take over from the Mac app.</p>
++      </div>
++      <a class="button secondary" href="/setup/#browser-box">Set up Browser Box</a>
++    </div>
++    <div class="matrix-3">
++      <div class="cell">
++        <div class="cell-head"><h3>Choose the bot</h3></div>
++        <p>The main bot holds Browser Box by default. It can hand it to another bot with <code>swarmhub-herdr bot browser give NAME</code>. The holder gets the browser tool automatically. When Browser Box is off, calls are refused.</p>
++      </div>
++      <div class="cell">
++        <div class="cell-head"><h3>Watch or take over</h3></div>
++        <p>Open the holder’s <strong>Details → Desktop</strong> to watch Chrome on the workspace server. Click <strong>Take over</strong> to use your keyboard and mouse.</p>
++      </div>
++      <div class="cell">
++        <div class="cell-head"><h3>Use saved passwords</h3></div>
++        <p>Import passwords for selected sites from a Chrome export. Chrome can fill them in. The browser tool masks their plain-text values in its answers.</p>
++      </div>
+     </div>
+   </section>
+ 
+   <section class="wrap" id="team-title">
++    <div class="sec-head">
++      <div>
++        <h2>Mac app screens</h2>
++        <p>Open a screenshot to see the app at full size with sample data.</p>
++      </div>
++      <div class="segmented" role="group" aria-label="Screenshot appearance">
++        <button type="button" data-preview-theme="dark" aria-pressed="true">Dark</button>
++        <button type="button" data-preview-theme="light" aria-pressed="false">Light</button>
++      </div>
++    </div>
+     <div class="feature-grid">
+       <article class="feature-cell wide">
+         <div>
+@@ -162,15 +192,15 @@
+     <div class="matrix-3 joined">
+       <div class="cell">
+         <div class="cell-head"><h3>Unified Needs Attention Inbox</h3></div>
+-        <p>Triage every pending permission prompt, sensitive bot proposal, failed PR check, and blocked terminal from one top-level queue with keyboard approve and decline.</p>
++        <p>Find open choices, drafts to send, Page drafts, and approvals across your bots. Select an item to open its message. A choice stays open until you answer it or write again in that chat.</p>
+       </div>
+       <div class="cell">
+         <div class="cell-head"><h3>Auto mode &amp; reviewer bots</h3></div>
+         <p>Auto mode is on by default with three per-bot autonomy levels (Asks first, Asks when it matters, Does not ask) and an automatic command reviewer before escalating to you.</p>
+       </div>
+       <div class="cell">
+-        <div class="cell-head"><h3>Multimodal screenshot input</h3></div>
+-        <p>Paste <code>⌘V</code> screenshots, UI bugs, or stack traces straight into Claude Code, Codex, Gemini CLI, or OpenCode without leaving your native Mac chat.</p>
++        <div class="cell-head"><h3>Faster image sends</h3></div>
++        <p>Image messages appear as soon as you press Send. If one fails, you can retry from the message.</p>
+       </div>
+     </div>
+ 
+@@ -185,7 +215,7 @@
+       </div>
+       <div class="cell">
+         <div class="cell-head"><h3>MCP tools &amp; on-demand helpers</h3></div>
+-        <p>Local MCP tools auto-register across Claude Code, Codex, Gemini CLI, and OpenCode so bots spawn, steer, and stop short-lived helpers with live terminal peek.</p>
++        <p>Local MCP tools auto-register for Claude Code, Codex, and OpenCode so bots spawn, steer, and stop short-lived helpers with live terminal peek.</p>
+       </div>
+       <div class="cell">
+         <div class="cell-head"><h3>SSH bootstrap, alerts &amp; Packs</h3></div>
+@@ -203,7 +233,19 @@
+       <div>
+         <details class="faq" open>
+           <summary>Hand off work to another bot</summary>
+-          <p>Mention a teammate in a group chat or let one bot write to another directly. Both chats show the exchange and fixed limits prevent runaway loops.</p>
++          <p>Mention a teammate in a group chat or let one bot hand work to another. Quiet messages can ride along on the recipient’s next turn. Urgent messages wake the recipient.</p>
++        </details>
++        <details class="faq">
++          <summary>Open a chat at the first unread reply</summary>
++          <p>SwarmHub opens bot and group chats at the earliest unread reply. If everything is read, it restores your previous scroll position or opens at the latest message.</p>
++        </details>
++        <details class="faq">
++          <summary>Share a fleet note</summary>
++          <p>Add a short note in server settings. Every bot sees new or changed notes on its next turn without a separate wake.</p>
++        </details>
++        <details class="faq">
++          <summary>Give a bot recurring work with a mission</summary>
++          <p>Set a schedule and an optional daily budget in Missions. Read cycle reports, track progress, and pause or resume the mission.</p>
+         </details>
+         <details class="faq">
+           <summary><span>Keep a goal running with <code>/goal</code></span></summary>
+@@ -234,7 +276,7 @@
+       <div>
+         <h2>Download SwarmHub for Mac</h2>
+         <p><strong class="price">$0 · Free forever</strong> · MIT open source</p>
+-        <p class="billing-note">Use your own login or API key for Claude Code, Codex, Gemini CLI, or OpenCode. Your provider handles billing. The app charges no subscription fee or token markup.</p>
++        <p class="billing-note">Use your own login or API key for Claude Code, Codex, Antigravity CLI (beta), or OpenCode. Your provider handles billing. The app charges no subscription fee or token markup.</p>
+         <p data-release-detail>macOS 14+ · Latest stable release on GitHub</p>
+       </div>
+       <div class="download-options">
+diff --git a/dist/index.html b/dist/index.html
+index dfeb85f7a2803069bc049859a931d466e283233b..e0535a304edd84e957d9da7f0c903d1f0a907397 100644
+--- a/dist/index.html
++++ b/dist/index.html
+@@ -6,9 +6,9 @@
+   <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)">
+   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+   <title>SwarmHub | An open-source Grok Bot alternative for Mac</title>
+-  <meta name="description" content="An open-source Grok Bot alternative for Mac. Import your bot and run Claude Code, Codex, Gemini CLI, or OpenCode on your Mac or an SSH server.">
++  <meta name="description" content="An open-source Grok Bot alternative for Mac. Run your own AI agents and watch or take over a bot’s private Chrome with Browser Box.">
+   <meta property="og:title" content="SwarmHub | An open-source Grok Bot alternative for Mac">
+-  <meta property="og:description" content="An open-source Grok Bot alternative for Mac. Import your bot and run Claude Code, Codex, Gemini CLI, or OpenCode on your Mac or an SSH server.">
++  <meta property="og:description" content="An open-source Grok Bot alternative for Mac. Run your own AI agents and watch or take over a bot’s private Chrome with Browser Box.">
+   <meta property="og:type" content="website">
+   <meta property="og:url" content="https://swarmhub.org">
+   <meta property="og:image" content="https://swarmhub.org/assets/share-crew.jpg">
+@@ -17,10 +17,10 @@
+   <meta name="robots" content="index, follow">
+   <meta name="twitter:card" content="summary_large_image">
+   <meta name="twitter:title" content="SwarmHub | An open-source Grok Bot alternative for Mac">
+-  <meta name="twitter:description" content="An open-source Grok Bot alternative for Mac. Import your bot and run Claude Code, Codex, Gemini CLI, or OpenCode on your Mac or an SSH server.">
++  <meta name="twitter:description" content="An open-source Grok Bot alternative for Mac. Run your own AI agents and watch or take over a bot’s private Chrome with Browser Box.">
+   <meta name="twitter:image" content="https://swarmhub.org/assets/share-crew.jpg">
+ 
+-  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://swarmhub.org/#website","url":"https://swarmhub.org/","name":"SwarmHub"},{"@type":"SoftwareApplication","@id":"https://swarmhub.org/#app","name":"SwarmHub","url":"https://swarmhub.org/","description":"An open-source Grok Bot alternative for Mac. Import your bot and run Claude Code, Codex, Gemini CLI, or OpenCode on your Mac or an SSH server.","applicationCategory":"ProductivityApplication","operatingSystem":"macOS","isAccessibleForFree":true,"license":"https://github.com/conrader/swarmhub/blob/main/LICENSE","downloadUrl":"https://github.com/conrader/swarmhub/releases/latest","screenshot":["https://swarmhub.org/assets/screens/dark/chat-main-bot.webp","https://swarmhub.org/assets/screens/light/chat-main-bot.webp"]},{"@type":"SoftwareSourceCode","name":"SwarmHub source code","codeRepository":"https://github.com/conrader/swarmhub","programmingLanguage":"Swift","license":"https://github.com/conrader/swarmhub/blob/main/LICENSE","targetProduct":{"@id":"https://swarmhub.org/#app"}}]}</script>
++  <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://swarmhub.org/#website","url":"https://swarmhub.org/","name":"SwarmHub"},{"@type":"SoftwareApplication","@id":"https://swarmhub.org/#app","name":"SwarmHub","url":"https://swarmhub.org/","description":"An open-source Grok Bot alternative for Mac. Run your own AI agents and watch or take over a bot’s private Chrome with Browser Box.","applicationCategory":"ProductivityApplication","operatingSystem":"macOS","isAccessibleForFree":true,"license":"https://github.com/conrader/swarmhub/blob/main/LICENSE","downloadUrl":"https://github.com/conrader/swarmhub/releases/latest","screenshot":["https://swarmhub.org/assets/screens/dark/chat-main-bot.webp","https://swarmhub.org/assets/screens/light/chat-main-bot.webp"]},{"@type":"SoftwareSourceCode","name":"SwarmHub source code","codeRepository":"https://github.com/conrader/swarmhub","programmingLanguage":"Swift","license":"https://github.com/conrader/swarmhub/blob/main/LICENSE","targetProduct":{"@id":"https://swarmhub.org/#app"}}]}</script>
+ 
+   <link rel="preload" as="font" type="font/woff2" href="/assets/type/inter-latin.woff2" crossorigin>
+   <link rel="stylesheet" href="/studio.css">
+@@ -34,7 +34,7 @@
+   <symbol id="apple-icon" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M16.6 1.2c.1 1.4-.4 2.8-1.3 3.7-.9 1-2.2 1.7-3.6 1.6-.2-1.4.5-2.9 1.4-3.8.9-1 2.3-1.7 3.5-1.5Zm3.8 16.5c-.5 1.2-.7 1.7-1.4 2.7-.9 1.3-2.2 2.9-3.8 2.9-1.4 0-1.8-.9-3.7-.9-1.8 0-2.2.9-3.7.9-1.5 0-2.8-1.5-3.7-2.8C1.6 16.8.9 11.8 2.5 9.2c1.1-1.9 2.9-3 4.7-3 1.5 0 2.5.9 3.7.9 1.1 0 2.9-1 4.8-1 1.6 0 3.4.9 4.5 2.3-4 2.1-3.4 7.7.2 9.3Z"/></symbol>
+   <symbol id="codex-mark" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m8 10 3 2.5L8 15m5 0h3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+   <symbol id="claude-mark" viewBox="0 0 24 24"><path d="M12 3.5v17M4.6 7.8l14.8 8.4M19.4 7.8 4.6 16.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+-  <symbol id="gemini-mark" viewBox="0 0 24 24"><path fill="#60a5fa" stroke="none" d="M12 2.8c1 4.8 4.4 8.2 9.2 9.2-4.8 1-8.2 4.4-9.2 9.2-1-4.8-4.4-8.2-9.2-9.2 4.8-1 8.2-4.4 9.2-9.2Z"/></symbol>
++  <symbol id="antigravity-mark" viewBox="0 0 24 24"><path fill="#60a5fa" stroke="none" d="M12 2.8c1 4.8 4.4 8.2 9.2 9.2-4.8 1-8.2 4.4-9.2 9.2-1-4.8-4.4-8.2-9.2-9.2 4.8-1 8.2-4.4 9.2-9.2Z"/></symbol>
+   <symbol id="opencode-mark" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.8" fill="none" stroke="currentColor" stroke-width="1.8"/><path fill="currentColor" stroke="none" d="M4.5 5.5h6.8v13H4.5z"/></symbol>
+   <symbol id="send-icon" viewBox="0 0 24 24"><path d="M12 18V6m-5 5 5-5 5 5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+   <symbol id="panel-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.8" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M15 4v16" stroke="currentColor" stroke-width="1.7"/></symbol>
+@@ -83,7 +83,8 @@
+   <section class="wrap hero-header" id="why-swarmhub">
+     <div>
+       <h1>An <span class="keep-word">open-source</span> Grok Bot alternative for Mac.</h1>
+-      <p>Run Claude Code, Codex, Gemini CLI, or OpenCode as persistent bots on your Mac or an SSH server. Bring your Grok Bot instructions and recent chat history with you.</p>
++      <p>Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots on your Mac or an SSH server. Bring your Grok Bot instructions and recent chat history with you.</p>
++      <p><a href="/features/#browser-box">Browser Box</a> gives one bot per server a private Chrome you can watch or take over from the Mac app.</p>
+     </div>
+     <div>
+       <div class="hero-actions">
+@@ -276,23 +277,23 @@
+         <p>Create dedicated bots for releases, code review, research, or ops. Assign each its own instructions, project folders, and AI runtime—and switch models mid-thread without losing history.</p>
+       </div>
+       <div class="cell">
+-        <div class="cell-head"><h3>Auto mode, Inbox &amp; reviewer bots</h3></div>
+-        <p>Review every blocked command or bot proposal from one unified Inbox. Set scoped approval rules, let cross-model reviewer bots audit risky steps, and inspect or stop helpers live.</p>
++        <div class="cell-head"><h3>Unread replies &amp; Needs Attention</h3></div>
++        <p>Open a bot or group chat at its first unread reply. Find open choices, drafts, and approvals across your bots in Needs Attention.</p>
+       </div>
+       <div class="cell">
+         <div class="cell-head"><h3>Your subscriptions, your hardware</h3></div>
+-        <p>No cloud middleman and no token markup. SwarmHub drives the Claude Code, Codex, Gemini CLI, or OpenCode logins already on your Mac or SSH server, with live context and spend guardrails.</p>
++        <p>No cloud middleman and no token markup. SwarmHub drives the Claude Code, Codex, Antigravity CLI (beta), or OpenCode logins already on your Mac or SSH server, with live context and spend guardrails.</p>
+       </div>
+     </div>
+ 
+     <div class="matrix-4 mid">
+       <div class="cell">
+-        <div class="cell-head"><h3>Multimodal screenshots</h3></div>
+-        <p>Paste <code>⌘V</code> screenshots, UI bugs, or stack traces straight into Claude Code, Codex, Gemini CLI, or OpenCode chats.</p>
++        <div class="cell-head"><h3>Faster image messages</h3></div>
++        <p>Paste a screenshot with <code>⌘V</code>. Image messages show up as soon as you press Send.</p>
+       </div>
+       <div class="cell">
+-        <div class="cell-head"><h3>Routines, webhooks &amp; Pages</h3></div>
+-        <p>Schedule recurring cron briefs, trigger bots on webhooks or PR failures, and browse published Pages in one native Library.</p>
++        <div class="cell-head"><h3>Missions, routines &amp; Pages</h3></div>
++        <p>Give a bot recurring work with a mission. Set a schedule and a budget, read cycle reports, and pause or resume it when you like.</p>
+       </div>
+       <div class="cell">
+         <div class="cell-head"><h3>Server-kept &amp; multi-bot goals</h3></div>
+@@ -391,11 +392,11 @@
+       </div>
+       <div class="cell">
+         <div class="cell-head">
+-          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#gemini-mark"/></svg>
+-          <h3>Gemini CLI</h3>
++          <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#antigravity-mark"/></svg>
++          <h3>Antigravity CLI</h3>
+           <span class="tag">Beta</span>
+         </div>
+-        <p>Uses your local <code>gemini</code> terminal login with session diagnostics. Run Gemini bots alongside Codex and Claude Code in one sidebar.</p>
++        <p>Run Gemini models with Antigravity CLI. Existing Gemini CLI bots move to Antigravity and keep their chats.</p>
+       </div>
+       <div class="cell">
+         <div class="cell-head">
+@@ -486,7 +487,7 @@
+       <div>
+         <h2>Download SwarmHub for Mac</h2>
+         <p><strong class="price">$0 · Free forever</strong> · MIT open source</p>
+-        <p class="billing-note">Use your own login or API key for Claude Code, Codex, Gemini CLI, or OpenCode. Your provider handles billing. The app charges no subscription fee or token markup.</p>
++        <p class="billing-note">Use your own login or API key for Claude Code, Codex, Antigravity CLI (beta), or OpenCode. Your provider handles billing. The app charges no subscription fee or token markup.</p>
+         <p data-release-detail>macOS 14+ · Latest stable release on GitHub</p>
+       </div>
+       <div class="download-options">
+diff --git a/dist/llms.txt b/dist/llms.txt
+index a7e3896a3d5950ac5d7b0abcebbd4e79c308c5d5..693c440926672ceca05530a53c74ea2e78a038fe 100644
+--- a/dist/llms.txt
++++ b/dist/llms.txt
+@@ -2,7 +2,7 @@
+ 
+ > SwarmHub is an open-source Grok Bot alternative for Mac. The macOS 14+ app costs $0, is free forever, and is licensed under the MIT license. AI provider charges are separate.
+ 
+-Run bots on your Mac or your own SSH server. Each bot can use Claude Code, Codex, Gemini CLI (beta), or OpenCode with your provider login or API key. Choose the project folders a bot can access and review approval requests inline in the Inbox.
++Run bots on your Mac or your own SSH server. Each bot can use Claude Code, Codex, Antigravity CLI (beta), or OpenCode with your provider login or API key. Choose the project folders a bot can access and review approval requests inline in the Inbox.
+ 
+ During setup, “Bring my Grok bot” imports the bot’s instructions and preserves available local chat history as a readable archive on your Mac.
+ 
+diff --git a/dist/setup/index.html b/dist/setup/index.html
+index 1553332c92295a166889fa55449744d422a702fd..fd7ced5afac25349ece837b228813ece0bbb9de3 100644
+--- a/dist/setup/index.html
++++ b/dist/setup/index.html
+@@ -10,7 +10,7 @@
+   <link rel="canonical" href="https://swarmhub.org/setup/">
+   <meta name="robots" content="index, follow">
+   <meta property="og:title" content="Set up SwarmHub">
+-  <meta property="og:description" content="Mac installation, workspace setup, model choice and update troubleshooting.">
++  <meta property="og:description" content="Mac installation, workspace setup, Browser Box, and software updates.">
+   <meta property="og:type" content="website">
+   <meta property="og:url" content="https://swarmhub.org/setup/">
+   <meta property="og:image" content="https://swarmhub.org/assets/share-crew.jpg">
+@@ -82,6 +82,7 @@
+       <a href="#connect">Where bots run</a>
+       <a href="#models">Choose models</a>
+       <a href="#agents">First bot</a>
++      <a href="#browser-box">Browser Box</a>
+       <a href="#updates">Updates</a>
+       <a href="#compatibility">Platform</a>
+       <a href="#how-it-works">How it works</a>
+@@ -128,7 +129,7 @@
+         <ul>
+           <li><strong>Codex</strong> uses your Codex sign-in. Choose Recommended or pick a model offered by the runtime.</li>
+           <li><strong>Claude Code</strong> uses your Claude sign-in. Select an available model in the app.</li>
+-          <li><strong>Gemini CLI (beta)</strong> uses your Gemini CLI sign-in. Run <code>gemini</code> in Terminal on the bot’s machine and sign in before starting a chat.</li>
++          <li><strong>Antigravity CLI (beta)</strong> runs Gemini models. Install it on the machine that runs the bot, then sign in through SwarmHub. Its permission prompts appear in the terminal. Existing Gemini CLI bots move to Antigravity and keep their chats.</li>
+           <li><strong>API provider</strong> uses OpenCode. Configure OpenRouter or another supported provider on the machine running the bot. Keep its default or pick an offered model such as DeepSeek or Qwen.</li>
+         </ul>
+         <p>To change models in a conversation, open the bot’s <strong>Details</strong>. Claude Code and Codex use their session pickers; OpenCode applies the change directly. Choose <strong>Advanced → Start fresh</strong> only when you want empty context.</p>
+@@ -148,9 +149,24 @@
+         </div>
+       </section>
+ 
++      <section class="guide-section" id="browser-box">
++        <h2>Enable Browser Box</h2>
++        <p>On a Linux workspace server with rootless Docker, update to workspace server 0.2.61 or later. Run this command on that server.</p>
++        <div class="code-card">
++          <div class="code-card-head">
++            <span>Enable Browser Box</span>
++            <button type="button" class="copy-btn" data-copy-target aria-label="Copy Browser Box command">Copy</button>
++          </div>
++          <pre><code>swarmhub-herdr service browser enable</code></pre>
++        </div>
++        <p>If Docker runs as root, enabling Browser Box gives the SwarmHub account root-equivalent access. Confirm in the app or explicitly allow it with <code>--allow-rootful</code>.</p>
++        <p>You can also turn Browser Box on or off from <strong>Settings → Servers</strong>. Open the main bot’s <strong>Details → Desktop</strong> to watch its Chrome. Click <strong>Take over</strong> to use it yourself.</p>
++        <p>The main bot can give Browser Box to another bot with <code>swarmhub-herdr bot browser give NAME</code>. <a href="/features/#browser-box">See how Browser Box works</a>.</p>
++      </section>
++
+       <section class="guide-section" id="updates">
+         <h2>Update an existing install</h2>
+-        <p>Open <strong>SwarmHub → Check for Updates…</strong> to update the Mac app through Sparkle. In 0.8, <strong>Settings → Software Update</strong> also checks the workspace and Herdr Core on each connected server.</p>
++        <p>Open <strong>SwarmHub → Check for Updates…</strong> to update the Mac app in place through Sparkle. <strong>Settings → Software Update</strong> also checks the workspace and Herdr Core on each connected server.</p>
+         <p><strong>If Check for Updates is disabled</strong>, quit SwarmHub, download the signed Mac release, and move the extracted app into <strong>Applications</strong>. Reopen that copy from Finder.</p>
+         <p><strong>Upgrading from 0.6.x or earlier?</strong> On first launch, 0.8.1 backs up your store and removes Hermes and OpenClaw bots and their chats from the active workspace. <a href="https://github.com/conrader/swarmhub/blob/main/docs/releases/v0.8.0.md">Read migration notes</a>.</p>
+       </section>
+@@ -206,7 +222,7 @@ cd swarmhub
+       <div>
+         <h2>Download SwarmHub for Mac</h2>
+         <p><strong class="price">$0 · Free forever</strong> · MIT open source</p>
+-        <p class="billing-note">Use your own login or API key for Claude Code, Codex, Gemini CLI, or OpenCode. Your provider handles billing. The app charges no subscription fee or token markup.</p>
++        <p class="billing-note">Use your own login or API key for Claude Code, Codex, Antigravity CLI (beta), or OpenCode. Your provider handles billing. The app charges no subscription fee or token markup.</p>
+         <p data-release-detail>macOS 14+ · Latest stable release on GitHub</p>
+       </div>
+       <div class="download-options">
+diff --git a/dist/vs/grok-bot/index.html b/dist/vs/grok-bot/index.html
+index 23b8613758bd48765a945a0ae8d05e3149a83c59..37fb15108c3949f206d39504d717a6ca21482360 100644
+--- a/dist/vs/grok-bot/index.html
++++ b/dist/vs/grok-bot/index.html
+@@ -138,7 +138,7 @@
+       </tr>
+       <tr>
+         <th scope="row">AI runtime</th>
+-        <td>Choose Claude Code, Codex, Gemini CLI (beta), or OpenCode for each bot.</td>
++        <td>Choose Claude Code, Codex, Antigravity CLI (beta), or OpenCode for each bot.</td>
+         <td>Grok Bot manages the runtime and selects a model for each task. <a href="https://docs.x.ai/grok-bot/faq">Grok Bot model FAQ</a>.</td>
+       </tr>
+       <tr>
