@@ -145,3 +145,7 @@ import Testing
     bot.readThrough = 30
     #expect(MobileStore.readMark(newest: 20, of: bot) == 30)
 }
+
+@Test func markAllReadNamesEveryBotItCouldNotMark() {
+    #expect(MobileStore.markAllProblem(failed: ["Ana", "Bo"], reason: "Offline") == "Couldn’t mark Ana, Bo as read: Offline")
+}
