@@ -29,6 +29,7 @@ struct WorkspaceAttentionSnapshot {
     private var observations: [AnyCancellable] = []
     private var notify: Task<Void, Never>?
     private(set) var builds = 0
+    private var cardIndexes: [UUID: OpenCardIndex] = [:]
 
     init(store: AppStore) {
         self.store = store
@@ -64,6 +65,27 @@ struct WorkspaceAttentionSnapshot {
         })
     }
 
+    /// The cards in this chat that wait for the person, newest first. Cheap when nothing changed: see `OpenCardIndex`.
+    func openCards(in chat: SidebarChat) -> [OpenCard] {
+        let index = cardIndexes[chat.id] ?? OpenCardIndex()
+        cardIndexes[chat.id] = index
+        switch chat {
+        case .bot(let bot):
+            // Sample bots show their walkthrough's review instead (`SampleReview`).
+            guard !bot.isReadOnlyArchive, !bot.isDemo else { return [] }
+            return index.cards(in: bot.messages, revision: bot.historyRevision)
+        case .group(let group):
+            let members = Set(group.memberIDs)
+            return index.cards(in: group.messages, revision: group.historyRevision).filter { card in
+                card.authorID.map(members.contains) == true
+                    && store.bots.first { $0.id == card.authorID }.map { !$0.isReadOnlyArchive && !$0.isDemo } == true
+            }
+        }
+    }
+
+    /// Rows parsed by every chat's index so far.
+    var parsedRows: Int { cardIndexes.values.reduce(0) { $0 + $1.parsed } }
+
     func snapshot(_ inboxes: [String: WorkspaceApprovalInbox]) -> WorkspaceAttentionSnapshot {
         if let cached, inboxes == inputs { return cached }
         observations.removeAll(keepingCapacity: true)
@@ -92,6 +114,8 @@ struct WorkspaceAttentionSnapshot {
             observeMessages(group.messages)
         }
         inputs = inboxes
+        let live = Set(store.bots.map(\.id) + store.groups.map(\.id))
+        cardIndexes = cardIndexes.filter { live.contains($0.key) }
         let result = WorkspaceAttentionSnapshot(store.workspaceActivity(inboxes: inboxes), store: store)
         cached = result
         builds += 1
