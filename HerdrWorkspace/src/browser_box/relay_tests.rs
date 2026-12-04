@@ -749,7 +749,7 @@ async fn a_bot_that_lost_the_browser_is_refused_at_its_next_call() {
 }
 
 #[tokio::test]
-async fn during_a_take_over_looking_works_and_acting_waits_until_the_person_writes() {
+async fn during_a_take_over_only_a_screenshot_works_until_the_person_writes() {
     let r = rig("relay-takeover").await;
     let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
@@ -764,14 +764,19 @@ async fn during_a_take_over_looking_works_and_acting_waits_until_the_person_writ
     let tools = c.recv().await;
     assert!(tools["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_take_back"), "{tools}");
     let held = crate::desktop::acquire(key.clone()).unwrap();
-    // Looking works.
-    c.send(call(3, "browser_snapshot", "page")).await;
+    // A screenshot works.
+    c.send(call(3, "browser_take_screenshot", "page")).await;
     assert_eq!(c.recv().await["result"]["content"][0]["text"], "page");
-    // Acting with no word from the person since: one line, and the box never sees it.
-    c.send(call(4, "browser_click", "x")).await;
-    let refused = c.recv().await;
-    assert_eq!(refused["result"]["isError"], true);
-    assert_eq!(refused["result"]["content"][0]["text"], "The person has taken over the browser. Wait, or ask them to hand it back.");
+    // Acting, any other looking (a snapshot would show what the person types) and taking the browser back,
+    // with no word from the person since: refused, and the box never sees it.
+    for (id, tool) in [(4, "browser_click"), (40, "browser_snapshot"), (41, "browser_network_requests"),
+        (42, "browser_console_messages"), (43, "browser_take_back")]
+    {
+        c.send(call(id, tool, "x")).await;
+        let refused = c.recv().await;
+        assert_eq!(refused["result"]["isError"], true, "{tool}");
+        assert_eq!(refused["result"]["content"][0]["text"], "The person has taken over the browser. Wait, or ask them to hand it back.");
+    }
     assert!(crate::desktop::controlled(&key));
     // The person asked the bot to do something: its next action ends the take-over and goes on.
     wrote.store(true, std::sync::atomic::Ordering::SeqCst);

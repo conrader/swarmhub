@@ -74,17 +74,10 @@ fn with_take_back(mut result: Value) -> Value {
     result
 }
 
-/// Tools that only look (the box's `readOnlyHint`): they work while the person has taken over.
-fn looks_only(tool: &str) -> bool {
-    static NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
-        let known: Value = serde_json::from_str(KNOWN_TOOLS).unwrap_or_default();
-        known["tools"].as_array().into_iter().flatten()
-            .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
-            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-            .collect()
-    });
-    NAMES.iter().any(|name| name == tool)
-}
+/// The one tool that works while the person has taken over: a picture of the screen. Other looking tools
+/// (snapshot, network, console, find) would show what the person types (a password, a code, a login form's
+/// request), which is not an imported password and so not masked.
+const WHILE_TAKEN: &str = "browser_take_screenshot";
 const NO_WORKSPACE: &str = "The SwarmHub workspace is not running, so the browser is unavailable.";
 const NO_ANSWER: &str = "The SwarmHub workspace did not answer the browser tool.";
 /// Every call's answer while the server's switch is off; the tool stays registered, so turning it on is enough.
@@ -690,11 +683,12 @@ impl Relay {
         let Some(since) = crate::desktop::controlled_since(&self.key) else {
             return if tool == TAKE_BACK { answer(NOT_TAKEN) } else { None };
         };
-        if tool != TAKE_BACK && looks_only(tool) {
+        if tool == WHILE_TAKEN {
             return None;
         }
+        // Acting, or taking the browser back, only once the person has asked the bot for something since.
         let (name, asked) = self.boxes.asked(&self.bot, since);
-        if tool != TAKE_BACK && !asked {
+        if !asked {
             return refuse(PAUSED);
         }
         crate::desktop::take_back(&self.key, format!("{} took the browser back.", crate::bots::notes::line(&name)));
