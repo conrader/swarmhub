@@ -149,6 +149,9 @@ pub(crate) struct Reply {
     /// command recomputes it where the author works and refuses the verdict if the checkout changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     check: Option<String>,
+    /// The author's folder the fingerprint was taken in: the check runs `git -C` there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_dir: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -544,6 +547,7 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
                 }
                 None => None,
             };
+            let saved = stored(w.history.db()).ok().and_then(|db| saved_check(&db, &helper.launch_key));
             Ok(Reply {
                 text: read_text(
                     helper,
@@ -551,7 +555,8 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
                     Policy::delays(w.history.file()).1,
                 ),
                 working: helper.working(),
-                check: stored(w.history.db()).ok().and_then(|db| saved_check(&db, &helper.launch_key)),
+                check: saved.as_ref().map(|(check, _)| check.clone()),
+                check_dir: saved.map(|(_, folder)| folder),
                 ..Reply::default()
             })
         }
@@ -761,13 +766,23 @@ fn valid_fingerprint(text: &str) -> bool {
     (1..=300).contains(&text.len()) && text.chars().all(|c| !c.is_control())
 }
 
-fn save_check(db: &rusqlite::Connection, helper_key: &str, fingerprint: &str) -> rusqlite::Result<()> {
+fn save_check(db: &rusqlite::Connection, helper_key: &str, fingerprint: &str, folder: &str) -> rusqlite::Result<()> {
     db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![check_key(helper_key), fingerprint])?;
+    db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![format!("review_dir:{helper_key}"), folder])?;
     Ok(())
 }
 
-fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<String> {
-    db.query_row("SELECT value FROM bot_state WHERE key=?1", [check_key(helper_key)], |row| row.get(0)).optional().ok().flatten()
+/// The fingerprint and the folder kept for a review helper.
+fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<(String, String)> {
+    let get = |key: String| -> Option<String> {
+        db.query_row("SELECT value FROM bot_state WHERE key=?1", [key], |row| row.get(0)).optional().ok().flatten()
+    };
+    Some((get(check_key(helper_key))?, get(format!("review_dir:{helper_key}"))?))
+}
+
+/// Whether this launch is a review helper, whose verdict its author must read through the command.
+pub(crate) fn is_review(db: &rusqlite::Connection, helper_key: &str) -> bool {
+    saved_check(db, helper_key).is_some()
 }
 
 async fn start(
@@ -855,7 +870,7 @@ async fn start(
                 return Err("A review helper starts in the branch's folder: run `helper start --review` there.".into());
             }
             let (brief, file) = cli::ReviewFile::reserve(&cli::reviews_dir(w.history.file()), &task, &diff)?;
-            (brief, Some(file), Some(check))
+            (brief, Some(file), Some((check, cwd.clone().unwrap_or_default())))
         }
         None => (task, None, None),
     };
@@ -967,10 +982,10 @@ async fn start(
             let _ = w.history.finish(record, DeliveryState::NotSent, Some(&reason), None);
             return Err(reason);
         }
-        if let Some(check) = &review_check
+        if let Some((check, folder)) = &review_check
             && let Ok(db) = w.history.db()
         {
-            let _ = save_check(&db, &helper_key, check);
+            let _ = save_check(&db, &helper_key, check, folder);
         }
         let journal = w
             .history
@@ -1285,8 +1300,9 @@ mod tests {
         let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
         let db = history.db().unwrap();
         assert_eq!(saved_check(&db, "helper-key"), None);
-        save_check(&db, "helper-key", "head=abc tree=def").unwrap();
-        assert_eq!(saved_check(&db, "helper-key").as_deref(), Some("head=abc tree=def"));
+        save_check(&db, "helper-key", "head=abc tree=def", "/work/repo").unwrap();
+        assert_eq!(saved_check(&db, "helper-key"), Some(("head=abc tree=def".to_owned(), "/work/repo".to_owned())));
+        assert!(is_review(&db, "helper-key") && !is_review(&db, "other-key"));
         assert_eq!(saved_check(&db, "other-key"), None);
         // Only a plain, short fingerprint is taken.
         assert!(valid_fingerprint("head=abc ref=refs/heads/main tree=0f"));

@@ -369,10 +369,12 @@ fn fingerprint(dir: &Path) -> Result<String, String> {
 }
 
 /// A helper's answer as the author may trust it: a review's verdict is refused if the author's checkout is no
-/// longer as it was when the review started.
-fn verified(reply: Reply, dir: &Path) -> String {
+/// longer as it was when the review started. It is checked where the review started (`check_dir`, as the agent),
+/// else in `fallback`.
+fn verified(reply: Reply, fallback: &Path) -> String {
     let Some(before) = reply.check.as_deref() else { return reply.text };
-    match fingerprint(dir) {
+    let dir = reply.check_dir.as_deref().map_or_else(|| fallback.to_owned(), std::path::PathBuf::from);
+    match fingerprint(&dir) {
         Ok(now) if now == before => reply.text,
         Ok(_) => "FAIL: the reviewer changed your checkout; inspect before merging".to_owned(),
         Err(reason) => format!(
@@ -380,6 +382,11 @@ fn verified(reply: Reply, dir: &Path) -> String {
             reply.text
         ),
     }
+}
+
+/// A reply's text once it is settled: a helper still working is not judged; a finished review is checked.
+fn settled(reply: Reply, fallback: &Path) -> String {
+    if reply.working { reply.text } else { verified(reply, fallback) }
 }
 
 fn check_diff_size(diff: &str, base: &str) -> Result<(), String> {
@@ -422,11 +429,10 @@ pub(crate) struct Said {
 pub(crate) fn ask(action: Action, patience: Duration) -> Result<Said, String> {
     let (journal, launch) = crate::agent::session().map_err(|_| super::UNREGISTERED)?;
     let reply = call_within(&journal, &launch, action, patience)?;
-    Ok(Said {
-        text: reply.text,
-        stderr: reply.stderr,
-        exit: reply.exit,
-    })
+    let (stderr, exit) = (reply.stderr.clone(), reply.exit);
+    // The MCP server runs in the agent's own process: its `helper_read` is checked here, as the agent.
+    let text = settled(reply, &std::env::current_dir().unwrap_or_default());
+    Ok(Said { text, stderr, exit })
 }
 
 fn call_within(
@@ -501,8 +507,7 @@ fn perform() -> Result<String, String> {
         Command::Help => Ok(USAGE.into()),
         Command::Call(action) => {
             let reply = call(&journal, &launch, action)?;
-            let here = std::env::current_dir().unwrap_or_default();
-            Ok(if reply.working { reply.text } else { verified(reply, &here) })
+            Ok(settled(reply, &std::env::current_dir().unwrap_or_default()))
         }
         Command::Review { base } => {
             let folder = std::env::current_dir().ok().and_then(|path| path.into_os_string().into_string().ok());
@@ -765,6 +770,40 @@ mod tests {
             "a new commit"
         );
         assert_eq!(check(&|d| git_in(d, &["checkout", "-q", "-b", "other"])), tampered, "a moved branch");
+    }
+
+    #[test]
+    fn the_check_uses_the_folder_recorded_at_the_review_start_not_the_current_one() {
+        let repo = repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let before = fingerprint(repo.path()).unwrap();
+        let reply = || Reply {
+            text: "PASS".into(),
+            check: Some(before.clone()),
+            check_dir: Some(repo.path().to_str().unwrap().into()),
+            ..Reply::default()
+        };
+        // Asked from a folder that is no repository, the recorded folder is still the one checked.
+        assert_eq!(verified(reply(), elsewhere.path()), "PASS");
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        assert!(verified(reply(), elsewhere.path()).starts_with("FAIL: the reviewer changed your checkout"));
+    }
+
+    #[test]
+    fn a_working_reviewer_is_not_judged_and_a_read_through_mcp_is_checked_the_same_way() {
+        let repo = repo();
+        let before = fingerprint(repo.path()).unwrap();
+        std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
+        let reply = |working: bool| Reply {
+            text: "partial".into(),
+            working,
+            check: Some(before.clone()),
+            check_dir: Some(repo.path().to_str().unwrap().into()),
+            ..Reply::default()
+        };
+        // `ask` (the road of the MCP server, which runs in the agent's own process) settles a reply the same way.
+        assert_eq!(settled(reply(true), repo.path()), "partial");
+        assert!(settled(reply(false), repo.path()).starts_with("FAIL: the reviewer changed your checkout"));
     }
 
     #[test]
