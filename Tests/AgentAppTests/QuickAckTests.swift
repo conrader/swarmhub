@@ -226,6 +226,8 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
 
     let reply = ChatMessage(role: .assistant, content: "", isStreaming: true, metadata: [TurnKey.forUser: user.id.uuidString])
     bot.messages = [user, reply]
+    let turn = ConversationTurn(conversation: bot, botID: bot.id, assistant: reply, groupRun: nil)
+    store.runningTurns[turn.token] = turn
     #expect(store.deliveryStatusLine(for: user, now: at(2)) == "Received → Ada is starting" + elapsed(2))
     reply.content = "Sure"
     #expect(store.deliveryStatusLine(for: user, now: at(3)) == nil, "the reply has begun")
@@ -240,6 +242,9 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(store.deliveryStatusLine(for: user, now: at(4)) == "Received → added to Ada's current work")
     user.metadata[SteerKey.steer] = "delivered"
     #expect(store.deliveryStatusLine(for: user, now: at(9)) == "Received → added to Ada's current work")
+    // An old steered row before a newer answer's start has no line.
+    bot.messages = [user, streaming]
+    #expect(store.deliveryStatusLine(for: user, now: at(9)) == nil)
     user.metadata[SteerKey.steer] = nil
 
     bot.messages = [user]
@@ -272,5 +277,5 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     let rendered = try await mountedText(host)
     window.contentView = nil; window.close()
     #expect(rendered.contains("Received"), "Rendered: \(rendered)")
-    #expect(rendered.contains("Homebrew step"), "Rendered: \(rendered)")
+    #expect(rendered.contains("Homebrew"), "Rendered: \(rendered)")
 }

@@ -116,15 +116,15 @@ struct MessageView: View {
                     }
                 }
                 // Instant delivery status under a message just sent, and the bot's quick sentence under it.
-                if store.deliveryStatusLine(for: message, now: store.now()) != nil {
+                let statusNow = store.now()
+                if store.deliveryStatusLine(for: message, now: statusNow) != nil {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text(store.deliveryStatusLine(for: message, now: context.date) ?? "")
                             .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
                 if message.role == .user, let sentence = message.metadata[QuickAckKey.sentence], !sentence.isEmpty {
-                    let name = (store.conversation(containing: message.id) as? Bot)?.name ?? ""
-                    Text("\(name): \(sentence)").font(.caption.italic()).foregroundStyle(.secondary)
+                    Text("\(store.recentBot(holding: message)?.name ?? ""): \(sentence)").font(.caption.italic()).foregroundStyle(.secondary)
                         .accessibilityIdentifier("chat.quickAck")
                 }
                 if message.role == .system, let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer) }

@@ -171,23 +171,38 @@ extension AppStore {
 /// The line under a message that was just sent: what became of it and how long it has been. It follows the message
 /// from the held burst to the first words of the reply and then goes, so a finished exchange looks as it always did.
 extension AppStore {
+    /// The direct Herdr bot whose last messages hold `message`: a row that has not settled is always near the end.
+    func recentBot(holding message: ChatMessage) -> Bot? {
+        bots.first { $0.messages.suffix(40).contains { $0 === message } }
+    }
+
     func deliveryStatusLine(for message: ChatMessage, now: Date) -> String? {
-        guard message.role == .user, !message.isDraftApproval, message.metadata[GoalKey.attempt] == nil,
-              message.metadata[HerdrBotRelay.Key.kind] == nil,
-              let bot = conversation(containing: message.id) as? Bot, bot.backend == .herdr, bot.sampleProfile == nil,
+        guard message.role == .user else { return nil }
+        let held = message.metadata[QuickAckKey.held] != nil
+        let steer = message.metadata[SteerKey.steer].flatMap { ["sent", "delivered", "server"].contains($0) ? $0 : nil }
+        let waiting = message.metadata[TurnWaitCopy.key] == "waiting"
+        // A plain row has a line only while a turn runs for it; check the cheap facts before any lookup.
+        guard held || steer != nil || waiting || !runningTurns.isEmpty,
+              !message.isDraftApproval, message.metadata[GoalKey.attempt] == nil, message.metadata[HerdrBotRelay.Key.kind] == nil,
+              let bot = recentBot(holding: message), bot.backend == .herdr, bot.sampleProfile == nil,
               busyWaitLine(for: message, now: now) == nil else { return nil }
         let elapsed = " · " + ActivityCopy.duration(now.timeIntervalSince(message.createdAt))
-        if message.metadata[QuickAckKey.held] != nil { return QuickAckCopy.received + elapsed }
-        let steer = message.metadata[SteerKey.steer]
-        if let steer, ["sent", "delivered", "server"].contains(steer) {
-            // A steer has no reply of its own: its line stays while the bot is still answering.
-            guard bot.messages.contains(where: \.isStreaming) else { return nil }
+        if held { return QuickAckCopy.received + elapsed }
+        if let steer {
+            // A steer has no reply of its own: its line stays while the answer it joined is still streaming, that is
+            // while the row sits after that answer's start.
+            guard let streaming = bot.messages.lastIndex(where: { $0.role == .assistant && $0.isStreaming }),
+                  let index = bot.messages.lastIndex(where: { $0 === message }), index > streaming else { return nil }
             return QuickAckCopy.steered(bot.name) + (steer == "sent" ? elapsed : "")
         }
-        if message.metadata[TurnWaitCopy.key] == "waiting" { return QuickAckCopy.queued + elapsed }
-        if let reply = bot.messages.first(where: { $0.role == .assistant && $0.metadata[TurnKey.forUser] == message.id.uuidString }),
-           reply.isStreaming, reply.content.isEmpty {
-            return QuickAckCopy.starting(bot.name) + elapsed
+        if waiting { return QuickAckCopy.queued + elapsed }
+        // Its own reply, found from the end: a finished reply after the row means the exchange is over.
+        for reply in bot.messages.reversed() {
+            if reply === message { break }
+            guard reply.role == .assistant else { continue }
+            if reply.metadata[TurnKey.forUser] == message.id.uuidString {
+                return reply.isStreaming && reply.content.isEmpty ? QuickAckCopy.starting(bot.name) + elapsed : nil
+            }
         }
         return nil
     }
