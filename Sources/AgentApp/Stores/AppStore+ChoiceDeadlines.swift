@@ -3,52 +3,88 @@ import Foundation
 import UserNotifications
 
 extension ChoiceReply {
-    /// On the person's answer row: the card's default was sent for them, this many minutes after the card came.
+    /// On the person's answer row: the workspace server sent the card's default for them, this many minutes after
+    /// the card came. The app itself never answers a card.
     static let automaticKey = "answeredChoiceAutomatically"
+    /// The team history code of a default the server sent (`bots/card_defaults.rs`).
+    static let serverDefaultCode = "choice_default"
+    /// How the server words that history line: "Chosen automatically after 45 min: Revert #382".
+    static let serverDefaultLead = "Chosen automatically after "
 
-    /// "Chosen automatically after 45 min", for an answer the app sent when its card's deadline passed.
+    /// "Chosen automatically after 45 min", for an answer the server sent when its card's deadline passed.
     static func automaticCaption(_ message: ChatMessage) -> String? {
         guard message.role == .user, let minutes = message.metadata[automaticKey].flatMap(Int.init) else { return nil }
         return "Chosen automatically after \(ChoiceFallback.span(minutes))"
     }
+
+    /// The minutes and the option of a server's "Chosen automatically after 45 min: Revert #382" line.
+    static func serverDefault(_ text: String) -> (minutes: Int, option: String)? {
+        guard text.hasPrefix(serverDefaultLead) else { return nil }
+        let rest = text.dropFirst(serverDefaultLead.count)
+        guard let colon = rest.range(of: ": "), let minutes = ChoiceFallback.duration(String(rest[..<colon.lowerBound])) else { return nil }
+        let option = String(rest[colon.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return option.isEmpty ? nil : (minutes, option)
+    }
+}
+
+extension ChoiceFallback {
+    /// The server level that answers a card's default by itself (`API` 4 in `update.rs`).
+    static let serverLevel = 4
+
+    /// When the server counts the deadline from: the reply's end, not its start (a long turn would eat into it).
+    static func posted(_ message: ChatMessage) -> Date {
+        message.createdAt.addingTimeInterval(TimeInterval(message.runSummary?.seconds ?? 0))
+    }
 }
 
 extension AppStore {
-    /// How many of a conversation's newest messages are looked at for a card whose default is due. A default's
-    /// deadline is minutes or hours away, so its card is among the newest rows.
-    static let choiceDeadlineWindow = 80
+    /// Whether the workspace server of the bot a card belongs to sends the card's default when nobody answers.
+    /// An older (or not yet checked) server does not: the card then promises no countdown.
+    func serverAnswersChoiceDefaults(_ target: ConversationActionTarget?) -> Bool {
+        guard case .bot(let botID)? = target, let bot = bots.first(where: { $0.id == botID }), bot.backend == .herdr else { return false }
+        return (SoftwareUpdateModel.shared.state(for: herdrServer(for: bot)).bridge?.api ?? 0) >= ChoiceFallback.serverLevel
+    }
 
-    /// Answers each `choices` card whose `default:` deadline has passed with nobody answering it: the default goes
-    /// out exactly as the person's click on it would (same reply, same card key), marked "chosen automatically".
-    /// An answer the person gave first, by click or by a reply to the card, leaves the card alone. A card more than
-    /// `ChoiceFallback.lateLimit` past its deadline (the Mac was off) is left for the person. Returns how many it answered.
-    @discardableResult func answerOverdueChoices() -> Int {
-        guard storeRestoreOffer == nil else { return 0 }
-        let now = now()
-        var answered = 0
-        let conversations: [(any Conversation, (ChatMessage) -> ConversationActionTarget?)] =
-            bots.map { bot in (bot, { _ in .bot(botID: bot.id) }) } +
-            groups.map { group in (group, { message in message.authorID.map { .group(groupID: group.id, botID: $0) } }) }
-        for (conversation, target) in conversations {
-            for source in conversation.messages.suffix(Self.choiceDeadlineWindow)
-            where source.role == .assistant && ChoiceFallback.blocksWork(source.content) {
-                // An agent waiting at a prompt takes no answer: a click would show an error, the loop would repeat it.
-                guard let target = target(source),
-                      let (bot, _) = actionConversation(target), !herdrWaits(bot, in: conversation as? GroupChat).waits else { continue }
-                let shown = source.content
-                for (index, block) in ChatCardParser.parseVisibleReply(shown).enumerated() {
-                    guard case .choices(_, let options, let fallback?) = block else { continue }
-                    let due = fallback.deadline(after: source.createdAt)
-                    guard now >= due, now.timeIntervalSince(due) <= ChoiceFallback.lateLimit,
-                          choiceStatus(source, target: target, key: "picked.\(index)", binary: ChoiceReply.isYesNo(options)).enabled,
-                          performCardAction(target: target, sourceID: source.id, index: index, expected: block,
-                                            choice: .option(fallback.option), shownContent: shown, automatically: fallback)
-                    else { continue }
-                    answered += 1
-                }
-            }
+    /// Shows a default the server sent for the person as their answer to the card: the row a click makes (same
+    /// reply, card key and quote), marked "Chosen automatically after N min". `waiting`: the card's reply may still
+    /// be on its way (an earlier history line was held back), so a card not found yet is looked for again later.
+    /// Returns whether anything changed.
+    func applyServerChoiceDefault(_ item: HerdrClient.TeamPage.Entry, entry: String, to bot: Bot, server: HerdrServer,
+                                  waiting: Bool) -> Bool {
+        guard !bot.messages.contains(where: { $0.metadata["herdrTeamEntry"] == entry }),
+              let (minutes, option) = ChoiceReply.serverDefault(item.text) else { return false }
+        let journal = item.journal.map { "\(server.id):\($0)" }
+        let source = bot.messages.last { row in
+            row.role == .assistant && journal.map { row.metadata["herdrJournal"]?.split(separator: " ").contains(Substring($0)) == true } == true
+        } ?? bot.messages.last { $0.role == .assistant && ChoiceFallback.blocksWork($0.content) && Self.defaultCard(in: $0, option: option) != nil }
+        var metadata = ["herdrTeamEntry": entry, ChoiceReply.automaticKey: String(minutes)]
+        var replyTo: UUID?
+        if let source, let (index, question) = Self.defaultCard(in: source, option: option) {
+            let key = "picked.\(index)"
+            metadata[ChoiceReply.cardKey] = key
+            metadata[ChoiceReply.quoteKey] = "\(bot.name): \(String(question.suffix(1200)))"
+            if source.metadata[key] == nil { source.metadata[key] = option }
+            replyTo = source.id
+        } else if waiting {
+            return false
         }
-        return answered
+        let row = ChatMessage(role: .user, content: option, createdAt: Date(timeIntervalSince1970: Double(item.atMs) / 1000),
+                              metadata: metadata, replyToID: replyTo)
+        TranscriptHistory.insert(row, into: &bot.messages, server: server.id, entry: item.id, followup: false, journal: nil, receivedAt: now())
+        return true
+    }
+
+    /// The block index and question of the reply's card whose default is `option`: the first such card the person
+    /// has not answered, else the first such card.
+    static func defaultCard(in source: ChatMessage, option: String) -> (index: Int, question: String)? {
+        let blocks = ChatCardParser.parseVisibleReply(source.content)
+        let cards = blocks.enumerated().compactMap { index, block -> (index: Int, question: String)? in
+            guard case .choices(let prompt, let options, let fallback?) = block, fallback.option == option else { return nil }
+            if !prompt.isEmpty { return (index, prompt) }
+            if index > 0, case .markdown(let prose) = blocks[index - 1] { return (index, prose.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return (index, "Choice \(index + 1) (\(options.joined(separator: " / ")))")
+        }
+        return cards.first { source.metadata["picked.\($0.index)"] == nil } ?? cards.first
     }
 
     /// A notification for a reply whose card blocks work, even when this bot's (or group's) notifications are off:

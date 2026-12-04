@@ -14,8 +14,9 @@ enum ChatBlock: Equatable {
     case image(alt: String, url: String)
 }
 
-/// What a `choices` card does when nobody answers: after `minutes` from when it was posted the app answers it with
-/// `option`, as if the person had clicked it. Written in the fence as two lines, which do not show:
+/// What a `choices` card does when nobody answers: `minutes` after the reply that holds it ended, the workspace
+/// server sends `option` for the person, as their click would (`HerdrWorkspace/src/bots/card_defaults.rs`).
+/// Written in the fence as two lines, which do not show:
 ///
 ///     default: Revert #382 and release without it     (an option's text, or its number)
 ///     deadline: 45m                                   (minutes; also 45, 2h, 1h30m)
@@ -23,17 +24,17 @@ struct ChoiceFallback: Equatable, Hashable {
     let option: String
     let minutes: Int
 
-    /// A card answered this long after its deadline is left for the person: the bot has moved on by then.
-    static let lateLimit: TimeInterval = 12 * 60 * 60
-
     func deadline(after posted: Date) -> Date { posted.addingTimeInterval(TimeInterval(minutes) * 60) }
 
     /// "If you don't answer, Revert #382 in 45 min" — the time left, rounded up to the minute.
     func notice(posted: Date, now: Date) -> String {
         let left = deadline(after: posted).timeIntervalSince(now)
-        guard left > 0 else { return "If you don't answer, \(option) is chosen now" }
+        guard left > 0 else { return "If you don't answer, \(option) is sent for you now" }
         return "If you don't answer, \(option) in \(Self.span(Int((left / 60).rounded(.up))))"
     }
+
+    /// On a server that does not send defaults (older than level 4): the default, and no promise of when.
+    var unappliedNotice: String { "Suggested default: \(option) (this workspace server does not send it by itself)" }
 
     /// "45 min", "2 h", "1 h 30 min".
     static func span(_ minutes: Int) -> String {

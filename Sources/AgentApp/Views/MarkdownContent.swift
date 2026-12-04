@@ -33,7 +33,7 @@ struct MarkdownContent: View {
                     let key = "picked.\(index)"
                     let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
                     ChoicesCard(prompt: prompt, promptRun: rendered.run, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: status?.picked ?? message.metadata[key],
-                                enabled: index >= 0 && status?.enabled == true, fallback: fallback.map { ($0, message.createdAt) }) { answer in
+                                enabled: index >= 0 && status?.enabled == true, fallback: fallback.map { ChoicesCard.Fallback(choice: $0, posted: ChoiceFallback.posted(message), applied: store.serverAnswersChoiceDefaults(actionTarget)) }) { answer in
                         guard let actionTarget else { return }
                         store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
                                                 expected: block, choice: answer, shownContent: shownContent)
@@ -407,8 +407,10 @@ struct ChoicesCard: View {
     let options: [ChatChoiceOption]
     let picked: String?
     let enabled: Bool
-    /// The card's default and when the card came: shown, with the time left, while the card is open.
-    var fallback: (ChoiceFallback, Date)? = nil
+    /// The card's default, when the card came, and whether its server sends the default by itself: shown while the
+    /// card is open, with the time left only where the server keeps that promise.
+    struct Fallback { let choice: ChoiceFallback; let posted: Date; let applied: Bool }
+    var fallback: Fallback? = nil
     let answer: (ChatChoiceAnswer) -> Void
     @State private var writingOther = false
     @State private var other = ""
@@ -428,9 +430,14 @@ struct ChoicesCard: View {
                 Label(picked, systemImage: "checkmark")
             }
             if enabled && !options.contains(where: isOther) { optionButton("Other", action: openOther) }
-            if enabled, let (fallback, posted) = fallback {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Label(fallback.notice(posted: posted, now: context.date), systemImage: "clock")
+            if enabled, let fallback {
+                if fallback.applied {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Label(fallback.choice.notice(posted: fallback.posted, now: context.date), systemImage: "clock")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Label(fallback.choice.unappliedNotice, systemImage: "clock.badge.questionmark")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

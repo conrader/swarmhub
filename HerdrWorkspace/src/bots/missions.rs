@@ -1428,7 +1428,7 @@ mod tests {
         person(&f, "Growth", "Ship the release", Options::default());
         assert_eq!(f.at(NOON, advance), 1, "a cycle is due");
         let (text, token) = f.typed("Growth", NOON);
-        assert!(text.contains("Still waiting: QUESTION") && text.contains("do its default now"), "{text}");
+        assert!(text.contains("Still waiting: QUESTION") && text.contains("SwarmHub sends you its default"), "{text}");
         // A cycle's words are normally shown without an alert; a card that blocks work alerts the person.
         f.replies("Growth", NOON + MINUTE, &format!(
             "The release waits on the image.\n```choices\nPush or revert?\n- Push it\n- Revert #382\ndefault: Revert #382\ndeadline: 45m\n```\n{{\"cycle\":\"{token}\",\"outcome\":\"blocked\",\"did\":\"Asked\",\"question\":\"Push or revert?\"}}"

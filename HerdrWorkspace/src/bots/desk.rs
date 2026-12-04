@@ -338,6 +338,7 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
             plans::fire_due(ctx)?;
+            super::card_defaults::fire_due(ctx)?;
             plans::unanswered(ctx)?;
             plans::raise_due(ctx)?;
             super::stalls::notice(ctx)?;

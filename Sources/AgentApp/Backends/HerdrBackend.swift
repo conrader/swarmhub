@@ -165,7 +165,7 @@ struct HerdrBackend: AgentBackend {
     /// Said with a message that asks to merge or release (the standing notes have no room left for it): 0.8.150 lost
     /// nine hours to a merge that broke the release build and seven to a release question nobody saw overnight.
     static let releaseNote = """
-    Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it; if it fails, do not merge: report the failing line and offer to fix it. A question that blocks the release or other requested work must offer a safe option that needs no consent (hold, revert, skip) as its default, with a deadline: add `default: OPTION` and `deadline: 45m` lines to the `choices` fence. The app answers with the default when the deadline passes; also plan a check-in for that time that does the default if no answer came (the app may be closed). At each check-in, re-raise an unanswered blocking card with one line, "Still waiting: …", not a new card.
+    Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it; if it fails, do not merge: report the failing line and offer to fix it. A question that blocks the release or other requested work must offer a safe option that needs no consent (hold, revert, skip) as its default, with a deadline: add `default: OPTION` and `deadline: 45m` lines to the `choices` fence. If nobody answers by then, SwarmHub sends that default for the person (servers from API level 4 on), once; do not act on the default before it comes. At each check-in, re-raise an unanswered blocking card with one line, "Still waiting: …", not a new card.
     """
 
     func managementReminder(for text: String) -> String? {

@@ -91,8 +91,7 @@ extension AppStore {
 
     /// A card action uses the target captured by its view, independent of the current chat selection.
     @discardableResult func performCardAction(target: ConversationActionTarget, sourceID: UUID, index: Int, expected: ChatBlock,
-                                              choice: ChatChoiceAnswer? = nil, pageDecision: PageDraft.Decision? = nil, editedDraft: DraftCard? = nil, shownContent: String? = nil,
-                                              automatically: ChoiceFallback? = nil) -> Bool {
+                                              choice: ChatChoiceAnswer? = nil, pageDecision: PageDraft.Decision? = nil, editedDraft: DraftCard? = nil, shownContent: String? = nil) -> Bool {
         guard let (bot, conversation) = actionConversation(target),
               let source = conversation.messages.first(where: { $0.id == sourceID }),
               source.role == .assistant else { return false }
@@ -163,8 +162,7 @@ extension AppStore {
             }
         default: return false
         }
-        let accepted = sendCardReply(text, bot: bot, in: conversation, source: source, key: key, value: value, question: question,
-                                     automatically: automatically)
+        let accepted = sendCardReply(text, bot: bot, in: conversation, source: source, key: key, value: value, question: question)
         if !accepted && value == "edited" { source.metadata["draftFields.\(index)"] = nil }
         return accepted
     }
@@ -181,12 +179,10 @@ extension AppStore {
     }
 
     private func sendCardReply(_ text: String, bot: Bot, in conversation: any Conversation, source: ChatMessage,
-                               key: String, value: String, question: String?, automatically: ChoiceFallback? = nil) -> Bool {
+                               key: String, value: String, question: String?) -> Bool {
         guard source.metadata[key] == nil else { return false }
         let draftSend = key.hasPrefix("draftSent.")
         var metadata = [ChoiceReply.cardKey: key]
-        // The card's default, sent for the person once its deadline passed (AppStore+ChoiceDeadlines.swift).
-        if let automatically { metadata[ChoiceReply.automaticKey] = String(automatically.minutes) }
         if let question, !draftSend, !key.hasPrefix("pageReview.") {
             let excerpt = question.trimmingCharacters(in: .whitespacesAndNewlines)
             let quote = excerpt.count > 1200 ? "…" + String(excerpt.suffix(1200)) : excerpt

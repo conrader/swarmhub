@@ -36,74 +36,75 @@ import Testing
         #expect(ChoiceFallback.blocksWork(Self.card) && !ChoiceFallback.blocksWork("```choices\nGo?\n- Yes\n- No\n```"))
     }
 
-    @Test func theCardShowsTheDefaultAndTheTimeLeft() {
+    @Test func theCardShowsTheDefaultAndTheTimeLeftCountedFromTheReplysEnd() {
         #expect(Self.fallback.notice(posted: Self.posted, now: Self.posted) == "If you don't answer, Revert #382 in 45 min")
         #expect(Self.fallback.notice(posted: Self.posted, now: Self.posted.addingTimeInterval(44 * 60 + 1)) == "If you don't answer, Revert #382 in 1 min")
         #expect(ChoiceFallback(option: "Hold", minutes: 150).notice(posted: Self.posted, now: Self.posted) == "If you don't answer, Hold in 2 h 30 min")
-        #expect(Self.fallback.notice(posted: Self.posted, now: Self.posted.addingTimeInterval(46 * 60)) == "If you don't answer, Revert #382 is chosen now")
+        #expect(Self.fallback.notice(posted: Self.posted, now: Self.posted.addingTimeInterval(46 * 60)) == "If you don't answer, Revert #382 is sent for you now")
+        #expect(Self.fallback.unappliedNotice == "Suggested default: Revert #382 (this workspace server does not send it by itself)")
         #expect(AppStore.blockingCardLine(Self.card) == "Push the image, or release without the Browser Box? Without an answer: Revert #382 after 45 min.")
+        // A reply that took 20 minutes: the server counts from its end, and so does the card.
+        let reply = ChatMessage(role: .assistant, content: Self.card, createdAt: Self.posted)
+        reply.runSummary = RunSummary(model: nil, seconds: 20 * 60, tools: 0)
+        #expect(ChoiceFallback.posted(reply) == Self.posted.addingTimeInterval(20 * 60))
     }
 
-    private func store(at minutes: Double) -> (AppStore, Bot, ChatMessage, GroupBackend) {
-        let backend = GroupBackend(name: "SwarmHub")
-        let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in backend },
+    private func herdrStore() -> (AppStore, Bot, ChatMessage, HerdrServer) {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in GroupBackend(name: "SwarmHub") },
                              keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-        let source = ChatMessage(role: .assistant, content: Self.card, createdAt: Self.posted)
+        let server = HerdrServer(id: "one", name: "Studio", kind: .local, address: "")
+        let source = ChatMessage(role: .assistant, content: Self.card, createdAt: Self.posted, metadata: ["herdrJournal": "one:77"])
         let bot = Bot(name: "SwarmHub")
+        bot.backend = .herdr
         bot.messages = [source]
         store.bots = [bot]
-        store.now = { Self.posted.addingTimeInterval(minutes * 60) }
-        return (store, bot, source, backend)
+        return (store, bot, source, server)
     }
 
-    private func click(_ store: AppStore, _ bot: Bot, _ source: ChatMessage, _ option: String) throws -> Bool {
-        let blocks = ChatCardParser.parseVisibleReply(source.content)
-        let block = try #require(blocks.last)
-        return store.performCardAction(target: .bot(botID: bot.id), sourceID: source.id, index: blocks.count - 1,
-                                       expected: block, choice: .option(option), shownContent: source.content)
+    private func line(_ id: Int, journal: Int? = 77, text: String = "Chosen automatically after 45 min: Revert #382") -> HerdrClient.TeamPage.Entry {
+        HerdrClient.TeamPage.Entry(id: id, bot: "x", kind: "notice", text: text, atMs: 1_800_002_700_000, unread: true, notify: false,
+                                   code: ChoiceReply.serverDefaultCode, journal: journal, message: nil)
     }
 
-    @Test func afterTheDeadlineTheDefaultIsSentAsTheSameAnswerAClickSends() async throws {
-        let (clicked, clickedBot, clickedSource, _) = store(at: 10)
-        #expect(try click(clicked, clickedBot, clickedSource, "Revert #382"))
+    @Test func theServersDefaultShowsAsTheSameAnswerAClickMakes() throws {
+        let (clicked, clickedBot, clickedSource, _) = herdrStore()
+        let blocks = ChatCardParser.parseVisibleReply(clickedSource.content)
+        #expect(clicked.performCardAction(target: .bot(botID: clickedBot.id), sourceID: clickedSource.id, index: blocks.count - 1,
+                                          expected: try #require(blocks.last), choice: .option("Revert #382"), shownContent: clickedSource.content))
         let byHand = try #require(clickedBot.messages.first { $0.replyToID == clickedSource.id })
 
-        let (store, bot, source, backend) = store(at: 10)
-        #expect(store.answerOverdueChoices() == 0)
-        #expect(bot.messages.count == 1)
-        store.now = { Self.posted.addingTimeInterval(45 * 60) }
-        #expect(store.answerOverdueChoices() == 1)
+        let (store, bot, source, server) = herdrStore()
+        #expect(store.applyServerChoiceDefault(line(5), entry: "one:5", to: bot, server: server, waiting: false))
         let automatic = try #require(bot.messages.first { $0.replyToID == source.id })
         #expect(automatic.content == byHand.content && automatic.content == "Revert #382")
         #expect(automatic.metadata[ChoiceReply.cardKey] == byHand.metadata[ChoiceReply.cardKey])
         #expect(automatic.metadata[ChoiceReply.quoteKey] == byHand.metadata[ChoiceReply.quoteKey])
-        #expect(source.metadata[automatic.metadata[ChoiceReply.cardKey] ?? ""] == clickedSource.metadata[byHand.metadata[ChoiceReply.cardKey] ?? ""])
-        // Only the automatic one is marked, in the transcript and for the bot.
+        #expect(source.metadata[automatic.metadata[ChoiceReply.cardKey] ?? ""] == "Revert #382")
         #expect(ChoiceReply.automaticCaption(byHand) == nil)
         #expect(ChoiceReply.automaticCaption(automatic) == "Chosen automatically after 45 min")
-        #expect(automatic.modelText.hasSuffix("Revert #382\n(Chosen automatically after 45 min: the person did not answer the card in time, so SwarmHub sent its default.)"))
-        try await waitUntil { !store.anyTurnRunning }
-        #expect(backend.sent.all.map(\.text).last?.contains("Chosen automatically after 45 min") == true)
-        // Answered once only.
-        #expect(store.answerOverdueChoices() == 0)
+        // The same history line again (another page, a relaunch) adds nothing; the app sends nothing itself.
+        #expect(!store.applyServerChoiceDefault(line(5), entry: "one:5", to: bot, server: server, waiting: false))
         #expect(bot.messages.filter { $0.replyToID == source.id }.count == 1)
+        #expect(!store.anyTurnRunning)
     }
 
-    @Test func thePersonAnsweringFirstCancelsTheDefault() async throws {
-        let (store, bot, source, _) = store(at: 20)
-        #expect(try click(store, bot, source, "Push the image from the Mac (needs your OK)"))
-        try await waitUntil { !store.anyTurnRunning }
-        store.now = { Self.posted.addingTimeInterval(60 * 60) }
-        #expect(store.answerOverdueChoices() == 0)
-        let replies = bot.messages.filter { $0.replyToID == source.id }
-        #expect(replies.map(\.content) == ["Push the image from the Mac (needs your OK)"])
-        #expect(replies.allSatisfy { ChoiceReply.automaticCaption($0) == nil })
+    @Test func aDefaultWhoseCardIsNotHereYetWaitsWhileHistoryIsHeldBack() {
+        let (store, bot, _, server) = herdrStore()
+        bot.messages = []
+        #expect(!store.applyServerChoiceDefault(line(6), entry: "one:6", to: bot, server: server, waiting: true))
+        #expect(bot.messages.isEmpty)
+        // Not held back: shown on its own, still marked.
+        #expect(store.applyServerChoiceDefault(line(6), entry: "one:6", to: bot, server: server, waiting: false))
+        #expect(bot.messages.map(\.content) == ["Revert #382"] && ChoiceReply.automaticCaption(bot.messages[0]) != nil)
+        #expect(ChoiceReply.serverDefault("Chosen automatically after 1 h 30 min: Hold")! == (90, "Hold"))
+        #expect(ChoiceReply.serverDefault("Something else") == nil)
     }
 
-    @Test func aCardFoundLongAfterItsDeadlineIsLeftForThePerson() {
-        let (store, bot, _, _) = store(at: 45 + 13 * 60)
-        #expect(store.answerOverdueChoices() == 0)
-        #expect(bot.messages.count == 1)
+    @Test func onlyAServerThatSendsDefaultsGetsTheCountdown() {
+        let (store, bot, _, _) = herdrStore()
+        // The server's level is not known in a test: no countdown is promised.
+        #expect(!store.serverAnswersChoiceDefaults(.bot(botID: bot.id)))
+        #expect(ChoiceFallback.serverLevel == 4 && HerdrCompatibility.level >= ChoiceFallback.serverLevel)
     }
 
     @Test func aMessageAskingToMergeOrReleaseRemindsTheBotOfThePreflightAndDefaults() {
@@ -111,12 +112,15 @@ import Testing
         #expect(note.contains("before merging into main, run `scripts/release-preflight.sh` on the PR branch"))
         #expect(note.contains("if it fails, do not merge: report the failing line and offer to fix it"))
         #expect(note.contains("safe option that needs no consent (hold, revert, skip) as its default, with a deadline"))
-        #expect(note.contains("`default: OPTION` and `deadline: 45m`") && note.contains("plan a check-in for that time"))
+        #expect(note.contains("`default: OPTION` and `deadline: 45m`") && note.contains("SwarmHub sends that default for the person"))
         #expect(note.contains("re-raise an unanswered blocking card with one line, \"Still waiting: …\", not a new card"))
-        for asked in ["merge it", "merge all", "after that release new version", "release!", "go with 150 asap, ship it", "zmerguj to"] {
+        for asked in ["merge it", "merge all", "after that release new version", "release!", "ok, release", "release 0.8.151",
+                      "merge the PR and release v0.8.151", "zmerguj to", "wydaj nową wersję", "Merge #412 into main"] {
             #expect(ManagementIntent.mergesOrReleases(asked), "\(asked)")
         }
-        for other in ["what time is it", "fix the link bug", "add a test"] {
+        for other in ["what time is it", "fix the link bug", "add a test", "update the release notes", "what is the ship date?",
+                      "kiedy wydanie?", "don't merge yet", "nie merguj", "we have merge conflicts", "what is in this release?",
+                      "the release went fine", "ship it"] {
             #expect(!ManagementIntent.mergesOrReleases(other), "\(other)")
         }
         let backend = HerdrBackend(client: HerdrClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"), botName: "SwarmHub", botID: UUID(), template: nil)

@@ -19,10 +19,11 @@ pub(crate) const QUIET: &str = "NOTHING TO REPORT";
 /// Said at every check-in and mission cycle: a question the person has not answered is raised again, briefly.
 /// The same in few words, for a mission cycle typed in its shortest form.
 pub(crate) const STILL_WAITING_SHORT: &str = "Re-raise unanswered blocking cards as \"Still waiting: …\" lines.";
-pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card; when its deadline has passed with no answer, do its default now.";
+pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card; at its deadline SwarmHub sends you its default as the answer.";
 /// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
-/// release build). What a question that blocks work offers is in the app's note on choice cards.
-pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix.\n";
+/// release build), and a question that blocks work has a safe default (sent by `card_defaults` at its deadline).
+pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix.\n\
+- A `choices` card that blocks work gets two last lines, `default: SAFE OPTION` and `deadline: 45m`; if nobody answers, SwarmHub sends that option for the person. At later check-ins, re-raise it as \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card.\n";
 
 /// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
 /// question that blocks work. The app checks the default names an option; here the two lines are enough.
@@ -482,7 +483,8 @@ mod tests {
             "a bot is not told to write to itself"
         );
         assert!(!note.contains("You are the main bot"));
-        assert!(note.len() < 4_100, "{} bytes", note.len());
+        assert!(note.len() < 4_500, "{} bytes", note.len());
+        assert!(note.contains("`default: SAFE OPTION`") && note.contains("deadline: 45m") && note.contains("Still waiting: QUESTION"));
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.
@@ -699,7 +701,7 @@ mod tests {
         let often = checkin("swarmhub-herdr", 8, "Look at CI.", Some("every 2 hours"), 0, chrono_tz::UTC);
         for text in [&once, &often] {
             assert!(text.contains("Still waiting: QUESTION"), "{text}");
-            assert!(text.contains("not a new card") && text.contains("do its default now"), "{text}");
+            assert!(text.contains("not a new card") && text.contains("SwarmHub sends you its default"), "{text}");
         }
         // A quiet recurring check-in may not hide a card that still waits.
         assert!(often.contains("A card still waiting is never nothing new"));
