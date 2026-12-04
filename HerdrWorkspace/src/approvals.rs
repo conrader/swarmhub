@@ -743,8 +743,9 @@ pub(crate) fn never_reviewed(tool: &str) -> bool {
 }
 
 /// A browser tool passes without review only when the launch registered SwarmHub's browser server
-/// (`launched` is `SWARMHUB_BROWSER_TOOL`, `1` then) and `still_on`: the launch still gets the browser now.
-/// Without the first, a same-named server of someone else's could ride on a box switched on mid-session.
+/// (`launched` is `SWARMHUB_BROWSER_TOOL`, `1` then) and `still_on`: the launch's bot still has the browser.
+/// Without the first, a same-named server of someone else's could ride on a bot given the browser mid-session.
+/// The server's switch is not asked: with the box off, the relay answers every call with how to turn it on.
 pub(crate) fn browser_exempt(tool: &str, launched: Option<&str>, still_on: impl FnOnce() -> bool) -> bool {
     never_reviewed(tool) && launched == Some("1") && still_on()
 }

@@ -29,6 +29,45 @@ pub(crate) fn routes() -> Router<Workspace> {
             post(import_passwords).layer(DefaultBodyLimit::max(PASSWORDS_BODY)),
         )
         .route("/api/browser-box", get(server_status).post(server_set))
+        .route("/api/browser-box/bot", get(holder).post(give))
+}
+
+/// `{"bot": ID}` gives the server's one browser to that bot; `{"bot": null}` gives it back to the main bot.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Give {
+    bot: Option<String>,
+}
+
+/// Adds `bot`: the id of the one bot that has the browser (null while there is no main bot).
+fn with_holder(w: &Workspace, mut value: serde_json::Value) -> serde_json::Value {
+    let holder = w.history.db().ok().and_then(|db| super::holder(&db, super::data(w)).ok().flatten());
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert("bot".into(), json!(holder.map(|bot| bot.id)));
+    }
+    value
+}
+
+/// Only who has the browser (`{"bot": ID or null}`): cheap, no runtime probe, for the app's Desktop tab.
+async fn holder(State(w): State<Workspace>) -> Json<serde_json::Value> {
+    Json(with_holder(&w, json!({})))
+}
+
+/// The person gives the browser to another bot, or back to the main bot (`bots::browser::give_to`).
+async fn give(State(w): State<Workspace>, Json(give): Json<Give>) -> Result<Response, ApiError> {
+    let target = match give.bot {
+        Some(bot) => {
+            let id = known(&w, &bot)?;
+            Some(crate::bots::one(&*w.history.db()?, &id).map_err(crate::history::StoreError::from)?.ok_or(ApiError::NotFound)?)
+        }
+        None => None,
+    };
+    let done = crate::bots::write(&w.history, |ctx| crate::bots::browser::give_to(ctx, target.as_ref()))?;
+    crate::bots::desk::kick();
+    Ok(match done {
+        Ok(_) => Json(with_holder(&w, server_status(State(w.clone())).await.0)).into_response(),
+        Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -41,7 +80,8 @@ struct Turn {
 
 /// Whether the browser box is on for this server, and what it would run on (`service browser status`).
 async fn server_status(State(w): State<Workspace>) -> Json<serde_json::Value> {
-    Json(super::setup::status(super::data(&w), &w.browser_boxes.folders(), w.browser_boxes.image()).await)
+    let status = super::setup::status(super::data(&w), &w.browser_boxes.folders(), w.browser_boxes.image()).await;
+    Json(with_holder(&w, status))
 }
 
 /// Turns the box on (the same refusals as `service browser enable`, as a 409) or off.
@@ -60,7 +100,7 @@ async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Respo
             if let Some(fields) = value.as_object_mut() {
                 fields.remove("did");
             }
-            Json(value).into_response()
+            Json(with_holder(&w, value)).into_response()
         }
         Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),
     }
@@ -87,7 +127,12 @@ fn runtime_name(kind: Kind) -> &'static str {
 async fn status(State(w): State<Workspace>, Path(bot): Path<String>) -> Result<impl IntoResponse, ApiError> {
     let bot = known(&w, &bot)?;
     let runtime = settings(super::data(&w)).runtime.map(runtime_name);
-    Ok(Json(json!({"state":super::state(&w, &bot),"runtime":runtime})))
+    let mut answer = json!({"state":super::state(&w, &bot),"runtime":runtime});
+    // "Jarvis took the browser back.": the bot ended the person's take-over (`desktop::take_back`).
+    if let Some(note) = desktop::note(&desktop::Screen::Box { bot }.key()) {
+        answer["note"] = json!(note);
+    }
+    Ok(Json(answer))
 }
 
 /// A ticket for the box's screen; opening the desktop is a first use, so the box starts here.

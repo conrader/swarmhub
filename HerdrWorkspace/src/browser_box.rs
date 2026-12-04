@@ -5,6 +5,7 @@ mod cleanup;
 pub(crate) mod relay;
 mod routes;
 pub(crate) mod runtime;
+mod secrets;
 mod setup;
 
 pub(crate) use routes::{known, routes};
@@ -52,6 +53,9 @@ pub(crate) struct Settings {
     pub runtime: Option<Kind>,
     pub rootful_ok: bool,
     pub daemon: Option<String>,
+    /// The id of the one bot that has this server's browser; none (or a bot since removed) means the main bot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
 }
 
 pub(crate) fn settings(data: &Path) -> Settings {
@@ -81,17 +85,48 @@ pub(crate) const SERVER: &str = "swarmhub_browser";
 /// Set to `1` on the agent's environment when its launch registered `SERVER` (`approvals::browser_exempt`).
 pub(crate) const TOOL_ENV: &str = "SWARMHUB_BROWSER_TOOL";
 
-/// Whether a launch gets the browser tool: the box is on for this server, the launch has MCP tools,
-/// and it is a bot's own agent (helpers and agents of no bot never get one; `relay` refuses them too).
-pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
-    if std::env::var("SWARMHUB_DISABLE_MCP").as_deref() == Ok("1")
-        || !enabled(journal.parent().unwrap_or(Path::new(".")))
+/// The one bot on this server that has the browser: the bot given it (`bot browser give`, the app), while it
+/// is registered, else the main bot. Every other bot hands browser work to it.
+pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result<Option<crate::bots::Bot>> {
+    if let Some(id) = settings(data).bot
+        && let Some(bot) = crate::bots::one(db, &id)?
     {
+        return Ok(Some(bot));
+    }
+    crate::bots::main_bot(db)
+}
+
+/// Gives the browser to `bot` (`None`: back to the main bot). The previous holder's calls are refused from
+/// now on and its box stops at the next sweep (its profile stays).
+pub(crate) fn set_holder(data: &Path, bot: Option<&str>) -> io::Result<()> {
+    let mut set = settings(data);
+    set.bot = bot.map(str::to_owned);
+    save(data, &set)
+}
+
+/// What a bot that does not have the browser is told when it tries to use it.
+pub(crate) fn not_holder(holder: Option<&crate::bots::Bot>) -> String {
+    match holder {
+        Some(bot) => {
+            let name = crate::bots::notes::line(&bot.name);
+            format!("Only one bot on this server has the browser: {name}. Hand browser work to {name}.")
+        }
+        None => "No bot on this server has the browser.".into(),
+    }
+}
+
+/// Whether a launch gets the browser tool: the launch has MCP tools and is the agent of the bot that has the
+/// browser (helpers and agents of no bot never get one; `relay` refuses them too). The server's switch does
+/// not matter here: with the box off, every call is answered with how to turn it on (`relay::TOOL_OFF`).
+pub(crate) fn browser_for(journal: &Path, launch_key: &str) -> bool {
+    if std::env::var("SWARMHUB_DISABLE_MCP").as_deref() == Ok("1") {
         return false;
     }
-    crate::history::connection(journal)
-        .and_then(|db| crate::bots::of_launch(&db, launch_key))
-        .is_ok_and(|who| matches!(who, crate::bots::Who::Bot(_)))
+    let data = journal.parent().unwrap_or(Path::new("."));
+    crate::history::connection(journal).is_ok_and(|db| {
+        matches!(crate::bots::of_launch(&db, launch_key), Ok(crate::bots::Who::Bot(bot))
+            if holder(&db, data).is_ok_and(|holder| holder.is_some_and(|h| h.id == bot.id)))
+    })
 }
 
 // MARK: Lifecycle
@@ -108,9 +143,13 @@ const GATE_WAIT: Duration = Duration::from_secs(360);
 const KNOCK_WAIT: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(15 * 60);
 pub(crate) const REMOVED: &str = "This bot was removed.";
+/// The bot list could not be read: nothing is decided on it (a running box keeps running).
+const UNREADABLE: &str = "SwarmHub could not read its bot list; try again in a moment.";
 
 /// Whether the bot is still registered: `Err` with the refusal when it was removed (or cannot be checked).
 pub(crate) type Present = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+/// For a bot and a moment (ms): its name, and whether the person wrote to it since then.
+pub(crate) type Asked = Arc<dyn Fn(&str, i64) -> (String, bool) + Send + Sync>;
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// Never prints the values.
@@ -183,6 +222,7 @@ pub(crate) struct Boxes {
     startup: Arc<tokio::sync::RwLock<()>>,
     /// Set by the bridge (`start_serving`): a removed bot's box is never started again.
     present: std::sync::OnceLock<Present>,
+    asked: std::sync::OnceLock<Asked>,
 }
 
 impl Default for Boxes {
@@ -197,6 +237,7 @@ impl Default for Boxes {
             openings: Mutex::default(),
             startup: Arc::default(),
             present: std::sync::OnceLock::new(),
+            asked: std::sync::OnceLock::new(),
         }
     }
 }
@@ -330,6 +371,8 @@ pub(crate) fn deny_list(addresses: &[String]) -> Vec<String> {
 async fn knock(port: u16, secret: &str) -> Result<TcpStream, String> {
     let attempt = async {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        // The screen's small input messages (a key, a pointer move) go out at once, not held back by Nagle.
+        stream.set_nodelay(true)?;
         stream.write_all(format!("SWARMHUB {secret}\n").as_bytes()).await?;
         let mut reply = [0u8; 3];
         stream.read_exact(&mut reply).await?;
@@ -374,6 +417,15 @@ impl Boxes {
 
     pub(crate) fn set_present(&self, present: Present) {
         let _ = self.present.set(present);
+    }
+
+    pub(crate) fn set_asked(&self, asked: Asked) {
+        let _ = self.asked.set(asked);
+    }
+
+    /// The bot's name and whether the person wrote to it since `since_ms` (unset: no).
+    fn asked(&self, bot: &str, since_ms: i64) -> (String, bool) {
+        self.asked.get().map_or_else(|| ("The bot".into(), false), |asked| asked(bot, since_ms))
     }
 
     fn check_present(&self, bot: &str) -> Result<(), String> {
@@ -685,6 +737,9 @@ impl Boxes {
                         .await
                     {
                         Ok(out) => {
+                            // From now on these passwords are masked in what the bot's browser tool answers.
+                            secrets::remember(data, bot, logins.iter().map(|login| login.password.as_str()))
+                                .map_err(|why| format!("The passwords were written, but SwarmHub could not record them to keep them from the bot: {why}"))?;
                             return serde_json::from_str(out.trim())
                                 .map_err(|_| "The password import gave no answer.".to_string());
                         }
@@ -818,19 +873,18 @@ impl Boxes {
         self.retry_pending(data).await;
         let off = !enabled(data);
         let quiet = |r: &Running| off || (r.viewers == 0 && Instant::now().duration_since(r.last_use) > IDLE);
-        let candidates: Vec<String> = self
-            .running
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, r)| quiet(r))
-            .map(|(bot, _)| bot.clone())
-            .collect();
+        // A bot that lost the browser (given to another bot, or the main role moved) has its box stopped too.
+        let lost = |bot: &str| self.check_present(bot).is_err_and(|why| why != UNREADABLE);
+        let running: Vec<(String, bool)> =
+            self.running.lock().unwrap().iter().map(|(bot, r)| (bot.clone(), quiet(r))).collect();
+        let candidates: Vec<String> =
+            running.into_iter().filter(|(bot, quiet)| *quiet || lost(bot)).map(|(bot, _)| bot).collect();
         for bot in candidates {
             let lock = self.start_lock(&bot);
             let _stopping = lock.lock().await;
             // Earlier stops took time: a box that got a viewer or a use meanwhile stays.
-            if self.running.lock().unwrap().get(&bot).is_some_and(quiet)
+            let still = self.running.lock().unwrap().get(&bot).map(quiet);
+            if (still == Some(true) || (still.is_some() && lost(&bot)))
                 && let Err(e) = self.stop_locked(data, &bot, false).await
             {
                 eprintln!("Browser box stop for {bot} is pending: {e}");
@@ -955,6 +1009,7 @@ pub(crate) fn finish_bot_removal(w: Workspace, bot: String) {
         let lock = boxes.start_lock(&bot);
         let _guard = lock.lock().await;
         let data = data(&w);
+        secrets::forget(data, &bot);
         // A re-registered bot may already have drained this exact obligation and started afresh.
         if matches!(cleanup::record(data, &bot), Ok(Some(r)) if r.pending && r.deleted)
             && let Err(why) = boxes.stop_locked(data, &bot, true).await
@@ -968,17 +1023,51 @@ pub(crate) fn state(w: &Workspace, bot: &str) -> &'static str {
     w.browser_boxes.state(data(w), bot)
 }
 
+/// Whether `bot` may have a box: it is registered and it is the bot that has the browser (`holder`).
+pub(crate) fn present(history: crate::history::History, folder: PathBuf) -> Present {
+    Arc::new(move |bot| {
+        let found = history.db().map_err(|_| ()).and_then(|db| {
+            Ok((crate::bots::one(&db, bot).map_err(|_| ())?, holder(&db, &folder).map_err(|_| ())?))
+        });
+        match found {
+            Ok((Some(_), Some(holder))) if holder.id == bot => Ok(()),
+            Ok((Some(_), holder)) => Err(not_holder(holder.as_ref())),
+            Ok((None, _)) => Err(REMOVED.into()),
+            Err(()) => Err(UNREADABLE.into()),
+        }
+    })
+}
+
+/// When the person last wrote to each agent (by its name), from the app's send route only (`person_wrote`).
+/// Kept in memory like a take-over itself (`desktop`), which is all it is asked about.
+static PERSON_WROTE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The person sent `agent` a message (`send_message`). Nothing else marks this: a routine's run, a launch,
+/// a bot's own message, a goal or plan step all write tasks too, and none of them is the person asking.
+pub(crate) fn person_wrote(agent: &str) {
+    if let Ok(mut wrote) = PERSON_WROTE.lock() {
+        wrote.insert(agent.to_owned(), crate::history::now());
+    }
+}
+
+/// Whether the person wrote to the bot since a moment (`person_wrote`).
+pub(crate) fn asked(history: crate::history::History) -> Asked {
+    Arc::new(move |bot, since_ms| {
+        let Ok(db) = history.db() else { return ("The bot".into(), false) };
+        let Ok(Some(found)) = crate::bots::one(&db, bot) else { return ("The bot".into(), false) };
+        let wrote = PERSON_WROTE
+            .lock()
+            .is_ok_and(|wrote| wrote.get(&found.agent_name).is_some_and(|at| *at >= since_ms));
+        (found.name, wrote)
+    })
+}
+
 /// Opens the agents' browser socket, stops boxes left by an earlier run (starts wait for that), then
 /// stops idle boxes every minute.
 pub(crate) fn start_serving(w: Workspace) {
-    let history = w.history.clone();
-    w.browser_boxes.set_present(Arc::new(move |bot| {
-        match history.db().map(|db| crate::bots::one(&db, bot)) {
-            Ok(Ok(Some(_))) => Ok(()),
-            Ok(Ok(None)) => Err(REMOVED.into()),
-            _ => Err("SwarmHub could not read its bot list; try again in a moment.".into()),
-        }
-    }));
+    w.browser_boxes.set_present(present(w.history.clone(), data(&w).to_path_buf()));
+    w.browser_boxes.set_asked(asked(w.history.clone()));
     // Taken before the socket opens: no start can run until the leftovers are gone.
     let cleanup = w.browser_boxes.cleanup_at_start(data(&w).to_path_buf());
     if let Err(error) = relay::listen(w.clone()) {
@@ -1008,6 +1097,7 @@ mod tests {
             runtime: Some(Kind::Podman),
             rootful_ok: true,
             daemon: None,
+            bot: Some("ana".into()),
         };
         save(dir.path(), &saved).unwrap();
         assert!(enabled(dir.path()));
@@ -1019,11 +1109,67 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    #[tokio::test]
+    async fn the_door_connection_sends_without_delay() {
+        let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = door.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = door.accept().await.unwrap();
+            let mut line = [0u8; 16];
+            let _ = s.read(&mut line).await;
+            s.write_all(b"OK\n").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let stream = knock(port, "secret").await.unwrap();
+        assert!(stream.nodelay().unwrap());
+    }
+
+    #[test]
+    fn the_box_hides_the_no_sandbox_bar_and_smooth_scrolling() {
+        let init = include_str!("../browser-box/box-init.sh");
+        // The container is the sandbox (see box-init.sh); the bar only tells the person to worry.
+        assert!(init.contains("  --no-sandbox\n") && init.contains("  --test-type\n"));
+        assert!(init.contains("  --disable-smooth-scrolling\n"));
+        // The mouse tools (browser_mouse_wheel scrolls an inner panel) need `--caps vision`.
+        assert!(init.contains("playwright-mcp --caps vision --cdp-endpoint"));
+    }
+
     #[test]
     fn unreadable_settings_fall_back_to_off() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(SETTINGS_FILE), "not json").unwrap();
         assert!(!enabled(dir.path()));
+    }
+
+    #[test]
+    fn only_a_message_from_the_person_counts_as_asking() {
+        use crate::bots::testing;
+        let (_scratch, history) = testing::journal(&["Visor"]);
+        let launch = testing::session(&history, "Visor", "fixture-terminal");
+        let id = testing::id_of("Visor");
+        let asked = asked(history.clone());
+        let since = crate::history::now() - 1;
+        let db = history.db().unwrap();
+        let agent: String = db.query_row("SELECT agent FROM journal WHERE launch_key=?1", [&launch], |r| r.get(0)).unwrap();
+        // A launch row, a routine's run, a bot's own message (before and after its outbox row links it).
+        db.execute("UPDATE journal SET at_ms=?1 WHERE launch_key=?2", rusqlite::params![crate::history::now(), launch]).unwrap();
+        for text in ["Routine: check the inbox", "From Shop: done"] {
+            db.execute(
+                "INSERT INTO journal (core_id,agent,kind,state,text,at_ms) VALUES ('core',?1,'task','sent',?2,?3)",
+                rusqlite::params![agent, text, crate::history::now()],
+            ).unwrap();
+        }
+        let task: i64 = db.query_row("SELECT max(id) FROM journal", [], |r| r.get(0)).unwrap();
+        db.execute(
+            "INSERT INTO routine_runs (routine,kind,at_ms,state,task_id) SELECT id,'webhook',0,'sent',?1 FROM routines LIMIT 1",
+            [task],
+        ).unwrap();
+        drop(db);
+        assert_eq!(asked(&id, since), ("Visor".into(), false));
+        person_wrote(&agent);
+        assert_eq!(asked(&id, since), ("Visor".into(), true));
+        // Only since the take-over began.
+        assert!(!asked(&id, crate::history::now() + 1).1);
     }
 
     #[test]
@@ -1721,6 +1867,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Podman),
                 rootful_ok: false,
                 daemon: None,
+                bot: None,
             },
         )
         .unwrap();
@@ -1749,6 +1896,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Docker),
                 rootful_ok: false,
                 daemon: None,
+                bot: None,
             },
         )
         .unwrap();
@@ -1859,6 +2007,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Docker),
                 rootful_ok: false,
                 daemon: None,
+                bot: None,
             },
         )
         .unwrap();
@@ -1884,6 +2033,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Docker),
                 rootful_ok: false,
                 daemon: None,
+                bot: None,
             },
         )
         .unwrap();

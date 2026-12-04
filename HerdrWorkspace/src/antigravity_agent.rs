@@ -74,6 +74,9 @@ pub fn launch() -> Result<(), Error> {
         .filter(|s| !s.chars().any(char::is_control))
         .ok_or("Invalid workspace program path.")?;
     install_hook(&folder, path)?;
+    let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
+        && crate::browser_box::browser_for(&journal, &key);
+    install_browser(&folder, path, browser)?;
     let mut args: Vec<_> = env::args_os().skip(2).collect();
     let plain = args.is_empty();
     crate::runtimes::ModelAgent::Antigravity.add_model_arg(&mut args)?;
@@ -265,6 +268,84 @@ fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
     serde_json::to_writer_pretty(&mut tmp, &hooks)?;
     tmp.flush()?;
     tmp.persist(path)?;
+    Ok(())
+}
+
+/// The workspace plugin that gives Antigravity the browser's MCP server. Antigravity takes stdio MCP servers
+/// only from its user-wide `~/.gemini/config/mcp_config.json` (shared by every agy session of this user;
+/// `--settings` refuses `mcpServers`) or from a plugin. A plugin in the bot's own `.agents/plugins/` stays with
+/// this bot, and agy names a plugin's servers `<plugin>_<server>`: `swarmhub` + `browser` is `swarmhub_browser`.
+const BROWSER_PLUGIN: &str = "swarmhub";
+
+fn browser_manifest() -> Value {
+    json!({"name": BROWSER_PLUGIN, "version": "1.0.0", "description": "SwarmHub: this bot's own browser (Browser Box)."})
+}
+
+/// Whether the plugin folder holds only what `install_browser` writes: the person may have a plugin of their
+/// own called `swarmhub`, and that one is never changed or removed.
+fn browser_plugin_is_ours(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    let read = |name: &str| fs::read(dir.join(name)).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let mut names = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    // A temporary file left by a write that stopped halfway is ours too.
+    if names.iter().any(|name| !matches!(name.as_str(), "plugin.json" | "mcp_config.json") && !name.starts_with(".tmp")) {
+        return false;
+    }
+    let manifest_ok = !names.iter().any(|n| n == "plugin.json") || read("plugin.json") == Some(browser_manifest());
+    let config_ok = !names.iter().any(|n| n == "mcp_config.json")
+        || read("mcp_config.json").is_some_and(|config| {
+            let servers = &config["mcpServers"];
+            config.as_object().is_some_and(|o| o.len() == 1)
+                && servers.as_object().is_some_and(|o| o.len() == 1)
+                && servers["browser"]["command"].is_string()
+                && servers["browser"]["args"] == json!(["mcp-browser"])
+        });
+    manifest_ok && config_ok
+}
+
+/// Writes the browser plugin into the bot's workspace for the bot that has the browser, and removes it from
+/// every other bot's (the browser can be given to another bot). A `swarmhub` plugin SwarmHub did not write
+/// is left alone: then that bot has no browser in Antigravity.
+fn install_browser(folder: &Path, exe: &str, browser: bool) -> Result<(), Error> {
+    let plugins = folder.join(".agents/plugins");
+    let dir = plugins.join(BROWSER_PLUGIN);
+    let there = dir.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+    if there && !browser_plugin_is_ours(&dir) {
+        eprintln!("Antigravity: {} is not SwarmHub's browser plugin; left as it is.", dir.display());
+        return Ok(());
+    }
+    if !browser {
+        if there {
+            fs::remove_dir_all(&dir)?;
+        }
+        return Ok(());
+    }
+    for path in [&folder.join(".agents"), &plugins, &dir] {
+        if !path.exists() {
+            fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+        if !path.symlink_metadata()?.is_dir() {
+            return Err("Expected a workspace .agents/plugins directory.".into());
+        }
+    }
+    let files = [
+        ("plugin.json", browser_manifest()),
+        ("mcp_config.json", json!({"mcpServers": {"browser": {"command": exe, "args": ["mcp-browser"]}}})),
+    ];
+    for (name, value) in files {
+        let path = dir.join(name);
+        if fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) == Some(value.clone()) {
+            continue;
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer_pretty(&mut tmp, &value)?;
+        tmp.flush()?;
+        tmp.persist(path)?;
+    }
     Ok(())
 }
 
@@ -1277,5 +1358,48 @@ mod tests {
             super::resolve_agy_binary(Some("/custom/agy".into()), Some(&home)),
             Some(PathBuf::from("/custom/agy"))
         );
+    }
+
+    #[test]
+    fn the_browser_bot_gets_the_browser_plugin_and_others_lose_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path();
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
+        let dir = folder.join(".agents/plugins/swarmhub");
+        let config: Value = serde_json::from_slice(&fs::read(dir.join("mcp_config.json")).unwrap()).unwrap();
+        // agy names it `<plugin>_<server>`: swarmhub_browser, like every other program's.
+        assert_eq!(
+            config,
+            json!({"mcpServers": {"browser": {"command": "/opt/bin/swarmhub-herdr", "args": ["mcp-browser"]}}})
+        );
+        let manifest: Value = serde_json::from_slice(&fs::read(dir.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(manifest["name"], "swarmhub");
+        // Again: nothing changes.
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
+        // The browser went to another bot: this bot's next start has none.
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
+        assert!(!dir.exists());
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
+    }
+
+    #[test]
+    fn a_swarmhub_plugin_the_person_wrote_is_never_changed_or_removed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path();
+        let dir = folder.join(".agents/plugins/swarmhub");
+        fs::create_dir_all(&dir).unwrap();
+        let own = r#"{"name":"swarmhub","version":"2.0.0"}"#;
+        fs::write(dir.join("plugin.json"), own).unwrap();
+        fs::write(dir.join("skills.md"), "mine").unwrap();
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("plugin.json")).unwrap(), own);
+        assert!(dir.join("skills.md").exists() && !dir.join("mcp_config.json").exists());
+        // SwarmHub's own, with one extra file the person added: kept too.
+        fs::remove_dir_all(&dir).unwrap();
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", true).unwrap();
+        fs::write(dir.join("notes.txt"), "mine").unwrap();
+        super::install_browser(folder, "/opt/bin/swarmhub-herdr", false).unwrap();
+        assert!(dir.join("notes.txt").exists());
     }
 }

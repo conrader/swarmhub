@@ -134,6 +134,14 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
             "tools/call" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]}}),
             _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
         };
+        if message["params"]["name"] == "bad_utf8" {
+            let text = message["params"]["arguments"]["text"].as_str().unwrap_or_default();
+            let mut bytes = format!("{{\"jsonrpc\":\"2.0\",\"result\":{{\"text\":\"{text}").into_bytes();
+            bytes.push(0xff);
+            bytes.extend_from_slice(format!("\"}},\"id\":{id}}}\n").as_bytes());
+            let _ = write.lock().await.write_all(&bytes).await;
+            continue;
+        }
         if message["params"]["name"] == "big_last" {
             // The MCP SDK's order: result first, id last; a nested "id" sits in the line's start.
             let line = format!(
@@ -234,7 +242,7 @@ async fn a_call_while_a_person_has_control_is_answered_with_the_wait_text() {
     crate::desktop::set_controlled_for_test("box:relay-pause", false);
     assert_eq!(
         reply,
-        json!({"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"A person has control of the browser; wait and try again."}],"isError":true}})
+        json!({"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"The person has taken over the browser. Wait, or ask them to hand it back."}],"isError":true}})
     );
     assert!(!r.seen().contains(&"tools/call".to_string()));
     // Once the person lets go, calls reach the box again.
@@ -398,7 +406,9 @@ async fn opening_a_session_starts_no_box_until_the_first_call() {
     let mut c = r.open().await;
     c.start().await;
     c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
-    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":2,"result":tools}));
+    let listed = c.recv().await;
+    assert_eq!(listed["result"]["tools"][0], tools["tools"][0]);
+    assert_eq!(listed["result"]["tools"][1]["name"], "browser_take_back");
     c.send(json!({"jsonrpc":"2.0","id":3,"method":"ping"})).await;
     assert_eq!(c.recv().await["id"], 3);
     assert_eq!(r.boxes.state(&r.data(), "relay-lazy"), "stopped");
@@ -682,4 +692,161 @@ fn the_client_gives_up_when_the_restarted_bridge_refuses_it() {
     std::io::BufRead::read_line(&mut std::io::BufReader::new(stream.try_clone().unwrap()), &mut hello).unwrap();
     std::io::Write::write_all(&mut &stream, b"{\"refused\":\"This session does not belong to a SwarmHub bot.\"}\n").unwrap();
     assert_eq!(client.join().unwrap(), Err("This session does not belong to a SwarmHub bot.".to_string()));
+}
+
+#[tokio::test]
+async fn with_the_switch_off_the_tools_show_and_every_call_says_how_to_turn_it_on() {
+    let r = rig("relay-off").await;
+    let mut set = crate::browser_box::settings(&r.data());
+    set.enabled = false;
+    save(&r.data(), &set).unwrap();
+    let mut c = r.open().await;
+    c.start().await;
+    // The agent sees its browser before any box ever answered: the image's own tool list.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for tool in ["browser_navigate", "browser_click", "browser_type", "browser_take_screenshot", "browser_snapshot", "browser_resize", "browser_mouse_wheel", "browser_mouse_move_xy", "browser_press_key", "browser_take_back"] {
+        assert!(names.contains(&tool), "{tool}: {names:?}");
+    }
+    c.send(call(3, "browser_navigate", "x")).await;
+    assert_eq!(
+        c.recv().await,
+        json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":
+            "Browser Box is off on this server. Turn it on in the SwarmHub app: Settings → Servers → Browser Box."}],"isError":true}})
+    );
+    assert_eq!(r.runs("relay-off"), 0, "no box starts while it is off");
+    // Turned on meanwhile: the same session's next call reaches the box, which starts by itself.
+    set.enabled = true;
+    save(&r.data(), &set).unwrap();
+    c.send(call(4, "browser_navigate", "now")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "now");
+}
+
+#[tokio::test]
+async fn a_bot_that_lost_the_browser_is_refused_at_its_next_call() {
+    let r = rig("relay-moved").await;
+    let has = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let has = has.clone();
+        r.boxes.set_present(Arc::new(move |_| {
+            if has.load(std::sync::atomic::Ordering::SeqCst) { Ok(()) } else { Err("Only one bot on this server has the browser: Shop. Hand browser work to Shop.".into()) }
+        }));
+    }
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "mine")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "mine");
+    has.store(false, std::sync::atomic::Ordering::SeqCst);
+    c.send(call(3, "browser_navigate", "still mine?")).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true);
+    assert_eq!(reply["result"]["content"][0]["text"], "Only one bot on this server has the browser: Shop. Hand browser work to Shop.");
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 1, "the refused call never reached the box");
+    // Its box goes at the next sweep, the profile stays.
+    r.boxes.sweep(&r.data()).await;
+    assert_eq!(r.boxes.state(&r.data(), "relay-moved"), "stopped");
+}
+
+#[tokio::test]
+async fn during_a_take_over_only_a_screenshot_works_until_the_person_writes() {
+    let r = rig("relay-takeover").await;
+    let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let wrote = wrote.clone();
+        r.boxes.set_asked(Arc::new(move |_, _| ("Jarvis".into(), wrote.load(std::sync::atomic::Ordering::SeqCst))));
+    }
+    let key = crate::desktop::Screen::Box { bot: "relay-takeover".into() }.key();
+    let mut c = r.open().await;
+    c.start().await;
+    // The tool list carries the take-back tool.
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let tools = c.recv().await;
+    assert!(tools["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_take_back"), "{tools}");
+    let held = crate::desktop::acquire(key.clone()).unwrap();
+    // A screenshot works.
+    c.send(call(3, "browser_take_screenshot", "page")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "page");
+    // Acting, any other looking (a snapshot would show what the person types) and taking the browser back,
+    // with no word from the person since: refused, and the box never sees it.
+    for (id, tool) in [(4, "browser_click"), (40, "browser_snapshot"), (41, "browser_network_requests"),
+        (42, "browser_console_messages"), (43, "browser_take_back")]
+    {
+        c.send(call(id, tool, "x")).await;
+        let refused = c.recv().await;
+        assert_eq!(refused["result"]["isError"], true, "{tool}");
+        assert_eq!(refused["result"]["content"][0]["text"], "The person has taken over the browser. Wait, or ask them to hand it back.");
+    }
+    assert!(crate::desktop::controlled(&key));
+    // The person asked the bot to do something: its next action ends the take-over and goes on.
+    wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+    c.send(call(5, "browser_click", "clicked")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "clicked");
+    assert!(!crate::desktop::controlled(&key));
+    assert_eq!(crate::desktop::note(&key).as_deref(), Some("Jarvis took the browser back."));
+    tokio::time::timeout(WAIT, held.released()).await.unwrap();
+    drop(held);
+    // The person takes over again at once; the bot can also hand it back to itself deliberately.
+    let again = crate::desktop::acquire(key.clone()).unwrap();
+    c.send(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"browser_take_back","arguments":{}}})).await;
+    let took = c.recv().await;
+    assert_eq!(took["result"]["content"][0]["text"], "You have the browser again; the person's take-over ended and they were told.");
+    assert!(!crate::desktop::controlled(&key));
+    drop(again);
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"browser_take_back","arguments":{}}})).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "Nobody has taken over the browser; it is yours.");
+    assert_eq!(r.seen().iter().filter(|m| *m == "tools/call").count(), 2, "take-back never reaches the box");
+}
+
+#[tokio::test]
+async fn an_imported_password_is_masked_in_what_the_box_answers() {
+    let r = rig("relay-secret").await;
+    crate::browser_box::secrets::remember(&r.data(), "relay-secret", ["Hunter2Secret"]).unwrap();
+    let mut c = r.open().await;
+    c.start().await;
+    // The fake box echoes the text, as a snapshot shows a filled-in password field.
+    c.send(call(2, "browser_snapshot", "- textbox [ref=e4]: Hunter2Secret")).await;
+    let line = c.line().await.unwrap();
+    assert!(!line.contains("Hunter2Secret"), "{line}");
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["result"]["content"][0]["text"], "- textbox [ref=e4]: ••••");
+    // Another bot's passwords are not its business: nothing to mask.
+    c.send(call(3, "browser_snapshot", "plain")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "plain");
+}
+
+#[tokio::test]
+async fn the_raw_code_tool_is_never_offered_nor_run() {
+    let r = rig("relay-rawcode").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let mut list = c.recv().await;
+    // The fake box lists one tool; the cached real list has the raw-code one.
+    assert!(!list.to_string().contains("browser_run_code_unsafe"));
+    list = with_take_back(serde_json::from_str(KNOWN_TOOLS).unwrap());
+    assert!(KNOWN_TOOLS.contains("browser_run_code_unsafe") && !list.to_string().contains("browser_run_code_unsafe"));
+    c.send(call(3, "browser_run_code_unsafe", "x")).await;
+    assert_eq!(
+        c.recv().await,
+        json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"This browser tool is not offered here."}],"isError":true}})
+    );
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_checked_for_passwords_is_hidden() {
+    let r = rig("relay-unreadable").await;
+    crate::browser_box::secrets::remember(&r.data(), "relay-unreadable", ["Hunter2Secret"]).unwrap();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_snapshot", "warm up")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "warm up");
+    // An answer that is not UTF-8 JSON, as a broken box could send.
+    c.send(call(3, "bad_utf8", "Hunter2Secret")).await;
+    let reply = c.line().await.unwrap();
+    assert!(!reply.contains("Hunter2Secret"), "{reply}");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["result"]["content"][0]["text"], "[answer hidden: could not check it for passwords]");
 }

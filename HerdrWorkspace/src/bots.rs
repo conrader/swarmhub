@@ -21,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 mod blocks;
+pub(crate) mod browser;
 mod stalls;
 pub(crate) mod rotation;
 pub(crate) mod helper_followups;
@@ -772,18 +773,19 @@ pub(crate) fn launch_note_for(
     };
     let others = all(&db)?;
     let auto = crate::bot_agent_settings::for_bot(&db, &bot.id)?.effective_autonomy();
-    Ok(Some((
-        bot.id.clone(),
-        notes::standing(
-            &bot,
-            &others,
-            &command(),
-            w.fleet_authority().configured().is_ok(),
-            auto,
-            connected_ais,
-            &missions::standing(&db, &bot)?,
-        ),
-    )))
+    let data = w.history.file().parent().unwrap_or(std::path::Path::new("."));
+    let holder = crate::browser_box::holder(&db, data)?;
+    let mut note = notes::standing(
+        &bot,
+        &others,
+        &command(),
+        w.fleet_authority().configured().is_ok(),
+        auto,
+        connected_ais,
+        &missions::standing(&db, &bot)?,
+    );
+    note.push_str(&browser::standing(&bot, holder.as_ref(), &command()));
+    Ok(Some((bot.id.clone(), note)))
 }
 
 /// The person changed how much a bot asks. Its running agent read the earlier notes, so it is told with its

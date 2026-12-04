@@ -658,16 +658,30 @@ mod auto_tests {
     }
 
     #[test]
-    fn claude_gets_the_browser_only_when_enabled_for_a_bot() {
+    fn only_the_browser_bot_gets_the_browser_whether_or_not_the_box_is_on() {
         use crate::bots::testing;
-        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
         let journal = history.file().to_path_buf();
-        let key = testing::session(&history, "Jarvis", "fixture-terminal");
-        // Off on this server: no browser for anybody.
-        assert!(!crate::browser_box::browser_for(&journal, &key));
+        let jarvis = testing::session(&history, "Jarvis", "fixture-terminal");
+        let shop = testing::session(&history, "Shop", "fixture-terminal-2");
         let data = journal.parent().unwrap();
+        // Off on this server: the main bot still gets the tool (each call then says how to turn the box on).
+        assert!(crate::browser_box::browser_for(&journal, &jarvis));
+        assert!(!crate::browser_box::browser_for(&journal, &shop));
         crate::browser_box::save(data, &crate::browser_box::Settings { enabled: true, ..Default::default() }).unwrap();
-        assert!(crate::browser_box::browser_for(&journal, &key));
+        assert!(crate::browser_box::browser_for(&journal, &jarvis));
+        assert!(!crate::browser_box::browser_for(&journal, &shop));
+        // Given to another bot: only that bot has it now; given back, the main bot again.
+        crate::browser_box::set_holder(data, Some(&testing::id_of("Shop"))).unwrap();
+        assert!(crate::browser_box::browser_for(&journal, &shop));
+        assert!(!crate::browser_box::browser_for(&journal, &jarvis));
+        assert!(crate::browser_box::settings(data).enabled, "the switch is kept");
+        crate::browser_box::set_holder(data, None).unwrap();
+        assert!(crate::browser_box::browser_for(&journal, &jarvis));
+        // A bot given the browser and then removed: the main bot has it.
+        crate::browser_box::set_holder(data, Some("no-such-bot")).unwrap();
+        assert!(crate::browser_box::browser_for(&journal, &jarvis));
+        let key = jarvis;
         // Not a bot's launch: a key nobody launched, and a helper.
         assert!(!crate::browser_box::browser_for(&journal, "no-such-key"));
         let db = history.db().unwrap();
@@ -710,7 +724,7 @@ mod auto_tests {
         for tool in ["mcp__browser__x", "mcp__browser__x__click", "mcp__swarmhub_browserx__x", "mcp__swarmhub__x", "Bash"] {
             assert!(!crate::approvals::never_reviewed(tool), "{tool}");
         }
-        // Only when the launch registered the server (`SWARMHUB_BROWSER_TOOL=1`) and the box is still on.
+        // Only when the launch registered the server (`SWARMHUB_BROWSER_TOOL=1`) and its bot still has the browser.
         let tool = "mcp__swarmhub_browser__click";
         assert!(crate::approvals::browser_exempt(tool, Some("1"), || true));
         assert!(!crate::approvals::browser_exempt(tool, None, || true));

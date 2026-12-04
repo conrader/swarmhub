@@ -4,7 +4,9 @@
 <meta charset="utf-8">
 <style>
 html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
-#screen { width: 100%; height: 100%; }
+#screen { position: relative; width: 100%; height: 100%; }
+#screen > div { position: absolute; inset: 0; }
+#screen > div.next { visibility: hidden; }
 </style>
 </head>
 <body>
@@ -19,38 +21,65 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
   const post = (message) => { try { window.webkit.messageHandlers.box.postMessage(message); } catch (e) {} };
   const valid = /^\/desktop\/session\/[A-Za-z0-9_-]{43}$/;
 
+  // Each connection draws into its own layer. Switching between watching and taking over opens the new
+  // connection behind the current picture and swaps only once it has drawn, so the screen never goes blank.
+  const SWAP_AFTER_MS = 300;
+  let layer = null;
+
+  function drop(old) {
+    if (!old) return;
+    try { old.rfb.disconnect(); } catch (e) {}
+    old.element.remove();
+  }
+
   function disconnect() {
-    const current = rfb;
+    const current = layer;
+    layer = null;
     rfb = null;
-    if (current) { try { current.disconnect(); } catch (e) {} }
+    drop(current);
     screen.replaceChildren();
   }
 
   function connect(path, control) {
-    disconnect();
-    if (typeof path !== "string" || !valid.test(path)) { post({event: "error", detail: "The screen link was invalid."}); return; }
-    if (typeof window.RFB !== "function") { post({event: "error", detail: "The screen viewer did not load."}); return; }
+    if (typeof path !== "string" || !valid.test(path)) { disconnect(); post({event: "error", detail: "The screen link was invalid."}); return; }
+    if (typeof window.RFB !== "function") { disconnect(); post({event: "error", detail: "The screen viewer did not load."}); return; }
     const url = new URL(path, location.origin);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const shown = layer;
+    // A layer still opening is given up; the one on screen stays until the new one has drawn.
+    for (const child of [...screen.children]) if (!shown || child !== shown.element) child.remove();
+    const element = document.createElement("div");
+    if (shown) element.className = "next";
+    screen.appendChild(element);
     let current;
     try {
-      current = rfb = new window.RFB(screen, url.href, {shared: true});
+      current = rfb = new window.RFB(element, url.href, {shared: true});
     } catch (e) {
+      element.remove();
       post({event: "error", detail: "The screen could not be opened."});
       return;
     }
+    const next = {rfb: current, element};
     current.viewOnly = !control;
     current.scaleViewport = true;
     current.resizeSession = false;
     current.focusOnClick = !!control;
     current.addEventListener("connect", () => {
       if (rfb !== current) return;
-      post({event: "connect", control: !!control});
-      if (control) current.focus();
+      const swap = () => {
+        if (rfb !== current) return;
+        element.className = "";
+        if (layer !== next) { drop(layer); layer = next; }
+        post({event: "connect", control: !!control});
+        if (control) current.focus();
+      };
+      // The first full picture arrives right after the handshake; give it a moment to paint.
+      if (shown) setTimeout(swap, SWAP_AFTER_MS); else { layer = next; swap(); }
     });
     current.addEventListener("disconnect", (e) => {
-      if (rfb !== current) return;
+      if (rfb !== current) { if (layer === next) layer = null; element.remove(); return; }
       rfb = null;
+      if (layer === next) layer = null;
       post({event: "disconnect", clean: !!(e.detail && e.detail.clean)});
     });
   }

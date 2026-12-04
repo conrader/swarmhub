@@ -255,8 +255,11 @@ async fn set_fleet_note(State(w): State<Workspace>, bytes: Bytes) -> Response {
 /// Saves a bot and ends what the change ends.
 fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<Bot, Refused>> {
     let new = super::one(ctx.db, &wanted.id.to_ascii_lowercase())?.is_none();
+    let browser = super::browser::holder_id(ctx)?;
     Ok(match super::register(ctx.db, wanted, ctx.now)? {
         Ok((bot, change)) => {
+            // A new main bot has the browser when nobody was given it.
+            super::browser::moved(ctx, browser.as_deref())?;
             if change.messaging_off {
                 rules::stop(ctx, &bot, rules::Why::Switch)?;
             }
@@ -273,6 +276,7 @@ fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<
 }
 
 fn forget(ctx: &super::Ctx<'_>, bot: &Bot) -> rusqlite::Result<()> {
+    let browser = super::browser::holder_id(ctx)?;
     ctx.db.execute("UPDATE browser_box_cleanup SET pending=1,remove_network=1,remove_profile=1,deleted=1 WHERE bot=?1", [&bot.id])?;
     rules::stop(ctx, bot, rules::Why::Removed)?;
     missions::stop(ctx, &bot.id)?;
@@ -294,6 +298,7 @@ fn forget(ctx: &super::Ctx<'_>, bot: &Bot) -> rusqlite::Result<()> {
         rusqlite::params![bot.id, ctx.now],
     )?;
     super::quota_fallback::forget(ctx.db, &bot.id)?;
+    super::browser::removed(ctx, &bot.id, browser.as_deref())?;
     Ok(())
 }
 
@@ -1260,6 +1265,29 @@ mod tests {
             "SELECT (SELECT count(*) FROM bot_fallback_off)+(SELECT count(*) FROM bot_state WHERE key LIKE 'quota_fallback:%')",
             [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn removing_the_browser_bot_gives_the_browser_back_to_the_main_bot() {
+        let (_scratch, history) = testing::journal(&["Main", "Shop", "Infra"]);
+        let data = history.file().parent().unwrap().to_path_buf();
+        crate::browser_box::set_holder(&data, Some(&testing::id_of("Shop"))).unwrap();
+        let notices = |name: &str| -> Vec<String> {
+            let db = history.db().unwrap();
+            let mut s = db.prepare("SELECT text FROM bot_outbox WHERE bot=?1 AND cause='notice' ORDER BY id").unwrap();
+            s.query_map([testing::id_of(name)], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        // Removing another bot changes nothing.
+        let infra = testing::bot(&history, "Infra");
+        crate::bots::write(&history, |ctx| forget(ctx, &infra)).unwrap();
+        assert_eq!(crate::browser_box::settings(&data).bot, Some(testing::id_of("Shop")));
+        assert!(notices("Main").is_empty());
+        let shop = testing::bot(&history, "Shop");
+        crate::bots::write(&history, |ctx| forget(ctx, &shop)).unwrap();
+        assert_eq!(crate::browser_box::settings(&data).bot, None);
+        let main = crate::browser_box::holder(&history.db().unwrap(), &data).unwrap().unwrap();
+        assert_eq!(main.name, "Main");
+        assert_eq!(notices("Main"), vec![crate::bots::browser::given_note()]);
     }
 
     #[test]

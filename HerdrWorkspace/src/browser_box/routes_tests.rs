@@ -248,7 +248,7 @@ async fn holding_control_pauses_the_tool() {
     send(call(7, "while held")).await;
     assert_eq!(
         recv().await["result"]["content"][0]["text"],
-        "A person has control of the browser; wait and try again."
+        "The person has taken over the browser. Wait, or ask them to hand it back."
     );
     held.close(None).await.unwrap();
     drop(held);
@@ -376,4 +376,28 @@ async fn password_import_is_refused_while_the_box_is_off() {
     let body = json!({"logins":[{"url":"https://example.com/","username":"alice","password":"x"}]});
     let (status, answer) = r.post(&format!("/api/browser-boxes/{}/passwords", r.bot), body).await;
     assert_eq!((status, answer["error"].as_str()), (409, Some("The browser box is off on this server.")));
+}
+
+#[tokio::test]
+async fn the_person_gives_the_browser_to_another_bot_and_back() {
+    let rig = rig("Jarvis", true).await;
+    let data = rig.w.history.file().parent().unwrap().to_path_buf();
+    rig.w.browser_boxes.set_present(crate::browser_box::present(rig.w.history.clone(), data.clone()));
+    // A second bot on the same server.
+    let shop = crate::bots::Registration { id: id_of("Shop"), name: Some("Shop".into()), main: Some(false), template: Some("fixture".into()), model: Some(String::new()), ..Default::default() };
+    crate::bots::register(&rig.w.history.db().unwrap(), &shop, 5).unwrap().unwrap();
+    assert_eq!(rig.get("/api/browser-box").await.1["bot"], json!(rig.bot));
+    let (code, given) = rig.post("/api/browser-box/bot", json!({"bot": id_of("Shop")})).await;
+    assert_eq!((code, given["bot"].clone()), (200, json!(id_of("Shop"))));
+    // The holder alone, without probing the runtime.
+    assert_eq!(rig.get("/api/browser-box/bot").await, (200, json!({"bot": id_of("Shop")})));
+    assert_eq!(crate::browser_box::settings(&data).bot, Some(id_of("Shop")));
+    // The old holder cannot open its desktop any more.
+    let (code, refused) = rig.post(&format!("/api/browser-boxes/{}", rig.bot), json!({"control":false})).await;
+    assert_eq!(code, 409);
+    assert_eq!(refused["error"], "Only one bot on this server has the browser: Shop. Hand browser work to Shop.");
+    assert_eq!(rig.post("/api/browser-box/bot", json!({"bot": "no-such-bot"})).await.0, 404);
+    let (code, back) = rig.post("/api/browser-box/bot", json!({"bot": null})).await;
+    assert_eq!((code, back["bot"].clone()), (200, json!(rig.bot)));
+    assert_eq!(crate::browser_box::settings(&data).bot, None);
 }

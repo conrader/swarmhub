@@ -1675,6 +1675,8 @@ async fn send_message(
         instruction.is_some(),
         &files,
     )?;
+    // The person asked this agent for something: a bot may take its browser back from a take-over.
+    browser_box::person_wrote(&agent.display_name());
     let mut prompt = base.unwrap_or(text);
     if let (Some(instruction), Some(token)) = (instruction, token) {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));

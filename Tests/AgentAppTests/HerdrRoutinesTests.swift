@@ -10,11 +10,23 @@ import Testing
         let store = AppStore(storeURL: temporaryStore(), autoStart: false,
                              keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         let bot = Bot(name: "Ada", backend: .herdr)
-        store.bots = [bot]
+        let other = Bot(name: "Bo", backend: .herdr)
+        bot.canManageBots = true
+        store.bots = [bot, other]
         store.selectedBot = bot
         store.showInfo = false
         let tabs = store.infoTabs(for: bot)
         #expect(tabs == [.overview, .approvals, .routines, .model, .team, .skills, .media, .desktop])
+        // One browser per server: only the main bot shows the Desktop tab, unless the server named another bot.
+        #expect(!store.infoTabs(for: other).contains(.desktop))
+        store.browserBoxBots[store.herdrServer(for: other).id] = .bot(other.id.uuidString.lowercased())
+        #expect(store.infoTabs(for: other).contains(.desktop) && !store.infoTabs(for: bot).contains(.desktop))
+        // No main bot: nobody. An older server gives every bot a box.
+        store.browserBoxBots[store.herdrServer(for: other).id] = .bot(nil)
+        #expect(!store.infoTabs(for: other).contains(.desktop) && !store.infoTabs(for: bot).contains(.desktop))
+        store.browserBoxBots[store.herdrServer(for: other).id] = .everyBot
+        #expect(store.infoTabs(for: other).contains(.desktop) && store.infoTabs(for: bot).contains(.desktop))
+        store.browserBoxBots = [:]
         #expect(AppCommand.routines.isEnabled(in: store))
         AppCommand.routines.performWorkspaceAction(in: store)
         #expect(store.showInfo && store.visibleInfoTab(for: bot) == .routines)
