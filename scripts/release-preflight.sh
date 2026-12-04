@@ -120,9 +120,16 @@ if wanted privacy; then
     TERMS_FILE="${SWARMHUB_PRIVATE_TERMS:-$HOME/.config/swarmhub/private-terms}"
     [[ ! -s "$TERMS_FILE" ]] || grep -v '^[[:space:]]*\(#\|$\)' "$TERMS_FILE" >> "$TERMS"
     [[ -z "${SWARMHUB_PRIVATE_TERMS_LIST:-}" ]] || printf '%s\n' "$SWARMHUB_PRIVATE_TERMS_LIST" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' >> "$TERMS"
-    # Committed and uncommitted changes alike: what a commit of this tree would publish.
-    git diff -U0 --no-color --no-ext-diff "$BASE" -- . ':(exclude)*.lock' ':(exclude)HerdrWorkspace/web/vendor' > "$LOGS/added.diff"
-    python3 - "$LOGS/added.diff" "$TERMS" > "$LOGS/privacy.log" 2>/dev/null <<'PY'
+    # Committed and uncommitted changes alike: what a commit of this tree would publish. A base git cannot read
+    # (a mistyped SWARMHUB_PREFLIGHT_BASE, a shallow clone without tags) is a failure, never a pass.
+    if ! git diff -U0 --no-color --no-ext-diff "$BASE" -- . ':(exclude)*.lock' ':(exclude)HerdrWorkspace/web/vendor' \
+        > "$LOGS/added.diff" 2> "$LOGS/diff.err"; then
+      fail "privacy: git could not compare with $BASE: $(head -n 1 "$LOGS/diff.err" | cut -c1-200)"
+      BASE=""
+    fi
+  fi
+  if [[ -n "$BASE" ]]; then
+    python3 - "$LOGS/added.diff" "$TERMS" > "$LOGS/privacy.log" 2> "$LOGS/privacy.err" <<'PY'
 import re, sys
 diff, terms = sys.argv[1], sys.argv[2]
 words = [line.strip() for line in open(terms, encoding="utf-8") if line.strip()]
@@ -135,7 +142,7 @@ secrets = [
     ("a Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("a private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
 ]
-pattern = re.compile("|".join(re.escape(word) for word in words), re.IGNORECASE) if words else None
+patterns = [re.compile(re.escape(word), re.IGNORECASE) for word in words]
 path, line_no, found = None, 0, 0
 for raw in open(diff, encoding="utf-8", errors="replace"):
     if raw.startswith("+++ "):
@@ -148,22 +155,23 @@ for raw in open(diff, encoding="utf-8", errors="replace"):
     if raw.startswith("+") and path:
         text = raw[1:]
         hits = [name for name, secret in secrets if secret.search(text)]
-        if pattern and (word := pattern.search(text)):
-            hits.append("the private word '%s'" % word.group(0))
+        # Never the word itself: this output goes into logs and chats. Its line number in the list says which.
+        hits += ["private word #%d of the list" % (index + 1) for index, word in enumerate(patterns) if word.search(text)]
         for hit in hits:
             found += 1
             print("%s:%d holds %s" % (path, line_no, hit))
         line_no += 1
-sys.exit(1 if found else 0)
+# 3: something private was found. Any other failure (1 from an exception, 2 from usage) is the check failing.
+sys.exit(3 if found else 0)
 PY
     status=$?
     if (( status == 0 )); then
       if [[ -s "$TERMS" ]]; then ok "privacy: nothing private added since $BASE ($(wc -l < "$TERMS" | tr -d ' ') private words checked)"
       else ok "privacy: no secrets added since $BASE (no private word list: set SWARMHUB_PRIVATE_TERMS or create $TERMS_FILE to check names too)"; fi
-    elif (( status == 1 )); then
+    elif (( status == 3 )); then
       while IFS= read -r hit; do fail "privacy: $hit; remove it before the release (the release's privacy gate stops on it)."; done < "$LOGS/privacy.log"
     else
-      fail "privacy: the check could not run (python3 exit $status)."
+      fail "privacy: the check could not run (python3 exit $status): $(tail -n 1 "$LOGS/privacy.err" | cut -c1-200)"
     fi
   fi
 fi
@@ -182,14 +190,23 @@ if wanted image; then
   else
     DIGEST="${IMAGE#*@}"
     ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json"
+    # Only GHCR's own "no such image" (404) or a missing architecture fails; anything that keeps the question
+    # open (no network, no token, a registry error) is a SKIP with what happened.
     TOKEN="$(curl -fsS --max-time 20 "https://ghcr.io/token?scope=repository:$REPO_NAME:pull" 2> "$LOGS/token.err" \
       | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' 2>/dev/null)"
-    CODE="$(curl -sS --max-time 30 -o "$LOGS/index.json" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" \
-      "https://ghcr.io/v2/$REPO_NAME/manifests/$DIGEST" 2> "$LOGS/index.err")"
-    if [[ "$CODE" == 000 ]]; then
-      skip "image: GHCR could not be reached (offline?), so ${DIGEST:0:19}… was not looked up: $(head -n 1 "$LOGS/index.err" "$LOGS/token.err" 2>/dev/null | grep -v '^==' | grep -m1 . | cut -c1-120)"
+    CODE=""
+    if [[ -n "$TOKEN" ]]; then
+      CODE="$(curl -sS --max-time 30 -o "$LOGS/index.json" -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H "Accept: $ACCEPT" \
+        "https://ghcr.io/v2/$REPO_NAME/manifests/$DIGEST" 2> "$LOGS/index.err")"
+    fi
+    if [[ -z "$TOKEN" ]]; then
+      skip "image: no GHCR pull token (offline, or GHCR refused: $(head -n 1 "$LOGS/token.err" | cut -c1-120)), so ${DIGEST:0:19}… was not looked up."
+    elif [[ "$CODE" == 000 ]]; then
+      skip "image: GHCR could not be reached, so ${DIGEST:0:19}… was not looked up: $(head -n 1 "$LOGS/index.err" | cut -c1-120)"
+    elif [[ "$CODE" == 404 ]]; then
+      fail "image: GHCR has no image $REPO_NAME@${DIGEST:0:19}… (HTTP 404); push it with HerdrWorkspace/browser-box/publish.sh before merging, or leave the Browser Box change out of main."
     elif [[ "$CODE" != 200 ]]; then
-      fail "image: GHCR has no image $REPO_NAME@${DIGEST:0:19}… (HTTP $CODE); push it with HerdrWorkspace/browser-box/publish.sh before merging, or leave the Browser Box change out of main."
+      skip "image: GHCR answered HTTP $CODE for $REPO_NAME@${DIGEST:0:19}…, so it was not confirmed; look again later."
     else
       MISSING="$(python3 - "$LOGS/index.json" <<'PY'
 import json, sys
@@ -224,13 +241,14 @@ if wanted swift; then
   elif ! command -v swift >/dev/null 2>&1; then
     fail "swift: swift is not installed here; the app's build was not checked."
   else
-    SWIFT_ARGS=()
-    [[ "${SWARMHUB_PREFLIGHT_SWIFT:-}" != release ]] || SWIFT_ARGS=(-c release)
+    # A plain string, not an array: an empty array under `set -u` stops macOS's bash 3.2.
+    SWIFT_ARGS=""
+    [[ "${SWARMHUB_PREFLIGHT_SWIFT:-}" != release ]] || SWIFT_ARGS="-c release"
     # shellcheck disable=SC2086
-    if swift build ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} ${SWARMHUB_PREFLIGHT_SWIFT_FLAGS:-} > "$LOGS/swift.log" 2>&1; then
-      ok "swift: swift build ${SWIFT_ARGS[*]}"
+    if swift build $SWIFT_ARGS ${SWARMHUB_PREFLIGHT_SWIFT_FLAGS:-} > "$LOGS/swift.log" 2>&1; then
+      ok "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS}"
     else
-      fail "swift: swift build ${SWIFT_ARGS[*]} failed: $(first_error "$LOGS/swift.log")"
+      fail "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS} failed: $(first_error "$LOGS/swift.log")"
     fi
   fi
 fi

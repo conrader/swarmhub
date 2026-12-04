@@ -103,10 +103,6 @@ extension ChatMessage {
         if role == .user, let request = metadata[GoalKey.request] { return request }
         if role == .user, let prefix = metadata[HelperGuidanceKey.prefix] { return prefix + "\n" + content }
         guard role == .user, let quote = metadata[ChoiceReply.quoteKey] else { return content }
-        // The card's default, sent by the app when its deadline passed: the bot learns nobody clicked it.
-        if let caption = ChoiceReply.automaticCaption(self) {
-            return "In reply to “\(quote)”\n\(content)\n(\(caption): the person did not answer the card in time, so SwarmHub sent its default.)"
-        }
         return "In reply to “\(quote)”\n\(content)"
     }
 

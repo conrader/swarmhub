@@ -1,0 +1,37 @@
+# The checks a pull request must pass before it is merged: the release build of the workspace server (0.8.150 was
+# blocked for hours by a merge that broke it), its unit tests, and the release preflight's quick checks.
+# Swift (the Mac app) needs macOS and is left to scripts/release-preflight.sh on a Mac; the private-terms list is
+# not in the repository, so the privacy check here only looks for tokens and keys.
+name: PR checks
+on:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the preflight compares with the last release tag
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: HerdrWorkspace
+      - name: Release build (as the release makes it)
+        working-directory: HerdrWorkspace
+        run: cargo build --release --locked
+      - name: Unit tests (the tests/ end-to-end suites need a running workspace and are not run here)
+        working-directory: HerdrWorkspace
+        run: cargo test --locked --bin swarmhub-herdr
+      - name: Release preflight, quick checks
+        env:
+          SWARMHUB_PREFLIGHT_SKIP: cargo,swift
+          SWARMHUB_PREFLIGHT_BASE: origin/${{ github.base_ref }}
+        run: bash scripts/release-preflight.sh
+      - name: Preflight's own tests
+        run: python3 -m unittest discover -s scripts -p 'test_release_preflight.py'
