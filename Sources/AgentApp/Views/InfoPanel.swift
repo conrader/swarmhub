@@ -112,6 +112,7 @@ struct InfoPanel: View {
                 .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
         case .skills: HerdrSkillsPanel(bot: bot, preset: skillsPreset)
         case .media: MediaTabView(bot: bot)
+        case .desktop: BrowserBoxPanel(bot: bot)
         }
     }
 

@@ -164,6 +164,7 @@ fn save(ctx: &super::Ctx<'_>, wanted: &Registration) -> rusqlite::Result<Result<
 }
 
 fn forget(ctx: &super::Ctx<'_>, bot: &Bot) -> rusqlite::Result<()> {
+    ctx.db.execute("UPDATE browser_box_cleanup SET pending=1,remove_network=1,remove_profile=1,deleted=1 WHERE bot=?1", [&bot.id])?;
     rules::stop(ctx, bot, rules::Why::Removed)?;
     missions::stop(ctx, &bot.id)?;
     ctx.db.execute(
@@ -211,17 +212,24 @@ async fn sync(State(w): State<Workspace>, bytes: Bytes) -> Response {
                     Err(why) => return Ok(Err(format!("{} ({why})", bot.id))),
                 }
             }
+            let mut removed = Vec::new();
             if wanted.replace {
                 for bot in super::all(ctx.db)? {
                     if !kept.contains(&bot.id) {
                         forget(ctx, &bot)?;
+                        removed.push(bot.id);
                     }
                 }
             }
-            Ok(Ok(directory(ctx.db)?))
+            Ok(Ok((directory(ctx.db)?, removed)))
         })
         .map_err(storage)?
         .map_err(|why| invalid(&format!("This bot could not be saved: {why}")))?;
+        let (saved, removed) = saved;
+        // The removal has committed: a removed bot's browser box, network and profile go with it.
+        for bot in removed {
+            crate::browser_box::finish_bot_removal(w.clone(), bot);
+        }
         desk::kick();
         Ok(Json(saved).into_response())
     })())
@@ -261,9 +269,11 @@ fn for_bot<T>(
 
 async fn remove(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
     answered((|| {
-        for_bot(&w, &id, forget)?;
+        let bot = for_bot(&w, &id, |ctx, bot| forget(ctx, bot).map(|()| bot.id.clone()))?;
+        // The removal has committed: the bot's browser box, network and profile go with it.
+        crate::browser_box::finish_bot_removal(w.clone(), bot.clone());
         desk::kick();
-        Ok(Json(json!({"removed":id.to_ascii_lowercase()})).into_response())
+        Ok(Json(json!({"removed":bot})).into_response())
     })())
 }
 

@@ -1,0 +1,90 @@
+"""Private stateful Docker CLI fixture for the Rust browser lifecycle tests."""
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(os.environ["SWARMHUB_FAKE_DIR"])
+objects = root / "fake-docker"
+objects.mkdir(exist_ok=True)
+args = sys.argv[1:]
+
+
+def fail(message):
+    print("Error response from daemon: " + message, file=sys.stderr)
+    sys.exit(1)
+
+
+def load(kind, key):
+    for path in objects.glob(kind + "-*.json"):
+        obj = json.loads(path.read_text())
+        if key in (obj["Name"].lstrip("/"), obj.get("Id")):
+            return path, obj
+    fail("No such " + kind + ": " + key)
+
+
+def save(path, obj):
+    tmp = path.with_suffix("." + str(os.getpid()))
+    tmp.write_text(json.dumps(obj))
+    tmp.replace(path)
+
+
+def values(flag):
+    return [args[n+1] for n, value in enumerate(args[:-1]) if value == flag]
+
+
+def labels():
+    return dict(item.split("=", 1) for item in values("--label"))
+
+
+if args[0] == "create":
+    name = values("--name")[0]
+    kind = "container"
+elif args[:2] in (["network", "create"], ["volume", "create"]):
+    name = args[-1]
+    kind = args[0]
+else:
+    name = None
+
+if name:
+    path = objects / (kind + "-" + name + ".json")
+    if path.exists() and kind != "volume":
+        fail(name + " already exists")
+    identifier = os.urandom(32).hex()
+    if kind == "container":
+        obj = {"Name": "/" + name, "Id": identifier, "Config": {"Labels": labels()},
+               "State": {"Running": False}}
+        if labels().get("io.swarmhub.browser.role") == "door":
+            with (root / "envlog").open("a") as out:
+                print(*(os.environ.get("SWARMHUB_SECRET_" + role, "")
+                        for role in ("VIEW", "CONTROL", "TOOL")), file=out)
+    elif kind == "network":
+        obj = {"Name": name, "Id": identifier, "Labels": labels(), "Driver": "bridge",
+               "Internal": "--internal" in args, "Ingress": False, "ConfigOnly": False,
+               "Attachable": False, "ConfigFrom": {"Network": ""}, "Scope": "local",
+               "EnableIPv4": True, "EnableIPv6": False, "IPAM": {"Driver": "default", "Options": None},
+               "Options": dict(o.split("=", 1) for o in values("-o")), "Containers": {}}
+    else:
+        obj = {"Name": name, "Labels": labels(), "Driver": "local", "Scope": "local", "Options": None}
+    if not path.exists():
+        save(path, obj)
+    print(name if kind == "volume" else identifier)
+elif args[0] == "ps":
+    prefix, key, workspace = values("--filter")[0].split("=", 2)
+    assert prefix == "label"
+    for path in objects.glob("container-*.json"):
+        tags = json.loads(path.read_text())["Config"]["Labels"]
+        if tags.get(key) == workspace:
+            print(tags["io.swarmhub.browser.bot"])
+elif args[0] == "start":
+    path, obj = load("container", args[-1])
+    obj["State"]["Running"] = True
+    save(path, obj)
+elif args[0] in ("stop", "rm"):
+    path, obj = load("container", args[-1])
+    path.unlink()
+elif len(args) > 2 and args[0] in ("network", "volume") and args[1] == "rm":
+    path, obj = load(args[0], args[-1])
+    path.unlink()
+else:
+    fail("unexpected Docker invocation: " + " ".join(args))

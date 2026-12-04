@@ -1,0 +1,108 @@
+#!/bin/bash
+# Starts the private desktop of one browser box: Xvfb, Chrome, two x11vnc
+# (view-only :5900, control :5901) and the tool port :5902 (Playwright MCP over stdio).
+set -u
+# `--tmpfs /home/browser` may be mounted root-owned; fall back to a writable /tmp home.
+export HOME="${HOME:-/home/browser}"
+[ -w "$HOME" ] || export HOME=/tmp/home
+export DISPLAY=:1
+export XAUTHORITY="$HOME/.Xauthority"
+
+mkdir -p /tmp/.X11-unix "$HOME" 2>/dev/null || true
+cookie="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+rm -f "$XAUTHORITY"
+xauth -f "$XAUTHORITY" add :1 . "$cookie"
+
+pids=()
+cleanup() { kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; exit 0; }
+trap cleanup TERM INT
+
+Xvfb :1 -nolisten tcp -screen 0 1280x800x24 -auth "$XAUTHORITY" &
+pids+=($!)
+for _ in $(seq 1 600); do
+  [ -S /tmp/.X11-unix/X1 ] && break
+  sleep 0.1
+done
+[ -S /tmp/.X11-unix/X1 ] || { echo "box-init: Xvfb did not open its display within 60 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+
+CHROME_FLAGS=(
+  --user-data-dir=/profile
+  --password-store=basic
+  --remote-debugging-address=127.0.0.1
+  --remote-debugging-port=9222
+  --no-first-run
+  --no-default-browser-check
+  --proxy-server=http://door:3128
+  # Chrome skips the proxy for loopback by default; a page could then reach the
+  # tool/VNC/DevTools ports. Send loopback through the door too (it answers 403).
+  --proxy-bypass-list='<-loopback>'
+  --window-size=1280,800
+  --start-maximized
+  --disable-dev-shm-usage
+  # Chrome's own sandbox needs user namespaces, which `--cap-drop ALL` and the
+  # default seccomp profile refuse (checked: "Failed to move to new namespace").
+  # The container itself is the isolation boundary.
+  --no-sandbox
+)
+# Chrome is started again whenever it exits, so a crash costs the agent one call, not the box:
+# Xvfb, VNC and the tool port stay up and Playwright reconnects to the new Chrome. (Chrome 158
+# crashes, for one, on a policy-blocked chrome:// page opened while an error page is still
+# committing.) Five exits in a row, each within 10 s of its start, end the box instead.
+run_chrome() {
+  local quick=0 started child=""
+  trap '[ -n "$child" ] && kill "$child" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
+  while :; do
+    # A restarted box has a new hostname; Chrome would treat the old profile lock as foreign.
+    rm -f /profile/SingletonLock /profile/SingletonCookie /profile/SingletonSocket
+    started=$SECONDS
+    google-chrome-stable "${CHROME_FLAGS[@]}" about:blank &
+    child=$!
+    wait "$child"
+    echo "box-init: Chrome exited ($?), starting it again" >&2
+    if (( SECONDS - started < 10 )); then quick=$((quick + 1)); else quick=0; fi
+    if (( quick >= 5 )); then
+      echo "box-init: Chrome keeps exiting at start" >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+}
+run_chrome &
+pids+=($!)
+
+# Listen only on the box's address on the internal network, never on loopback, so
+# nothing running in Chrome can connect to the VNC and tool ports directly.
+BOX_IP="$(hostname -i | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)"
+[ -n "$BOX_IP" ] || { echo "box-init: no IPv4 address" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+DOOR_IP=""
+for _ in $(seq 1 240); do
+  DOOR_IP="$(getent ahostsv4 door | awk 'NR==1{print $1}')"
+  [ -n "$DOOR_IP" ] && break
+  sleep 0.5
+done
+[ -n "$DOOR_IP" ] || { echo "box-init: cannot resolve door" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+
+vnc() { # port, extra flags...
+  local port="$1"; shift
+  x11vnc -display :1 -auth "$XAUTHORITY" -rfbport "$port" -listen "$BOX_IP" -noipv6 -forever -shared \
+    -nopw -novncconnect -noremote -nocmds -nolookup -nosel "$@" &
+  pids+=($!)
+}
+vnc 5900 -input "" -viewonly
+vnc 5901 -input KMB
+
+# The tool port opens only once Chrome answers on its DevTools port: the bridge counts the box as
+# started when the tool port answers, and a first call before Chrome listens would fail.
+chrome_up=""
+for _ in $(seq 1 1200); do
+  (exec 3<>/dev/tcp/127.0.0.1/9222) 2>/dev/null && { chrome_up=1; break; }
+  sleep 0.1
+done
+[ -n "$chrome_up" ] || { echo "box-init: Chrome did not open its DevTools port within 120 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+
+socat TCP-LISTEN:5902,bind="$BOX_IP",range="$DOOR_IP"/32,fork,reuseaddr \
+  EXEC:"/usr/local/bin/playwright-mcp --cdp-endpoint http\://127.0.0.1\:9222" &  # socat needs ':' escaped
+pids+=($!)
+
+wait -n
+cleanup

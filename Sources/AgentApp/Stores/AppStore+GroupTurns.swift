@@ -113,7 +113,7 @@ extension AppStore {
         if Task.isCancelled || run.stopped, case .completed = end {} else if Task.isCancelled || run.stopped { end = .stoppedByUser }
         let reply = endTurnParts(assistant, end: end)
         if case .stoppedByUser = end, reply.turnState != .stopped { reply.turnState = .stopped; reply.metadata[TurnKey.why] = "stopped" }
-        let outcome = finishTurn(end, assistant: reply, bot: bot, in: group, alertPrefix: "\(bot.name): ")
+        let outcome = finishTurn(end, assistant: reply, bot: bot, in: group)
         if runningTurns[group.id]?.token == token { group.activeMemberID = nil }
         if let turn = turn(token: token) { turn.botID = nil; turn.backend = nil }
         setSteerAvailable(false, token: token)

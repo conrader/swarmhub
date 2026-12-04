@@ -69,6 +69,13 @@ import SwiftUI
                     .preferredColorScheme(AppTheme.colorScheme(for: snapshotAppearance ?? appearance))
             }
         }.defaultSize(width: 740, height: 480)
+        WindowGroup("Browser Box", for: BrowserBoxWindowRequest.self) { $request in
+            if let request {
+                BrowserBoxWindow(request: request).openingExternalLinks().environmentObject(store)
+                    .defaultAppStorage(store.defaults)
+                    .preferredColorScheme(AppTheme.colorScheme(for: snapshotAppearance ?? appearance))
+            }
+        }.defaultSize(width: 1000, height: 720)
         Window("Keyboard Shortcuts", id: KeyboardShortcutsView.windowID) {
             KeyboardShortcutsView().openingExternalLinks()
                 .preferredColorScheme(AppTheme.colorScheme(for: appearance))
