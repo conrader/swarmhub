@@ -338,6 +338,10 @@ fn full_until(quota: &Quota, now_ms: i64) -> Option<i64> {
         .max()
 }
 
+/// A Claude reading older than this is an account no agent uses any more: it neither keeps Claude working nor
+/// marks it out.
+const CLAUDE_STALE_MS: i64 = 7 * 24 * 3_600_000;
+
 /// The providers out by their saved readings, and until when (ms). Any full Codex reading counts, as it always
 /// has. Claude counts only when every Claude account read on this server is full and none buys extra usage: one
 /// account used up leaves the others' bots and helpers on Claude, and its window then resets first.
@@ -353,6 +357,9 @@ pub(crate) fn exhausted(db: &Connection, now_ms: i64) -> rusqlite::Result<Vec<(S
     for quota in &readings {
         let until = full_until(quota, now_ms);
         if quota.provider == "Claude" {
+            if now_ms - quota.updated_ms > CLAUDE_STALE_MS {
+                continue;
+            }
             let both = claude.unwrap_or(Some(i64::MAX));
             claude = Some(match (both, until) {
                 (Some(earliest), Some(until)) if !quota.extra_usage => Some(earliest.min(until)),
@@ -540,6 +547,14 @@ mod tests {
         let out = out_of_quota(&db, now).unwrap();
         assert!(is_out(&out, "swarmhub-claude") && !is_out(&out, "swarmhub-codex"));
         assert_eq!(status_event(&db, "swarmhub-claude", "Error: stream disconnected", now), None, "still needs Claude's own error");
+        // An account not read for over a week does not keep Claude working; one read lately does.
+        let mut db_rw = crate::history::connection(history.file()).unwrap();
+        let mut stale = merge_claude(None, &who("B", false), &full(40)["rate_limits"], now - CLAUDE_STALE_MS - 1).unwrap();
+        upsert_on(&mut db_rw, &launch, &key("Claude", Some("B")), false, |_| Some(stale.clone())).unwrap();
+        assert!(is_out(&out_of_quota(&db, now).unwrap(), "swarmhub-claude"), "stale non-full B, current full A");
+        stale.updated_ms = now - 1;
+        upsert_on(&mut db_rw, &launch, &key("Claude", Some("B")), false, |_| Some(stale.clone())).unwrap();
+        assert!(!is_out(&out_of_quota(&db, now).unwrap(), "swarmhub-claude"), "fresh non-full B");
         // Extra usage keeps a full account working.
         save_claude(history.file(), &launch, &full(100), &who("B", true)).unwrap();
         assert!(!is_out(&out_of_quota(&db, now).unwrap(), "swarmhub-claude"));

@@ -725,6 +725,9 @@ fn run_bounded(mut command: std::process::Command, wait: std::time::Duration) ->
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
+    // Anything the command left behind in its group goes with it.
+    // SAFETY: the group id is the reaped child's own; with no member left this is ESRCH and harmless.
+    unsafe { libc::killpg(group, libc::SIGKILL) };
     let left = deadline.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_secs(1));
     let text = output.recv_timeout(left).map_err(|_| "The command's output did not end.")?;
     if !status.success() {
@@ -1495,6 +1498,14 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         // SAFETY: signal 0 only asks whether the process still exists.
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the grandchild was ended with the group");
+
+        let mut left = std::process::Command::new("/bin/sh");
+        left.arg("-c").arg(format!("sleep 30 >/dev/null & echo $! > '{}'", pid_file.display()));
+        super::run_bounded(left, std::time::Duration::from_secs(5)).unwrap();
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // SAFETY: signal 0 only asks whether the process still exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "a leftover after a normal exit is ended too");
 
         let mut quick = std::process::Command::new("/bin/sh");
         quick.arg("-c").arg("echo '{\"ok\":1}'");
