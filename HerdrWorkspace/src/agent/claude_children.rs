@@ -308,6 +308,10 @@ fn apply(journal: &Path, key: &str, e: &Value) -> rusqlite::Result<()> {
                     if let Some(model) = text(&result["resolvedModel"], 120) {
                         row.model = Some(model);
                     }
+                    // A foreground call returns when its sub-agent is done, even if its start and stop were lost.
+                    if result["status"] == "completed" {
+                        row.ended.get_or_insert_with(history::now);
+                    }
                 })?;
             }
         }
@@ -472,6 +476,27 @@ mod tests {
         assert_eq!((real["task"].as_str(), real["reply"].as_str()), (Some("Find the release notes"), Some("Found three notes.")));
         let (created, completed) = (real["created_ms"].as_i64().unwrap(), real["completed_ms"].as_i64().unwrap());
         assert!(completed > created, "its duration runs from SubagentStart to SubagentStop: {created}..{completed}");
+    }
+
+    /// A foreground Agent call whose SubagentStart was lost: its stop adds nothing, so the completed receipt
+    /// closes the row it creates instead of leaving it working for ever.
+    #[test]
+    fn a_completed_agent_receipt_closes_a_sub_agent_whose_start_was_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = journal_with_launch(&tmp);
+        let event = |v: Value| apply(&path, "owner", &v).unwrap();
+        event(json!({"session_id":"session","hook_event_name":"SubagentStop","agent_id":"lost","last_assistant_message":"Done."}));
+        event(json!({"session_id":"session","hook_event_name":"PostToolUse","tool_name":"Agent","tool_use_id":"toolu_2",
+                     "tool_input":{"description":"Check links","prompt":"Check the links"},
+                     "tool_response":{"agentId":"lost","status":"completed"}}));
+        event(json!({"session_id":"session","hook_event_name":"PostToolUse","tool_name":"Agent","tool_use_id":"toolu_3",
+                     "tool_input":{"description":"Watch CI","prompt":"Watch CI","run_in_background":true},
+                     "tool_response":{"agentId":"background","status":"async_launched"}}));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let state = |id: &str| db.query_row("SELECT json_extract(summary,'$.state') FROM claude_children WHERE thread=?1",
+                                            [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!(state("lost"), "finished");
+        assert_eq!(state("background"), "working");
     }
 
     #[test]
