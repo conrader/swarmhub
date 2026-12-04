@@ -249,8 +249,8 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
     })
 }
 
-/// The person stopped this agent, or ended it: the exchanges its bot is part of end, and the bots that waited
-/// are told.
+/// The person stopped this agent, or ended it: the asks its bot is part of end, and the bots that waited are
+/// told. Its open hand-offs stay open, and one it received is given back to it on its next turn.
 pub(crate) fn stopped_agent(w: &Workspace, agent: &Terminal) {
     let Some(key) = agent.launch_key() else {
         return;
@@ -261,7 +261,7 @@ pub(crate) fn stopped_agent(w: &Workspace, agent: &Terminal) {
     let _ = super::write(&w.history, |ctx| {
         if let Who::Bot(bot) = super::of_launch(ctx.db, key)? {
             rules::floor(ctx, key)?;
-            rules::stop(ctx, &bot, rules::Why::Person)?;
+            rules::stop(ctx, &bot, rules::Why::Session)?;
         }
         Ok(())
     });
@@ -677,6 +677,7 @@ fn mergeable_behind(db: &rusqlite::Connection, bot: &str, carrier: i64) -> rusql
 const DEFERRED_MS: i64 = 6 * 60 * 60 * 1_000;
 const DEFERRED_LEAD: &str = "Messages from other bots (no reply needed):\n\n";
 const NOTICES_LEAD: &str = "SwarmHub notices (no reply needed):\n\n";
+const GIVEN_BACK_GROUP: &str = "Open hand-offs given back to you after your session ended (they need your report):\n\n";
 const DEFERRED_END: &str = "\n\n---\n\n";
 const TASK_LEAD: &str = "Your task:\n\n";
 
@@ -695,7 +696,7 @@ fn defused(text: &str) -> String {
             let bare = line.trim();
             if bare == "---" {
                 "- - -".to_owned()
-            } else if ["FIRST run:", DEFERRED_LEAD.trim_end(), NOTICES_LEAD.trim_end(), TASK_LEAD.trim_end()]
+            } else if ["FIRST run:", DEFERRED_LEAD.trim_end(), NOTICES_LEAD.trim_end(), GIVEN_BACK_GROUP.trim_end(), TASK_LEAD.trim_end()]
                 .iter()
                 .any(|lead| bare.starts_with(lead))
             {
@@ -711,12 +712,15 @@ fn defused(text: &str) -> String {
 /// `request` with the deferred texts in front: tells from bots, then SwarmHub's own notices (empty groups are
 /// left out), then the task under its own header. A hand-off's `FIRST run:` line stays the first line.
 fn with_deferred(request: &str, texts: &[&str]) -> String {
+    let (given_back, texts): (Vec<&str>, Vec<&str>) =
+        texts.iter().partition(|text| text.starts_with(notes::GIVEN_BACK_LEAD));
     let (notices, tells): (Vec<&str>, Vec<&str>) =
-        texts.iter().partition(|text| text.starts_with(notes::SERVER_LEAD));
+        texts.into_iter().partition(|text| text.starts_with(notes::SERVER_LEAD));
     let group = |lead: &str, texts: Vec<&str>| {
         (!texts.is_empty()).then(|| format!("{lead}{}", texts.iter().map(|t| defused(t)).collect::<Vec<_>>().join("\n\n")))
     };
-    let groups: Vec<String> = [group(DEFERRED_LEAD, tells), group(NOTICES_LEAD, notices)].into_iter().flatten().collect();
+    let groups: Vec<String> = [group(GIVEN_BACK_GROUP, given_back), group(DEFERRED_LEAD, tells), group(NOTICES_LEAD, notices)]
+        .into_iter().flatten().collect();
     let block = format!("{}{DEFERRED_END}{TASK_LEAD}", groups.join("\n\n"));
     match request.split_once('\n').filter(|(line, _)| line.starts_with("FIRST run: ")) {
         Some((first, rest)) => format!("{first}\n{block}{rest}"),
@@ -785,8 +789,11 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     };
     // An old deferred row goes alone, with a fresh delivery window of its own.
     let _ = db.execute(
+        // A hand-off given back after a session ended waits for the bot's next turn however long that takes:
+        // it never starts a session that the person stopped.
         "UPDATE bot_outbox SET state='pending',give_up_ms=?1+(give_up_ms-created_ms)
-         WHERE state='deferred' AND created_ms<=?1-?2",
+         WHERE state='deferred' AND created_ms<=?1-?2
+           AND NOT EXISTS (SELECT 1 FROM bot_handoff_resume WHERE outbox=bot_outbox.id)",
         params![now(), DEFERRED_MS],
     );
     if completions::has_unstaged(&db).unwrap_or(false) {
