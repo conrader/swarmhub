@@ -389,7 +389,7 @@ private let listingJSON = """
     let store = helperStore()
     let server = HerdrServer(id: "remote", name: "Studio", kind: .ssh, address: HerdrServer.loopback(port: 8787),
                              sshHost: "studio.test", sshUser: "deployed")
-    store.saveHerdrServer(server, token: "workspace-token")
+    store.addLegacyHerdrServer(server, token: "workspace-token")
     let remote = Bot(name: "Remote", backend: .herdr), peer = Bot(name: "Peer", backend: .herdr)
     let local = Bot(name: "Local", backend: .herdr)
     store.bots = [remote, peer, local]

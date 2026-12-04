@@ -39,7 +39,7 @@ import Testing
         let sample = Bot(name: "Sample", backend: .mock)
         store.bots = [open, background, ownAgent, remote, sample]
         let other = HerdrServer(id: "other", name: "Other", kind: .address, address: "http://127.0.0.1:1")
-        store.saveHerdrServer(other, token: nil)
+        store.addLegacyHerdrServer(other, token: nil)
         store.setHerdrServer(other.id, for: remote)
         store.setHerdrServer(other.id, for: sample)
         let serverID = store.herdrServer(for: open).id
@@ -165,7 +165,7 @@ import Testing
         let local = Bot(name: "Local", backend: .herdr), remote = Bot(name: "Remote", backend: .herdr)
         store.bots = [local, remote]
         let ssh = HerdrServer(id: "ssh", name: "SSH", kind: .ssh, address: HerdrServer.loopback(port: 9_000), sshHost: "remote.example")
-        store.saveHerdrServer(ssh, token: nil)
+        store.addLegacyHerdrServer(ssh, token: nil)
         store.setHerdrServer(ssh.id, for: remote)
         let localID = store.herdrServer(for: local).id
         #expect(store.herdrHelperWatch() == [localID: false])
@@ -308,7 +308,7 @@ import Testing
             return (404, [:])
         }
         let server = HerdrServer(id: "remote", name: "Remote host", kind: .address, address: "http://\(http.host)")
-        store.saveHerdrServer(server, token: nil)
+        store.addLegacyHerdrServer(server, token: nil)
         store.setHerdrServer(server.id, for: remote)
         store.herdrClientSetup = { $0.session = http.session }
         #expect(store.herdrHelperOverview.checking == [server])

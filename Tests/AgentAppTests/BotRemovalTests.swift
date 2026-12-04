@@ -155,7 +155,9 @@ private final class RemovalBridge: @unchecked Sendable {
     @Test func deletingABotEndsItsAgentsAcrossGroupsIncludingADeletedGroup() async throws {
         let bridge = RemovalBridge(), store = makeStore(bridge)
         let previousHost = RemovalBridge(), previousConnection = previousHost.session()
-        store.saveHerdrServer(.init(id: "former", name: "Former host", kind: .address, address: previousConnection.address), token: "t")
+        // A list an older build left with two servers (one server keeps no second one through `saveHerdrServer`).
+        let formerHost = HerdrServer(id: "former", name: "Former host", kind: .address, address: previousConnection.address)
+        store.saveHerdrServers(store.herdrServers + [formerHost]); store.setHerdrToken("t", for: formerHost)
         let primarySetup = store.herdrClientSetup
         store.herdrClientSetup = { client in
             if client.baseURL.absoluteString == previousConnection.address { client.session = previousConnection.session }

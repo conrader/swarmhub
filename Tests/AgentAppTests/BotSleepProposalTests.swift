@@ -57,7 +57,8 @@ private func fence(_ fields: String) -> String {
     let archive = Bot(name: "Archive", backend: .herdr)
     archive.archivedMembers = []
     let other = HerdrServer(id: "other", name: "Other", kind: .address, address: server.address)
-    store.saveHerdrServer(other, token: UUID().uuidString)
+    // A list an older build left with two servers (one server keeps no second one through `saveHerdrServer`).
+    store.saveHerdrServers(store.herdrServers + [other]); store.setHerdrToken(UUID().uuidString, for: other)
     store.defaults.set(other.id, forKey: HerdrServer.botKey(foreign.id))
     store.bots += [peer, asleep, demo, foreign, archive]
     let reply = ChatMessage(role: .assistant, content: fence(#""bots":["Owner","Writer","Research","Missing","Demo","Remote","Archive"],"sleeping":true,"decision":"decided""#))

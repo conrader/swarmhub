@@ -93,7 +93,7 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(two.backend == .herdr && !two.canManageBots && store.herdrTemplate(for: two) == "two" && store.herdrModel(for: two) == HerdrModelChoice.recommended, "an explicitly added bot uses its agent’s recommendation")
     #expect(store.herdrServers == [server] && keys.key(for: "herdr") == "read-from-server" && FirstRun.state(store.defaults) == .done)
     #expect(store.herdrLanding?.bot == ada.id && store.herdrFirstReplyHint(for: ada) == WizardCopy.firstReply("Ada"), "no agent runs for it yet, so the first reply takes longer")
-    #expect(!FirstRun.needsWizard(defaults: store.defaults, bots: store.bots) && store.wizardStart().step == .welcome && store.setupAddsServer, "set up: the wizard now opens only to add a server")
+    #expect(!FirstRun.needsWizard(defaults: store.defaults, bots: store.bots) && store.wizardStart().step == .mainBot && !store.setupAddsServer, "set up: one server, so the wizard opens on it and never adds another")
     #expect(throws: AppStore.SetupCommitError.nothingChosen) { try store.commitSetupWizard(server: server, key: nil, main: main, more: [], offer: serverOffer) }
     #expect(store.bots.count == 2, "the same button twice makes no second main bot")
     ada.messages.append(ChatMessage(role: .user, content: "hi")); #expect(store.herdrFirstReplyHint(for: ada) == nil, "the line is gone with the first message")
@@ -116,16 +116,14 @@ private func throughAIs(_ flow: inout SetupFlow) {
     #expect(store.bots.first === grace && store.herdrMainBot(on: server) === grace && !store.createsHerdrBots(two) && grace.persona == Bot.defaultPersona && store.herdrModel(for: grace) == HerdrModelChoice.recommended)
 }
 
-@MainActor @Test func theWizardOpensOnTheMainBotOfAServerThatHasNone() {
+@MainActor @Test func theWizardOpensOnTheMainBotOfTheServer() {
     let store = wizardStore()
     #expect(store.wizardStart().step == .welcome && !store.setupAddsServer, "nothing set up: where bots run")
-    store.saveHerdrServer(store.herdrServers[0], token: "t"); store.saveHerdrServer(boxServer, token: "t")
+    store.saveHerdrServer(boxServer, token: "t")
     let first = store.wizardStart()
-    #expect(first.step == .mainBot && first.readsSavedServer && first.herdr.kind == .local && !store.setupAddsServer, "a server that is set up skips Connect")
-    let jarvis = Bot(name: "Jarvis", backend: .herdr); store.bots = [jarvis]; jarvis.canManageBots = true
-    #expect(store.wizardStart().herdr.sshDestination == "deploy@box.example.com", "the first server without a main bot")
-    let other = Bot(name: "Other", backend: .herdr); store.bots.append(other); store.setHerdrServer("box1", for: other); other.canManageBots = true
-    #expect(store.wizardStart().step == .welcome && store.setupAddsServer, "every server has its main bot: the wizard adds a server")
+    #expect(first.step == .mainBot && first.readsSavedServer && first.herdr.sshDestination == "deploy@box.example.com" && !store.setupAddsServer, "a server that is set up skips Connect")
+    let other = Bot(name: "Other", backend: .herdr); store.bots = [other]; other.canManageBots = true
+    #expect(store.wizardStart().step == .mainBot && !store.setupAddsServer, "THE server has its main bot: still no second server")
     #expect(store.setupHerdrBots(on: boxServer) == [HerdrSetupBot(id: other.id, name: "Other", isMain: true, template: nil)])
     // The stand-in for a list that was never saved is found by its place, so "This Mac" keeps the id the launch token belongs to.
     let fresh = wizardStore()

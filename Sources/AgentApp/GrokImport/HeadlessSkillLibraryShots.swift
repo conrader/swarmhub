@@ -244,7 +244,8 @@ import SwiftUI
 
         // skillshare on every server, and the question before it is updated on one.
         let fleet = [server, HerdrServer(id: "box2", name: "Build box", kind: .ssh, address: HerdrServer.loopback(port: HerdrServer.defaultPort), sshHost: "build.example.com", sshUser: "deploy"),
-                     HerdrServer(id: "box3", name: "Old laptop", kind: .address, address: "http://127.0.0.1:8790"), store.herdrServers[0]]
+                     HerdrServer(id: "box3", name: "Old laptop", kind: .address, address: "http://127.0.0.1:8790"),
+                     HerdrServer(id: "box4", name: "This Mac", kind: .local, address: HerdrServer.loopback(port: HerdrServer.defaultPort))]
         let everywhere = HerdrLibraryServersModel(states: serverStates(fleet))
         let serversSize = CGSize(width: sheet.width, height: 860)
         await shot(Self.servers[0], pane(HerdrLibraryServers(model: everywhere, current: server, shown: fleet), NSSize(width: serversSize.width, height: serversSize.height)), serversSize)

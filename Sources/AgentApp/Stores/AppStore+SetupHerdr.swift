@@ -70,15 +70,15 @@ extension AppStore {
         herdrTunnels.release(server.id)
     }
 
-    /// How the wizard opens: on the main bot of a server that is set up and has none yet (Connect is skipped),
-    /// otherwise on where bots run: nothing is set up, or every server has its main bot and the person wants another server.
+    /// How the wizard opens: on THE server's main bot once a server is set up (Connect is skipped), otherwise on
+    /// where bots run. There is no path to a second server (one server, 0.8.154).
     func wizardStart() -> SetupFlow {
-        guard herdrConfigured, let server = herdrServers.first(where: { herdrMainBot(on: $0) == nil }) else { return SetupFlow() }
-        return SetupFlow(saved: server)
+        guard herdrConfigured else { return SetupFlow() }
+        return SetupFlow(saved: theHerdrServer)
     }
 
-    /// Settings' button opens the wizard on where bots run: every server that is set up already has its main bot.
-    var setupAddsServer: Bool { herdrConfigured && herdrServers.allSatisfy { herdrMainBot(on: $0) != nil } }
+    /// The wizard never adds a server beside THE server; Settings → Server's "Change server…" replaces it.
+    var setupAddsServer: Bool { false }
 
     /// The bots already on `server`, as the wizard needs them: one can stay or become the main bot, their names are
     /// taken, and their agent programs need no second bot.
@@ -143,7 +143,7 @@ extension AppStore {
             for other in herdrBots(on: server) where other.id != mainBot.id { other.canManageBots = false }
             mainBot.canManageBots = true
             for program in more where offer.program(program.template) != nil {
-                add(Bot(name: HerdrProgramName.botName(program.name), title: first ? "" : Self.starterTitle("", on: server), persona: Bot.defaultPersona, backend: .herdr), program.template, HerdrModelChoice.recommended, nil)
+                add(Bot(name: HerdrProgramName.botName(program.name), title: "", persona: Bot.defaultPersona, backend: .herdr), program.template, HerdrModelChoice.recommended, nil)
             }
             removeSampleBots()
             selectedBot = mainBot; selectedGroup = nil; rememberSelection(bot: mainBot)
