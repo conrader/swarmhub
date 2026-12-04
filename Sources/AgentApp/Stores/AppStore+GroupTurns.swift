@@ -127,7 +127,7 @@ extension AppStore {
 
     func groupReplyArrived(_ reply: ChatMessage, state: TurnState, from bot: Bot, in group: GroupChat) {
         let text = reply.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty && !reply.isSilent && (state == .finished || state == .incomplete) && !showsGroupChat(group) { group.unreadCount += 1 }
+        if reply.countsAsUnreadReply && (state == .finished || state == .incomplete) && !showsGroupChat(group) { group.unreadCount += 1 }
         if state == .finished && !text.isEmpty {
             AvatarReactions.shared.completed(bot)
             notifyIfNeeded(group: group, bot: bot, message: reply.finalText.trimmingCharacters(in: .whitespacesAndNewlines))
