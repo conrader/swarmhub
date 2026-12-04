@@ -31,6 +31,8 @@ struct ChatMessageLocation: Equatable, Sendable {
     private(set) var archivePositions: [UUID: String] = [:]
     /// Conversations scrolled up from the bottom → messages that arrived below since.
     @Published private(set) var away: [UUID: Int] = [:]
+    /// Conversations whose transcript the person scrolled up since it was last at the bottom (ChatPin).
+    private var pins: [UUID: ChatPin] = [:]
     /// Conversations whose opening scroll is still settling; what the view shows meanwhile is not the user's position.
     private var opening: Set<UUID> = []
     /// Conversation id → its earliest unread message, noted as the chat is selected (before its count is cleared)
@@ -55,7 +57,7 @@ struct ChatMessageLocation: Equatable, Sendable {
     func open(_ id: UUID, shown: [UUID], unread: UUID? = nil) -> Opening {
         opening.insert(id)
         if let unread, unread != shown.last { setAway(id, away[id] ?? 0); return .message(unread) }
-        guard let saved = positions[id], shown.contains(saved) else { positions[id] = nil; setAway(id, nil); return .newest }
+        guard let saved = positions[id], shown.contains(saved) else { positions[id] = nil; pins[id] = nil; setAway(id, nil); return .newest }
         setAway(id, away[id] ?? 0)
         return .message(saved)
     }
@@ -78,13 +80,28 @@ struct ChatMessageLocation: Equatable, Sendable {
 
     /// `count` messages arrived in `id`; true = follow them (the view was at the bottom). Otherwise they count as new.
     @discardableResult func arrived(_ id: UUID, count: Int) -> Bool {
-        guard let new = away[id] else { return true }
+        // The person is scrolling up as they arrive: they count as new, and the view is left where the person takes it.
+        guard let new = away[id] ?? (scrolledUp(id) ? 0 : nil) else { return true }
         if count > 0 { setAway(id, new + count) }
         return false
     }
 
-    /// Streaming text follows only at the bottom.
-    func follows(_ id: UUID) -> Bool { away[id] == nil }
+    /// Streaming text follows only at the bottom, and not while the person scrolls up.
+    func follows(_ id: UUID) -> Bool { away[id] == nil && !scrolledUp(id) }
+
+    /// The person scrolled `id`'s transcript; `delta` > 0 is towards older messages.
+    func personScrolled(_ id: UUID, delta: CGFloat) { pins[id, default: ChatPin()].scrolled(delta: delta) }
+    func scrolledUp(_ id: UUID) -> Bool { pins[id]?.personScrolledUp == true }
+    /// A scroller drag that did not move the view up: it does not count as scrolling up.
+    func scrollerLetGo(_ id: UUID) { pins[id] = nil }
+
+    /// What `id`'s transcript does with what it shows now (ChatPin.observed).
+    func observed(_ id: UUID, atBottom: Bool, following: Bool, holds: Bool, hasLater: Bool) -> ChatPin.Step {
+        var pin = pins[id] ?? ChatPin()
+        let step = pin.observed(atBottom: atBottom, following: following, holds: holds, hasLater: hasLater)
+        pins[id] = pin.personScrolledUp ? pin : nil
+        return step
+    }
 
     func readingArchive(_ id: UUID, key: String) {
         positions[id] = nil
@@ -93,7 +110,7 @@ struct ChatMessageLocation: Equatable, Sendable {
     }
 
     /// Sending a message or Jump to latest: back at the newest.
-    func toBottom(_ id: UUID) { positions[id] = nil; archivePositions[id] = nil; setAway(id, nil) }
+    func toBottom(_ id: UUID) { positions[id] = nil; archivePositions[id] = nil; pins[id] = nil; setAway(id, nil) }
 
     /// "Jump to latest", plus " · N new"; nil at the bottom.
     func jumpLabel(_ id: UUID) -> String? {

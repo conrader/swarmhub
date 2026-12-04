@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import SwiftUI
 @testable import AgentApp
 
 // P50: chats open where they were left, with Jump to latest. The view-model only: no real scrolling, no sleeps.
@@ -325,4 +326,69 @@ import Testing
     // Opened at a saved or unread row, a found message or an earlier page: not following, the position is recorded.
     #expect(pin.observed(atBottom: false, following: false, holds: false, hasLater: true) == .record)
     #expect(pin.observed(atBottom: false, following: false, holds: false, hasLater: false) == .record)
+}
+
+// The viewport with a recording scroller: what the transcript does as its rows are measured.
+@MainActor private final class RecordingScroller: ChatScrolling {
+    var toBottom = 0
+    func scrollTo<ID: Hashable>(_ id: ID, anchor: UnitPoint?) { if (id as? String) == ChatScrollAnchor.bottom { toBottom += 1 } }
+}
+
+@MainActor private func settledAtTheNewest(_ count: Int = 40) async -> (ChatViewport, ChatScrollModel, RecordingScroller, UUID, [UUID]) {
+    let model = ChatScrollModel(), chat = UUID(), viewport = ChatViewport(), scroller = RecordingScroller()
+    let ids = (0..<count).map { _ in UUID() }
+    viewport.show(chat, order: ids, model: model)
+    viewport.attach(scroller)
+    await viewport.position(proxy: scroller)
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -1000, bottom: 600, height: 600))
+    return (viewport, model, scroller, chat, ids)
+}
+
+@MainActor @Test func afterSendingTheChatStaysAtTheBottomAsTheBubbleChanges() async {
+    let (viewport, model, scroller, chat, initial) = await settledAtTheNewest()
+    var ids = initial
+    viewport.personScrolled(delta: 4)
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -700, bottom: 900, height: 600))
+    #expect(model.jumpLabel(chat) == "Jump to latest", "the person scrolled up to read")
+    // Sending returns to the newest from wherever the person was.
+    viewport.latest()
+    ids.append(UUID())
+    viewport.show(chat, order: ids, model: model)
+    viewport.arrived(1)
+    await viewport.position(proxy: scroller)
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -1000, bottom: 600, height: 600))
+    #expect(model.jumpLabel(chat) == nil)
+    // The bubble is swapped or a row above is laid out again: the bottom leaves the view with no scroll by the person.
+    let before = scroller.toBottom
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -900, bottom: 700, height: 600))
+    #expect(scroller.toBottom == before + 1 && model.jumpLabel(chat) == nil && model.follows(chat))
+}
+
+@MainActor @Test func scrollingUpWhileTheReplyGrowsLeavesTheViewWithThePerson() async {
+    let (viewport, model, scroller, chat, ids) = await settledAtTheNewest()
+    let revision = viewport.revision, scrolls = scroller.toBottom
+    // A token lands as the person starts to scroll up, before the view reports the move.
+    viewport.personScrolled(delta: 3)
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -1000, bottom: 640, height: 600))
+    viewport.grew(proxy: scroller)
+    #expect(viewport.revision == revision && scroller.toBottom == scrolls, "nothing pulls the view back down")
+    #expect(model.jumpLabel(chat) == "Jump to latest")
+    viewport.show(chat, order: ids + [UUID()], model: model)
+    viewport.arrived(1)
+    #expect(viewport.revision == revision && model.jumpLabel(chat) == "Jump to latest · 1 new")
+}
+
+@MainActor @Test func backAtTheBottomByHandAfterAFoundMessageTheChatFollowsAgain() async {
+    let (viewport, model, scroller, chat, ids) = await settledAtTheNewest()
+    viewport.jump(to: ids[36])
+    #expect(!viewport.hasLater)
+    viewport.measured(ChatVisibleRows(rows: [ids[36]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -700, bottom: 900, height: 600))
+    await viewport.position(proxy: scroller)
+    #expect(model.jumpLabel(chat) == "Jump to latest")
+    // The person scrolls down to the newest by hand; then the reply grows.
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -1000, bottom: 600, height: 600))
+    #expect(model.jumpLabel(chat) == nil && viewport.destination == .latest)
+    let before = scroller.toBottom
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -900, bottom: 700, height: 600))
+    #expect(scroller.toBottom == before + 1 && model.follows(chat))
 }
