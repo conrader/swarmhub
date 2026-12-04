@@ -911,6 +911,7 @@ fn bounds() -> Value {
     Value::Object(
         super::BOUNDS
             .iter()
+            .chain(crate::triggers::QUIET_BOUNDS.iter())
             .map(|(name, low, high)| ((*name).to_owned(), json!([low, high])))
             .collect(),
     )
@@ -920,7 +921,7 @@ async fn settings(State(w): State<Workspace>) -> Response {
     answered((|| {
         let db = w.history.db().map_err(storage)?;
         let set = Settings::load(&db).map_err(storage)?;
-        Ok(Json(json!({"settings":set,"bounds":bounds()})).into_response())
+        Ok(Json(settings_answer(&db, &set).map_err(storage)?).into_response())
     })())
 }
 
@@ -928,8 +929,19 @@ async fn set_settings(State(w): State<Workspace>, bytes: Bytes) -> Response {
     answered((|| {
         let set = save_settings(&w.history, &bytes)?;
         desk::kick();
-        Ok(Json(json!({"settings":set,"bounds":bounds()})).into_response())
+        let db = w.history.db().map_err(storage)?;
+        Ok(Json(settings_answer(&db, &set).map_err(storage)?).into_response())
     })())
+}
+
+/// The settings as the app reads them: the fleet settings with the trigger quiet period beside them (kept under
+/// its own key, see `triggers::Quiet`), the bounds, and who last changed the quiet period.
+fn settings_answer(db: &rusqlite::Connection, set: &Settings) -> rusqlite::Result<Value> {
+    let quiet = crate::triggers::Quiet::load(db)?;
+    let mut shown = serde_json::to_value(set).unwrap_or(Value::Null);
+    shown["trigger_quiet_seconds"] = json!(quiet.seconds);
+    shown["trigger_quiet_max_seconds"] = json!(quiet.max_seconds);
+    Ok(json!({"settings":shown,"bounds":bounds(),"trigger_quiet_changed":crate::triggers::quiet_changed(db)?}))
 }
 
 fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Settings, Refusal> {
@@ -938,10 +950,16 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
     let Some(wanted) = wanted.as_object() else {
         return Err(invalid(SHAPE));
     };
+    // The quiet period has its own key; the rest are fleet settings.
+    let mut wanted = wanted.clone();
+    let quiet_wanted: serde_json::Map<String, Value> = crate::triggers::QUIET_BOUNDS
+        .iter()
+        .filter_map(|(name, _, _)| wanted.remove(*name).map(|value| ((*name).to_owned(), value)))
+        .collect();
     super::attempt(history, |ctx| {
         let mut merged = serde_json::to_value(ctx.set).unwrap_or(Value::Null);
-        for (name, value) in wanted {
-            merged[name] = value.clone();
+        for (name, value) in &wanted {
+            merged[name.as_str()] = value.clone();
         }
         let Ok(set) = Settings::decode(merged) else {
             return Ok(Err(SHAPE.to_owned()));
@@ -949,7 +967,19 @@ fn save_settings(history: &crate::history::History, bytes: &[u8]) -> Result<Sett
         if let Some(problem) = set.problem() {
             return Ok(Err(problem));
         }
+        let before = crate::triggers::Quiet::load(ctx.db)?;
+        let quiet = match before.with(&quiet_wanted) {
+            Ok(quiet) => quiet,
+            Err(why) => return Ok(Err(why)),
+        };
+        if let Some(problem) = quiet.problem() {
+            return Ok(Err(problem));
+        }
         set.save(ctx.db)?;
+        if quiet != before {
+            quiet.save(ctx.db)?;
+            crate::triggers::record_quiet_change(ctx.db, "person", None, ctx.now, &quiet)?;
+        }
         if set.default_models != ctx.set.default_models {
             ctx.db.execute(
                 "INSERT INTO bot_state(key,value) VALUES('default_models_ms',?1)
@@ -1378,6 +1408,28 @@ mod tests {
         // Removing the bot ends its mission.
         crate::bots::write(&history, |ctx| forget(ctx, &bot)).unwrap();
         assert_eq!(missions::latest(&history.db().unwrap(), &bot.id, 0).unwrap().unwrap().state, "stopped");
+    }
+
+    #[test]
+    fn the_person_changing_the_quiet_period_is_recorded_and_max_must_cover_it() {
+        let (_scratch, history) = testing::journal(&["Main"]);
+        save_settings(&history, br#"{"timezone":"UTC"}"#).unwrap();
+        assert_eq!(crate::triggers::quiet_changed(&crate::history::connection(history.file()).unwrap()).unwrap(), None, "other settings record nothing");
+        save_settings(&history, br#"{"trigger_quiet_seconds":90}"#).unwrap();
+        let quiet = crate::triggers::Quiet::load(&crate::history::connection(history.file()).unwrap()).unwrap();
+        assert_eq!((quiet.seconds, quiet.max_seconds), (90, 600));
+        // Kept apart from the fleet settings, which an older server must still read after a rollback.
+        let saved = Settings::saved(&crate::history::connection(history.file()).unwrap()).unwrap().unwrap();
+        assert!(!saved.contains("trigger_quiet"), "{saved}");
+        let answer = settings_answer(&crate::history::connection(history.file()).unwrap(), &Settings::load(&crate::history::connection(history.file()).unwrap()).unwrap()).unwrap();
+        assert_eq!((answer["settings"]["trigger_quiet_seconds"].as_u64(), answer["bounds"]["trigger_quiet_seconds"][1].as_u64()), (Some(90), Some(600)));
+        for bad in [r#"{"trigger_quiet_seconds":-1}"#, r#"{"trigger_quiet_seconds":"90"}"#, r#"{"trigger_quiet_seconds":1.5}"#] {
+            assert_eq!(save_settings(&history, bad.as_bytes()).is_err(), true, "{bad}");
+        }
+        let changed = crate::triggers::quiet_changed(&crate::history::connection(history.file()).unwrap()).unwrap().unwrap();
+        assert_eq!((changed["by"].as_str(), changed["bot"].is_null(), changed["seconds"].as_u64()), (Some("person"), true, Some(90)));
+        assert!(save_settings(&history, br#"{"trigger_quiet_seconds":300,"trigger_quiet_max_seconds":200}"#).is_err());
+        assert_eq!(crate::triggers::Quiet::load(&crate::history::connection(history.file()).unwrap()).unwrap().seconds, 90);
     }
 
     #[test]

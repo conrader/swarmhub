@@ -394,6 +394,18 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         },
         "fleet_note_clear" => cli::Ask::FleetNoteClear { key: required_str(args, "key")?.to_owned() },
         "fleet_note_list" => cli::Ask::FleetNoteList,
+        "trigger_quiet" => {
+            // A bad number is refused, not read as "show the setting".
+            let seconds = |key: &str, high: u64| -> Result<Option<u64>, String> {
+                match args.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(value) => value.as_u64().filter(|n| *n <= high).map(Some).ok_or_else(|| {
+                        format!("`{key}` must be a whole number of seconds from 0 to {high}.")
+                    }),
+                }
+            };
+            cli::Ask::TriggerQuiet { seconds: seconds("seconds", 600)?, max_seconds: seconds("max_seconds", 3_600)? }
+        }
         "card_list" => cli::Ask::CardList,
         "card_withdraw" => cli::Ask::CardWithdraw {
             id: required_id(args, "id")?,
@@ -873,6 +885,18 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "trigger_quiet",
+            "description": "Show the chat quiet period, or (main bot only) set it when the person asks: webhook deliveries whose body has a top-level \"quiet\": true wait until their trigger had no new one for `seconds` (0 turns it off), at most `max_seconds`, then reach their bot as one batch. A change is recorded with your name and the person is told.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seconds": { "type": "integer", "minimum": 0, "maximum": 600 },
+                    "max_seconds": { "type": "integer", "minimum": 60, "maximum": 3600 }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "fleet_note_list",
             "description": "List the fleet notes every bot sees.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
@@ -1149,7 +1173,7 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "enum": ["github", "health_probe", "routine_escalation", "webhook", "page_watch", "email"]
                     },
-                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and optionally accept_sources: ['sb-codejob','diskwatch'] (only events whose top-level `source` field, or first summary line `source: X`, names one of these wake the owner; others are answered 202 and recorded as ignored, with no turn) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. email reads an IMAP mailbox read-only over TLS and records one event per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event. Events reach the owner in batches: everything that arrives while a wake waits or the owner is in a turn joins that wake, so the owner gets one message per turn listing them (up to 30, the rest with trigger_events); daily_action_cap counts those turns, not events, and events past it wait for the next turn. Events for a sleeping owner wait (7 days or 500 per trigger) and arrive as one batch when it wakes." },
+                    "config": { "type": "object", "description": "Source-specific config JSON (e.g. {repo, watch} or {probe, unit|url|path}). page_watch takes {watch, url, ...}: {watch:'page_change', url} fires when the page's visible text changes; {watch:'text_appears', url, text}; {watch:'json_value', url, field:'data.price'}; {watch:'new_items', url, items:'data.issues' (or '' for a top-level array), id_field:'id'}; {watch:'feed', url} for new RSS/Atom entries. page_watch polls every 600s by default (minimum 60); to watch a private page or API add auth_entry:'watch <host> [label]' (a Vault entry the person saved, whose value is '<https URL prefix> <token>'; the token is only sent to URLs under that prefix on that exact host and port, https only, redirects not followed; the token is sent as a bearer token, or as written if it is 'Header-Name: value'). github watch may be 'ci_failure', 'ci_success' (all checks on the PR head or git_ref finished green, reported once per commit), 'pr_review_comments', 'merge_conflict' or 'labeled_issues'. webhook takes {} or {filters: [{field:'data.team.key', equals:'PAY'}]} (all must match; dotted paths into the delivery body, array indexes allowed) and optionally accept_sources: ['sb-codejob','diskwatch'] (only events whose top-level `source` field, or first summary line `source: X`, names one of these wake the owner; others are answered 202 and recorded as ignored, with no turn) and verifies GitHub, Sentry, Linear, PagerDuty and Microsoft Teams outgoing-webhook signatures; paste the provider's signing secret (Teams: its security token) as webhook_secret. email reads an IMAP mailbox read-only over TLS and records one event per new message: {host:'imap.gmail.com', port:993, username, password_entry:'imap <host> [label]' (the person saves the app password directly in the Vault under exactly that name, e.g. 'imap imap.gmail.com work'; bots cannot request, fill or read such entries, and it is only ever sent to that host), mailbox:'INBOX', from:['*@customer.com','ana@example.com'] (empty = anyone), subject_contains?, require_authenticated:true (skips mail unless the receiving server's topmost Authentication-Results show dmarc=pass, or dkim/spf passing for the From domain; set false only for servers that add no such header)}; mail already there at setup counts as seen, polls every 120s by default, and a refused sign-in pauses the trigger. Any source may also take only_if: a plain-language condition (up to 300 characters, e.g. 'only customer complaints'); the owner checks each event against it and closes non-matching ones as not relevant, which costs a short model turn per event. Events reach the owner in batches: everything that arrives while a wake waits or the owner is in a turn joins that wake, so the owner gets one message per turn listing them (up to 30, the rest with trigger_events); daily_action_cap counts those turns, not events, and events past it wait for the next turn. Events for a sleeping owner wait (7 days or 500 per trigger) and arrive as one batch when it wakes. A webhook delivery whose body has a top-level \"quiet\": true (chat lines) waits for the fleet's quiet period (see `trigger_quiet`): the owner gets the burst as one batch once the trigger has been quiet; everything else, and anything urgent, goes at once." },
                     "webhook_secret": { "type": "string", "description": "webhook only: the provider's signing secret (12+ characters). Omit to have SwarmHub generate one for senders that let you choose it." },
                     "remediation_scope": {
                         "type": "string",
@@ -1158,7 +1182,7 @@ fn tool_definitions() -> Value {
                     "poll_interval_secs": { "type": "integer" },
                     "cooldown_secs": { "type": "integer" },
                     "max_consecutive_failures": { "type": "integer" },
-                    "daily_action_cap": { "type": "integer" }
+                    "daily_action_cap": { "type": "integer", "minimum": 1, "description": "Turns a day, 1 to 500 (default 20). To stop its turns, pause the trigger instead." }
                 },
                 "required": ["name", "owner_bot", "source_kind", "config"],
                 "additionalProperties": false
@@ -1231,6 +1255,16 @@ mod tests {
         for bad in [json!(""), json!(3), json!({"branch":"a"})] {
             assert!(parse_tool_call("helper_start", &json!({"task":"x","worktree":bad})).is_err());
         }
+        let quiet = |args: Value| parse_tool_call("trigger_quiet", &args);
+        assert!(quiet(json!({})).is_ok() && quiet(json!({"seconds": 300, "max_seconds": 900})).is_ok());
+        for bad in [json!(-1), json!("300"), json!(1.5), json!(601)] {
+            assert_eq!(
+                quiet(json!({"seconds": bad})).unwrap_err(),
+                "`seconds` must be a whole number of seconds from 0 to 600.",
+                "{bad}"
+            );
+        }
+        assert!(quiet(json!({"max_seconds": -5})).unwrap_err().contains("max_seconds"));
     }
 
     #[test]
@@ -1288,7 +1322,7 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 43);
+        assert_eq!(tools.len(), 44);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "bot_list",
@@ -1316,6 +1350,7 @@ mod tests {
             "fleet_note_set",
             "fleet_note_clear",
             "fleet_note_list",
+            "trigger_quiet",
             "card_list",
             "card_withdraw",
             "card_keep",

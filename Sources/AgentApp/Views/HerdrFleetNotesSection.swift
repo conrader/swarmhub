@@ -3,7 +3,8 @@ import SwiftUI
 /// Settings → Advanced → Servers and keys → Helpers, under each Herdr server: its fleet notes (short facts every bot
 /// sees on its next turn), the default model per agent program, and the fallback list a bot moves to when its
 /// provider is out of quota. An older server without the notes route shows no notes block, and one without the
-/// `default_models` or `fallback_models` setting shows no such rows; none of that is an error.
+/// `default_models` or `fallback_models` setting shows no such rows; none of that is an error. The same goes for the
+/// trigger quiet period (0.8.156).
 struct HerdrFleetNotesSection: View {
     @EnvironmentObject private var store: AppStore
     let server: HerdrServer
@@ -17,6 +18,8 @@ struct HerdrFleetNotesSection: View {
     @State private var fallbacksNote = ""
     @State private var newKey = ""; @State private var newText = ""
     @State private var failure = ""; @State private var defaultsNote = ""; @State private var busy = false
+    @State private var quiet: String?; @State private var savedQuiet = ""; @State private var quietMax: Int?; @State private var quietNote = ""
+    @State private var quietChanged: HerdrBotSettings.QuietChange?
 
     init(server: HerdrServer, named: Bool = false, preset: [FleetNote]? = nil, presetDefaults: [String: String]? = nil) {
         self.server = server; self.named = named
@@ -29,6 +32,7 @@ struct HerdrFleetNotesSection: View {
             if let notes { notesBlock(notes) }
             if defaults != nil { modelsBlock }
             if fallbacks != nil { fallbacksBlock }
+            if quiet != nil { quietBlock }
         }
         .task(id: server.id) { if store.launchWorkEnabled { await load() } }
     }
@@ -115,6 +119,31 @@ struct HerdrFleetNotesSection: View {
         }
     }
 
+    private var quietBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            GroupHeading(title: "Quiet period for chat messages",
+                         detail: "Chat messages that arrive through a webhook marked as quiet (WhatsApp and other communicators) wait until no new one came for this long, then wake their bot once with all of them" + (quietMax.map { ", or after \($0 / 60) minutes at most." } ?? ".") + " Email and urgent events do not wait. 0 turns it off.")
+            let text = Binding(get: { quiet ?? "" }, set: { quiet = $0 })
+            let problem = Self.quietValidationMessage(quiet ?? "")
+            HStack(spacing: 10) {
+                TextField("Seconds", text: text).textFieldStyle(.roundedBorder).frame(width: 90).accessibilityLabel("Quiet period in seconds")
+                Text("seconds").foregroundStyle(.secondary)
+                Button("Save") { saveQuiet() }.buttonStyle(.appleProminent).disabled(busy || quiet == savedQuiet || problem != nil)
+                if quiet != savedQuiet { Button("Revert") { quiet = savedQuiet; quietNote = "" }.disabled(busy) }
+                Text(problem ?? quietNote).font(.callout).foregroundStyle(.secondary)
+            }.controlSize(.large)
+            if let line = Self.quietChangedLine(quietChanged) { Text(line).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+
+    /// "Last changed by Comms, 5 minutes ago"; nil when nobody changed it yet.
+    nonisolated static func quietChangedLine(_ change: HerdrBotSettings.QuietChange?, now: Date = Date()) -> String? {
+        guard let change else { return nil }
+        let at = Date(timeIntervalSince1970: Double(change.atMs) / 1_000)
+        let who = change.by == "person" ? "you" : change.by
+        return "Last changed by \(who), \(at.formatted(.relative(presentation: .named, unitsStyle: .wide)))"
+    }
+
     /// The server's programs by name; a template the server no longer offers stays listed so it can be seen and changed.
     @ViewBuilder private func templatePicker(index: Int, current: String) -> some View {
         let selection = Binding(get: { fallbacks?.entry(at: index)?.template ?? current }, set: { if fallbacks?.entries.indices.contains(index) == true { fallbacks?.entries[index].template = $0 } })
@@ -132,7 +161,8 @@ struct HerdrFleetNotesSection: View {
         guard let client = try? store.herdrClient(for: server) else { return }
         // An older server answers 404 (or something else we cannot read): the block is simply not shown.
         notes = try? await client.fleetNotes()
-        let settings = try? await client.botSettings().settings
+        let answer = try? await client.botSettings()
+        let settings = answer?.settings
         if let models = settings?.defaultModels {
             defaults = HerdrDefaultModelsDraft(models); savedDefaults = defaults ?? savedDefaults
         } else { defaults = nil }
@@ -140,6 +170,36 @@ struct HerdrFleetNotesSection: View {
             templates = (try? await client.workspace().templates.filter { $0.error == nil }) ?? []
             fallbacks = HerdrFallbackModelsDraft(list); savedFallbacks = fallbacks ?? savedFallbacks
         } else { fallbacks = nil }
+        if let seconds = settings?.triggerQuietSeconds {
+            quiet = String(seconds); savedQuiet = String(seconds); quietMax = settings?.triggerQuietMaxSeconds
+            quietChanged = answer?.triggerQuietChanged
+        } else { quiet = nil }
+    }
+
+    private func saveQuiet() {
+        guard let seconds = Self.quietSeconds(quiet ?? "") else { return }
+        busy = true; quietNote = ""
+        Task {
+            do {
+                let saved = try await store.herdrClient(for: server).saveTriggerQuiet(seconds: seconds)
+                let now = String(saved.settings.triggerQuietSeconds ?? seconds)
+                quiet = now; savedQuiet = now; quietMax = saved.settings.triggerQuietMaxSeconds ?? quietMax
+                quietChanged = saved.triggerQuietChanged ?? quietChanged
+                quietNote = "Saved. It applies to the next message."
+            } catch { quietNote = error.localizedDescription }
+            busy = false
+        }
+    }
+
+    /// The quiet period typed into the field, when the server would take it (0 to 600 seconds).
+    nonisolated static func quietSeconds(_ text: String) -> Int? {
+        guard let seconds = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)), (0...600).contains(seconds) else { return nil }
+        return seconds
+    }
+
+    /// The server's own refusal sentence, so a bad number is caught before it is sent.
+    nonisolated static func quietValidationMessage(_ text: String) -> String? {
+        quietSeconds(text) == nil ? "trigger_quiet_seconds must be between 0 and 600." : nil
     }
 
     private func saveFallbacks() {

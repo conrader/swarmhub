@@ -182,6 +182,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             super::missions::set_by_bot(ctx, &bot, &objective, &reason, target.as_deref())?
         }
         Ask::FleetNoteList => Ok(crate::fleet_notes::list_text(ctx.db)?),
+        Ask::TriggerQuiet { seconds, max_seconds } => crate::triggers::set_quiet_by_bot(ctx, &bot, seconds, max_seconds)?,
         Ask::CardList => Ok(super::card_life::list_text(ctx, &bot)?),
         Ask::CardWithdraw { id, reason } => super::card_life::withdraw(ctx, &bot, id, &reason)?,
         Ask::CardKeep { id } => super::card_life::keep(ctx, &bot, id)?,
@@ -379,6 +380,7 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             super::subtasks::expire_reviews(ctx)?;
             super::subtasks::dispatch_ready(ctx)?;
             crate::triggers::release_waiting(ctx)?;
+            crate::triggers::tell_quiet_change(ctx)?;
             rules::given_back_waiting(ctx)?;
             plans::note_main(ctx)?;
             Ok(())
