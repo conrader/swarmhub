@@ -33,7 +33,7 @@ UPDATES_NOTES="Files the SwarmHub app and servers download to update themselves.
 # transition, delete LEGACY_FEED_LAST and the lines marked LEGACY below (keep LEGACY_FEED until no release reads it
 # as a fallback, then delete it too).
 LEGACY_FEED="https://github.com/$REPO/releases/latest/download"
-LEGACY_FEED_LAST="0.8.151"
+LEGACY_FEED_LAST="0.8.199"
 PLIST="$ROOT_DIR/Resources/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
 BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
