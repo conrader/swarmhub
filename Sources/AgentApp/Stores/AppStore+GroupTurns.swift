@@ -130,7 +130,8 @@ extension AppStore {
         if reply.countsAsUnreadReply && (state == .finished || state == .incomplete) && !showsGroupChat(group) { group.unreadCount += 1 }
         if state == .finished && !text.isEmpty {
             AvatarReactions.shared.completed(bot)
-            notifyIfNeeded(group: group, bot: bot, message: reply.finalText.trimmingCharacters(in: .whitespacesAndNewlines))
+            if ChoiceFallback.blocksWork(reply.content) { notifyBlockingCard(bot: bot, group: group, reply: reply) }
+            else { notifyIfNeeded(group: group, bot: bot, message: reply.finalText.trimmingCharacters(in: .whitespacesAndNewlines)) }
         }
     }
 }

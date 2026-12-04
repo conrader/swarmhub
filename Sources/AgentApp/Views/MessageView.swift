@@ -65,6 +65,9 @@ struct MessageView: View {
                         Text(quote).lineLimit(2)
                     }.font(.caption).foregroundStyle(.secondary).help(quote)
                 }
+                if let automatic = ChoiceReply.automaticCaption(message) {
+                    Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
+                }
                 if let caption = SteerCopy.caption(message) {
                     Label(caption, systemImage: "arrow.turn.down.right").font(.caption2).foregroundStyle(.secondary)
                 }

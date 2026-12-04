@@ -103,7 +103,7 @@ extension AppStore {
         var question: String?
         let key: String, text: String, value: String
         switch expected {
-        case .choices(let prompt, let options):
+        case .choices(let prompt, let options, _):
             let binary = ChoiceReply.isYesNo(options)
             guard choiceStatus(source, target: target, key: "picked.\(index)", binary: binary).enabled,
                   let reply = choice?.text(options: options) else { return false }

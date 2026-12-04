@@ -146,7 +146,7 @@ final class OpenCardIndex {
             let blocks = ChatCardParser.parseVisibleReply(content)
             for (index, block) in blocks.enumerated() {
                 switch block {
-                case .choices(let prompt, let options):
+                case .choices(let prompt, let options, _):
                     cards += 1
                     var question = prompt
                     if question.isEmpty, index > 0, case .markdown(let prose) = blocks[index - 1] { question = lastLine(prose) }

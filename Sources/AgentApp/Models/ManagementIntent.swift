@@ -40,6 +40,36 @@ enum ManagementIntent {
             && words.dropFirst().allSatisfy { $0.first?.isNumber == true || $0 == "mini" }
     }
 
+    private static let mergeAndReleaseVerbs: Set<String> = ["merge", "release", "publish", "zmerguj", "merguj", "mergnij", "wydaj", "opublikuj"]
+    /// Words that make "merge" or "release" a noun or a topic ("release notes", "merge conflicts").
+    private static let notAnAsk: Set<String> = ["notes", "note", "date", "dates", "candidate", "branch", "branches", "cycle", "process",
+                                                "schedule", "plan", "history", "page", "log", "conflict", "conflicts", "is", "was",
+                                                "will", "went", "train", "window", "checklist", "blocker", "blockers", "status"]
+    /// What an ask to merge or release goes on with: what to merge or release, or nothing ("release!").
+    private static let mergeObjects: Set<String> = ["it", "all", "them", "this", "that", "these", "those", "everything", "pr", "prs",
+                                                    "the", "a", "new", "version", "now", "to", "into", "main", "please", "asap",
+                                                    "go", "wersję", "wersje", "wszystko", "nową", "nowa", "teraz"]
+    private static let openers: Set<String> = ["please", "pls", "ok", "okay", "now", "then", "and", "so", "go", "just"]
+    private static let negations: Set<String> = ["don't", "dont", "not", "never", "nie", "no", "without", "stop", "avoid", "can't", "cannot"]
+
+    /// The message asks to merge a pull request or make a release ("merge it", "after that release new version",
+    /// "release 0.8.151"), not only mentions one ("the release notes", "don't merge yet").
+    static func mergesOrReleases(_ text: String) -> Bool {
+        let words = tokens(text)
+        return words.indices.contains { index in
+            guard mergeAndReleaseVerbs.contains(words[index]) else { return false }
+            let before = words[max(0, index - 2)..<index]
+            if before.contains(where: negations.contains) { return false }
+            // At the end it is an ask only as the whole message or after a word that opens one ("ok, release!"),
+            // not as a noun ("what is in this release?").
+            guard index + 1 < words.count else { return index == 0 || before.last.map(openers.contains) == true }
+            let next = words[index + 1]
+            if notAnAsk.contains(next) { return false }
+            return mergeObjects.contains(next) || next.first?.isNumber == true
+                || (next.first == "v" && next.dropFirst().first?.isNumber == true)
+        }
+    }
+
     /// Lowercased words; letters, digits, `.`, `-` and `'` stay inside a word, everything else separates.
     static func tokens(_ text: String) -> [String] {
         text.lowercased().split { !($0.isLetter || $0.isNumber || $0 == "." || $0 == "-" || $0 == "'") }

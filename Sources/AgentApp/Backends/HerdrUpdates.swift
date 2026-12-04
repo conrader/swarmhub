@@ -21,8 +21,9 @@ struct HerdrBridgeInfo: Decodable, Sendable, Equatable {
 enum HerdrCompatibility {
     /// The level this app is written for (`API` in the server). Level 2 added the skill library (`HerdrLibraryGate`);
     /// on a level-1 server the app keeps the list of switches it had.
-    /// Level 3 adds scoped Codex steering and routine transfers.
-    static let level = 3
+    /// Level 3 adds scoped Codex steering and routine transfers. Level 4: the server sends a `choices` card's default
+    /// when nobody answers by its deadline (`ChoiceFallback.serverLevel`); on an older server the card promises no time.
+    static let level = 4
     /// The oldest server level this app still works with.
     static let oldestServer = 1
     /// What this app says it is with every request (`X-SwarmHub-App`, `X-SwarmHub-Api`).

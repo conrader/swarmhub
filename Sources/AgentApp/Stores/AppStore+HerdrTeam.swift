@@ -404,6 +404,12 @@ extension AppStore {
                 if let bot = bots.first(where: { $0.id.uuidString.lowercased() == item.bot && $0.backend == .herdr && herdrServer(for: $0) == server }) {
                     if item.kind == "said", !isIdle(bot) { held = true; continue }
                     let entry = "\(server.id):\(item.id)"
+                    // The server sent a card's default for the person: shown as their answer to that card.
+                    if item.code == ChoiceReply.serverDefaultCode {
+                        if applyServerChoiceDefault(item, entry: entry, to: bot, server: server, waiting: held) { changed = true }
+                        if !held { cursor = item.id }
+                        continue
+                    }
                     let journal = item.journal.map { "\(server.id):\($0)" }
                     let existing = bot.messages.first { row in
                         row.metadata["herdrTeamEntry"] == entry || journal.map { row.metadata["herdrJournal"]?.split(separator: " ").contains(Substring($0)) == true } == true
@@ -442,7 +448,9 @@ extension AppStore {
                            turns.scheduledGoals.insert(goal.id).inserted { goalCheck = true }
                         if checkReportedCompletion(in: bot, reply: row) { goalCheck = true }
                         if item.unread, !row.isSilent, !showsDirectChat(bot) { bot.unreadCount += 1 }
-                        if item.notify { notifyIfNeeded(bot: bot, message: row.content) }
+                        if item.kind == "said", item.unread || item.notify, ChoiceFallback.blocksWork(row.content) {
+                            notifyBlockingCard(bot: bot, reply: row)
+                        } else if item.notify { notifyIfNeeded(bot: bot, message: row.content) }
                         if item.kind == "said", !followup, createsHerdrBots(bot) { herdrReplyEnded(row, from: bot, finished: true) }
                         changed = true
                     }

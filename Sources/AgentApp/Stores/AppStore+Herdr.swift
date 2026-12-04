@@ -278,6 +278,7 @@ extension AppStore {
         }
         // Every bot reads "About you"; the main bot is also told how to propose an addition to it.
         if bot.backend == .herdr, !bot.isReadOnlyArchive { backend.aboutYou = HerdrAboutYou.note(aboutYou) }
+        backend.serverSendsChoiceDefaults = serverAnswersChoiceDefaults(.bot(botID: bot.id))
         if createsHerdrBots(bot) { backend.aboutHow = HerdrAboutYou.how }
         // The main bot is told how to have the app change the bots' models; every other bot, who can.
         if createsHerdrBots(bot) {

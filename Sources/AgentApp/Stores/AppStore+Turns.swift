@@ -378,7 +378,9 @@ extension AppStore {
         AvatarReactions.shared.completed(bot)
         // A browser given or taken from the command line comes with a notice the bot answers.
         if bot.backend == .herdr { Task { await refreshBrowserBoxBot(for: bot) } }
-        notifyIfNeeded(bot: bot, message: displayLine(reply))
+        // A question that blocks work alerts the person even where this bot's notifications are off.
+        if ChoiceFallback.blocksWork(reply.content) { notifyBlockingCard(bot: bot, reply: reply) }
+        else { notifyIfNeeded(bot: bot, message: displayLine(reply)) }
     }
 
     /// One attempt of a turn: the stream, and how it ended.

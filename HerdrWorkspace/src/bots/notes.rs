@@ -16,6 +16,40 @@ pub(crate) const STANDING_LEAD: &str = "[SwarmHub notes for the bot";
 const PASSED_ON: &str = "passed on by SwarmHub]";
 /// What a recurring check-in answers when there is nothing to tell the person.
 pub(crate) const QUIET: &str = "NOTHING TO REPORT";
+/// Said at every check-in and mission cycle: a question the person has not answered is raised again, briefly.
+/// The same in few words, for a mission cycle typed in its shortest form.
+pub(crate) const STILL_WAITING_SHORT: &str = "Re-raise unanswered blocking cards as \"Still waiting: …\" lines.";
+pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card; at its deadline SwarmHub sends you its default as the answer.";
+/// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
+/// release build), and a question that blocks work has a safe default (sent by `card_defaults` at its deadline).
+pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix.\n\
+- A `choices` card that blocks work gets two last lines, `default: SAFE OPTION` and `deadline: 45m`; if nobody answers, SwarmHub sends that option for the person, only if exactly hold|wait|postpone|not now [#N|vX.Y.Z], revert|roll back #N|vX.Y.Z, or \"don't merge|release|deploy|push|send [#N]\". Re-raise it at check-ins as \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card.\n";
+
+/// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
+/// question that blocks work. The app checks the default names an option; here the two lines are enough.
+pub(crate) fn blocks_work(text: &str) -> bool {
+    let mut inside = false;
+    let (mut default, mut deadline) = (false, false);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !inside {
+            inside = trimmed.strip_prefix("```").is_some_and(|info| info.trim().eq_ignore_ascii_case("choices"));
+            (default, deadline) = (false, false);
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            if default && deadline {
+                return true;
+            }
+            inside = false;
+            continue;
+        }
+        let key = trimmed.split_once(':').map(|(key, _)| key.trim().to_ascii_lowercase());
+        default |= key.as_deref() == Some("default");
+        deadline |= key.as_deref() == Some("deadline");
+    }
+    false
+}
 
 /// A name on one line, as it is written inside a sentence.
 pub(crate) fn line(name: &str) -> String {
@@ -99,7 +133,7 @@ pub(crate) fn standing(
 ) -> String {
     let rules = asking(level);
     let mut note = format!(
-        "{STANDING_LEAD} \"{}\"] These hold for this whole conversation.\n{rules}{}",
+        "{STANDING_LEAD} \"{}\"] These hold for this whole conversation.\n{rules}{}{MERGING}",
         line(&bot.name),
         approvals(level)
     );
@@ -322,11 +356,11 @@ pub(crate) fn checkin(
     match recurring {
         None => format!(
             "{CHECKIN_LEAD} #{id}, from SwarmHub] It was planned on {planned} for now: {what}\n\
-             (The person did not write this now. Do it and say the outcome in your reply: the person reads it. This check-in was a one-off.)"
+             (The person did not write this now. Do it and say the outcome in your reply: the person reads it. This check-in was a one-off. {STILL_WAITING})"
         ),
         Some(often) => format!(
             "{CHECKIN_LEAD} #{id}, from SwarmHub] It was planned on {planned} to recur {often}: {what}\n\
-             (The person did not write this now. If there is something new to tell the person, say it in your reply. If there is nothing new, reply with exactly: {QUIET} — then the person is shown nothing. End it with `{cmd} checkin cancel {id}` when it is no longer needed.)"
+             (The person did not write this now. If there is something new to tell the person, say it in your reply. If there is nothing new, reply with exactly: {QUIET} — then the person is shown nothing. A card still waiting is never nothing new: {STILL_WAITING} End it with `{cmd} checkin cancel {id}` when it is no longer needed.)"
         ),
     }
 }
@@ -449,7 +483,8 @@ mod tests {
             "a bot is not told to write to itself"
         );
         assert!(!note.contains("You are the main bot"));
-        assert!(note.len() < 4_100, "{} bytes", note.len());
+        assert!(note.len() < 4_500, "{} bytes", note.len());
+        assert!(note.contains("`default: SAFE OPTION`") && note.contains("deadline: 45m") && note.contains("Still waiting: QUESTION"));
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.
@@ -658,5 +693,39 @@ mod tests {
         ] {
             assert!(!is_quiet(loud), "{loud}");
         }
+    }
+
+    #[test]
+    fn every_checkin_re_raises_an_unanswered_blocking_card() {
+        let once = checkin("swarmhub-herdr", 7, "Check the release.", None, 0, chrono_tz::UTC);
+        let often = checkin("swarmhub-herdr", 8, "Look at CI.", Some("every 2 hours"), 0, chrono_tz::UTC);
+        for text in [&once, &often] {
+            assert!(text.contains("Still waiting: QUESTION"), "{text}");
+            assert!(text.contains("not a new card") && text.contains("SwarmHub sends you its default"), "{text}");
+        }
+        // A quiet recurring check-in may not hide a card that still waits.
+        assert!(often.contains("A card still waiting is never nothing new"));
+    }
+
+    #[test]
+    fn the_standing_note_asks_for_a_preflight_before_merging() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
+            let note = standing(&bot, &[bot.clone()], "swarmhub-herdr", false, level, &[], "");
+            assert!(note.contains("Before merging to main, run `scripts/release-preflight.sh` if present"), "{note}");
+            assert!(note.contains("if it fails, do not merge: report the failing line, offer a fix."));
+        }
+    }
+
+    #[test]
+    fn a_card_with_a_default_and_a_deadline_blocks_work() {
+        let card = "The release waits on the image.\n\n```choices\nPush the image or revert?\n- Push it (needs your OK)\n- Revert #382\ndefault: Revert #382\ndeadline: 45m\n```";
+        assert!(blocks_work(card));
+        assert!(!blocks_work("```choices\nWhich?\n- A\n- B\n```"));
+        assert!(!blocks_work("```choices\nWhich?\n- A\n- B\ndefault: A\n```"));
+        // The lines count only inside a choices fence.
+        assert!(!blocks_work("default: A\ndeadline: 5m\n```text\nx\n```"));
+        assert!(!blocks_work("```text\ndefault: A\ndeadline: 5m\n```"));
     }
 }
