@@ -144,16 +144,16 @@ struct TranscriptText {
         }
     }
 
-    /// `source` cut after every blank line (only spaces and tabs, ended by a line feed). No Markdown block runs on
-    /// past a blank line (`MarkdownBlockParser`), so the pieces parse to exactly the blocks of the whole, in order.
-    /// Other line ends (CR alone, U+2028) are never cut at: fewer pieces, the same blocks.
+    /// `source` cut after every blank line (only spaces and tabs, ended by LF or CRLF, after a line that ended so).
+    /// No Markdown block runs on past a blank line (`MarkdownBlockParser`), so the pieces parse to exactly the blocks
+    /// of the whole, in order. Other line ends (CR alone, U+2028) are never cut at: fewer pieces, the same blocks.
     static func pieces(of source: String) -> [Substring] {
         var text = source
         text.makeContiguousUTF8()
         let cuts: [Int] = text.utf8.withContiguousStorageIfAvailable { bytes in
             var cuts: [Int] = []
             for end in ReplyRenderCache.lineFeeds(in: bytes) where end + 1 < bytes.count {
-                var start = end
+                var start = end > 0 && bytes[end - 1] == 0x0D ? end - 1 : end
                 while start > 0, bytes[start - 1] == 0x20 || bytes[start - 1] == 0x09 { start -= 1 }
                 if start == 0 || bytes[start - 1] == 0x0A { cuts.append(end + 1) }
             }
@@ -220,13 +220,16 @@ final class ReplyRenderCache {
         let media: [ReplyMediaLink]
     }
 
+    /// Keys compare the text's bytes: String equality is canonical, so "café" in NFC and NFD would match, though
+    /// they render to different UTF-16 lengths.
     private struct Key: Hashable {
-        let text: String
+        let bytes: [UInt8]
         let start: Int
+        init(_ text: String, start: Int) { bytes = Array(text.utf8); self.start = start }
     }
 
     private var pieces: [Key: Piece] = [:], keptPieces: [Key: Piece] = [:]
-    private var summaries: [String: String] = [:], keptSummaries: [String: String] = [:]
+    private var summaries: [[UInt8]: String] = [:], keptSummaries: [[UInt8]: String] = [:]
     /// Visible text that ends after a closed fence, with the cards it parses to (`ChatCardParser.parse(settled:)`).
     private struct Settled {
         let text: String
@@ -239,22 +242,18 @@ final class ReplyRenderCache {
         let text: String
         let count: Int
     }
-    private struct BlocksKey: Hashable {
-        let text: String
-        let start: Int
-    }
-    private var blocks: [BlocksKey: (blocks: [TranscriptText.Block], string: String, end: Int)] = [:]
-    private var keptBlocks: [BlocksKey: (blocks: [TranscriptText.Block], string: String, end: Int)] = [:]
+    private var blocks: [Key: (blocks: [TranscriptText.Block], string: String, end: Int)] = [:]
+    private var keptBlocks: [Key: (blocks: [TranscriptText.Block], string: String, end: Int)] = [:]
 
     func blocks(_ settled: SettledCards, start: Int) -> (blocks: [TranscriptText.Block], string: String, end: Int)? {
-        let key = BlocksKey(text: settled.text, start: start)
+        let key = Key(settled.text, start: start)
         guard let found = blocks[key] ?? keptBlocks[key] else { return nil }
         keptBlocks[key] = found
         return found
     }
 
     func keep(_ rendered: [TranscriptText.Block], string: String, end: Int, for settled: SettledCards, start: Int) {
-        keptBlocks[BlocksKey(text: settled.text, start: start)] = (rendered, string, end)
+        keptBlocks[Key(settled.text, start: start)] = (rendered, string, end)
     }
 
     /// `ChatCardParser.parseVisibleReply(source)`, parsing only what follows the longest text an earlier render
@@ -303,18 +302,19 @@ final class ReplyRenderCache {
     }
 
     func piece(_ text: String, start: Int) -> Piece? {
-        let key = Key(text: text, start: start)
+        let key = Key(text, start: start)
         guard let piece = pieces[key] ?? keptPieces[key] else { return nil }
         keptPieces[key] = piece
         return piece
     }
 
-    func keep(_ piece: Piece, text: String, start: Int) { keptPieces[Key(text: text, start: start)] = piece }
+    func keep(_ piece: Piece, text: String, start: Int) { keptPieces[Key(text, start: start)] = piece }
 
     /// `SwarmhubSummary.summary(body:)`, read once per body.
     func summary(_ body: String) -> String {
-        let summary = summaries[body] ?? keptSummaries[body] ?? SwarmhubSummary.summary(body: body)
-        keptSummaries[body] = summary
+        let key = Array(body.utf8)
+        let summary = summaries[key] ?? keptSummaries[key] ?? SwarmhubSummary.summary(body: body)
+        keptSummaries[key] = summary
         return summary
     }
 
