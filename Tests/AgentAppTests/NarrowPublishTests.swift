@@ -36,12 +36,14 @@ import Testing
         pair.continuation.yield(step(.completed, "read", id: "c2"))
         pair.continuation.finish()
         _ = try await store.consumeTurn(pair.stream, assistant: row, bot: writer)
-        try await Task.sleep(for: .milliseconds(20))
         #expect(row.activity?.total == 2)
         #expect(storeUpdates == 0, "A tool or status event redraws its own chat, not every view of the store")
-        #expect(writerUpdates >= 7 && bystanderUpdates == 0)
+        // One each: the status, three tool events, the reconnect, its end, and two more tool events.
+        #expect(writerUpdates == 8 && bystanderUpdates == 0)
+        // An input change clears the snapshot at once (the cache's own publish follows it), so no rebuild means none.
         _ = cache.snapshot([:])
-        #expect(cache.builds == builds && cacheUpdates == 0, "Tool progress is no input of the attention snapshot")
+        #expect(cache.builds == builds, "Tool progress is no input of the attention snapshot")
+        #expect(cacheUpdates == 0)
     }
 
     @Test func groupToolEventsPublishOnTheGroupAndTheMember() async throws {
@@ -60,7 +62,7 @@ import Testing
         pair.continuation.finish()
         _ = try await store.consumeTurn(pair.stream, assistant: row, bot: writer, group: group)
         #expect(storeUpdates == 0)
-        #expect(groupUpdates >= 2 && writerUpdates >= 2 && bystanderUpdates == 0)
+        #expect(groupUpdates == 2 && writerUpdates == 2 && bystanderUpdates == 0)
     }
 
     @Test func attentionCacheKeepsItsSubscriptionsAndNeverPublishesStoreWide() async throws {
@@ -82,7 +84,6 @@ import Testing
         // The live first-tool status of a streaming reply is no input either.
         row.metadata["status"] = "terminal"
         row.metadata[TurnKey.agent] = HerdrTurnStatus.working(program: nil).code
-        try await Task.sleep(for: .milliseconds(20))
         _ = cache.snapshot([:])
         #expect(cache.builds == builds + 1 && cacheUpdates == 1)
 
@@ -95,14 +96,33 @@ import Testing
         #expect(storeUpdates == 0)
     }
 
-    @Test func aWatchedReplyThatEndsStillRebuilds() async throws {
+    @Test func aWatchedReplyThatEndsPublishesOnTheCache() async throws {
         let (store, _, _, row) = streamingStore()
         let cache = store.attentionCache
         _ = cache.snapshot([:])
         let builds = cache.builds
+        var storeUpdates = 0, cacheUpdates = 0
+        let observations = [store.objectWillChange.sink { storeUpdates += 1 }, cache.objectWillChange.sink { cacheUpdates += 1 }]
+        defer { observations.forEach { $0.cancel() } }
         row.isStreaming = false
+        try await waitUntil(timeout: .seconds(2)) { cacheUpdates == 1 }
+        #expect(cache.snapshot([:]).attention.isEmpty && cache.builds == builds + 1)
         row.turnState = .incomplete
+        try await waitUntil(timeout: .seconds(2)) { cacheUpdates == 2 }
         #expect(cache.snapshot([:]).attention.contains { $0.detail == "Reply is incomplete" })
-        #expect(cache.builds == builds + 1)
+        #expect(cache.builds == builds + 2 && storeUpdates == 0)
+    }
+
+    @Test func anAgentThatStartsWaitingForThePersonStillPublishesStoreWide() async throws {
+        let (store, writer, _, row) = streamingStore()
+        var storeUpdates = 0
+        let observation = store.objectWillChange.sink { storeUpdates += 1 }
+        defer { observation.cancel() }
+        let pair = AsyncThrowingStream<AgentEvent, Error>.makeStream()
+        pair.continuation.yield(.status(HerdrTurnStatus.blocked(program: "claude").code))
+        pair.continuation.finish()
+        _ = try await store.consumeTurn(pair.stream, assistant: row, bot: writer)
+        #expect(store.herdrWaits(writer).waits)
+        #expect(storeUpdates >= 1, "Goal status and Send read whether the agent waits from the store")
     }
 }

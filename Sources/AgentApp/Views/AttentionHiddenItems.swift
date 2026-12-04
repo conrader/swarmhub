@@ -7,7 +7,10 @@ struct AttentionHiddenButton: View {
     let readings: [String: WorkspaceAttentionReading]
     @State private var showing = false
 
-    var body: some View {
+    // A hidden reply that recovers publishes on the attention cache.
+    var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
+
+    @ViewBuilder private var content: some View {
         let hidden = store.hiddenAttention(inboxes: inboxes, readings: readings)
         if !hidden.isEmpty {
             Button("Hidden (\(hidden.count))") { showing.toggle() }

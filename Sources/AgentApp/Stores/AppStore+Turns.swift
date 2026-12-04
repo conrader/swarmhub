@@ -104,6 +104,8 @@ extension AppStore {
                 }
             }
             buffer.flush()
+            // Text below skips the buffer (after a steer, or a snapshot after a split).
+            let dated = (row: row, was: row.contributesToSidebarDate)
             var addition = ""
             switch event {
             case .token(let token): addition = token
@@ -170,6 +172,8 @@ extension AppStore {
                 }
                 row.lastTextAt = row.content.isEmpty ? nil : now()
                 chatChanged(); autosaveIfDue()
+                // Like the buffer: a row that starts or stops counting for the sidebar's date may reorder it.
+                if !continued, dated.row === row, dated.was != row.contributesToSidebarDate { objectWillChange.send() }
             case .status(let value) where value == TurnErrorCopy.reconnecting: row.metadata[TurnKey.reconnecting] = "1"; chatChanged()
             case .status(let value) where HerdrTurnStatus(code: value) != nil:
                 agentStatus = value; row.metadata[TurnKey.agent] = value
