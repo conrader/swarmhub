@@ -59,6 +59,28 @@ extension AppStore {
             (!(conversation is GroupChat) || source.authorID == bot.id) && conversation.messages.contains { $0 === source }
     }
 
+    /// Where `row` last sits in the chat (`lastIndex`), from an index kept until the chat's rows change.
+    func rowPosition(of row: ChatMessage, in conversation: any Conversation) -> Int? {
+        let revision: Int
+        switch conversation {
+        case let bot as Bot: revision = bot.historyRevision
+        case let group as GroupChat: revision = group.historyRevision
+        default: return conversation.messages.lastIndex(where: { $0 === row })
+        }
+        let id = ObjectIdentifier(conversation)
+        if let kept = lookupCaches.rowPositions[id], kept.chat === conversation, kept.revision == revision {
+            return kept.positions[ObjectIdentifier(row)]
+        }
+        lookupCaches.rowPositionBuilds += 1
+        var positions: [ObjectIdentifier: Int] = [:]
+        positions.reserveCapacity(conversation.messages.count)
+        for (index, message) in conversation.messages.enumerated() { positions[ObjectIdentifier(message)] = index }
+        // A few chats at a time: the ones on screen.
+        if lookupCaches.rowPositions.count >= 8 { lookupCaches.rowPositions.removeAll() }
+        lookupCaches.rowPositions[id] = (conversation, revision, positions)
+        return positions[ObjectIdentifier(row)]
+    }
+
     /// Ordinary questions remain answerable in history. A reply linked to a message
     /// with several cards needs a block key to identify which one it answered.
     func choiceStatus(_ source: ChatMessage, target: ConversationActionTarget, key: String,
@@ -68,7 +90,7 @@ extension AppStore {
               storeRestoreOffer == nil, !bot.isReadOnlyArchive, source.role == .assistant,
               (!source.isStreaming && (source.turnState == nil || source.turnState == .finished)) || runningTurns.values.contains { $0.conversation === conversation && $0.botID == bot.id && $0.assistant === source && !$0.stopping && source.isStreaming },
               !(conversation is GroupChat) || source.authorID == bot.id,
-              let index = conversation.messages.lastIndex(where: { $0 === source }) else { return (picked, false) }
+              let index = rowPosition(of: source, in: conversation) else { return (picked, false) }
 
         let later = conversation.messages.suffix(from: index + 1)
 

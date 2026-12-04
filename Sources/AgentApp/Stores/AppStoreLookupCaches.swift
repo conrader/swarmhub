@@ -40,4 +40,14 @@ final class AppStoreLookupCaches: @unchecked Sendable {
     var serverListBuilds = 0, botServerReads = 0
 
     func forgetServers() { serverList = nil; botServers = [:] }
+
+    // MARK: Rows (`recentBot(holding:)`, `rowPosition(of:in:)`)
+
+    /// Each recent row (the newest 40 of every bot's chat) and the first bot in `bots` holding it, kept with a hash of
+    /// the bots in order and their history revisions. Holding the rows keeps their identities from being reused.
+    var recentRows: (key: Int, bots: [ObjectIdentifier: Bot], rows: [ChatMessage])?
+    /// Where each row of a chat last sits, kept with the chat and its history revision.
+    var rowPositions: [ObjectIdentifier: (chat: any Conversation, revision: Int, positions: [ObjectIdentifier: Int])] = [:]
+    /// How often the recent-row index and a chat's row positions were built (tests read them).
+    var recentRowBuilds = 0, rowPositionBuilds = 0
 }
