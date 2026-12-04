@@ -177,25 +177,46 @@ enum InspectorWidth {
     }
 }
 
+/// Decides which observed panel widths are the person's choice. Window resizes, the panel being inserted, animations and a panel
+/// squeezed to its minimum by a narrow window all change the width without the person choosing it, so none of them are saved.
+struct InspectorWidthModel {
+    let defaults: UserDefaults
+    init(defaults: UserDefaults) { self.defaults = defaults }
+    /// Width to open the panel at: always the latest saved one, never a copy read earlier.
+    func idealOnPresent() -> CGFloat { InspectorWidth.load(from: defaults) }
+    mutating func panelClosed() {}
+    mutating func observe(width: CGFloat, dragging: Bool, windowResizing: Bool, squeezedByWindow: Bool = false) {
+        guard dragging, !windowResizing, !squeezedByWindow else { return }
+        InspectorWidth.save(width, to: defaults)
+    }
+}
+
 private struct RightColumn<Content: View, Panel: View>: View {
     @EnvironmentObject private var store: AppStore
-    /// Read once per column, so dragging does not feed back into the ideal width.
+    /// Refreshed every time the panel opens, so it is never a stale copy of the saved width.
     @State private var ideal: CGFloat?
     let isPresented: Bool
     let content: Content
     let panel: Panel
+    private var model: InspectorWidthModel { InspectorWidthModel(defaults: store.defaults) }
+    private var dragging: Bool { NSEvent.pressedMouseButtons & 1 != 0 }
     var body: some View {
         HSplitView {
             content.layoutPriority(1)
             if isPresented {
-                panel.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ideal ?? InspectorWidth.load(from: store.defaults),
+                panel.frame(minWidth: ChromeMetrics.infoWidth.min, idealWidth: ideal ?? model.idealOnPresent(),
                             maxWidth: InspectorWidth.range.upperBound)
                     .background(GeometryReader { proxy in
-                        Color.clear.onChange(of: proxy.size.width) { _, width in InspectorWidth.save(width, to: store.defaults) }
+                        Color.clear.onChange(of: proxy.size.width) { _, width in
+                            var m = model
+                            m.observe(width: width, dragging: dragging, windowResizing: NSApp.keyWindow?.inLiveResize ?? false,
+                                      squeezedByWindow: width <= ChromeMetrics.infoWidth.min + 0.5)
+                        }
                     })
             }
         }.ignoresSafeArea(.container, edges: .top)
-            .onAppear { if ideal == nil { ideal = InspectorWidth.load(from: store.defaults) } }
+            .onAppear { ideal = model.idealOnPresent() }
+            .onChange(of: isPresented) { _, now in if now { ideal = model.idealOnPresent() } }
     }
 }
 
