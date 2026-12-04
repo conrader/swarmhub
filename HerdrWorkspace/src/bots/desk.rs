@@ -182,6 +182,9 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             super::missions::set_by_bot(ctx, &bot, &objective, &reason, target.as_deref())?
         }
         Ask::FleetNoteList => Ok(crate::fleet_notes::list_text(ctx.db)?),
+        Ask::CardList => Ok(super::card_life::list_text(ctx, &bot)?),
+        Ask::CardWithdraw { id, reason } => super::card_life::withdraw(ctx, &bot, id, &reason)?,
+        Ask::CardKeep { id } => super::card_life::keep(ctx, &bot, id)?,
         Ask::FleetNoteSet { .. } | Ask::FleetNoteClear { .. } if !bot.main => {
             Err(FLEET_NOTES_MAIN_ONLY.to_owned())
         }
@@ -363,6 +366,8 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
             plans::fire_due(ctx)?;
+            // Cards that no longer hold close first, so their defaults are not sent.
+            super::card_life::tick(ctx)?;
             super::card_defaults::tick(ctx)?;
             plans::unanswered(ctx)?;
             plans::raise_due(ctx)?;

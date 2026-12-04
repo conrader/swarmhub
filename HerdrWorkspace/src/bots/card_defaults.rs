@@ -103,6 +103,27 @@ fn field(line: &str) -> Option<(&'static str, &str)> {
 /// The reply's cards that carry a valid default, read as the app reads them: closed ```` ```choices ```` fences of
 /// two or more options, whose `default:` names an option and whose `deadline:` is 1 minute to 7 days.
 pub(crate) fn cards(text: &str) -> Vec<Card> {
+    asked(text)
+        .into_iter()
+        .filter_map(|asked| {
+            asked.default.map(|(option, minutes)| Card { ordinal: asked.ordinal, question: asked.question, option, minutes })
+        })
+        .collect()
+}
+
+/// One `choices` card of a reply, with or without a default (`card_life` keeps every card's lifecycle).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Asked {
+    /// Its place among the reply's `choices` fences.
+    pub ordinal: i64,
+    pub question: String,
+    pub options: Vec<String>,
+    /// Its valid default and deadline in minutes, if any.
+    pub default: Option<(String, i64)>,
+}
+
+/// Every `choices` card of a reply, read as the app reads them.
+pub(crate) fn asked(text: &str) -> Vec<Asked> {
     let lines: Vec<&str> = text.lines().collect();
     let (mut found, mut ordinal, mut index, mut prose_start) = (Vec::new(), 0i64, 0usize, 0usize);
     while index < lines.len() {
@@ -154,14 +175,15 @@ pub(crate) fn cards(text: &str) -> Vec<Card> {
                 None => {}
             }
         }
-        let (Some(chosen), Some(minutes)) = (chosen, minutes) else { continue };
-        if !(1..=MAX_MINUTES).contains(&minutes) {
-            continue;
-        }
+        let default = match (chosen, minutes) {
+            (Some(chosen), Some(minutes)) if (1..=MAX_MINUTES).contains(&minutes) => Some((chosen.to_owned(), minutes)),
+            _ => None,
+        };
         let asked: Vec<&str> = prompt.iter().copied().filter(|line| field(line).is_none()).collect();
         let question = if asked.is_empty() { prose.trim().to_owned() } else { asked.join(" ") };
         let question = if question.is_empty() { format!("Choice {} ({})", this + 1, options.join(" / ")) } else { question };
-        found.push(Card { ordinal: this, question, option: chosen.to_owned(), minutes });
+        let options = options.iter().map(|option| (*option).to_owned()).collect();
+        found.push(Asked { ordinal: this, question, options, default });
     }
     found
 }
@@ -231,7 +253,7 @@ pub(crate) fn safe_default(option: &str) -> bool {
 }
 
 /// A question as written again later: same words, any case, spacing or end punctuation.
-fn same_question(question: &str) -> String {
+pub(crate) fn same_question(question: &str) -> String {
     let joined = question.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     joined.trim_end_matches(|c: char| "?.!:".contains(c) || c.is_whitespace()).to_owned()
 }

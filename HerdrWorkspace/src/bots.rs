@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 mod blocks;
 pub(crate) mod browser;
 pub(crate) mod card_defaults;
+pub(crate) mod card_life;
 mod stalls;
 pub(crate) mod rotation;
 pub(crate) mod helper_followups;

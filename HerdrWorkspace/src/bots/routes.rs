@@ -502,8 +502,10 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         let bots = super::all(&db).map_err(storage)?;
         let fallbacks = quota_fallbacks(&db, &bots);
         let revisions = revisions(&bots);
+        // Every card's state, so the app greys out the ones that no longer hold (`card_life`).
+        let cards = super::card_life::feed(&db, crate::history::now()).map_err(storage)?;
         Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
-                "quota_fallbacks":fallbacks,"bot_revisions":revisions}))
+                "quota_fallbacks":fallbacks,"bot_revisions":revisions,"cards":cards}))
             .into_response())
     })())
 }
