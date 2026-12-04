@@ -1,12 +1,14 @@
 import Foundation
 
 // store.json as plain values (audit #1). Taking one on the main actor copies fields (strings and arrays are
-// copy-on-write), so the slow part, encoding and writing, can run on `StoreWriter`'s queue. The classes encode
-// through these structs, so there is one encoding: a field that is saved is added here.
-// `@unchecked Sendable`: every field is a value type (no class reference is captured).
+// copy-on-write) and reuses each unchanged message's cached snapshot (`ChatMessage.saved`), so the slow part,
+// encoding and writing, can run on `StoreWriter`'s queue. The classes encode through these types, so there is one
+// encoding: a field that is saved is added here, and its didSet drops `ChatMessage.savedCache`.
+// `@unchecked Sendable`: every field is an immutable value (no mutable class reference is captured).
 
 extension ChatMessage {
-    struct Saved: Encodable, @unchecked Sendable {
+    /// A class, so a cached snapshot is shared by reference: the copy before a save costs one retain per row.
+    final class Saved: Encodable, @unchecked Sendable {
         let id: UUID; let role: MessageRole; let content: String; let createdAt: Date; let presentation: MessagePresentation
         let continuedAt: Date?; let metadata: [String: String]; let reactions: [String]; let replyToID: UUID?
         let attachments: [ChatAttachment]; let authorID: UUID?; let turnState: TurnState?; let activity: ToolActivity?
@@ -50,10 +52,11 @@ extension Bot {
         let offersReleaseNotesExample: Bool; let sampleRole: SampleWorkspace.Role?; let sampleModel: String?
         let sampleWalkthrough: SampleWalkthrough.Position?; let sampleDecision: String?; let canManageBots: Bool
 
-        init(_ b: Bot) {
+        /// `fresh`: ignore the messages' cached snapshots (tests compare the two).
+        init(_ b: Bot, fresh: Bool = false) {
             id = b.id; name = b.name; title = b.title; herdrAgentName = b.herdrAgentName; botDescription = b.botDescription
             persona = b.persona; backend = b.backend; avatarName = b.avatarName; unreadCount = b.unreadCount; createdAt = b.createdAt
-            messages = b.messages.map(ChatMessage.Saved.init); isHidden = b.isHidden; notificationsEnabled = b.notificationsEnabled
+            messages = fresh ? b.messages.map(ChatMessage.Saved.init) : b.messages.map(\.saved); isHidden = b.isHidden; notificationsEnabled = b.notificationsEnabled
             sessionID = b.sessionID; isDemo = b.isDemo; accentColor = b.accentColor; grokSourceID = b.grokSourceID
             grokHistoryCount = b.grokHistoryCount; archivedMembers = b.archivedMembers; manualUnread = b.manualUnread
             avatarMark = b.avatarMark; documentReadOnly = b.documentReadOnly; sessionCapCents = b.sessionCapCents
@@ -99,8 +102,9 @@ extension GroupChat {
         let manualUnread: Bool; let isHidden: Bool; let isMuted: Bool; let sessions: [String: String]; let grokSourceID: String?
         let grokHistoryCount: Int; let workflows: [UUID: TeamWorkflow<UUID>]; let createdAt: Date; let round: GroupRound?
 
-        init(_ g: GroupChat) {
-            id = g.id; name = g.name; memberIDs = g.memberIDs; messages = g.messages.map(ChatMessage.Saved.init); unreadCount = g.unreadCount
+        init(_ g: GroupChat, fresh: Bool = false) {
+            id = g.id; name = g.name; memberIDs = g.memberIDs
+            messages = fresh ? g.messages.map(ChatMessage.Saved.init) : g.messages.map(\.saved); unreadCount = g.unreadCount
             manualUnread = g.manualUnread; isHidden = g.isHidden; isMuted = g.isMuted; sessions = g.sessions; grokSourceID = g.grokSourceID
             grokHistoryCount = g.grokHistoryCount; workflows = g.workflows; createdAt = g.createdAt; round = g.round
         }
@@ -123,8 +127,9 @@ struct StoreSnapshot: Encodable, @unchecked Sendable {
     let deletedGroupIDs: [UUID]?; let recentInboxDecisions: [InboxDecisionReceipt]?; let pendingHerdrEndings: [HerdrAgentEnding]?
     let dismissedAttention: [String: Date]?
 
-    init(_ file: StoreFile) {
-        version = file.version; bots = file.bots.map(Bot.Saved.init); groups = file.groups.map(GroupChat.Saved.init)
+    /// Unchanged messages reuse their cached snapshot, so this costs the rows that changed plus one retain per row.
+    init(_ file: StoreFile, fresh: Bool = false) {
+        version = file.version; bots = file.bots.map { Bot.Saved($0, fresh: fresh) }; groups = file.groups.map { GroupChat.Saved($0, fresh: fresh) }
         scrollPositions = file.scrollPositions; sidebar = file.sidebar; removedBots = file.removedBots
         deletedGroupIDs = file.deletedGroupIDs; recentInboxDecisions = file.recentInboxDecisions
         pendingHerdrEndings = file.pendingHerdrEndings; dismissedAttention = file.dismissedAttention
@@ -146,4 +151,9 @@ struct StoreSnapshot: Encodable, @unchecked Sendable {
         encoder.outputFormatting = .sortedKeys
         return try encoder.encode(self)
     }
+}
+
+extension StoreFile {
+    /// Built without any cached message snapshot.
+    func freshSnapshot() -> StoreSnapshot { StoreSnapshot(self, fresh: true) }
 }

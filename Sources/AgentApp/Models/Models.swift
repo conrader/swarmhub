@@ -48,8 +48,16 @@ struct RunSummary: Codable, Equatable, Sendable {
 }
 
 final class ChatMessage: ObservableObject, Identifiable, Codable {
+    /// The last value snapshot for saving (`StoreSnapshot.swift`); every saved field drops it when it changes.
+    private var savedCache: Saved?
+    /// This message as saved values, reused while none of its saved fields changes.
+    var saved: Saved {
+        if let savedCache { return savedCache }
+        let fresh = Saved(self); savedCache = fresh; return fresh
+    }
     let id: UUID; let role: MessageRole; @Published var content: String {
         didSet {
+            savedCache = nil
             renderedReply = nil
             cachedUserText = nil
             mediaDidChange.send()
@@ -65,40 +73,44 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     var cachedUserText: TranscriptText?
     let createdAt: Date
     /// First output after a delivered steer when this row reused an empty placeholder.
-    var continuedAt: Date?
+    var continuedAt: Date? { didSet { savedCache = nil } }
     private(set) var historyPlacement: Date?
     var transcriptDate: Date { continuedAt ?? historyPlacement ?? createdAt }
-    @Published var isStreaming: Bool; var presentation: MessagePresentation { didSet { mediaDidChange.send() } }
+    @Published var isStreaming: Bool; var presentation: MessagePresentation { didSet { savedCache = nil; mediaDidChange.send() } }
     @Published var metadata: [String: String] {
         didSet {
+            savedCache = nil
             historyPlacement = TranscriptHistory.placement(in: metadata)
             if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key] { structureDidChange.send() }
         }
     }
-    @Published var reactions: [String]; var replyToID: UUID?; var attachments: [ChatAttachment] {
+    @Published var reactions: [String] { didSet { savedCache = nil } }
+    var replyToID: UUID? { didSet { savedCache = nil } }
+    var attachments: [ChatAttachment] {
         didSet {
+            savedCache = nil
             mediaDidChange.send()
             if oldValue.isEmpty != attachments.isEmpty { structureDidChange.send() }
         }
     }
     /// Group chats: the bot that wrote an assistant message (nil = the user, or a one-bot chat).
-    var authorID: UUID?
+    var authorID: UUID? { didSet { savedCache = nil } }
     /// P16: the state of the turn whose reply this row holds (nil = written before P16); encoded only when set.
-    @Published var turnState: TurnState?
-    @Published var runSummary: RunSummary?
+    @Published var turnState: TurnState? { didSet { savedCache = nil } }
+    @Published var runSummary: RunSummary? { didSet { savedCache = nil } }
     @Published var checkingSavedReply = false
-    var commandReview: HerdrClient.Approval.Reviewer?
-    var deliveryReceipt: HerdrDeliveryReceipt?
-    @Published var publishedResults: HerdrReplyResults? { didSet { mediaDidChange.send() } }
+    var commandReview: HerdrClient.Approval.Reviewer? { didSet { savedCache = nil } }
+    var deliveryReceipt: HerdrDeliveryReceipt? { didSet { savedCache = nil } }
+    @Published var publishedResults: HerdrReplyResults? { didSet { savedCache = nil; mediaDidChange.send() } }
     /// P27: the tools this reply ran (bounded); encoded only when set. `lastTextAt` (memory only): when text last arrived.
-    @Published var activity: ToolActivity? { didSet { renderedReply = nil } }; @Published var lastTextAt: Date?
+    @Published var activity: ToolActivity? { didSet { savedCache = nil; renderedReply = nil } }; @Published var lastTextAt: Date?
     init(id: UUID = UUID(), role: MessageRole, content: String, createdAt: Date = .now, isStreaming: Bool = false, presentation: MessagePresentation = .text, metadata: [String: String] = [:], reactions: [String] = [], replyToID: UUID? = nil, attachments: [ChatAttachment] = [], authorID: UUID? = nil, turnState: TurnState? = nil) {
         self.id = id; self.role = role; self.content = content; self.createdAt = createdAt; self.isStreaming = isStreaming
         self.presentation = presentation; self.metadata = metadata; self.reactions = reactions; self.replyToID = replyToID; self.attachments = attachments; self.authorID = authorID
         historyPlacement = TranscriptHistory.placement(in: metadata)
         self.turnState = turnState
     }
-    enum CodingKeys: CodingKey { case id, role, content, createdAt, continuedAt, presentation, metadata, reactions, replyToID, attachments, authorID, turnState, activity, runSummary, publishedResults, deliveryReceipt, commandReview }
+    enum CodingKeys: CodingKey, CaseIterable { case id, role, content, createdAt, continuedAt, presentation, metadata, reactions, replyToID, attachments, authorID, turnState, activity, runSummary, publishedResults, deliveryReceipt, commandReview }
     required init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id); role = try c.decode(MessageRole.self, forKey: .role)
@@ -122,7 +134,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
         isStreaming = false
     }
     /// Encoded through `Saved` (StoreSnapshot.swift), the same values a background save writes.
-    func encode(to encoder: Encoder) throws { try Saved(self).encode(to: encoder) }
+    func encode(to encoder: Encoder) throws { try saved.encode(to: encoder) }
 }
 
 final class Bot: ObservableObject, Identifiable, Codable, Hashable {
