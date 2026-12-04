@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// Lines sent to a bot in a quick burst, not yet sent: they are in the chat (marked `burstHeld`) until the person
 /// pauses, then go to the bot as one message.
@@ -9,7 +10,10 @@ struct HeldBurst {
 }
 
 /// How a flushed burst went; the status line under it and the acknowledgement follow from it.
-enum BurstOutcome { case started, steered, queued, folded, refused }
+enum BurstOutcome: String { case started, steered, queued, folded, refused }
+
+/// What became of the acknowledgement around a flush, as the log names it.
+enum AckNote: String { case forwarded, late, none, skipped, failed }
 
 extension ChatMessage {
     /// A line of a burst that has not been sent yet.
@@ -131,7 +135,7 @@ extension AppStore {
         }
     }
 
-    @discardableResult func sendHeldRows(_ rows: [ChatMessage], bot: Bot, sentence: String? = nil) -> ChatMessage {
+    @discardableResult func sendHeldRows(_ rows: [ChatMessage], bot: Bot, sentence: String? = nil, ack: AckNote = .skipped, ackMs: Int = 0) -> ChatMessage {
         let first = rows[0]
         let held = Set(rows.map(\.id))
         let index = bot.messages.firstIndex { $0 === first } ?? bot.messages.endIndex
@@ -153,19 +157,30 @@ extension AppStore {
             addWarning(TurnWaitCopy.notSent, in: bot, after: first)
             outcome = .refused
         } else {
-            switch first.metadata[SteerKey.steer] {
-            case "sent", "delivered": outcome = .steered
-            case "next", "queued": outcome = .queued
-            default: outcome = first.metadata[TurnWaitCopy.key] == "waiting" ? .queued : .started
-            }
+            outcome = dispatchedOutcome(of: first)
         }
         objectWillChange.send(); save()
-        didFlushBurst(first, rows: rows.count, bot: bot, outcome: outcome)
+        didFlushBurst(first, rows: rows.count, bot: bot, outcome: outcome, ack: ack, ackMs: ackMs)
         return first
     }
 
-    /// Called after every flush; the acknowledgement and the status line hang on it.
-    func didFlushBurst(_ row: ChatMessage, rows: Int, bot: Bot, outcome: BurstOutcome) {}
+    /// How a message that was just dispatched met its bot.
+    func dispatchedOutcome(of row: ChatMessage) -> BurstOutcome {
+        switch row.metadata[SteerKey.steer] {
+        case "sent", "delivered": return .steered
+        case "next", "queued": return .queued
+        default: return row.metadata[TurnWaitCopy.key] == "waiting" ? .queued : .started
+        }
+    }
+
+    private static let quickAckLog = Logger(subsystem: "SwarmHub", category: "quick-ack")
+
+    /// Called after every flush: one log line (`scripts/quick-ack-savings.sh` reads it) and the in-memory tail.
+    func didFlushBurst(_ row: ChatMessage, rows: Int, bot: Bot, outcome: BurstOutcome, ack: AckNote = .skipped, ackMs: Int = 0) {
+        burstLog.append((rows: rows, outcome: outcome))
+        if burstLog.count > 200 { burstLog.removeFirst(burstLog.count - 200) }
+        Self.quickAckLog.info("burst rows=\(rows, privacy: .public) outcome=\(outcome.rawValue, privacy: .public) ack=\(ack.rawValue, privacy: .public) ack_ms=\(ackMs, privacy: .public)")
+    }
 }
 
 /// The line under a message that was just sent: what became of it and how long it has been. It follows the message

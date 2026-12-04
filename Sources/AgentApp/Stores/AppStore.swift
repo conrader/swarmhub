@@ -236,6 +236,8 @@ import UserNotifications
     /// Turn bookkeeping, the token autosave interval and the connectivity events (injectable).
     /// How long lines sent in a quick burst wait for one more (`AppStore+BurstHold.swift`); `.zero` holds nothing.
     /// Tests that do not look at bursts run with `.zero`, so their sends go out at once.
+    /// The last 200 flushed bursts (rows and how each went), for tests; the same facts go to the unified log.
+    var burstLog: [(rows: Int, outcome: BurstOutcome)] = []
     var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(2)
     /// How long a message about to start waits for its acknowledgement sentence (`AppStore+QuickAck.swift`).
     var forwardWait: Duration = QuickAck.forwardWait
@@ -492,6 +494,10 @@ import UserNotifications
         } else {
             flushBurst(for: bot, settle: true)
             guard send(text: text, attachments: attachments, bot: bot, conversation: bot, replyToID: replyTo?.id, waitWhenFull: true) else { return false }
+            // No hold: each line is its own delivery, and the log says so (the "before" of the burst saving).
+            if burstQuiet == .zero, bot.backend == .herdr, bot.sampleProfile == nil, let row = bot.messages.last(where: { $0.role == .user }) {
+                didFlushBurst(row, rows: 1, bot: bot, outcome: dispatchedOutcome(of: row))
+            }
         }
         replyTo = nil
         return true

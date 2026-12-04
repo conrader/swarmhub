@@ -23,6 +23,9 @@ import Foundation
     }
 }
 
+/// Set once by the request task before it ends the wait, read by the wait's completion (both on the main actor).
+@MainActor private final class FlagBox { var value = false }
+
 extension AppStore {
     /// Asks the workspace server for one sentence about `row` (nil: this message gets none). The answer is nil too
     /// when the server has no such route or fails: an acknowledgement is never worth an alert.
@@ -64,16 +67,21 @@ extension AppStore {
             sendHeldRows(rows, bot: bot); return
         }
         guard status != .queued else {
-            let first = sendHeldRows(rows, bot: bot)
+            let first = sendHeldRows(rows, bot: bot, ack: .late)
             Task { [weak self] in if let sentence = await ask.value { self?.showAcknowledgement(sentence, on: first, bot: bot) } }
             return
         }
         let id = bot.id
+        let asked = ContinuousClock.now
+        let failedEarly = FlagBox()
         let pending = PendingFlush(wait: forwardWait) { [weak self, weak bot] sentence in
             guard let self, let bot else { return }
             self.turns.pendingFlushes[id] = nil
             guard self.bots.contains(where: { $0 === bot }), rows.allSatisfy({ row in bot.messages.contains { $0 === row } }) else { return }
-            let first = self.sendHeldRows(rows, bot: bot, sentence: sentence)
+            let elapsed = ContinuousClock.now - asked
+            let ms = Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
+            let ack: AckNote = sentence != nil ? .forwarded : failedEarly.value ? .failed : .none
+            let first = self.sendHeldRows(rows, bot: bot, sentence: sentence, ack: ack, ackMs: ms)
             if sentence == nil {
                 Task { [weak self] in if let late = await ask.value { self?.showAcknowledgement(late, on: first, bot: bot) } }
             }
@@ -81,7 +89,7 @@ extension AppStore {
         turns.pendingFlushes[id] = pending
         pending.request = ask
         // A failed or empty answer ends the wait too: the message goes at once, without a sentence.
-        Task { pending.complete(await ask.value) }
+        Task { let answer = await ask.value; failedEarly.value = answer == nil; pending.complete(answer) }
     }
 
     /// The sentence reaches a row after it was sent: it is shown, and goes to the bot only if the row is still waiting

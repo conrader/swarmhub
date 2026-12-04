@@ -324,3 +324,53 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     bridge.release("Done.")
     try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty && store.turns.nextMessages.isEmpty }
 }
+
+// Deliveries per burst, with the hold off (today's behaviour) and on.
+
+@MainActor private func deliveries(quiet: Duration) async throws -> (deliveries: Int, store: AppStore) {
+    let bridge = HandoffBridge()
+    bridge.codexSteer = true
+    bridge.agentState = "working"
+    bridge.holds = { $0.contains("First a") }
+    let (store, bot) = try burstStore(bridge, quiet: quiet)
+    func count() -> Int { bridge.sent.filter { $0.route.hasPrefix("launch") || $0.route.hasPrefix("message") || $0.route == "steer" }.count }
+    for line in ["First a", "First b", "First c"] { #expect(store.send(text: line)) }
+    try await waitUntil { store.turn(in: bot) != nil && !turnPosts(bridge).isEmpty }
+    for line in ["Then a", "Then b", "Then c"] { #expect(store.send(text: line)) }
+    try await Task.sleep(for: .milliseconds(300))
+    bridge.release("Done.")
+    // Lines that waited behind the first turn start (and count) once it ends.
+    try await waitUntil { store.runningTurns.isEmpty && store.turns.nextMessages.isEmpty }
+    return (count(), store)
+}
+
+@Test @MainActor func deliveriesPerBurstBeforeAndAfter() async throws {
+    let before = try await deliveries(quiet: .zero)
+    let after = try await deliveries(quiet: .milliseconds(50))
+    print("burst savings: before=\(before.deliveries) after=\(after.deliveries)")
+    #expect(before.deliveries == 6)
+    #expect(after.deliveries == 2)
+    // With no hold each line is logged as its own delivery; with it, a burst is one line of three rows.
+    #expect(before.store.burstLog.count == 6 && before.store.burstLog.allSatisfy { $0.rows == 1 })
+    #expect(after.store.burstLog.map(\.rows) == [3, 3])
+    #expect(after.store.burstLog.map(\.outcome) == [.started, .steered])
+}
+
+@Test func savingsScriptSummarisesALogSample() throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let sample = FileManager.default.temporaryDirectory.appendingPathComponent("quick-ack-\(UUID().uuidString).txt")
+    defer { try? FileManager.default.removeItem(at: sample) }
+    let lines = ["rows=3 outcome=started ack=forwarded ack_ms=900", "rows=2 outcome=steered ack=forwarded ack_ms=1500",
+                 "rows=1 outcome=queued ack=late ack_ms=0", "rows=2 outcome=folded ack=skipped ack_ms=0", "rows=1 outcome=refused ack=failed ack_ms=40"]
+    try (lines.map { "2026-12-04 10:00:00.1 I SwarmHub[1:2] [SwarmHub:quick-ack] burst " + $0 }.joined(separator: "\n") + "\nnoise\n").write(to: sample, atomically: true, encoding: .utf8)
+    let process = Process(), pipe = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/bin/bash")
+    process.arguments = [root.appendingPathComponent("scripts/quick-ack-savings.sh").path, "--from-file", sample.path]
+    process.standardOutput = pipe
+    try process.run()
+    let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    process.waitUntilExit()
+    #expect(process.terminationStatus == 0)
+    #expect(out.contains("bursts: 5") && out.contains("deliveries: 3") && out.contains("rows per delivery: 3.00"))
+    #expect(out.contains("ack: forwarded=2 late=1 failed=1 none=0 skipped=1") && out.contains("median ack_ms (forwarded): 1200"))
+}
