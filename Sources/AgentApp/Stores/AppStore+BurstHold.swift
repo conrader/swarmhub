@@ -212,7 +212,19 @@ extension AppStore {
 extension AppStore {
     /// The direct Herdr bot whose last messages hold `message`: a row that has not settled is always near the end.
     func recentBot(holding message: ChatMessage) -> Bot? {
-        bots.first { $0.messages.suffix(40).contains { $0 === message } }
+        var hasher = Hasher()
+        for bot in bots { hasher.combine(ObjectIdentifier(bot)); hasher.combine(bot.historyRevision) }
+        let key = hasher.finalize()
+        if let kept = lookupCaches.recentRows, kept.key == key { return kept.bots[ObjectIdentifier(message)] }
+        lookupCaches.recentRowBuilds += 1
+        var holders: [ObjectIdentifier: Bot] = [:], rows: [ChatMessage] = []
+        for bot in bots {
+            for row in bot.messages.suffix(40) where holders[ObjectIdentifier(row)] == nil {
+                holders[ObjectIdentifier(row)] = bot; rows.append(row)
+            }
+        }
+        lookupCaches.recentRows = (key, holders, rows)
+        return holders[ObjectIdentifier(message)]
     }
 
     func deliveryStatusLine(for message: ChatMessage, now: Date) -> String? {

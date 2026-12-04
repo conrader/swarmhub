@@ -272,6 +272,12 @@ struct HerdrClient: Sendable {
     /// Between two reads of a session while waiting for its reply, and between two looks at the agent's status.
     var pollInterval: Duration = .milliseconds(400)
     var agentCheckInterval: Duration = .seconds(2)
+    /// The polling fallback (`polledReply`) reads a turn every `polledReplyInterval` (one second at the default
+    /// `pollInterval`) while it hears something, and backs off to three times that while the turn is quiet.
+    var polledReplyInterval: Duration { pollInterval * 2.5 }
+    func nextPolledReplyDelay(after current: Duration, heard: Bool) -> Duration {
+        heard ? polledReplyInterval : min(current * 2, polledReplyInterval * 3)
+    }
     /// Retry budget for reading a turn the workspace already accepted. Its command is never submitted again.
     var reconnectLimit: Duration = .seconds(120)
     /// Direct chat can park its unsent message in the durable queue, including during model preparation.
@@ -946,6 +952,8 @@ struct HerdrClient: Sendable {
         var nextAgentCheck = clock.now
         var retryUntil: ContinuousClock.Instant?
         var retryDelay = pollInterval
+        // Halved so the first quiet pause is one `polledReplyInterval`.
+        var pause = polledReplyInterval / 2
         while true {
             do {
                 try Task.checkCancellation()
@@ -955,7 +963,9 @@ struct HerdrClient: Sendable {
                 // A message steered into the turn is one more task. The agent may answer it within the same reply, or queue
                 // it and answer it right after: then a second reply follows, and the turn's text is both.
                 let saved = follower.judgeSaved(now: clock.now)
-                emit(follower.drain())
+                var steps = follower.drain()
+                var heard = !steps.isEmpty
+                emit(steps)
                 if case .reply(let text) = saved { return text }
                 if case .failed(let failure) = saved { throw failure }
                 if follower.wantsAgentNow { nextAgentCheck = clock.now; follower.wantsAgentNow = false }
@@ -971,12 +981,15 @@ struct HerdrClient: Sendable {
                     follower.take(agent: agent)
                     try await follower.checkRejectedLogin(using: self, now: clock.now)
                     let verdict = follower.judgeAgent(now: clock.now)
-                    emit(follower.drain())
+                    steps = follower.drain()
+                    heard = heard || !steps.isEmpty
+                    emit(steps)
                     if case .failed(let failure) = verdict { throw failure }
                 }
                 retryUntil = nil
                 retryDelay = pollInterval
-                try await Task.sleep(for: pollInterval)
+                pause = nextPolledReplyDelay(after: pause, heard: heard)
+                try await Task.sleep(for: pause)
             } catch where Self.canResumeRead(after: error) {
                 try Task.checkCancellation()
                 let deadline = retryUntil ?? clock.now + reconnectLimit

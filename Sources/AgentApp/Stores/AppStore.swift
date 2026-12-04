@@ -99,6 +99,8 @@ import UserNotifications
     var archivedHelperRevisions: [HerdrHelperParent: Int64] = [:]
     var helperListingFailures: [HerdrHelperParent: Int] = [:]
     var cachedServerList: (json: String?, legacy: String?, servers: [HerdrServer])?
+    /// Memoized lookups that view bodies ask for often (`AppStoreLookupCaches`).
+    let lookupCaches = AppStoreLookupCaches()
     var teamPolling: Task<Void, Never>?
     var teamRegistrations: [String: Task<Bool, Error>] = [:]
     var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]

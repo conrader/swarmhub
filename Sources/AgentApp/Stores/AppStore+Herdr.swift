@@ -27,17 +27,26 @@ extension AppStore {
 
     /// The saved servers; with none saved, the one this install has always had (`HerdrServerList.servers`).
     var herdrServers: [HerdrServer] {
+        let generation = lookupCaches.settingsGeneration
+        if let kept = lookupCaches.serverList, kept.generation == generation { return kept.servers }
+        lookupCaches.serverListBuilds += 1
         let json = defaults.string(forKey: HerdrServer.listKey)
         let legacy = defaults.string(forKey: HerdrServerList.legacyAddressKey)
-        if let cachedServerList, cachedServerList.json == json, cachedServerList.legacy == legacy { return cachedServerList.servers }
-        let servers = HerdrServerList.servers(json: json, legacyAddress: legacy)
-        cachedServerList = (json, legacy, servers)
+        let servers: [HerdrServer]
+        if let cachedServerList, cachedServerList.json == json, cachedServerList.legacy == legacy { servers = cachedServerList.servers }
+        else {
+            servers = HerdrServerList.servers(json: json, legacyAddress: legacy)
+            cachedServerList = (json, legacy, servers)
+        }
+        lookupCaches.serverList = (generation, servers)
         return servers
     }
 
     func saveHerdrServers(_ servers: [HerdrServer]) {
         legacyHelperParentServers.formIntersection(servers)
-        defaults.set(HerdrServerList.json(servers), forKey: HerdrServer.listKey); objectWillChange.send()
+        defaults.set(HerdrServerList.json(servers), forKey: HerdrServer.listKey)
+        lookupCaches.forgetServers()
+        objectWillChange.send()
     }
 
     /// A Herdr server was set up here (`FirstRun.herdrConfigured`).
@@ -53,7 +62,18 @@ extension AppStore {
     func herdrServer(for bot: Bot, in servers: [HerdrServer]) -> HerdrServer {
         if bot.isDemo, bot.backend == .mock, bot.sampleRole != nil { return SampleWorkspace.server }
         // `herdrServers` is never empty.
-        return HerdrServerList.server(bound: defaults.string(forKey: HerdrServer.botKey(bot.id)), in: servers) ?? servers[0]
+        return HerdrServerList.server(bound: savedHerdrServerID(of: bot), in: servers) ?? servers[0]
+    }
+
+    /// The server id saved for this bot, read from the settings once per settings generation.
+    private func savedHerdrServerID(of bot: Bot) -> String? {
+        let generation = lookupCaches.settingsGeneration
+        if lookupCaches.botServersGeneration != generation { lookupCaches.botServers = [:]; lookupCaches.botServersGeneration = generation }
+        if let kept = lookupCaches.botServers[bot.id] { return kept }
+        lookupCaches.botServerReads += 1
+        let id = defaults.string(forKey: HerdrServer.botKey(bot.id))
+        lookupCaches.botServers[bot.id] = .some(id)
+        return id
     }
 
     func setHerdrServer(_ id: String, for bot: Bot) {
@@ -61,6 +81,7 @@ extension AppStore {
         let next = herdrServer(id: id) ?? herdrServers[0]
         if previous.id != next.id { setHerdrProjects([], for: bot) }
         defaults.set(next.id, forKey: HerdrServer.botKey(bot.id))
+        lookupCaches.forgetServers()
         if previous.id != next.id { forgetHerdrAgentState(for: bot) }
         objectWillChange.send()
     }

@@ -188,7 +188,7 @@ struct WorkspaceApprovalReader: ViewModifier {
             checkingAttention.remove(target.id)
             store.reconcileCI(reading)
             if attention[target.id] != reading { attention[target.id] = reading }
-            do { try await Task.sleep(for: .seconds(target.frequent ? 4 : 12)) } catch { return }
+            do { try await AppForeground.shared.pause(.seconds(target.frequent ? 4 : 12), for: .attention) } catch { return }
         }
     }
 
@@ -214,7 +214,8 @@ struct WorkspaceApprovalReader: ViewModifier {
             }
             if inboxes[target.id] != inbox { inboxes[target.id] = inbox }
             let busy = target.frequent || !inbox.requests.isEmpty
-            do { try await Task.sleep(for: .seconds(busy ? 2 : 8)) } catch { return }
+            // Never slower: the server denies an unanswered approval after 45 s (`PollCadence.approvalPause`).
+            do { try await Task.sleep(for: PollCadence.approvalPause(busy: busy)) } catch { return }
         }
     }
 }

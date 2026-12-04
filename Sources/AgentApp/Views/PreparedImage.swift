@@ -1,5 +1,6 @@
-import SwiftUI
+import CryptoKit
 import ImageIO
+import SwiftUI
 
 enum ImageSource: Hashable {
     case file(URL)
@@ -15,6 +16,14 @@ actor PreparedImageCache {
         cache.countLimit = 128
     }
 
+    /// An embedded image is keyed by a hash of its data, not by the whole base64 text.
+    static func key(for input: ImageSource, pixels: Int) -> String {
+        switch input {
+        case .file(let url): "file/\(pixels)/\(url.path)"
+        case .embedded(let value): "data/\(pixels)/" + SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
     /// A zero pixel limit requests the full-resolution preview.
     func image(_ input: ImageSource, pixels: Int) -> CGImage? {
         let key: NSString
@@ -26,7 +35,7 @@ actor PreparedImageCache {
             if let hit = cache.object(forKey: key) { return hit }
             source = CGImageSourceCreateWithURL(url as CFURL, nil)
         case .embedded(let value):
-            key = "data/\(pixels)/\(value)" as NSString
+            key = Self.key(for: input, pixels: pixels) as NSString
             if let hit = cache.object(forKey: key) { return hit }
             guard let comma = value.firstIndex(of: ","),
                   let bytes = Data(base64Encoded: String(value[value.index(after: comma)...])) else { return nil }

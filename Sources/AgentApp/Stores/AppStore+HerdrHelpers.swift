@@ -397,15 +397,21 @@ extension AppStore {
                 for server in watch.keys {
                     if let found = store.herdrServer(id: server) { Task { await store.refreshBrowserBoxHolder(on: found) } }
                 }
+                let background = AppForeground.shared.isBackground
                 for (server, busy) in watch where reading[server] == nil {
-                    guard last[server].map({ clock.now - $0 >= (busy ? often : seldom) }) ?? true else { continue }
+                    let interval = PollCadence.interval(busy ? often : seldom, background: background)
+                    guard last[server].map({ clock.now - $0 >= interval }) ?? true else { continue }
                     reading[server] = Task {
                         await store.refreshHerdrHelpers(on: server)
                         last[server] = clock.now
                         reading[server] = nil
                     }
                 }
-                try? await Task.sleep(for: .seconds(1))
+                // In front it looks every second; behind, it sleeps until the next read is due (`PollCadence`).
+                let pause = PollCadence.helperPollPause(now: clock.now, last: last, reading: Set(reading.keys), watch: watch,
+                                                        often: often, seldom: seldom, background: background)
+                if background { try? await AppForeground.shared.pause(pause / PollCadence.backgroundFactor) }
+                else { try? await Task.sleep(for: pause) }
             }
         }
     }

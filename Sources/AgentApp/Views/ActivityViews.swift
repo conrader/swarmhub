@@ -21,6 +21,7 @@ extension EnvironmentValues {
 struct ActivityRow: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.activityNow) private var fixedNow
+    @ObservedObject private var visibility = AppVisibility.shared
     @ObservedObject var message: ChatMessage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded: Bool
@@ -43,7 +44,7 @@ struct ActivityRow: View {
         if headerOnly ? message.isStreaming : range != nil || ActivityCopy.isRowShown(message.activity, streaming: message.isStreaming) {
             VStack(alignment: .leading, spacing: 0) {
                 if streaming {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in header(now: fixedNow ?? context.date) }
+                    TimelineView(.periodic(from: .now, by: LiveTick.interval(inFront: visibility.anyWindowShown))) { context in header(now: fixedNow ?? context.date) }
                 } else {
                     header(now: fixedNow ?? .now)
                 }

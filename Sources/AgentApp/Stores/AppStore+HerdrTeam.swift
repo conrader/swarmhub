@@ -93,7 +93,8 @@ extension AppStore {
                         group.addTask { [weak self] in await self?.syncTeam(server) }
                     }
                 }
-                try? await Task.sleep(for: .seconds(5))
+                // Slower (15 s at most) while every window is hidden; at once when one is shown (`PollCadence`).
+                try? await AppForeground.shared.pause(.seconds(5), for: .teamSync)
             }
         }
     }
@@ -400,8 +401,19 @@ extension AppStore {
             }
             var changed = false, held = false, goalCheck = false
             let before = cursor
+            // One lookup per page: the server's bots by id, and each chat's rows by entry and journal id.
+            var rowIndex = TeamHistoryRows()
+            var serverBots: [String: Bot] = [:], indexedBots = -1
             for item in page.items {
-                if let bot = bots.first(where: { $0.id.uuidString.lowercased() == item.bot && $0.backend == .herdr && herdrServer(for: $0) == server }) {
+                if indexedBots != bots.count {
+                    serverBots = [:]
+                    for bot in bots where bot.backend == .herdr && herdrServer(for: bot) == server {
+                        let id = bot.id.uuidString.lowercased()
+                        if serverBots[id] == nil { serverBots[id] = bot }
+                    }
+                    indexedBots = bots.count
+                }
+                if let bot = serverBots[item.bot] {
                     if item.kind == "said", !isIdle(bot) { held = true; continue }
                     let entry = "\(server.id):\(item.id)"
                     // The server sent a card's default for the person: shown as their answer to that card.
@@ -411,9 +423,7 @@ extension AppStore {
                         continue
                     }
                     let journal = item.journal.map { "\(server.id):\($0)" }
-                    let existing = bot.messages.first { row in
-                        row.metadata["herdrTeamEntry"] == entry || journal.map { row.metadata["herdrJournal"]?.split(separator: " ").contains(Substring($0)) == true } == true
-                    }
+                    let existing = rowIndex.existing(in: bot, entry: entry, journal: journal)
                     let publication = item.journal.flatMap { id in
                         item.page.map { page in
                             let time = item.code == "routine_result" ? Date(timeIntervalSince1970: Double(item.atMs) / 1000) : nil
@@ -441,8 +451,10 @@ extension AppStore {
                         if let publication {
                             row.publishedResults = HerdrReplyResults(serverID: server.id, items: [publication])
                         }
+                        let revisionBefore = bot.historyRevision
                         TranscriptHistory.insert(row, into: &bot.messages, server: server.id, entry: item.id,
                             followup: followup, journal: item.journal, receivedAt: now())
+                        rowIndex.inserted(row, in: bot, revisionBefore: revisionBefore)
                         bot.recoverGoalResult(in: row)
                         if let goal = bot.goal, goal.serverGoal == nil, goal.state == .queued, unconfirmedReply(in: bot) == nil,
                            turns.scheduledGoals.insert(goal.id).inserted { goalCheck = true }
