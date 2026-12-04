@@ -70,14 +70,19 @@ fn synthetic(db: &Connection) -> rusqlite::Result<Vec<Note>> {
 /// While the Browser Box is on: which bot holds it, so every bot hands browser work there. Its time changes
 /// only when the holder does (the person chose another bot, or a new main bot holds it by default).
 fn browser(db: &Connection) -> rusqlite::Result<Option<Note>> {
+    let Some(holder) = browser_holder(db)? else { return Ok(None) };
+    let text = crate::bots::browser::holds(&holder.name);
+    let updated_ms = stamped(db, "browser_note", &text)?;
+    Ok(Some(Note { key: "browser".into(), text, author: "workspace".into(), updated_ms }))
+}
+
+/// The bot that holds the Browser Box while the box is on.
+fn browser_holder(db: &Connection) -> rusqlite::Result<Option<crate::bots::Bot>> {
     let data = db.path().map(std::path::Path::new).and_then(std::path::Path::parent).unwrap_or(std::path::Path::new("."));
     if !crate::browser_box::enabled(data) {
         return Ok(None);
     }
-    let Some(holder) = crate::browser_box::holder(db, data)? else { return Ok(None) };
-    let text = crate::bots::browser::holds(&holder.name);
-    let updated_ms = stamped(db, "browser_note", &text)?;
-    Ok(Some(Note { key: "browser".into(), text, author: "workspace".into(), updated_ms }))
+    crate::browser_box::holder(db, data)
 }
 
 /// When a synthetic note's text last changed, kept under `key` in `bot_state`: later than any earlier change.
@@ -266,6 +271,13 @@ pub(crate) fn unseen(db: &Connection, launch: &str, main: bool) -> rusqlite::Res
         .optional()?;
     let mut notes = list(db)?;
     notes.retain(|note| main || note.key != "quota");
+    // The holder is not told to hand browser work to itself.
+    if notes.iter().any(|note| note.key == "browser")
+        && let crate::bots::Who::Bot(bot) = crate::bots::of_launch(db, launch)?
+        && browser_holder(db)?.is_some_and(|holder| holder.id == bot.id)
+    {
+        notes.retain(|note| note.key != "browser");
+    }
     notes.sort_by(|a, b| (a.updated_ms, &a.key).cmp(&(b.updated_ms, &b.key)));
     let (changed, unchanged): (Vec<_>, Vec<_>) = notes
         .into_iter()
@@ -409,6 +421,7 @@ mod tests {
     #[test]
     fn every_bot_reads_who_holds_the_browser_box_while_it_is_on() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let (shop, jarvis) = (testing::session(&history, "Shop", "s1"), testing::session(&history, "Jarvis", "j1"));
         let db = history.db().unwrap();
         let data = history.file().parent().unwrap();
         let line = |db: &Connection| changed_for(db, "L1", false).unwrap();
@@ -417,11 +430,14 @@ mod tests {
         let seen = line(&db).unwrap();
         assert!(seen.contains("browser: Jarvis holds the Browser Box; hand browser work to Jarvis"), "{seen}");
         assert!(line(&db).is_none(), "shown once while it does not change");
-        crate::browser_box::set_holder(data, Some(&testing::id_of("Shop"))).unwrap();
+        crate::browser_box::set_holder(data, Some(&testing::id_of("Shop")), "test").unwrap();
         let moved = line(&db).unwrap();
         assert!(moved.contains("browser: Shop holds the Browser Box; hand browser work to Shop"), "{moved}");
         // The workspace's own: nobody sets it.
         assert_eq!(refused(&db, "browser", "mine"), RESERVED);
+        // The holder itself is not told to hand browser work to itself; every other bot is.
+        assert!(changed_for(&db, &shop, false).unwrap().is_none_or(|line| !line.contains("browser:")));
+        assert!(changed_for(&db, &jarvis, true).unwrap().unwrap().contains("browser: Shop holds the Browser Box"));
     }
 
     #[test]

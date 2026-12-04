@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 /// What a bot is told when it tries to move the browser (`bot browser …`): only the person chooses the browser bot.
 pub(crate) const PERSON_ONLY: &str = "Only the person can choose which bot holds the Browser Box (Settings → Browser Box).";
 
+/// Who changed the holder, as `browser-box.json` and the log record it.
+pub(crate) const BY_PERSON: &str = "the person (POST /api/browser-box/bot)";
+const BY_REMOVAL: &str = "the workspace (the browser bot was removed)";
+
 /// The one line every bot reads about the browser: in its standing note, the fleet note and a refused call.
 pub(crate) fn holds(name: &str) -> String {
     let name = notes::line(name);
@@ -64,7 +68,7 @@ pub(crate) fn removed(ctx: &Ctx<'_>, bot: &str, held: Option<&str>) -> rusqlite:
         return Ok(());
     }
     if crate::browser_box::settings(&data(ctx)).bot.as_deref() == Some(bot)
-        && let Err(why) = crate::browser_box::set_holder(&data(ctx), None)
+        && let Err(why) = crate::browser_box::set_holder(&data(ctx), None, BY_REMOVAL)
     {
         // `holder` skips a removed bot anyway: the main bot has the browser either way.
         eprintln!("Browser Box: could not clear the removed browser bot: {why}");
@@ -79,7 +83,7 @@ pub(crate) fn give_to(ctx: &Ctx<'_>, to: Option<&Bot>) -> rusqlite::Result<Resul
     let main = super::main_bot(ctx.db)?;
     // The main bot is the default: naming it stores nothing, so a later main bot has it by itself.
     let stored = to.filter(|bot| main.as_ref().is_none_or(|main| main.id != bot.id)).map(|bot| bot.id.as_str());
-    if let Err(why) = crate::browser_box::set_holder(&data(ctx), stored) {
+    if let Err(why) = crate::browser_box::set_holder(&data(ctx), stored, BY_PERSON) {
         return Ok(Err(format!("SwarmHub could not save who has the browser: {why}")));
     }
     moved(ctx, before.as_deref())?;
@@ -149,8 +153,10 @@ mod tests {
         choose(&history, None).unwrap();
         assert_eq!(holder(&history).as_deref(), Some("Jarvis"));
         assert_eq!(notices(&history, "Jarvis").last(), Some(&given_note()));
-        // Back to the main bot stores nothing: a later main bot has it by itself.
-        assert_eq!(crate::browser_box::settings(history.file().parent().unwrap()).bot, None);
+        // Back to the main bot stores nothing: a later main bot has it by itself. Who changed it, and when, is kept.
+        let set = crate::browser_box::settings(history.file().parent().unwrap());
+        assert_eq!((set.bot, set.bot_by.as_deref()), (None, Some(BY_PERSON)));
+        assert!(set.bot_at_ms.is_some_and(|ms| ms > 0));
         assert!(notices(&history, "Infra").is_empty());
     }
 

@@ -235,7 +235,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if !socket.is_absolute() {
         return Err("HC_SOCKET must be an absolute path.".into());
     }
-    let token = std::env::var("SWARMHUB_ACCESS_TOKEN")
+    let token = take_access_token()
         .map_err(|_| "Set SWARMHUB_ACCESS_TOKEN to a random 64-character hex string.")?;
     if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("SWARMHUB_ACCESS_TOKEN must be a random 64-character hex string.".into());
@@ -551,6 +551,17 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
     response
 }
 
+const TOKEN_ENV: &str = "SWARMHUB_ACCESS_TOKEN";
+
+/// The workspace access token, read once and taken out of this process's environment, so that no child (Herdr
+/// Core, agents, helpers, hooks, job workers) inherits it: the app's credential stays the app's.
+fn take_access_token() -> Result<String, Box<dyn std::error::Error>> {
+    let token = std::env::var(TOKEN_ENV)?;
+    // SAFETY: called once at the start of `serve`, before the server spawns any thread or child.
+    unsafe { std::env::remove_var(TOKEN_ENV) };
+    Ok(token)
+}
+
 fn token_matches(actual: &str, expected: &str) -> bool {
     actual.len() == expected.len()
         && actual
@@ -606,6 +617,20 @@ fn remote_client(headers: &HeaderMap, hosts: &[String]) -> bool {
             .get(header::HOST)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|host| hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host)))
+}
+
+#[cfg(test)]
+#[test]
+fn no_child_inherits_the_access_token() {
+    // Agents, helpers, hooks and Herdr Core run as children of this process (or of a child): once the server has
+    // read its token, none of them can find it in its environment.
+    let token = "ab".repeat(32);
+    // SAFETY: test-only; no other test reads or writes this variable.
+    unsafe { std::env::set_var(TOKEN_ENV, &token) };
+    assert_eq!(take_access_token().unwrap(), token);
+    let env = std::process::Command::new("/usr/bin/env").output().unwrap();
+    assert!(!String::from_utf8_lossy(&env.stdout).contains(TOKEN_ENV));
+    assert!(take_access_token().is_err(), "read once");
 }
 
 #[cfg(test)]
