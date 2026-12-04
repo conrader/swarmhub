@@ -10,8 +10,13 @@
 //! `Target.attachedToTarget` with `waitingForDebugger:false`; the page session id that lives only between
 //! the shim and the client (stripped before forwarding, put back on events); child session ids passed
 //! through. Changed: many tabs (the group's) instead of one, `createTarget`/`closeTarget` and tab events,
-//! unknown browser-level methods refused instead of forwarded, and no session or event ever forwarded for a
-//! tab the shim did not attach.
+//! unknown browser-level methods refused instead of forwarded, no session or event ever forwarded for a
+//! tab the shim did not attach, and a method policy on sessions: nothing in `Target.*`, `Browser.*`,
+//! `Storage.*`, `SystemInfo.*` or the browser-wide `Network` cookie and cache calls reaches Chrome, except
+//! `Target.setAutoAttach` and detaching the tab's own child sessions. Only iframes and dedicated or shared
+//! workers become child sessions.
+//!
+//! `Browser.getVersion` leaves `userAgent` empty: the extension's hello does not carry one yet (Task 4/7).
 
 // Task 4 wires the shim to its endpoint on `cdp.sock`.
 #![allow(dead_code)]
@@ -67,7 +72,10 @@ enum Call {
     Create(u64),
     /// `closeTab` for `Target.closeTarget`.
     Close(u64, u64),
-    Attach(u64, AttachFor),
+    /// `attach` of a tab, and everyone waiting for it.
+    Attach(u64, Vec<AttachFor>),
+    /// A call whose answer nobody needs.
+    Ignore,
 }
 
 #[derive(Clone, Copy)]
@@ -84,15 +92,30 @@ struct Tab {
     target_id: String,
     url: String,
     title: String,
+    browser_context_id: String,
 }
+
+/// A child session (an iframe or a worker of a group tab).
+struct Child {
+    tab: u64,
+    target_info: Value,
+}
+
+/// Child targets offered to the client. Never a page, a service worker (it outlives the tab and sees the
+/// whole origin) or anything else.
+const CHILD_TYPES: [&str; 3] = ["iframe", "worker", "shared_worker"];
+
+/// Every attached tab reports a browser context; Playwright's `CRBrowser` asserts one. A tab whose attach did
+/// not name one gets this, which Playwright files under its default context.
+const DEFAULT_CONTEXT: &str = "swarmhub-chrome";
 
 pub(crate) struct Shim {
     product: String,
     auto_attach: bool,
     /// Attached tabs, by tab id. Only these are ever named to the extension or the client.
     tabs: BTreeMap<u64, Tab>,
-    /// Child sessions (iframes, workers) and their tab.
-    children: HashMap<String, u64>,
+    /// Child sessions (iframes, workers), by Chrome's session id.
+    children: HashMap<String, Child>,
     /// Tabs with an `attach` in flight, and its token.
     attaching: HashMap<u64, u64>,
     calls: HashMap<u64, Call>,
@@ -175,13 +198,13 @@ impl Shim {
         let target = if let Some(tab) = session
             .strip_prefix("tab-")
             .and_then(|n| n.parse::<u64>().ok())
-            .filter(|tab| self.tabs.contains_key(tab))
+            .filter(|tab| session_of(*tab) == session && self.tabs.contains_key(tab))
         {
             Some((tab, None))
         } else {
             self.children
                 .get(&session)
-                .map(|tab| (*tab, Some(session.clone())))
+                .map(|child| (child.tab, Some(session.clone())))
         };
         let Some((tab, child)) = target else {
             out.push(answer(
@@ -191,6 +214,47 @@ impl Shim {
             ));
             return;
         };
+        // The shim is the gate: nothing that reaches past this tab goes to Chrome, whatever the extension does.
+        let local = match method {
+            "Target.setAutoAttach" => None,
+            "Target.detachFromTarget"
+                if params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .and_then(|c| self.children.get(c))
+                    .is_some_and(|c| c.tab == tab) =>
+            {
+                None
+            }
+            "Target.getTargetInfo" if params.get("targetId").is_none() => {
+                let info = match &child {
+                    Some(child) => self.children[child].target_info.clone(),
+                    None => self.target_info(tab),
+                };
+                Some(json!({"targetInfo": info}))
+            }
+            "Browser.getWindowForTarget" => {
+                Some(json!({"windowId":1,"bounds":{"windowState":"normal"}}))
+            }
+            "Browser.getWindowBounds" => Some(json!({"bounds":{"windowState":"normal"}})),
+            "Browser.setWindowBounds" => Some(json!({})),
+            "Network.getAllCookies"
+            | "Network.clearBrowserCookies"
+            | "Network.clearBrowserCache" => {
+                return refuse(&id, Some(&session), method, out);
+            }
+            _ if ["Target.", "Browser.", "Storage.", "SystemInfo."]
+                .iter()
+                .any(|domain| method.starts_with(domain)) =>
+            {
+                return refuse(&id, Some(&session), method, out);
+            }
+            _ => None,
+        };
+        if let Some(result) = local {
+            out.push(answer(&id, Some(&session), Ok(result)));
+            return;
+        }
         let mut call = Map::new();
         call.insert("tabId".into(), tab.into());
         if let Some(child) = child {
@@ -220,6 +284,7 @@ impl Shim {
             "Browser.getWindowForTarget" => {
                 json!({"windowId":1,"bounds":{"windowState":"normal"}})
             }
+            "Browser.getWindowBounds" => json!({"bounds":{"windowState":"normal"}}),
             "Target.getBrowserContexts" => json!({"browserContextIds":[]}),
             "Target.getTargetInfo" => {
                 let tab = params
@@ -298,17 +363,7 @@ impl Shim {
                 }
                 return;
             }
-            _ => {
-                out.push(answer(
-                    &id,
-                    None,
-                    Err(error(
-                        NOT_AVAILABLE,
-                        &format!("{method} is not available in Konrad's Chrome"),
-                    )),
-                ));
-                return;
-            }
+            _ => return refuse(&id, None, method, out),
         };
         out.push(answer(&id, None, Ok(local)));
     }
@@ -340,7 +395,7 @@ impl Shim {
                 };
                 let mut count = 0;
                 for tab in tabs {
-                    if self.tabs.contains_key(&tab) || self.attaching.contains_key(&tab) {
+                    if self.tabs.contains_key(&tab) {
                         continue;
                     }
                     self.attach(tab, AttachFor::AutoAttach(request), out);
@@ -374,11 +429,8 @@ impl Shim {
                 if let Some(target_id) = self.tabs.get(&tab).map(|t| t.target_id.clone()) {
                     // Its tabAdded got there first and it is attached already.
                     self.finish(request, Ok(json!({"targetId":target_id})), out);
-                } else if let Some(token) = self.attaching.get(&tab) {
-                    // Its tabAdded's attach is in flight: let that one answer.
-                    self.calls
-                        .insert(*token, Call::Attach(tab, AttachFor::Create(request)));
                 } else {
+                    // When its tabAdded's attach is in flight, that one answers.
                     self.attach(tab, AttachFor::Create(request), out);
                 }
             }
@@ -389,28 +441,36 @@ impl Shim {
                 }
                 Err(e) => self.finish(request, Err(error(SERVER_ERROR, &e)), out),
             },
-            Call::Attach(tab, purpose) => {
-                self.attaching.remove(&tab);
+            Call::Ignore => {}
+            Call::Attach(tab, purposes) => {
+                // A tab that left the group (or closed) while its attach was in flight is cancelled.
+                let current = self.attaching.get(&tab) == Some(&token);
+                if current {
+                    self.attaching.remove(&tab);
+                }
                 let attached = match value {
+                    Ok(_) if !current => {
+                        if !self.tabs.contains_key(&tab) && !self.attaching.contains_key(&tab) {
+                            self.call(Call::Ignore, "detach", json!({"tabId":tab}), out);
+                        }
+                        Err("The tab left the SwarmHub group before it could be used.".to_owned())
+                    }
                     Ok(info) => {
                         let text = |key: &str| {
                             info.get(key)
                                 .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned()
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned)
                         };
-                        let target_id = text("targetId");
-                        let target_id = if target_id.is_empty() {
-                            format!("tab-{tab}")
-                        } else {
-                            target_id
-                        };
+                        let target_id = text("targetId").unwrap_or_else(|| session_of(tab));
                         self.tabs.insert(
                             tab,
                             Tab {
                                 target_id: target_id.clone(),
-                                url: text("url"),
-                                title: text("title"),
+                                url: text("url").unwrap_or_default(),
+                                title: text("title").unwrap_or_default(),
+                                browser_context_id: text("browserContextId")
+                                    .unwrap_or_else(|| DEFAULT_CONTEXT.to_owned()),
                             },
                         );
                         out.push(Action::Client(json!({
@@ -425,25 +485,28 @@ impl Shim {
                     }
                     Err(e) => Err(e),
                 };
-                match purpose {
-                    AttachFor::AutoAttach(request) => {
-                        // A tab that cannot be attached is left out; the others still count.
-                        let left = self.waiting.get_mut(&request).map(|n| {
-                            *n -= 1;
-                            *n
-                        });
-                        if left == Some(0) {
-                            self.waiting.remove(&request);
-                            self.finish(request, Ok(json!({})), out);
+                for purpose in purposes {
+                    match purpose {
+                        AttachFor::AutoAttach(request) => {
+                            // A tab that cannot be attached is left out; the others still count.
+                            let left = self.waiting.get_mut(&request).map(|n| {
+                                *n -= 1;
+                                *n
+                            });
+                            if left == Some(0) {
+                                self.waiting.remove(&request);
+                                self.finish(request, Ok(json!({})), out);
+                            }
                         }
+                        AttachFor::Create(request) => {
+                            let value = attached
+                                .clone()
+                                .map(|target_id| json!({"targetId":target_id}))
+                                .map_err(|e| error(SERVER_ERROR, &e));
+                            self.finish(request, value, out);
+                        }
+                        AttachFor::Added => {}
                     }
-                    AttachFor::Create(request) => {
-                        let value = attached
-                            .map(|target_id| json!({"targetId":target_id}))
-                            .map_err(|e| error(SERVER_ERROR, &e));
-                        self.finish(request, value, out);
-                    }
-                    AttachFor::Added => {}
                 }
             }
         }
@@ -460,19 +523,44 @@ impl Shim {
                     return;
                 };
                 let params = event.get("params").cloned().unwrap_or_else(|| json!({}));
-                let session = match event.get("sessionId").and_then(Value::as_str) {
+                let from = event.get("sessionId").and_then(Value::as_str);
+                let session = match from {
                     None => session_of(tab),
-                    Some(child) if self.children.get(child) == Some(&tab) => child.to_owned(),
+                    Some(child) if self.children.get(child).is_some_and(|c| c.tab == tab) => {
+                        child.to_owned()
+                    }
                     // A child session of another tab, or one the shim never saw attach.
                     Some(_) => return,
                 };
                 let child = params.get("sessionId").and_then(Value::as_str);
                 match (method, child) {
                     ("Target.attachedToTarget", Some(child)) => {
-                        self.children.insert(child.to_owned(), tab);
+                        let info = params.get("targetInfo").cloned().unwrap_or(Value::Null);
+                        let kind = info.get("type").and_then(Value::as_str).unwrap_or("");
+                        if !CHILD_TYPES.contains(&kind) {
+                            // Not offered to the client: let it go (and run, if it waits for the debugger).
+                            let mut call = Map::new();
+                            call.insert("tabId".into(), tab.into());
+                            if let Some(from) = from {
+                                call.insert("sessionId".into(), from.into());
+                            }
+                            call.insert("method".into(), "Target.detachFromTarget".into());
+                            call.insert("params".into(), json!({"sessionId": child}));
+                            self.call(Call::Ignore, "cdp", Value::Object(call), out);
+                            return;
+                        }
+                        self.children.insert(
+                            child.to_owned(),
+                            Child {
+                                tab,
+                                target_info: info,
+                            },
+                        );
                     }
                     ("Target.detachedFromTarget", Some(child)) => {
-                        self.children.remove(child);
+                        if self.children.remove(child).is_none() {
+                            return;
+                        }
                     }
                     _ => {}
                 }
@@ -482,6 +570,8 @@ impl Shim {
             }
             Some("detached") | Some("tabRemoved") => {
                 if let Some(tab) = tab {
+                    // An attach in flight is cancelled; its answer finds the tab no longer attaching.
+                    self.attaching.remove(&tab);
                     self.forget(tab, out);
                 }
             }
@@ -526,7 +616,7 @@ impl Shim {
         let Some(info) = self.tabs.remove(&tab) else {
             return;
         };
-        self.children.retain(|_, of| *of != tab);
+        self.children.retain(|_, child| child.tab != tab);
         out.push(Action::Client(json!({
             "method": "Target.detachedFromTarget",
             "params": {"sessionId": session_of(tab), "targetId": info.target_id},
@@ -537,9 +627,16 @@ impl Shim {
         })));
     }
 
+    /// Attaches a tab, or joins the attach already in flight for it.
     fn attach(&mut self, tab: u64, purpose: AttachFor, out: &mut Vec<Action>) {
+        if let Some(token) = self.attaching.get(&tab)
+            && let Some(Call::Attach(_, purposes)) = self.calls.get_mut(token)
+        {
+            purposes.push(purpose);
+            return;
+        }
         let token = self.call(
-            Call::Attach(tab, purpose),
+            Call::Attach(tab, vec![purpose]),
             "attach",
             json!({"tabId":tab}),
             out,
@@ -588,8 +685,20 @@ impl Shim {
             "url": info.url,
             "attached": true,
             "canAccessOpener": false,
+            "browserContextId": info.browser_context_id,
         })
     }
+}
+
+fn refuse(id: &Value, session: Option<&str>, method: &str, out: &mut Vec<Action>) {
+    out.push(answer(
+        id,
+        session,
+        Err(error(
+            NOT_AVAILABLE,
+            &format!("{method} is not available in Konrad's Chrome"),
+        )),
+    ));
 }
 
 fn answer(id: &Value, session: Option<&str>, value: Result<Value, Value>) -> Action {

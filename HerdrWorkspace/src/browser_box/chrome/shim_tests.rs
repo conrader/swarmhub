@@ -114,6 +114,11 @@ fn auto_attach_attaches_every_group_tab() {
     assert_eq!(first[0]["params"]["sessionId"], "tab-1");
     assert_eq!(first[0]["params"]["waitingForDebugger"], false);
     assert_eq!(first[0]["params"]["targetInfo"]["type"], "page");
+    // Playwright's CRBrowser asserts a browserContextId on every attached target.
+    let context = first[0]["params"]["targetInfo"]["browserContextId"]
+        .as_str()
+        .unwrap();
+    assert!(!context.is_empty());
     assert_eq!(first[0]["params"]["targetInfo"]["targetId"], "T1");
     assert_eq!(first[0]["params"]["targetInfo"]["attached"], true);
     assert!(first[0].get("sessionId").is_none());
@@ -252,11 +257,14 @@ fn create_target_opens_a_group_tab() {
     let call = calls(&out).remove(0);
     assert_eq!(call.1, "attach");
     assert_eq!(call.2, json!({"tabId":3}));
-    let out = to_client(&ok(&mut shim, call.0, tab_info(3)));
+    let mut info = tab_info(3);
+    info["browserContextId"] = json!("CTX9");
+    let out = to_client(&ok(&mut shim, call.0, info));
     assert_eq!(out.len(), 2);
     assert_eq!(out[0]["method"], "Target.attachedToTarget");
     assert_eq!(out[0]["params"]["sessionId"], "tab-3");
     assert_eq!(out[0]["params"]["targetInfo"]["type"], "page");
+    assert_eq!(out[0]["params"]["targetInfo"]["browserContextId"], "CTX9");
     assert_eq!(out[1], json!({"id":11,"result":{"targetId":"T3"}}));
 }
 
@@ -493,4 +501,220 @@ fn extension_drop_fails_pending_and_closes_client() {
     assert!(ok(&mut shim, create, json!({"tabId":4})).is_empty());
     let out = shim.from_client(json!({"id":11,"sessionId":"tab-1","method":"Page.reload"}));
     assert!(calls(&out).is_empty());
+}
+
+fn refused(out: &[Action], method: &str) {
+    assert!(
+        calls(out).is_empty(),
+        "{method} must not reach the extension"
+    );
+    let answer = &to_client(out)[0];
+    assert_eq!(answer["error"]["code"], -32601, "{method}");
+    assert_eq!(
+        answer["error"]["message"],
+        format!("{method} is not available in Konrad's Chrome")
+    );
+}
+
+#[test]
+fn session_methods_that_reach_beyond_the_tab_are_refused() {
+    let mut shim = attached(&[1]);
+    for method in [
+        "Target.getTargets",
+        "Target.setDiscoverTargets",
+        "Target.createTarget",
+        "Target.attachToTarget",
+        "Target.autoAttachRelated",
+        "Target.exposeDevToolsProtocol",
+        "Target.closeTarget",
+        "Target.activateTarget",
+        "Network.getAllCookies",
+        "Network.clearBrowserCookies",
+        "Network.clearBrowserCache",
+        "Storage.clearDataForOrigin",
+        "Storage.getCookies",
+        "SystemInfo.getInfo",
+        "Browser.close",
+        "Browser.getVersion",
+    ] {
+        let out = shim.from_client(
+            json!({"id":4,"sessionId":"tab-1","method":method,"params":{"targetId":"BANK"}}),
+        );
+        refused(&out, method);
+        assert_eq!(to_client(&out)[0]["sessionId"], "tab-1");
+    }
+}
+
+#[test]
+fn session_target_methods_the_page_needs_still_work() {
+    let mut shim = attached(&[1]);
+    let out = shim.from_client(json!({"id":1,"sessionId":"tab-1","method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}}));
+    assert_eq!(calls(&out)[0].2["method"], "Target.setAutoAttach");
+    assert_eq!(calls(&out)[0].2["tabId"], 1);
+
+    let out = shim.from_client(json!({"id":2,"sessionId":"tab-1","method":"Target.getTargetInfo"}));
+    assert!(calls(&out).is_empty());
+    assert_eq!(to_client(&out)[0]["result"]["targetInfo"]["targetId"], "T1");
+    let out = shim.from_client(json!({"id":2,"sessionId":"tab-1","method":"Target.getTargetInfo","params":{"targetId":"BANK"}}));
+    refused(&out, "Target.getTargetInfo");
+
+    for (method, result) in [
+        (
+            "Browser.getWindowForTarget",
+            json!({"windowId":1,"bounds":{"windowState":"normal"}}),
+        ),
+        (
+            "Browser.getWindowBounds",
+            json!({"bounds":{"windowState":"normal"}}),
+        ),
+        ("Browser.setWindowBounds", json!({})),
+    ] {
+        let out = shim.from_client(json!({"id":3,"sessionId":"tab-1","method":method,"params":{}}));
+        assert_eq!(
+            to_client(&out),
+            vec![json!({"id":3,"sessionId":"tab-1","result":result})],
+            "{method}"
+        );
+    }
+
+    // Detaching a child: only one of this tab's own.
+    let mut other = attached(&[1, 2]);
+    event(
+        &mut other,
+        json!({"event":"cdp","tabId":1,"method":"Target.attachedToTarget","params":{"sessionId":"C1","targetInfo":{"targetId":"F1","type":"iframe"}}}),
+    );
+    event(
+        &mut other,
+        json!({"event":"cdp","tabId":2,"method":"Target.attachedToTarget","params":{"sessionId":"C2","targetInfo":{"targetId":"F2","type":"iframe"}}}),
+    );
+    let out = other.from_client(json!({"id":5,"sessionId":"tab-1","method":"Target.detachFromTarget","params":{"sessionId":"C1"}}));
+    assert_eq!(
+        calls(&out)[0].2,
+        json!({"tabId":1,"method":"Target.detachFromTarget","params":{"sessionId":"C1"}})
+    );
+    for params in [
+        json!({"sessionId":"C2"}),
+        json!({"sessionId":"X"}),
+        json!({"targetId":"F1"}),
+    ] {
+        let out = other.from_client(
+            json!({"id":6,"sessionId":"tab-1","method":"Target.detachFromTarget","params":params}),
+        );
+        refused(&out, "Target.detachFromTarget");
+    }
+}
+
+#[test]
+fn only_frames_and_workers_become_child_sessions() {
+    let mut shim = attached(&[1]);
+    for (child, kind) in [
+        ("P1", "page"),
+        ("S1", "service_worker"),
+        ("O1", "other"),
+        ("B1", "browser"),
+    ] {
+        let out = event(
+            &mut shim,
+            json!({"event":"cdp","tabId":1,"method":"Target.attachedToTarget","params":{"sessionId":child,"targetInfo":{"targetId":"X","type":kind},"waitingForDebugger":true}}),
+        );
+        assert!(
+            to_client(&out).is_empty(),
+            "{kind} is not offered to the client"
+        );
+        // Let it go (and run, if it waits for the debugger).
+        assert_eq!(calls(&out)[0].1, "cdp");
+        assert_eq!(
+            calls(&out)[0].2,
+            json!({"tabId":1,"method":"Target.detachFromTarget","params":{"sessionId":child}})
+        );
+        let out = shim.from_client(json!({"id":1,"sessionId":child,"method":"Runtime.enable"}));
+        assert!(calls(&out).is_empty(), "{kind}");
+        let out = event(
+            &mut shim,
+            json!({"event":"cdp","tabId":1,"sessionId":child,"method":"Runtime.consoleAPICalled","params":{}}),
+        );
+        assert!(out.is_empty(), "{kind}");
+    }
+    for (child, kind) in [("F1", "iframe"), ("W1", "worker"), ("SW1", "shared_worker")] {
+        let out = event(
+            &mut shim,
+            json!({"event":"cdp","tabId":1,"method":"Target.attachedToTarget","params":{"sessionId":child,"targetInfo":{"targetId":"X","type":kind}}}),
+        );
+        assert_eq!(to_client(&out).len(), 1, "{kind}");
+        let out = shim.from_client(json!({"id":1,"sessionId":child,"method":"Runtime.enable"}));
+        assert_eq!(calls(&out)[0].2["sessionId"], child);
+    }
+}
+
+#[test]
+fn detach_while_attaching_cancels_the_attach() {
+    for gone in [
+        json!({"event":"detached","tabId":3,"reason":"left_group"}),
+        json!({"event":"tabRemoved","tabId":3}),
+    ] {
+        let mut shim = attached(&[1]);
+        let out = event(&mut shim, json!({"event":"tabAdded","tabId":3}));
+        let attach = calls(&out)[0].0;
+        assert!(event(&mut shim, gone).is_empty());
+        let out = ok(&mut shim, attach, tab_info(3));
+        assert!(to_client(&out).is_empty(), "never offered to the client");
+        assert_eq!(calls(&out).len(), 1);
+        assert_eq!(calls(&out)[0].1, "detach");
+        assert_eq!(calls(&out)[0].2, json!({"tabId":3}));
+        let out = shim.from_client(json!({"id":2,"sessionId":"tab-3","method":"Page.reload"}));
+        assert!(calls(&out).is_empty());
+        assert!(
+            event(
+                &mut shim,
+                json!({"event":"cdp","tabId":3,"method":"Page.loadEventFired","params":{}})
+            )
+            .is_empty()
+        );
+    }
+    // A createTarget waiting on that attach gets an error instead of a target.
+    let mut shim = attached(&[]);
+    let out = shim.from_client(
+        json!({"id":11,"method":"Target.createTarget","params":{"url":"about:blank"}}),
+    );
+    let out = ok(&mut shim, calls(&out)[0].0, json!({"tabId":3}));
+    let attach = calls(&out)[0].0;
+    event(&mut shim, json!({"event":"tabRemoved","tabId":3}));
+    let out = to_client(&ok(&mut shim, attach, tab_info(3)));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0]["id"], 11);
+    assert!(out[0]["error"]["message"].is_string());
+}
+
+#[test]
+fn one_attach_answers_everyone_waiting_for_it() {
+    let mut shim = attached(&[1]);
+    let out = event(&mut shim, json!({"event":"tabAdded","tabId":3}));
+    let attach = calls(&out)[0].0;
+    let out = shim
+        .from_client(json!({"id":20,"method":"Target.setAutoAttach","params":{"autoAttach":true}}));
+    let out = ok(
+        &mut shim,
+        calls(&out)[0].0,
+        json!([{"tabId":1},{"tabId":3}]),
+    );
+    assert!(calls(&out).is_empty(), "tab 3 is already being attached");
+    assert!(to_client(&out).is_empty(), "setAutoAttach waits for tab 3");
+    let out =
+        shim.from_client(json!({"id":21,"method":"Target.createTarget","params":{"url":"x"}}));
+    let out = ok(&mut shim, calls(&out)[0].0, json!({"tabId":3}));
+    assert!(calls(&out).is_empty());
+    let out = to_client(&ok(&mut shim, attach, tab_info(3)));
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0]["method"], "Target.attachedToTarget");
+    assert!(out.contains(&json!({"id":20,"result":{}})));
+    assert!(out.contains(&json!({"id":21,"result":{"targetId":"T3"}})));
+}
+
+#[test]
+fn session_ids_match_exactly() {
+    let mut shim = attached(&[1]);
+    for session in ["tab-01", "tab-+1", "tab-1 "] {
+        let out = shim.from_client(json!({"id":3,"sessionId":session,"method":"Page.reload"}));
+        assert!(calls(&out).is_empty(), "{session}");
+    }
 }
