@@ -36,7 +36,7 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot fleet-note set KEY TEXT   main bot: a fact every bot sees on its next turn, once per change
   swarmhub-herdr bot fleet-note clear KEY      main bot: remove a fleet note
   swarmhub-herdr bot fleet-note list           the fleet notes
-  swarmhub-herdr bot trigger-quiet [SECONDS [MAX]]   show or set the chat quiet period (0 off); the person is told
+  swarmhub-herdr bot trigger-quiet [SECONDS [MAX]]   show; main bot: set the chat quiet period (0 off)
   swarmhub-herdr bot park status ID         inspect your park and its receipt
   swarmhub-herdr bot park judge -           submit a delegated execute signature as JSON
   swarmhub-herdr bot park backstop -        submit a delegated auto_execute signature as JSON

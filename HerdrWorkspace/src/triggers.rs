@@ -980,7 +980,7 @@ pub(crate) fn record_quiet_change(
     Ok(())
 }
 
-/// A bot shows or changes the chat quiet period. A change is recorded with its name, and the person is told with
+/// A bot shows the chat quiet period, or the main bot changes it (as with fleet notes). A change is recorded with its name, and the person is told with
 /// an unread notice in that bot's history.
 pub(crate) fn set_quiet_by_bot(
     ctx: &Ctx<'_>,
@@ -999,6 +999,9 @@ pub(crate) fn set_quiet_by_bot(
             "The chat quiet period is {} s, at most {} s (0 turns it off).{last}",
             ctx.set.trigger_quiet_seconds, ctx.set.trigger_quiet_max_seconds
         )));
+    }
+    if !bot.main {
+        return Ok(Err("Only the main bot or the person can change the chat quiet period. Ask the main bot.".into()));
     }
     let mut set = ctx.set.clone();
     if let Some(seconds) = seconds {
@@ -2361,30 +2364,34 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_that_changes_the_quiet_period_is_recorded_and_the_person_is_told() {
+    fn only_the_main_bot_changes_the_quiet_period_and_the_person_is_told() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
-        let comms = testing::bot(&history, "Comms");
-        let said = testing::at(&history, T0, &Settings::default(), |ctx| set_quiet_by_bot(ctx, &comms, Some(300), None)).unwrap();
+        let (jarvis, comms) = (testing::bot(&history, "Jarvis"), testing::bot(&history, "Comms"));
+        let refused = testing::at(&history, T0, &Settings::default(), |ctx| set_quiet_by_bot(ctx, &comms, Some(300), None)).unwrap_err();
+        assert_eq!(refused, "Only the main bot or the person can change the chat quiet period. Ask the main bot.");
+        assert_eq!(Settings::load(&crate::history::connection(history.file()).unwrap()).unwrap().trigger_quiet_seconds, 120);
+        assert!(testing::at(&history, T0, &Settings::default(), |ctx| set_quiet_by_bot(ctx, &comms, None, None)).is_ok(), "any bot may read it");
+        let said = testing::at(&history, T0, &Settings::default(), |ctx| set_quiet_by_bot(ctx, &jarvis, Some(300), None)).unwrap();
         assert!(said.contains("300 s") && said.contains("The person was told"), "{said}");
         let db = crate::history::connection(history.file()).unwrap();
         assert_eq!(Settings::load(&db).unwrap().trigger_quiet_seconds, 300);
         let changed = quiet_changed(&db).unwrap().unwrap();
-        assert_eq!(changed, json!({"by": "Comms", "bot": "comms-id", "at_ms": T0, "seconds": 300, "max_seconds": 600}));
+        assert_eq!(changed, json!({"by": "Jarvis", "bot": "jarvis-id", "at_ms": T0, "seconds": 300, "max_seconds": 600}));
         let (text, unread, notify): (String, bool, bool) = db.query_row(
-            "SELECT text,unread,notify FROM bot_history WHERE bot='comms-id' AND kind='notice' ORDER BY id DESC LIMIT 1",
+            "SELECT text,unread,notify FROM bot_history WHERE bot='jarvis-id' AND kind='notice' ORDER BY id DESC LIMIT 1",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
-        assert_eq!(text, "Comms set the chat quiet period to 300 s (at most 600 s).");
+        assert_eq!(text, "Jarvis set the chat quiet period to 300 s (at most 600 s).");
         assert!(unread && notify);
         // Refused like the settings route, and nothing changes.
         let set = Settings::load(&db).unwrap();
-        let refused = testing::at(&history, T0 + 1, &set, |ctx| set_quiet_by_bot(ctx, &comms, Some(601), None)).unwrap_err();
+        let refused = testing::at(&history, T0 + 1, &set, |ctx| set_quiet_by_bot(ctx, &jarvis, Some(601), None)).unwrap_err();
         assert_eq!(refused, "trigger_quiet_seconds must be between 0 and 600.");
-        let refused = testing::at(&history, T0 + 2, &set, |ctx| set_quiet_by_bot(ctx, &comms, None, Some(200))).unwrap_err();
+        let refused = testing::at(&history, T0 + 2, &set, |ctx| set_quiet_by_bot(ctx, &jarvis, None, Some(200))).unwrap_err();
         assert_eq!(refused, "trigger_quiet_max_seconds must be at least trigger_quiet_seconds.");
-        // Nothing asked: it says what is set.
+        // Nothing asked: it says what is set and who set it.
         let shown = testing::at(&history, T0 + 3, &set, |ctx| set_quiet_by_bot(ctx, &comms, None, None)).unwrap();
-        assert!(shown.contains("300 s") && shown.contains("Comms"), "{shown}");
-        assert_eq!(quiet_changed(&history.db().unwrap()).unwrap().unwrap()["at_ms"], T0);
+        assert!(shown.contains("300 s") && shown.contains("Jarvis"), "{shown}");
+        assert_eq!(quiet_changed(&db).unwrap().unwrap()["at_ms"], T0);
     }
 
     #[test]

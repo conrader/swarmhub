@@ -878,7 +878,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "trigger_quiet",
-            "description": "Show the chat quiet period, or set it when the person asks: webhook deliveries whose body has a top-level \"quiet\": true wait until their trigger had no new one for `seconds` (0 turns it off), at most `max_seconds`, then reach their bot as one batch. A change is recorded with your name and the person is told.",
+            "description": "Show the chat quiet period, or (main bot only) set it when the person asks: webhook deliveries whose body has a top-level \"quiet\": true wait until their trigger had no new one for `seconds` (0 turns it off), at most `max_seconds`, then reach their bot as one batch. A change is recorded with your name and the person is told.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

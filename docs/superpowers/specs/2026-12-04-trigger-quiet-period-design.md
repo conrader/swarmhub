@@ -44,11 +44,13 @@ settings. A restart keeps them; the first tick after it releases any window that
 ## Editing and who changed it
 - The person: the app's Settings → Servers and keys → Helpers, or `POST /api/bots/settings
   {"trigger_quiet_seconds": 60}`.
-- A bot (Jarvis, the main bot, Comms…), when asked: MCP `trigger_quiet {seconds?, max_seconds?}` or
-  `swarmhub-herdr bot trigger-quiet [SECONDS [MAX]]`; with no numbers it shows the setting and who last changed it.
+- The main bot (Jarvis), when Konrad briefs it: MCP `trigger_quiet {seconds?, max_seconds?}` or
+  `swarmhub-herdr bot trigger-quiet [SECONDS [MAX]]`. As with fleet notes, any other bot is refused ("Only the main
+  bot or the person can change the chat quiet period. Ask the main bot."); every bot may call it with no numbers to
+  see the setting and who last changed it.
 - Every change is recorded in `bot_state` (`trigger_quiet_changed`: who, bot id or null for the person, when, the
   values) and returned by `GET /api/bots/settings` as `trigger_quiet_changed`. A bot's change is also told to the
-  person the way a bot-made mission change is: an unread, notifying notice in that bot's history, e.g. "Comms set
+  person the way a bot-made mission change is: an unread, notifying notice in that bot's history, e.g. "Jarvis set
   the chat quiet period to 300 s (at most 600 s)."
 
 ## DMT: one webhook, two feeds
