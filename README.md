@@ -47,13 +47,17 @@ If the sample fits your workflow, [star SwarmHub on GitHub](https://github.com/c
 
 ## Recent releases
 
+[SwarmHub 0.8.155](docs/releases/v0.8.155.md) (build 189, workspace server 0.2.63).
+
+- **Routine decisions and recommendations.** Bots handle routine decisions and mark the recommended option on single-choice cards.
+- **Independent review.** Bots ask a helper from a different AI provider to review changes before merging to `main`.
+- **Parallel helpers.** Helpers can work in their own Git worktrees. By default, up to 6 run at once, and hard tasks get 2 hours before a silent helper is stopped.
+
 [SwarmHub 0.8.154](docs/releases/v0.8.154.md) (build 188, workspace server 0.2.62) uses one workspace server per app. Choose **Change server…** in **Settings → Servers** to replace it.
 
 - **Comms.** Trigger events are batched by bot and held while it sleeps. Change a trigger’s limits in place through the workspace API. Hand-offs survive automatic restarts and the app’s **Restart** button.
 - **Chat.** Busy or slow bots can send a short acknowledgement. Messages sent in quick succession are joined, and **Tab** inserts the suggested next message. Stale choice cards close and appear greyed out.
 - **Reliability.** The server keeps helper and job results for later delivery and masks secrets in history. The Details panel keeps its width across chats and relaunches.
-
-**Merged for 0.8.155.** Bots handle routine decisions and mark the recommended option on single-choice cards. Before merging to `main`, bots seek an independent review from a helper on a different provider. See [routine decisions and recommendations](https://github.com/conrader/swarmhub/pull/433) and [cross-provider review](https://github.com/conrader/swarmhub/pull/434).
 
 ## Why SwarmHub
 
@@ -89,9 +93,13 @@ The full picture, with the message flow, the security boundaries and a map of th
 </picture>
 
 - **Browser Box.** You choose one browser bot in Settings, and a globe badge marks its avatar. Open its **Details → Desktop** to watch, take over, or import passwords for selected sites from a Chrome export. Chrome fills them in, and the browser tool masks their plain-text values in its answers.
-- **Pick up where you left off.** Bot and group chats open at the earliest unread reply. **Needs Attention** gathers open choices, drafts, and approvals across your bots and opens each item in its chat.
+- **Pick up where you left off.** Bot and group chats open at the earliest unread reply.
+- **Needs Attention.** Find open choices, drafts, and approvals across your bots. Dismiss an item or hide it until it changes. **Clear All** clears failed sends and CI failures.
+- **Choice deadlines.** If nobody answers a card by its deadline, the server sends its explicit safe default once. A default never grants consent.
+- **AI usage limits.** The **AI usage limits** popover shows Claude and Antigravity usage and limits alongside Codex.
 - **Fleet notes and quiet messages.** Set a fleet note in server settings to share a fact on every bot’s next turn. Quiet messages between bots can wait for the next turn. Mark a message urgent to wake its recipient.
 - **Missions.** Give a bot recurring work on a schedule, with an optional daily budget. Read cycle reports, track progress, and pause or resume the mission.
+- **Fleet health.** The workspace rotates idle sessions with large contexts and flags sleeping bots with active missions and goals stuck waiting.
 - **Antigravity for Gemini models.** Antigravity CLI (beta) replaces Gemini CLI. Existing Gemini CLI bots move to Antigravity with their chats. Install Antigravity CLI on the bot’s machine, then sign in through SwarmHub.
 - **Auto mode and per-bot autonomy levels.** Auto mode is on by default: bots work inside their sandboxes and an automatic command reviewer handles routine wider-access requests. Set **Details → Approvals → Autonomy** per bot (or across the whole server) to **Asks first**, **Asks when it matters**, or **Does not ask**.
 - **Server-kept & multi-bot `/goal` loops.** Start `/goal` with optional `--steps`, `--budget` / `--goal-budget`, and file attachments; the server steps the goal even while your Mac sleeps. Lead bots can fan out up to 4 parallel sub-tasks with a shared Goal Scratchpad, cross-provider review gate, and inline **Approve & Run** under **Asks first** autonomy.
@@ -105,6 +113,7 @@ The full picture, with the message flow, the security boundaries and a map of th
 - **Work on projects on other servers.** Add the servers your projects live on, name folders on them as projects, and choose for each bot which it may use.
 - **Share skills.** A server's library of skills, agents, MCP servers, plugins and hooks ([skillshare](https://skillshare.runkids.cc)) is managed in the app: sync it, switch things on and off, install skills from a repository after a security check, update and remove them.
 - **Update in place.** **Settings → Software Update** updates the Mac app through Sparkle and can update the workspace server (`swarmhub-herdr`) and Herdr Core. See [Updates](docs/updates.md).
+- **iPhone companion.** The bot list mirrors the Mac sidebar’s pins, sections, animated avatars, working state, and helpers under their bots.
 - **Also in the app:** group chats with `@Name`, scheduled routines, import from Grok Bot, and local sample bots.
 
 Details: [Features](docs/FEATURES.md).
