@@ -317,7 +317,7 @@ pub(crate) fn stopped(who: &str, id: i64, kind: &str, why: &str) -> String {
     )
 }
 
-/// A hand-off that was still open when its receiver's session ended (a stop or a restart), given back to it.
+/// A hand-off that was still open when its receiver's session ended without the person stopping it, given back to it.
 /// `accepted`: it had taken the work over; otherwise it gets a new accept clock now.
 pub(crate) fn given_back(cmd: &str, from: &str, id: i64, text: &str, accepted: bool, set: &Settings) -> String {
     let from = line(from);
@@ -336,12 +336,23 @@ pub(crate) fn given_back(cmd: &str, from: &str, id: i64, text: &str, accepted: b
     format!("{GIVEN_BACK_LEAD} You were working on hand-off #{id} from {from}: {text}\n({what})")
 }
 
-/// For the bot that sent a hand-off that was given back to its receiver after the receiver's session ended.
+/// For the bot that sent a hand-off that is given back to its receiver after the receiver's session ended.
 pub(crate) fn handoff_given_back(to: &str, id: i64) -> String {
     let to = line(to);
     format!(
-        "{SERVER_LEAD} {to}'s session ended while it had your hand-off #{id}, so SwarmHub gave hand-off #{id} back to {to} on its next turn. \
+        "{SERVER_LEAD} {to}'s session ended while it had your hand-off #{id}, so SwarmHub gives hand-off #{id} back to {to} on its next turn. \
          It is still open: you get {to}'s report as usual. No reply needed."
+    )
+}
+
+/// For the bot that sent a hand-off that was given back a day ago, while its receiver has had no turn since.
+/// `receiver` is the receiver's bot id, for the cancel route.
+pub(crate) fn given_back_still_open(to: &str, receiver: &str, id: i64) -> String {
+    let to = line(to);
+    format!(
+        "{SERVER_LEAD} Your hand-off #{id} to {to} is still open: {to} has had no turn in the day since SwarmHub gave it back. \
+         If it is no longer needed, ask the person to cancel it in SwarmHub (POST /api/bots/{}/exchanges/{id}/cancel). No reply needed.",
+        line(receiver)
     )
 }
 

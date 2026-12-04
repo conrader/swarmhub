@@ -249,9 +249,19 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
     })
 }
 
-/// The person stopped this agent, or ended it: the asks its bot is part of end, and the bots that waited are
-/// told. Its open hand-offs stay open, and one it received is given back to it on its next turn.
+/// The person stopped this agent, or ended its session: every exchange its bot is part of ends, asks and
+/// hand-offs it sent or received, and the bots that waited are told.
 pub(crate) fn stopped_agent(w: &Workspace, agent: &Terminal) {
+    ended_agent(w, agent, rules::Why::Person);
+}
+
+/// SwarmHub ended this agent on its own (it waited at a prompt nobody can answer): its bot's asks end, and the
+/// bots that waited are told. Its open hand-offs stay open, and one it received is given back on its next turn.
+pub(crate) fn session_ended(w: &Workspace, agent: &Terminal) {
+    ended_agent(w, agent, rules::Why::Session);
+}
+
+fn ended_agent(w: &Workspace, agent: &Terminal, why: rules::Why) {
     let Some(key) = agent.launch_key() else {
         return;
     };
@@ -261,11 +271,17 @@ pub(crate) fn stopped_agent(w: &Workspace, agent: &Terminal) {
     let _ = super::write(&w.history, |ctx| {
         if let Who::Bot(bot) = super::of_launch(ctx.db, key)? {
             rules::floor(ctx, key)?;
-            rules::stop(ctx, &bot, rules::Why::Session)?;
+            rules::stop(ctx, &bot, why)?;
         }
         Ok(())
     });
     kick();
+}
+
+/// SwarmHub ended or replaced this bot's session (a context rotation, a quota switch, a model change): the open
+/// hand-offs it received are given back to it on its next turn. Nothing else changes.
+pub(crate) fn replaced_session(w: &Workspace, bot: &Bot) {
+    let _ = super::write(&w.history, |ctx| rules::give_back_all(ctx, bot));
 }
 
 /// Starts the clock and the watch.
@@ -351,6 +367,7 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
             super::subtasks::expire_reviews(ctx)?;
             super::subtasks::dispatch_ready(ctx)?;
             crate::triggers::release_waiting(ctx)?;
+            rules::given_back_waiting(ctx)?;
             plans::note_main(ctx)?;
             Ok(())
         });
@@ -1325,7 +1342,12 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     let agent = match agent_of(&w.history, &hello.core.id, &agents, &bot) {
         Some(index) => agents.swap_remove(index),
         None => match start(w, &bot, None).await {
-            Ok(agent) => agent,
+            // A new session: an earlier one ended without the person stopping it (it crashed, or SwarmHub
+            // replaced it). The hand-offs that went into it are given back with this task.
+            Ok(agent) => {
+                replaced_session(w, &bot);
+                agent
+            }
             // Another start of the same bot is on its way (the app opened its chat): look again shortly.
             Err(why)
                 if why.contains("already starting") || why.contains("End the running session") =>
@@ -1773,7 +1795,9 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             super::quota_fallback::on_quota(ctx, &bot, Some(&key), &event, &reason)
         });
         if matches!(decision, Ok(super::quota_fallback::Decision::Switched(_) | super::quota_fallback::Decision::Stopped)) {
-            let _ = w.core.end(&agents[idx]).await;
+            if w.core.end(&agents[idx]).await.is_ok() {
+                replaced_session(w, &bot);
+            }
             kick();
         }
     }

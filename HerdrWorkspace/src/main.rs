@@ -2115,7 +2115,8 @@ async fn interrupt(
             .await;
         }
     }
-    // The person's Stop also ends the exchanges this bot is part of with other bots (`bots`).
+    // The person's Stop also ends the exchanges this bot is part of with other bots (`bots`): its asks and its
+    // hand-offs, sent and received. Only a session SwarmHub ends on its own keeps hand-offs open.
     bots::stopped_agent(&w, &agent);
     Ok(Json(json!({"outcome": outcome})))
 }

@@ -42,7 +42,7 @@ pub(crate) mod rules;
 pub(crate) mod subtasks;
 
 pub(crate) use cli::Ask;
-pub(crate) use desk::{answer, start_serving, stopped_agent};
+pub(crate) use desk::{answer, session_ended, start_serving, stopped_agent};
 pub(crate) use plans::rezone as rezone_plans;
 pub(crate) use routes::routes;
 
