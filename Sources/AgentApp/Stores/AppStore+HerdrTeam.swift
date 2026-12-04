@@ -93,7 +93,8 @@ extension AppStore {
                         group.addTask { [weak self] in await self?.syncTeam(server) }
                     }
                 }
-                try? await Task.sleep(for: .seconds(5))
+                // Slower while the app is behind; at once when it comes back (`PollCadence`).
+                try? await AppForeground.shared.pause(.seconds(5))
             }
         }
     }
