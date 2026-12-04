@@ -115,16 +115,19 @@ struct ChoiceFallback: Equatable, Hashable {
     /// "45", "45m", "45 min", "2h", "2 hours", "1h30m" → minutes.
     static func duration(_ text: String) -> Int? {
         let text = text.lowercased().replacingOccurrences(of: " ", with: "")
-        if let plain = Int(text) { return plain }
+        if text.count <= 6, let plain = Int(text) { return plain }
         var total = 0, number = "", rest = Substring(text)
         var matched = false
         while let first = rest.first {
             if first.isASCII && first.isNumber { number.append(first); rest = rest.dropFirst(); continue }
-            guard let value = Int(number) else { return nil }
+            guard number.count <= 6, let value = Int(number) else { return nil }
             let units: [(String, Int)] = [("hours", 60), ("hour", 60), ("hrs", 60), ("hr", 60), ("h", 60),
                                           ("minutes", 1), ("minute", 1), ("mins", 1), ("min", 1), ("m", 1)]
             guard let (unit, scale) = units.first(where: { rest.hasPrefix($0.0) }) else { return nil }
-            total += value * scale; number = ""; matched = true
+            let (product, overflowed) = value.multipliedReportingOverflow(by: scale)
+            let (sum, summed) = total.addingReportingOverflow(product)
+            guard !overflowed, !summed, sum <= 7 * 24 * 60 else { return nil }
+            total = sum; number = ""; matched = true
             rest = rest.dropFirst(unit.count)
         }
         return matched && number.isEmpty ? total : nil

@@ -28,6 +28,8 @@ import Testing
         #expect(ChatCardParser.parse(numbered) == [.choices(prompt: "Go?", options: ["Yes", "No"], fallback: ChoiceFallback(option: "No", minutes: 90))])
         #expect(ChoiceFallback.duration("45") == 45 && ChoiceFallback.duration("2 hours") == 120 && ChoiceFallback.duration("45 min") == 45)
         #expect(ChoiceFallback.duration("soon") == nil && ChoiceFallback.duration("5x") == nil)
+        #expect(ChoiceFallback.duration("99999999999999999h") == nil && ChoiceFallback.duration("99999999999999999999") == nil
+                && ChoiceFallback.duration("9999999m") == nil && ChoiceFallback.duration("10081m") == nil)
         // A default that names no option, a missing deadline or an unfinished fence is no default; the lines stay visible.
         let unknown = "```choices\nGo?\n- Yes\n- No\ndefault: Maybe\ndeadline: 5m\n```"
         #expect(ChatCardParser.parse(unknown) == [.choices(prompt: "Go? default: Maybe deadline: 5m", options: ["Yes", "No"])])

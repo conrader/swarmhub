@@ -42,8 +42,10 @@ pub(crate) struct Card {
 /// "45", "45m", "45 min", "2h", "2 hours", "1h30m" → minutes.
 pub(crate) fn duration(text: &str) -> Option<i64> {
     let text: String = text.to_lowercase().chars().filter(|c| *c != ' ').collect();
-    if let Ok(plain) = text.parse::<i64>() {
-        return Some(plain);
+    if text.len() <= 6 {
+        if let Ok(plain) = text.parse::<i64>() {
+            return Some(plain);
+        }
     }
     let units: [(&str, i64); 10] = [
         ("hours", 60), ("hour", 60), ("hrs", 60), ("hr", 60), ("h", 60),
@@ -56,9 +58,15 @@ pub(crate) fn duration(text: &str) -> Option<i64> {
             rest = &rest[1..];
             continue;
         }
+        if number.len() > 6 {
+            return None;
+        }
         let value: i64 = number.parse().ok()?;
         let (unit, scale) = units.iter().find(|(unit, _)| rest.starts_with(unit))?;
-        total += value * scale;
+        total = value.checked_mul(*scale).and_then(|part| total.checked_add(part))?;
+        if total > 7 * 24 * 60 {
+            return None;
+        }
         number.clear();
         matched = true;
         rest = &rest[unit.len()..];
@@ -490,6 +498,7 @@ mod tests {
         let two = format!("```choices\nFirst?\n- A\n- B\n```\n{CARD}");
         assert_eq!(cards(&two)[0].ordinal, 1);
         assert_eq!((duration("45"), duration("2 hours"), duration("soon"), duration("5x")), (Some(45), Some(120), None, None));
+        assert_eq!((duration("99999999999999999h"), duration("99999999999999999999"), duration("9999999m"), duration("10081m")), (None, None, None, None));
         assert_eq!((span(45), span(120), span(150)), ("45 min".into(), "2 h".into(), "2 h 30 min".into()));
     }
 
