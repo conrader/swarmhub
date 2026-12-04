@@ -21,13 +21,13 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Semaphore;
-
-mod suggest;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
     time::timeout,
 };
+
+mod suggest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Runner {
