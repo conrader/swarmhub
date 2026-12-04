@@ -3,7 +3,7 @@ import Foundation
 extension AppStore {
     /// The composer passes its own conversation before any steer, queue or attachment delivery.
     func handleGoalCommand(_ command: SlashCommand, in conversation: any Conversation, attachments: [ChatAttachment] = []) -> String? {
-        if let bot = conversation as? Bot, turns.bursts[bot.id] != nil { flushBurst(for: bot) }
+        if let bot = conversation as? Bot, turns.bursts[bot.id] != nil { flushBurst(for: bot, settle: true) }
         guard openConversation === conversation, openHerdrHelper == nil,
               let bot = conversation as? Bot, bots.contains(where: { $0 === bot }),
               bot.offersChatGoal, persistenceEnabled, storeRestoreOffer == nil

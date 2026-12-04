@@ -70,6 +70,8 @@ final class HandoffBridge: @unchecked Sendable {
     var ackSentence: String? = nil
     var ackDelay: Duration = .zero
     var ackRoute = true
+    /// The status the route answers with (500: it fails).
+    var ackStatus = 200
     private var ackBodies: [[String: Any]] = []
     var acks: [[String: Any]] { lock.withLock { ackBodies } }
 
@@ -191,6 +193,7 @@ final class HandoffBridge: @unchecked Sendable {
                 let (body, _) = Self.parts(request)
                 ackBodies.append(body)
                 if ackDelay > .zero { Thread.sleep(forTimeInterval: Double(ackDelay.components.seconds) + Double(ackDelay.components.attoseconds) / 1e18) }
+                if ackStatus != 200 { return (ackStatus, ["error": "failed"]) }
                 return (200, ["sentence": ackSentence as Any? ?? NSNull()])
             }
             if method == "GET", path == "/api/approvals" { return (200, ["pending": []]) }

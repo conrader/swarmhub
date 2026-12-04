@@ -33,6 +33,8 @@ import Foundation
     var checkingPromptQueues: Set<UUID> = []
     /// Lines the person sent to a bot in a quick burst, held until they pause (`AppStore+BurstHold.swift`).
     var bursts: [UUID: HeldBurst] = [:]
+    /// Flushed bursts waiting for their acknowledgement sentence, by bot.
+    var pendingFlushes: [UUID: PendingFlush] = [:]
 }
 
 /// One stream consumer and one `finishTurn` for both send paths (a bot's chat and a group).

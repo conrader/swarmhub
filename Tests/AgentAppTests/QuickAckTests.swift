@@ -62,3 +62,107 @@ import Testing
     #expect((body["before"] as? [[String: String]])?.first == ["role": "person", "text": "a"])
     #expect(bridge.requests.contains("POST /api/bots/\(bot.uuidString.lowercased())/acknowledge"))
 }
+
+// MARK: - The sentence at flush
+
+private let ackLine = "I'll add the Homebrew step after signing."
+
+@MainActor private func ackStore(_ bridge: HandoffBridge) throws -> (store: AppStore, bot: Bot) {
+    bridge.ackSentence = ackLine
+    let (store, bot) = try handoffStore(bridge)
+    store.launchWorkEnabled = true
+    store.burstQuiet = .milliseconds(50)
+    return (store, bot)
+}
+
+private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
+    bridge.sent.filter { $0.route.hasPrefix("launch") || $0.route.hasPrefix("message") }
+}
+
+@Test @MainActor func anIdleBotGetsTheSentenceWithTheMessage() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try ackStore(bridge)
+    #expect(store.send(text: "add the homebrew step"))
+    try await waitUntil { !ackPosts(bridge).isEmpty }
+    let post = try #require(ackPosts(bridge).first)
+    #expect(post.text.hasSuffix(QuickAckCopy.forward(ackLine)))
+    let row = try #require(bot.messages.first { $0.role == .user })
+    #expect(row.metadata[QuickAckKey.sentence] == ackLine && row.metadata[QuickAckKey.forwarded] == "1")
+    #expect(bridge.acks.count == 1)
+    let body = try #require(bridge.acks.first)
+    #expect((body["before"] as? [Any])?.count ?? 0 <= 3)
+    #expect(body["status"] as? String == "starting")
+    try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func aLateSentenceIsShownButNotForwarded() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    bridge.ackDelay = .seconds(2)
+    let (store, bot) = try ackStore(bridge)
+    store.forwardWait = .milliseconds(50)
+    #expect(store.send(text: "add the homebrew step"))
+    try await waitUntil { !ackPosts(bridge).isEmpty }
+    #expect(!(ackPosts(bridge)[0].text.contains("quick acknowledgement")))
+    let row = try #require(bot.messages.first { $0.role == .user })
+    try await waitUntil { row.metadata[QuickAckKey.sentence] == ackLine }
+    #expect(row.metadata[QuickAckKey.forwarded] == nil)
+    #expect(ackPosts(bridge).count == 1)
+    try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func aBurstAsksOnce() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, _) = try ackStore(bridge)
+    #expect(store.send(text: "add the homebrew step"))
+    #expect(store.send(text: "after signing"))
+    #expect(store.send(text: "and update the readme"))
+    try await waitUntil { !ackPosts(bridge).isEmpty }
+    #expect(bridge.acks.count == 1)
+    #expect(bridge.acks[0]["text"] as? String == "add the homebrew step\nafter signing\nand update the readme")
+    try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func trivialMessagesAreNotAcknowledged() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, _) = try ackStore(bridge)
+    #expect(store.send(text: "thanks"))
+    try await waitUntil { !ackPosts(bridge).isEmpty }
+    #expect(bridge.acks.isEmpty)
+    try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func aFailedAcknowledgementIsSilent() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    bridge.ackStatus = 500
+    let (store, bot) = try ackStore(bridge)
+    #expect(store.send(text: "add the homebrew step"))
+    try await waitUntil { !ackPosts(bridge).isEmpty }
+    #expect(!ackPosts(bridge)[0].text.contains("quick acknowledgement"))
+    #expect(store.errorMessage == nil && store.modalErrorMessage == nil)
+    #expect(!bot.messages.contains { $0.role == .system })
+    try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func aQueuedMessageCarriesTheSentenceWhenItStarts() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "working"
+    bridge.holds = { $0.hasSuffix("First question") }
+    let (store, bot) = try ackStore(bridge)
+    store.burstQuiet = .zero
+    #expect(store.send(text: "First question"))
+    try await waitUntil(timeout: .seconds(5)) { store.turn(in: bot) != nil && ackPosts(bridge).count == 1 }
+    store.burstQuiet = .milliseconds(50)
+    #expect(store.send(text: "Second thing please"))
+    let second = try #require(bot.messages.last { $0.role == .user })
+    try await waitUntil(timeout: .seconds(5)) { second.metadata[QuickAckKey.forwarded] == "1" }
+    #expect(bridge.acks.count == 1 && bridge.acks[0]["status"] as? String == "queued")
+    bridge.liveNames.forEach { bridge.setState("idle", for: $0) }
+    bridge.release("Done.")
+    try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty && ackPosts(bridge).count == 2 }
+    #expect(ackPosts(bridge)[1].text.hasSuffix(QuickAckCopy.forward(ackLine)))
+}

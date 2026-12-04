@@ -139,6 +139,8 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     // A steer into the running turn is refused while the bot's work moves between servers.
     store.herdrMovingWork.insert(bot.id)
     store.flushBurst(for: bot)
+    // The send waits for its acknowledgement sentence (a moment) before it goes.
+    try await waitUntil { bot.messages.contains { $0.role == .user && $0.content == "one\ntwo" } }
     let row = try #require(bot.messages.first { $0.role == .user && $0.content == "one\ntwo" })
     #expect(row.metadata[SteerKey.steer] == "failed" && row.metadata[QuickAckKey.held] == nil)
     #expect(store.canSendAsNextMessage(row))

@@ -20,6 +20,9 @@ enum QuickAck {
     /// What the message became: sent into the running turn, queued behind it, or the start of a new one.
     enum Status: String { case steered, queued, starting }
 
+    /// How long a message that is about to start waits for its sentence, so the bot can be told it too.
+    static let forwardWait: Duration = .seconds(3)
+    static let textLimit = 4000, sentenceLimit = 240
     static let contextLimit = 3, contextCharacters = 1000
     private static let words: Set<String> = [
         "ok", "okay", "k", "thanks", "thank you", "thx", "ty", "yes", "no", "sure", "great", "cool", "nice", "done",

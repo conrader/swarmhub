@@ -40,7 +40,7 @@ extension AppStore {
             }
             let files = burst.rows.flatMap(\.attachments) + attachments
             if burst.rows[0].replyToID != replyToID || (try? checkHerdrDraft(merged.modelText, attachments: files, bot: bot)) == nil {
-                flushBurst(for: bot)
+                flushBurst(for: bot, settle: true)
             }
         }
         let row = ChatMessage(role: .user, content: text, createdAt: now(), metadata: [QuickAckKey.held: "1"], replyToID: replyToID, attachments: attachments)
@@ -73,17 +73,21 @@ extension AppStore {
     }
 
     /// Sends the held lines now, as one message.
-    func flushBurst(for bot: Bot) {
+    /// With `settle`, a burst waiting for its sentence is sent without it: what follows must not overtake it.
+    func flushBurst(for bot: Bot, settle: Bool = false) {
+        defer { if settle { finishPendingFlush(for: bot) } }
+        // An earlier burst still waiting for its sentence goes first.
+        finishPendingFlush(for: bot)
         guard let burst = turns.bursts.removeValue(forKey: bot.id) else { return }
         burst.timer?.cancel()
-        if let claim = foldableWaitingClaim(for: bot, joining: burst.rows) { fold(burst.rows, into: claim, bot: bot) } else { sendHeldRows(burst.rows, bot: bot) }
+        if let claim = foldableWaitingClaim(for: bot, joining: burst.rows) { fold(burst.rows, into: claim, bot: bot) } else { sendBurst(burst.rows, bot: bot) }
     }
 
     /// The bot's last waiting direct message, when it can still take more lines: it is a plain turn that nothing is
     /// sending, steering or checking, and the merged text and files stay within what the server takes. A burst that
     /// quotes another message never joins.
     func foldableWaitingClaim(for bot: Bot, joining rows: [ChatMessage] = []) -> QueuedNextMessage? {
-        guard storeRestoreOffer == nil, rows.allSatisfy({ $0.replyToID == nil }),
+        guard storeRestoreOffer == nil, !turns.saveFailing, rows.allSatisfy({ $0.replyToID == nil }),
               let claim = turns.nextMessages.last(where: { $0.conversation === bot }),
               claim.kind == .turn, !claim.restored, claim.bubble.role == .user,
               claim.bubble.metadata[TurnWaitCopy.key] == "waiting", tracksPredecessor(of: claim.bubble, in: bot),
@@ -114,6 +118,7 @@ extension AppStore {
         bot.messages.removeAll { held.contains($0.id) }
         objectWillChange.send(); save()
         didFlushBurst(bubble, rows: rows.count, bot: bot, outcome: .folded)
+        acknowledgeFold(rows, into: claim, bot: bot)
     }
 
     /// Lines held when the app quit were never sent: they go out once, as one message, when it starts again.
@@ -126,8 +131,8 @@ extension AppStore {
         }
     }
 
-    private func sendHeldRows(_ rows: [ChatMessage], bot: Bot) {
-        guard let first = rows.first else { return }
+    @discardableResult func sendHeldRows(_ rows: [ChatMessage], bot: Bot, sentence: String? = nil) -> ChatMessage {
+        let first = rows[0]
         let held = Set(rows.map(\.id))
         let index = bot.messages.firstIndex { $0 === first } ?? bot.messages.endIndex
         bot.messages.removeAll { held.contains($0.id) }
@@ -136,6 +141,7 @@ extension AppStore {
         first.content = rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
         first.attachments = rows.flatMap(\.attachments)
         first.metadata[QuickAckKey.held] = nil
+        if let sentence { first.metadata[QuickAckKey.sentence] = sentence; first.metadata[QuickAckKey.forwarded] = "1" }
         if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
         bot.messages.insert(first, at: min(index, bot.messages.endIndex))
         objectWillChange.send(); save()
@@ -155,6 +161,7 @@ extension AppStore {
         }
         objectWillChange.send(); save()
         didFlushBurst(first, rows: rows.count, bot: bot, outcome: outcome)
+        return first
     }
 
     /// Called after every flush; the acknowledgement and the status line hang on it.
