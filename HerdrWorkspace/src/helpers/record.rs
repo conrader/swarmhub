@@ -499,14 +499,14 @@ pub(super) fn any(history: &History) -> Result<bool, StoreError> {
 /// The running helpers among `agents` whose time is up: the ones to stop. One that answered its latest task
 /// before `answered_before_ms` and is not working again; or one that was given its latest task before
 /// `asked_before_ms` and has not answered it, whether it is stuck at a prompt or still working. A follow-up is a
-/// new task, so both times count again from it.
+/// new task, so both times count again from it. With each, the task it went unanswered on, if that is why.
 pub(super) fn overdue<'a>(
     history: &History,
     core_id: &str,
     agents: &'a [Terminal],
     answered_before_ms: i64,
     asked_before_ms: i64,
-) -> Result<Vec<&'a Terminal>, StoreError> {
+) -> Result<Vec<(&'a Terminal, Option<i64>)>, StoreError> {
     let db = history.db()?;
     let mut helper = db.prepare_cached(
         "SELECT j.id FROM helpers h JOIN journal j ON j.id=h.launch
@@ -543,12 +543,10 @@ pub(super) fn overdue<'a>(
             .status
             .as_ref()
             .is_some_and(|status| status.state == "working");
-        let up = match answered_ms {
-            Some(answered_ms) => !working && answered_ms <= answered_before_ms,
-            None => asked_ms <= asked_before_ms,
-        };
-        if up {
-            due.push(agent);
+        match answered_ms {
+            Some(answered_ms) if !working && answered_ms <= answered_before_ms => due.push((agent, None)),
+            None if asked_ms <= asked_before_ms => due.push((agent, Some(task))),
+            _ => {}
         }
     }
     Ok(due)
@@ -902,7 +900,7 @@ mod tests {
             overdue(&history, "core", agents, answered_before, asked_before)
                 .unwrap()
                 .iter()
-                .map(|agent| agent.address.clone())
+                .map(|(agent, _)| agent.address.clone())
                 .collect()
         };
         const NEVER: i64 = i64::MIN;

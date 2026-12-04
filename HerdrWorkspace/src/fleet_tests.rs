@@ -272,7 +272,7 @@ fn gapplan_01_int_killed_executor_recovers_without_replay() {
 fn gapplan_01_int_journal_v52_fresh_upgrade_and_reopen() {
     let scratch = tempfile::tempdir().unwrap();
     let fresh = History::open_at(&scratch.path().join("fresh")).unwrap();
-    let current_version = history::migrations().len();
+    let current_version = history::latest_version();
     assert_eq!(schema(&fresh.db().unwrap()), current_version);
 
     let data = scratch.path().join("upgrade");
@@ -664,7 +664,7 @@ fn gapplan_02_int_journal_v53_fresh_upgrade_and_reopen() {
 
     let scratch = tempfile::tempdir().unwrap();
     let fresh = History::open_at(&scratch.path().join("fresh")).unwrap();
-    assert_eq!(schema(&fresh.db().unwrap()), history::migrations().len());
+    assert_eq!(schema(&fresh.db().unwrap()), history::latest_version());
     assert_v53_tables(&fresh.db().unwrap());
 
     let seed = scratch.path().join("v52.sqlite3");
@@ -691,7 +691,7 @@ fn gapplan_02_int_journal_v53_fresh_upgrade_and_reopen() {
     for _ in 0..3 {
         let reopened = reopen_journal(&directory);
         let db = reopened.db().unwrap();
-        assert_eq!(schema(&db), history::migrations().len());
+        assert_eq!(schema(&db), history::latest_version());
         assert_v53_tables(&db);
         assert_eq!(parks::status(&db, &park).unwrap(), View::Status(State::Pending));
         let name: String = db.query_row(
@@ -788,6 +788,10 @@ mod job_delivery {
             let mut state = self.state.lock().unwrap();
             state.screen = screen.to_owned();
             state.status_pty = Some(pty);
+        }
+
+        pub(super) fn screen(&self, screen: &str) {
+            self.state.lock().unwrap().screen = screen.to_owned();
         }
 
         pub(super) fn agents(&self, agents: Vec<Value>) {
@@ -892,6 +896,8 @@ mod job_delivery {
                     wrote.notify_one();
                     return (Ok(json!({"status":"working","started":true})), self.hold_reply.take());
                 }
+                // A program start the fixture does not run (`POST /api/agents`).
+                "terminal.run" => return (Err("unsupported"), None),
                 _ => panic!("unexpected fixture Core method {method}"),
             };
             (Ok(data), None)
@@ -1123,8 +1129,131 @@ mod job_delivery {
         let settings = bots::Settings::default();
         assert_eq!(bots::testing::at(&w.history, deadline - 1, &settings, bots::rules::give_up), 0);
         assert_eq!(bots::testing::at(&w.history, deadline, &settings, bots::rules::give_up), 1);
+        // A result is not dropped when its window ends busy: it waits for the next turn or idle moment.
+        let state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?", [tail], |r| r.get(0)).unwrap();
+        assert_eq!(state, "deferred");
+        let notices: i64 = db.query_row("SELECT count(*) FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 0);
+    }
+
+    /// RunStage, 4 Dec: two helper results "could not be typed into its agent" because it stayed busy for the
+    /// whole 30-minute window. A result is never dropped for that: it waits as a quiet note for the bot's next turn
+    /// or its next idle moment, and only a week later is it given up, with a note in the bot's chat.
+    #[tokio::test]
+    async fn busy_result_waits_for_the_next_turn_or_idle_moment_and_expires_after_seven_days() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let settings = bots::Settings::default();
+        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent.clone()]);
+        let created = history::now();
+        let result = queue_outcome(&db, OWNER, "helper result", created);
+        observe(&w).await;
+        let deadline: i64 = db.query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?", [result], |r| r.get(0)).unwrap();
+        assert_eq!(deadline, created + 30 * 60_000);
+        bots::testing::at(&w.history, deadline, &settings, bots::rules::give_up);
+        let state = |id: i64| -> String {
+            db.query_row("SELECT state FROM bot_outbox WHERE id=?", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(state(result), "deferred");
+        let notices: i64 = db.query_row("SELECT count(*) FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 0);
+        // It rides with the bot's next turn, like a quiet tell. While that turn is being typed, the agent going
+        // idle does not also release it to go alone: it would be typed twice.
+        let riding = desk::take_deferred(&db, OWNER).unwrap();
+        assert_eq!(riding.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [result]);
+        agent["status"]["state"] = json!("done");
+        core.agents(vec![agent.clone()]);
+        observe(&w).await;
+        assert_eq!(state(result), "deferred");
+        // That turn never went out (its claim is stale): at the agent's next idle moment the result is typed on
+        // its own, with one busy window of its own.
+        db.execute("UPDATE bot_state SET value='0' WHERE key='riding:'||?1", [result]).unwrap();
+        let released = history::now();
+        observe(&w).await;
+        assert_eq!(state(result), "pending");
+        let window: i64 = db.query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?", [result], |r| r.get(0)).unwrap();
+        assert!((released + 30 * 60_000..=history::now() + 30 * 60_000).contains(&window), "{window}");
+        drain(&w).await;
+        assert_eq!(state(result), "typed");
+        assert!(core.writes()[0]["text"].as_str().unwrap().contains("helper result"));
+
+        // A result whose agent is busy every time it could be typed is given up after seven days, and the bot's
+        // chat says so.
+        let later = history::now();
+        let stuck = queue_outcome(&db, OWNER, "second result", later);
+        agent["status"]["state"] = json!("working");
+        core.agents(vec![agent.clone()]);
+        observe(&w).await;
+        bots::testing::at(&w.history, later + 30 * 60_000, &settings, bots::rules::give_up);
+        assert_eq!(state(stuck), "deferred");
+        // A held result does not go alone after the 6 hours a quiet tell waits: it waits for a turn or an idle
+        // moment, and never holds a busy row in front of the bot's newer messages.
+        db.execute("UPDATE bot_outbox SET created_ms=created_ms-7*3600000 WHERE id=?", [stuck]).unwrap();
+        drain(&w).await;
+        assert_eq!(state(stuck), "deferred");
+        db.execute("UPDATE bot_outbox SET created_ms=created_ms+7*3600000 WHERE id=?", [stuck]).unwrap();
+        let busy: i64 = db.query_row("SELECT count(*) FROM bot_outbox_busy WHERE outbox=?", [stuck], |r| r.get(0)).unwrap();
+        assert_eq!(busy, 0);
+        // Released at an idle moment, it goes back to waiting as soon as the agent is busy again.
+        agent["status"]["state"] = json!("done");
+        core.agents(vec![agent.clone()]);
+        observe(&w).await;
+        assert_eq!(state(stuck), "pending");
+        agent["status"]["state"] = json!("working");
+        core.agents(vec![agent.clone()]);
+        observe(&w).await;
+        assert_eq!(state(stuck), "deferred");
+        bots::testing::at(&w.history, later + 7 * 24 * 3_600_000 - 1, &settings, bots::rules::give_up);
+        assert_eq!(state(stuck), "deferred");
+        // Released again, it still ends with its week: its delivery window never runs past it.
+        agent["status"]["state"] = json!("done");
+        core.agents(vec![agent.clone()]);
+        observe(&w).await;
+        assert_eq!(state(stuck), "pending");
+        let window: i64 = db.query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?", [stuck], |r| r.get(0)).unwrap();
+        assert!(window <= later + 7 * 24 * 3_600_000, "{window}");
+        bots::testing::at(&w.history, later + 7 * 24 * 3_600_000, &settings, bots::rules::give_up);
+        assert_eq!(state(stuck), "failed");
         let notice: String = db.query_row("SELECT text FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
-        assert!(notice.contains("its agent was busy when the delivery window ended (30 minutes)."));
+        assert!(notice.contains("its agent was busy every time for 7 days"), "{notice}");
+    }
+
+    /// Swarm Efficiency, 3 Dec (t181, turns 29 and 30): Antigravity CLI left its "Approve plan" status after a turn
+    /// that edited a plan artifact, while it sat idle at its prompt. Every result for the bot waited behind a prompt
+    /// nobody could answer, and the person's "unblock" could not reach it. Since 0.8.151 (6bccc83e) the workspace
+    /// clears that stale status itself; this keeps the bot's own deliveries on that path.
+    #[tokio::test]
+    async fn a_result_reaches_an_antigravity_agent_left_at_an_approve_plan_footer() {
+        use std::{ffi::CStr, fs::File, os::fd::FromRawFd};
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let mut agent = session(&w.history, OWNER, "t1", 1, "blocked");
+        agent["status"] = json!({"state":"blocked","app":"antigravity","kind":"permission","msg":"Approve plan"});
+        core.agents(vec![agent.clone()]);
+        let (mut master, mut slave) = (-1, -1);
+        let mut name = [0 as libc::c_char; 256];
+        assert_eq!(
+            unsafe { libc::openpty(&mut master, &mut slave, name.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) },
+            0
+        );
+        let master_file = unsafe { File::from_raw_fd(master) };
+        let _slave_file = unsafe { File::from_raw_fd(slave) };
+        assert_eq!(unsafe { libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK) }, 0);
+        let path = unsafe { CStr::from_ptr(name.as_ptr()) }.to_str().unwrap();
+        let key = agent["labels"]["swarmhub.launch"].as_str().unwrap();
+        db.execute(
+            "INSERT INTO antigravity_terminals SELECT id,? FROM journal WHERE launch_key=?",
+            rusqlite::params![path, key],
+        )
+        .unwrap();
+        core.artifact_terminal("Updated learning_proposal.md\n1 artifact · /artifact to review\n> ", master_file);
+        let result = queue_outcome(&db, OWNER, "Layer 1 approved", history::now());
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1, "the result is typed once the stale prompt is cleared");
+        assert!(core.writes()[0]["text"].as_str().unwrap().contains("Layer 1 approved"));
+        let state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?", [result], |r| r.get(0)).unwrap();
+        assert_eq!(state, "typed");
     }
 
     #[tokio::test]
@@ -1162,8 +1291,8 @@ mod job_delivery {
         observe(&w).await; // The head started a new turn, so the tail waits again.
         assert_eq!(bots::testing::at(&w.history, deadline - 1, &settings, bots::rules::give_up), 0);
         assert_eq!(bots::testing::at(&w.history, deadline, &settings, bots::rules::give_up), 1);
-        let detail: String = db.query_row("SELECT detail FROM bot_outbox WHERE id=?", [tail], |r| r.get(0)).unwrap();
-        assert_eq!(detail, "its agent was busy when the delivery window ended (10 minutes after wake).");
+        let state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?", [tail], |r| r.get(0)).unwrap();
+        assert_eq!(state, "deferred", "a busy result waits for the next turn instead of being dropped");
     }
 
     #[tokio::test]
@@ -1187,8 +1316,8 @@ mod job_delivery {
         assert_eq!(held, deadline);
         assert_eq!(bots::testing::at(&w.history, deadline - 1, &settings, bots::rules::give_up), 0);
         assert_eq!(bots::testing::at(&w.history, deadline, &settings, bots::rules::give_up), 1);
-        let detail: String = db.query_row("SELECT detail FROM bot_outbox WHERE id=?", [id], |r| r.get(0)).unwrap();
-        assert_eq!(detail, "its agent was busy when the delivery window ended (1 hour).");
+        let state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?", [id], |r| r.get(0)).unwrap();
+        assert_eq!(state, "deferred", "a busy result waits for the next turn instead of being dropped");
     }
 
     #[tokio::test]
@@ -1404,7 +1533,7 @@ mod job_delivery {
             for _ in 0..2 {
                 let db = Connection::open(&file).unwrap();
                 history::migrate(&db, None).unwrap();
-                assert_eq!(schema(&db), migrations.len());
+                assert_eq!(schema(&db), history::latest_version());
                 db.prepare("SELECT t.log_cursor,g.format_retried,m.format_retried
                     FROM triggers t,bot_goals g,bot_missions m").unwrap();
                 db.execute_batch(migrations[99]).unwrap(); // v100 is safe to reapply.
@@ -1460,7 +1589,7 @@ mod job_delivery {
             }
             for _ in 0..2 {
                 history::migrate(&db, None).unwrap();
-                assert_eq!(schema(&db), migrations.len());
+                assert_eq!(schema(&db), history::latest_version());
                 let wait: i64 = db
                     .query_row(
                         "SELECT waiting_since_ms FROM bot_stall_conditions WHERE item=91",
@@ -1891,7 +2020,7 @@ mod job_delivery {
     #[test]
     fn gapplan_03_int_journal_v54_fresh_upgrade_and_reopen() {
         fn assert_delivery_schema(db: &Connection) {
-            assert_eq!(schema(db), history::migrations().len());
+            assert_eq!(schema(db), history::latest_version());
             for table in ["job_deliveries", "job_delivery_offers"] {
                 let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
                 assert_eq!(count, 0);
@@ -2187,7 +2316,7 @@ mod fleet_authority {
     #[test]
     fn gapplan_04_int_journal_v55_fresh_upgrade_and_reopen() {
         fn assert_v55(db: &Connection) {
-            assert_eq!(schema(db), history::migrations().len());
+            assert_eq!(schema(db), history::latest_version());
             let versions: i64 = db.query_row("SELECT count(*) FROM fleet_policy_versions", [], |r| r.get(0)).unwrap();
             assert_eq!(versions, 0);
         }
@@ -2279,7 +2408,7 @@ fn gapplan_11_int_v57_fresh_and_seeded_v56_reopen_preserve_rows() {
         for _ in 0..3 {
             let history = reopen_journal(&path);
             let db = history.db().unwrap();
-            assert_eq!(schema(&db), history::migrations().len());
+            assert_eq!(schema(&db), history::latest_version());
             for table in ["job_review_lineages", "job_review_rounds", "job_review_evidence"] {
                 assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0)).unwrap(), 0);
             }
@@ -2384,6 +2513,9 @@ mod team_registration;
 mod bot_final_status;
 mod current_turn_files;
 mod fleet_stalls;
+mod helper_results;
+mod secret_messages;
+mod session_metrics;
 mod quiet_tells;
 mod merged_notices;
 mod quota_replies;

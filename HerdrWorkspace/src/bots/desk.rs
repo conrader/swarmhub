@@ -428,7 +428,21 @@ enum Turn { Working, Ready, Prompt, Offline, Unknown }
 
 fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Result<()> {
     match turn {
-        Turn::Working => defer_busy(ctx, target),
+        Turn::Working => {
+            // A held result released at an idle moment goes back to wait for the next turn as soon as the agent
+            // is busy again, instead of queueing ahead of the bot's newer rows for another window.
+            ctx.db.execute(
+                "UPDATE bot_outbox SET state='deferred',retry_after_ms=0 WHERE bot=?1 AND state='pending'
+                   AND EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)",
+                [target],
+            )?;
+            ctx.db.execute(
+                "DELETE FROM bot_outbox_busy WHERE outbox IN (SELECT o.id FROM bot_outbox o
+                   JOIN bot_state s ON s.key='held_outcome:'||o.id WHERE o.bot=?1 AND o.state='deferred')",
+                [target],
+            )?;
+            defer_busy(ctx, target)
+        }
         Turn::Ready => {
             ctx.db.execute("UPDATE job_deliveries SET retry_ms=0,blocker=NULL
                 WHERE state!='acknowledged' AND blocker=?2 AND outbox IN
@@ -436,6 +450,17 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
                  WHERE o.bot=?1 AND o.state='pending' AND b.reason='working')",
                 params![target, Blocker::Busy.text()])?;
             ready_after_busy(ctx, target, None)?;
+            // A result held after its agent stayed busy (`rules::give_up`) goes now that the agent is free: one
+            // busy window, never past its week. A row claimed as a rider of a task being typed stays put.
+            ctx.db.execute(
+                "UPDATE bot_outbox SET state='pending',retry_after_ms=0,
+                   give_up_ms=min(?2+?3,(SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='held_outcome:'||bot_outbox.id))
+                 WHERE bot=?1 AND state='deferred'
+                   AND EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)
+                   AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='riding:'||bot_outbox.id
+                                   AND CAST(value AS INTEGER)>?2-?4)",
+                params![target, ctx.now, BUSY_WINDOW_MS, RIDING_MS],
+            )?;
             Ok(())
         }
         Turn::Prompt => {
@@ -502,7 +527,9 @@ pub(crate) async fn observe_turns(
          WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
            OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged')
-         UNION SELECT receiver FROM bot_messages WHERE kind='handoff' AND state='open' AND delivered_ms IS NOT NULL",
+         UNION SELECT receiver FROM bot_messages WHERE kind='handoff' AND state='open' AND delivered_ms IS NOT NULL
+         UNION SELECT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot JOIN bot_state s ON s.key='held_outcome:'||o.id
+         WHERE o.state='deferred' AND NOT b.sleeping",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     let mut watching = BTreeSet::new();
     if !targets.is_empty() {
@@ -695,6 +722,8 @@ fn mergeable_behind(db: &rusqlite::Connection, bot: &str, carrier: i64) -> rusql
 
 /// A deferred row this old no longer waits for another task: it is delivered on its own.
 const DEFERRED_MS: i64 = 6 * 60 * 60 * 1_000;
+/// How long a deferred row read as a rider of a task stays claimed for it.
+const RIDING_MS: i64 = 2 * 60 * 1_000;
 const DEFERRED_LEAD: &str = "Messages from other bots (no reply needed):\n\n";
 const NOTICES_LEAD: &str = "SwarmHub notices (no reply needed):\n\n";
 const GIVEN_BACK_GROUP: &str = "Open hand-offs given back to you after your session ended (they need your report):\n\n";
@@ -703,9 +732,33 @@ const TASK_LEAD: &str = "Your task:\n\n";
 
 /// The rows waiting for `bot`'s next task (quiet tells and notices), oldest first.
 pub(crate) fn take_deferred(db: &rusqlite::Connection, bot: &str) -> rusqlite::Result<Vec<(i64, String)>> {
-    db.prepare_cached("SELECT id,text FROM bot_outbox WHERE bot=?1 AND state='deferred' ORDER BY created_ms,id")?
-        .query_map([bot], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect()
+    // Claimed in one statement, so a held result cannot be released to go alone (`update_turn`) while it rides.
+    let at = now();
+    let claimed: Vec<i64> = db
+        .prepare_cached(
+            "INSERT OR REPLACE INTO bot_state(key,value)
+             SELECT 'riding:'||id,?2 FROM bot_outbox WHERE bot=?1 AND state='deferred' RETURNING substr(key,8)",
+        )?
+        .query_map(params![bot, at.to_string()], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    let mut rows: Vec<(i64, i64, String)> = Vec::new();
+    for id in claimed {
+        if let Some(row) = db
+            .query_row(
+                "SELECT id,created_ms,text FROM bot_outbox WHERE id=?1 AND state='deferred'",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+        {
+            rows.push(row);
+        }
+    }
+    rows.sort_by_key(|(id, created, _)| (*created, *id));
+    Ok(rows.into_iter().map(|(id, _, text)| (id, text)).collect())
 }
 
 /// A rider's text cannot pose as the layout around it: a separator line or a line that reads like a lead
@@ -813,7 +866,8 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
         // it never starts a session that the person stopped.
         "UPDATE bot_outbox SET state='pending',give_up_ms=?1+(give_up_ms-created_ms)
          WHERE state='deferred' AND created_ms<=?1-?2
-           AND NOT EXISTS (SELECT 1 FROM bot_handoff_resume WHERE outbox=bot_outbox.id)",
+           AND NOT EXISTS (SELECT 1 FROM bot_handoff_resume WHERE outbox=bot_outbox.id)
+           AND NOT EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)",
         params![now(), DEFERRED_MS],
     );
     if completions::has_unstaged(&db).unwrap_or(false) {

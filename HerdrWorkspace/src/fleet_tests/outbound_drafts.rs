@@ -310,7 +310,7 @@ fn gapplan_13_int_v59_fresh_upgrade_and_two_reopens_preserve_legacy_draft() {
         for _ in 0..3 {
             let journal = reopen_journal(&path);
             let db = journal.db().unwrap();
-            assert_eq!(schema(&db), history::migrations().len());
+            assert_eq!(schema(&db), history::latest_version());
             for table in ["outbound_drafts", "outbound_versions", "outbound_approvals", "outbound_text_reviews", "job_review_closures"] {
                 let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
                 assert_eq!(count, 0, "{table}");
