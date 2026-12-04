@@ -2515,6 +2515,7 @@ mod current_turn_files;
 mod acknowledge;
 mod fleet_stalls;
 mod helper_results;
+mod helper_worktrees;
 mod secret_messages;
 mod session_metrics;
 mod quiet_tells;

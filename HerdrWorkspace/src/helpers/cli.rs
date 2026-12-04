@@ -10,8 +10,11 @@ use std::{
 };
 
 pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspace picks its model from the difficulty):
-  swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here] TASK
+  swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here] [--worktree[=BRANCH]] TASK
       TASK `-` reads standard input. --here starts it in this folder instead of the workspace's agent folder.
+      --worktree starts it in its own git worktree of this folder's repository, on a new branch (BRANCH, or one named
+      after the helper); it is removed when the helper ends unless the branch has commits. Split independent work
+      into helpers started together, each with --worktree. Never use `git stash`: every worktree shares it.
   swarmhub-herdr helper managed KEY -           queue an enrolled fixture job from JSON on stdin
   swarmhub-herdr helper list
   swarmhub-herdr helper wait NAME [--seconds N]   wait for its answer, then print it (default 100 seconds)
@@ -57,12 +60,22 @@ fn parse(
     let mut words = Vec::new();
     let mut options: Vec<(&str, String)> = Vec::new();
     let mut here = false;
+    let mut worktree: Option<super::worktree::Wanted> = None;
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         if arg == "--" {
             words.extend(rest.by_ref().map(String::as_str));
         } else if arg == "--here" && verb == "start" && !here {
             here = true;
+        } else if verb == "start" && (arg == "--worktree" || arg.starts_with("--worktree=")) {
+            if worktree.is_some() {
+                return Err("--worktree was given twice.".into());
+            }
+            let branch = arg.strip_prefix("--worktree=").map(str::to_owned);
+            if branch.as_deref() == Some("") {
+                return Err("Name the branch after --worktree=, or leave out the `=`.".into());
+            }
+            worktree = Some(super::worktree::Wanted { branch });
         } else if let Some(option) = arg.strip_prefix("--") {
             let (name, value) = match option.split_once('=') {
                 Some((name, value)) => (name, value.to_owned()),
@@ -123,9 +136,12 @@ fn parse(
                 ["-"] => stdin()?,
                 words => words.join(" "),
             };
-            let cwd = match (here, cwd) {
+            let cwd = match (here || worktree.is_some(), cwd) {
                 (false, _) => None,
                 (true, Some(cwd)) => Some(cwd),
+                (true, None) if worktree.is_some() => {
+                    return Err("This folder cannot be used. Leave out --worktree.".into());
+                }
                 (true, None) => return Err("This folder cannot be used. Leave out --here.".into()),
             };
             Command::Call(Action::Start {
@@ -133,6 +149,7 @@ fn parse(
                 name: helper,
                 task,
                 cwd,
+                worktree,
             })
         }
         "list" => {
@@ -341,6 +358,7 @@ mod tests {
             name: name.map(str::to_owned),
             task: task.into(),
             cwd: None,
+            worktree: None,
         }))
     }
 
@@ -375,6 +393,7 @@ mod tests {
                 name: None,
                 task: "x".into(),
                 cwd: Some("/work".into()),
+                worktree: None,
             }))
         );
         let args = ["start", "--difficulty", "easy", "--here", "x"].map(str::to_owned);
@@ -396,6 +415,44 @@ mod tests {
                 .unwrap_err()
                 .contains("twice")
         );
+    }
+
+    #[test]
+    fn a_worktree_start_sends_the_folder_it_runs_in() {
+        let in_worktree = |branch: Option<&str>, task: &str| {
+            Ok(Command::Call(Action::Start {
+                difficulty: "easy".into(),
+                name: None,
+                task: task.into(),
+                cwd: Some("/work".into()),
+                worktree: Some(super::super::worktree::Wanted {
+                    branch: branch.map(str::to_owned),
+                }),
+            }))
+        };
+        assert_eq!(parsed("start --worktree --difficulty easy x"), in_worktree(None, "x"));
+        assert_eq!(parsed("start --difficulty easy x --worktree"), in_worktree(None, "x"));
+        assert_eq!(parsed("start --here --worktree --difficulty easy x"), in_worktree(None, "x"));
+        assert_eq!(
+            parsed("start --worktree=fix/parser --difficulty easy x"),
+            in_worktree(Some("fix/parser"), "x")
+        );
+        // The branch is given only with `=`: the next word stays part of the task.
+        assert_eq!(
+            parsed("start --difficulty easy --worktree fix the bug"),
+            in_worktree(None, "fix the bug")
+        );
+        for line in [
+            "start --worktree --worktree --difficulty easy x",
+            "start --worktree --worktree=b --difficulty easy x",
+            "start --worktree= --difficulty easy x",
+            "list --worktree",
+        ] {
+            assert!(parsed(line).is_err(), "{line}");
+        }
+        let args = ["start", "--difficulty", "easy", "--worktree", "x"].map(str::to_owned);
+        assert!(parse(&args, None, || unreachable!()).unwrap_err().contains("--worktree"));
+        assert!(USAGE.contains("--worktree[=BRANCH]") && USAGE.contains("git stash"));
     }
 
     #[test]
