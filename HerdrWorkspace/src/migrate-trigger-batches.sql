@@ -1,11 +1,12 @@
 BEGIN IMMEDIATE;
--- A webhook event from a source its trigger does not accept (`accept_sources`) is kept as 'ignored'.
+-- A webhook event from a source its trigger does not accept (`accept_sources`) is kept as 'ignored'. A waiting
+-- event dropped past the keep limits before its owner saw it is kept as 'dropped', so its dedupe key still works.
 -- SQLite cannot change a CHECK constraint in place, and a rebuild would cascade; the stored definition only
 -- gains a state, which every existing row still satisfies (as in migration 105). A replay finds nothing to
 -- replace. RESET reloads the schema, and creating and dropping a table bumps the schema cookie for other
 -- open connections.
 PRAGMA writable_schema=ON;
-UPDATE sqlite_schema SET sql=replace(sql, '''escalated'',''suppressed'')', '''escalated'',''suppressed'',''ignored'')')
+UPDATE sqlite_schema SET sql=replace(sql, '''escalated'',''suppressed'')', '''escalated'',''suppressed'',''ignored'',''dropped'')')
  WHERE type='table' AND name='trigger_events';
 PRAGMA writable_schema=RESET;
 CREATE TABLE IF NOT EXISTS migrate_112_schema_bump(x);
@@ -33,7 +34,9 @@ CREATE TABLE IF NOT EXISTS trigger_drops (
 CREATE TABLE IF NOT EXISTS bot_handoff_resume (
   outbox INTEGER PRIMARY KEY REFERENCES bot_outbox(id) ON DELETE CASCADE,
   message INTEGER NOT NULL,
-  sender_told INTEGER NOT NULL DEFAULT 0
+  sender_told INTEGER NOT NULL DEFAULT 0,
+  -- The sender was told the hand-off still waits a day later because its receiver got no turn.
+  still_open_told INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS bot_handoff_resume_message ON bot_handoff_resume(message);
 PRAGMA user_version=112;

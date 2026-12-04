@@ -456,6 +456,9 @@ const BATCH_LIST_BYTES: usize = 6_000;
 /// Waiting events kept per trigger, and for how long. Older ones are dropped, oldest first, and counted.
 const KEEP_WAITING: i64 = 500;
 const KEEP_WAITING_MS: i64 = 7 * DAY_MS;
+/// Ignored webhook events (`accept_sources`) kept per trigger, and for how long.
+const KEEP_IGNORED: i64 = 1_000;
+const KEEP_IGNORED_MS: i64 = 7 * DAY_MS;
 /// Events one `trigger_events` call shows.
 const EVENTS_PAGE: usize = 50;
 
@@ -515,7 +518,13 @@ pub(crate) fn fire_event(
         params![trigger.id, ctx.now],
     )?;
     prune_waiting(ctx, trigger.id)?;
-    if wake_owner(ctx, &trigger.owner_bot)?.is_none() {
+    wake_owner(ctx, &trigger.owner_bot)?;
+    let waits: bool = ctx.db.query_row(
+        "SELECT batch IS NULL FROM trigger_event_batches WHERE event=?1",
+        [event_id],
+        |row| row.get(0),
+    )?;
+    if waits {
         ctx.db.execute(
             "UPDATE trigger_events SET outcome_summary=?2 WHERE id=?1",
             params![
@@ -527,23 +536,37 @@ pub(crate) fn fire_event(
     Ok(Some((event_id, true)))
 }
 
-/// Drops the trigger's waiting events past the keep limits (7 days, 500), oldest first, and counts them.
+/// Over `trigger_event_batches b`: the event is in a wake the owner may have seen, one that is being typed, was
+/// typed, or may have been typed (its receipt is uncertain). Such events are never dropped or sent again.
+const SEEN: &str = "EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=b.batch
+    AND (o.state IN ('typing','typed') OR o.delivery_receipt IS 'uncertain'))";
+
+/// Drops the trigger's waiting events past the keep limits (7 days, 500), oldest first, and counts them. Only
+/// events the owner never saw are dropped. A dropped event keeps its row (state `dropped`), so its dedupe key
+/// still turns a replay into a duplicate; it leaves its wake, whose text is written again.
 fn prune_waiting(ctx: &Ctx<'_>, trigger_id: i64) -> rusqlite::Result<usize> {
     let gone: Vec<(i64, Option<i64>)> = ctx
         .db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT e.id,b.batch FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id
-             WHERE e.trigger_id=?1 AND e.state='dispatched' AND b.delivered_ms IS NULL
+             WHERE e.trigger_id=?1 AND e.state='dispatched' AND b.delivered_ms IS NULL AND NOT {SEEN}
                AND (e.created_ms<?2 OR e.id<=coalesce((SELECT x.id FROM trigger_events x
                     JOIN trigger_event_batches xb ON xb.event=x.id
                     WHERE x.trigger_id=?1 AND x.state='dispatched' AND xb.delivered_ms IS NULL
-                    ORDER BY x.id DESC LIMIT 1 OFFSET ?3),0))",
-        )?
+                      AND NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=xb.batch
+                                      AND (o.state IN ('typing','typed') OR o.delivery_receipt IS 'uncertain'))
+                    ORDER BY x.id DESC LIMIT 1 OFFSET ?3),0))"
+        ))?
         .query_map(params![trigger_id, ctx.now - KEEP_WAITING_MS, KEEP_WAITING], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (event, _) in &gone {
         ctx.db.execute("DELETE FROM trigger_event_batches WHERE event=?1", [event])?;
-        ctx.db.execute("DELETE FROM trigger_events WHERE id=?1", [event])?;
+        ctx.db.execute(
+            "UPDATE trigger_events SET state='dropped',updated_ms=?2,
+                    outcome_summary='Dropped before its owner saw it: SwarmHub keeps 7 days or 500 waiting events per trigger.'
+             WHERE id=?1",
+            params![event, ctx.now],
+        )?;
     }
     let dropped = gone.len();
     // A wake left with no events would list ones that are gone: it is not typed.
@@ -586,53 +609,56 @@ fn waiting_wake(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
         .optional()
 }
 
-/// Over `trigger_events e` joined to `trigger_event_batches b`: the owner's (`?1`) waiting events that no live wake carries: new ones, ones past the cap, and ones whose
-/// wake could not be typed.
+/// Over `trigger_events e` joined to `trigger_event_batches b`: the owner's (`?1`) waiting events that no live wake
+/// carries: new ones, ones past the cap, and ones whose wake surely was not typed. Events of a wake that may have
+/// been typed are not sent again (as with any delivery whose receipt is uncertain).
 const LOOSE: &str = "e.trigger_id IN (SELECT id FROM triggers WHERE owner_bot=?1)
     AND e.state='dispatched' AND b.delivered_ms IS NULL
-    AND (b.batch IS NULL OR NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=b.batch AND o.state IN ('pending','typing')))";
+    AND (b.batch IS NULL OR NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=b.batch
+         AND (o.state IN ('pending','typing','typed') OR o.delivery_receipt IS 'uncertain')))";
 
-/// Puts every loose waiting event of `owner` into its waiting wake, or into a new one when a trigger of
-/// those events is under its daily turn cap, and writes the wake's text. Returns the wake, or `None` when
-/// the events wait for the cap.
+/// Puts the loose waiting events of `owner` into its waiting wake, or into a new one, and writes the wake's
+/// text. Only the events of triggers under their daily turn cap join: a capped trigger's events wait, and never
+/// ride in a wake that another trigger started. Returns the wake, or `None` when every loose event waits for
+/// its cap and no wake waits.
 fn wake_owner(ctx: &Ctx<'_>, owner: &str) -> rusqlite::Result<Option<i64>> {
+    let triggers: Vec<(i64, i64)> = ctx
+        .db
+        .prepare_cached(&format!(
+            "SELECT DISTINCT t.id,t.daily_action_cap FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id JOIN triggers t ON t.id=e.trigger_id
+             WHERE {LOOSE} ORDER BY t.id"
+        ))?
+        .query_map([owner], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut open = Vec::new();
+    for (id, cap) in triggers {
+        if turns_today(ctx, id)? < cap {
+            open.push(id);
+        }
+    }
     let row = match waiting_wake(ctx, owner)? {
         Some(row) => row,
-        None => {
-            let triggers: Vec<(i64, i64)> = ctx
-                .db
-                .prepare_cached(&format!(
-                    "SELECT DISTINCT t.id,t.daily_action_cap FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id JOIN triggers t ON t.id=e.trigger_id
-                     WHERE {LOOSE}"
-                ))?
-                .query_map([owner], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-            let mut room = false;
-            for (id, cap) in triggers {
-                if turns_today(ctx, id)? < cap {
-                    room = true;
-                    break;
-                }
-            }
-            if !room {
-                return Ok(None);
-            }
-            // An outcome without a message waits for a turn of its own: it is not typed into a working agent.
-            post(
-                ctx,
-                Post {
-                    bot: owner,
-                    text: "",
-                    cause: "outcome",
-                    ..Post::default()
-                },
-            )?
-        }
+        None if open.is_empty() => return Ok(None),
+        // An outcome without a message waits for a turn of its own: it is not typed into a working agent.
+        None => post(
+            ctx,
+            Post {
+                bot: owner,
+                text: "",
+                cause: "outcome",
+                ..Post::default()
+            },
+        )?,
     };
-    ctx.db.execute(
-        &format!("UPDATE trigger_event_batches AS b SET batch=?2 FROM trigger_events AS e WHERE e.id=b.event AND {LOOSE}"),
-        params![owner, row],
-    )?;
+    for trigger in open {
+        ctx.db.execute(
+            &format!(
+                "UPDATE trigger_event_batches AS b SET batch=?2 FROM trigger_events AS e
+                 WHERE e.id=b.event AND e.trigger_id=?3 AND {LOOSE}"
+            ),
+            params![owner, row, trigger],
+        )?;
+    }
     let text = batch_wake_text(ctx, row)?;
     ctx.db.execute(
         "UPDATE bot_outbox SET text=?2 WHERE id=?1 AND text!=?2",
@@ -1584,19 +1610,33 @@ pub(crate) fn receive_webhook(
             "Ignored: source \"{}\" is not in this trigger's accept_sources.",
             plans::one_line(source.as_deref().unwrap_or("none given"), 80)
         );
+        let payload = serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".into());
+        // The same ignored payload again is not kept twice: it is found by its hash.
+        let key = format!("ignored:{:x}", <sha2::Sha256 as sha2::Digest>::digest(payload.as_bytes()));
+        let seen: Option<i64> = ctx
+            .db
+            .query_row(
+                "SELECT id FROM trigger_events WHERE trigger_id=?1 AND dedupe_key=?2 AND state='ignored' AND created_ms>=?3
+                 ORDER BY id DESC LIMIT 1",
+                params![trigger.id, key, ctx.now - KEEP_IGNORED_MS],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = seen {
+            return Ok(Hooked::Ignored(id));
+        }
         let id: i64 = ctx.db.query_row(
             "INSERT INTO trigger_events (trigger_id,dedupe_key,severity,summary,payload_json,state,outcome_summary,created_ms,updated_ms)
              VALUES (?1,?2,?3,?4,?5,'ignored',?6,?7,?7) RETURNING id",
-            params![
-                trigger.id,
-                dedupe_key,
-                severity,
-                summary,
-                serde_json::to_string(&redacted).unwrap_or_else(|_| "{}".into()),
-                why,
-                ctx.now
-            ],
+            params![trigger.id, key, severity, summary, payload, why, ctx.now],
             |row| row.get(0),
+        )?;
+        // Ignored events are kept 7 days, and at most 1,000 per trigger.
+        ctx.db.execute(
+            "DELETE FROM trigger_events WHERE trigger_id=?1 AND state='ignored'
+             AND (created_ms<?2 OR id<=coalesce((SELECT id FROM trigger_events WHERE trigger_id=?1 AND state='ignored'
+                                                 ORDER BY id DESC LIMIT 1 OFFSET ?3),0))",
+            params![trigger.id, ctx.now - KEEP_IGNORED_MS, KEEP_IGNORED],
         )?;
         return Ok(Hooked::Ignored(id));
     }
@@ -1996,6 +2036,111 @@ mod tests {
         let pending: i64 = history.db().unwrap().query_row(
             "SELECT count(*) FROM bot_outbox WHERE bot='comms-id' AND state='pending'", [], |r| r.get(0)).unwrap();
         assert_eq!(pending, 1, "a wake whose events were all dropped is not delivered");
+    }
+
+    #[test]
+    fn events_in_a_wake_being_typed_are_never_dropped_and_its_first_id_stays_valid() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let feed = webhook(&history, "Comms", "Feed", None);
+        let first = fire(&history, T0, &feed, "k0", "Event 0");
+        for n in 1..500 {
+            fire(&history, T0 + n, &feed, &format!("k{n}"), &format!("Event {n}"));
+        }
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 1);
+        let (typing, text) = (rows[0].0, rows[0].3.clone());
+        assert!(text.contains(&format!("event_id: {first}")), "{text}");
+        let db = crate::history::connection(history.file()).unwrap();
+        // The desk claimed the wake and is typing it; its receipt stays uncertain until the agent confirms.
+        db.execute("UPDATE bot_outbox SET state='typing',delivery_receipt='uncertain' WHERE id=?1", [typing]).unwrap();
+        let late = fire(&history, T0 + 600, &feed, "late", "Late event");
+        let state: String = db.query_row("SELECT state FROM trigger_events WHERE id=?1", [first], |r| r.get(0)).unwrap();
+        assert_eq!(state, "dispatched", "the owner is reading it right now");
+        let carried: i64 = db.query_row("SELECT count(*) FROM trigger_event_batches WHERE batch=?1", [typing], |r| r.get(0)).unwrap();
+        assert_eq!(carried, 500);
+        assert_eq!(db.query_row("SELECT text FROM bot_outbox WHERE id=?1", [typing], |r| r.get::<_, String>(0)).unwrap(), text);
+        let stored = one(&db, feed.id).unwrap().unwrap();
+        assert_eq!((stored.waiting_dropped, stored.dropped_total), (0, 0), "only events the bot never saw are counted");
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].3.contains(&format!("Event #{late}")) && !rows[1].3.contains("Event 0"), "{}", rows[1].3);
+        // A wake that may have reached the agent (uncertain, then failed) is not dropped from or sent again either.
+        db.execute("UPDATE bot_outbox SET state='failed' WHERE id=?1", [typing]).unwrap();
+        fire(&history, T0 + 700, &feed, "later", "Later event");
+        assert_eq!(db.query_row("SELECT count(*) FROM trigger_event_batches WHERE batch=?1", [typing], |r| r.get::<_, i64>(0)).unwrap(), 500);
+        assert_eq!(one(&db, feed.id).unwrap().unwrap().dropped_total, 0);
+    }
+
+    #[test]
+    fn a_capped_triggers_events_do_not_ride_in_another_triggers_wake() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let capped = webhook(&history, "Comms", "Capped", Some(1));
+        let free = webhook(&history, "Comms", "Free", None);
+        fire(&history, T0, &capped, "c0", "Capped 0");
+        type_row(&history, T0 + 10, wakes(&history, "comms-id")[0].0);
+        let held = fire(&history, T0 + 20, &capped, "c1", "Capped 1");
+        assert_eq!(wakes(&history, "comms-id").len(), 1, "the capped trigger waits");
+        fire(&history, T0 + 30, &free, "f0", "Free 0");
+        let rows = wakes(&history, "comms-id");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].3.contains("Free 0") && !rows[1].3.contains("Capped 1"), "{}", rows[1].3);
+        let batch: Option<i64> = history.db().unwrap().query_row(
+            "SELECT batch FROM trigger_event_batches WHERE event=?1", [held], |r| r.get(0)).unwrap();
+        assert_eq!(batch, None);
+    }
+
+    #[test]
+    fn dropped_events_keep_their_dedupe_key_so_a_replay_does_not_come_back() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let bot = testing::bot(&history, "Comms");
+        testing::set_sleeping(&history.db().unwrap(), &bot, true, T0).unwrap();
+        let feed = create(&history.db().unwrap(), &CreateTrigger {
+            name: "Feed".into(), owner_bot: "Comms".into(), source_kind: "webhook".into(),
+            config_json: "{}".into(), remediation_scope: None, poll_interval_secs: None,
+            cooldown_secs: Some(86_400), max_consecutive_failures: Some(2), daily_action_cap: None,
+            webhook_secret: None,
+        }, T0).unwrap().unwrap().0;
+        let old = fire(&history, T0, &feed, "old", "Old event");
+        // 500 newer events push it past the keep limit while it is still inside the dedupe cooldown.
+        for n in 1..=500 {
+            fire(&history, T0 + n, &feed, &format!("k{n}"), &format!("Event {n}"));
+        }
+        let db = crate::history::connection(history.file()).unwrap();
+        let state: String = db.query_row("SELECT state FROM trigger_events WHERE id=?1", [old], |r| r.get(0)).unwrap();
+        assert_eq!(state, "dropped");
+        let replay = testing::at(&history, T0 + 1_000, &Settings::default(), |ctx| {
+            fire_event(ctx, feed.id, "old", "normal", "Old event", &json!({"key": "old"}))
+        }).unwrap();
+        assert!(!replay.1, "a replay of a dropped event is a duplicate");
+        assert_eq!(waiting(&history, feed.id), 500);
+    }
+
+    #[test]
+    fn ignored_events_are_kept_once_per_payload_and_pruned() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Comms"]);
+        let (trigger, _) = create(&history.db().unwrap(), &CreateTrigger {
+            name: "Jobs".into(), owner_bot: "Jarvis".into(), source_kind: "webhook".into(),
+            config_json: r#"{"accept_sources":["sb-codejob"]}"#.into(), remediation_scope: None,
+            poll_interval_secs: None, cooldown_secs: Some(0), max_consecutive_failures: None,
+            daily_action_cap: None, webhook_secret: None,
+        }, T0).unwrap().unwrap();
+        let receive = |at: i64, body: Value| testing::at(&history, at, &Settings::default(), |ctx| {
+            receive_webhook(ctx, &trigger, &HeaderMap::new(), &body)
+        });
+        let count = || history.db().unwrap().query_row(
+            "SELECT count(*) FROM trigger_events WHERE trigger_id=?1 AND state='ignored'", [trigger.id], |r| r.get::<_, i64>(0)).unwrap();
+        let beat = json!({"source":"ovh-heartbeat","summary":"alive","id":"h1"});
+        let (Hooked::Ignored(a), Hooked::Ignored(b)) = (receive(T0, beat.clone()), receive(T0 + 1, beat.clone())) else {
+            panic!("both are ignored");
+        };
+        assert_eq!(a, b, "the same payload is kept once");
+        assert_eq!(count(), 1);
+        for n in 0..1_005 {
+            receive(T0 + 10 + n, json!({"source":"ovh-heartbeat","summary":"alive","id": n}));
+        }
+        assert_eq!(count(), 1_000, "at most 1,000 per trigger");
+        receive(T0 + 8 * DAY_MS, json!({"source":"ovh-heartbeat","summary":"alive","id":"late"}));
+        assert_eq!(count(), 1, "a week later only the new one is kept");
     }
 
     #[test]

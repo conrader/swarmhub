@@ -648,9 +648,11 @@ struct Merged {
 }
 
 /// Which waiting rows are notices that share one task: job wakes, helper follow-ups and SwarmHub notes. Messages,
-/// their outcomes, check-ins, completions, and steps of goals and missions each keep a turn of their own.
+/// their outcomes, check-ins, completions, and steps of goals and missions each keep a turn of their own. So does
+/// a wake that carries trigger events: its text grows while it waits, so it is only ever typed on its own.
 const MERGES: &str = "o.cause IN ('outcome','note') AND o.message IS NULL AND o.work IS NULL AND o.goal IS NULL
-    AND o.mission IS NULL AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)";
+    AND o.mission IS NULL AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)
+    AND NOT EXISTS (SELECT 1 FROM trigger_event_batches WHERE batch=o.id)";
 /// Between the sections of a merged task.
 const SECTION: &str = "\n\n---\n\n";
 
@@ -2391,5 +2393,31 @@ mod tests {
             run(&jarvis, Ask::Promises).unwrap(),
             "You have no open promises."
         );
+    }
+
+    #[test]
+    fn a_trigger_wake_is_never_merged_into_another_rows_task() {
+        let (_scratch, history) = testing::journal(&["Comms"]);
+        let bot = testing::bot(&history, "Comms");
+        let db = crate::history::connection(history.file()).unwrap();
+        db.execute("UPDATE bots SET takes_messages=1 WHERE id=?1", [&bot.id]).unwrap();
+        let queue = |text: &str| -> i64 {
+            db.query_row(
+                "INSERT INTO bot_outbox(bot,cause,text,created_ms,give_up_ms) VALUES(?1,'outcome',?2,1,9999999999999) RETURNING id",
+                rusqlite::params![bot.id, text],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let carrier = queue("A job finished.");
+        let wake = queue("[Server Triggers, from SwarmHub] 2 events arrived since your last turn.");
+        let job = queue("Another job finished.");
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        db.execute("INSERT INTO trigger_event_batches(event,batch) VALUES(1,?1)", [wake]).unwrap();
+        // The wake's text may still grow after another task took it as a section: it would then be typed again.
+        let merged: Vec<i64> = mergeable_behind(&db, &bot.id, carrier).unwrap().iter().map(|m| m.id).collect();
+        assert!(!merged.contains(&wake), "{merged:?}");
+        // The run of mergeable rows stops at the wake, so the job behind it keeps its FIFO place.
+        assert!(!merged.contains(&job));
     }
 }
