@@ -26,3 +26,13 @@ import Testing
         }
     }
 }
+
+/// Only a steer that certainly failed has the caution outline; an uncertain one or a returned draft is explained by
+/// its status line.
+@Test func onlyAFailedSteerHasTheCautionOutline() {
+    for receipt in ["uncertain", "draftReturned"] {
+        let style = UserBubbleStyle(ChatMessage(role: .user, content: "Hello", metadata: [SteerKey.steer: receipt]))
+        #expect(style.outline == .standard, "\(receipt) keeps the normal outline")
+    }
+    #expect(UserBubbleStyle(ChatMessage(role: .user, content: "Hello", metadata: [SteerKey.steer: "failed"])).outline == .failed)
+}
