@@ -26,11 +26,11 @@ import Testing
         let reading = WorkspaceAttentionReading(server: fixture.server, failures: [failure])
         let readings = [fixture.server.id: reading]
         #expect(store.pendingCI(on: fixture.server, readings: readings) == [failure])
-        store.reviewedCI[fixture.server] = [failure.id]
+        store.dismiss(.ci(failure, on: fixture.server))
         store.reconcileCI(reading)
         #expect(store.pendingCI(on: fixture.server, readings: readings).isEmpty)
         store.reconcileCI(.init(server: fixture.server))
-        #expect(store.reviewedCI[fixture.server] == nil)
+        #expect(store.dismissedAttention.isEmpty)
     }
 
     @Test func disposalLabelsInChatAndInbox() async throws {

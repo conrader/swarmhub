@@ -4,7 +4,6 @@ struct WorkspaceCIFailureRow: View {
     @EnvironmentObject private var store: AppStore
     let server: HerdrServer
     let failure: HerdrClient.CIFailure
-    let onReviewed: () -> Void
     @State private var saving = false
     @State private var error: String?
 
@@ -19,17 +18,12 @@ struct WorkspaceCIFailureRow: View {
                     error = nil
                     Task {
                         defer { saving = false }
-                        do {
-                            struct Receipt: Decodable { let reviewed: Bool }
-                            let client = try store.herdrClient(for: server)
-                            let receipt: Receipt = try await client.post("/api/attention/ci/\(failure.id)/review", [:])
-                            if receipt.reviewed { onReviewed() }
-                            else { error = "The workspace could not confirm this review." }
-                        } catch { self.error = error.localizedDescription }
+                        do { try await store.dismissCI(failure, on: server) } catch { self.error = error.localizedDescription }
                     }
                 }.disabled(saving)
             }.controlSize(.small)
             if let error { Text(error).font(.callout).foregroundStyle(.secondary) }
         }.padding(6)
+            .attentionAction("Dismiss") { Task { try? await store.dismissCI(failure, on: server) } }
     }
 }

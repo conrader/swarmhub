@@ -89,12 +89,14 @@ struct StoreFile: Codable {
     var deletedGroupIDs: [UUID]?
     var recentInboxDecisions: [InboxDecisionReceipt]?
     var pendingHerdrEndings: [HerdrAgentEnding]?
+    /// Needs Attention items the person dismissed (`AttentionMark.key` → when); absent while none.
+    var dismissedAttention: [String: Date]?
 
     init(bots: [Bot], groups: [GroupChat], scrollPositions: [String: String]? = nil) {
         self.bots = bots; self.groups = groups; self.scrollPositions = scrollPositions
     }
 
-    enum CodingKeys: CodingKey { case version, bots, groups, scrollPositions, sidebar, removedBots, deletedGroupIDs, pendingHerdrEndings, recentInboxDecisions }
+    enum CodingKeys: CodingKey { case version, bots, groups, scrollPositions, sidebar, removedBots, deletedGroupIDs, pendingHerdrEndings, recentInboxDecisions, dismissedAttention }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
@@ -115,6 +117,7 @@ struct StoreFile: Codable {
         deletedGroupIDs = try c.decodeIfPresent([UUID].self, forKey: .deletedGroupIDs)
         recentInboxDecisions = try? c.decodeIfPresent([InboxDecisionReceipt].self, forKey: .recentInboxDecisions)
         pendingHerdrEndings = try c.decodeIfPresent([HerdrAgentEnding].self, forKey: .pendingHerdrEndings)
+        dismissedAttention = try? c.decodeIfPresent([String: Date].self, forKey: .dismissedAttention)
     }
 
     static func decode(_ data: Data) throws -> StoreFile {

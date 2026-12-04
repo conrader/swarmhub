@@ -5,6 +5,7 @@ import SwiftUI
 /// `requestDelete` opens the delete confirmation the sidebar owns.
 struct SidebarChatMenu: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.workspaceApprovals) private var inboxes
     let chat: SidebarChat
     let askNewSection: (UUID?) -> Void
     let requestDelete: () -> Void
@@ -19,11 +20,11 @@ struct SidebarChatMenu: View {
                 }.disabled(store.sleepChanges.contains(bot.id))
             }
             Button("Edit", systemImage: "pencil") { store.editingBot = bot }
-            if !bot.isUnread { Button("Mark as Unread", systemImage: "circle.fill") { store.markUnread(bot) } }
+            readMenu(unread: bot.isUnread) { store.markUnread(bot) }
             Button(bot.isHidden ? "Show in Sidebar" : "Hide from Sidebar", systemImage: bot.isHidden ? "eye" : "eye.slash") { store.setHidden(bot, !bot.isHidden) }
             Button(bot.notificationsEnabled ? "Mute Notifications" : "Enable Notifications", systemImage: bot.notificationsEnabled ? "bell.slash" : "bell") { bot.notificationsEnabled.toggle(); store.save() }
         case .group(let group):
-            if !group.isUnread { Button("Mark as Unread", systemImage: "circle.fill") { store.markUnread(group) } }
+            readMenu(unread: group.isUnread) { store.markUnread(group) }
             Button(group.isHidden ? "Show in Sidebar" : "Hide from Sidebar", systemImage: group.isHidden ? "eye" : "eye.slash") { store.setHidden(group, !group.isHidden) }
             Button(group.isMuted ? "Enable Notifications" : "Mute Notifications", systemImage: group.isMuted ? "bell" : "bell.slash") { group.isMuted.toggle(); store.save() }
         }
@@ -39,6 +40,14 @@ struct SidebarChatMenu: View {
         case .bot: Button("Delete", systemImage: "trash", role: .destructive) { requestDelete() }
         case .group: Button("Delete Group", systemImage: "trash", role: .destructive) { requestDelete() }
         }
+    }
+
+    /// Mark as Read or Unread, and Dismiss attention while the chat reports a failed send.
+    @ViewBuilder private func readMenu(unread: Bool, markUnread: @escaping () -> Void) -> some View {
+        if unread { Button("Mark as Read", systemImage: "envelope.open") { store.markRead(chat) } }
+        else { Button("Mark as Unread", systemImage: "circle.fill", action: markUnread) }
+        let marks = store.clearableMarks(in: chat, inboxes: inboxes)
+        if !marks.isEmpty { Button("Dismiss attention", systemImage: "xmark.circle") { store.dismiss(marks) } }
     }
 
     /// "Move to Section": each section with a tick on the current one, Unsectioned, and a new one.
