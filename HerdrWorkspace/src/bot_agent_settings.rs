@@ -412,7 +412,7 @@ async fn end_session_stuck_without_auto(w: &Workspace, bot: &str) {
     });
     if at_prompt && without_auto && w.core.end(&agent).await.is_ok() {
         // SwarmHub ended it, not the person: its open hand-offs are given back on its next turn.
-        bots::session_ended(w, &agent);
+        bots::ended_at_prompt(w, &agent);
     }
 }
 

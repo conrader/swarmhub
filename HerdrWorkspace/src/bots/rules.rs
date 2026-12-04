@@ -59,9 +59,12 @@ pub(crate) enum Closing<'a> {
 pub(crate) enum Why {
     /// The person ended the bot's exchanges.
     Person,
-    /// The bot's session was restarted (the app's Restart) or SwarmHub ended it on its own (an agent left waiting
-    /// at a prompt): its asks end, its open hand-offs stay open and one it received is given back on its next turn.
+    /// The bot's session was ended only to start a fresh one (the app's Restart, or a sign-in):
+    /// its asks end, its open hand-offs stay open and one it received is given back on its next turn.
     Session,
+    /// SwarmHub ended the bot's agent because it waited at a prompt nobody could answer. Like `Session` for its
+    /// asks and hand-offs, with its own wording.
+    Prompt,
     Switch,
     Removed,
 }
@@ -71,6 +74,7 @@ impl Why {
         match self {
             Self::Person => "was stopped by the person",
             Self::Session => "had its session restarted",
+            Self::Prompt => "was ended by SwarmHub while it waited at a prompt nobody could answer",
             Self::Switch => "may no longer message other bots (the person turned that off)",
             Self::Removed => "was removed by the person",
         }
@@ -1332,7 +1336,7 @@ fn expire_pending(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
 /// it. Each piece of work it has something open in is ended as a whole, what was waiting to be typed for it is
 /// not typed, and every bot that waited for an answer is told. Returns how many asks and hand-offs ended.
 pub(crate) fn stop(ctx: &Ctx<'_>, bot: &Bot, why: Why) -> rusqlite::Result<usize> {
-    if matches!(why, Why::Person | Why::Session | Why::Removed) {
+    if matches!(why, Why::Person | Why::Session | Why::Prompt | Why::Removed) {
         ctx.db.execute(
             "UPDATE helper_followups SET cancelled=1 WHERE bot=?1 AND (outbox IS NULL OR outbox IN
              (SELECT id FROM bot_outbox WHERE bot=?1 AND state IN ('pending','typing')))",
@@ -1362,7 +1366,7 @@ pub(crate) fn stop(ctx: &Ctx<'_>, bot: &Bot, why: Why) -> rusqlite::Result<usize
     for work in works {
         // A session SwarmHub ended on its own does not end the hand-offs it is part of: they stay open, and one
         // it received is given back to it on its next turn. Only its asks end. The person's Stop ends them all.
-        if why == Why::Session
+        if matches!(why, Why::Session | Why::Prompt)
             && ctx.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE work=?1 AND kind='handoff' AND state IN ('open','accepted'))",
                 [work],
@@ -4145,6 +4149,25 @@ mod tests {
         // Infra reports as usual.
         closed(&history, T0 + 7_000, &set, "Infra", handoff, Closing::Reply("Connected.")).unwrap();
         assert_eq!(state(&history, handoff), "answered");
+    }
+
+    #[test]
+    fn an_agent_ended_at_a_prompt_says_so_and_keeps_its_hand_offs() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = Settings::default();
+        let handoff = sent(&history, T0, &set, "Jarvis", Kind::Handoff, "Infra", "Connect the WhatsApp feed.").unwrap();
+        deliver(&history, T0, &set);
+        closed(&history, T0 + 1_000, &set, "Infra", handoff, Closing::Accept).unwrap();
+        let ask = sent(&history, T0 + 1_500, &set, "Jarvis", Kind::Ask, "Infra", "Which port?").unwrap();
+        deliver(&history, T0 + 1_500, &set);
+        let infra = testing::bot(&history, "Infra");
+        assert_eq!(testing::at(&history, T0 + 2_000, &set, |ctx| stop(ctx, &infra, Why::Prompt)), 1);
+        assert_eq!((state(&history, handoff), state(&history, ask)), ("accepted".to_owned(), "stopped".to_owned()));
+        assert_eq!(count(&history, &format!("SELECT count(*) FROM bot_handoff_resume WHERE message={handoff}")), 1);
+        let ended: String = history.db().unwrap().query_row(
+            "SELECT text FROM bot_outbox WHERE bot='jarvis-id' AND cause='outcome' AND message=?1", [ask], |r| r.get(0)).unwrap();
+        assert!(ended.contains("Infra was ended by SwarmHub while it waited at a prompt nobody could answer"), "{ended}");
+        assert!(!ended.contains("restarted") && !ended.contains("stopped by the person"), "{ended}");
     }
 
     #[test]

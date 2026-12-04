@@ -255,11 +255,17 @@ pub(crate) fn stopped_agent(w: &Workspace, agent: &Terminal) {
     ended_agent(w, agent, rules::Why::Person);
 }
 
-/// This agent was ended to be restarted (the app's Restart), or SwarmHub ended it on its own (it waited at a
-/// prompt nobody can answer): its bot's asks end, and the
-/// bots that waited are told. Its open hand-offs stay open, and one it received is given back on its next turn.
+/// This agent was ended only to start a fresh one (the app's Restart, or a sign-in): its
+/// bot's asks end, and the bots that waited are told. Its open hand-offs stay open, and one it received is given
+/// back on its next turn.
 pub(crate) fn session_ended(w: &Workspace, agent: &Terminal) {
     ended_agent(w, agent, rules::Why::Session);
+}
+
+/// SwarmHub ended this agent because it waited at a prompt nobody can answer: as `session_ended`, and the bots
+/// that waited are told that, not that it was restarted.
+pub(crate) fn ended_at_prompt(w: &Workspace, agent: &Terminal) {
+    ended_agent(w, agent, rules::Why::Prompt);
 }
 
 fn ended_agent(w: &Workspace, agent: &Terminal, why: rules::Why) {
