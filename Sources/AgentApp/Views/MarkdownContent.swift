@@ -13,6 +13,8 @@ struct MarkdownContent: View {
     /// has in the whole reply (`ReplyLayout.blockIndexes`), which is what a card's answer is stored and checked by.
     var text: String? = nil; var indexes: [Int]? = nil
     var renderedBlocks: [TranscriptText.Block]? = nil
+    /// The swarmhub lines of `text`, when the reply's render already read them (`RenderedReply.summaries`).
+    var summaryLines: [SwarmhubSummary.Line]? = nil
     var body: some View {
         let shownContent = message.content
         let source = text ?? shownContent
@@ -65,7 +67,7 @@ struct MarkdownContent: View {
                 }
             }
             // What the reply asked the app for, each as one plain line; the block itself is never drawn.
-            ForEach(Array(SwarmhubSummary.lines(in: source).enumerated()), id: \.offset) { _, line in FoldedBlockLine(line: line) }
+            ForEach(Array((summaryLines ?? SwarmhubSummary.lines(in: source)).enumerated()), id: \.offset) { _, line in FoldedBlockLine(line: line) }
         }
     }
 }

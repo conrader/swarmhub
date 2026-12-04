@@ -62,13 +62,17 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     let mediaDidChange = PassthroughSubject<Void, Never>()
     let structureDidChange = PassthroughSubject<Void, Never>()
     var renderedReply: RenderedReply?
+    /// What the renders of this reply share while it streams (`RenderedReply`); memory only, gone once it ends.
+    var renderCache: ReplyRenderCache?
     var cachedUserText: TranscriptText?
     let createdAt: Date
     /// First output after a delivered steer when this row reused an empty placeholder.
     var continuedAt: Date?
     private(set) var historyPlacement: Date?
     var transcriptDate: Date { continuedAt ?? historyPlacement ?? createdAt }
-    @Published var isStreaming: Bool; var presentation: MessagePresentation { didSet { mediaDidChange.send() } }
+    /// The end of streaming renders the reply in full once more (its choices are inferred then).
+    @Published var isStreaming: Bool { didSet { if oldValue, !isStreaming { renderedReply = nil; renderCache = nil } } }
+    var presentation: MessagePresentation { didSet { mediaDidChange.send() } }
     @Published var metadata: [String: String] {
         didSet {
             historyPlacement = TranscriptHistory.placement(in: metadata)

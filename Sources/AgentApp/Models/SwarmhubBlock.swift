@@ -50,10 +50,11 @@ enum SwarmhubSummary {
         }
     }
 
-    /// One line per fence, in order (an unclosed fence, as while streaming, too).
-    static func lines(in text: String) -> [Line] {
+    /// One line per fence, in order (an unclosed fence, as while streaming, too). `summary` reads a fence's body
+    /// (a streaming reply's renders read each body once, `ReplyRenderCache`).
+    static func lines(in text: String, summary: (String) -> String = { summary(body: $0) }) -> [Line] {
         guard text.contains("`") else { return [] }
-        return SwarmhubBlock.fences(in: text).map { Line(summary: summary(body: $0.body), block: $0.body) }.filter { !$0.summary.isEmpty }
+        return SwarmhubBlock.fences(in: text).map { Line(summary: summary($0.body), block: $0.body) }.filter { !$0.summary.isEmpty }
     }
 
     static func summary(body: String) -> String {
