@@ -55,6 +55,14 @@ import WebKit
     /// While no view shows the screen: the page stops painting it (the connection stays; noVNC asks the box for a
     /// new picture only after it handled the last, so a still page costs next to nothing).
     func setPaused(_ paused: Bool) {
+        self.paused = paused
+        applyPause()
+    }
+
+    /// Whether painting is paused; applied once the page is ready if asked before.
+    private(set) var paused = false
+
+    private func applyPause() {
         guard ready else { return }
         webView.evaluateJavaScript("window.swarmBox && window.swarmBox.pause && window.swarmBox.pause(\(paused))")
     }
@@ -77,7 +85,7 @@ import WebKit
     fileprivate func received(_ body: Any) {
         guard let message = body as? [String: Any], let event = message["event"] as? String else { return }
         switch event {
-        case "ready": ready = true; flush()
+        case "ready": ready = true; applyPause(); flush()
         case "connect": link = (message["control"] as? Bool) == true ? .controlling : .watching
         case "disconnect": if link != .idle { link = .ended(nil) }
         case "error": link = .ended(message["detail"] as? String)
@@ -108,10 +116,26 @@ import WebKit
     }
 }
 
+/// The session's one web view, drawn in the Desktop tab or the box's window. Each place gets its own host view and
+/// the web view moves into it, so the place being torn down (a closed window) removes only its host, never the screen
+/// the other place shows now.
 struct BrowserBoxScreen: NSViewRepresentable {
     let viewer: BrowserBoxViewer
-    func makeNSView(context: Context) -> WKWebView { viewer.webView }
-    func updateNSView(_ view: WKWebView, context: Context) {}
+    func makeNSView(context: Context) -> NSView {
+        let host = NSView()
+        Self.show(viewer.webView, in: host)
+        return host
+    }
+    func updateNSView(_ host: NSView, context: Context) {
+        if viewer.webView.superview !== host { Self.show(viewer.webView, in: host) }
+    }
+
+    static func show(_ screen: NSView, in host: NSView) {
+        screen.removeFromSuperview()
+        screen.frame = host.bounds
+        screen.autoresizingMask = [.width, .height]
+        host.addSubview(screen)
+    }
 }
 
 // MARK: Model
@@ -119,10 +143,10 @@ struct BrowserBoxScreen: NSViewRepresentable {
 /// One bot's box and its screen connection, owned by the store (`AppStore.browserBoxSession`), not by a view: the
 /// Desktop tab and the box's window attach to it while shown and detach when the person switches to another chat. The
 /// connection stays open while hidden (painting paused), so coming back shows the last picture at once without a new
-/// ticket. It closes when the box stops, another bot becomes the holder, the app quits, or after 30 minutes hidden.
+/// ticket. It closes when the box stops, another bot becomes the holder, the app quits, or after 10 minutes hidden.
 @MainActor final class BrowserBoxModel: ObservableObject {
     /// How long a hidden connection is kept.
-    static let hiddenLimit: TimeInterval = 30 * 60
+    static let hiddenLimit: TimeInterval = 10 * 60
     @Published private(set) var state: BrowserBoxState?
     @Published private(set) var busy: String?
     @Published var problem: String?
@@ -142,6 +166,12 @@ struct BrowserBoxScreen: NSViewRepresentable {
     private(set) var hiddenSince: Date?
     private var idleClose: Task<Void, Never>?
     var hidden: Bool { attached == 0 }
+    /// Told when the idle close ended the connection, so the store lets this session (and its web view) go.
+    var onClosed: (() -> Void)?
+    /// How often a shown box's state is read.
+    var pollInterval: Duration = .seconds(3)
+    /// The views polling now (the Desktop tab, the window): only the first reads.
+    private var followers: [UUID] = []
     private var watchedOnce = false
     /// The Desktop tab while the bot's own window shows the screen: the tab does not connect (the screen takes one
     /// connection; the window has it).
@@ -158,6 +188,12 @@ struct BrowserBoxScreen: NSViewRepresentable {
     func attach() {
         attached += 1
         hiddenSince = nil
+        // Ended while hidden (the box restarted, the Mac slept, the tunnel reopened): connect again by itself.
+        switch viewer.link {
+        case .ended: watchedOnce = false; viewer.disconnect()
+        case .idle: watchedOnce = false
+        default: break
+        }
         idleClose?.cancel(); idleClose = nil
         viewer.setPaused(false)
     }
@@ -181,6 +217,7 @@ struct BrowserBoxScreen: NSViewRepresentable {
     @discardableResult func closeIfIdle(now: Date) -> Bool {
         guard attached == 0, let hiddenSince, now.timeIntervalSince(hiddenSince) >= Self.hiddenLimit else { return false }
         close()
+        onClosed?()
         return true
     }
 
@@ -217,11 +254,14 @@ struct BrowserBoxScreen: NSViewRepresentable {
         }
     }
 
-    /// Polls while the caller's task lives (a shown view's).
+    /// Polls while the caller's task lives (a shown view's). The tab and the window may both follow: one reads.
     func follow() async {
+        let me = UUID()
+        followers.append(me)
+        defer { followers.removeAll { $0 == me } }
         while !Task.isCancelled {
-            await refresh()
-            try? await Task.sleep(for: .seconds(3))
+            if followers.first == me { await refresh() }
+            try? await Task.sleep(for: pollInterval)
         }
     }
 
@@ -324,11 +364,30 @@ struct BrowserBoxPanel: View {
 struct BrowserBoxWindow: View {
     let request: BrowserBoxWindowRequest
     @EnvironmentObject private var store: AppStore
+
+    /// A window restored for a bot that no longer holds the browser shows only where it is now.
+    static func showsControls(for bot: UUID, in store: AppStore) -> Bool {
+        guard let bot = store.bots.first(where: { $0.id == bot }) else { return false }
+        return store.browserBoxSection(for: bot) == .controls
+    }
+
     var body: some View {
-        BrowserBoxContent(model: store.browserBoxSession(bot: request.bot, server: request.server), botName: request.botName,
-                          server: request.server, compact: false, openWindow: nil)
-            .onAppear { store.browserBoxWindows.insert(request.bot) }
-            .onDisappear { store.browserBoxWindows.remove(request.bot) }
+        Group {
+            if Self.showsControls(for: request.bot, in: store) {
+                BrowserBoxContent(model: store.browserBoxSession(bot: request.bot, server: request.server), botName: request.botName,
+                                  server: request.server, compact: false, openWindow: nil)
+                    .onAppear { store.browserBoxWindows.insert(request.bot) }
+                    .onDisappear { store.browserBoxWindows.remove(request.bot) }
+            } else if let bot = store.bots.first(where: { $0.id == request.bot }), let holder = store.browserBot(for: bot) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(BrowserBoxSection.line(holder: holder.name), systemImage: BrowserBotBadge.symbol)
+                    Button(BrowserBoxSection.goTo(holder: holder.name)) { store.goToBrowserBot(from: bot) }.buttonStyle(.link)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Text("No bot holds the Browser Box on this server.").foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
             .padding(12)
             .navigationTitle("\(request.botName) · Browser Box")
             .frame(minWidth: 640, minHeight: 480)

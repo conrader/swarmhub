@@ -81,11 +81,16 @@ extension AppStore {
     func browserBoxSession(bot: UUID, server: HerdrServer) -> BrowserBoxModel {
         let key = "\(server.id)/\(bot.uuidString)"
         if let session = browserBoxSessions[key], session.serverAddress == server.address { return session }
-        browserBoxSessions[key]?.close()
+        // The server's address changed: the old connection ends after this view update, not during it.
+        if let old = browserBoxSessions[key] { Task { @MainActor in old.close() } }
         let session = BrowserBoxModel(bot: bot, serverID: server.id, serverAddress: server.address)
         session.client = { [weak self, server] in
             guard let self else { throw HerdrClient.Failure.invalidURL }
             return try self.herdrClient(for: server)
+        }
+        session.onClosed = { [weak self, weak session] in
+            guard let self, let session, self.browserBoxSessions[key] === session else { return }
+            self.browserBoxSessions[key] = nil
         }
         browserBoxSessions[key] = session
         return session

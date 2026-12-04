@@ -135,12 +135,68 @@ private func id(_ bot: Bot) -> String { bot.id.uuidString.lowercased() }
     again.attach()
     await again.refresh()
     #expect(tickets() == 1 && !again.hidden)
-    // Hidden for 30 minutes: closed. A shorter while keeps it.
+    // Hidden for 10 minutes: closed, and the store lets the session (its web view) go. A shorter while keeps it.
     again.detach()
     let since = try #require(again.hiddenSince)
-    #expect(!again.closeIfIdle(now: since.addingTimeInterval(29 * 60)) && again.viewer.link != .idle)
-    #expect(again.closeIfIdle(now: since.addingTimeInterval(30 * 60)) && again.viewer.link == .idle)
-    #expect(BrowserBoxModel.hiddenLimit == 30 * 60)
+    #expect(!again.closeIfIdle(now: since.addingTimeInterval(9 * 60)) && again.viewer.link != .idle)
+    #expect(again.closeIfIdle(now: since.addingTimeInterval(10 * 60)) && again.viewer.link == .idle)
+    #expect(BrowserBoxModel.hiddenLimit == 10 * 60)
+    #expect(store.browserBoxSessions.isEmpty)
+    // Shown again after that: a new session connects by itself.
+    let fresh = store.browserBoxSession(bot: jarvis.id, server: server)
+    #expect(fresh !== again)
+}
+
+@Test @MainActor func aConnectionThatEndedWhileHiddenReconnectsWhenShownAgain() async throws {
+    _ = NSApplication.shared
+    let (store, jarvis, _) = twoBots()
+    let (c, host) = client { request -> (Int, Any) in
+        if request.httpMethod == "POST" { return (200, ["path": "/desktop/session/" + String(repeating: "a", count: 43)]) }
+        return (200, ["state": "running"])
+    }
+    let tickets = { MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "POST" }.count }
+    let session = store.browserBoxSession(bot: jarvis.id, server: store.herdrServer(for: jarvis))
+    session.client = { c }
+    session.reachable = { _ in true }
+    session.attach()
+    await session.refresh()
+    #expect(tickets() == 1)
+    session.detach()
+    // The box restarted, the Mac slept or the tunnel reopened: the screen ended while nobody looked.
+    session.viewer.failed("The screen connection ended.")
+    session.attach()
+    await session.refresh()
+    #expect(tickets() == 2)
+}
+
+@Test @MainActor func aPauseAsksBeforeThePageLoadedIsKept() {
+    let viewer = BrowserBoxViewer()
+    viewer.setPaused(true)
+    #expect(viewer.paused)
+    viewer.setPaused(false)
+    #expect(!viewer.paused)
+}
+
+@Test @MainActor func theTabAndTheWindowPollTheBoxOnce() async throws {
+    let (c, host) = client { _ -> (Int, Any) in (200, ["state": "stopped"]) }
+    let model = BrowserBoxModel(bot: UUID())
+    model.client = { c }
+    model.pollInterval = .milliseconds(100)
+    let tab = Task { await model.follow() }, window = Task { await model.follow() }
+    try await Task.sleep(for: .milliseconds(450))
+    tab.cancel(); window.cancel()
+    _ = await (tab.value, window.value)
+    let reads = MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "GET" }.count
+    // One loop reads about five times in 450 ms; two would read about ten.
+    #expect(reads >= 2 && reads <= 6, "\(reads)")
+}
+
+@Test @MainActor func aWindowLeftOpenForAFormerHolderShowsOnlyWhereTheBrowserIs() {
+    let (store, jarvis, apex) = twoBots()
+    store.browserBoxBots[store.herdrServer(for: apex).id] = .bot(id(apex))
+    #expect(store.browserBoxSection(for: jarvis) == .elsewhere(apex.id))
+    #expect(BrowserBoxWindow.showsControls(for: jarvis.id, in: store) == false)
+    #expect(BrowserBoxWindow.showsControls(for: apex.id, in: store))
 }
 
 @Test @MainActor func aNewHolderClosesTheOldHoldersSession() {
@@ -151,4 +207,15 @@ private func id(_ bot: Bot) -> String { bot.id.uuidString.lowercased() }
     store.browserBoxBots[server.id] = .bot(id(apex))
     #expect(old.viewer.link == .idle)
     #expect(store.browserBoxSession(bot: jarvis.id, server: server) !== old)
+}
+
+@Test @MainActor func closingTheWindowLeavesTheScreenWithTheTab() {
+    let screen = NSView(), window = NSView(), tab = NSView(), windowRoot = NSView()
+    windowRoot.addSubview(window)
+    BrowserBoxScreen.show(screen, in: window)
+    #expect(screen.superview === window)
+    // The window closes: the tab takes the screen, then the window's own view goes.
+    BrowserBoxScreen.show(screen, in: tab)
+    window.removeFromSuperview()
+    #expect(screen.superview === tab)
 }
