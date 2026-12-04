@@ -247,6 +247,38 @@ import SwiftUI
         chats[bot.id] = chat
     }
 
+    /// The history line to mark read through: the newest line, never behind what the server already has.
+    nonisolated static func readMark(newest: Int?, of bot: Bot) -> Int { max(newest ?? bot.readThrough, bot.readThrough) }
+
+    /// Marks the bot's conversation read up to its newest line, without opening it.
+    func markRead(_ bot: Bot) async {
+        do { try await sendRead(bot) } catch { problem = error.localizedDescription }
+    }
+
+    /// Every unread bot; one problem line names the bots that could not be marked.
+    func markAllRead() async {
+        var failed: [String] = []
+        var reason: String?
+        for bot in bots where bot.unread > 0 {
+            do { try await sendRead(bot) } catch {
+                failed.append(bot.name)
+                reason = reason ?? error.localizedDescription
+            }
+        }
+        if let reason { problem = Self.markAllProblem(failed: failed, reason: reason) }
+    }
+
+    nonisolated static func markAllProblem(failed: [String], reason: String) -> String {
+        "Couldn’t mark \(failed.joined(separator: ", ")) as read: \(reason)"
+    }
+
+    private func sendRead(_ bot: Bot) async throws {
+        guard let api, bot.unread > 0 else { return }
+        let newest = try await api.botHistory(bot: bot.id, limit: 1).items.last?.id
+        try await api.markRead(bot: bot.id, through: Self.readMark(newest: newest, of: bot))
+        if let index = bots.firstIndex(where: { $0.id == bot.id }) { bots[index].unread = 0 }
+    }
+
     func loadOlder(_ bot: Bot) async {
         guard let api, var chat = chats[bot.id], let session = chat.session, let before = chat.before else { return }
         do {

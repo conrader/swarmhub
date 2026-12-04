@@ -237,8 +237,7 @@ struct SidebarAttentionButton: View {
     @Environment(\.workspaceCoverage) private var coverage
 
     var body: some View {
-        let failures = store.herdrServers.reduce(0) { $0 + store.pendingCI(on: $1, readings: readings).count }
-        let count = store.attentionCache.snapshot(inboxes).count + failures
+        let count = store.attentionBadgeCount(inboxes: inboxes, readings: readings)
         return Button {
             store.showOnlyAttention = true
         } label: {

@@ -7,7 +7,10 @@ import UserNotifications
     @Published var autonomyReceipts: [HerdrServer: AutonomyReceipt] = [:]
     @Published var changingAutonomy: Set<HerdrServer> = []
     lazy var attentionCache = WorkspaceAttentionCache(store: self)
-    @Published var reviewedCI: [HerdrServer: Set<Int64>] = [:]
+    /// Needs Attention items the person dismissed, by `AttentionMark.key` (`AppStore+AttentionDismiss.swift`).
+    @Published var dismissedAttention: [String: Date] = [:]
+    /// Why the server refused to mark a CI failure reviewed, by `AttentionMark.key`; this launch only.
+    @Published var ciReviewProblems: [String: String] = [:]
     @Published var completedWorkspaceReviews: [WorkspaceReview] = []
     @Published var bots: [Bot] = []
     /// Per server id: which bot has its Browser Box, as the server last said (`hasBrowserBox`).
@@ -333,6 +336,7 @@ import UserNotifications
         bots = file.bots
         let date = now()
         recentInboxDecisions = Array((file.recentInboxDecisions ?? []).filter { $0.isRecent(at: date) }.prefix(20))
+        dismissedAttention = prunedAttentionDismissals(file.dismissedAttention ?? [:])
         restoreSampleSessions()
         groups = file.groups; removedBots = file.removedBots ?? [:]; deletedGroupIDs = file.deletedGroupIDs ?? []
         pendingHerdrEndings = file.pendingHerdrEndings ?? []
@@ -424,6 +428,8 @@ import UserNotifications
         let date = now()
         let receipts = recentInboxDecisions.filter { botIDs.contains($0.botID) && $0.isRecent(at: date) }
         file.recentInboxDecisions = receipts.isEmpty ? nil : receipts
+        let dismissed = prunedAttentionDismissals(dismissedAttention)
+        file.dismissedAttention = dismissed.isEmpty ? nil : dismissed
         return file
     }
 

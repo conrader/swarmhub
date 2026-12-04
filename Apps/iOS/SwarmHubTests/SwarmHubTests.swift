@@ -137,3 +137,15 @@ import Testing
     let unset = Bot(id: "b", name: "DMT", agentName: "dmt-b", main: false, template: "", model: "", instructions: "")
     #expect(try MobileStore.launchBody(for: unset, text: "Hi", workspace: workspace, profiles: [])["template"] as? String == "swarmhub-codex")
 }
+
+@Test func markingReadGoesToTheNewestLineAndNeverBack() throws {
+    var bot = try WorkspaceAPI.decoder.decode(Bot.self, from: Data(#"{"id":"b","name":"B","agent_name":"b","main":false,"template":"","model":"","instructions":"","projects":[],"read_through":12,"unread":2}"#.utf8))
+    #expect(MobileStore.readMark(newest: 20, of: bot) == 20)
+    #expect(MobileStore.readMark(newest: nil, of: bot) == 12)
+    bot.readThrough = 30
+    #expect(MobileStore.readMark(newest: 20, of: bot) == 30)
+}
+
+@Test func markAllReadNamesEveryBotItCouldNotMark() {
+    #expect(MobileStore.markAllProblem(failed: ["Ana", "Bo"], reason: "Offline") == "Couldn’t mark Ana, Bo as read: Offline")
+}

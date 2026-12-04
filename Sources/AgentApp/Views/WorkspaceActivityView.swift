@@ -15,6 +15,10 @@ struct WorkspaceActivityItem: Identifiable {
     /// Unanswered choices, unsent messages and Page drafts in the chat, newest first.
     var cards: [OpenCard] = []
     var hasChatAction = false
+    /// What `hasChatAction` stands for, to dismiss or hide it.
+    var chatAction: AttentionMark?
+    /// Everything in the chat that Clear All dismisses, also when `chatAction` shows something else first.
+    var clearable: [AttentionMark] = []
     var actionCount: Int { reviews.count + creations.count + models.count + sleeps.count + cards.count + (hasChatAction ? 1 : 0) }
     var id: UUID { chat.id }
 }
@@ -99,33 +103,35 @@ extension AppStore {
         let conversation: any Conversation
         var pending = item(.attention, "")
         pending.reviews = workspaceReviews(in: chat, inboxes: inboxes).filter { review in
-            !completedWorkspaceReviews.contains { $0.refers(to: review) }
+            !completedWorkspaceReviews.contains { $0.refers(to: review) } && !isDismissed(.approval(review, in: chat))
         }
-        var detail: String?
+        var action: (mark: AttentionMark, detail: String)?
+        func offer(_ mark: AttentionMark, _ detail: String) {
+            if action == nil, !isDismissed(mark) { action = (mark, detail) }
+        }
         switch chat {
         case .bot(let bot):
             conversation = bot
-            pending.creations = pendingHerdrBots(for: bot)
-            pending.models = pendingHerdrModels(for: bot)
-            pending.sleeps = pendingHerdrSleepRequests(for: bot)
-            if let sample = bot.pendingSampleReview { detail = sample.title }
-            else if let prompt = herdrPrompts[bot.id] { detail = prompt.title }
-            else if let goal = bot.goal, goal.state == .waiting { detail = goal.detail.isEmpty ? goal.objective : goal.detail }
+            pending.creations = pendingHerdrBots(for: bot).filter { !isDismissed(.botRequest($0, in: chat)) }
+            pending.models = pendingHerdrModels(for: bot).filter { !isDismissed(.model($0, in: chat)) }
+            pending.sleeps = pendingHerdrSleepRequests(for: bot).filter { !isDismissed(.sleep($0, in: chat)) }
+            if let sample = bot.pendingSampleReview { offer(.sample(sample, in: chat), sample.title) }
+            if let prompt = herdrPrompts[bot.id] { offer(.prompt(prompt, of: bot, in: chat), prompt.title) }
+            if let goal = bot.goal, goal.state == .waiting { offer(.goal(goal, in: chat), goal.detail.isEmpty ? goal.objective : goal.detail) }
         case .group(let group):
             conversation = group
             for member in members(of: group) {
-                if let prompt = herdrPrompt(for: member, in: group) {
-                    detail = "\(member.name) · \(prompt.title)"
-                    break
-                }
+                if let prompt = herdrPrompt(for: member, in: group) { offer(.prompt(prompt, of: member, in: chat), "\(member.name) · \(prompt.title)") }
             }
         }
         let last = conversation.messages.last(where: { $0.role == .assistant })
-        if detail == nil, let last, last.needsTurnAttention {
-            if last.stopUnconfirmed { detail = "Stop unconfirmed" }
-            else if last.turnState == .notSent && last.metadata[TurnKey.ambiguous] == "1" { detail = "Delivery unconfirmed" }
-            else { detail = last.turnState == .notSent ? "Message wasn’t sent" : "Reply is incomplete" }
+        if let last, last.needsTurnAttention {
+            let turn = AttentionMark.turn(last, in: chat)
+            if !isDismissed(turn) { pending.clearable = [turn] }
+            offer(turn, last.turnAttentionDetail)
         }
+        pending.chatAction = action?.mark
+        var detail = action?.detail
         pending.hasChatAction = detail != nil
         if let review = pending.reviews.first {
             let prefix = review.group == nil ? "" : review.bot.name + " · "
@@ -134,7 +140,7 @@ extension AppStore {
         if detail == nil, !pending.creations.isEmpty { detail = "Review a bot request" }
         if detail == nil, let offer = pending.sleeps.first { detail = offer.request.sleeping ? "Review a sleep suggestion" : "Review a wake suggestion" }
         if detail == nil, !pending.models.isEmpty { detail = "Review a model change" }
-        pending.cards = attentionCache.openCards(in: chat)
+        pending.cards = attentionCache.openCards(in: chat).filter { !isDismissed(.card($0, in: chat)) }
         if detail == nil, let card = pending.cards.first { detail = card.label + " · " + card.title }
         if let detail {
             pending.detail = detail
@@ -176,14 +182,32 @@ struct WorkspaceActivityView: View {
     private var snapshot: WorkspaceAttentionSnapshot { store.attentionCache.snapshot(inboxes) }
     private var items: [WorkspaceActivityItem] { attentionOnly ? snapshot.attention : snapshot.activity }
     @State private var selectedReview: WorkspaceReview?
+    @State private var clearing = false
+    @State private var clearedSummary: String?
 
     private func ciFailures(on server: HerdrServer) -> [HerdrClient.CIFailure] {
         store.pendingCI(on: server, readings: serverReadings)
     }
 
     private func completions(on server: HerdrServer) -> [HerdrClient.JobCompletion] {
-        guard !attentionOnly, let reading = serverReadings[server.id], reading.server == server else { return [] }
-        return reading.completions
+        guard !attentionOnly else { return [] }
+        return store.visibleCompletions(on: server, readings: serverReadings)
+    }
+
+    private var hasClearable: Bool {
+        items.contains { !$0.clearable.isEmpty } || servers.contains { !ciFailures(on: $0).isEmpty }
+    }
+
+    private func clearAll() {
+        clearing = true
+        Task {
+            let result = await store.clearAttention(inboxes: inboxes, readings: serverReadings)
+            clearedSummary = result.summary
+            clearing = false
+            AccessibilityNotification.Announcement(result.summary).post()
+            try? await Task.sleep(for: .seconds(6))
+            if clearedSummary == result.summary { clearedSummary = nil }
+        }
     }
 
     private var servers: [HerdrServer] { store.herdrServers.filter { serverReadings[$0.id]?.server == $0 || inboxes[$0.id]?.server == $0 } }
@@ -208,6 +232,7 @@ struct WorkspaceActivityView: View {
                 Button("Open \(bot.name) chat") { store.open(bot); dismiss() }.controlSize(.small)
             }
         }.padding(6).help(result.id)
+            .attentionAction(.job(result, on: server), store: store)
     }
 
     private struct ActivitySection: Identifiable {
@@ -243,6 +268,7 @@ struct WorkspaceActivityView: View {
             }.padding(6).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("\(row.chat.displayName), \(row.detail)")
             .accessibilityValue(row.chat.isUnread ? "Unread" : "")
+            .modifier(ActivityRowAction(row: row))
     }
 
     private func cardLink(_ card: OpenCard, in row: WorkspaceActivityItem) -> some View {
@@ -262,6 +288,7 @@ struct WorkspaceActivityView: View {
             }.padding(6).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("\(heading), \(card.label): \(card.title)")
             .accessibilityIdentifier("workspace.attention.card.\(card.kind.rawValue)")
+            .attentionAction(.card(card, in: row.chat), store: store)
     }
 
     private var visibleDecisions: [(InboxDecisionReceipt, Bot)] {
@@ -310,6 +337,17 @@ struct WorkspaceActivityView: View {
                 if attentionOnly && (store.selectedGroup != nil || store.selectedBot != nil || store.inspectorTerminal != nil) {
                     ShowDetailsItem()
                 }
+                if attentionOnly {
+                    if let clearedSummary {
+                        Text(clearedSummary).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("workspace.attention.cleared")
+                    }
+                    AttentionHiddenButton(inboxes: inboxes, readings: serverReadings)
+                    if hasClearable || clearing {
+                        Button("Clear All") { clearAll() }
+                            .disabled(clearing)
+                            .help("Dismiss failed sends and failed checks. Requests that need an answer stay.")
+                    }
+                }
                 Button("Done") { close() }.keyboardShortcut(.cancelAction)
             }.padding()
             Divider()
@@ -338,10 +376,7 @@ struct WorkspaceActivityView: View {
                                 Text("Failed pull request checks").font(.headline).accessibilityAddTraits(.isHeader).padding(.top, 10)
                                 ForEach(servers) { server in
                                     ForEach(ciFailures(on: server)) { failure in
-                                        WorkspaceCIFailureRow(server: server, failure: failure) {
-                                            guard serverReadings[server.id]?.server == server else { return }
-                                            store.reviewedCI[server, default: []].insert(failure.id)
-                                        }
+                                        WorkspaceCIFailureRow(server: server, failure: failure)
                                     }
                                 }
                             }
@@ -375,9 +410,18 @@ struct WorkspaceActivityView: View {
                                             ForEach(row.cards) { card in cardLink(card, in: row) }
                                         }
                                         if attentionOnly, case .bot(let manager) = row.chat, store.createsHerdrBots(manager) {
-                                            HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true, proposals: row.creations)
-                                            HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: row.sleeps)
-                                            HerdrModelChangeCard(manager: manager, proposals: row.models)
+                                            let requests = row.creations.map { AttentionMark.botRequest($0, in: row.chat) }
+                                                + row.sleeps.map { AttentionMark.sleep($0, in: row.chat) }
+                                                + row.models.map { AttentionMark.model($0, in: row.chat) }
+                                            Group {
+                                                HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true, proposals: row.creations)
+                                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: row.sleeps)
+                                                HerdrModelChangeCard(manager: manager, proposals: row.models)
+                                            }.contextMenu {
+                                                if !requests.isEmpty {
+                                                    Button("Hide until it changes", systemImage: "eye.slash") { store.dismiss(requests) }
+                                                }
+                                            }
                                         }
                                         ForEach(reviews) { review in
                                             let inspecting = selectedReview?.refers(to: review) == true
@@ -390,6 +434,7 @@ struct WorkspaceActivityView: View {
                                                     store.completedWorkspaceReviews.append(review)
                                                     if selectedReview?.refers(to: review) == true { selectedReview = nil }
                                                 }.id(review.id).reviewCard(inInbox: attentionOnly, tint: review.bot.colours)
+                                                    .attentionAction(.approval(review, in: row.chat), store: store)
                                             } else {
                                                 VStack(alignment: .leading, spacing: 3) {
                                                     if let command = review.request.commandPreview {
@@ -419,6 +464,7 @@ struct WorkspaceActivityView: View {
                                 if let review = bot.sampleReview {
                                     SampleReviewCard(bot: bot, review: review, openChat: { store.open(.bot(bot)) })
                                         .reviewCard(inInbox: true, tint: bot.colours)
+                                        .attentionAction(.sample(review, in: .bot(bot)), store: store)
                                 }
                             }
                             if !receipts.isEmpty {
