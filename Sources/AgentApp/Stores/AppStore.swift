@@ -80,6 +80,8 @@ import UserNotifications
     @Published var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]; @Published var openHerdrHelper: HerdrHelperSelection?
     @Published var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] = [:]
     @Published var helperRosters: [String: HerdrHelperRoster] = [:]
+    var helperRosterObserved: [String: ContinuousClock.Instant] = [:]
+    var legacyHelperParentServers: Set<HerdrServer> = []
     @Published var helperGroupNames: [HerdrHelperParent: String] = [:]
     var archivedHelperRevisions: [HerdrHelperParent: Int64] = [:]
     var helperListingFailures: [HerdrHelperParent: Int] = [:]
@@ -102,10 +104,6 @@ import UserNotifications
     @Published var applyingSleepOffers: [String: PendingHerdrSleep] = [:]
     var sleepRevision: [String: Int] = [:]
     @Published var teamErrors: [String: String] = [:]
-    @Published var herdrCodejobReads: [String: HerdrCodejobRead] = [:] { didSet { noteEndedCodejobs() } }
-    /// When this app first saw each sb-codejob job ended. The server sends no end time (it reports an ended job for
-    /// 15 minutes), so the sidebar's auto-hide counts from here.
-    var codejobsSeenEnded: [HerdrCodejobRow.ID: Date] = [:]
     /// Each server's AI usage-limit readings, from its workspace feed.
     @Published var herdrAIQuotas: [String: [AIQuota.Row]] = [:]
     /// Each Herdr bot's newest mission, as its workspace last reported it (`AppStore+Missions.swift`).

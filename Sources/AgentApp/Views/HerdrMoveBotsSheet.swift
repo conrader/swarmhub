@@ -169,7 +169,7 @@ struct HerdrMoveBotsSheet: View {
                 }
             }
             Toggle("Interrupt active chats and continue on the destination", isOn: $resumeActiveWork)
-            Text("The move carries over the current request and available chat progress. Separate workers and chats awaiting approval stay on \(source.name). Moving clears server-specific project access.")
+            Text("The move carries over the current request and available chat progress. Chats awaiting approval stay on \(source.name). Moving clears server-specific project access.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             SettingBlock(title: "AI and model on the destination") {
                 VStack(alignment: .leading, spacing: 10) {

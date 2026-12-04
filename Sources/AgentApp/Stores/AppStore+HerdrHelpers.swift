@@ -14,17 +14,7 @@ struct HerdrHelperSelection: Hashable, Sendable {
         let server: HerdrServer
     }
     var native: Native? = nil
-    struct Codejob: Hashable, Sendable {
-        let host: String
-        let job: HerdrClient.CodejobActivity.Job
-        let server: HerdrServer
-    }
-    var codejob: Codejob? = nil
     var parent: HerdrHelperParent { .init(botID: botID, groupRuntime: groupRuntime, source: source, archive: archive) }
-
-    static func externalCodejob(botID: UUID, host: String, job: HerdrClient.CodejobActivity.Job, server: HerdrServer) -> Self {
-        .init(botID: botID, helperID: "codejob:\(host):\(job.job)", codejob: .init(host: host, job: job, server: server))
-    }
 }
 
 /// A bot can delegate from its direct chat and independently from each of its group sessions.
@@ -80,28 +70,6 @@ enum HerdrHelperRoster: Equatable {
     case available(unattributed: Int), unavailable
 }
 
-struct HerdrCodejobRead {
-    let server: HerdrServer
-    let hosts: [HerdrClient.CodejobActivity.Host]?
-    let observed: ContinuousClock.Instant
-    var unsupported = false
-
-    // Use the beginning of the request. A delayed reply cannot renew an old observation.
-    var isFresh: Bool { ContinuousClock.now - observed < .seconds(25) }
-}
-
-struct HerdrCodejobRow: Identifiable {
-    struct ID: Hashable {
-        let server: String
-        let host: String
-        let owner: UUID
-        let job: String
-    }
-    let id: ID
-    let bot: Bot
-    let job: HerdrClient.CodejobActivity.Job
-}
-
 struct HerdrHelperOverview {
     struct Row: Identifiable {
         let bot: Bot
@@ -125,9 +93,6 @@ struct HerdrHelperOverview {
 
     var rows: [Row] = []
     var nativeRows: [NativeRow] = []
-    var codejobs: [HerdrCodejobRow] = []
-    var withoutDetachedActivity: [HerdrServer] = []
-    var unavailableCodejobHosts: [String] = []
     var checking: [HerdrServer] = []
     var unavailable: [HerdrServer] = []
     var disconnected: [HerdrServer] = []
@@ -135,8 +100,8 @@ struct HerdrHelperOverview {
     var hasConnectedServer = false
     var hasBots = false
     var confirmedEmpty: Bool {
-        hasConnectedServer && rows.isEmpty && nativeRows.isEmpty && codejobs.isEmpty && checking.isEmpty
-            && unavailable.isEmpty && unattributed.isEmpty && unavailableCodejobHosts.isEmpty
+        hasConnectedServer && rows.isEmpty && nativeRows.isEmpty && checking.isEmpty
+            && unavailable.isEmpty && unattributed.isEmpty
     }
 }
 
@@ -187,63 +152,6 @@ extension AppStore {
                 && listing.nativeThreads.contains(where: \.isWorking)
         }
         return nativeWorking || herdrHasUnansweredHelpers(bot) || herdrPresence(for: bot)?.isActive == true
-            || codejobs(for: bot, on: herdrServer(for: bot)).contains { $0.job.isWorking }
-    }
-
-    /// Notes when each ended job was first seen; forgets the ones a server no longer reports. A failed read
-    /// (no hosts) forgets nothing, so an old ended job does not come back as new.
-    func noteEndedCodejobs() {
-        let current = now()
-        var reported = Set<HerdrCodejobRow.ID>(), readServers = Set<String>()
-        for read in herdrCodejobReads.values {
-            guard let hosts = read.hosts else { continue }
-            readServers.insert(read.server.id)
-            for host in hosts {
-                for job in host.jobs where job.state == .ended {
-                    let id = HerdrCodejobRow.ID(server: read.server.id, host: host.host, owner: job.owner, job: job.job)
-                    reported.insert(id)
-                    if codejobsSeenEnded[id] == nil { codejobsSeenEnded[id] = current }
-                }
-            }
-        }
-        codejobsSeenEnded = codejobsSeenEnded.filter { reported.contains($0.key) || !readServers.contains($0.key.server) }
-    }
-
-    /// Keep workers on the bot and workspace that own their registration. An ended job follows the finished-helper
-    /// setting: hidden once it has been ended for its delay.
-    var sidebarCodejobs: [UUID: [HerdrCodejobRow]] {
-        let owners = Set(herdrCodejobReads.values.filter(\.isFresh).flatMap { read in
-            (read.hosts ?? []).flatMap { $0.jobs.map(\.owner) }
-        })
-        guard !owners.isEmpty else { return [:] }
-        let servers = herdrServers
-        var rows: [UUID: [HerdrCodejobRow]] = [:]
-        let current = now(), delay = TimeInterval(autoHideFinishedHelpersMinutes * 60)
-        var nextExpiry: Date?
-        func shown(_ row: HerdrCodejobRow) -> Bool {
-            guard row.job.state == .ended, autoHideFinishedHelpers else { return true }
-            guard delay > 0 else { return false }
-            let hideAt = (codejobsSeenEnded[row.id] ?? current).addingTimeInterval(delay)
-            if current >= hideAt { return false }
-            if nextExpiry == nil || hideAt < nextExpiry! { nextExpiry = hideAt }
-            return true
-        }
-        for bot in bots where owners.contains(bot.id) && bot.backend == .herdr && !bot.isReadOnlyArchive {
-            let jobs = codejobs(for: bot, on: herdrServer(for: bot, in: servers)).filter(shown)
-            if !jobs.isEmpty { rows[bot.id] = jobs }
-        }
-        if let nextExpiry { scheduleFinishedHelperAutoHide(at: nextExpiry, now: current) }
-        return rows
-    }
-
-    private func codejobs(for bot: Bot, on server: HerdrServer) -> [HerdrCodejobRow] {
-        guard let read = herdrCodejobReads[server.id], read.server == server, read.isFresh,
-              let hosts = read.hosts else { return [] }
-        return hosts.flatMap { host in
-            host.jobs.filter { $0.owner == bot.id }.map { job in
-                .init(id: .init(server: server.id, host: host.host, owner: bot.id, job: job.job), bot: bot, job: job)
-            }
-        }
     }
 
     private func helperFoldsKey(for bot: Bot) -> String {
@@ -386,7 +294,6 @@ extension AppStore {
                 continue
             }
             included.insert(server.id)
-            result.codejobs += codejobs(for: bot, on: server)
             let direct = HerdrHelperParent(botID: bot.id)
             if herdrHelperReads[direct] == nil { checking.insert(server.id) }
             for parent in (parents[bot.id] ?? []).sorted(by: { ($0.groupRuntime ?? "") < ($1.groupRuntime ?? "") }) {
@@ -412,19 +319,6 @@ extension AppStore {
             case .unavailable: unavailable.insert(server.id)
             case nil: checking.insert(server.id)
             }
-            guard let read = herdrCodejobReads[server.id], read.server == server else {
-                checking.insert(server.id)
-                continue
-            }
-            if read.unsupported {
-                result.withoutDetachedActivity.append(server)
-                continue
-            }
-            guard read.isFresh, let hosts = read.hosts else {
-                unavailable.insert(server.id)
-                continue
-            }
-            result.unavailableCodejobHosts += hosts.filter { !$0.complete }.map { "\(server.name) · \($0.host)" }
         }
         result.hasConnectedServer = !included.isEmpty
         result.checking = servers.filter { checking.contains($0.id) && !unavailable.contains($0.id) }
@@ -475,7 +369,6 @@ extension AppStore {
             let awaitsHelper = bot.promotedHelper.map { $0.awaitsReply && $0.serverID == server.id } ?? false
             let busy = awaitsHelper || isAnswering(bot) || herdrReadiness[bot.id]?.isStarting == true
                 || herdrAgentPresence[bot.id].map { $0.server == server && $0.isActive } == true || live.contains(bot.id)
-                || codejobs(for: bot, on: server).contains { $0.job.isWorking }
             let isOpen = selectedGroup?.memberIDs.contains(bot.id) ?? (selectedBot?.id == bot.id)
             if server.kind != .ssh || sshIsOpen(server.id) || isOpen || busy || cached.contains(bot.id) {
                 watch[server.id] = busy
@@ -496,13 +389,7 @@ extension AppStore {
             while !Task.isCancelled, let store = self {
                 let servers = store.herdrServers
                 let watch = store.herdrHelperWatch(servers: servers, sshIsOpen: store.herdrTunnels.isOpen)
-                // A newly watched server needs a fresh roster before confirming an empty overview.
-                let watchedRosters = store.helperRosters.filter { watch[$0.key] != nil }
-                if watchedRosters != store.helperRosters { store.helperRosters = watchedRosters }
-                // Publish expiry even if a network read stalls or the SSH forward closes.
-                for (id, read) in store.herdrCodejobReads where read.hosts != nil && (!read.isFresh || watch[id] == nil) {
-                    store.herdrCodejobReads[id] = HerdrCodejobRead(server: read.server, hosts: nil, observed: clock.now)
-                }
+                store.expireHerdrHelperRosters(watching: watch, at: clock.now)
                 last = last.filter { watch[$0.key] != nil }
                 for (server, busy) in watch where reading[server] == nil {
                     guard last[server].map({ clock.now - $0 >= (busy ? often : seldom) }) ?? true else { continue }
@@ -519,34 +406,50 @@ extension AppStore {
 
     /// How many reads of a server may fail in a row before its bots' helpers are taken off the screen.
     static let herdrHelperFailureLimit = 5
+    private static let helperRosterLifetime: Duration = .seconds(25)
+
+    /// An empty roster can confirm inactivity only while fresh. This also runs during a stalled refresh.
+    func expireHerdrHelperRosters(watching watch: [String: Bool], at now: ContinuousClock.Instant) {
+        helperRosterObserved = helperRosterObserved.filter { watch[$0.key] != nil }
+        let fresh = helperRosters.filter { id, roster in
+            guard watch[id] != nil else { return false }
+            if case .available = roster, let observed = helperRosterObserved[id] {
+                return now - observed < Self.helperRosterLifetime
+            }
+            return true
+        }
+        if fresh != helperRosters { helperRosters = fresh }
+    }
 
     private enum HelperPollResult: Sendable { case success(HerdrClient.Helpers?), unavailable }
 
     /// One roster finds direct and group sessions. Only parents with children need a helper listing.
     func refreshHerdrHelpers(on serverID: String) async {
         guard let server = herdrServer(id: serverID) else { return }
+        let started = ContinuousClock.now
         let previousPresence = herdrAgentPresence, previousHelpers = herdrHelpers, previousReads = herdrHelperReads
         let client = try? herdrClient(for: server)
-        let observed = ContinuousClock.now
-        let workspace: HerdrClient.Workspace?
+        let read: (workspace: HerdrClient.Workspace, prefersLegacy: Bool)?
         var needsLogin = false
-        do { workspace = try await client?.workspace(includingCodejobs: true, endedCodejobs: true) }
+        do {
+            read = try await client?.workspaceWithHelperParents(preferLegacy: legacyHelperParentServers.contains(server))
+        }
         catch {
-            workspace = nil
+            read = nil
             needsLogin = server.kind == .ssh && HerdrTunnel.offersPassword(error)
         }
         guard !Task.isCancelled, herdrServer(id: serverID) == server else { return }
+        if let read {
+            if read.prefersLegacy { legacyHelperParentServers.insert(server) }
+            else { legacyHelperParentServers.remove(server) }
+        }
+        let workspace = read?.workspace
         let request = needsLogin && !herdrTunnels.isOpen(serverID) ? server : nil
         if sshLoginRequests[serverID] != request { sshLoginRequests[serverID] = request }
-        // A successful older roster predates detached activity. Malformed data, a failed GET,
-        // or an omitted feed from a level-3 bridge still counts as an incomplete observation.
-        let unsupported = workspace.map { ($0.bridge?.api ?? 0) < 3 && $0.codejobActivity == nil } ?? false
         if let workspace {
             let rows = AIQuota.rows(workspace.aiQuota ?? [], server: server, core: workspace.core)
             if herdrAIQuotas[server.id] != rows { herdrAIQuotas[server.id] = rows }
         }
-        herdrCodejobReads[server.id] = HerdrCodejobRead(server: server, hosts: workspace?.codejobActivity?.hosts,
-                                                       observed: observed, unsupported: unsupported)
         let group = herdrBots(on: server).filter { !$0.isReadOnlyArchive }
         var results: [HerdrHelperParent: HelperPollResult] = [:]
         var targets: [(HerdrHelperParent, HerdrClient.Agent?)] = []
@@ -705,7 +608,7 @@ extension AppStore {
             let count = workspace.agents.filter { $0.isLive && $0.parent.map { !known.contains($0) } == true }.count
             roster = .available(unattributed: count)
         } else { roster = .unavailable }
-        if helperRosters[serverID] != roster { helperRosters[serverID] = roster }
+        recordHerdrHelperRoster(roster, on: serverID, started: started)
 
         // A stream may take ownership while a sibling listing request is in flight.
         for (parent, result) in results where bound.contains(parent.botID) && !streamOwnsHerdrHelpers(parent)
@@ -742,6 +645,16 @@ extension AppStore {
         if found != herdrHelpers { herdrHelpers = found }
         if reads != herdrHelperReads { herdrHelperReads = reads }
         if let workspace, let client { await collectPromotedReplies(on: server, workspace: workspace, client: client) }
+    }
+
+    private func recordHerdrHelperRoster(_ roster: HerdrHelperRoster, on serverID: String, started: ContinuousClock.Instant) {
+        guard helperRosterObserved[serverID].map({ $0 <= started }) ?? true else { return }
+        helperRosterObserved[serverID] = started
+        // A delayed reply cannot renew an observation from before the stall.
+        let next: HerdrHelperRoster?
+        if case .available = roster, ContinuousClock.now - started >= Self.helperRosterLifetime { next = nil }
+        else { next = roster }
+        if helperRosters[serverID] != next { helperRosters[serverID] = next }
     }
 
     /// Share a few concurrent reads over the existing connection when a Mac first discovers old sessions.

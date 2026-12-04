@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// A terminal address can be reused. Native targets always include the launch time, and detached targets
-/// keep their host, owner and job identity. Opening a preview never writes to a running session.
+/// A terminal address can be reused, so targets include the launch time. Opening a preview is read-only.
 struct LiveTerminal: Identifiable, Hashable, Codable {
     enum Source: Hashable, Codable {
         case agent(HerdrClient.AgentRef)
@@ -10,7 +9,6 @@ struct LiveTerminal: Identifiable, Hashable, Codable {
         case claudeThread(core: String, owner: HerdrClient.AgentRef, thread: String)
         case opencodeThread(core: String, owner: HerdrClient.AgentRef, thread: String)
         case geminiThread(core: String, owner: HerdrClient.AgentRef, thread: String)
-        case job(host: String, owner: UUID, key: String)
 
         var child: (runtime: HerdrClient.ChildRuntime, core: String, owner: HerdrClient.AgentRef, thread: String)? {
             switch self {
@@ -44,13 +42,6 @@ struct LiveTerminal: Identifiable, Hashable, Codable {
         title = thread.name
         detail = thread.sessionDetail
         self.core = core
-    }
-
-    init(host: String, job: HerdrClient.CodejobActivity.Job, botName: String) {
-        id = .job(host: host, owner: job.owner, key: job.job)
-        title = botName + " · " + job.title
-        detail = [job.modelLabel, job.providerLabel, host, job.label == nil ? String(job.job.prefix(8)) : nil]
-            .compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -222,7 +213,7 @@ struct WorkspaceTerminals: View {
                 do {
                     let client = try store.herdrClient(for: server)
                     guard store.herdrServer(id: server.id) == server else { problem = "The workspace connection changed."; return }
-                    let roster = try await client.workspace(includingCodejobs: request.groupID == nil)
+                    let roster = try await client.workspace()
                     try Task.checkCancellation()
                     terminals = rows(roster)
                     loaded = true
@@ -280,12 +271,6 @@ struct WorkspaceTerminals: View {
                 if seenThreads.insert(entry.id).inserted { results.append(entry) }
             }
         }
-        for host in roster.codejobActivity?.hosts ?? [] where request.groupID == nil {
-            for job in host.jobs where job.isWorking {
-                let name = store.bots.first { $0.id == job.owner }?.name ?? "Worker"
-                results.append(LiveTerminal(host: host.host, job: job, botName: name))
-            }
-        }
         return results.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
     }
 }
@@ -330,9 +315,6 @@ struct TerminalOutput: View {
     private struct Mirror { let url: URL; let token: String; let ref: HerdrClient.AgentRef; let core: String? }
     @State private var mirror: Mirror?
     @State private var output: String?
-    /// Where a detached worker's log is drawn as a terminal; nil for a live agent's screen.
-    @State private var jobLog: URL?
-    @State private var askedJobLog = false
     @State private var problem: String?
 
     var body: some View {
@@ -340,8 +322,6 @@ struct TerminalOutput: View {
             if let problem { Text(problem).font(.callout).foregroundStyle(.secondary) }
             if let mirror {
                 TerminalMirror(url: mirror.url, token: mirror.token, agent: mirror.ref, core: mirror.core) { problem = $0 }
-            } else if let output, let jobLog {
-                JobLogTerminal(url: jobLog, text: output)
             } else if let output {
                 TerminalTextGrid(output: output, readable: false)
             } else if problem == nil { ProgressView("Connecting…") }
@@ -354,37 +334,21 @@ struct TerminalOutput: View {
                         problem = "The workspace connection changed."
                         return
                     }
+                    guard case .agent(let ref) = target.id else { return }
                     let client = try store.herdrClient(for: server)
-                    let text: String
-                    switch target.id {
-                    case .agent(let ref):
-                        let roster = try await client.workspace()
-                        try Task.checkCancellation()
-                        guard (target.core == nil || roster.core == target.core), roster.agents.contains(where: { $0.ref == ref && $0.isLive }) else {
-                            problem = "This terminal session has ended."
-                            return
-                        }
-                        if roster.terminalPreview == true {
-                            let url = try await client.connectedBaseURL().appendingPathComponent("terminal-preview")
-                            try Task.checkCancellation()
-                            mirror = Mirror(url: url, token: client.token, ref: ref, core: roster.core)
-                            return
-                        }
-                        text = try await client.screen(of: ref)
-                    case .codexThread, .claudeThread, .opencodeThread, .geminiThread: return
-                    case .job(let host, let owner, let key):
-                        struct Tail: Decodable { let text: String? }
-                        let tail: Tail = try await client.get("/api/codejobs/\(host)/\(owner.uuidString.lowercased())/\(key)/output")
-                        guard let tail = tail.text else { problem = "The worker has ended or its output is unavailable."; return }
-                        // An older server has no job-log page: its log stays in the text grid.
-                        if !askedJobLog {
-                            if try await client.workspace().jobLog == true {
-                                jobLog = try await client.connectedBaseURL().appendingPathComponent("job-log")
-                            }
-                            askedJobLog = true
-                        }
-                        text = tail
+                    let roster = try await client.workspace()
+                    try Task.checkCancellation()
+                    guard (target.core == nil || roster.core == target.core), roster.agents.contains(where: { $0.ref == ref && $0.isLive }) else {
+                        problem = "This terminal session has ended."
+                        return
                     }
+                    if roster.terminalPreview == true {
+                        let url = try await client.connectedBaseURL().appendingPathComponent("terminal-preview")
+                        try Task.checkCancellation()
+                        mirror = Mirror(url: url, token: client.token, ref: ref, core: roster.core)
+                        return
+                    }
+                    let text = try await client.screen(of: ref)
                     try Task.checkCancellation()
                     output = text
                     problem = nil

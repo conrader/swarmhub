@@ -1455,7 +1455,7 @@ mod tests {
             let join = follower.join(THREAD, 0);
             follower.heard(&json!({"id":join[0]["id"],"result":{"thread":{"id":THREAD},"approvalsReviewer":reviewer}}).to_string());
             assert_eq!(follower.reviewer, Some(reviewer));
-            let command = "fixture: SSH sb-codejob on OVH";
+            let command = "fixture: SSH worker";
             let request = json!({"threadId":THREAD,"turnId":"turn","itemId":"item","startedAtMs":1,
                 "command":command,"cwd":"/fixture","reason":"Retry a scoped remote job"});
             if reviewer == "user" {
