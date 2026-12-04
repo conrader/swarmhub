@@ -7,7 +7,7 @@
 
 SwarmHub is an open-source Grok Bot alternative for Mac. Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots on your Mac or an SSH server. Follow tool steps in chat, hand work to another bot, or bring over an existing Grok Bot conversation.
 
-**Browser Box** gives one bot on each workspace server a private Chrome. Watch it live or take over from the Mac app.
+**Browser Box** gives the bot you choose a private Chrome. Watch it live or take over from the Mac app.
 
 **$0 · Free forever (MIT).** Use your existing subscriptions or API keys. Your provider bills separately.
 
@@ -31,7 +31,7 @@ SwarmHub is an open-source Grok Bot alternative for Mac. Run Claude Code, Codex,
 
 3. **Connect your own agents.** Install and sign in to Claude Code, Codex, Antigravity CLI (beta), or OpenCode on the Mac or the macOS or Linux server where your bots will run. Follow [Set up your own bots](#set-up-your-own-bots).
 
-4. **Try Browser Box.** On a Linux workspace server with rootless Docker, update to workspace server 0.2.61 or later. Run this on the server.
+4. **Try Browser Box.** Turn it on and pick the **Browser bot** in **Settings → Servers → Browser Box**. On a Linux workspace server with rootless Docker, you can also turn it on from the server with this command.
 
    ```sh
    swarmhub-herdr service browser enable
@@ -39,11 +39,21 @@ SwarmHub is an open-source Grok Bot alternative for Mac. Run Claude Code, Codex,
 
    If Docker runs as root, enabling Browser Box gives the SwarmHub account root-equivalent access. Confirm in the app or explicitly allow it with `--allow-rootful`.
 
-   You can also switch on **Browser Box** in **Settings → Servers** in the Mac app. Open the main bot’s **Details → Desktop** to watch its Chrome or click **Take over** to use it yourself.
+   A globe badge marks the browser bot. Open its **Details → Desktop** to watch Chrome or click **Take over** to use it yourself.
 
 Coming from Grok Bot? Choose **Bring my Grok bot** to import instructions and recent chat history. See [Switching from Grok Bot](#switching-from-grok-bot).
 
 If the sample fits your workflow, [star SwarmHub on GitHub](https://github.com/conrader/swarmhub) to help other developers find it.
+
+## Recent releases
+
+[SwarmHub 0.8.154](docs/releases/v0.8.154.md) (build 188, workspace server 0.2.62) uses one workspace server per app. Choose **Change server…** in **Settings → Servers** to replace it.
+
+- **Comms.** Trigger events are batched by bot and held while it sleeps. Change a trigger’s limits in place through the workspace API. Hand-offs survive automatic restarts and the app’s **Restart** button.
+- **Chat.** Busy or slow bots can send a short acknowledgement. Messages sent in quick succession are joined, and **Tab** inserts the suggested next message. Stale choice cards close and appear greyed out.
+- **Reliability.** The server keeps helper and job results for later delivery and masks secrets in history. The Details panel keeps its width across chats and relaunches.
+
+**Merged for 0.8.155.** Bots handle routine decisions and mark the recommended option on single-choice cards. Before merging to `main`, bots seek an independent review from a helper on a different provider. See [routine decisions and recommendations](https://github.com/conrader/swarmhub/pull/433) and [cross-provider review](https://github.com/conrader/swarmhub/pull/434).
 
 ## Why SwarmHub
 
@@ -78,7 +88,7 @@ The full picture, with the message flow, the security boundaries and a map of th
   <img src="docs/screenshots/light/chat-main-bot.png" alt="SwarmHub Mac chat showing a team of specialist bots with inline approval cards." width="760">
 </picture>
 
-- **Browser Box.** When enabled, Browser Box gives one bot per server a private Chrome. The main bot holds it by default and can hand it to another bot with `swarmhub-herdr bot browser give NAME`. Open the holder’s **Details → Desktop** to watch, take over, or import passwords for selected sites from a Chrome export. Chrome fills them in, and the browser tool masks their plain-text values in its answers. The holder gets the tool automatically. It refuses calls while Browser Box is off.
+- **Browser Box.** You choose one browser bot in Settings, and a globe badge marks its avatar. Open its **Details → Desktop** to watch, take over, or import passwords for selected sites from a Chrome export. Chrome fills them in, and the browser tool masks their plain-text values in its answers.
 - **Pick up where you left off.** Bot and group chats open at the earliest unread reply. **Needs Attention** gathers open choices, drafts, and approvals across your bots and opens each item in its chat.
 - **Fleet notes and quiet messages.** Set a fleet note in server settings to share a fact on every bot’s next turn. Quiet messages between bots can wait for the next turn. Mark a message urgent to wake its recipient.
 - **Missions.** Give a bot recurring work on a schedule, with an optional daily budget. Read cycle reports, track progress, and pause or resume the mission.
@@ -88,7 +98,7 @@ The full picture, with the message flow, the security boundaries and a map of th
 - **Structured MCP tools and on-demand helpers for Claude Code, Codex, and OpenCode.** These runtimes automatically register SwarmHub's local stdio MCP server (`swarmhub-herdr mcp`), giving bots typed tools for teammate handoffs, check-ins, promises, goal reporting, server triggers, and spawning/steering/stopping short-lived coding helpers on demand. Helpers show under their parent bot with live steps and terminal peek.
 - **Zero-token triggers & external alerts.** Watch GitHub checks, service health, signed webhooks from GitHub, Sentry, Linear, PagerDuty or Microsoft Teams (narrowed by field filters), new mail in an IMAP mailbox (Gmail, iCloud, Outlook, Fastmail…, filtered by sender and subject), and web pages, JSON endpoints or RSS/Atom feeds (a changed page, a phrase appearing, a changed value, new items) without burning tokens until something happens (cooldown deduplication, daily action caps, consecutive-failure circuit breaker), and send ntfy or Slack alerts when SwarmHub is closed.
 - **Finish a task in Mac chat.** Pasted screenshots (`⌘V`) and other image messages appear as soon as you press Send. If a send fails, retry from the message. Review permission requests, answer terminal prompts, and open published files or Pages in chat.
-- **Choose where bots run.** This Mac, or remote macOS / Linux servers over SSH with one-click **Set up on server** and dynamic local port forwarding.
+- **Choose where bots run.** Use this Mac or a remote macOS or Linux workspace server over SSH, with **Set up on server** and dynamic local port forwarding.
 - **Keep a team of bots.** Each bot has its own name, avatar, instructions, AI runtime, and model—switch models mid-thread without losing context, or export/import shareable Team Packs without secrets.
 - **Let the main bot build the team.** Each server has one main bot, marked with a star. It creates other bots, at once or after asking you. Any other bot that wants a new bot asks the main bot.
 - **Tell your bots about yourself once.** Use **Get to know me** to start an optional introduction. What it learns is kept as **About you**, a short text every bot reads. Nothing is added without your OK, and you can edit it in **Settings → General**.
@@ -179,7 +189,7 @@ Rendered by the app (`AgentApp --render-setup`) with sample content. No real ser
 ## Status
 
 - The native apps are for Mac and [iPhone](Apps/iOS/README.md); the iPhone app is a companion that reads and continues the Mac's bots over Tailscale. There is no Windows, Linux or Android app yet. External alerts when SwarmHub is closed use ntfy or Slack webhooks (**Settings → Servers**). The workspace server also serves a [browser workspace](HerdrWorkspace/README.md) to the same agents.
-- On this Mac, setup installs Herdr Core and the workspace service; install and sign in to your agent CLI (or install Codex or OpenCode from **Settings → Servers**). Remote SSH servers can be bootstrapped directly from **Settings → Servers → Add a server → Set up on server**, and updated in one click ([Updates](docs/updates.md)). "Get a ready-made server from us" in the setup window is marked "Coming soon".
+- On this Mac, setup installs Herdr Core and the workspace service; install and sign in to your agent CLI (or install Codex or OpenCode from **Settings → Servers**). To switch to a remote workspace server, use **Settings → Servers → Change server…**. If it needs the workspace service, choose **Set up on server**. See [Updates](docs/updates.md). "Get a ready-made server from us" in the setup window is marked "Coming soon".
 - All agents on a server run as one account. The per-bot choices (projects, helpers) are bookkeeping, not isolation: see [Trust and security](docs/architecture.md#trust-and-security).
 - Bots can hand work to teammates, fan out multi-bot `/goal` sub-tasks, spawn on-demand helpers, plan check-ins, or watch GitHub PRs, health, webhooks, web pages and feeds with zero-token triggers. Open **Details → Team activity** to see who owns the work. [Bot communication](docs/bot-communication.md) · [Approvals](docs/approvals.md)
 - Paste screenshots (`⌘V`) or attach files and documents in chat; supported agent runtimes receive attached screenshots and files alongside your prompt.

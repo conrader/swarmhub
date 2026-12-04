@@ -21,7 +21,7 @@ index 7f25f61992797518279922cdd0984a323e89abbe..180dd6f1215baeed34ad647a2e249190
                    'Run scheduled `Routines` and keep `/goal` loops within spend caps.'
                  ]
 diff --git a/dist/features/index.html b/dist/features/index.html
-index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c37cf313fc 100644
+index eea1be4efebca28fe4b23379558438f9f7e66910..b3434247ff5cae6c068633ee5cf671f220734599 100644
 --- a/dist/features/index.html
 +++ b/dist/features/index.html
 @@ -6,7 +6,7 @@
@@ -33,7 +33,7 @@ index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c3
    <link rel="canonical" href="https://swarmhub.org/features/">
    <meta name="robots" content="index, follow">
    <meta property="og:title" content="SwarmHub features">
-@@ -71,15 +71,45 @@
+@@ -71,15 +71,61 @@
    <section class="wrap inner-head">
      <div>
        <h1>Features</h1>
@@ -49,14 +49,14 @@ index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c3
 +    <div class="sec-head">
 +      <div>
 +        <h2 id="browser-box-title">Browser Box</h2>
-+        <p>When enabled, Browser Box gives one bot per workspace server a private Chrome. Watch it live or take over from the Mac app.</p>
++        <p>When enabled, Browser Box gives the bot you choose a private Chrome. Watch it live or take over from the Mac app.</p>
 +      </div>
 +      <a class="button secondary" href="/setup/#browser-box">Set up Browser Box</a>
 +    </div>
 +    <div class="matrix-3">
 +      <div class="cell">
 +        <div class="cell-head"><h3>Choose the bot</h3></div>
-+        <p>The main bot holds Browser Box by default. It can hand it to another bot with <code>swarmhub-herdr bot browser give NAME</code>. The holder gets the browser tool automatically. When Browser Box is off, calls are refused.</p>
++        <p>Choose the <strong>Browser bot</strong> in Settings. A globe badge marks its avatar, and other bots hand browsing work to it.</p>
 +      </div>
 +      <div class="cell">
 +        <div class="cell-head"><h3>Watch or take over</h3></div>
@@ -69,6 +69,22 @@ index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c3
      </div>
    </section>
  
++  <section class="wrap sec-block" id="recent-releases" aria-labelledby="recent-releases-title">
++    <div class="sec-head">
++      <div>
++        <h2 id="recent-releases-title">SwarmHub 0.8.154</h2>
++        <p>Build 188 · Workspace server 0.2.62</p>
++      </div>
++    </div>
++    <ul>
++      <li><strong>One workspace server per app.</strong> Use <strong>Change server…</strong> in <strong>Settings → Servers</strong> to replace it.</li>
++      <li><strong>Comms.</strong> Trigger events are batched by bot and held while it sleeps. Edit trigger limits in place through the workspace API. Hand-offs survive automatic restarts and the app’s <strong>Restart</strong> button.</li>
++      <li><strong>Chat.</strong> A busy or slow bot can send a quick acknowledgement. Messages sent in quick succession are joined, and <kbd>Tab</kbd> inserts a suggested next message. Stale choice cards close and appear greyed out.</li>
++      <li><strong>Reliability.</strong> The server keeps helper and job results for later delivery and masks secrets in history. The Details panel keeps its width across chats and relaunches.</li>
++    </ul>
++    <p><strong>Merged for 0.8.155.</strong> Bots handle routine decisions and mark the recommended option on single-choice cards. Before merging to <code>main</code>, bots seek an independent review from a helper on a different provider.</p>
++  </section>
++
    <section class="wrap" id="team-title">
 +    <div class="sec-head">
 +      <div>
@@ -83,12 +99,12 @@ index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c3
      <div class="feature-grid">
        <article class="feature-cell wide">
          <div>
-@@ -162,15 +192,15 @@
+@@ -162,15 +208,15 @@
      <div class="matrix-3 joined">
        <div class="cell">
          <div class="cell-head"><h3>Unified Needs Attention Inbox</h3></div>
 -        <p>Triage every pending permission prompt, sensitive bot proposal, failed PR check, and blocked terminal from one top-level queue with keyboard approve and decline.</p>
-+        <p>Find open choices, drafts to send, Page drafts, and approvals across your bots. Select an item to open its message. A choice stays open until you answer it or write again in that chat.</p>
++        <p>Find open choices, drafts to send, Page drafts, and approvals across your bots. Select an item to open its message. Stale choice cards close and appear greyed out.</p>
        </div>
        <div class="cell">
          <div class="cell-head"><h3>Auto mode &amp; reviewer bots</h3></div>
@@ -102,7 +118,7 @@ index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c3
        </div>
      </div>
  
-@@ -185,7 +215,7 @@
+@@ -185,7 +231,7 @@
        </div>
        <div class="cell">
          <div class="cell-head"><h3>MCP tools &amp; on-demand helpers</h3></div>
@@ -111,7 +127,7 @@ index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c3
        </div>
        <div class="cell">
          <div class="cell-head"><h3>SSH bootstrap, alerts &amp; Packs</h3></div>
-@@ -203,7 +233,19 @@
+@@ -203,7 +249,19 @@
        <div>
          <details class="faq" open>
            <summary>Hand off work to another bot</summary>
@@ -132,7 +148,7 @@ index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c3
          </details>
          <details class="faq">
            <summary><span>Keep a goal running with <code>/goal</code></span></summary>
-@@ -234,7 +276,7 @@
+@@ -234,7 +292,7 @@
        <div>
          <h2>Download SwarmHub for Mac</h2>
          <p><strong class="price">$0 · Free forever</strong> · MIT open source</p>
@@ -142,7 +158,7 @@ index eea1be4efebca28fe4b23379558438f9f7e66910..3cb83a167a52927bb7041267dfc5c2c3
        </div>
        <div class="download-options">
 diff --git a/dist/index.html b/dist/index.html
-index dfeb85f7a2803069bc049859a931d466e283233b..e0535a304edd84e957d9da7f0c903d1f0a907397 100644
+index dfeb85f7a2803069bc049859a931d466e283233b..eb74241d370aad7ecd31277e6c53bce0388ff633 100644
 --- a/dist/index.html
 +++ b/dist/index.html
 @@ -6,9 +6,9 @@
@@ -185,7 +201,7 @@ index dfeb85f7a2803069bc049859a931d466e283233b..e0535a304edd84e957d9da7f0c903d1f
        <h1>An <span class="keep-word">open-source</span> Grok Bot alternative for Mac.</h1>
 -      <p>Run Claude Code, Codex, Gemini CLI, or OpenCode as persistent bots on your Mac or an SSH server. Bring your Grok Bot instructions and recent chat history with you.</p>
 +      <p>Run Claude Code, Codex, Antigravity CLI (beta), or OpenCode as persistent bots on your Mac or an SSH server. Bring your Grok Bot instructions and recent chat history with you.</p>
-+      <p><a href="/features/#browser-box">Browser Box</a> gives one bot per server a private Chrome you can watch or take over from the Mac app.</p>
++      <p><a href="/features/#browser-box">Browser Box</a> gives the bot you choose a private Chrome you can watch or take over from the Mac app.</p>
      </div>
      <div>
        <div class="hero-actions">
@@ -258,7 +274,7 @@ index a7e3896a3d5950ac5d7b0abcebbd4e79c308c5d5..693c440926672ceca05530a53c74ea2e
  During setup, “Bring my Grok bot” imports the bot’s instructions and preserves available local chat history as a readable archive on your Mac.
  
 diff --git a/dist/setup/index.html b/dist/setup/index.html
-index 1553332c92295a166889fa55449744d422a702fd..fd7ced5afac25349ece837b228813ece0bbb9de3 100644
+index 1553332c92295a166889fa55449744d422a702fd..bad6ce57c7a4561e8f065afc7aaaa5b772e41846 100644
 --- a/dist/setup/index.html
 +++ b/dist/setup/index.html
 @@ -10,7 +10,7 @@
@@ -293,7 +309,7 @@ index 1553332c92295a166889fa55449744d422a702fd..fd7ced5afac25349ece837b228813ece
  
 +      <section class="guide-section" id="browser-box">
 +        <h2>Enable Browser Box</h2>
-+        <p>On a Linux workspace server with rootless Docker, update to workspace server 0.2.61 or later. Run this command on that server.</p>
++        <p>Turn on Browser Box in <strong>Settings → Servers → Browser Box</strong>. On a Linux workspace server with rootless Docker, you can also run this command on the server.</p>
 +        <div class="code-card">
 +          <div class="code-card-head">
 +            <span>Enable Browser Box</span>
@@ -302,14 +318,14 @@ index 1553332c92295a166889fa55449744d422a702fd..fd7ced5afac25349ece837b228813ece
 +          <pre><code>swarmhub-herdr service browser enable</code></pre>
 +        </div>
 +        <p>If Docker runs as root, enabling Browser Box gives the SwarmHub account root-equivalent access. Confirm in the app or explicitly allow it with <code>--allow-rootful</code>.</p>
-+        <p>You can also turn Browser Box on or off from <strong>Settings → Servers</strong>. Open the main bot’s <strong>Details → Desktop</strong> to watch its Chrome. Click <strong>Take over</strong> to use it yourself.</p>
-+        <p>The main bot can give Browser Box to another bot with <code>swarmhub-herdr bot browser give NAME</code>. <a href="/features/#browser-box">See how Browser Box works</a>.</p>
++        <p>Pick the <strong>Browser bot</strong> in the same settings. A globe badge marks its avatar. Open its <strong>Details → Desktop</strong> to watch Chrome or click <strong>Take over</strong> to use it yourself.</p>
++        <p><a href="/features/#browser-box">See how Browser Box works</a>.</p>
 +      </section>
 +
        <section class="guide-section" id="updates">
          <h2>Update an existing install</h2>
 -        <p>Open <strong>SwarmHub → Check for Updates…</strong> to update the Mac app through Sparkle. In 0.8, <strong>Settings → Software Update</strong> also checks the workspace and Herdr Core on each connected server.</p>
-+        <p>Open <strong>SwarmHub → Check for Updates…</strong> to update the Mac app in place through Sparkle. <strong>Settings → Software Update</strong> also checks the workspace and Herdr Core on each connected server.</p>
++        <p>Open <strong>SwarmHub → Check for Updates…</strong> to update the Mac app in place through Sparkle. <strong>Settings → Software Update</strong> also checks the workspace and Herdr Core on the app’s workspace server.</p>
          <p><strong>If Check for Updates is disabled</strong>, quit SwarmHub, download the signed Mac release, and move the extracted app into <strong>Applications</strong>. Reopen that copy from Finder.</p>
          <p><strong>Upgrading from 0.6.x or earlier?</strong> On first launch, 0.8.1 backs up your store and removes Hermes and OpenClaw bots and their chats from the active workspace. <a href="https://github.com/conrader/swarmhub/blob/main/docs/releases/v0.8.0.md">Read migration notes</a>.</p>
        </section>
