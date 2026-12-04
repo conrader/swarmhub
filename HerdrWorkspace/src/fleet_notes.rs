@@ -15,7 +15,7 @@ pub(crate) struct Note {
 
 /// Keys of the notes the workspace writes itself. Nobody can set or clear them, and they do not count toward
 /// the cap on stored notes.
-const SYNTHETIC: [&str; 2] = ["models", "quota"];
+const SYNTHETIC: [&str; 3] = ["browser", "models", "quota"];
 
 /// The notes the workspace derives from its own state, to be merged with the stored ones.
 fn synthetic(db: &Connection) -> rusqlite::Result<Vec<Note>> {
@@ -63,7 +63,41 @@ fn synthetic(db: &Connection) -> rusqlite::Result<Vec<Note>> {
         });
     }
     notes.extend(quota(db)?);
+    notes.extend(browser(db)?);
     Ok(notes)
+}
+
+/// While the Browser Box is on: which bot holds it, so every bot hands browser work there. Its time changes
+/// only when the holder does (the person chose another bot, or a new main bot holds it by default).
+fn browser(db: &Connection) -> rusqlite::Result<Option<Note>> {
+    let data = db.path().map(std::path::Path::new).and_then(std::path::Path::parent).unwrap_or(std::path::Path::new("."));
+    if !crate::browser_box::enabled(data) {
+        return Ok(None);
+    }
+    let Some(holder) = crate::browser_box::holder(db, data)? else { return Ok(None) };
+    let text = crate::bots::browser::holds(&holder.name);
+    let updated_ms = stamped(db, "browser_note", &text)?;
+    Ok(Some(Note { key: "browser".into(), text, author: "workspace".into(), updated_ms }))
+}
+
+/// When a synthetic note's text last changed, kept under `key` in `bot_state`: later than any earlier change.
+fn stamped(db: &Connection, key: &str, text: &str) -> rusqlite::Result<i64> {
+    let stored: Option<(String, i64)> = db
+        .query_row("SELECT value FROM bot_state WHERE key=?1", [key], |row| row.get::<_, String>(0))
+        .optional()?
+        .and_then(|json| serde_json::from_str(&json).ok());
+    Ok(match stored {
+        Some((seen, ms)) if seen == text => ms,
+        earlier => {
+            let ms = earlier.map_or(crate::history::now(), |(_, ms)| crate::history::now().max(ms + 1));
+            db.execute(
+                "INSERT INTO bot_state(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [key, &serde_json::to_string(&(text, ms)).unwrap_or_default()],
+            )?;
+            ms
+        }
+    })
 }
 
 /// The providers out of quota and until when, so the main bot does not give work to bots on them. Its time
@@ -370,6 +404,24 @@ mod tests {
         for index in 0..20 {
             set(&db, &format!("k{index}"), "a", "t", 5).unwrap();
         }
+    }
+
+    #[test]
+    fn every_bot_reads_who_holds_the_browser_box_while_it_is_on() {
+        let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
+        let db = history.db().unwrap();
+        let data = history.file().parent().unwrap();
+        let line = |db: &Connection| changed_for(db, "L1", false).unwrap();
+        assert!(line(&db).is_none_or(|line| !line.contains("browser")), "off: no note");
+        crate::browser_box::save(data, &crate::browser_box::Settings { enabled: true, ..Default::default() }).unwrap();
+        let seen = line(&db).unwrap();
+        assert!(seen.contains("browser: Jarvis holds the Browser Box; hand browser work to Jarvis"), "{seen}");
+        assert!(line(&db).is_none(), "shown once while it does not change");
+        crate::browser_box::set_holder(data, Some(&testing::id_of("Shop"))).unwrap();
+        let moved = line(&db).unwrap();
+        assert!(moved.contains("browser: Shop holds the Browser Box; hand browser work to Shop"), "{moved}");
+        // The workspace's own: nobody sets it.
+        assert_eq!(refused(&db, "browser", "mine"), RESERVED);
     }
 
     #[test]

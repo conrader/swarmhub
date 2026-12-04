@@ -85,7 +85,7 @@ pub(crate) const SERVER: &str = "swarmhub_browser";
 /// Set to `1` on the agent's environment when its launch registered `SERVER` (`approvals::browser_exempt`).
 pub(crate) const TOOL_ENV: &str = "SWARMHUB_BROWSER_TOOL";
 
-/// The one bot on this server that has the browser: the bot given it (`bot browser give`, the app), while it
+/// The one bot on this server that has the browser: the bot the person chose in the app, while it
 /// is registered, else the main bot. Every other bot hands browser work to it.
 pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result<Option<crate::bots::Bot>> {
     if let Some(id) = settings(data).bot
@@ -107,10 +107,7 @@ pub(crate) fn set_holder(data: &Path, bot: Option<&str>) -> io::Result<()> {
 /// What a bot that does not have the browser is told when it tries to use it.
 pub(crate) fn not_holder(holder: Option<&crate::bots::Bot>) -> String {
     match holder {
-        Some(bot) => {
-            let name = crate::bots::notes::line(&bot.name);
-            format!("Only one bot on this server has the browser: {name}. Hand browser work to {name}.")
-        }
+        Some(bot) => format!("{}.", crate::bots::browser::holds(&bot.name)),
         None => "No bot on this server has the browser.".into(),
     }
 }
