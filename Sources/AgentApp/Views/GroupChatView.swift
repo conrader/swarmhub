@@ -23,7 +23,7 @@ struct GroupChatView: View {
     var body: some View {
         let queue = group.transcriptCache.projection(group.messages, revision: group.historyRevision)
         let members = store.members(of: group), shown = queue.transcript
-        let _ = viewport.show(group.id, order: queue.order, model: store.chatScroll)
+        let _ = viewport.show(group.id, order: queue.order, model: store.chatScroll, rows: shown)
         let commands = members.map { store.approvals(for: $0, in: group, inboxes: approvalInboxes) }
         let appStore = store, groupName = group.name
         let _ = selection.show(rows: shown, order: queue.order, conversation: group.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: groupName) }
@@ -43,6 +43,7 @@ struct GroupChatView: View {
             }.padding(.horizontal, ChromeMetrics.headerPadding).frame(height: 54).windowDragStrip(probe: "chat_header").background(AppColor.chat)
             Rectangle().fill(AppColor.separator).frame(height: 0.5)
             ScrollViewReader { proxy in
+                let _ = viewport.attach(proxy)
                 ScrollView {
                     VStack(spacing: 0) {
                         ChatTopMarker()

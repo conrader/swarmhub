@@ -12,6 +12,21 @@ extension Bot: Conversation {
     var isUnread: Bool { unreadCount > 0 || manualUnread }
 }
 
+extension Conversation {
+    /// The earliest of the last `unread` shown replies: where a chat with that many unread replies opens.
+    /// Walks back from the newest message only as far as the unread replies go; nil when nothing is unread.
+    func earliestUnread(_ unread: Int) -> UUID? {
+        guard unread > 0 else { return nil }
+        var found = 0, earliest: UUID?
+        for message in messages.reversed() where message.role == .assistant && !message.isSilent {
+            earliest = message.id
+            found += 1
+            if found == unread { break }
+        }
+        return earliest
+    }
+}
+
 /// A file attached to a user message. Images are stored downscaled in `attachments/` next to store.json;
 /// small text files are kept inline because they are sent as a fenced block anyway. P19: a PDF, RTF, DOC
 /// or DOCX is a `.text` attachment with its document MIME type, the text read on the Mac, its page count

@@ -83,7 +83,10 @@ extension AppStore {
     func open(_ bot: Bot, remember: Bool = true, helper: HerdrHelperSelection? = nil, revealInSidebar: Bool = true) {
         if inspectorTerminal != nil { inspectorTerminal = nil }
         if showOnlyAttention { showOnlyAttention = false }
+        let switching = selectedBot?.id != bot.id || selectedGroup != nil || openHerdrHelper != nil
         selectedBot = bot; selectedGroup = nil; openHerdrHelper = helper
+        // Selected with unread replies, the chat opens at the first of them (a chat already on screen stays put).
+        if helper == nil, switching { chatScroll.opensUnread(bot.id, at: bot.earliestUnread(bot.unreadCount)) }
         if let helper, revealInSidebar { revealSession(helper, for: bot) }
         if remember { rememberSelection(bot: bot) }
         if helper == nil, bot.isUnread { bot.unreadCount = 0; bot.manualUnread = false; save() }

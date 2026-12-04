@@ -27,7 +27,7 @@ struct ChatView: View {
     var body: some View {
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
-        let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, fitOpeningPage: true)
+        let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
         let page = shown[viewport.range]
         let pageIDs = Set(page.map(\.id))
@@ -121,6 +121,7 @@ struct ChatView: View {
             }
             let hasStatusPanel = bot.goal != nil || bot.sampleProfile != nil
             ScrollViewReader { proxy in
+                let _ = viewport.attach(proxy)
                 ScrollView {
                     VStack(spacing: 0) {
                         ChatTopMarker()

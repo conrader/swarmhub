@@ -62,6 +62,7 @@ extension AppStore {
         if inspectorTerminal != nil { inspectorTerminal = nil }
         if showOnlyAttention { showOnlyAttention = false }
         openHerdrHelper = nil
+        if selectedGroup?.id != group.id { chatScroll.opensUnread(group.id, at: group.earliestUnread(group.unreadCount)) }
         selectedGroup = group
         if remember { rememberSelection(group: group) }
         if group.isUnread { group.unreadCount = 0; group.manualUnread = false; save() }
