@@ -238,8 +238,9 @@ func namedDefaults(_ name: String = "Konrad") -> UserDefaults {
 /// Synthetic HTTP server keyed by a unique host per test, so parallel tests never share state.
 final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
     struct PendingResponse {}
-    /// An answer sent `after` seconds, off the loading thread: requests in flight together overlap.
-    struct Later: @unchecked Sendable { let after: Double; let status: Int; let body: Any }
+    /// An answer held back, off the loading thread, until every path in `until` has been requested from this host
+    /// (a barrier: only requests in flight together get through); after 5 s without them it answers 500.
+    struct Later: @unchecked Sendable { let until: Set<String>; let status: Int; let body: Any }
     typealias Handler = @Sendable (URLRequest) -> (Int, Any)
     private static let lock = NSLock()
     nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
@@ -267,7 +268,14 @@ final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
         if body is PendingResponse { return }
         if let later = body as? Later {
             nonisolated(unsafe) let me = self, answer = later.body
-            DispatchQueue.global().asyncAfter(deadline: .now() + later.after) { me.answer(status: later.status, body: answer) }
+            let log = Self.log(host), deadline = Date.now.addingTimeInterval(5)
+            DispatchQueue.global().async {
+                while !later.until.isSubset(of: Set(log.all.compactMap { $0.url?.path })) {
+                    guard Date.now < deadline else { return me.answer(status: 500, body: ["error": "barrier timed out"]) }
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                me.answer(status: later.status, body: answer)
+            }
             return
         }
         answer(status: status, body: body)

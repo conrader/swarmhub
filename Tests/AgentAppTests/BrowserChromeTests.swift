@@ -265,22 +265,22 @@ private func statusBody(mode: String = "chrome", request: Any = NSNull()) -> [St
 }
 
 @MainActor @Test func theBoxAndChromeStatusAreReadTogether() async throws {
+    // Each answer waits until both requests arrived: read one after the other, the first would get a 500.
+    let both: Set<String> = ["/api/browser-chrome", "/api/browser-boxes/2ffd6e56-0000-4000-8000-00000000abcd"]
     let (c, _) = client { request -> (Int, Any) in
         switch request.url?.path {
-        case "/api/browser-chrome": return (200, MockHTTPProtocol.Later(after: 0.6, status: 200, body: statusBody(mode: "box")))
+        case "/api/browser-chrome": return (200, MockHTTPProtocol.Later(until: both, status: 200, body: statusBody(mode: "box")))
         case "/api/browser-boxes/2ffd6e56-0000-4000-8000-00000000abcd":
-            return (200, MockHTTPProtocol.Later(after: 0.6, status: 200, body: ["state": "stopped"]))
+            return (200, MockHTTPProtocol.Later(until: both, status: 200, body: ["state": "stopped"]))
         default: return (404, Data())
         }
     }
     let model = BrowserBoxModel(bot: UUID(uuidString: "2FFD6E56-0000-4000-8000-00000000ABCD")!)
     model.client = { c }
     model.reachable = { _ in true }
-    let started = Date.now
     await model.poll()
-    #expect(Date.now.timeIntervalSince(started) < 1.1, "the two reads overlap")
-    #expect(model.chrome.status?.mode == .box)
     #expect(model.state == .stopped)
+    #expect(model.chrome.status?.mode == .box)
 }
 
 @MainActor @Test func onlyTheHolderShowsTheChromeSection() async throws {
@@ -296,4 +296,24 @@ private func statusBody(mode: String = "chrome", request: Any = NSNull()) -> [St
     await other.chrome.refresh()
     #expect(other.chrome.status != nil)
     #expect(!other.holdsBrowser, "another bot's Desktop tab has no Chrome section")
+}
+
+@MainActor @Test func anotherBotKeepsItsBoxScreenWhileTheHolderIsInChromeMode() async throws {
+    let (c, _) = client { request -> (Int, Any) in
+        switch request.url?.path {
+        case "/api/browser-chrome": return (200, statusBody(mode: "chrome"))
+        case let path? where path.hasPrefix("/api/browser-boxes/"): return (200, ["state": "running"])
+        default: return (404, Data())
+        }
+    }
+    let other = BrowserBoxModel(bot: UUID())
+    other.client = { c }
+    other.reachable = { _ in true }
+    await other.chrome.refresh()
+    #expect(other.chrome.status?.mode == .chrome)
+    #expect(!other.chromeMode, "the holder's Chrome mode is not this bot's")
+    let holder = BrowserBoxModel(bot: UUID(uuidString: "2FFD6E56-0000-4000-8000-00000000ABCD")!)
+    holder.client = { c }
+    await holder.chrome.refresh()
+    #expect(holder.chromeMode)
 }

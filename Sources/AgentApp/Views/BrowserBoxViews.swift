@@ -180,8 +180,9 @@ struct BrowserBoxScreen: NSViewRepresentable {
     @Published private(set) var note: String?
     /// The holder bot's browser mode and Konrad's Chrome (`BrowserChromeSection`), read with the box's state.
     let chrome = BrowserChromeModel()
-    /// Chrome mode: the bot works in Konrad's Chrome, so the box's screen is not opened.
-    var chromeMode: Bool { chrome.status?.mode == .chrome }
+    /// Chrome mode: this bot holds the browser and works in Konrad's Chrome, so the box's screen is not opened.
+    /// Another bot's Desktop keeps its box screen.
+    var chromeMode: Bool { holdsBrowser && chrome.status?.mode == .chrome }
     /// This bot holds the browser (the Chrome status names it): only its Desktop tab shows `BrowserChromeSection`.
     var holdsBrowser: Bool { chrome.status?.bot.flatMap { UUID(uuidString: $0) } == bot }
 
@@ -434,7 +435,7 @@ struct BrowserBoxContent: View {
     private var bot: UUID { model.bot }
     /// The Desktop tab while the box's window draws the screen (the one web view is in the window then).
     private var shownInWindow: Bool { compact && model.inWindow }
-    private var chromeMode: Bool { chrome.status?.mode == .chrome }
+    private var chromeMode: Bool { model.chromeMode }
     /// The server's On/Off, offered while the box is off there.
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
