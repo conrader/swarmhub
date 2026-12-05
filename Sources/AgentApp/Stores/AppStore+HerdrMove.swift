@@ -201,6 +201,7 @@ extension AppStore {
         var record = HerdrServerMoveRecord(source: source, destination: destination, changes: changes, carryHistory: carryHistory, skipped: skipped)
         guard !changes.isEmpty else { return record }
         let byID = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0) })
+        var reviewedBindings: [UUID: HerdrClient.BotAgentSettings.ReviewedRole] = [:]
         do {
             for change in changes {
                 guard let bot = byID[change.botID] else { continue }
@@ -209,10 +210,14 @@ extension AppStore {
                 if preference != true && workspace.templates.contains(where: { $0.supportsToolReview != nil }) {
                     preference = try await sourceClient.botAgentSettings(for: bot.id).reviewEveryTool ?? preference
                 }
-                try await copyToolReview(preference, for: bot, to: destinationClient, template: change.after.template, templates: templates)
+                if bot.reviewedRole != nil {
+                    reviewedBindings[bot.id] = try await confirmMovedReview(for: bot, on: destination, template: change.after.template)
+                } else {
+                    try await copyToolReview(preference, for: bot, to: destinationClient, template: change.after.template, templates: templates)
+                }
                 await copyAutoMode(for: bot, from: sourceClient, to: destinationClient, toolReview: preference)
             }
-            record.receipts = try await stageRoutines(record, workspace: workspace, destination: destinationWorkspace)
+            record.receipts = try await stageRoutines(record, workspace: workspace, destination: destinationWorkspace, reviewedBindings: reviewedBindings)
             for change in changes {
                 guard let checkpoint = interrupted[change.botID], let bot = byID[change.botID] else { continue }
                 if try await interruptForMove(bot, checkpoint: checkpoint, source: source, core: sourceCore, client: sourceClient) {
@@ -235,6 +240,7 @@ extension AppStore {
         }
         for change in changes {
             guard let bot = byID[change.botID] else { continue }
+            if let binding = reviewedBindings[bot.id] { bot.reviewedRole = binding }
             applyHerdrMoveChoice(change.after, server: destination, to: bot)
             if carryHistory || interrupted[bot.id] != nil { armHerdrCarryOver(for: [bot], running: [:]) }
             else { setHerdrCarryOver(nil, for: bot) }
@@ -244,6 +250,7 @@ extension AppStore {
         do {
             try await recoverRoutineMove(from: source, to: destination)
         } catch { record.activationPending = true }
+        if !reviewedBindings.isEmpty { saveNow() }
         objectWillChange.send()
 
         if stopIdleAgents {
@@ -262,6 +269,7 @@ extension AppStore {
         herdrMoveInProgress = true
         defer { herdrMoveInProgress = false }
         let beforeUndo = try validatedUndoTargets(for: record)
+        var reviewedBindings: [UUID: HerdrClient.BotAgentSettings.ReviewedRole] = [:]
         if beforeUndo.contains(where: { $0.0.documentReadOnly || $0.0.requiresToolReview != nil || $0.0.sessionCapCents != nil }) {
             let source = try herdrClient(for: record.source)
             let destination = try herdrClient(for: record.destination)
@@ -272,7 +280,11 @@ extension AppStore {
                 if canRead && current == false { current = try await destination.botAgentSettings(for: bot.id).reviewEveryTool ?? current }
                 let original = change.before.template.isEmpty ? herdrMoveDefault(in: templates)?.name : change.before.template
                 try await copyRoleRestrictions(for: bot, to: source, template: original, templates: templates)
-                try await copyToolReview(current, for: bot, to: source, template: original, templates: templates)
+                if bot.reviewedRole != nil {
+                    reviewedBindings[bot.id] = try await confirmMovedReview(for: bot, on: record.source, template: original)
+                } else {
+                    try await copyToolReview(current, for: bot, to: source, template: original, templates: templates)
+                }
             }
         }
         let targets: [(Bot, HerdrServerMoveRecord.Change)]
@@ -286,6 +298,7 @@ extension AppStore {
             throw error
         }
         for (bot, change) in targets {
+            if let binding = reviewedBindings[bot.id] { bot.reviewedRole = binding }
             applyHerdrMoveChoice(change.before, server: record.source, to: bot)
             setHerdrProjects(change.projects, for: bot)
             let sourceStopped = record.cleanup.stoppedSourceAgents.contains(bot.id)
@@ -298,6 +311,7 @@ extension AppStore {
             setHerdrMoveSkipsCarry(!sourceStopped && (change.skippedCarry || !record.carryHistory && change.carryOver == nil), for: bot)
             latestHerdrMoves[bot.id] = nil
         }
+        if !reviewedBindings.isEmpty { saveNow() }
         try await recoverRoutineMove(from: record.source, to: record.destination)
         objectWillChange.send()
     }
@@ -322,6 +336,17 @@ extension AppStore {
         _ = try? await destination.setProjectAutoMode(auto, for: bot.id, existingAgents: [])
     }
 
+    private func confirmMovedReview(for bot: Bot, on server: HerdrServer, template: String?) async throws -> HerdrClient.BotAgentSettings.ReviewedRole {
+        let offers = try await reviewedRuntimes(on: server)
+        guard let source = bot.reviewedRole,
+              let selected = offers.first(where: { $0.template.name == template && $0.program == source.program }),
+              let binding = selected.binding(for: bot.id) else {
+            throw HerdrMoveError.toolReviewUnavailable
+        }
+        try await herdrClient(for: server).confirmToolReview(binding)
+        return binding
+    }
+
     private func copyToolReview(_ preference: Bool?, for bot: Bot, to client: HerdrClient,
                                 template: String?, templates: [HerdrClient.Template]) async throws {
         guard let preference else { return }
@@ -329,7 +354,7 @@ extension AppStore {
         if preference && target?.supportsToolReview != true { throw HerdrMoveError.toolReviewUnavailable }
         if templates.contains(where: { $0.supportsToolReview != nil }) {
             let saved = try await client.setToolReview(preference, for: bot.id)
-            guard saved.reviewEveryTool == preference else { throw HerdrMoveError.toolReviewUnavailable }
+            guard saved.reviewEveryTool == preference, !preference || !saved.autoMode else { throw HerdrMoveError.toolReviewUnavailable }
         }
         bot.requiresToolReview = preference
     }

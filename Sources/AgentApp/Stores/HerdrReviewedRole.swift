@@ -11,6 +11,11 @@ struct HerdrReviewedRuntime: Equatable, Sendable {
     let label: String
     var model: String? = nil
 
+    func binding(for id: UUID) -> HerdrClient.BotAgentSettings.ReviewedRole? {
+        guard let command = template.toolReviewCommandSha256, !command.isEmpty else { return nil }
+        return .init(bot: id.uuidString.lowercased(), template: template.name, program: program, core: core, commandSha256: command)
+    }
+
     func matches(_ requested: String?) -> Bool {
         guard let requested else { return false }
         let friendly = HerdrProgramName.friendly(display: nil, program: requested) ?? requested
@@ -28,12 +33,13 @@ extension AppStore {
         }
         let capable = workspace.templates.filter { $0.error == nil && $0.supportsToolReview == true }
         guard !capable.isEmpty else { return [] }
-        guard workspace.botWorkspaces == true, capable.contains(where: { $0.toolReviewProgram != nil }) else {
+        guard workspace.botWorkspaces == true, workspace.reviewedRolesV1 == true else {
             throw BackendError.unavailable("The workspace cannot confirm guarded role creation. Update the workspace server.")
         }
         let programs = try await client.serverAIs().programs
         return capable.compactMap { template in
-            guard let program = programs.first(where: { $0.id == template.toolReviewProgram }),
+            guard template.toolReviewCommandSha256?.isEmpty == false,
+                  let program = programs.first(where: { $0.id == template.toolReviewProgram }),
                   program.installed, program.templateWritten == true else { return nil }
             return HerdrReviewedRuntime(server: server, core: core, defaultTemplate: workspace.launchTemplate(named: nil)?.name,
                                         template: template, program: program.id, label: program.name)

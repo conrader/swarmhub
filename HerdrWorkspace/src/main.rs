@@ -973,6 +973,7 @@ struct AgentView<'a> {
 impl<'a> AgentView<'a> {
     fn new(
         w: &Workspace,
+        core: &str,
         terminal: &'a core::Terminal,
         parent: Option<helpers::ParentRef>,
     ) -> Self {
@@ -982,7 +983,7 @@ impl<'a> AgentView<'a> {
             vault_session_stale: terminal.state == "live" && terminal.launch_key().is_some()
                 && w.vault.as_ref().is_some_and(|v| v.predates_session_credentials(terminal.created_ms)),
             launch_status: codex_agent::stream::launch_status(history, terminal.launch_key()),
-            reviewed_role: bot_agent_settings::delivery(w, terminal, None, None).ok().flatten(),
+            reviewed_role: bot_agent_settings::delivery(w, terminal, Some(core), None).ok().flatten(),
             opencode_api: terminal.uses_opencode_api(),
             bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.db().ok()?, key) {
                 Ok(bots::Who::Bot(bot)) => Some(bot.id),
@@ -1037,7 +1038,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         })
         // A helper that has ended leaves the roster; its conversation stays in the history.
         .filter(|(terminal, helper)| helper.is_none() || terminal.state == "live")
-        .map(|(terminal, helper)| AgentView::new(&w, terminal, helper.cloned().flatten()))
+        .map(|(terminal, helper)| AgentView::new(&w, &hello.core.id, terminal, helper.cloned().flatten()))
         .collect();
     let timezone = {
         let db = w.history.db()?;
@@ -1097,6 +1098,8 @@ struct Launch {
 #[derive(serde::Serialize)]
 struct CreatedLaunch {
     launch_tool_review: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed_role: Option<bot_agent_settings::ReviewedRole>,
     #[serde(flatten)]
     terminal: core::Terminal,
     core: String,
@@ -1568,6 +1571,7 @@ async fn launch_agent(
                 }
                 Ok(CreatedLaunch {
                     launch_tool_review: review_every_tool,
+                    reviewed_role: reviewed,
                     start: warm::Start::of(&w.history, &terminal),
                     terminal,
                     core: hello.core.id,

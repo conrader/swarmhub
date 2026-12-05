@@ -189,7 +189,7 @@ extension AppStore {
                 save()
                 return
             }
-            guard let client = try? herdrClient(for: server), let workspace = try? await client.workspace(),
+            guard let client = try? herdrBackend(for: bot).client, let workspace = try? await client.workspace(),
                   workspace.core != nil, herdrServer(for: bot) == server,
                   turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
             let name = bot.herdrAgentName
@@ -227,6 +227,7 @@ extension AppStore {
         let files: [HerdrClient.TaskFile]
         do {
             guard user.attachments.isEmpty || takesFiles else { return }
+            try client.checkLaunchRestrictions(of: agent)
             try validateArtifactAccess(user, botID: bot.id)
             files = try user.attachments.map(attachmentEncoder.taskFile(for:))
             try HerdrClient.TaskFile.validate(files)

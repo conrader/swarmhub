@@ -260,7 +260,7 @@ extension AppStore {
                 model: TeamSync.localModel(backend.model ?? "", copy: copies[id]), instructions: instructions,
                 projects: backend.projects.map(\.id), main: main == bot.id,
                 takesMessages: herdrTakesMessages(bot), takesInitiative: takesInitiative(bot), notifications: bot.notificationsEnabled,
-                expectedToolReview: bot.requiresToolReview == true ? true : nil)
+                expectedToolReview: bot.reviewedRole != nil ? true : nil)
         }
     }
 

@@ -4,6 +4,8 @@ extension Bot {
     func canSwitch(to template: HerdrClient.Template) -> Bool {
         template.error == nil && (!documentReadOnly || template.supportsDocumentReview == true)
             && (requiresToolReview != true || template.supportsToolReview == true)
+            && (reviewedRole.map { $0.template == template.name && $0.program == template.toolReviewProgram
+                && $0.commandSha256 == template.toolReviewCommandSha256 } ?? true)
             && (sessionCapCents == nil || template.supportsSessionCap == true)
     }
 }

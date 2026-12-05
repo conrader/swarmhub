@@ -263,6 +263,7 @@ extension AppStore {
         let liveServer = herdrServer(for: bot)
         var client = try herdrClient(for: liveServer)
         client.expectsToolReview = bot.requiresToolReview == true
+        client.expectedReviewedRole = bot.reviewedRole
         client.expectsDocumentReview = bot.documentReadOnly
         client.expectedSessionCapCents = bot.sessionCapCents
         var backend = HerdrBackend(client: client, botName: bot.name, botID: bot.id, agentName: bot.herdrAgentName, template: herdrTemplate(for: bot), model: herdrModel(for: bot), instructions: bot.outboundPersona)
