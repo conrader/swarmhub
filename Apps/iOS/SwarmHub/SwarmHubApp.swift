@@ -42,6 +42,9 @@ struct RootView: View {
         } message: {
             Text("This replaces the server this iPhone is connected to with \(store.pendingPairing?.address.host ?? "the one in the code").")
         }
+        .task(id: phase == .active ? store.outstandingReceipts : [:]) {
+            if phase == .active { await store.trackReceipts() }
+        }
         .task(id: phase) {
             if PhoneAvatarActivity.shared.active != (phase == .active) { PhoneAvatarActivity.shared.active = phase == .active }
             guard phase == .active, store.connected else { return }

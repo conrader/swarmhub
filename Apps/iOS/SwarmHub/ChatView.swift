@@ -28,7 +28,8 @@ struct ChatView: View {
                 } else {
                     ChatTranscriptView(chat: chat, loadOlder: { Task { await store.loadOlder(bot) } },
                                        answer: { option, choices in Task { await store.answer(option, to: choices, from: bot) } },
-                                       restore: { store.setDraft($0, for: bot) })
+                                       restore: { store.setDraft($0, for: bot) },
+                                       allowAnotherSend: { store.allowAnotherSend($0, for: bot) })
                         .id(chat.session)
                 }
             }
@@ -50,6 +51,13 @@ struct ChatView: View {
             }
         }
         .sheet(isPresented: $showsMission) { MissionView(bot: bot) }
+        .task(id: chat.loaded) {
+            guard chat.loaded else { return }
+            while !Task.isCancelled {
+                await store.loadNotices(bot)
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
         .task(id: chat.readTarget) {
             if let target = chat.readTarget { await store.acknowledgeWhileOpen(bot, through: target) }
         }
@@ -105,6 +113,9 @@ struct LineView: View {
     /// The line's time ("14:05"), shown small under it.
     var time: String = ""
     var restore: ((String) -> Void)? = nil
+    var reviewed = false
+    var review: (() -> Void)? = nil
+    @State private var showsReview = false
     let choose: (String, ChatLine.Choices) -> Void
 
     private var stamp: some View {
@@ -127,7 +138,15 @@ struct LineView: View {
                     .foregroundStyle(.white)
                 if let delivery = line.delivery {
                     Text(delivery.label).font(.caption).foregroundStyle(.secondary)
-                    if case .failed = delivery, let restore {
+                    if let review {
+                        Button("Review delivery") { showsReview = true }
+                            .font(.footnote)
+                            .confirmationDialog("This message may already have arrived. Allow sending it again?", isPresented: $showsReview) {
+                                Button("Allow another send", action: review)
+                                Button("Cancel", role: .cancel) {}
+                            }
+                    }
+                    if let restore, reviewed || delivery.isFailure {
                         Button("Edit message") { restore(line.text) }.font(.footnote)
                     }
                 }

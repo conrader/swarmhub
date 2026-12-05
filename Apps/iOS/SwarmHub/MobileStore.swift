@@ -31,17 +31,19 @@ import SwiftUI
     private struct SendResult {
         var session: SessionRef?
         var taskID: Int?
-        var launched = false
+        var baseline: Int?
         let delivery: MessageDelivery
     }
 
     private var chatReads: [String: UUID] = [:]
+    private var noticeReads: [String: UUID] = [:]
     private var writes: [String: Task<Void, Never>] = [:]
     private var connectionID = UUID()
 
     private func resetChats() {
         connectionID = UUID()
         chatReads.removeAll()
+        noticeReads.removeAll()
         writes.removeAll()
         chats.removeAll()
     }
@@ -247,25 +249,73 @@ import SwiftUI
             // Publish the conversation as soon as its page arrives. Neither the workspace-wide
             // notice feed nor the read receipt is a prerequisite for painting messages.
             var chat = chats[bot.id] ?? Chat()
+            if chat.session != session { noticeReads[bot.id] = nil }
             chat.select(session)
             if let page { chat.apply(page) }
-            chat.loaded = !chat.lines.isEmpty || chat.loaded
+            chat.loaded = true
             chat.problem = nil
             if chats[bot.id] != chat { chats[bot.id] = chat }
-
-            let feed = try await api.botHistory(bot: bot.id, limit: 40)
-            guard current() else { return }
-            guard var latest = chats[bot.id] else { return }
-            latest.applyNotices(feed.items)
-            latest.loaded = true
-            if let newest = feed.items.last?.id {
-                latest.readTarget = max(latest.readTarget ?? 0, newest)
-            }
-            if chats[bot.id] != latest { chats[bot.id] = latest }
         } catch {
             guard current() else { return }
             chats[bot.id, default: Chat()].problem = error.localizedDescription
         }
+    }
+
+    func loadNotices(_ bot: Bot) async {
+        guard let api, chats[bot.id]?.loaded == true else { return }
+        let read = UUID()
+        noticeReads[bot.id] = read
+        guard let feed = try? await api.botHistory(bot: bot.id, limit: 40),
+              !Task.isCancelled, noticeReads[bot.id] == read, var chat = chats[bot.id] else { return }
+        chat.applyNotices(feed.items)
+        if let newest = feed.items.last?.id { chat.readTarget = max(chat.readTarget ?? 0, newest) }
+        if chats[bot.id] != chat { chats[bot.id] = chat }
+    }
+
+    var outstandingReceipts: [String: [Chat.Outgoing]] {
+        chats.compactMapValues { chat in
+            let items = chat.outbox.filter(\.tracksReceipt)
+            return items.isEmpty ? nil : items
+        }
+    }
+
+    func trackReceipts() async {
+        await withTaskGroup(of: Void.self) { group in
+            for (botID, items) in outstandingReceipts {
+                for item in items {
+                    group.addTask {
+                        while !Task.isCancelled {
+                            await self.refreshReceipt(item, for: botID)
+                            try? await Task.sleep(for: .seconds(4))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The exclusive before cursor fetches the page ending at the receipt, even
+    /// after the task has left the latest page or the bot has switched sessions.
+    func refreshReceipt(_ item: Chat.Outgoing, for botID: String) async {
+        guard !Task.isCancelled, let api, let session = item.session, let id = item.taskID, id > 0,
+              chats[botID]?.outbox.contains(where: { $0.id == item.id && $0.tracksReceipt }) == true else { return }
+        let connection = connectionID
+        let page = try? await api.history(session, before: id == Int.max ? nil : id + 1)
+        guard !Task.isCancelled, connectionID == connection,
+              let row = page?.items.first(where: { $0.id == id && $0.kind == "task" }),
+              var chat = chats[botID], chat.settle(item, with: row) else { return }
+        if chats[botID] != chat { chats[botID] = chat }
+    }
+
+    func allowAnotherSend(_ id: String, for bot: Bot) {
+        guard var chat = chats[bot.id], let i = chat.outbox.firstIndex(where: { $0.id == id }),
+              chat.outbox[i].needsReview else { return }
+        chat.outbox[i].reviewed = true
+        if chat.draft.isEmpty {
+            chat.draft = chat.outbox[i].text
+            chat.draftRevision += 1
+        }
+        chats[bot.id] = chat
     }
 
     /// Runs in the visible chat's task. Leaving it or advancing its target cancels
@@ -334,8 +384,10 @@ import SwiftUI
         defer { if current() { chats[bot.id]?.loadingOlder = nil } }
         do {
             let page = try await api.history(session, before: cursor)
-            guard current(), !Task.isCancelled else { return }
-            chats[bot.id]?.apply(page, before: cursor)
+            guard current(), !Task.isCancelled, var updated = chats[bot.id] else { return }
+            updated.apply(page, before: cursor)
+            updated.lastOlderPage = requestID
+            chats[bot.id] = updated
         } catch {
             if current(), !Task.isCancelled { chats[bot.id]?.problem = error.localizedDescription }
         }
@@ -366,8 +418,6 @@ import SwiftUI
             await previous?.value
             guard connectionID == connection,
                   let index = chats[bot.id]?.outbox.firstIndex(where: { $0.id == item.id }) else { return }
-            let baseline = chats[bot.id]?.newestID
-            let previousSession = chats[bot.id]?.session
             chats[bot.id]?.outbox[index].delivery = .sending
             chats[bot.id]?.rebuild()
             let receipt: SendResult
@@ -384,8 +434,8 @@ import SwiftUI
             latest.outbox[index].session = receipt.session
             latest.outbox[index].taskID = receipt.taskID
             latest.outbox[index].delivery = receipt.delivery
-            latest.outbox[index].baseline = receipt.launched ? 0 : (receipt.session == previousSession ? baseline : nil)
-            if receipt.delivery == .accepted || receipt.delivery == .queued { latest.clearAcknowledgedDraft(item) }
+            latest.outbox[index].baseline = receipt.baseline
+            if receipt.delivery == .accepted || (receipt.delivery == .queued && receipt.taskID != nil) { latest.clearAcknowledgedDraft(item) }
             latest.rebuild()
             chats[bot.id] = latest
             if !latest.sending { writes[bot.id] = nil }
@@ -403,7 +453,7 @@ import SwiftUI
 
     private func writeFailure(_ error: Error) -> MessageDelivery {
         switch error as? WorkspaceAPI.Failure {
-        case .unauthorized, .forbidden, .http(413, _), .http(422, _):
+        case .unauthorized, .forbidden, .notSent, .http(413, _), .http(422, _):
             return .failed(error.localizedDescription)
         default:
             return .uncertain(error.localizedDescription)
@@ -430,9 +480,16 @@ import SwiftUI
             if Self.liveAgent(of: bot, in: workspace) != nil {
                 guard connectionID == connection else { throw CancellationError() }
                 let session = SessionRef(core: workspace.core, address: agent.address, createdMs: agent.createdMs)
+                // Only this preflight describes the intended session immediately before this POST.
+                // A failed read leaves legacy receipts without a text-matching baseline.
+                let baseline = (try? await api.history(session)).map { $0.items.last?.id ?? 0 }
+                guard connectionID == connection else { throw CancellationError() }
                 do {
                     let receipt = try await api.message(agent, core: workspace.core, text: text)
-                    return SendResult(session: session, taskID: receipt.taskId, delivery: receipt.delivery)
+                    let delivery: MessageDelivery = receipt.taskId == nil && baseline == nil && receipt.delivery == .accepted
+                        ? .uncertain("The server did not identify this task and its prior history was unavailable.")
+                        : receipt.delivery
+                    return SendResult(session: session, taskID: receipt.taskId, baseline: baseline, delivery: delivery)
                 } catch { return SendResult(session: session, delivery: writeFailure(error)) }
             }
         }
@@ -441,8 +498,8 @@ import SwiftUI
         guard connectionID == connection else { throw CancellationError() }
         do {
             let launched = try await api.launch(body)
-            let session = SessionRef(core: workspace.core, address: launched.address, createdMs: launched.createdMs)
-            return SendResult(session: session, taskID: launched.taskId, launched: true, delivery: launched.delivery)
+            let session = SessionRef(core: launched.core ?? workspace.core, address: launched.address, createdMs: launched.createdMs)
+            return SendResult(session: session, taskID: launched.taskId, baseline: 0, delivery: launched.delivery)
         } catch { return SendResult(delivery: writeFailure(error)) }
     }
 

@@ -9,7 +9,7 @@ struct WorkspaceAPI: Sendable {
     var session: URLSession = .shared
 
     enum Failure: LocalizedError, Equatable {
-        case badAddress, unauthorized, forbidden, unreachable(String), http(Int, String), undecodable
+        case badAddress, unauthorized, forbidden, unreachable(String), http(Int, String), notSent(String), undecodable
 
         var errorDescription: String? {
             switch self {
@@ -17,7 +17,7 @@ struct WorkspaceAPI: Sendable {
             case .unauthorized: "The access token was not accepted. Copy it again from the server."
             case .forbidden: "The server refused this address. Add it to SWARMHUB_REMOTE_HOSTS on the server and restart the workspace."
             case .unreachable(let why): "The server could not be reached. Check that Tailscale is on. (\(why))"
-            case .http(_, let reason): reason
+            case .http(_, let reason), .notSent(let reason): reason
             case .undecodable: "The server answered in a way this app does not understand. Update the app or the server."
             }
         }
@@ -64,7 +64,12 @@ struct WorkspaceAPI: Sendable {
         case 401: throw Failure.unauthorized
         case 403: throw Failure.forbidden
         default:
-            let reason = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error
+            let refusal = try? JSONDecoder().decode(ErrorBody.self, from: data)
+            let reason = refusal?.error
+            if http.statusCode == 409, let reason,
+               refusal?.kind == "not_ready" || reason == "Herdr Core changed. The task was not sent." {
+                throw Failure.notSent(reason)
+            }
             throw Failure.http(http.statusCode, reason ?? "The server answered with status \(http.statusCode).")
         }
     }
@@ -88,7 +93,7 @@ struct WorkspaceAPI: Sendable {
         return try await send(request(path, method: "POST", body: body, timeout: timeout), as: type)
     }
 
-    private struct ErrorBody: Decodable { let error: String }
+    private struct ErrorBody: Decodable { let error: String; let kind: String? }
     struct Empty: Decodable {}
 
     static func segment(_ text: String) -> String {
@@ -364,7 +369,9 @@ struct MessageReceipt: Decodable, Sendable {
     var status: String?
 
     var delivery: MessageDelivery {
-        if queued == true { return .queued }
+        if queued == true {
+            return taskId == nil ? .uncertain("The server queued this message without a tracking ID.") : .queued
+        }
         if started == false { return .uncertain("The server did not observe the turn starting.") }
         if started == true || status != nil || taskId != nil { return .accepted }
         return .uncertain("The server returned no delivery confirmation.")
@@ -372,6 +379,7 @@ struct MessageReceipt: Decodable, Sendable {
 }
 
 struct Launched: Decodable, Sendable {
+    var core: String?
     var taskId: Int?
     var openCodeFirstTask: String?
     var delivery: MessageDelivery {

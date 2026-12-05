@@ -12,6 +12,11 @@ enum MessageDelivery: Equatable, Sendable {
         }
     }
 
+    var isFailure: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+
     var label: String {
         switch self {
         case .waiting: "Waiting to send"
@@ -35,6 +40,14 @@ extension MobileStore {
             var session: SessionRef?
             var taskID: Int?
             var baseline: Int?
+            var reviewed = false
+            var tracksReceipt: Bool {
+                taskID != nil && !delivery.isFailure
+            }
+            var needsReview: Bool {
+                if case .uncertain = delivery { return !reviewed }
+                return false
+            }
         }
 
         var session: SessionRef?
@@ -46,6 +59,7 @@ extension MobileStore {
         var outbox: [Outgoing] = []
         var sending: Bool { outbox.contains { $0.delivery == .waiting || $0.delivery == .sending } }
         var loadingOlder: UUID?
+        var lastOlderPage: UUID?
         var readTarget: Int?
         var acknowledgedThrough = 0
         private var latestPage: HistoryPage?
@@ -95,6 +109,8 @@ extension MobileStore {
                 // A late older read can overlap a newer poll, even for an item the
                 // transcript now hides. Only fill the part we didn't already know.
                 if cursor != nil, previousRanges.contains(where: { $0.contains(item.id) }) { continue }
+                if history[item.id]?.localID != nil, let known = taskStates[item.id],
+                   known == "sent" || known == "not_sent", item.state != known { continue }
                 var line = Transcript.line(item)
                 line?.localID = history[item.id]?.localID
                 history[item.id] = line
@@ -118,10 +134,33 @@ extension MobileStore {
             return !message.isEmpty && !outbox.contains {
                 guard $0.text == message else { return false }
                 switch $0.delivery {
-                case .waiting, .sending, .uncertain, .queued: return true
+                case .waiting, .sending, .queued: return true
+                case .uncertain: return !$0.reviewed
                 case .failed, .accepted: return false
                 }
             }
+        }
+
+        /// Apply only the tracked task. An older session's history must never enter this transcript.
+        mutating func settle(_ item: Outgoing, with row: HistoryPage.Item) -> Bool {
+            guard let index = outbox.firstIndex(where: { $0.id == item.id }),
+                  outbox[index].tracksReceipt, outbox[index].taskID == row.id, outbox[index].session == item.session else { return false }
+            if item.session == session {
+                var line = Transcript.line(row)
+                line?.localID = item.id
+                history[row.id] = line
+                taskStates[row.id] = row.state
+            } else if row.state == "sent" {
+                clearAcknowledgedDraft(outbox[index])
+                outbox.remove(at: index)
+            } else if row.state == "not_sent" {
+                // Keep the refused text editable even when its journal isn't visible.
+                outbox[index].delivery = .failed("The server recorded that the message was not sent.")
+            } else if let delivery = MessageDelivery(journalState: row.state) {
+                outbox[index].delivery = delivery
+            }
+            rebuild()
+            return true
         }
 
         mutating func clearAcknowledgedDraft(_ item: Outgoing) {
@@ -147,19 +186,23 @@ extension MobileStore {
                         return row.role == .person && row.delivery == nil && row.text == display?.text && row.answering == display?.answering
                     }.min()
                 }
-                if let match, item.session == session, let state = taskStates[match], history[match] != nil {
+                if let match, item.session == session, let state = taskStates[match] {
                     history[match]?.localID = item.id
                     switch state {
                     case "sent":
                         clearAcknowledgedDraft(item)
                     case "not_sent":
-                        break
+                        if history[match] == nil {
+                            var failed = item
+                            failed.delivery = .failed("The server recorded that the message was not sent.")
+                            remaining.append(failed)
+                        }
                     default:
                         // Keep the draft and retry interlock until a later refresh settles this row.
                         var tracked = item
                         tracked.delivery = MessageDelivery(journalState: state) ?? item.delivery
                         remaining.append(tracked)
-                        hidden.insert(item.id)
+                        if history[match] != nil { hidden.insert(item.id) }
                     }
                 } else {
                     remaining.append(item)

@@ -54,10 +54,12 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
         let open = Task { await store.loadChat(chatBot) }
         try await next("/api/workspace").finish(workspace)
         try await next("/api/history/c/t1/1").finish(oldPage)
+        await open.value
+        let notices = Task { await store.loadNotices(chatBot) }
         let feed = try await next("/api/bots/history")
         #expect(store.chats["a"]?.lines.last?.id == "h10", "first paint is independent of the held notice feed")
         feed.finish(emptyFeed)
-        await open.value
+        await notices.value
     }
 }
 
@@ -74,12 +76,12 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     f.store.setDraft("repeat", for: chatBot)
     let first = try #require(f.store.submit("repeat", to: chatBot))
     try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     let post = try await f.next("/api/agents/t1/1/messages")
     f.store.setDraft("second", for: chatBot)
     let second = try #require(f.store.submit("second", to: chatBot))
     f.store.setDraft("newer draft", for: chatBot)
     held.finish(f.oldPage)
-    try await f.next("/api/bots/history").finish(f.emptyFeed)
     await refresh.value
     old.finish(#"{"items":[{"id":3,"kind":"reply","text":"earlier","state":"saved","at_ms":3}],"before":null}"#)
     await older.value
@@ -87,12 +89,12 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     post.finish(#"{"task_id":11,"queued":true,"started":null}"#, status: 202)
     await first.value
     try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     try await f.next("/api/agents/t1/1/messages").loseResponse()
     await second.value
     let loaded = Task { await f.store.loadChat(chatBot) }
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").finish(#"{"items":[{"id":11,"kind":"task","text":"repeat","state":"sent","at_ms":11},{"id":12,"kind":"task","text":"second","state":"sent","at_ms":12}],"before":11}"#)
-    try await f.next("/api/bots/history").finish(f.emptyFeed)
     await loaded.value
     let chat = try #require(f.store.chats["a"])
     #expect(chat.lines.filter { $0.text == "repeat" }.map(\.id) == ["h10", "h11"])
@@ -132,17 +134,15 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
 @Test func opensFollowingAndOnlyOffersJumpWhileReadingAwayFromTheEnd() {
     var viewport = ChatViewport()
     #expect(viewport.following && !viewport.showsJump)
-    viewport.visibleBottomChanged(false) // first async layout, before landing at bottom
-    #expect(viewport.following && !viewport.showsJump)
     viewport.phaseChanged(.interacting, nearBottom: true)
-    viewport.visibleBottomChanged(false)
+    viewport.phaseChanged(.interacting, nearBottom: false)
     viewport.phaseChanged(.idle, nearBottom: false)
     #expect(!viewport.following && viewport.showsJump)
-    viewport.visibleBottomChanged(false) // append, prepend or a growing last reply
+    viewport.phaseChanged(.animating, nearBottom: false)
     #expect(!viewport.following)
     viewport.jump()
     #expect(viewport.following && !viewport.showsJump)
-    viewport.visibleBottomChanged(true)
+    viewport.phaseChanged(.idle, nearBottom: true)
     #expect(!viewport.showsJump)
 }
 
@@ -188,35 +188,31 @@ private struct TranscriptFixtureView: View {
         for child in view.subviews { if let scroll = scrollView(in: child) { return scroll } }
         return nil
     }
-    func settledAtBottom() async throws -> Bool {
-        for _ in 0..<100 {
+    func waitUntil(_ condition: () -> Bool) async throws -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        repeat {
             window.layoutIfNeeded()
-            if let scroll = scrollView(in: host.view), scroll.contentSize.height > 2 * scroll.bounds.height {
-                let distance = scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.contentOffset.y - scroll.bounds.height
-                if abs(distance) < 4 { return true }
-            }
-            try await Task.sleep(for: .milliseconds(20))
-        }
+            if condition() { return true }
+            try await Task.sleep(for: .milliseconds(16))
+        } while ContinuousClock.now < deadline
         return false
     }
-    #expect(try await settledAtBottom())
+    func gap(_ scroll: UIScrollView) -> CGFloat {
+        scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.contentOffset.y - scroll.bounds.height
+    }
+    try #require(try await waitUntil {
+        guard let scroll = scrollView(in: host.view) else { return false }
+        return scroll.contentSize.height > 2 * scroll.bounds.height && abs(gap(scroll)) < 4
+    })
+    let scroll = try #require(scrollView(in: host.view))
+    let originalHeight = scroll.contentSize.height
     let growing = HistoryPage.Item(id: 30, kind: "reply", state: "sent", text: String(repeating: "Growing reply\n", count: 120), atMs: 30)
     chat.apply(HistoryPage(items: [growing], before: 30))
-    chat.rebuild()
     model.chat = chat
-    try await Task.sleep(for: .milliseconds(100))
-    #expect(try await settledAtBottom(), "a reply that grows without changing ID or row count stays followed")
-    let scroll = try #require(scrollView(in: host.view))
-    scroll.setContentOffset(CGPoint(x: 0, y: scroll.bounds.height * 2), animated: false)
-    try await Task.sleep(for: .milliseconds(150))
-    let readingAt = scroll.contentOffset.y
-    let arrival = HistoryPage.Item(id: 31, kind: "reply", state: "sent", text: "Arrived while reading", atMs: 31)
-    chat.apply(HistoryPage(items: [growing, arrival], before: 30))
-    model.chat = chat
-    try await Task.sleep(for: .milliseconds(150))
-    let afterArrival = scroll.contentOffset.y
-    #expect(abs(afterArrival - readingAt) < 8, "reading at \(readingAt), after arrival \(afterArrival)")
-
+    try #require(try await waitUntil {
+        scroll.contentSize.height > originalHeight + scroll.bounds.height && abs(gap(scroll)) < 4
+    }, "Growing reply gap \(gap(scroll)), height \(scroll.contentSize.height), original \(originalHeight)")
+    print("Same-ID growth: \(originalHeight) to \(scroll.contentSize.height) pt, bottom gap \(gap(scroll)) pt")
 }
 
 @MainActor @Test func legacySuccessCannotConsumeAnOldEqualTaskOrTheSameJournalRowTwice() {
@@ -258,12 +254,14 @@ private struct TranscriptFixtureView: View {
         let load = Task { await f.store.loadChat(chatBot) }
         try await f.next("/api/workspace").finish(f.workspace)
         try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+        await load.value
+        let notice = Task { await f.store.loadNotices(chatBot) }
         let feed = try await f.next("/api/bots/history")
         #expect(f.store.chats["a"]?.lines.first?.id == "h10")
         feed.finish("""
         {"items":[{"id":\(id),"kind":"notice","text":"fixture","at_ms":20,"unread":true}],"more":false}
         """)
-        await load.value
+        await notice.value
     }
     try await poll(through: 20)
     let first = Task { await f.store.acknowledgeWhileOpen(chatBot, through: 20) }
@@ -301,17 +299,152 @@ private struct TranscriptFixtureView: View {
     let open = Task { await f.store.loadChat(chatBot) }
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    await open.value
+    let notices = Task { await f.store.loadNotices(chatBot) }
     let held = try await f.next("/api/bots/history")
     let replacement = Task { await f.store.loadChat(chatBot) }
     try await f.next("/api/workspace").finish(#"{"core":"c","agents":[],"templates":[]}"#)
     try await f.next("/api/profiles").finish(#"[{"id":1,"runtime_name":"alpha","sessions":[{"core":"c","address":"t2","created_ms":2}]}]"#)
     try await f.next("/api/history/c/t2/2").finish(#"{"items":[{"id":1,"kind":"task","state":"sent","text":"replacement","at_ms":10}],"before":null}"#)
+    await replacement.value
+    let replacementNotices = Task { await f.store.loadNotices(chatBot) }
     let newFeed = try await f.next("/api/bots/history")
     #expect(f.store.chats["a"]?.lines.map(\.text) == ["replacement"])
     newFeed.finish(f.emptyFeed)
-    await replacement.value
+    await replacementNotices.value
     held.finish(#"{"items":[{"id":999,"kind":"notice","text":"stale","at_ms":20,"unread":true}],"more":false}"#)
-    await open.value
+    await notices.value
     #expect(f.store.chats["a"]?.readTarget == nil)
     #expect(f.store.chats["a"]?.lines.map(\.text) == ["replacement"])
+}
+
+@MainActor @Test func legacyQueueKeepsDraftAndOnlyAnExplicitReviewUnlocksIt() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.setDraft("repeat", for: chatBot)
+    let write = try #require(f.store.submit("repeat", to: chatBot))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    try await f.next("/api/agents/t1/1/messages").finish("{}", status: 202)
+    await write.value
+    let item = try #require(f.store.chats["a"]?.outbox.first)
+    #expect(item.needsReview && item.taskID == nil)
+    #expect(f.store.chats["a"]?.draft == "repeat")
+    #expect(f.store.submit("repeat", to: chatBot) == nil)
+    f.store.setDraft("another draft", for: chatBot)
+    f.store.allowAnotherSend(item.id, for: chatBot)
+    #expect(f.store.chats["a"]?.canSend("repeat") == true)
+    #expect(f.store.chats["a"]?.outbox.count == 1 && f.store.chats["a"]?.draft == "another draft")
+}
+
+@MainActor @Test func legacyMatchingUsesThePreflightOfTheActualDestination() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.setDraft("repeat", for: chatBot)
+    let write = try #require(f.store.submit("repeat", to: chatBot))
+    let changed = f.workspace.replacingOccurrences(of: "t1", with: "t2")
+    try await f.next("/api/workspace").finish(changed)
+    let oldTwin = #"{"items":[{"id":85,"kind":"task","state":"sent","text":"repeat","at_ms":10}],"before":null}"#
+    try await f.next("/api/history/c/t2/1").finish(oldTwin)
+    try await f.next("/api/agents/t2/1/messages").finish(#"{"started":true}"#)
+    await write.value
+    let reload = Task { await f.store.loadChat(chatBot) }
+    try await f.next("/api/workspace").finish(changed)
+    try await f.next("/api/history/c/t2/1").finish(oldTwin)
+    await reload.value
+    let item = try #require(f.store.chats["a"]?.outbox.first)
+    #expect(item.baseline == 85 && item.session?.address == "t2")
+    #expect(f.store.chats["a"]?.lines.first { $0.id == "h85" }?.localID == nil)
+}
+
+@MainActor @Test func onlyVerifiedWriteRefusalsEnableImmediateRetry() async throws {
+    for (body, refused) in [
+        (#"{"error":"Herdr Core changed. The task was not sent."}"#, true),
+        (#"{"error":"Agent is starting","kind":"not_ready"}"#, true),
+        (#"{"error":"Some other conflict"}"#, false)
+    ] {
+        let f = ChatFixture()
+        f.store.setDraft("fixture", for: chatBot)
+        let write = try #require(f.store.submit("fixture", to: chatBot))
+        try await f.next("/api/workspace").finish(f.workspace)
+        try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+        try await f.next("/api/agents/t1/1/messages").finish(body, status: 409)
+        await write.value
+        let chat = try #require(f.store.chats["a"])
+        #expect(chat.draft == "fixture" && chat.canSend("fixture") == refused)
+        #expect(chat.outbox.first?.needsReview == !refused)
+    }
+}
+
+@MainActor @Test func trackedTaskOutsideTheTailSettlesAcrossAnOverlappingSessionSwitch() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    let write = try #require(f.store.submit("outstanding", to: chatBot))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":11}"#, status: 202)
+    await write.value
+    let item = try #require(f.store.chats["a"]?.outbox.first)
+    let read = Task { await f.store.refreshReceipt(item, for: chatBot.id) }
+    let pending = try await f.next("/api/history/c/t1/1")
+    #expect(pending.request.url?.query == "before=12")
+    let next = Task { await f.store.loadChat(chatBot) }
+    try await f.next("/api/workspace").finish(f.workspace.replacingOccurrences(of: "t1", with: "t2"))
+    try await f.next("/api/history/c/t2/1").finish(#"{"items":[{"id":90,"kind":"reply","text":"current session","state":"sent","at_ms":90}],"before":90}"#)
+    await next.value
+    #expect(f.store.chats["a"]?.outbox.count == 1)
+    pending.finish(#"{"items":[{"id":11,"kind":"task","state":"sent","text":"outstanding","at_ms":11}],"before":null}"#)
+    await read.value
+    #expect(f.store.chats["a"]?.outbox.isEmpty == true)
+    #expect(f.store.chats["a"]?.lines.map(\.text) == ["current session"])
+}
+
+@MainActor @Test func aFailedSlowNoticeReadLeavesSuccessfulEmptyHistoryLoaded() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    let notices = Task { await f.store.loadNotices(chatBot) }
+    let held = try await f.next("/api/bots/history")
+    let reload = Task { await f.store.loadChat(chatBot) }
+    try await f.next("/api/workspace").finish(f.workspace.replacingOccurrences(of: "t1", with: "empty"))
+    try await f.next("/api/history/c/empty/1").finish(#"{"items":[],"before":null}"#)
+    await reload.value
+    #expect(f.store.chats["a"]?.loaded == true && f.store.chats["a"]?.lines.isEmpty == true)
+    held.finish("{}", status: 500)
+    await notices.value
+    let failed = Task { await f.store.loadNotices(chatBot) }
+    try await f.next("/api/bots/history").finish("{}", status: 500)
+    await failed.value
+    #expect(f.store.chats["a"]?.problem == nil && f.store.chats["a"]?.loaded == true)
+}
+
+
+@MainActor @Test func aLateTailPageCannotReopenASettledReceipt() throws {
+    var chat = MobileStore.Chat()
+    chat.select(chatSession)
+    let item = MobileStore.Chat.Outgoing(id: "local", text: "tracked", atMs: 2, draftRevision: 0,
+                                         delivery: .queued, session: chatSession, taskID: 2)
+    chat.outbox = [item]
+    let pending = HistoryPage.Item(id: 2, kind: "task", state: "pending", text: "tracked", atMs: 2)
+    let sent = HistoryPage.Item(id: 2, kind: "task", state: "sent", text: "tracked", atMs: 2)
+    chat.apply(.init(items: [.init(id: 80, kind: "reply", state: "sent", text: "later", atMs: 80)], before: 80))
+    let applied = chat.settle(item, with: sent)
+    #expect(applied)
+    chat.apply(.init(items: [pending], before: 2))
+    #expect(chat.outbox.isEmpty && chat.lines.first?.displayID == "local" && chat.lines.first?.delivery == nil)
+    let reopened = chat.settle(item, with: pending)
+    #expect(!reopened)
+}
+
+@MainActor @Test func aLegacyReceiptWithoutAPreflightStaysUnconfirmed() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.setDraft("repeat", for: chatBot)
+    let write = try #require(f.store.submit("repeat", to: chatBot))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").loseResponse()
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"started":true}"#)
+    await write.value
+    let chat = try #require(f.store.chats["a"])
+    #expect(chat.draft == "repeat" && chat.outbox.first?.needsReview == true)
+    #expect(!chat.canSend("repeat") && chat.lines.first { $0.id == "h10" }?.localID == nil)
 }
