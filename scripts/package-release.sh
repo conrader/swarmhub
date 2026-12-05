@@ -74,6 +74,8 @@ cp -R "$ROOT_DIR/Resources/Avatars" "$APP_DIR/Contents/Resources/Avatars"
 cp "$ROOT_DIR/Resources/OperationalApprovals.txt" "$APP_DIR/Contents/Resources/"
 cp -R "$ROOT_DIR/Resources/Samples" "$APP_DIR/Contents/Resources/Samples"
 cp -R "$ROOT_DIR/Resources/BrowserBox" "$APP_DIR/Contents/Resources/BrowserBox"
+# The SwarmHub extension for Chrome, with its Apache-2.0 licence (Install in Chrome copies it to Application Support).
+cp -R "$ROOT_DIR/Resources/ChromeExtension" "$APP_DIR/Contents/Resources/ChromeExtension"
 # The Icon Composer icon, as Assets.car (CFBundleIconName = AppIcon): macOS 26 and later draw the app's icon from it in
 # the Default, Dark, Clear and Tinted icon styles. Without it macOS darkens the icns itself on a Mac with dark icons.
 # actool also writes an AppIcon.icns of its own; the iconset's icns below replaces it.

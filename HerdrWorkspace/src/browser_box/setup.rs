@@ -176,19 +176,33 @@ async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, Stri
     let mut count = 0;
     let mut errors = Vec::new();
     for bot in bots {
-        let stopped = async {
+        let owner = match runtime::Owner::new(data, &bot) {
+            Ok(owner) => owner,
+            Err(why) => {
+                errors.push(format!("{bot}: {why}"));
+                continue;
+            }
+        };
+        // A Chrome-mode tool session goes too (`Runtime::remove_chrome_tool`); its failure does not keep the
+        // box running: both are tried and both errors reported.
+        match runtime.remove_chrome_tool(&owner).await {
+            Ok(removed) => count += usize::from(removed),
+            Err(why) => errors.push(format!("{bot}: {why}")),
+        }
+        let boxes = async {
             if journal {
                 cleanup::begin(data, &bot, daemon, false, false)?;
-                Ok(cleanup::reconcile(data, &bot, &runtime, false)
-                    .await?
-                    .unwrap_or(0))
+                Ok::<usize, String>(
+                    cleanup::reconcile(data, &bot, &runtime, false)
+                        .await?
+                        .unwrap_or(0),
+                )
             } else {
-                let owner = runtime::Owner::new(data, &bot)?;
                 runtime.cleanup(&owner, false, false, false).await
             }
         }
         .await;
-        match stopped {
+        match boxes {
             Ok(removed) => count += removed,
             Err(why) => errors.push(format!("{bot}: {why}")),
         }

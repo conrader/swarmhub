@@ -37,6 +37,22 @@ def labels():
     return dict(item.split("=", 1) for item in values("--label"))
 
 
+if args[0] == "run" and "--name" in args:
+    # `run -i --rm --name ...` (Chrome mode's tool): records a running container, then echoes stdin.
+    name = values("--name")[0]
+    path = objects / ("container-" + name + ".json")
+    if path.exists():
+        fail('Conflict. The container name "/' + name + '" is already in use.')
+    save(path, {"Name": "/" + name, "Id": os.urandom(32).hex(), "Config": {"Labels": labels()},
+                "State": {"Running": True}})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    sys.exit(0)
+
 if args[0] == "create":
     name = values("--name")[0]
     kind = "container"
@@ -82,6 +98,8 @@ elif args[0] == "start":
     save(path, obj)
 elif args[0] in ("stop", "rm"):
     path, obj = load("container", args[-1])
+    if (root / "fail-chrome-rm").exists() and obj["Config"]["Labels"].get("io.swarmhub.browser.role") == "chrome":
+        fail("cannot remove the Chrome tool (fixture)")
     path.unlink()
 elif len(args) > 2 and args[0] in ("network", "volume") and args[1] == "rm":
     path, obj = load(args[0], args[-1])

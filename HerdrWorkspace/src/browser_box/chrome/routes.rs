@@ -1,0 +1,126 @@
+//! The app's routes for Chrome mode: mode, pairing code, the person's Allow, unpair, status. All need the
+//! workspace token; the extension's socket (`socket::upgrade`) is the one exception (`main::local_browser`).
+
+use super::{EXTENSION_ID, Mode, SOCKET_PATH, mode, pairing, set_mode, socket};
+use crate::{ApiError, Workspace, history::StoreError};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub(crate) fn routes() -> Router<Workspace> {
+    Router::new()
+        .route("/api/browser-chrome", get(status))
+        .route("/api/browser-chrome/mode", post(set))
+        .route("/api/browser-chrome/code", post(code))
+        .route("/api/browser-chrome/pairing/{id}", post(answer))
+        .route("/api/browser-chrome/unpair", post(unpair))
+        .route(SOCKET_PATH, get(socket::upgrade))
+}
+
+fn status_of(w: &Workspace) -> Result<Value, ApiError> {
+    let db = w.history.db()?;
+    let holder =
+        crate::browser_box::holder(&db, crate::browser_box::data(w)).map_err(StoreError::from)?;
+    let mode = match &holder {
+        Some(bot) => mode(&db, &bot.id).map_err(StoreError::from)?,
+        None => Mode::Box,
+    };
+    let paired = pairing::paired(&db)
+        .map_err(StoreError::from)?
+        .map(|p| json!({"mac":p.mac,"paired_ms":p.paired_ms}));
+    let link = &w.browser_boxes.chrome;
+    let now = link.status();
+    let addresses: Vec<String> = crate::remote_hosts()
+        .iter()
+        .map(|host| format!("https://{host}"))
+        .collect();
+    Ok(json!({
+        "mode": mode,
+        "bot": holder.map(|bot| bot.id),
+        "paired": paired,
+        "connected": now.connected,
+        "paused": now.paused,
+        "attached": now.attached,
+        "pairing_request": link.pairing_request(),
+        "unpause_asked": link.unpause_asked(),
+        "addresses": addresses,
+        "extension_id": EXTENSION_ID,
+    }))
+}
+
+async fn status(State(w): State<Workspace>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(status_of(&w)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetMode {
+    mode: Mode,
+}
+
+/// The holder bot's browser: the box or Konrad's Chrome.
+async fn set(State(w): State<Workspace>, Json(set): Json<SetMode>) -> Result<Response, ApiError> {
+    let holder = {
+        let db = w.history.db()?;
+        let holder = crate::browser_box::holder(&db, crate::browser_box::data(&w))
+            .map_err(StoreError::from)?;
+        if let Some(bot) = &holder {
+            set_mode(&db, &bot.id, set.mode).map_err(StoreError::from)?;
+        }
+        holder
+    };
+    if holder.is_none() {
+        let why = crate::browser_box::not_holder(None);
+        return Ok((StatusCode::CONFLICT, Json(json!({"error":why}))).into_response());
+    }
+    if set.mode == Mode::Box {
+        // The Chrome session ends now, not at the bot's next call.
+        super::endpoint::revoke_all(&w.browser_boxes.chrome);
+    }
+    Ok(Json(status_of(&w)?).into_response())
+}
+
+/// A one-time pairing code for the extension, valid for 10 minutes; it replaces any earlier one.
+async fn code(State(w): State<Workspace>) -> Json<Value> {
+    let (code, expires_ms) = w.browser_boxes.chrome.codes.issue(crate::history::now());
+    Json(json!({"code":code,"expires_ms":expires_ms}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    allow: bool,
+}
+
+/// The person's Allow or Deny on the card `Pair Chrome on <Mac> with <bot>?`.
+async fn answer(
+    State(w): State<Workspace>,
+    Path(id): Path<String>,
+    Json(answer): Json<Answer>,
+) -> Response {
+    if w.browser_boxes.chrome.answer_pairing(&id, answer.allow) {
+        StatusCode::ACCEPTED.into_response()
+    } else {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error":"No pairing waits for an answer under this id."})),
+        )
+            .into_response()
+    }
+}
+
+/// Revokes the token and closes the extension's socket.
+async fn unpair(State(w): State<Workspace>) -> Result<Json<Value>, ApiError> {
+    pairing::unpair(&*w.history.db()?).map_err(StoreError::from)?;
+    w.browser_boxes.chrome.deny_pairing();
+    w.browser_boxes.chrome.kick();
+    super::endpoint::revoke_all(&w.browser_boxes.chrome);
+    eprintln!("Browser Box: Chrome unpaired");
+    Ok(Json(status_of(&w)?))
+}

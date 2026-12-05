@@ -2,6 +2,27 @@
 # Starts the private desktop of one browser box: Xvfb, Chrome, two x11vnc
 # (view-only :5900, control :5901) and the tool port :5902 (Playwright MCP over stdio).
 set -u
+
+# Konrad's own Chrome (`SWARMHUB_MODE=remote-chrome`, one `run -i` container per tool session): no desktop
+# and no Chrome here. socat forwards 127.0.0.1:9222 to the bridge's cdp.sock, mounted read-only at
+# /run/swarmhub, and Playwright MCP speaks stdio with the relay; stdin's EOF ends it.
+if [ "${SWARMHUB_MODE:-}" = remote-chrome ]; then
+  # The relay writes the session's secret as the first stdin line; the MCP traffic follows. It never goes
+  # in argv or in docker's -e (host `ps` and `docker inspect` would show it to every bot), so Playwright MCP
+  # gets it in its own environment, which only this uid and root can read.
+  secret=""
+  IFS= read -r secret || true
+  if ! [[ "$secret" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "box-init: the first line on stdin is not a session secret" >&2
+    exit 2
+  fi
+  socat TCP-LISTEN:9222,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/swarmhub/cdp.sock &
+  # playwright-core appends /json/version/ to this path (`chrome/endpoint.rs`).
+  export PLAYWRIGHT_MCP_CDP_ENDPOINT="http://127.0.0.1:9222/s/$secret"
+  unset secret
+  exec "${PLAYWRIGHT_MCP:-/usr/local/bin/playwright-mcp}" --caps vision
+fi
+
 # `--tmpfs /home/browser` may be mounted root-owned; fall back to a writable /tmp home.
 export HOME="${HOME:-/home/browser}"
 [ -w "$HOME" ] || export HOME=/tmp/home

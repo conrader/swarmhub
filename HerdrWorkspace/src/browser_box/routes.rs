@@ -66,6 +66,10 @@ async fn give(State(w): State<Workspace>, Json(give): Json<Give>) -> Result<Resp
     };
     let done = crate::bots::write(&w.history, |ctx| crate::bots::browser::give_to(ctx, target.as_ref()))?;
     crate::bots::desk::kick();
+    if done.is_ok() {
+        // The bot that had the browser loses its Chrome session at once (Chrome mode is the holder's only).
+        super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
+    }
     Ok(match done {
         Ok(_) => Json(with_holder(&w, server_status(State(w.clone())).await.0)).into_response(),
         Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),
@@ -93,6 +97,8 @@ async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Respo
         super::setup::enable(data, &folders, image, turn.allow_rootful, &mut |_| {}).await
     } else {
         let done = super::setup::disable(data, &folders, image).await;
+        // The box off is the browser tool off: a Chrome session ends too.
+        super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
         // Drops the records of boxes the runtime just stopped.
         w.browser_boxes.sweep(data).await;
         done

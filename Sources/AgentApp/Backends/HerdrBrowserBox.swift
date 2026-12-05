@@ -103,12 +103,17 @@ enum BrowserBox {
 
     /// The bundled viewer files (`Resources/BrowserBox`), wherever this build keeps its resources.
     static func resource(_ name: String) -> URL? {
+        resourceRoots().map { $0.appending(path: "BrowserBox/\(name)") }.first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// Where this build keeps its resources: the app bundle, `AgentApp.resources` beside a bare executable, or SwiftPM's.
+    static func resourceRoots() -> [URL] {
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
         var roots = [Bundle.main.resourceURL, executable.appending(path: "AgentApp.resources")].compactMap { $0 }
         #if SWIFT_PACKAGE
         if Bundle.main.bundleURL.pathExtension != "app", let resources = Bundle.module.resourceURL { roots.append(resources) }
         #endif
-        return roots.map { $0.appending(path: "BrowserBox/\(name)") }.first { FileManager.default.fileExists(atPath: $0.path) }
+        return roots
     }
 }
 

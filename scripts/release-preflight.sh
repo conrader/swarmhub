@@ -100,7 +100,7 @@ fi
 # What package-release.sh copies into the app: a missing one stops the release after the build.
 if wanted resources; then
   before=$FAILED
-  for needed in docs/releases Resources/Avatars Resources/OperationalApprovals.txt Resources/Samples Resources/BrowserBox \
+  for needed in docs/releases Resources/Avatars Resources/OperationalApprovals.txt Resources/Samples Resources/BrowserBox Resources/ChromeExtension \
       Resources/AppIcon/AppIcon.icon Resources/AppIcon/AppIcon.iconset Resources/AppIcon/AppIcon-dark.iconset \
       Resources/AppIcon/ThemeIcons THIRD-PARTY-NOTICES.md Resources/SwarmHub.entitlements; do
     [[ -e "$needed" ]] || fail "resources: $needed is missing; scripts/package-release.sh copies it into the app."

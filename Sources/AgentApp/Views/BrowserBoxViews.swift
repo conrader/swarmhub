@@ -178,10 +178,22 @@ struct BrowserBoxScreen: NSViewRepresentable {
     @Published private(set) var inWindow = false
     /// "Jarvis took the browser back.": the bot ended the person's take-over (`desktop::take_back` on the server).
     @Published private(set) var note: String?
+    /// The holder bot's browser mode and Konrad's Chrome (`BrowserChromeSection`), read with the box's state.
+    let chrome = BrowserChromeModel()
+    /// Chrome mode: this bot holds the browser and works in Konrad's Chrome, so the box's screen is not opened.
+    /// Another bot's Desktop keeps its box screen.
+    var chromeMode: Bool { holdsBrowser && chrome.status?.mode == .chrome }
+    /// This bot holds the browser (the Chrome status names it): only its Desktop tab shows `BrowserChromeSection`.
+    var holdsBrowser: Bool { chrome.status?.bot.flatMap { UUID(uuidString: $0) } == bot }
 
     init(bot: UUID, serverID: String = "", serverAddress: String = "") {
         self.bot = bot; self.serverID = serverID; self.serverAddress = serverAddress
         hiddenSince = .now
+        // The box's client, read at each call: the store sets it after init.
+        chrome.client = { [weak self] in
+            guard let self else { throw HerdrClient.Failure.invalidURL }
+            return try self.client()
+        }
     }
 
     /// A view shows the box: painting resumes on the open connection, if any.
@@ -235,11 +247,23 @@ struct BrowserBoxScreen: NSViewRepresentable {
         if !shown { Task { await refresh() } }
     }
 
-    func refresh() async {
+    func refresh() async { await refresh(readingChrome: false) }
+
+    /// The box's state and, at the same time, the holder's Chrome status (`follow`).
+    func poll() async { await refresh(readingChrome: true) }
+
+    private func readChrome(_ yes: Bool) async {
+        if yes { await chrome.refresh() }
+    }
+
+    private func refresh(readingChrome: Bool) async {
         do {
             let client = try client()
             screenReachable = reachable(client.baseURL)
+            async let chromeRead: Void = readChrome(readingChrome)
             let (next, said) = try await client.browserBoxStatus(bot: bot)
+            // The mode decides whether the screen opens: both reads are in.
+            await chromeRead
             state = next
             problem = nil
             if let said, said != note {
@@ -247,8 +271,12 @@ struct BrowserBoxScreen: NSViewRepresentable {
                 // The bot took the browser back: the person goes on watching.
                 if case .ended = viewer.link { watchedOnce = false; viewer.disconnect() }
             }
-            if next == .running, !watchedOnce, viewer.link == .idle, screenReachable { await open(control: false) }
-            if next != .running, next != .starting, [.watching, .controlling].contains(viewer.link) { viewer.disconnect() }
+            if chromeMode {
+                if viewer.link != .idle { viewer.disconnect() }
+            } else {
+                if next == .running, !watchedOnce, viewer.link == .idle, screenReachable { await open(control: false) }
+                if next != .running, next != .starting, [.watching, .controlling].contains(viewer.link) { viewer.disconnect() }
+            }
         } catch {
             problem = error.localizedDescription
         }
@@ -260,7 +288,7 @@ struct BrowserBoxScreen: NSViewRepresentable {
         followers.append(me)
         defer { followers.removeAll { $0 == me } }
         while !Task.isCancelled {
-            if followers.first == me { await refresh() }
+            if followers.first == me { await poll() }
             try? await Task.sleep(for: pollInterval)
         }
     }
@@ -402,9 +430,12 @@ struct BrowserBoxContent: View {
     @EnvironmentObject private var store: AppStore
     /// The store's session: it outlives this view, so leaving the chat keeps the connection.
     @ObservedObject private var model: BrowserBoxModel
+    /// The holder's browser mode: in Chrome mode the box's screen and its Watch / Take over are hidden.
+    @ObservedObject private var chrome: BrowserChromeModel
     private var bot: UUID { model.bot }
     /// The Desktop tab while the box's window draws the screen (the one web view is in the window then).
     private var shownInWindow: Bool { compact && model.inWindow }
+    private var chromeMode: Bool { model.chromeMode }
     /// The server's On/Off, offered while the box is off there.
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
@@ -413,6 +444,7 @@ struct BrowserBoxContent: View {
     init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, openWindow: (() -> Void)?) {
         self.botName = botName; self.server = server; self.compact = compact; self.openWindow = openWindow
         _model = ObservedObject(wrappedValue: model)
+        _chrome = ObservedObject(wrappedValue: model.chrome)
     }
 
     var body: some View {
@@ -423,8 +455,10 @@ struct BrowserBoxContent: View {
             } else if let state = model.state, state == .unavailable || state == .unknownBot {
                 Text(state.label).font(.callout).foregroundStyle(.secondary)
             } else {
+                if model.holdsBrowser { BrowserChromeSection(model: chrome) }
                 controls
-                screen
+                if !chromeMode { screen }
+                if let importProblem { Text(importProblem).font(.caption).foregroundStyle(.red) }
             }
             BrowserBoxSwitchNotes(model: serverSwitch)
             if let problem = model.problem { Text(problem).font(.caption).foregroundStyle(.red) }
@@ -461,7 +495,7 @@ struct BrowserBoxContent: View {
             HStack(spacing: 8) { buttons(state: state, link: link) }
             VStack(alignment: .leading, spacing: 6) { buttons(state: state, link: link) }
         }.controlSize(.small)
-        if !model.screenReachable {
+        if !model.screenReachable, !chromeMode {
             Text("The screen is shown only when this server is on this Mac or reached over SSH. Start, Stop and passwords still work.")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -469,10 +503,10 @@ struct BrowserBoxContent: View {
 
     @ViewBuilder private func buttons(state: BrowserBoxState?, link: BrowserBoxViewer.Link) -> some View {
         let opening = if case .opening = link { true } else { false }
-        if state == .stopped || state == .stopping {
+        if !chromeMode, state == .stopped || state == .stopping {
             Button("Start") { Task { await model.open(control: false) } }.disabled(opening || state == .stopping)
         }
-        if model.screenReachable, !shownInWindow, state == .running || state == .starting {
+        if !chromeMode, model.screenReachable, !shownInWindow, state == .running || state == .starting {
             switch link {
             case .controlling:
                 Button("Return to watching") { Task { await model.open(control: false) } }
@@ -490,7 +524,7 @@ struct BrowserBoxContent: View {
         }
         Button("Import passwords from Chrome export…") { choosePasswordsFile() }
             .disabled(state == nil || model.busy != nil)
-        if let openWindow { Button("Open Browser Box", systemImage: "arrow.up.forward.app") { openWindow() } }
+        if !chromeMode, let openWindow { Button("Open Browser Box", systemImage: "arrow.up.forward.app") { openWindow() } }
     }
 
     @ViewBuilder private var screen: some View {
@@ -519,7 +553,6 @@ struct BrowserBoxContent: View {
                     .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(link == .controlling ? Color.accentColor : AppColor.separator, lineWidth: link == .controlling ? 2 : 1) }
                     .accessibilityLabel("Browser Box screen")
             }
-            if let importProblem { Text(importProblem).font(.caption).foregroundStyle(.red) }
         }
         }
     }

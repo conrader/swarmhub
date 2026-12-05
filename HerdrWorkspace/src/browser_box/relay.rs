@@ -1,7 +1,10 @@
 //! The agent's browser tool: `swarmhub-herdr mcp-browser` pipes the agent's MCP stdio to the
 //! bridge's `browser.sock`, and the bridge relays it to the bot's box (Playwright MCP).
 
-use super::{Boxes, Service};
+use super::{
+    Boxes, ChromeTool, Service,
+    chrome::{self, Mode},
+};
 use crate::{Workspace, bots::Who};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,11 +19,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream, tcp, unix},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream, unix},
     sync::{Semaphore, mpsc},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 /// The longest JSON-RPC line either way (screenshots travel inline).
@@ -375,6 +378,7 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
     };
     let mut take_overs = crate::desktop::take_overs();
     loop {
+        let idle = relay.idle_at();
         tokio::select! {
             biased;
             line = box_lines.recv() => {
@@ -388,9 +392,11 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
                     return;
                 }
             }
+            () = until(idle) => relay.drop_if_idle(),
             line = client_lines.recv() => {
                 // The agent closed, or sent a line over 4 MiB: the session ends.
                 let Some((_, Line::Data(line))) = line else { return };
+                relay.drop_if_idle();
                 // A box that closed meanwhile is noticed before the message goes out.
                 while let Ok(line) = box_lines.try_recv() {
                     if !relay.from_box(line).await {
@@ -487,11 +493,66 @@ impl Drop for Reader {
     }
 }
 
+/// Waits until the moment, or forever without one.
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What keeps an upstream's browser: a count on the box, or the Chrome-mode tool (whose drop ends its session).
+enum UpstreamHold {
+    Box(#[allow(dead_code)] super::ToolHeld),
+    Chrome(ChromeTool),
+}
+
+/// The connection of the moment to the bot's browser tool: the box's door, or the Chrome-mode tool's stdio.
+/// Fields drop in order: the write half closes first, so the tool sees its input end.
 struct Upstream {
-    write: tcp::OwnedWriteHalf,
+    write: Box<dyn AsyncWrite + Send + Sync + Unpin>,
     connection: u64,
+    mode: Mode,
+    /// The last call sent or answer received: a Chrome-mode upstream idle for `IDLE` is let go.
+    last_call: Instant,
     _reader: Reader,
-    _held: super::ToolHeld,
+    hold: UpstreamHold,
+}
+
+/// How long a Chrome-mode upstream may idle before it is let go, so Chrome's "is being debugged" bar goes away.
+const IDLE: Duration = super::IDLE;
+
+/// The session path of a CDP endpoint URL (`/s/<64 lowercase hex>`), as Playwright's connectOverCDP errors echo it.
+const SESSION_PATH: &[u8] = b"/s/";
+
+/// Each `/s/<64 lowercase hex>` in a line from the Chrome-mode tool, as `/s/…`.
+fn mask_session(line: &[u8]) -> Vec<u8> {
+    let hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    let mut out = Vec::with_capacity(line.len());
+    let mut at = 0;
+    while at < line.len() {
+        let rest = &line[at..];
+        if rest.starts_with(SESSION_PATH)
+            && rest.len() >= SESSION_PATH.len() + 64
+            && rest[3..67].iter().all(hex)
+        {
+            out.extend_from_slice("/s/…".as_bytes());
+            at += SESSION_PATH.len() + 64;
+        } else {
+            out.push(line[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// A line from an upstream as the agent may see it: in Chrome mode, without the session's secret.
+fn masked(mode: Mode, line: Vec<u8>) -> Vec<u8> {
+    if mode == Mode::Chrome && line.windows(SESSION_PATH.len()).any(|w| w == SESSION_PATH) {
+        mask_session(&line)
+    } else {
+        line
+    }
 }
 
 /// What the box answered once, kept per image so later sessions need no box to open.
@@ -537,6 +598,19 @@ async fn send_line<W: AsyncWriteExt + Unpin>(write: &mut W, line: &[u8]) -> io::
     write.write_all(&bytes).await
 }
 
+/// A local answer to a tool call, built for its id.
+type Answer = Box<dyn Fn(&Value) -> Value + Send>;
+
+fn answer_with(text: &'static str) -> Option<Answer> {
+    Some(Box::new(
+        move |id: &Value| json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}}),
+    ))
+}
+
+fn refuse_with(text: &'static str) -> Option<Answer> {
+    Some(Box::new(move |id: &Value| tool_error(id, text)))
+}
+
 fn tool_error(id: &Value, text: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}],"isError":true}})
 }
@@ -551,7 +625,10 @@ fn failed(id: &Value, method: &str, text: &str) -> Value {
 }
 
 fn could_not_start(why: String) -> String {
-    if why.starts_with("The browser box could not start") || why == super::REMOVED {
+    if why.starts_with("The browser box could not start")
+        || why == super::REMOVED
+        || why == chrome::MODE_UNREADABLE
+    {
         why
     } else {
         format!("The browser box could not start: {why}")
@@ -602,6 +679,27 @@ impl Relay {
         send(&mut self.write, message).await.is_ok()
     }
 
+    /// What a call in flight is told when its upstream goes away.
+    fn lost_text(&self) -> &'static str {
+        match self.upstream.as_ref().map(|up| up.mode) {
+            Some(Mode::Chrome) => chrome::DISCONNECTED,
+            _ => STOPPED,
+        }
+    }
+
+    /// When an idle Chrome-mode upstream is let go: `IDLE` after its last call, while no call is in flight.
+    fn idle_at(&self) -> Option<Instant> {
+        let up = self.upstream.as_ref()?;
+        (up.mode == Mode::Chrome && self.pending.is_empty()).then(|| up.last_call + IDLE)
+    }
+
+    /// Lets go of a Chrome-mode upstream that idled for `IDLE` (nothing is owed: nothing is in flight).
+    fn drop_if_idle(&mut self) {
+        if self.idle_at().is_some_and(|at| at <= Instant::now()) {
+            self.upstream = None;
+        }
+    }
+
     /// Lets go of the box connection and answers every request it still owed; `owner` (the
     /// id of an answer too large to pass) gets `owner_text`, the rest `text`.
     async fn drop_upstream(&mut self, text: &str, owner: Option<(String, &str)>) -> bool {
@@ -641,6 +739,8 @@ impl Relay {
                         };
                     }
                 };
+                let mode = self.upstream.as_ref().map_or(Mode::Box, |up| up.mode);
+                let line = masked(mode, line);
                 let reply: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
                 if reply.get("method").is_none()
                     && let Some(id) = reply.get("id")
@@ -648,6 +748,9 @@ impl Relay {
                 {
                     // An answer is a use too: a long call is not idle when it ends.
                     self.boxes.touch(&self.bot);
+                    if let Some(up) = self.upstream.as_mut() {
+                        up.last_call = Instant::now();
+                    }
                     if request.method == "tools/list"
                         && let Some(tools) = reply.get("result")
                     {
@@ -663,12 +766,18 @@ impl Relay {
                 // A connection opened during a take-over (a tool list) is let go once nothing is owed.
                 sent && (!self.pending.is_empty() || self.let_go_while_taken().await)
             }
-            Line::Closed => self.drop_upstream(STOPPED, None).await,
+            Line::Closed => self.drop_upstream(self.lost_text(), None).await,
             Line::TooLong { head, tail } => {
                 // Stdio MCP servers are not restarted, so the agent's session stays: only the
                 // box connection goes, and the next call opens a new one.
-                match id_of_long_line(&head, &tail).map(|id| id.to_string()).filter(|id| self.pending.contains_key(id)) {
-                    Some(owner) => self.drop_upstream(STOPPED, Some((owner, TOO_LARGE))).await,
+                match id_of_long_line(&head, &tail)
+                    .map(|id| id.to_string())
+                    .filter(|id| self.pending.contains_key(id))
+                {
+                    Some(owner) => {
+                        self.drop_upstream(self.lost_text(), Some((owner, TOO_LARGE)))
+                            .await
+                    }
                     None => self.drop_upstream(TOO_LARGE, None).await,
                 }
             }
@@ -690,13 +799,8 @@ impl Relay {
     /// masked, it is no imported password), and any call attaches DevTools to the pages, which a captcha checks
     /// for. `browser_take_back`, or any call after the person wrote to the bot since taking over, ends the
     /// take-over (their screen goes back to watching, with a note).
-    fn take_over(&self, tool: &str) -> Option<Box<dyn Fn(&Value) -> Value + Send>> {
-        let answer = |text: &'static str| -> Option<Box<dyn Fn(&Value) -> Value + Send>> {
-            Some(Box::new(move |id: &Value| json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})))
-        };
-        let refuse = |text: &'static str| -> Option<Box<dyn Fn(&Value) -> Value + Send>> {
-            Some(Box::new(move |id: &Value| tool_error(id, text)))
-        };
+    fn take_over(&self, tool: &str) -> Option<Answer> {
+        let (answer, refuse) = (answer_with, refuse_with);
         let Some(since) = crate::desktop::controlled_since(&self.key) else {
             return if tool == TAKE_BACK { answer(NOT_TAKEN) } else { None };
         };
@@ -707,6 +811,41 @@ impl Relay {
         }
         crate::desktop::take_back(&self.key, format!("{} took the browser back.", crate::bots::notes::line(&name)));
         if tool == TAKE_BACK { answer(TOOK_BACK) } else { None }
+    }
+
+    /// Konrad's Pause in Chrome, in place of the box's take-over: every tool waits (a screenshot too, since the
+    /// tab is his while paused), and `browser_take_back` asks him in the app to switch Pause off.
+    fn take_over_chrome(&self, tool: &str) -> Option<Answer> {
+        let paused = self.boxes.chrome.status().paused;
+        match (paused, tool == TAKE_BACK) {
+            (true, true) => {
+                let (name, _) = self.boxes.asked(&self.bot, i64::MAX);
+                self.boxes.chrome.ask_unpause(&name);
+                answer_with(chrome::UNPAUSE_ASKED)
+            }
+            (true, false) => refuse_with(chrome::CHROME_PAUSED),
+            (false, true) => answer_with(NOT_TAKEN),
+            (false, false) => None,
+        }
+    }
+
+    /// The answer to a call that does not reach Chrome: no uploads, no fallback to the box while Chrome is
+    /// offline, and Konrad's Pause.
+    fn chrome_gate(&self, tool: &str) -> Option<Answer> {
+        if tool == "browser_file_upload" {
+            return refuse_with(chrome::NO_UPLOAD);
+        }
+        if !self.boxes.chrome.status().connected {
+            return refuse_with(chrome::NOT_CONNECTED);
+        }
+        self.take_over_chrome(tool)
+    }
+
+    /// Whether the upstream is a Chrome session that no longer holds the endpoint (`ChromeTool::current`).
+    fn chrome_session_ended(&self) -> bool {
+        self.upstream
+            .as_ref()
+            .is_some_and(|up| matches!(&up.hold, UpstreamHold::Chrome(tool) if !tool.current()))
     }
 
     /// Handles one line from the agent; false ends the session. Only a single JSON object is
@@ -746,17 +885,71 @@ impl Relay {
                 Some(TOOL_OFF.to_string())
             };
             if let Some(why) = refused {
+                // A Chrome session is not kept for a bot that may not use it.
+                if self
+                    .upstream
+                    .as_ref()
+                    .is_some_and(|up| up.mode == Mode::Chrome)
+                    && !self.drop_upstream(self.lost_text(), None).await
+                {
+                    return false;
+                }
                 return self.to_client(&tool_error(id, &why)).await;
             }
         }
-        if method == "tools/call" && let Some(id) = &id {
+        // Read once per tool call, and only there: the gate below and the connection (`reconnect`) use this one
+        // reading, so a call never mixes the box's gating with a Chrome upstream. A mode that cannot be read
+        // refuses the call; it is never taken as the box.
+        let mode = if method == "tools/call" {
+            match self.boxes.mode(&self.bot) {
+                Ok(mode) => Some(mode),
+                Err(why) => {
+                    return match &id {
+                        Some(id) => self.to_client(&tool_error(id, &why)).await,
+                        None => true,
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(mode) = mode
+            && let Some(id) = &id
+        {
+            // A switch of mode restarts the session: the other browser's calls in flight end, and the next
+            // connection replays `initialize`.
+            if self.upstream.as_ref().is_some_and(|up| up.mode != mode)
+                && !self.drop_upstream(STOPPED, None).await
+            {
+                return false;
+            }
             let tool = message["params"]["name"].as_str().unwrap_or_default().to_string();
-            if let Some(answer) = self.take_over(&tool) {
+            let answer = match mode {
+                Mode::Chrome => self.chrome_gate(&tool),
+                Mode::Box => self.take_over(&tool),
+            };
+            if let Some(answer) = answer {
                 return self.to_client(&answer(id)).await;
             }
+            // Its session was ended from outside (a switch away and back, an unpair, a new holder): a new one.
+            if self.chrome_session_ended() && !self.drop_upstream(chrome::DISCONNECTED, None).await
+            {
+                return false;
+            }
         }
-        if method == "tools/call" && id.is_none() && crate::desktop::controlled(&self.key) {
-            return true; // Nobody would hear why it was refused: dropped.
+        if let Some(mode) = mode
+            && id.is_none()
+        {
+            let held = match mode {
+                Mode::Chrome => {
+                    let status = self.boxes.chrome.status();
+                    !status.connected || status.paused
+                }
+                Mode::Box => crate::desktop::controlled(&self.key),
+            };
+            if held || self.upstream.as_ref().is_some_and(|up| up.mode != mode) {
+                return true; // Nobody would hear why it was refused: dropped.
+            }
         }
         match method.as_str() {
             "initialize" => {
@@ -797,20 +990,21 @@ impl Relay {
         // A write that fails finds a box that went away: one fresh connection is tried.
         for _ in 0..2 {
             if self.upstream.is_none()
-                && let Err(failed) = self.reconnect(box_lines).await
+                && let Err(failed) = self.reconnect(box_lines, mode).await
             {
                 why = could_not_start(failed);
                 break;
             }
             let Some(up) = self.upstream.as_mut() else { break };
             if send(&mut up.write, &message).await.is_ok() {
+                up.last_call = Instant::now();
                 self.pending.insert(id.to_string(), Pending { id: id.clone(), method: method.clone() });
                 if method == "tools/call" {
                     self.boxes.touch(&self.bot);
                 }
                 return true;
             }
-            if !self.drop_upstream(STOPPED, None).await {
+            if !self.drop_upstream(self.lost_text(), None).await {
                 return false;
             }
             why = could_not_start("the connection to the box was lost.".into());
@@ -818,19 +1012,61 @@ impl Relay {
         self.to_client(&failed(&id, &method, &why)).await
     }
 
-    /// Connects to the box (starting it if needed) and replays the session's opening to it.
-    async fn reconnect(&mut self, box_lines: &mut mpsc::Receiver<(u64, Line)>) -> Result<(), String> {
-        let stream = self.boxes.connect(&self.data, &self.bot, Service::Tool).await?;
-        // Taken only now that a box runs, so it counts on that box.
-        let held = self.boxes.tool(&self.bot);
+    /// Connects to the bot's browser tool in its mode (starting the box, or a Chrome-mode tool) and replays the
+    /// session's opening to it. `mode` is the one a tool call's gate used; other requests read it here.
+    async fn reconnect(
+        &mut self,
+        box_lines: &mut mpsc::Receiver<(u64, Line)>,
+        mode: Option<Mode>,
+    ) -> Result<(), String> {
+        let mode = match mode {
+            Some(mode) => mode,
+            None => self.boxes.mode(&self.bot)?,
+        };
+        let (write, read, hold): (
+            Box<dyn AsyncWrite + Send + Sync + Unpin>,
+            Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+            _,
+        ) = match mode {
+            Mode::Box => {
+                let stream = self
+                    .boxes
+                    .connect(&self.data, &self.bot, Service::Tool)
+                    .await?;
+                // Taken only now that a box runs, so it counts on that box.
+                let held = self.boxes.tool(&self.bot);
+                let (read, write) = stream.into_split();
+                (Box::new(write), Box::new(read), UpstreamHold::Box(held))
+            }
+            Mode::Chrome => {
+                // The tool already read its session's secret: what follows on its stdin is MCP.
+                let (stdin, stdout, tool) =
+                    self.boxes.start_chrome_tool(&self.data, &self.bot).await?;
+                (
+                    Box::new(stdin),
+                    Box::new(stdout),
+                    UpstreamHold::Chrome(tool),
+                )
+            }
+        };
         self.connections += 1;
         let connection = self.connections;
-        let (read, write) = stream.into_split();
-        let reader = Reader(tokio::spawn(read_lines(BufReader::new(read), connection, self.box_tx.clone())));
-        self.upstream = Some(Upstream { write, connection, _reader: reader, _held: held });
+        let reader = Reader(tokio::spawn(read_lines(
+            BufReader::new(read),
+            connection,
+            self.box_tx.clone(),
+        )));
+        self.upstream = Some(Upstream {
+            write,
+            connection,
+            mode,
+            last_call: Instant::now(),
+            _reader: reader,
+            hold,
+        });
         let replayed = self.replay(connection, box_lines).await;
         if replayed.is_err() {
-            self.drop_upstream(STOPPED, None).await;
+            self.drop_upstream(self.lost_text(), None).await;
         }
         replayed
     }
@@ -861,7 +1097,10 @@ impl Relay {
                             return Ok(reply.get("result").cloned());
                         }
                         // Anything else the box says meanwhile (logs) still reaches the agent.
-                        send_line(&mut self.write, &line).await.map_err(|_| lost())?;
+                        let mode = self.upstream.as_ref().map_or(Mode::Box, |up| up.mode);
+                        send_line(&mut self.write, &masked(mode, line))
+                            .await
+                            .map_err(|_| lost())?;
                     }
                     _ => return Err(lost()),
                 }

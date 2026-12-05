@@ -137,6 +137,10 @@ impl Owner {
     pub(crate) fn door_name(&self) -> String {
         self.name("door")
     }
+    /// The per-session Playwright MCP container of Konrad's Chrome mode (`Runtime::run_chrome_tool`).
+    pub(crate) fn chrome_name(&self) -> String {
+        self.name("chrome")
+    }
     pub(crate) fn network_name(&self) -> String {
         self.name("net")
     }
@@ -194,7 +198,7 @@ fn kind_for(role: &str) -> &'static str {
     match role {
         "net" => "network",
         "profile" => "volume",
-        "door" | "box" => "container",
+        "door" | "box" | "chrome" => "container",
         _ => unreachable!("unsupported Browser Box role"),
     }
 }
@@ -378,6 +382,12 @@ impl Runtime {
             current = self.inspect_owned(owner, role).await?;
         }
         Ok(true)
+    }
+
+    /// Removes the bot's Chrome-mode tool container, if any. Not part of `cleanup`: the box's own stops (idle,
+    /// a new start) leave a Chrome session alone.
+    pub(crate) async fn remove_chrome_tool(&self, owner: &Owner) -> Result<bool, String> {
+        self.remove_owned(owner, "chrome", true).await
     }
 
     pub(crate) async fn cleanup(

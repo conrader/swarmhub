@@ -186,7 +186,8 @@ private func id(_ bot: Bot) -> String { bot.id.uuidString.lowercased() }
     try await Task.sleep(for: .milliseconds(450))
     tab.cancel(); window.cancel()
     _ = await (tab.value, window.value)
-    let reads = MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "GET" }.count
+    // The box's reads only (each loop also reads the Chrome mode, `/api/browser-chrome`).
+    let reads = MockHTTPProtocol.recorded(host).filter { $0.httpMethod == "GET" && $0.url?.path != "/api/browser-chrome" }.count
     // One loop reads about five times in 450 ms; two would read about ten.
     #expect(reads >= 2 && reads <= 6, "\(reads)")
 }
