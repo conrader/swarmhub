@@ -145,3 +145,16 @@ actor EndingBackend: AgentBackend {
     #expect(TurnOutcome.footer(state: .finished, why: "later", ambiguous: false, empty: true) == "Delivered with a later message")
     #expect(TurnOutcome.footer(state: .finished, why: nil, ambiguous: false, empty: false) == nil && TurnOutcome.footer(state: nil, why: nil, ambiguous: false, empty: true) == nil)
 }
+
+@Test func directMessageHistoryContentionRequiresAnExplicitDeliveryOutcome() {
+    let busy = Data(#"{"kind":"history_busy","outcome":"not_sent","error":"History is busy. Try again."}"#.utf8)
+    let refused = HerdrClient.failure(status: 409, body: busy, sendingTask: true)
+    #expect(refused == .notDelivered("History is busy. Try again."))
+    #expect(!TurnOutcome.classify(error: refused).ambiguous)
+
+    let uncertain = Data(#"{"outcome":"unconfirmed","error":"Check the conversation."}"#.utf8)
+    let afterDispatch = HerdrClient.failure(status: 502, body: uncertain, sendingTask: true)
+    #expect(afterDispatch == .unconfirmedDelivery)
+    #expect(TurnOutcome.classify(error: afterDispatch).ambiguous)
+    #expect(HerdrClient.failure(status: 409, body: busy) == .http(409, "History is busy. Try again."))
+}
