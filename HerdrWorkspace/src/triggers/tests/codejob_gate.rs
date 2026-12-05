@@ -275,8 +275,19 @@ fn closed_small_window_uses_ordinary_waiting_retention() {
 #[test]
 fn explicit_codejob_delivery_keys_distinguish_same_summary_and_dedup_replays() {
     let (_scratch, history) = testing::journal(&["Infra"]);
-    let mut trigger = webhook(&history, "Infra", "Jobs", None);
-    trigger.cooldown_secs = 300;
+    let trigger = webhook(&history, "Infra", "Jobs", None);
+    // Ingress reloads the trigger, so persist the cooldown before sending deliveries.
+    set_limits(
+        &history.db().unwrap(),
+        trigger.id,
+        &TriggerLimits {
+            cooldown_secs: Some(300),
+            ..Default::default()
+        },
+        T0,
+    )
+    .unwrap()
+    .unwrap();
     for n in 0..6 {
         let body = json!({
             "message": "source: sb-codejob-watch",
