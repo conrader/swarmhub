@@ -1975,7 +1975,7 @@ pub(crate) fn receive_webhook(
     }
     let redacted = webhooks::redacted_json(raw);
     let (dedupe_key, severity, summary) = webhooks::parse_event(headers, &redacted);
-    let source = webhooks::event_source(raw, &summary);
+    let source = webhooks::event_source(&redacted, &summary);
     if trigger.enabled && !trigger.circuit_open && !webhooks::source_accepted(&config, source.as_deref()) {
         let why = format!(
             "Ignored: source \"{}\" is not in this trigger's accept_sources.",
@@ -2011,7 +2011,7 @@ pub(crate) fn receive_webhook(
         )?;
         return Ok(Hooked::Ignored(id));
     }
-    let codejob = source.is_some_and(|s| s.to_ascii_lowercase().starts_with("sb-codejob"));
+    let codejob = source.as_deref().is_some_and(webhooks::is_codejob_source);
     Ok(Hooked::Fired(record_event(
         ctx, &trigger, &dedupe_key, severity, &summary, &redacted, codejob.then_some(raw),
     )?))

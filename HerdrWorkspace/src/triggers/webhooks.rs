@@ -225,7 +225,7 @@ pub(crate) fn filters_match(filters: &[WebhookFilter], payload: &Value) -> bool 
     })
 }
 
-/// Who sent an event: its explicit source or a first line `source: X` in the summary or message.
+/// Who sent an event: its explicit source, a summary source line, or a legacy job message source.
 pub(crate) fn event_source(payload: &Value, summary: &str) -> Option<String> {
     fn first_line(text: &str) -> Option<&str> {
         let (key, value) = text.lines().next()?.trim().split_once(':')?;
@@ -233,8 +233,14 @@ pub(crate) fn event_source(payload: &Value, summary: &str) -> Option<String> {
     }
     payload.get("source").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
         .or_else(|| first_line(summary))
-        .or_else(|| first_line(payload.get("message")?.as_str()?))
+        .or_else(|| {
+            first_line(payload.get("message")?.as_str()?).filter(|source| is_codejob_source(source))
+        })
         .map(str::to_owned)
+}
+
+pub(super) fn is_codejob_source(source: &str) -> bool {
+    source.to_ascii_lowercase().starts_with("sb-codejob")
 }
 
 /// True when the trigger acts on events from `source`: it lists no sources, or this one (any letter case).
@@ -495,6 +501,16 @@ pub(crate) fn redacted_json(payload: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_legacy_codejob_messages_supply_a_source_when_summary_is_present() {
+        let source = |message| event_source(&json!({"message": message}), "Run completed");
+        assert_eq!(
+            source("source: sb-codejob-watch\nJob completed").as_deref(),
+            Some("sb-codejob-watch")
+        );
+        assert_eq!(source("source: whatsapp\nNew message"), None);
+    }
 
     #[test]
     fn hmac_verification_redaction_and_event_parsing_work() {
