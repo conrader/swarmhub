@@ -398,7 +398,11 @@ async fn update(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes
         verify_registration(&w, &mut wanted).await?;
         let bot = save_update(&w.history, &wanted)?;
         desk::kick();
-        Ok(Json(json!({"bot":bot})).into_response())
+        let mut answer = json!({"bot":bot});
+        if let Some(role) = wanted.verified_role {
+            answer["reviewed_role"] = json!(role);
+        }
+        Ok(Json(answer).into_response())
     }.await)
 }
 

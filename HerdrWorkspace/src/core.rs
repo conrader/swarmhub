@@ -827,7 +827,17 @@ impl Core {
             "expected_core": role.core, "terminal": agent.address, "created_ms": agent.created_ms,
             "launch_key": key, "expected_command_sha256": role.command_sha256, "text": task, "if": state,
         });
-        self.rpc::<TerminalSend>(REVIEWED_SEND, params, 135, true).await.map(|reply| reply.delivery)
+        #[derive(Deserialize)]
+        struct Accepted {
+            accepted: bool,
+            #[serde(flatten)]
+            delivery: Delivery,
+        }
+        let reply: Accepted = self.rpc(REVIEWED_SEND, params, 135, true).await?;
+        if !reply.accepted {
+            return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        Ok(reply.delivery)
     }
 
     /// Type into a live terminal only while it is actively working (mid-turn steer).
@@ -1335,6 +1345,45 @@ mod tests {
             methods.push("terminal.keys");
         }
         json!({"generation":1,"version":"fixture","core":{"id":"core"},"methods":methods})
+    }
+
+    #[tokio::test]
+    async fn reviewed_launch_pins_core_and_command_and_requires_receipt_proof() {
+        let role = crate::bot_agent_settings::ReviewedRole {
+            bot: "approved".into(), core: "approved-core".into(), template: "reviewed".into(),
+            program: "claude".into(), command_sha256: "a".repeat(64),
+        };
+        let base: Hello = serde_json::from_value(hello(false)).unwrap();
+        assert!(!base.supports_reviewed_role());
+        for (proof, accepted) in [("a".repeat(64), true), ("b".repeat(64), false)] {
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let server = tokio::spawn(async move {
+                let mut stream = BufReader::new(connections.recv().await.unwrap());
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(call["method"], REVIEWED_RUN);
+                assert_eq!(call["params"]["expected_core"], "approved-core");
+                assert_eq!(call["params"]["expected_command_sha256"], "a".repeat(64));
+                assert_eq!(call["params"]["env"][crate::agent::TOOL_REVIEW_ENV], "1");
+                assert_eq!(call["params"]["env"][crate::bot_agent_settings::AUTO_ENV], "");
+                let mut agent = terminal("idle", 1);
+                agent["template"] = json!("reviewed");
+                agent["labels"][LAUNCH_LABEL] = json!("fixture");
+                agent["labels"][REVIEWED_LABEL] = json!(proof);
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":agent});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            });
+            let core = Core(PathBuf::new());
+            let result = CONNECTIONS.scope(connect, core.launch("approved".into(),
+                LaunchSource::Reviewed { role: role.clone(), task: None }, LaunchEnv {
+                    auto_mode: false, review_every_tool: true, key: "fixture", journal: "/fixture/journal",
+                    approval_socket: "/fixture/socket", vault_session: None, model: None, results: None,
+                    opencode_first_task: None, helper: None, workspace: Some("/fixture"),
+                })).await;
+            assert_eq!(result.is_ok(), accepted);
+            server.await.unwrap();
+        }
     }
 
     async fn terminal_send(

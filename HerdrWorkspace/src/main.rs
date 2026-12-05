@@ -973,7 +973,7 @@ struct AgentView<'a> {
 impl<'a> AgentView<'a> {
     fn new(
         w: &Workspace,
-        core: &str,
+        hello: &core::Hello,
         terminal: &'a core::Terminal,
         parent: Option<helpers::ParentRef>,
     ) -> Self {
@@ -983,7 +983,9 @@ impl<'a> AgentView<'a> {
             vault_session_stale: terminal.state == "live" && terminal.launch_key().is_some()
                 && w.vault.as_ref().is_some_and(|v| v.predates_session_credentials(terminal.created_ms)),
             launch_status: codex_agent::stream::launch_status(history, terminal.launch_key()),
-            reviewed_role: bot_agent_settings::delivery(w, terminal, Some(core), None).ok().flatten(),
+            reviewed_role: hello.supports_reviewed_role()
+                .then(|| bot_agent_settings::delivery(w, terminal, Some(&hello.core.id), None).ok().flatten())
+                .flatten(),
             opencode_api: terminal.uses_opencode_api(),
             bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.db().ok()?, key) {
                 Ok(bots::Who::Bot(bot)) => Some(bot.id),
@@ -1038,7 +1040,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         })
         // A helper that has ended leaves the roster; its conversation stays in the history.
         .filter(|(terminal, helper)| helper.is_none() || terminal.state == "live")
-        .map(|(terminal, helper)| AgentView::new(&w, &hello.core.id, terminal, helper.cloned().flatten()))
+        .map(|(terminal, helper)| AgentView::new(&w, &hello, terminal, helper.cloned().flatten()))
         .collect();
     let timezone = {
         let db = w.history.db()?;
@@ -1305,6 +1307,16 @@ async fn launch_agent(
             || role.core != hello.core.id || body.expected_core.as_deref() != Some(role.core.as_str())
             || !role.matches(&template, &catalog)
             || !service::review_program_enabled(role.program.clone()).await
+        {
+            return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        let current = w.core.identify().await?;
+        if current.core.id != role.core || !current.supports_reviewed_role() {
+            return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        let db = w.history.db()?;
+        if !bots::one(&db, &role.bot).map_err(StoreError::from)?.is_some_and(|bot|
+            bot.agent_name == body.name && bot.template == role.template && (!body.warm || !bot.sleeping))
         {
             return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
         }

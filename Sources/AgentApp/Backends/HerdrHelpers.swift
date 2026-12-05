@@ -498,11 +498,11 @@ extension HerdrClient {
     }
 
     func registerReviewedBot(_ role: BotAgentSettings.ReviewedRole, name: String, agentName: String) async throws {
-        struct Answer: Decodable { let bot: TeamMember }
+        struct Answer: Decodable { let bot: TeamMember; let reviewedRole: BotAgentSettings.ReviewedRole }
         let answer: Answer = try await post("/api/bots/\(role.bot)", [
             "name": name, "agent_name": agentName, "template": role.template, "expected_tool_review": true,
         ])
-        guard answer.bot.id == role.bot, answer.bot.template == role.template, answer.bot.agentName == agentName else {
+        guard answer.reviewedRole == role, answer.bot.id == role.bot, answer.bot.template == role.template, answer.bot.agentName == agentName else {
             throw BackendError.unavailable("The workspace did not acknowledge the approved bot registration.")
         }
     }

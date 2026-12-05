@@ -2307,7 +2307,7 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
             if self.headers.get("Authorization") != "Bearer " + token:
                 self.send_error(403)
             elif route == "/api/workspace":
-                self.reply(dict(core="qa", agents=[agent], bot_workspaces=True, templates=[dict(name="reviewed", supports_tool_review=True, tool_review_program="claude")] if proposals_only else []))
+                self.reply(dict(core="qa", agents=[agent], bot_workspaces=True, reviewed_roles_v1=True, templates=[dict(name="reviewed", supports_tool_review=True, tool_review_program="claude", tool_review_command_sha256="a"*64)] if proposals_only else []))
             elif route == "/api/ais" and proposals_only:
                 self.reply(dict(programs=[dict(id="claude", name="Claude", installed=True, template_written=True, how="fixture")]))
             elif route == "/api/project-command-rules":
@@ -2325,8 +2325,17 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert body["review_every_tool"] is True
                 tool_reviews.add(self.path.rsplit("/", 1)[1])
-                assert body["expected_role"] == dict(bot=self.path.rsplit("/", 1)[1], template="reviewed", program="claude", core="qa")
+                assert body["expected_role"] == dict(bot=self.path.rsplit("/", 1)[1], template="reviewed", program="claude", core="qa", command_sha256="a"*64)
                 self.reply(dict(auto_mode=False, review_every_tool=True, reviewed_role=body["expected_role"]))
+                return
+            if self.path.startswith("/api/bots/") and proposals_only and self.headers.get("Authorization") == "Bearer " + token:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert body["expected_tool_review"] is True
+                self.reply(dict(bot=dict(id=self.path.rsplit("/", 1)[1], name=body["name"], agent_name=body["agent_name"],
+                                         template=body["template"], model="", instructions="", projects=[], main=False,
+                                         takes_messages=True, takes_initiative=True, notifications=True),
+                                     reviewed_role=dict(bot=self.path.rsplit("/", 1)[1], template=body["template"],
+                                                        program="claude", core="qa", command_sha256="a"*64)))
                 return
             if self.path == "/api/attention/ci/7/review" and self.headers.get("Authorization") == "Bearer " + token:
                 reviewed.append(7)

@@ -203,6 +203,13 @@ impl ReviewedRole {
         }).optional()
     }
 
+    fn save(&self, db: &Connection) -> Result<(), StoreError> {
+        let value = serde_json::to_string(self).map_err(|_| StoreError)?;
+        db.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+            params![Self::key(&self.bot), value]).map_err(StoreError::from)?;
+        Ok(())
+    }
+
     pub(crate) fn command_digest(command: &str) -> String {
         format!("{:x}", Sha256::digest(command.as_bytes()))
     }
@@ -309,7 +316,11 @@ fn delivery_policy(
     let saved_owner = launch.as_ref().and_then(|row| row.0.as_deref());
     // An old launch can lack a stored owner. The explicit work item and runtime name still identify its policy.
     let mut role = None;
-    for id in [owner, named_id, saved_owner].into_iter().flatten() {
+    for (index, id) in [owner, named_id, saved_owner].into_iter().enumerate() {
+        let Some(id) = id else { continue };
+        if (index > 0 && owner == Some(id)) || (index > 1 && named_id == Some(id)) {
+            continue;
+        }
         let settings = for_bot(db, id)?;
         if let Some(binding) = settings.reviewed_role {
             let Some((saved_owner, saved_core, address, created, review, auto)) = &launch else { return Err(invalid()) };
@@ -441,9 +452,7 @@ async fn save(
                 {
                     return Err(ApiError::Conflict(ROLE_UNAVAILABLE));
                 }
-                let value = serde_json::to_string(role).map_err(|_| StoreError)?;
-                tx.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
-                    params![ReviewedRole::key(&bot), value]).map_err(StoreError::from)?;
+                role.save(&tx)?;
             }
         }
         match &body {
@@ -601,6 +610,46 @@ pub(crate) fn auto_writable_dirs_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_and_delivery_require_the_same_durable_reviewed_role() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::history::migrate(&db, Some("UTC")).unwrap();
+        let id = "10000000-0000-4000-8000-000000000001";
+        let role = ReviewedRole { core: "core".into(), bot: id.into(), template: "reviewed".into(),
+            program: "claude".into(), command_sha256: "a".repeat(64) };
+        let mut wanted = bots::Registration { id: id.into(), name: Some("Approved".into()),
+            agent_name: Some("approved-agent".into()), template: Some(role.template.clone()),
+            expected_tool_review: true, ..Default::default() };
+        db.execute("INSERT INTO bot_agent_settings(bot,review_every_tool,auto_mode) VALUES(?1,1,0)", [id]).unwrap();
+        assert!(bots::register(&db, &wanted, 1).unwrap().is_err());
+        role.save(&db).unwrap();
+        role.save(&db).unwrap();
+        assert_eq!(for_bot(&db, id).unwrap().reviewed_role, Some(role.clone()));
+        wanted.verified_role = Some(ReviewedRole { core: "stale".into(), ..role.clone() });
+        assert!(bots::register(&db, &wanted, 1).unwrap().is_err());
+        wanted.verified_role = Some(role.clone());
+        wanted.template = Some("codex".into());
+        assert!(bots::register(&db, &wanted, 1).unwrap().is_err());
+        wanted.template = Some(role.template.clone());
+        assert!(bots::register(&db, &wanted, 1).unwrap().is_ok());
+
+        let mut view = serde_json::json!({"address":"t1","created_ms":42,"name":"approved-agent",
+            "template":"reviewed","state":"live","labels":{"swarmhub.launch":"key"}});
+        let terminal = |view: &serde_json::Value| serde_json::from_value::<crate::core::Terminal>(view.clone()).unwrap();
+        assert!(delivery_policy(&db, &terminal(&view), Some("core"), Some(id)).is_err());
+        db.execute("INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,launch_key,parent_bot_id,launch_tool_review,launch_auto)
+                    VALUES('core','t1',42,'approved-agent','task','sent','',1,'key',?1,0,0)", [id]).unwrap();
+        view["labels"][crate::core::REVIEWED_LABEL] = serde_json::json!(role.command_sha256);
+        assert!(delivery_policy(&db, &terminal(&view), Some("core"), Some(id)).is_err());
+        db.execute("UPDATE journal SET launch_tool_review=1 WHERE launch_key='key'", []).unwrap();
+        let agent = terminal(&view);
+        assert_eq!(delivery_policy(&db, &agent, Some("core"), Some(id)).unwrap(), Some(role));
+        assert!(delivery_policy(&db, &agent, Some("restarted"), Some(id)).is_err());
+        assert!(delivery_policy(&db, &agent, Some("core"), Some("different-bot")).is_err());
+        view["created_ms"] = serde_json::json!(43);
+        assert!(delivery_policy(&db, &terminal(&view), Some("core"), Some(id)).is_err());
+    }
 
     #[test]
     fn auto_mode_is_on_until_the_person_turns_it_off() {

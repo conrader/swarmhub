@@ -10,17 +10,14 @@ def exercise(root, bridge, request, until):
     policy_url = "/api/bot-agent-settings/" + owner
     assert request(policy_url)["review_every_tool"] is False
     request(policy_url, {"auto_mode": True})
-    role = dict(bot=owner, program="claude", template="standard-claude", core=request("/api/workspace")["core"])
-    edit = dict(review_every_tool=True, expected_role=role)
-    managed = root / "config/herdr-core/templates/swarmhub-claude.md"
-    # Core still offers the custom template, but the managed program is disabled.
-    request(policy_url, edit, status=409)
+    workspace = request("/api/workspace")
+    assert workspace["reviewed_roles_v1"] is False
+    template = next(t for t in workspace["templates"] if t["name"] == "standard-claude")
+    role = dict(bot=owner, program="claude", template=template["name"], core=workspace["core"],
+                command_sha256=template["tool_review_command_sha256"])
+    request(policy_url, dict(review_every_tool=True, expected_role=role), status=409)
     assert not request(policy_url)["review_every_tool"]
-    managed.write_bytes(managed.with_name("standard-claude.md").read_bytes())
-    request(policy_url, dict(edit, expected_role=dict(role, template="standard-codex")), status=409)
-    assert not request(policy_url)["review_every_tool"]
-    settings = request(policy_url, edit)
-    assert settings["reviewed_role"] == role
+    settings = request(policy_url, {"review_every_tool": True})
     assert settings["review_every_tool"] and not settings["auto_mode"]
     request(policy_url, {"auto_mode": True}, status=409)
     request("/api/agents", {"name":"blocked", "template":"fixture", "task":"Start",
@@ -33,11 +30,10 @@ def exercise(root, bridge, request, until):
     request("/api/agents", dict(name="unconfirmed", template="standard-claude", task="Start",
                                 workspace_id=other, expected_tool_review=True), status=409)
     refused = request("/api/bots", {"bots": [dict(id=other, name="Unconfirmed", expected_tool_review=True)]}, status=422)
-    assert "per-tool approval" in refused["error"]
-    managed.unlink()
-    request("/api/agents", dict(name="disabled", template="standard-claude", task="Start",
-                                workspace_id=owner, expected_tool_review=True), status=409)
-    managed.write_bytes(managed.with_name("standard-claude.md").read_bytes())
+    assert "per-tool review" in refused["error"]
+    request("/api/agents", dict(name="unconfirmed", template="standard-claude", task="Start",
+                                workspace_id=owner, expected_tool_review=True, expected_reviewed_role=True,
+                                expected_core=workspace["core"]), status=409)
     protected = request("/api/agents", {"name":"reviewed", "template":"standard-claude", "task":"Start",
                                        "workspace_id":owner, "expected_tool_review":True}, status=201)
     assert protected["launch_tool_review"]

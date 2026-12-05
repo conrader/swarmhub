@@ -405,7 +405,7 @@ struct HerdrClient: Sendable {
         if let modelID { body["model_id"] = modelID }
         if !projects.isEmpty { body["projects"] = projects }
         if let workspaceID { body["workspace_id"] = workspaceID.uuidString.lowercased() }
-        body["expected_core"] = expectedCore
+        if expectedReviewedRole != nil || !files.isEmpty { body["expected_core"] = expectedCore }
         let agent: Agent
         if !files.isEmpty {
             agent = try await postFileTask("/api/agents/with-files", body, files: files)

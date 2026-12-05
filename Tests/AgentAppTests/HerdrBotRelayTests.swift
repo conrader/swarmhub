@@ -341,7 +341,8 @@ func vacatingASavedMainRoleLeavesItsServerWithoutAMain(deleteOwner: Bool) throws
     #expect(reopened.herdrTemplate(for: approved) == "guarded")
     #expect(try reopened.herdrBackend(for: approved).client.expectsToolReview)
     let posts = MockHTTPProtocol.recorded(URL(string: server.address)!.host!).filter { $0.httpMethod == "POST" }
-    #expect(posts.compactMap(\.url?.path) == ["/api/bot-agent-settings/" + approved.id.uuidString.lowercased()])
+    let id = approved.id.uuidString.lowercased()
+    #expect(posts.compactMap(\.url?.path) == ["/api/bot-agent-settings/" + id, "/api/bots/" + id])
     #expect(approved.persona == "Prepare invoices.")
     #expect(reopened.pendingHerdrBots(for: main).isEmpty)
     reopened.defaults.removeObject(forKey: AppStore.herdrHandledRequestsKey)
@@ -404,32 +405,48 @@ func vacatingASavedMainRoleLeavesItsServerWithoutAMain(deleteOwner: Bool) throws
 private enum ReviewFixture: CaseIterable, Equatable, Sendable {
     case available, codexOnly, broken, notInstalled, disabled, unknownCapability, inventoryOffline, workspaceOffline
     case removedAtCreate, replacedAtCreate, disabledAtCreate, writeRefused, unconfirmed, wrongID, wrongTemplate, autoEnabled
+    case oldCore, coreChanged, commandChanged, registrationRefused
 }
 
 @MainActor private func reviewFixture(_ store: AppStore, _ mode: ReviewFixture) -> HerdrServer {
     let mock = MockHTTPProtocol.serve { request in
         let path = request.url!.path
         let count = MockHTTPProtocol.recorded(request.url!.host!).filter { $0.url?.path == path }.count
+        let digest = String(repeating: "a", count: 64)
         switch path {
         case "/api/workspace":
             if mode == .workspaceOffline { return (503, [:]) }
-            var guarded: [String: Any] = ["name": "guarded", "supports_tool_review": true, "tool_review_program": "reviewer"]
+            var guarded: [String: Any] = ["name": "guarded", "supports_tool_review": true, "tool_review_program": "reviewer",
+                                           "tool_review_command_sha256": digest]
+            if mode == .commandChanged && count > 1 { guarded["tool_review_command_sha256"] = String(repeating: "b", count: 64) }
             if mode == .unknownCapability { guarded.removeValue(forKey: "supports_tool_review") }
             if mode == .broken { guarded["error"] = "Could not load template" }
             if mode == .replacedAtCreate && count > 1 { guarded["name"] = "other-guarded" }
             let codex: [String: Any] = ["name": "swarmhub-codex", "runtime": ["harness": "Codex"], "supports_tool_review": false]
             let templates = mode == .codexOnly || (mode == .removedAtCreate && count > 1) ? [codex] : [codex, guarded]
-            return (200, ["core": "fixture", "bot_workspaces": true, "agents": [], "templates": templates])
+            return (200, ["core": mode == .coreChanged && count > 1 ? "new-core" : "fixture",
+                          "reviewed_roles_v1": mode != .oldCore, "bot_workspaces": true, "agents": [], "templates": templates])
         case "/api/ais":
             if mode == .inventoryOffline { return (503, [:]) }
             return (200, ["programs": [["id": "reviewer", "name": "Fixture Review", "how": "",
                                        "installed": mode != .notInstalled,
                                        "template_written": mode != .disabled && !(mode == .disabledAtCreate && count > 1)]]])
         default:
+            if request.httpMethod == "POST", path.hasPrefix("/api/bots/") {
+                if mode == .registrationRefused { return (409, [:]) }
+                guard let data = request.bodyData, let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let name = body["name"] as? String, let agentName = body["agent_name"] as? String,
+                      body["template"] as? String == "guarded", body["expected_tool_review"] as? Bool == true else { return (400, [:]) }
+                return (200, ["bot": ["id": request.url!.lastPathComponent, "name": name, "agent_name": agentName,
+                                      "template": "guarded", "model": "", "instructions": "", "projects": [],
+                                      "main": false, "takes_messages": true, "takes_initiative": true, "notifications": true],
+                              "reviewed_role": ["bot": request.url!.lastPathComponent, "template": "guarded",
+                                                "program": "reviewer", "core": "fixture", "command_sha256": digest]])
+            }
             guard request.httpMethod == "POST", path.hasPrefix("/api/bot-agent-settings/") else { return (404, [:]) }
             guard let data = request.bodyData, let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   var role = body["expected_role"] as? [String: String], body["review_every_tool"] as? Bool == true,
-                  role == ["bot": request.url!.lastPathComponent, "program": "reviewer", "template": "guarded", "core": "fixture"] else { return (400, [:]) }
+                  role == ["bot": request.url!.lastPathComponent, "program": "reviewer", "template": "guarded", "core": "fixture", "command_sha256": digest] else { return (400, [:]) }
             if mode == .writeRefused { return (409, [:]) }
             if mode == .wrongID { role["bot"] = UUID().uuidString.lowercased() }
             if mode == .wrongTemplate { role["template"] = "swarmhub-codex" }
@@ -460,7 +477,7 @@ private enum ReviewFixture: CaseIterable, Equatable, Sendable {
     let offers = try? await store.reviewedRuntimes(on: server)
     let selected = store.reviewedRuntime(for: pending.request, manager: main, in: offers ?? [])
     switch mode {
-    case .inventoryOffline, .workspaceOffline:
+    case .inventoryOffline, .workspaceOffline, .oldCore:
         #expect(offers == nil && selected == nil)
     case .unknownCapability, .codexOnly, .broken, .notInstalled, .disabled:
         #expect(selected == nil)
@@ -475,7 +492,11 @@ private enum ReviewFixture: CaseIterable, Equatable, Sendable {
         let created = try #require(bot)
         #expect(created.requiresToolReview == true && store.herdrTemplate(for: created) == "guarded")
         #expect(store.herdrModel(for: created) == HerdrModelChoice.recommended)
-        #expect(posts.compactMap(\.url?.path) == ["/api/bot-agent-settings/" + created.id.uuidString.lowercased()])
+        let id = created.id.uuidString.lowercased()
+        #expect(created.reviewedRole?.bot == id)
+        #expect(posts.compactMap(\.url?.path) == ["/api/bot-agent-settings/" + id, "/api/bots/" + id])
+    case .registrationRefused:
+        #expect(posts.count == 2 && posts.last?.url?.path.hasPrefix("/api/bots/") == true)
     case .writeRefused, .unconfirmed, .wrongID, .wrongTemplate, .autoEnabled:
         #expect(posts.count == 1 && posts.first?.url?.path.hasPrefix("/api/bot-agent-settings/") == true)
     default:
@@ -505,4 +526,60 @@ private enum ReviewFixture: CaseIterable, Equatable, Sendable {
         }
     }
     #expect(MockHTTPProtocol.recorded(mock.host).compactMap(\.httpMethod) == ["GET"])
+}
+
+
+@Test(arguments: [false, true]) func sensitiveReuseRequiresTheExactBotBinding(_ matches: Bool) async throws {
+    let owner = "10000000-0000-4000-8000-000000000001"
+    let hash = String(repeating: "a", count: 64)
+    let binding = HerdrClient.BotAgentSettings.ReviewedRole(bot: owner, template: "guarded", program: "claude", core: "fixture", commandSha256: hash)
+    let mock = MockHTTPProtocol.serve { _ in
+        let actual: [String: String] = ["bot": matches ? owner : "another-bot", "template": "guarded",
+                                        "program": "claude", "core": "fixture", "command_sha256": hash]
+        let agent: [String: Any] = ["name": "reviewed-agent", "address": "t1", "created_ms": 1,
+                                    "template": "guarded", "state": "live", "launch_tool_review": true, "reviewed_role": actual]
+        return (200, ["core": "fixture", "reviewed_roles_v1": true, "templates": [], "agents": [agent]])
+    }
+    let client = HerdrClient(baseURL: URL(string: "http://" + mock.host)!, token: "fixture",
+                             expectsToolReview: true, expectedReviewedRole: binding, session: mock.session)
+    if matches {
+        guard case .running = try await client.warm(name: "reviewed-agent", template: "guarded") else {
+            Issue.record("Expected to reuse the approved session")
+            return
+        }
+    } else {
+        await #expect(throws: HerdrClient.Failure.http(409, "This session is not the bot’s approved reviewed launch.")) {
+            _ = try await client.warm(name: "reviewed-agent", template: "guarded")
+        }
+    }
+    #expect(MockHTTPProtocol.recorded(mock.host).compactMap(\.httpMethod) == ["GET"])
+}
+
+
+@Test(arguments: [false, true]) func sensitiveJSONLaunchPinsTheApprovedCoreAndBot(_ warm: Bool) async throws {
+    let owner = try #require(UUID(uuidString: "10000000-0000-4000-8000-000000000001"))
+    let bot = owner.uuidString.lowercased()
+    let hash = String(repeating: "a", count: 64)
+    let binding = HerdrClient.BotAgentSettings.ReviewedRole(bot: bot, template: "guarded", program: "claude", core: "fixture", commandSha256: hash)
+    let mock = MockHTTPProtocol.serve { request in
+        guard let data = request.bodyData, let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              body["expected_core"] as? String == "fixture", body["workspace_id"] as? String == bot,
+              body["expected_tool_review"] as? Bool == true, body["expected_reviewed_role"] as? Bool == true,
+              warm ? body["warm"] as? Bool == true : body["task"] as? String == "Synthetic task" else {
+            return (400, [:])
+        }
+        let role = ["bot": bot, "template": "guarded", "program": "claude", "core": "fixture", "command_sha256": hash]
+        return (201, ["name": "reviewed-agent", "address": "t1", "created_ms": 1, "state": "live",
+                      "template": "guarded", "launch_tool_review": true, "reviewed_role": role])
+    }
+    let client = HerdrClient(baseURL: URL(string: "http://" + mock.host)!, token: "fixture",
+                             expectsToolReview: true, expectedReviewedRole: binding, session: mock.session)
+    await #expect(throws: HerdrClient.Failure.http(409, "The approved review workspace or template changed.")) {
+        _ = try await client.launch(name: "reviewed-agent", template: "guarded", task: nil, profileID: nil,
+                                    workspaceID: owner, expectedCore: "replacement-core")
+    }
+    let agent = try await client.launch(name: "reviewed-agent", template: "guarded", task: warm ? nil : "Synthetic task",
+                                        profileID: nil, workspaceID: owner, expectedCore: "fixture")
+    #expect(agent.reviewedRole == binding)
+    #expect(MockHTTPProtocol.recorded(mock.host).compactMap(\.httpMethod) == ["POST"])
 }
