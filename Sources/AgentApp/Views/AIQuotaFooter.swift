@@ -1,5 +1,35 @@
 import SwiftUI
 
+struct QuotaServerLoad: View {
+    @EnvironmentObject private var store: AppStore
+    @State private var load: Double?
+    let server: HerdrServer
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if let load {
+                let value = load.formatted(.number.precision(.fractionLength(2)))
+                Text("1m load \(value)")
+                    .monospacedDigit().fixedSize()
+                    .padding(.leading, 8)
+                    .help("One-minute load average for \(server.name)")
+                    .accessibilityLabel("One-minute load average for \(server.name)")
+                    .accessibilityValue(value)
+            }
+        }.task {
+            let clock = ContinuousClock()
+            while !Task.isCancelled {
+                let nextPoll = clock.now + .seconds(60)
+                let reading = try? await store.herdrClient(for: server).serverLoadAverage()
+                guard !Task.isCancelled, store.theHerdrServer == server else { return }
+                load = reading
+                do { try await clock.sleep(until: nextPoll) }
+                catch { return }
+            }
+        }
+    }
+}
+
 /// The footer shows account meters when they fit. Its popover identifies each workspace and
 /// account alongside its plan, windows and reset times.
 struct AIQuotaFooter: View {

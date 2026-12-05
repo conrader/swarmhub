@@ -329,6 +329,15 @@ struct HerdrClient: Sendable {
 
     func workspace() async throws -> Workspace { Self.offered(try await get("/api/workspace")) }
 
+    private struct ServerLoad: Decodable {
+        let oneMinuteLoadAverage: Double?
+    }
+
+    func serverLoadAverage() async throws -> Double? {
+        let reading: ServerLoad = try await get("/api/server-load", timeout: 10)
+        return reading.oneMinuteLoadAverage
+    }
+
     /// The workspace as the app uses it: an older server still lists the retired Gemini CLI (`HerdrRetiredProgram`).
     static func offered(_ workspace: Workspace) -> Workspace {
         var workspace = workspace

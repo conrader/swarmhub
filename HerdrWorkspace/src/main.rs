@@ -443,6 +443,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(github_project::routes())
         .merge(vault::routes())
         .route("/api/workspace", get(workspace_state))
+        .route("/api/server-load", get(server_load))
         .route("/api/agents/{id}/{created}/geometry", get(terminal_geometry))
         .route("/api/agents", post(launch))
         .route(
@@ -993,6 +994,14 @@ impl<'a> AgentView<'a> {
             start: warm::Start::of(history, terminal),
         }
     }
+}
+
+async fn server_load() -> Json<serde_json::Value> {
+    let mut load = 0.0_f64;
+    // SAFETY: getloadavg writes at most one double into this writable slot.
+    let count = unsafe { libc::getloadavg(&mut load, 1) };
+    let average = (count == 1 && load.is_finite() && load >= 0.0).then_some(load);
+    Json(json!({ "one_minute_load_average": average }))
 }
 
 #[derive(Default, Deserialize)]
