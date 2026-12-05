@@ -40,7 +40,8 @@ const HOLDER_CHANGED: &str =
 const UNAVAILABLE: &str = "The server could not check this Chrome right now. It will try again.";
 
 /// The machine code of a refusal (`code` in the refused frame). The extension forgets its token only on
-/// `not_paired`; on any other code it keeps the token and tries again later.
+/// `not_paired` and `holder_changed` (`FORGET_TOKEN` in link.js); on any other code it keeps the token and tries
+/// again later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Code {
     /// The token is unknown or revoked.
@@ -55,7 +56,8 @@ enum Code {
     CodeInvalid,
     /// The person denied the pairing, or a newer one replaced it.
     Denied,
-    /// The holder changed while the pairing waited.
+    /// The holder changed while the pairing waited, or the token was paired for a bot that no longer holds the
+    /// browser (Konrad's Allow was for that bot).
     HolderChanged,
 }
 
@@ -149,6 +151,17 @@ fn holder_or_refusal(w: &Workspace) -> Result<(String, String), (Code, String)> 
     }
 }
 
+/// Why a token paired for another bot is refused; the bot is named when it is still known.
+fn paired_elsewhere(w: &Workspace, paired: &str, holder: &str) -> String {
+    let old = w
+        .history
+        .db()
+        .ok()
+        .and_then(|db| crate::bots::one(&db, paired).ok().flatten())
+        .map_or_else(|| "another bot".to_owned(), |bot| bot.name);
+    format!("Chrome was paired for {old}; pair it again for {holder}.")
+}
+
 async fn send(socket: &mut WebSocket, message: Value) -> bool {
     socket
         .send(Message::Text(message.to_string().into()))
@@ -202,15 +215,20 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
                 .map_err(|_| ())
                 .and_then(|db| pairing::check(&db, &token).map_err(|_| ()));
             drop(token);
-            match paired {
-                Ok(Some(_)) => {}
+            let paired = match paired {
+                Ok(Some(paired)) => paired,
                 Ok(None) => return refuse(socket, Code::NotPaired, NOT_PAIRED).await,
                 Err(()) => return refuse(socket, Code::Unavailable, UNAVAILABLE).await,
-            }
-            let name = match holder_or_refusal(&w) {
-                Ok((_, name)) => name,
+            };
+            let (id, name) = match holder_or_refusal(&w) {
+                Ok(holder) => holder,
                 Err((code, reason)) => return refuse(socket, code, &reason).await,
             };
+            // Konrad allowed Chrome for one bot: another holder needs his Allow again.
+            if paired.bot != id {
+                let reason = paired_elsewhere(&w, &paired.bot, &name);
+                return refuse(socket, Code::HolderChanged, &reason).await;
+            }
             drop(permit);
             let (sink, stream) = socket.split();
             run(
@@ -244,7 +262,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             };
             drop(code);
             let (request, answer) = link.request_pairing(&mac, &name);
-            if !send(&mut socket, json!({"type":"waiting"})).await {
+            if !send(&mut socket, json!({"type":"waiting","bot":name})).await {
                 return link.cancel_pairing(&request);
             }
             drop(permit);

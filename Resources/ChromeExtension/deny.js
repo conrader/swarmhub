@@ -3,7 +3,8 @@
 // (Tests/ChromeExtension/deny.test.mjs compares the lists, so they cannot drift):
 //
 // - a method of a domain in SESSION_DOMAINS (the shim's), except the profile-wide Network cookie and cache
-//   calls in NETWORK_DENIED (the shim's) and Page.setDownloadBehavior (downloads stay where Konrad set them);
+//   calls in NETWORK_DENIED and Page.setDownloadBehavior in SESSION_DENIED (both the shim's; downloads stay
+//   where Konrad set them);
 // - of Target, only the tab's own session: Target.setAutoAttach, Target.getTargetInfo without a targetId,
 //   Target.detachFromTarget by sessionId (one of the tab's child sessions);
 // - of Browser, only the window calls the shim allows on a session (BROWSER_ALLOWED; the shim answers them
@@ -54,8 +55,8 @@ export const NETWORK_DENIED = Object.freeze([
   "Network.getAllCookies",
 ]);
 
-/// Refused here although the domain is allowed.
-const EXTENSION_DENIED = Object.freeze(["Page.setDownloadBehavior"]);
+/// Refused although the domain is allowed (the shim's SESSION_DENIED).
+export const SESSION_DENIED = Object.freeze(["Page.setDownloadBehavior"]);
 
 export const BROWSER_ALLOWED = Object.freeze([
   "Browser.getWindowForTarget",
@@ -64,7 +65,7 @@ export const BROWSER_ALLOWED = Object.freeze([
 ]);
 
 const DOMAINS = new Set(SESSION_DOMAINS);
-const DENIED = new Set([...NETWORK_DENIED, ...EXTENSION_DENIED]);
+const DENIED = new Set([...NETWORK_DENIED, ...SESSION_DENIED]);
 const BROWSER = new Set(BROWSER_ALLOWED);
 
 /// Why a CDP method may not be sent to a group tab, or null when it may.

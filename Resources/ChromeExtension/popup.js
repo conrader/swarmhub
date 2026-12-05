@@ -1,5 +1,7 @@
 // The popup: pair, see who is in control, Pause, Unpair. All state lives in the service worker.
 
+import { waitingText } from "./link.js";
+
 const $ = (id) => document.getElementById(id);
 let filled = false;
 
@@ -10,6 +12,7 @@ function ask(message) {
 function show(state) {
   $("pairing").hidden = state.status !== "Not paired";
   $("waiting").hidden = state.status !== "Waiting";
+  $("where").textContent = waitingText(state.bot);
   $("paired").hidden = !(state.status === "Connected" || state.status === "Connecting");
 
   if (!filled && state.status === "Not paired") {

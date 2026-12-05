@@ -1,7 +1,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { fakeChrome, FakeWebSocket, fakeTimers, flush } from "./fake-chrome.mjs";
-import { createLink } from "../../Resources/ChromeExtension/link.js";
+import { createLink, waitingText, FORGET_TOKEN } from "../../Resources/ChromeExtension/link.js";
 import { createTabs } from "../../Resources/ChromeExtension/tabs.js";
 
 const TOKEN = "ab".repeat(32);
@@ -58,9 +58,10 @@ test("pairing waits for Allow and keeps the token", async () => {
   ws._open();
   await flush();
   assert.deepEqual(ws.messages()[0], { type: "pair", code: "123456", mac: "Konrad's MacBook", userAgent: UA });
-  ws._message({ type: "waiting" });
+  ws._message({ type: "waiting", bot: "Ada" });
   await flush();
   assert.equal(link.state().status, "Waiting");
+  assert.equal(link.state().bot, "Ada", "the bot Konrad is asked to allow");
   ws._message({ type: "paired", token: TOKEN, bot: "Ada", group: "SwarmHub · Ada" });
   await paired;
   assert.equal(chrome._store.token, TOKEN);
@@ -170,6 +171,27 @@ test("a refused token is forgotten", async () => {
   chrome.alarms.fire("swarmhub-keepalive");
   await flush();
   assert.equal(FakeWebSocket.instances.length, 1, "nothing to reconnect with");
+});
+
+test("a token paired for another bot is forgotten too", async () => {
+  const { chrome, timers, link } = setup();
+  await link.connect();
+  const ws = FakeWebSocket.last();
+  ws._open();
+  ws._message({ type: "refused", code: "holder_changed", reason: "Chrome was paired for Ada; pair it again for Ben." });
+  ws.close();
+  await flush();
+  assert.equal(chrome._store.token, undefined);
+  assert.equal(link.state().status, "Not paired");
+  assert.equal(link.state().reason, "Chrome was paired for Ada; pair it again for Ben.");
+  assert.deepEqual(timers.pending(), [], "no reconnect");
+  assert.deepEqual([...FORGET_TOKEN].sort(), ["holder_changed", "not_paired"]);
+});
+
+test("the waiting popup names where to Allow", () => {
+  assert.equal(waitingText("Ada"), "Allow it in SwarmHub → Ada → Details → Desktop.");
+  assert.equal(waitingText(null), "Allow it in SwarmHub → Details → Desktop.");
+  assert.equal(waitingText(""), "Allow it in SwarmHub → Details → Desktop.");
 });
 
 test("calls are answered, errors as text", async () => {

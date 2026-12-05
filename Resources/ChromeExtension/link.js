@@ -17,6 +17,16 @@ const PING_MS = 20000;
 /// A socket that has not been welcomed (or told to wait) by then is closed and tried again.
 const HANDSHAKE_MS = 15000;
 const VERSION = "1";
+/// Refusal codes after which the stored token is useless: unknown or revoked (`not_paired`), or paired for a bot
+/// that no longer has the browser (`holder_changed`; Konrad's Allow was for that bot). Any other code keeps it.
+export const FORGET_TOKEN = Object.freeze(["not_paired", "holder_changed"]);
+
+/// Where the popup sends Konrad while the pairing waits for his Allow.
+export function waitingText(bot) {
+  return typeof bot === "string" && bot
+    ? `Allow it in SwarmHub → ${bot} → Details → Desktop.`
+    : "Allow it in SwarmHub → Details → Desktop.";
+}
 /// The server takes messages up to 4 MiB; anything larger would close the socket.
 const MAX_BYTES = 3.9 * 1024 * 1024;
 const encoder = new TextEncoder();
@@ -149,6 +159,7 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
         if (mode !== "pair") return;
         cancelHandshake = stop(cancelHandshake);
         status = "Waiting";
+        if (typeof message.bot === "string") bot = message.bot;
         return;
       case "paired":
       case "welcome": {
@@ -179,10 +190,10 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
         if (mode === "session") return;
         reason = typeof message.reason === "string" ? message.reason : "The server refused this Chrome.";
         if (mode === "hello") {
-          // Only an unknown or revoked token is forgotten; on any other refusal (no bot has the browser,
-          // the server's store is unavailable, an older server without a code) the token is kept and the
-          // link backs off.
-          if (message.code === "not_paired") {
+          // Only an unknown or revoked token, or one paired for a bot that no longer has the browser, is
+          // forgotten (FORGET_TOKEN); on any other refusal (no bot has the browser, the server's store is
+          // unavailable, an older server without a code) the token is kept and the link backs off.
+          if (FORGET_TOKEN.includes(message.code)) {
             forget = true;
             status = "Not paired";
             await chrome.storage.local.remove(["token"]);

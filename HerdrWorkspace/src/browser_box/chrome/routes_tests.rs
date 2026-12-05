@@ -366,7 +366,7 @@ async fn pairing_waits_for_allow() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting"})));
+    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting","bot":"ana"})));
     let request = r.status().await["pairing_request"].clone();
     assert_eq!(request["mac"], "Konrad's Mac", "{request}");
     assert_eq!(request["bot"], "ana");
@@ -425,7 +425,7 @@ async fn deny_closes_the_pairing_socket() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting"})));
+    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting","bot":"ana"})));
     let id = r.status().await["pairing_request"]["id"]
         .as_str()
         .unwrap()
@@ -455,7 +455,7 @@ async fn a_used_code_is_refused() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut first).await, Some(json!({"type":"waiting"})));
+    assert_eq!(recv(&mut first).await, Some(json!({"type":"waiting","bot":"ana"})));
     let mut second = r.open().await;
     send(
         &mut second,
@@ -478,7 +478,7 @@ async fn a_used_code_is_refused() {
     assert_eq!(recv(&mut long).await.unwrap()["type"], "refused");
     let mut ok = r.open().await;
     send(&mut ok, json!({"type":"pair","code":fresh,"mac":"Mac"})).await;
-    assert_eq!(recv(&mut ok).await, Some(json!({"type":"waiting"})));
+    assert_eq!(recv(&mut ok).await, Some(json!({"type":"waiting","bot":"ana"})));
     // A newer request denies the older one.
     assert_eq!(recv(&mut first).await.unwrap()["type"], "refused");
 }
@@ -496,7 +496,7 @@ async fn pairing_again_kicks_the_old_socket() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut b).await, Some(json!({"type":"waiting"})));
+    assert_eq!(recv(&mut b).await, Some(json!({"type":"waiting","bot":"ana"})));
     let id = r.status().await["pairing_request"]["id"]
         .as_str()
         .unwrap()
@@ -797,7 +797,7 @@ async fn unpair_denies_a_waiting_pairing() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting"})));
+    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting","bot":"ana"})));
     let id = r.status().await["pairing_request"]["id"]
         .as_str()
         .unwrap()
@@ -826,7 +826,7 @@ async fn a_holder_change_refuses_the_allowed_pairing() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting"})));
+    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting","bot":"ana"})));
     let id = r.status().await["pairing_request"]["id"]
         .as_str()
         .unwrap()
@@ -844,6 +844,35 @@ async fn a_holder_change_refuses_the_allowed_pairing() {
     );
     assert_eq!(recv(&mut socket).await.unwrap()["type"], "refused");
     assert_eq!(pairing::paired(&r.w.history.db().unwrap()).unwrap(), None);
+}
+
+/// Konrad allowed the pairing for one bot: once another bot holds the browser, the old token is refused with
+/// `holder_changed` (the extension forgets it, like `not_paired`) and Chrome must be paired again.
+#[tokio::test]
+async fn hello_for_a_bot_that_lost_the_browser_is_refused() {
+    let r = rig(&["ana", "ben"]).await;
+    let token = r.paired_token();
+    let data = r.w.history.file().parent().unwrap().to_path_buf();
+    crate::browser_box::set_holder(&data, Some(&id_of("ben")), "test").unwrap();
+    let mut socket = r.open().await;
+    send(
+        &mut socket,
+        json!({"type":"hello","token":token,"version":"1"}),
+    )
+    .await;
+    assert_eq!(
+        recv(&mut socket).await,
+        Some(json!({
+            "type":"refused",
+            "code":"holder_changed",
+            "reason":"Chrome was paired for ana; pair it again for ben."
+        }))
+    );
+    assert_eq!(recv(&mut socket).await, None);
+    assert_eq!(r.status().await["connected"], false);
+    // Given back to ana, the same token is welcomed again.
+    crate::browser_box::set_holder(&data, Some(&id_of("ana")), "test").unwrap();
+    r.connected(&token).await;
 }
 
 #[test]
@@ -901,4 +930,14 @@ async fn switching_to_the_box_unpairing_or_a_new_holder_ends_the_chrome_session(
         .await;
     assert_eq!(status, 200, "{body}");
     assert!(!admits(&link, &secret), "a new holder ends the session");
+
+    let secret = mint(&link);
+    let (status, body) = r
+        .post("/api/browser-box", json!({"enabled": false}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !admits(&link, &secret),
+        "turning the browser box off ends the session"
+    );
 }
