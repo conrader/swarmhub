@@ -8,7 +8,9 @@
 // Prints one JSON object per line: `{"log":"tab",…}` for each tab it starts with, `{"log":"attach",…}` for each
 // debugger attach (with the tab's group), `{"log":"refused",…}` for each CDP method the extension's allow list
 // refused, `{"log":"cdp-error",…}` for any other failed CDP call, and `ready` once the server welcomed it.
-// The line `dump` on stdin prints `{"log":"dump","tabs":[…]}`; the end of stdin ends it.
+// The line `dump` on stdin prints `{"log":"dump","tabs":[…]}`; `probe <tabId>` asks the tabs code to send a
+// `cdp` to that tab and to attach it, and prints `{"log":"probe","cdp":…,"attach":…}` ("ok" or the error);
+// the end of stdin ends it.
 
 import { createInterface } from "node:readline";
 import { createLink } from "../../Resources/ChromeExtension/link.js";
@@ -78,8 +80,27 @@ while (link.state().status !== "Connected") {
 print("ready");
 
 const input = createInterface({ input: process.stdin });
-input.on("line", (line) => {
-  if (line.trim() === "dump") print({ log: "dump", tabs: browser.dump() });
+input.on("line", async (line) => {
+  const [command, arg] = line.trim().split(/\s+/);
+  if (command === "dump") print({ log: "dump", tabs: browser.dump() });
+  if (command === "probe") {
+    // A tab outside the group, asked for directly: the tabs code must refuse both.
+    const tabId = Number(arg);
+    const result = { log: "probe", tabId };
+    try {
+      await tabs.cdp(tabId, undefined, "Runtime.evaluate", { expression: "document.title" });
+      result.cdp = "ok";
+    } catch (e) {
+      result.cdp = String(e?.message ?? e);
+    }
+    try {
+      await tabs.attach(tabId);
+      result.attach = "ok";
+    } catch (e) {
+      result.attach = String(e?.message ?? e);
+    }
+    print(result);
+  }
 });
 input.on("close", () => {
   browser.close();
