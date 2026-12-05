@@ -45,7 +45,9 @@ extension MobileStore {
         var lastCompletedWrite: String?
         var outbox: [Outgoing] = []
         var sending: Bool { outbox.contains { $0.delivery == .waiting || $0.delivery == .sending } }
-        var loadingOlder: Int?
+        var loadingOlder: UUID?
+        var readTarget: Int?
+        var acknowledgedThrough = 0
         private var latestPage: HistoryPage?
         private var ranges: [ClosedRange<Int>] = []
         // A disjoint tail (e.g. after a long absence) leaves its gap pageable too.
@@ -75,17 +77,24 @@ extension MobileStore {
                 guard page != latestPage else { return }
                 latestPage = page
             }
-            let last = cursor ?? page.items.last?.id ?? 0
-            var lower = page.before ?? .min
-            var upper = last
-            for range in ranges where range.lowerBound <= upper && lower <= range.upperBound {
-                lower = min(lower, range.lowerBound)
-                upper = max(upper, range.upperBound)
+            // The server returns rows oldest first. Its exclusive before cursor is the
+            // oldest returned ID, or nil when the beginning of the session is known.
+            let pageRange = (page.before ?? Int.min)...(cursor ?? page.items.last?.id ?? 0)
+            let previousRanges = ranges
+            var merged: [ClosedRange<Int>] = []
+            for range in (ranges + [pageRange]).sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                if let last = merged.last,
+                   range.lowerBound <= last.upperBound || range.lowerBound - 1 == last.upperBound {
+                    merged[merged.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
+                } else {
+                    merged.append(range)
+                }
             }
-            ranges.removeAll { $0.lowerBound <= upper && lower <= $0.upperBound }
-            ranges.append(lower...upper)
-            ranges.sort { $0.lowerBound < $1.lowerBound }
-            for item in page.items where cursor == nil || history[item.id] == nil {
+            ranges = merged
+            for item in page.items {
+                // A late older read can overlap a newer poll, even for an item the
+                // transcript now hides. Only fill the part we didn't already know.
+                if cursor != nil, previousRanges.contains(where: { $0.contains(item.id) }) { continue }
                 var line = Transcript.line(item)
                 line?.localID = history[item.id]?.localID
                 history[item.id] = line

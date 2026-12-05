@@ -50,6 +50,9 @@ struct ChatView: View {
             }
         }
         .sheet(isPresented: $showsMission) { MissionView(bot: bot) }
+        .task(id: chat.readTarget) {
+            if let target = chat.readTarget { await store.acknowledgeWhileOpen(bot, through: target) }
+        }
         .task(id: chat.lastCompletedWrite) {
             // The open chat follows its session while it is on screen.
             while !Task.isCancelled {

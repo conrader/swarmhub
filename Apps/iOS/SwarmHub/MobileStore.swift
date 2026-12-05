@@ -233,6 +233,7 @@ import SwiftUI
         func current() -> Bool { !Task.isCancelled && chatReads[bot.id] == read }
         do {
             let workspace = try await api.workspace()
+            guard current() else { return }
             let session: SessionRef?
             if let agent = Self.liveAgent(of: bot, in: workspace) {
                 session = SessionRef(core: workspace.core, address: agent.address, createdMs: agent.createdMs)
@@ -257,13 +258,35 @@ import SwiftUI
             guard var latest = chats[bot.id] else { return }
             latest.applyNotices(feed.items)
             latest.loaded = true
-            if chats[bot.id] != latest { chats[bot.id] = latest }
-            if let last = feed.items.last?.id, last > bot.readThrough {
-                try? await api.markRead(bot: bot.id, through: last)
+            if let newest = feed.items.last?.id {
+                latest.readTarget = max(latest.readTarget ?? 0, newest)
             }
+            if chats[bot.id] != latest { chats[bot.id] = latest }
         } catch {
             guard current() else { return }
             chats[bot.id, default: Chat()].problem = error.localizedDescription
+        }
+    }
+
+    /// Runs in the visible chat's task. Leaving it or advancing its target cancels
+    /// the request/backoff. A slow receipt never holds the next transcript refresh.
+    func acknowledgeWhileOpen(_ bot: Bot, through target: Int) async {
+        guard let api else { return }
+        let connection = connectionID
+        while !Task.isCancelled, connectionID == connection, let chat = chats[bot.id],
+              chat.readTarget == target, target > max(chat.acknowledgedThrough, bot.readThrough) {
+            do {
+                try await api.markRead(bot: bot.id, through: target)
+                guard !Task.isCancelled, connectionID == connection else { return }
+                if let previous = chats[bot.id]?.acknowledgedThrough {
+                    chats[bot.id]?.acknowledgedThrough = max(previous, target)
+                }
+                return
+            } catch {
+                // The server applies max(read_through, target), including if a lost
+                // response already advanced it. Retrying this receipt is idempotent.
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            }
         }
     }
 
@@ -303,9 +326,10 @@ import SwiftUI
         guard let api, let chat = chats[bot.id], let session = chat.session, let cursor = chat.before,
               chat.loadingOlder == nil else { return }
         let connection = connectionID
-        chats[bot.id]?.loadingOlder = cursor
+        let requestID = UUID()
+        chats[bot.id]?.loadingOlder = requestID
         func current() -> Bool {
-            connection == connectionID && chats[bot.id]?.session == session && chats[bot.id]?.loadingOlder == cursor
+            connection == connectionID && chats[bot.id]?.session == session && chats[bot.id]?.loadingOlder == requestID
         }
         defer { if current() { chats[bot.id]?.loadingOlder = nil } }
         do {

@@ -157,6 +157,16 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     #expect(f.store.chats["a"]?.lines.last?.id == "h10")
 }
 
+@MainActor private final class TranscriptFixtureModel: ObservableObject {
+    @Published var chat: MobileStore.Chat
+    init(chat: MobileStore.Chat) { self.chat = chat }
+}
+
+private struct TranscriptFixtureView: View {
+    @ObservedObject var model: TranscriptFixtureModel
+    var body: some View { ChatTranscriptView(chat: model.chat, loadOlder: {}, answer: { _, _ in }) }
+}
+
 @MainActor @Test func iPhoneTranscriptLandsAtTheBottomAfterLayoutAndFollowsLongerReplies() async throws {
     var chat = MobileStore.Chat()
     chat.select(chatSession)
@@ -167,7 +177,8 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     chat.rebuild()
     let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
     let window = UIWindow(windowScene: scene)
-    let host = UIHostingController(rootView: ChatTranscriptView(chat: chat, loadOlder: {}, answer: { _, _ in }))
+    let model = TranscriptFixtureModel(chat: chat)
+    let host = UIHostingController(rootView: TranscriptFixtureView(model: model))
     window.rootViewController = host
     window.isHidden = false
     defer { window.isHidden = true; window.rootViewController = nil }
@@ -192,7 +203,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     let growing = HistoryPage.Item(id: 30, kind: "reply", state: "sent", text: String(repeating: "Growing reply\n", count: 120), atMs: 30)
     chat.apply(HistoryPage(items: [growing], before: 30))
     chat.rebuild()
-    host.rootView = ChatTranscriptView(chat: chat, loadOlder: {}, answer: { _, _ in })
+    model.chat = chat
     try await Task.sleep(for: .milliseconds(100))
     #expect(try await settledAtBottom(), "a reply that grows without changing ID or row count stays followed")
     let scroll = try #require(scrollView(in: host.view))
@@ -201,9 +212,10 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     let readingAt = scroll.contentOffset.y
     let arrival = HistoryPage.Item(id: 31, kind: "reply", state: "sent", text: "Arrived while reading", atMs: 31)
     chat.apply(HistoryPage(items: [growing, arrival], before: 30))
-    host.rootView = ChatTranscriptView(chat: chat, loadOlder: {}, answer: { _, _ in })
+    model.chat = chat
     try await Task.sleep(for: .milliseconds(150))
-    #expect(abs(scroll.contentOffset.y - readingAt) < 8, "new arrivals preserve the reading offset")
+    let afterArrival = scroll.contentOffset.y
+    #expect(abs(afterArrival - readingAt) < 8, "reading at \(readingAt), after arrival \(afterArrival)")
 
 }
 
@@ -238,4 +250,68 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     #expect(chat.before == 81 && chat.lines.count == 90)
     chat.apply(page(51...80, before: 51), before: 81)
     #expect(chat.before == nil && chat.lines.count == 110 && Set(chat.lines.map(\.id)).count == 110)
+}
+
+@MainActor @Test func aHeldOrCancelledReadReceiptCannotHoldTheNextPageOrAdvanceItsCursor() async throws {
+    let f = ChatFixture()
+    func poll(through id: Int) async throws {
+        let load = Task { await f.store.loadChat(chatBot) }
+        try await f.next("/api/workspace").finish(f.workspace)
+        try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+        let feed = try await f.next("/api/bots/history")
+        #expect(f.store.chats["a"]?.lines.first?.id == "h10")
+        feed.finish("""
+        {"items":[{"id":\(id),"kind":"notice","text":"fixture","at_ms":20,"unread":true}],"more":false}
+        """)
+        await load.value
+    }
+    try await poll(through: 20)
+    let first = Task { await f.store.acknowledgeWhileOpen(chatBot, through: 20) }
+    _ = try await f.next("/api/bots/a/read")
+    try await poll(through: 26)
+    #expect(f.store.chats["a"]?.readTarget == 26)
+    #expect(f.store.chats["a"]?.acknowledgedThrough == 0)
+    first.cancel()
+    await first.value
+    #expect(f.store.chats["a"]?.acknowledgedThrough == 0)
+    let second = Task { await f.store.acknowledgeWhileOpen(chatBot, through: 26) }
+    try await f.next("/api/bots/a/read").finish(#"{"read_through":26}"#)
+    await second.value
+    #expect(f.store.chats["a"]?.acknowledgedThrough == 26)
+    try await poll(through: 21)
+    #expect(f.store.chats["a"]?.readTarget == 26)
+    // An already confirmed cursor returns without another POST.
+    await f.store.acknowledgeWhileOpen(chatBot, through: 26)
+}
+
+@MainActor @Test func aLateOlderPageCannotResurrectAnItemHiddenByTheCurrentTail() {
+    var chat = MobileStore.Chat()
+    func reply(_ id: Int, _ text: String) -> HistoryPage.Item {
+        .init(id: id, kind: "reply", state: "sent", text: text, atMs: Int64(id))
+    }
+    chat.apply(.init(items: [reply(20, "old"), reply(30, "newest")], before: 20))
+    chat.apply(.init(items: [reply(15, ""), reply(20, "updated"), reply(30, "newest")], before: 15))
+    chat.apply(.init(items: [reply(5, "earlier"), reply(15, "outdated")], before: nil), before: 20)
+    #expect(chat.before == nil)
+    #expect(chat.lines.map(\.text) == ["earlier", "updated", "newest"])
+}
+
+@MainActor @Test func supersededFeedCannotScheduleAReadOrReplaceTheNewerSession() async throws {
+    let f = ChatFixture()
+    let open = Task { await f.store.loadChat(chatBot) }
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    let held = try await f.next("/api/bots/history")
+    let replacement = Task { await f.store.loadChat(chatBot) }
+    try await f.next("/api/workspace").finish(#"{"core":"c","agents":[],"templates":[]}"#)
+    try await f.next("/api/profiles").finish(#"[{"id":1,"runtime_name":"alpha","sessions":[{"core":"c","address":"t2","created_ms":2}]}]"#)
+    try await f.next("/api/history/c/t2/2").finish(#"{"items":[{"id":1,"kind":"task","state":"sent","text":"replacement","at_ms":10}],"before":null}"#)
+    let newFeed = try await f.next("/api/bots/history")
+    #expect(f.store.chats["a"]?.lines.map(\.text) == ["replacement"])
+    newFeed.finish(f.emptyFeed)
+    await replacement.value
+    held.finish(#"{"items":[{"id":999,"kind":"notice","text":"stale","at_ms":20,"unread":true}],"more":false}"#)
+    await open.value
+    #expect(f.store.chats["a"]?.readTarget == nil)
+    #expect(f.store.chats["a"]?.lines.map(\.text) == ["replacement"])
 }
