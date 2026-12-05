@@ -2,8 +2,11 @@ SwarmHub extension for Chrome
 
 1. Open chrome://extensions.
 2. Turn on Developer mode.
-3. Load unpacked and choose this ChromeExtension folder.
-4. Click the SwarmHub icon, enter the server address and the code shown in SwarmHub → Details → Desktop.
+3. Click Load unpacked.
+4. In the macOS folder picker, press Shift-Command-G to open Go to Folder.
+5. Paste the path from Copy Folder Path in SwarmHub, then press Return.
+6. Select the ChromeExtension folder to load it.
+7. Click the SwarmHub icon, enter the server address and the code shown in SwarmHub → Details → Desktop.
 
 The bot works only in the tabs of its "SwarmHub · <bot>" tab group. Drag a tab into the group to hand it
 over; drag it out to take it back. Pause in the SwarmHub popup, or Cancel on Chrome's debugging bar, stops

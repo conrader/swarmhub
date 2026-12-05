@@ -183,7 +183,11 @@ private func statusBody(mode: String = "chrome", request: Any = NSNull()) -> [St
 
 @Test func installStepsComeFromTheBundledFile() throws {
     let steps = try #require(ChromeExtensionFolder.steps(in: repoRoot.appending(path: "Resources/ChromeExtension")))
-    #expect(steps.contains("chrome://extensions") && steps.contains("Load unpacked"))
+    #expect(ChromeExtensionFolder.bundledSteps == steps)
+    for instruction in ["chrome://extensions", "Developer mode", "Load unpacked", "Shift-Command-G",
+                        "Go to Folder", "Copy Folder Path", "Return", "Select the ChromeExtension folder"] {
+        #expect(steps.contains(instruction))
+    }
 }
 
 @Test func packageCopiesTheExtension() throws {
@@ -226,20 +230,57 @@ private func statusBody(mode: String = "chrome", request: Any = NSNull()) -> [St
         default: return (404, Data())
         }
     }
-    let model = BrowserChromeModel()
+    let folder = FileManager.default.temporaryDirectory.appending(path: "chrome-ext-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let model = BrowserChromeModel(extensionDestination: folder)
     model.client = { c }
     await model.pair()
     #expect(model.code?.code == "ABCD-2345" && model.code?.address == .noHTTPS, "an http connection and no status yet: the hint")
     await model.refresh()
     #expect(model.code == nil, "a pairing after the code ends its display")
 
-    let folder = repoRoot.appending(path: "Resources/ChromeExtension")
     var revealed: [URL] = []
-    model.install = { folder }
+    model.install = { target in
+        #expect(target == folder)
+        _ = try ChromeExtensionFolder.install(from: repoRoot.appending(path: "Resources/ChromeExtension"), to: target)
+    }
     model.reveal = { revealed.append($0) }
+    #expect(model.extensionFolder == nil)
     model.installInChrome()
     #expect(revealed == [folder])
-    #expect(model.installed?.steps.hasPrefix("1. Open chrome://extensions.") == true)
+    #expect(model.extensionFolder == folder && model.showsInstallSteps)
+}
+
+@MainActor @Test func chromeFolderActionsWorkForAnExistingCopyUntilItsManifestDisappears() throws {
+    let temp = FileManager.default.temporaryDirectory.appending(path: "chrome-ext-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: temp) }
+    let folder = temp.appending(path: "ChromeExtension 100%", directoryHint: .isDirectory)
+    let manifest = folder.appending(path: "manifest.json")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    try Data("{}".utf8).write(to: manifest)
+
+    let model = BrowserChromeModel(extensionDestination: folder)
+    var revealed: [URL] = []
+    var copied: [String] = []
+    model.reveal = { revealed.append($0) }
+    model.copyPath = { copied.append($0) }
+    #expect(model.extensionFolder == folder && !model.showsInstallSteps)
+    model.revealExtensionFolder()
+    model.copyExtensionFolderPath()
+    #expect(revealed == [folder])
+    #expect(copied == [folder.path] && copied.first?.hasSuffix("/ChromeExtension 100%") == true)
+
+    try FileManager.default.removeItem(at: manifest)
+    try FileManager.default.createDirectory(at: manifest, withIntermediateDirectories: false)
+    model.revealExtensionFolder()
+    model.copyExtensionFolderPath()
+    #expect(model.extensionFolder == nil)
+    #expect(revealed.count == 1 && copied.count == 1)
+
+    model.install = { _ in }
+    model.installInChrome()
+    #expect(model.problem == ChromeExtensionFolder.Failure.missingManifest.localizedDescription)
+    #expect(model.extensionFolder == nil && !model.showsInstallSteps && revealed.count == 1)
 }
 
 @MainActor @Test func anOlderServerIsAskedAgainOnlyAfterFiveMinutesOrAnotherAddress() async throws {

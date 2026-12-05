@@ -13,26 +13,26 @@ import SwiftUI
         let address: ChromePairing.Address
     }
 
-    /// The extension copied out of the app, and its install steps.
-    struct Installed: Equatable {
-        let folder: URL
-        let steps: String
-    }
-
     /// nil: not read yet, or the server has no Chrome routes (the section is hidden).
     @Published private(set) var status: BrowserChromeStatus?
     @Published private(set) var code: ShownCode?
-    @Published private(set) var installed: Installed?
+    @Published private(set) var extensionFolder: URL?
+    @Published var showsInstallSteps = false
     @Published private(set) var busy = false
     @Published var problem: String?
     /// The store's client for the holder's server (set by `BrowserBoxModel`).
     var client: @MainActor () throws -> HerdrClient = { throw HerdrClient.Failure.invalidURL }
     /// When the code on screen was issued: a pairing after it ends the code's display.
     private var codeIssued: Date?
+    private let extensionDestination: URL
     /// Copies the bundled extension out of the app; a test sets its own.
-    var install: () throws -> URL = { try ChromeExtensionFolder.install() }
+    var install: (URL) throws -> Void = { _ = try ChromeExtensionFolder.install(to: $0) }
     /// Shows the installed folder in Finder (`NSWorkspace.activateFileViewerSelecting` through `ExternalLink`); a test sets its own.
     var reveal: @MainActor (URL) -> Void = { ExternalLink.revealInFinder($0) }
+    var copyPath: @MainActor (String) -> Void = { path in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+    }
     /// The clock for remembering an older server; a test sets its own.
     var now: () -> Date = { .now }
     /// An older server (no Chrome routes) answered 404 at this address: it is not asked again until then, or until
@@ -40,7 +40,13 @@ import SwiftUI
     private var olderServer: (address: URL, until: Date)?
     static let olderServerAskAgain: TimeInterval = 5 * 60
 
+    init(extensionDestination: URL = ChromeExtensionFolder.destination) {
+        self.extensionDestination = extensionDestination
+        refreshExtensionFolder()
+    }
+
     func refresh() async {
+        refreshExtensionFolder()
         // A 404 (an older server) hides the section and is remembered for 5 minutes; a failed read keeps the last
         // status (the box's line reports it).
         guard let client = try? client() else { return }
@@ -97,19 +103,36 @@ import SwiftUI
         await run { apply(try await client().unpairChrome()) }
     }
 
-    /// Copies the extension to Application Support, shows it in Finder and the steps from its `INSTALL.txt`.
+    @discardableResult private func refreshExtensionFolder() -> URL? {
+        let folder = ChromeExtensionFolder.hasManifest(in: extensionDestination) ? extensionDestination : nil
+        if extensionFolder != folder {
+            extensionFolder = folder
+            if folder == nil { showsInstallSteps = false }
+        }
+        return folder
+    }
+
+    /// Copies the extension to Application Support, reveals it in Finder and opens the installation steps.
     func installInChrome() {
         problem = nil
         do {
-            let folder = try install()
-            installed = Installed(folder: folder, steps: ChromeExtensionFolder.steps(in: folder) ?? "")
+            try install(extensionDestination)
+            guard let folder = refreshExtensionFolder() else { throw ChromeExtensionFolder.Failure.missingManifest }
+            showsInstallSteps = true
             reveal(folder)
         } catch {
+            refreshExtensionFolder()
             problem = error.localizedDescription
         }
     }
 
-    func hideInstallSteps() { installed = nil }
+    func revealExtensionFolder() {
+        if let folder = refreshExtensionFolder() { reveal(folder) }
+    }
+
+    func copyExtensionFolderPath() {
+        if let folder = refreshExtensionFolder() { copyPath(folder.path) }
+    }
 }
 
 // MARK: Section
@@ -153,7 +176,7 @@ struct BrowserChromeSection: View {
             VStack(alignment: .leading, spacing: 6) { buttons(status) }
         }.controlSize(.small)
         if let code = model.code { codeBox(code) }
-        if let installed = model.installed { installBox(installed) }
+        if let folder = model.extensionFolder { installBox(folder) }
     }
 
     @ViewBuilder private func buttons(_ status: BrowserChromeStatus) -> some View {
@@ -206,18 +229,26 @@ struct BrowserChromeSection: View {
         .background(RoundedRectangle(cornerRadius: 6).fill(AppColor.separator.opacity(0.2)))
     }
 
-    private func installBox(_ installed: BrowserChromeModel.Installed) -> some View {
+    private func installBox(_ folder: URL) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("The extension is in \(installed.folder.path).").font(.caption).foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            if !installed.steps.isEmpty { Text(installed.steps).font(.caption).textSelection(.enabled) }
-            HStack {
-                Button("Show in Finder") { model.reveal(installed.folder) }
-                Spacer()
-                Button("Hide") { model.hideInstallSteps() }.buttonStyle(.link)
+            Text(folder.path).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { folderButtons }
+                VStack(alignment: .leading, spacing: 6) { folderButtons }
             }.controlSize(.small)
+            if let steps = ChromeExtensionFolder.bundledSteps {
+                DisclosureGroup("Installation Steps", isExpanded: $model.showsInstallSteps) {
+                    Text(steps).font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 6).fill(AppColor.separator.opacity(0.2)))
+    }
+
+    @ViewBuilder private var folderButtons: some View {
+        Button("Show in Finder", action: model.revealExtensionFolder)
+        Button("Copy Folder Path", action: model.copyExtensionFolderPath)
     }
 }

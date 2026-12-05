@@ -103,7 +103,14 @@ enum ChromePairing {
 enum ChromeExtensionFolder {
     enum Failure: LocalizedError, Equatable {
         case notBundled
-        var errorDescription: String? { "This copy of SwarmHub doesn’t include the Chrome extension." }
+        case missingManifest
+
+        var errorDescription: String? {
+            switch self {
+            case .notBundled: "This copy of SwarmHub doesn’t include the Chrome extension."
+            case .missingManifest: "The Chrome extension folder is missing manifest.json. Try installing it again."
+            }
+        }
     }
 
     static var destination: URL {
@@ -111,16 +118,22 @@ enum ChromeExtensionFolder {
             .appending(path: "SwarmHub/ChromeExtension", directoryHint: .isDirectory)
     }
 
+    static func hasManifest(in folder: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: folder.appending(path: "manifest.json").path,
+                                              isDirectory: &isDirectory) && !isDirectory.boolValue
+    }
+
     /// The bundled folder, found the way `BrowserBox.resource` finds the viewer files.
     static func bundled() -> URL? {
         BrowserBox.resourceRoots().map { $0.appending(path: "ChromeExtension", directoryHint: .isDirectory) }
-            .first { FileManager.default.fileExists(atPath: $0.appending(path: "manifest.json").path) }
+            .first { hasManifest(in: $0) }
     }
 
     /// Copies the bundled extension to Application Support (replacing an older copy) and returns that folder.
-    @discardableResult static func install() throws -> URL {
+    @discardableResult static func install(to target: URL = destination) throws -> URL {
         guard let source = bundled() else { throw Failure.notBundled }
-        return try install(from: source, to: destination)
+        return try install(from: source, to: target)
     }
 
     static func install(from source: URL, to target: URL) throws -> URL {
@@ -140,6 +153,9 @@ enum ChromeExtensionFolder {
         }
         return target
     }
+
+    /// Use the app's instructions even when an older copy of the extension is already on disk.
+    static let bundledSteps = bundled().flatMap { steps(in: $0) }
 
     /// The steps from the folder's `INSTALL.txt`, without its title line.
     static func steps(in folder: URL) -> String? {
