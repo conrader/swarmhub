@@ -2512,6 +2512,7 @@ mod outbound_delivery;
 mod team_registration;
 mod bot_final_status;
 mod current_turn_files;
+mod history_contention;
 mod acknowledge;
 mod fleet_stalls;
 mod helper_results;

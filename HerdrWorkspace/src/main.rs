@@ -42,6 +42,7 @@ mod group_routes;
 mod groups;
 mod helpers;
 mod history;
+mod history_http;
 mod job_reviews;
 mod job_worker;
 mod jobs;
@@ -828,7 +829,10 @@ impl IntoResponse for Failure {
         let (status, message) = match self {
             Self::Unreachable => (StatusCode::SERVICE_UNAVAILABLE, "Cannot reach Herdr Core. Check that it is running and that the workspace points to its socket.".into()),
             Self::Protocol => (StatusCode::BAD_GATEWAY, "Herdr Core did not return a compatible response.".into()),
-            Self::Uncertain => (StatusCode::BAD_GATEWAY, "Herdr Core did not confirm the action. Check the agent's output before trying again.".into()),
+            Self::Uncertain => return (StatusCode::BAD_GATEWAY, Json(json!({
+                "error":"Herdr Core did not confirm the action. Check the agent's output before trying again.",
+                "outcome":"unconfirmed"
+            }))).into_response(),
             Self::Missing => (StatusCode::NOT_FOUND, "This agent session is no longer available.".into()),
             Self::Input(message) => (StatusCode::UNPROCESSABLE_ENTITY, message.into()),
             Self::Rejected(kind, message) => {
@@ -849,10 +853,12 @@ impl IntoResponse for Failure {
     }
 }
 
+const HISTORY_ERROR: &str = "The workspace could not access its saved history. Check the workspace server.";
+
 impl IntoResponse for StoreError {
     fn into_response(self) -> Response {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
-            "error":"The workspace could not access its saved history. Check the workspace server."
+            "error":HISTORY_ERROR
         }))).into_response()
     }
 }
@@ -861,6 +867,7 @@ impl IntoResponse for StoreError {
 enum ApiError {
     Core(Failure),
     Storage(StoreError),
+    Journal(history_http::Error),
     NotFound,
     Conflict(&'static str),
     PayloadTooLarge(&'static str),
@@ -885,6 +892,7 @@ impl IntoResponse for ApiError {
         match self {
             Self::Core(error) => error.into_response(),
             Self::Storage(error) => error.into_response(),
+            Self::Journal(error) => error.into_response(),
             Self::Conflict(error) => {
                 (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response()
             }
@@ -1810,11 +1818,11 @@ async fn send_message(
             )
             .into());
         }
-        Some(
-            w.history
-                .direct_reply_quote(&hello.core.id, &id, created, target.id)?
-                .ok_or(ApiError::NotFound)?,
-        )
+        let address = id.clone();
+        let quote = history_http::read(&w.history, move |db| {
+            History::direct_reply_quote(db, &target.core, &address, created, target.id)
+        }).await.map_err(history_http::Error::before_message)?;
+        Some(quote.ok_or(ApiError::NotFound)?)
     } else {
         None
     };
@@ -1836,14 +1844,15 @@ async fn send_message(
         .filter(|instruction| base.as_ref().is_some_and(|base| base.len() + instruction.len() + 32 <= 16_384));
     core::validate_task(base.as_deref().unwrap_or(&text))?;
     // A token the person pasted is typed to the agent for this turn, but kept out of the saved history.
-    let (record, token) = w.history.start_task(
+    let (record, token) = w.history.start_message(
         &hello.core.id,
         &agent,
         &secret_mask::mask(&body.text),
         quote.as_ref(),
         instruction.is_some(),
         &files,
-    )?;
+    ).await.map_err(|error| ApiError::Journal(history_http::Error::writing(error)))?
+        .ok_or(ApiError::Journal(history_http::Error::AdmissionBusy))?;
     // The person asked this agent for something: a bot may take its browser back from a take-over.
     browser_box::person_wrote(&agent.display_name());
     let mut prompt = base.unwrap_or(text);
@@ -1872,7 +1881,14 @@ async fn send_message(
             Json(json!({"status":null,"started":null,"queued":true})),
         ).into_response());
     }
-    Ok(Json(action.await.map_err(|_| Failure::Uncertain)??).into_response())
+    let delivery = action.await.unwrap_or(Err(Failure::Uncertain)).map_err(|error| {
+        if matches!(delivery_failure(&error).0, DeliveryState::Unconfirmed) {
+            Failure::Uncertain
+        } else {
+            error
+        }
+    })?;
+    Ok(Json(delivery).into_response())
 }
 
 async fn deliver_task(
@@ -2010,18 +2026,17 @@ async fn conversation(
     State(w): State<Workspace>,
     Path((core, id, created)): Path<(String, String, u64)>,
     Query(query): Query<HistoryQuery>,
-) -> Result<Response, StoreError> {
+) -> Result<Response, history_http::Error> {
     if core == grok_import::ARCHIVE_CORE {
-        return Ok(
-            Json(grok_import::page(&w.history, &id, created, query.before)?).into_response(),
-        );
+        let page = history_http::read(&w.history, move |db| {
+            grok_import::page(db, &id, created, query.before)
+        }).await?;
+        return Ok(Json(page).into_response());
     }
-    Ok(Json(
-        w.history
-            .page(&core, &id, created, query.before)?
-            .with_markup(),
-    )
-    .into_response())
+    let page = history_http::read(&w.history, move |db| {
+        History::page_from(db, &core, &id, created, query.before)
+    }).await?;
+    Ok(Json(page.with_markup()).into_response())
 }
 
 async fn direct_thread(
@@ -2033,8 +2048,9 @@ async fn direct_thread(
         return Err(ApiError::NotFound);
     }
     Ok(Json(
-        w.history
-            .direct_thread(&core, &id, created, root, query.before)?
+        history_http::read(&w.history, move |db| {
+            History::direct_thread(db, &core, &id, created, root, query.before)
+        }).await.map_err(ApiError::Journal)?
             .ok_or(ApiError::NotFound)?
             .with_markup(),
     ))
