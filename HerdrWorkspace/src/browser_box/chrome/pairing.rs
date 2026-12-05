@@ -17,7 +17,6 @@ fn normal(code: &str) -> String {
     code.chars().filter(|c| *c != '-').map(|c| c.to_ascii_uppercase()).collect()
 }
 
-#[allow(dead_code)]
 impl Codes {
     /// A new code `XXXX-XXXX` and its expiry; it replaces any earlier unused code.
     pub(crate) fn issue(&self, now_ms: i64) -> (String, i64) {
@@ -31,6 +30,7 @@ impl Codes {
     }
 
     /// True once for the live code; case and dash do not matter.
+    #[cfg(test)]
     pub(crate) fn take(&self, code: &str, now_ms: i64) -> bool {
         self.take_expiry(code, now_ms).is_some()
     }
@@ -84,7 +84,6 @@ fn now_ms() -> i64 {
 }
 
 /// Pairs this Mac with the bot, replacing any earlier pairing; returns the 64-hex token.
-#[allow(dead_code)]
 pub(crate) fn pair(db: &Connection, mac: &str, bot: &str) -> rusqlite::Result<String> {
     let mut raw = [0u8; 32];
     SystemRandom::new().fill(&mut raw).expect("system randomness");
@@ -103,19 +102,16 @@ pub(crate) fn pair(db: &Connection, mac: &str, bot: &str) -> rusqlite::Result<St
     Ok(token)
 }
 
-#[allow(dead_code)]
 pub(crate) fn check(db: &Connection, token: &str) -> rusqlite::Result<Option<Paired>> {
     Ok(stored(db)?.filter(|s| verify_slices_are_equal(s.token_sha256.as_bytes(), digest(token).as_bytes()).is_ok()).map(
         |s| Paired { mac: s.mac, bot: s.bot, paired_ms: s.paired_ms },
     ))
 }
 
-#[allow(dead_code)]
 pub(crate) fn paired(db: &Connection) -> rusqlite::Result<Option<Paired>> {
     Ok(stored(db)?.map(|s| Paired { mac: s.mac, bot: s.bot, paired_ms: s.paired_ms }))
 }
 
-#[allow(dead_code)]
 pub(crate) fn unpair(db: &Connection) -> rusqlite::Result<()> {
     db.execute("DELETE FROM bot_state WHERE key=?1", [KEY])?;
     Ok(())

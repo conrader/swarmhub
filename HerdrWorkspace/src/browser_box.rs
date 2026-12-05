@@ -476,11 +476,12 @@ impl Boxes {
         self.asked.get().map_or_else(|| ("The bot".into(), false), |asked| asked(bot, since_ms))
     }
 
-    /// The bot's browser, read at each call (`chrome::mode`); unset reads as the box.
-    pub(crate) fn mode(&self, bot: &str) -> chrome::Mode {
+    /// The bot's browser, read at each call (`chrome::mode`); unset reads as the box. Err
+    /// (`chrome::MODE_UNREADABLE`) when the store cannot be read: never taken as the box.
+    pub(crate) fn mode(&self, bot: &str) -> Result<chrome::Mode, String> {
         self.mode_of
             .get()
-            .map_or(chrome::Mode::Box, |mode_of| mode_of(bot))
+            .map_or(Ok(chrome::Mode::Box), |mode_of| mode_of(bot))
     }
 
     fn check_present(&self, bot: &str) -> Result<(), String> {
@@ -1300,6 +1301,19 @@ pub(crate) fn asked(history: crate::history::History) -> Asked {
     })
 }
 
+/// Each bot's browser mode from the store (`chrome::mode`). A missing key reads as the box; a store that cannot
+/// be read (a poisoned lock, an SQL error) is `chrome::MODE_UNREADABLE`, so the relay refuses the call rather
+/// than start the box for a bot that may be in Chrome mode.
+pub(crate) fn mode_of(history: crate::history::History) -> chrome::ModeOf {
+    Arc::new(move |bot| {
+        history
+            .db()
+            .ok()
+            .and_then(|db| chrome::mode(&db, bot).ok())
+            .ok_or_else(|| chrome::MODE_UNREADABLE.to_string())
+    })
+}
+
 /// Opens the agents' browser socket and Chrome's CDP endpoint (`cdp.sock`), stops boxes left by an earlier
 /// run (starts wait for that), then stops idle boxes every minute.
 pub(crate) fn start_serving(w: Workspace) {
@@ -1310,15 +1324,7 @@ pub(crate) fn start_serving(w: Workspace) {
         let db = history.db().ok()?;
         crate::bots::Settings::load(&db).ok().map(|set| set.timezone)
     }));
-    let history = w.history.clone();
-    // An unreadable store reads as the box, like a missing key; the relay still never falls back on its own.
-    let _ = w.browser_boxes.mode_of.set(Arc::new(move |bot| {
-        history
-            .db()
-            .ok()
-            .and_then(|db| chrome::mode(&db, bot).ok())
-            .unwrap_or(chrome::Mode::Box)
-    }));
+    let _ = w.browser_boxes.mode_of.set(mode_of(w.history.clone()));
     // Taken before the socket opens: no start can run until the leftovers are gone.
     let cleanup = w.browser_boxes.cleanup_at_start(data(&w).to_path_buf());
     if let Err(error) = relay::listen(w.clone()) {

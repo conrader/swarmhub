@@ -360,21 +360,12 @@ async fn chrome_end_to_end() {
         token
     };
     let boxes = r.w.browser_boxes.clone();
-    {
-        let history = r.w.history.clone();
-        assert!(
-            boxes
-                .mode_of
-                .set(Arc::new(move |bot: &str| {
-                    history
-                        .db()
-                        .ok()
-                        .and_then(|db| super::mode(&db, bot).ok())
-                        .unwrap_or(Mode::Box)
-                }))
-                .is_ok()
-        );
-    }
+    assert!(
+        boxes
+            .mode_of
+            .set(crate::browser_box::mode_of(r.w.history.clone()))
+            .is_ok()
+    );
     endpoint::listen(&data, boxes.chrome.clone()).unwrap();
     // Playwright connects to the `webSocketDebuggerUrl` the endpoint names, 127.0.0.1:9222 (socat's address
     // in the box container); when that port is taken here, Playwright gets the WebSocket URL itself.

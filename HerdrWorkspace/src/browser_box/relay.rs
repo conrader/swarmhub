@@ -625,7 +625,10 @@ fn failed(id: &Value, method: &str, text: &str) -> Value {
 }
 
 fn could_not_start(why: String) -> String {
-    if why.starts_with("The browser box could not start") || why == super::REMOVED {
+    if why.starts_with("The browser box could not start")
+        || why == super::REMOVED
+        || why == chrome::MODE_UNREADABLE
+    {
         why
     } else {
         format!("The browser box could not start: {why}")
@@ -888,8 +891,25 @@ impl Relay {
                 return self.to_client(&tool_error(id, &why)).await;
             }
         }
-        let mode = self.boxes.mode(&self.bot);
-        if method == "tools/call" && let Some(id) = &id {
+        // Read once per tool call, and only there: the gate below and the connection (`reconnect`) use this one
+        // reading, so a call never mixes the box's gating with a Chrome upstream. A mode that cannot be read
+        // refuses the call; it is never taken as the box.
+        let mode = if method == "tools/call" {
+            match self.boxes.mode(&self.bot) {
+                Ok(mode) => Some(mode),
+                Err(why) => {
+                    return match &id {
+                        Some(id) => self.to_client(&tool_error(id, &why)).await,
+                        None => true,
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(mode) = mode
+            && let Some(id) = &id
+        {
             // A switch of mode restarts the session: the other browser's calls in flight end, and the next
             // connection replays `initialize`.
             if self.upstream.as_ref().is_some_and(|up| up.mode != mode)
@@ -911,7 +931,9 @@ impl Relay {
                 return false;
             }
         }
-        if method == "tools/call" && id.is_none() {
+        if let Some(mode) = mode
+            && id.is_none()
+        {
             let held = match mode {
                 Mode::Chrome => {
                     let status = self.boxes.chrome.status();
@@ -962,7 +984,7 @@ impl Relay {
         // A write that fails finds a box that went away: one fresh connection is tried.
         for _ in 0..2 {
             if self.upstream.is_none()
-                && let Err(failed) = self.reconnect(box_lines).await
+                && let Err(failed) = self.reconnect(box_lines, mode).await
             {
                 why = could_not_start(failed);
                 break;
@@ -985,9 +1007,16 @@ impl Relay {
     }
 
     /// Connects to the bot's browser tool in its mode (starting the box, or a Chrome-mode tool) and replays the
-    /// session's opening to it.
-    async fn reconnect(&mut self, box_lines: &mut mpsc::Receiver<(u64, Line)>) -> Result<(), String> {
-        let mode = self.boxes.mode(&self.bot);
+    /// session's opening to it. `mode` is the one a tool call's gate used; other requests read it here.
+    async fn reconnect(
+        &mut self,
+        box_lines: &mut mpsc::Receiver<(u64, Line)>,
+        mode: Option<Mode>,
+    ) -> Result<(), String> {
+        let mode = match mode {
+            Some(mode) => mode,
+            None => self.boxes.mode(&self.bot)?,
+        };
         let (write, read, hold): (
             Box<dyn AsyncWrite + Send + Sync + Unpin>,
             Box<dyn tokio::io::AsyncRead + Send + Unpin>,

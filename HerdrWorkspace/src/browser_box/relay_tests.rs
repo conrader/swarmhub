@@ -33,8 +33,10 @@ struct Rig {
     release: Arc<Notify>,
     /// How many box connections the relay closed (the box read their end).
     closed: Arc<std::sync::atomic::AtomicUsize>,
-    /// The bot's browser mode, as `Boxes::mode` reads it.
-    mode: Arc<StdMutex<Mode>>,
+    /// The bot's browser mode, as `Boxes::mode` reads it (Err: the store could not be read).
+    mode: Arc<StdMutex<Result<Mode, String>>>,
+    /// How many times the relay read the mode.
+    mode_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Rig {
@@ -62,7 +64,14 @@ impl Rig {
         }
     }
     fn set_mode(&self, mode: Mode) {
-        *self.mode.lock().unwrap() = mode;
+        *self.mode.lock().unwrap() = Ok(mode);
+    }
+    /// The store cannot be read: the mode read fails.
+    fn mode_unreadable(&self) {
+        *self.mode.lock().unwrap() = Err(chrome::MODE_UNREADABLE.to_string());
+    }
+    fn mode_reads(&self) -> usize {
+        self.mode_reads.load(std::sync::atomic::Ordering::SeqCst)
     }
     /// The fake Chrome tool's files: one line per start (`<pid> <secret>`), one per message it got.
     fn chrome_file(&self, name: &str) -> Vec<String> {
@@ -260,13 +269,17 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
         });
     }
     let boxes = Arc::new(Boxes::with_folders(vec![bin]));
-    let mode = Arc::new(StdMutex::new(Mode::Box));
+    let mode = Arc::new(StdMutex::new(Ok(Mode::Box)));
+    let mode_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     {
-        let mode = mode.clone();
+        let (mode, reads) = (mode.clone(), mode_reads.clone());
         assert!(
             boxes
                 .mode_of
-                .set(Arc::new(move |_: &str| *mode.lock().unwrap()))
+                .set(Arc::new(move |_: &str| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    mode.lock().unwrap().clone()
+                }))
                 .is_ok()
         );
         let (script, files) = (dir.path().join("chrome_tool.py"), dir.path().to_path_buf());
@@ -291,7 +304,7 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     assert!(boxes.runtime().await.is_some());
     let socket = dir.path().join("browser.sock");
     serve_on(UnixListener::bind(&socket).unwrap(), lookup, boxes.clone(), dir.path().join("data"));
-    Rig { dir, boxes, socket, seen, asked, kill, release, closed, mode }
+    Rig { dir, boxes, socket, seen, asked, kill, release, closed, mode, mode_reads }
 }
 
 /// The Chrome-mode tool in place of its container: reads the session's secret first, then speaks MCP like the
@@ -1068,6 +1081,51 @@ async fn chrome_offline_never_falls_back() {
         "the box never starts in Chrome mode"
     );
     assert_eq!(r.chrome_spawns(), 0);
+}
+
+/// A mode that cannot be read is no reason to use the box: the call is refused, nothing starts, and a Chrome
+/// session is not swapped for the box.
+#[tokio::test]
+async fn an_unreadable_mode_refuses_the_call() {
+    let r = rig("mode-unreadable").await;
+    r.mode_unreadable();
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "x")).await;
+    assert_eq!(c.recv().await, tool_error(&json!(2), chrome::MODE_UNREADABLE));
+    assert_eq!(r.runs("mode-unreadable"), 0, "the box never starts on a read error");
+    assert_eq!(r.chrome_spawns(), 0);
+
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    c.send(call(3, "browser_navigate", "chrome")).await;
+    assert_eq!(text_of(&c.recv().await), "chrome");
+    r.mode_unreadable();
+    c.send(call(4, "browser_navigate", "x")).await;
+    assert_eq!(c.recv().await, tool_error(&json!(4), chrome::MODE_UNREADABLE));
+    assert_eq!(r.runs("mode-unreadable"), 0, "the Chrome session is not dropped for the box");
+    r.set_mode(Mode::Chrome);
+    c.send(call(5, "browser_navigate", "still chrome")).await;
+    assert_eq!(text_of(&c.recv().await), "still chrome");
+    assert_eq!(r.chrome_spawns(), 1, "the same Chrome session goes on");
+}
+
+/// The mode is read once per tool call (the gate and the connection use that one reading), and never for the
+/// session's other lines.
+#[tokio::test]
+async fn the_mode_is_read_once_per_call() {
+    let r = rig("mode-reads").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"ping"})).await;
+    assert_eq!(c.recv().await["id"], 7);
+    assert_eq!(r.mode_reads(), 0, "initialize, notifications and ping do not read the mode");
+    c.send(call(2, "browser_navigate", "one")).await;
+    assert_eq!(text_of(&c.recv().await), "one");
+    assert_eq!(r.mode_reads(), 1, "a call that connects reads the mode once");
+    c.send(call(3, "browser_navigate", "two")).await;
+    assert_eq!(text_of(&c.recv().await), "two");
+    assert_eq!(r.mode_reads(), 2);
 }
 
 #[tokio::test]

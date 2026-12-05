@@ -48,17 +48,19 @@ pub(crate) enum Mode {
     Chrome,
 }
 
-/// The mode of a bot, looked up by id.
-pub(crate) type ModeOf = Arc<dyn Fn(&str) -> Mode + Send + Sync>;
+/// The mode of a bot, looked up by id; Err (`MODE_UNREADABLE`) when the store cannot be read.
+pub(crate) type ModeOf = Arc<dyn Fn(&str) -> Result<Mode, String> + Send + Sync>;
 
 pub(crate) const NOT_CONNECTED: &str = "Konrad's Chrome isn't connected (open Chrome on the Mac).";
 pub(crate) const DISCONNECTED: &str = "Konrad's Chrome disconnected during this call; try again.";
 pub(crate) const NO_UPLOAD: &str = "browser_file_upload is not available in Konrad's Chrome yet.";
 pub(crate) const CHROME_PAUSED: &str =
     "Konrad paused you in his Chrome. Wait, or ask him to switch Pause off.";
+/// A tool call while the bot's mode cannot be read: refused, never sent to the box instead.
+pub(crate) const MODE_UNREADABLE: &str =
+    "The server could not read which browser this bot uses right now. Try again.";
 pub(crate) const UNPAUSE_ASKED: &str =
     "Konrad was asked in the SwarmHub app to switch Pause off in Chrome. Wait for him.";
-#[allow(dead_code)]
 pub(crate) const CODE_INVALID: &str =
     "This pairing code is not valid any more. Ask for a new one in the SwarmHub app.";
 
@@ -82,7 +84,6 @@ pub(crate) fn mode(db: &Connection, bot: &str) -> rusqlite::Result<Mode> {
     })
 }
 
-#[allow(dead_code)]
 pub(crate) fn set_mode(db: &Connection, bot: &str, mode: Mode) -> rusqlite::Result<()> {
     let value = match mode {
         Mode::Box => "box",
@@ -162,7 +163,6 @@ impl Default for Link {
     }
 }
 
-#[allow(dead_code)]
 impl Link {
     pub(crate) fn status(&self) -> LinkStatus {
         let state = self.state.lock().unwrap();
