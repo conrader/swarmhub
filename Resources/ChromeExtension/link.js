@@ -55,6 +55,24 @@ export function checkServer(raw) {
   return { server: url.origin, url: `${scheme}//${url.host}${SOCKET_PATH}` };
 }
 
+const INVITATION_PREFIX = "SwarmHub pairing ";
+
+export function readInvitation(text) {
+  const pasted = String(text).trim();
+  if (!pasted.startsWith(INVITATION_PREFIX)) return null;
+  try {
+    const { server, code, bot, botName, mac } = JSON.parse(pasted.slice(INVITATION_PREFIX.length));
+    if (typeof server !== "string" || typeof code !== "string" || !/^[a-f0-9]{64}$/.test(code)
+        || typeof bot !== "string" || !bot || typeof botName !== "string" || !botName
+        || typeof mac !== "string") {
+      throw new Error();
+    }
+    return { server: checkServer(server).server, code, bot, botName, mac };
+  } catch {
+    throw new Error("Copy a new pairing invitation from SwarmHub.");
+  }
+}
+
 export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent = globalThis.navigator?.userAgent ?? "" }) {
   let ws = null;
   /// "hello" or "pair" until the server welcomes the socket, then "session".
@@ -321,7 +339,7 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     return connecting;
   }
 
-  async function pair(rawServer, rawCode, rawMac) {
+  async function pair(rawServer, rawCode, rawMac, holder) {
     const target = checkServer(rawServer);
     const code = String(rawCode ?? "").trim();
     if (!code) throw new Error("Enter the code shown in SwarmHub → Details → Desktop.");
@@ -335,7 +353,7 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     status = "Connecting";
     return new Promise((resolve, reject) => {
       pairing = { resolve, reject };
-      open(target.url, { type: "pair", code, mac, userAgent }, "pair");
+      open(target.url, { type: "pair", code, mac, userAgent, holder }, "pair");
     });
   }
 

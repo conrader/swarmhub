@@ -36,6 +36,8 @@ struct BrowserChromeStatus: Decodable, Equatable, Sendable {
     let mode: BrowserMode
     /// The holder bot's id (nil: no bot holds the browser).
     let bot: String?
+    let botName: String?
+    let scopedPairing: Bool
     let paired: Paired?
     let connected: Bool
     let paused: Bool
@@ -49,13 +51,15 @@ struct BrowserChromeStatus: Decodable, Equatable, Sendable {
     let extensionId: String
 
     private enum CodingKeys: String, CodingKey {
-        case mode, bot, paired, connected, paused, attached, pairingRequest, unpauseAsked, addresses, extensionId
+        case mode, bot, botName, scopedPairing, paired, connected, paused, attached, pairingRequest, unpauseAsked, addresses, extensionId
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         mode = try c.decodeIfPresent(BrowserMode.self, forKey: .mode) ?? .box
         bot = try c.decodeIfPresent(String.self, forKey: .bot)
+        botName = try c.decodeIfPresent(String.self, forKey: .botName)
+        scopedPairing = try c.decodeIfPresent(Bool.self, forKey: .scopedPairing) ?? false
         paired = try c.decodeIfPresent(Paired.self, forKey: .paired)
         connected = try c.decodeIfPresent(Bool.self, forKey: .connected) ?? false
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
@@ -190,10 +194,12 @@ extension HerdrClient {
         return try await chromeCall(request("/api/browser-chrome/mode", method: "POST", body: body))
     }
 
-    /// A one-time pairing code, valid for 10 minutes; it replaces any earlier one.
-    func browserChromeCode() async throws -> (code: String, expires: Date) {
+    /// A one-time code scoped to the current holder, with the expected holder on newer servers.
+    func browserChromeCode(bot: String? = nil) async throws -> (code: String, expires: Date) {
         struct Code: Decodable { let code: String; let expiresMs: Int64 }
-        let answer: Code = try await chromeCall(request("/api/browser-chrome/code", method: "POST", body: Data("{}".utf8)))
+        let fields = bot.map { ["bot": $0] } ?? [:]
+        let body = try JSONSerialization.data(withJSONObject: fields)
+        let answer: Code = try await chromeCall(request("/api/browser-chrome/code", method: "POST", body: body))
         return (answer.code, Date(timeIntervalSince1970: TimeInterval(answer.expiresMs) / 1000))
     }
 

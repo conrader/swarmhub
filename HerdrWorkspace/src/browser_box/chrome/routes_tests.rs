@@ -838,6 +838,28 @@ async fn unpair_denies_a_waiting_pairing() {
 }
 
 #[tokio::test]
+async fn scoped_invitation_requires_the_selected_chrome_holder() {
+    let r = rig(&["ana", "ben"]).await;
+    let path = "/api/browser-chrome/code";
+    assert_eq!(r.post(path, json!({"bot":id_of("ana")})).await.0, 409);
+    assert_eq!(
+        r.post("/api/browser-chrome/mode", json!({"mode":"chrome"})).await.0,
+        200
+    );
+    assert_eq!(r.post(path, json!({"bot":id_of("ben")})).await.0, 409);
+    let (status, body) = r.post(path, json!({"bot":id_of("ana")})).await;
+    assert_eq!(status, 200);
+    let code = body["code"].as_str().unwrap();
+    let data = r.w.history.file().parent().unwrap().to_path_buf();
+    crate::browser_box::set_holder(&data, Some(&id_of("ben")), "test").unwrap();
+    crate::browser_box::set_holder(&data, Some(&id_of("ana")), "test").unwrap();
+    let mut socket = r.open().await;
+    send(&mut socket, json!({"type":"pair","code":code,"mac":"Mac"})).await;
+    assert_eq!(recv(&mut socket).await.unwrap()["code"], "code_invalid");
+    assert_eq!(r.status().await["pairing_request"], Value::Null);
+}
+
+#[tokio::test]
 async fn a_holder_change_refuses_the_allowed_pairing() {
     let r = rig(&["ana", "ben"]).await;
     let code = r.code().await;

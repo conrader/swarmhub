@@ -11,6 +11,10 @@ import SwiftUI
         let code: String
         let expires: Date
         let address: ChromePairing.Address
+        let bot: String
+        let botName: String
+        let baseURL: URL
+        let scoped: Bool
     }
 
     /// nil: not read yet, or the server has no Chrome routes (the section is hidden).
@@ -18,18 +22,20 @@ import SwiftUI
     @Published private(set) var code: ShownCode?
     @Published private(set) var extensionFolder: URL?
     @Published var showsInstallSteps = false
+    @Published var macLabel = Host.current().localizedName ?? "Mac"
     @Published private(set) var busy = false
     @Published var problem: String?
     /// The store's client for the holder's server (set by `BrowserBoxModel`).
     var client: @MainActor () throws -> HerdrClient = { throw HerdrClient.Failure.invalidURL }
     /// When the code on screen was issued: a pairing after it ends the code's display.
     private var codeIssued: Date?
+    private var statusServer: URL?
     private let extensionDestination: URL
     /// Copies the bundled extension out of the app; a test sets its own.
     var install: (URL) throws -> Void = { _ = try ChromeExtensionFolder.install(to: $0) }
     /// Shows the installed folder in Finder (`NSWorkspace.activateFileViewerSelecting` through `ExternalLink`); a test sets its own.
     var reveal: @MainActor (URL) -> Void = { ExternalLink.revealInFinder($0) }
-    var copyPath: @MainActor (String) -> Void = { path in
+    var copyText: @MainActor (String) -> Void = { path in
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(path, forType: .string)
     }
@@ -54,13 +60,18 @@ import SwiftUI
         do {
             let next = try await client.browserChromeStatus()
             olderServer = next == nil ? (client.baseURL, now().addingTimeInterval(Self.olderServerAskAgain)) : nil
+            guard (try? self.client().baseURL) == client.baseURL else { return }
+            if statusServer != client.baseURL { hideCode() }
+            statusServer = client.baseURL
             apply(next)
         } catch {}
     }
 
     private func apply(_ next: BrowserChromeStatus?) {
         status = next
-        if let code, code.expires <= .now { self.code = nil }
+        if let code, code.expires <= now() || code.bot != next?.bot || next?.mode != .chrome {
+            hideCode()
+        }
         if let issued = codeIssued, let paired = next?.paired,
            Date(timeIntervalSince1970: TimeInterval(paired.pairedMs) / 1000) >= issued {
             code = nil; codeIssued = nil
@@ -81,12 +92,29 @@ import SwiftUI
     func pair() async {
         await run {
             let client = try client()
-            let issued = Date.now
-            let answer = try await client.browserChromeCode()
+            guard statusServer == client.baseURL, let status, status.mode == .chrome,
+                  let bot = status.bot else { return }
+            let issued = now()
+            let answer = try await client.browserChromeCode(bot: status.scopedPairing ? bot : nil)
+            guard self.status?.bot == bot, self.status?.mode == .chrome,
+                  (try? self.client().baseURL) == client.baseURL else { return }
             codeIssued = issued.addingTimeInterval(-1)
             code = ShownCode(code: answer.code, expires: answer.expires,
-                             address: ChromePairing.serverAddress(addresses: status?.addresses ?? [], base: client.baseURL))
+                             address: ChromePairing.serverAddress(addresses: status.addresses, base: client.baseURL),
+                             bot: bot, botName: status.botName ?? bot, baseURL: client.baseURL,
+                             scoped: status.scopedPairing)
         }
+    }
+
+    func copyInvitation(_ invitation: ShownCode) {
+        guard code == invitation, invitation.expires > now(),
+              (try? client().baseURL) == invitation.baseURL,
+              status?.bot == invitation.bot, status?.mode == .chrome,
+              case .address(let server) = invitation.address else { return }
+        let fields = ["server": server, "code": invitation.code, "bot": invitation.bot,
+                      "botName": invitation.botName, "mac": macLabel]
+        guard let data = try? JSONSerialization.data(withJSONObject: fields) else { return }
+        copyText("SwarmHub pairing " + String(decoding: data, as: UTF8.self))
     }
 
     func hideCode() { code = nil; codeIssued = nil }
@@ -94,7 +122,9 @@ import SwiftUI
     /// The person's Allow or Deny on the pairing card; the server answers the waiting extension.
     func answer(_ request: BrowserChromeStatus.PairingRequest, allow: Bool) async {
         await run {
-            try await client().answerChromePairing(id: request.id, allow: allow)
+            let client = try client()
+            guard statusServer == client.baseURL, status?.pairingRequest?.id == request.id else { return }
+            try await client.answerChromePairing(id: request.id, allow: allow)
             await refresh()
         }
     }
@@ -131,7 +161,7 @@ import SwiftUI
     }
 
     func copyExtensionFolderPath() {
-        if let folder = refreshExtensionFolder() { copyPath(folder.path) }
+        if let folder = refreshExtensionFolder() { copyText(folder.path) }
     }
 }
 
@@ -182,7 +212,7 @@ struct BrowserChromeSection: View {
     @ViewBuilder private func buttons(_ status: BrowserChromeStatus) -> some View {
         Button("Install in Chrome…") { model.installInChrome() }
             .help("Copies the SwarmHub extension to your Mac and shows it in Finder.")
-        Button("Pair Chrome…") { Task { await model.pair() } }.disabled(model.busy)
+        Button("Connect Chrome…") { Task { await model.pair() } }.disabled(model.busy)
         if status.paired != nil {
             Button("Unpair") { Task { await model.unpair() } }.disabled(model.busy)
                 .help("Chrome stops working for the bot until you pair it again.")
@@ -193,9 +223,9 @@ struct BrowserChromeSection: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(request.question).font(.callout.weight(.semibold))
                 .accessibilityIdentifier("browserChrome.pairingQuestion")
-            Text("Allow only if you just entered the code in Chrome yourself.").font(.caption).foregroundStyle(.secondary)
+            Text("Allow only if you just confirmed this connection in Chrome.").font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 8) {
-                Button("Allow") { Task { await model.answer(request, allow: true) } }.keyboardShortcut(.defaultAction)
+                Button("Allow") { Task { await model.answer(request, allow: true) } }
                 Button("Deny", role: .destructive) { Task { await model.answer(request, allow: false) } }
             }.controlSize(.small).disabled(model.busy)
         }
@@ -207,7 +237,18 @@ struct BrowserChromeSection: View {
 
     private func codeBox(_ code: BrowserChromeModel.ShownCode) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("In Chrome, click the SwarmHub icon and enter:").font(.caption).foregroundStyle(.secondary)
+            if code.scoped, case .address = code.address {
+                LabeledContent("Browser holder", value: code.botName)
+                TextField("Mac label", text: $model.macLabel)
+                Button("Copy Pairing Invitation") { model.copyInvitation(code) }
+                Text("Open the SwarmHub extension in Chrome, paste the invitation into Code, then confirm the connection.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("For manual pairing, enter the server and code below in Chrome.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("In Chrome, click the SwarmHub icon and enter the server and code.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             switch code.address {
             case .address(let address):
                 LabeledContent("Server") { Text(address).textSelection(.enabled) }.font(.callout)

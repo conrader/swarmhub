@@ -48,10 +48,12 @@ fn taken_note(holder: &Bot) -> String {
 /// and the previous one that it no longer does. The previous holder's calls are refused from now on, and its
 /// box stops at the next sweep (`Boxes::sweep`), keeping its profile.
 pub(crate) fn moved(ctx: &Ctx<'_>, before: Option<&str>) -> rusqlite::Result<()> {
-    let Some(now) = crate::browser_box::holder(ctx.db, &data(ctx))? else { return Ok(()) };
-    if before == Some(now.id.as_str()) {
+    let now = crate::browser_box::holder(ctx.db, &data(ctx))?;
+    if before == now.as_ref().map(|bot| bot.id.as_str()) {
         return Ok(());
     }
+    crate::browser_box::chrome::holder_changed(ctx.db)?;
+    let Some(now) = now else { return Ok(()) };
     rules::post(ctx, rules::Post { bot: &now.id, text: &given_note(), cause: "notice", ..rules::Post::default() })?;
     if let Some(before) = before
         && super::one(ctx.db, before)?.is_some()

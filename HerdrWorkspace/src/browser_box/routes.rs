@@ -68,6 +68,7 @@ async fn give(State(w): State<Workspace>, Json(give): Json<Give>) -> Result<Resp
     crate::bots::desk::kick();
     if done.is_ok() {
         // The bot that had the browser loses its Chrome session at once (Chrome mode is the holder's only).
+        w.browser_boxes.chrome.invalidate_pairing();
         super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
     }
     Ok(match done {
@@ -98,6 +99,7 @@ async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Respo
     } else {
         let done = super::setup::disable(data, &folders, image).await;
         // The box off is the browser tool off: a Chrome session ends too.
+        w.browser_boxes.chrome.invalidate_pairing();
         super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
         // Drops the records of boxes the runtime just stopped.
         w.browser_boxes.sweep(data).await;

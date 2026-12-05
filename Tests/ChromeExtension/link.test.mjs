@@ -1,7 +1,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { fakeChrome, FakeWebSocket, fakeTimers, flush } from "./fake-chrome.mjs";
-import { createLink, waitingText, FORGET_TOKEN } from "../../Resources/ChromeExtension/link.js";
+import { createLink, readInvitation, waitingText, FORGET_TOKEN } from "../../Resources/ChromeExtension/link.js";
 import { createTabs } from "../../Resources/ChromeExtension/tabs.js";
 
 const TOKEN = "ab".repeat(32);
@@ -325,4 +325,19 @@ test("answers and events too large for the link are not sent", async () => {
   ws._message({ id: 8, method: "cdp", params: { tabId: 1, method: "Page.captureScreenshot", params: {} } });
   await flush();
   assert.equal(ws.messages()[0].result.data.length, 3 * 1024 * 1024);
+});
+
+test("invitations carry a canonical server, holder and editable label", () => {
+  const invite = {
+    server: "https://box.example.ts.net/",
+    code: "ab".repeat(32),
+    bot: "ana-id",
+    botName: "Ana",
+    mac: "Office Mac",
+  };
+  const paste = (value) => readInvitation("SwarmHub pairing " + JSON.stringify(value));
+  assert.deepEqual(paste(invite), { ...invite, server: "https://box.example.ts.net" });
+  assert.equal(readInvitation(invite.code), null);
+  assert.throws(() => paste({ ...invite, server: "http://example.test" }));
+  assert.throws(() => paste({ ...invite, code: "ABCD-2345" }));
 });

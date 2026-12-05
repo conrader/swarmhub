@@ -90,9 +90,16 @@ enum First {
     Pair {
         code: String,
         mac: String,
+        holder: Option<ExpectedHolder>,
         #[serde(default, rename = "userAgent")]
         user_agent: Option<String>,
     },
+}
+
+#[derive(Deserialize)]
+struct ExpectedHolder {
+    bot: String,
+    name: String,
 }
 
 /// The user agent as the extension said it, when it is plausible: 1 to 512 characters, no control characters.
@@ -243,6 +250,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
         First::Pair {
             code,
             mac,
+            holder,
             user_agent: agent,
         } => {
             let mac = mac.trim().to_owned();
@@ -252,21 +260,17 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             {
                 return refuse(socket, Code::BadFirst, BAD_MAC).await;
             }
-            let (id, name) = match holder_or_refusal(&w) {
-                Ok(holder) => holder,
-                Err((code, reason)) => return refuse(socket, code, &reason).await,
-            };
-            let now = crate::history::now();
-            let Some(expiry) = link.codes.take_expiry(&code, now) else {
-                return refuse(socket, Code::CodeInvalid, CODE_INVALID).await;
-            };
+            let WaitingPairing { name, receipt, expiry, request, answer } =
+                match begin_pairing(&w, &code, &mac, holder.as_ref()) {
+                    Ok(pairing) => pairing,
+                    Err((code, reason)) => return refuse(socket, code, &reason).await,
+                };
             drop(code);
-            let (request, answer) = link.request_pairing(&mac, &name);
             if !send(&mut socket, json!({"type":"waiting","bot":name})).await {
                 return link.cancel_pairing(&request);
             }
             drop(permit);
-            let wait = Duration::from_millis(u64::try_from(expiry - now).unwrap_or(0));
+            let wait = Duration::from_millis(u64::try_from(expiry - crate::history::now()).unwrap_or(0));
             let allowed = tokio::select! {
                 answer = tokio::time::timeout(wait, answer) => match answer {
                     Ok(Ok(allowed)) => allowed,
@@ -285,21 +289,9 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             if !allowed {
                 return refuse(socket, Code::Denied, DENIED).await;
             }
-            // The person allowed pairing with this bot; it must still have the browser.
-            match holder(&w) {
-                Ok(Some((now, _))) if now == id => {}
-                Ok(_) => return refuse(socket, Code::HolderChanged, HOLDER_CHANGED).await,
-                Err(()) => return refuse(socket, Code::Unavailable, UNAVAILABLE).await,
-            }
-            // Pairing again revokes the older token; `run` closes the older socket.
-            let token = match w
-                .history
-                .db()
-                .map_err(|_| ())
-                .and_then(|db| pairing::pair(&db, &mac, &id).map_err(|_| ()))
-            {
+            let token = match finish_pairing(&w, &receipt, &mac) {
                 Ok(token) => token,
-                Err(()) => return refuse(socket, Code::Unavailable, NOT_SAVED).await,
+                Err((code, reason)) => return refuse(socket, code, &reason).await,
             };
             eprintln!("Browser Box: Chrome on {mac} paired with {name}");
             let (sink, stream) = socket.split();
@@ -313,6 +305,51 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             .await;
         }
     }
+}
+
+type Refusal = (Code, String);
+
+struct WaitingPairing {
+    name: String,
+    receipt: String,
+    expiry: i64,
+    request: String,
+    answer: tokio::sync::oneshot::Receiver<bool>,
+}
+
+fn begin_pairing(
+    w: &Workspace,
+    code: &str,
+    mac: &str,
+    expected: Option<&ExpectedHolder>,
+) -> Result<WaitingPairing, Refusal> {
+    let unavailable = || (Code::Unavailable, UNAVAILABLE.to_owned());
+    let db = w.history.db().map_err(|_| unavailable())?;
+    let (scope, name) = pairing::scope(&db, crate::browser_box::data(w))
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| (Code::NoHolder, crate::browser_box::not_holder(None)))?;
+    if expected.is_some_and(|expected| expected.bot != scope.bot || expected.name != name) {
+        return Err((Code::HolderChanged, HOLDER_CHANGED.to_owned()));
+    }
+    let link = &w.browser_boxes.chrome;
+    let (receipt, expiry) = link.codes.take(code, crate::history::now(), &scope)
+        .ok_or_else(|| (Code::CodeInvalid, CODE_INVALID.to_owned()))?;
+    let (request, answer) = link.request_pairing(mac, &name);
+    Ok(WaitingPairing { name, receipt, expiry, request, answer })
+}
+
+fn finish_pairing(w: &Workspace, receipt: &str, mac: &str) -> Result<String, Refusal> {
+    let unavailable = || (Code::Unavailable, UNAVAILABLE.to_owned());
+    let db = w.history.db().map_err(|_| unavailable())?;
+    let changed = || (Code::HolderChanged, HOLDER_CHANGED.to_owned());
+    let (scope, _) = pairing::scope(&db, crate::browser_box::data(w))
+        .map_err(|_| unavailable())?
+        .ok_or_else(changed)?;
+    w.browser_boxes.chrome.codes.finish(receipt, crate::history::now(), &scope, || {
+        pairing::pair(&db, mac, &scope.bot)
+    })
+    .ok_or_else(changed)?
+    .map_err(|_| (Code::Unavailable, NOT_SAVED.to_owned()))
 }
 
 /// The authenticated session: calls out, answers and events in, closed when the extension goes silent, when

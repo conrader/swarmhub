@@ -114,7 +114,7 @@ pub(crate) fn set_holder(data: &Path, bot: Option<&str>, by: &str) -> io::Result
     let mut set = settings(data);
     set.bot = bot.map(str::to_owned);
     set.bot_by = Some(by.to_owned());
-    set.bot_at_ms = Some(crate::history::now());
+    set.bot_at_ms = Some(crate::history::now().max(set.bot_at_ms.unwrap_or(0).saturating_add(1)));
     eprintln!("Browser Box: browser bot set to {} by {by}", bot.unwrap_or("the main bot"));
     save(data, &set)
 }

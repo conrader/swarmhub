@@ -220,13 +220,14 @@ private func statusBody(mode: String = "chrome", request: Any = NSNull()) -> [St
     #expect(model.viewer.link == .idle, "no screen opens in Chrome mode")
 }
 
-@MainActor @Test func pairShowsTheCodeUntilPairedAndInstallRevealsTheFolder() async throws {
+@MainActor @Test func pairShowsTheCodeInChromeModeAndInstallRevealsTheFolder() async throws {
     let (c, _) = client { request -> (Int, Any) in
         switch request.url?.path {
         case "/api/browser-chrome/code": return (200, ["code": "ABCD-2345", "expires_ms": Int64((Date.now.timeIntervalSince1970 + 600) * 1000)])
         case "/api/browser-chrome":
-            var body = statusBody(); body["paired"] = ["mac": "Konrad's Mac", "paired_ms": Int64((Date.now.timeIntervalSince1970 + 1) * 1000)]
-            return (200, body)
+            if request.httpMethod == "GET" { return (200, statusBody()) }
+            return (404, Data())
+        case "/api/browser-chrome/mode": return (200, statusBody(mode: "box"))
         default: return (404, Data())
         }
     }
@@ -234,10 +235,11 @@ private func statusBody(mode: String = "chrome", request: Any = NSNull()) -> [St
     defer { try? FileManager.default.removeItem(at: folder) }
     let model = BrowserChromeModel(extensionDestination: folder)
     model.client = { c }
-    await model.pair()
-    #expect(model.code?.code == "ABCD-2345" && model.code?.address == .noHTTPS, "an http connection and no status yet: the hint")
     await model.refresh()
-    #expect(model.code == nil, "a pairing after the code ends its display")
+    await model.pair()
+    #expect(model.code?.code == "ABCD-2345" && model.code?.address == .address("https://box.example.ts.net"))
+    await model.setMode(.box)
+    #expect(model.code == nil, "switching away from Chrome mode ends the code display")
 
     var revealed: [URL] = []
     model.install = { target in
@@ -263,7 +265,7 @@ private func statusBody(mode: String = "chrome", request: Any = NSNull()) -> [St
     var revealed: [URL] = []
     var copied: [String] = []
     model.reveal = { revealed.append($0) }
-    model.copyPath = { copied.append($0) }
+    model.copyText = { copied.append($0) }
     #expect(model.extensionFolder == folder && !model.showsInstallSteps)
     model.revealExtensionFolder()
     model.copyExtensionFolderPath()
