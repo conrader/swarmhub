@@ -921,12 +921,13 @@ impl Core {
         if current.launch_key() != agent.launch_key() {
             return None;
         }
-        let status = &current.status.as_ref()?.state;
-        if current.turn() > turn || !matches!(status.as_str(), "idle" | "done") {
+        let status = current.status.as_ref().map(|status| status.state.as_str());
+        // Match Core's start check. A terminal can get stuck without ever entering a turn.
+        if current.turn() > turn || status == Some("working") {
             delivery.started = Some(true);
             return None;
         }
-        Some(current)
+        matches!(status, Some("idle" | "done")).then_some(current)
     }
 
     /// Fixture protocol: Core compares identity, launch and idle turn at the write boundary.
@@ -1389,7 +1390,12 @@ mod tests {
             (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), ("disconnect", Value::Null)], "start_not_observed", StatusCode::OK),
             (vec![first.clone(), idle.clone(), ("terminal.read", json!({"text":PROMPT})), ("hello", hello(true)),
                   idle.clone(), ("terminal.keys", refused)], "start_not_observed", StatusCode::OK),
-            (vec![first, idle.clone(), bare, idle, mismatch, ("terminal.get", terminal("working", 4))], "sent", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), mismatch.clone(),
+                  ("terminal.get", terminal("error", 3))], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(),
+                  ("terminal.send", json!({"error":{"message":"Needs input","data":{"kind":"blocked"}}})),
+                  ("terminal.get", terminal("blocked", 3))], "start_not_observed", StatusCode::OK),
+            (vec![first, idle.clone(), bare, idle, mismatch, ("terminal.get", terminal("working", 3))], "sent", StatusCode::OK),
         ] {
             let (id, _) = db.start_task("core", &agent, PROMPT, None, false, &[]).unwrap();
             let (result, _) = scripted_send(steps, Duration::ZERO, |_| true).await;
@@ -1450,11 +1456,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observed_work_ends_recovery_before_another_write() {
-        for (state, turn) in [("working", 3), ("blocked", 3), ("done", 4)] {
+    async fn recovery_confirms_only_working_or_an_advanced_turn_on_the_same_launch() {
+        for (state, turn, started) in [
+            ("working", 3, true), ("blocked", 3, false), ("error", 3, false),
+            ("blocked", 4, true), ("done", 4, true),
+        ] {
             let (delivery, _) = terminal_send(Some(false), vec![("terminal.get", terminal(state, turn))]).await;
-            assert_eq!(delivery.started, Some(true));
+            assert_eq!(delivery.started, Some(started), "{state} at turn {turn}");
         }
+        let mut replacement = terminal("working", 4);
+        replacement["labels"][LAUNCH_LABEL] = json!("replacement-launch");
+        let (delivery, _) = terminal_send(Some(false), vec![("terminal.get", replacement)]).await;
+        assert_eq!(delivery.started, Some(false));
+
         let (delivery, _) = terminal_send(Some(false), vec![
             ("terminal.get", terminal("idle", 3)),
             ("terminal.read", json!({"text":">"})),

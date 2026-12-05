@@ -60,7 +60,7 @@ struct BotListView: View {
                 }
             }
             .searchable(text: $search, prompt: "Bots")
-            .refreshable { await store.refresh() }
+            .refreshable { await store.refresh(in: connection) }
             .navigationTitle("Bots")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

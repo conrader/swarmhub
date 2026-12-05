@@ -177,7 +177,7 @@ import SwiftUI
             try keychain.write(token, account: Self.tokenAccount)
             defaults.set(url.absoluteString, forKey: Self.addressKey)
             activate(candidate, workspace: workspace)
-            await refresh()
+            await refresh(in: connectionID)
             return nil
         } catch {
             return error.localizedDescription
@@ -205,9 +205,8 @@ import SwiftUI
 
     // MARK: Reading
 
-    func refresh() async {
-        guard let api else { return }
-        let connection = connectionID
+    func refresh(in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
         retryChatStorage(in: connection)
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
         refreshing = true

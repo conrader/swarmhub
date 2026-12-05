@@ -402,6 +402,31 @@ private struct TranscriptFixtureView: View {
     }
 }
 
+@MainActor @Test func anUnobservedStartKeepsTheDraftAndPreventsImmediateResend() async throws {
+    let f = ChatFixture()
+    let draft = "Keep this draft."
+    f.store.setDraft(draft, for: chatBot, in: f.connection)
+    let write = try #require(f.store.submit(draft, to: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":17,"started":false,"status":"idle"}"#)
+    await write.value
+    let item = try #require(f.store.outstandingReceipts["a"]?.first)
+    #expect(item.taskID == 17 && item.needsReview)
+    #expect(f.store.chats["a"]?.draft == draft && f.store.chats["a"]?.canSend(draft) == false)
+
+    let lookup = Task { await f.store.refreshReceipt(item, for: "a", in: f.connection) }
+    let history = try await f.next("/api/history/c/t1/1")
+    #expect(history.request.url?.query == "before=18")
+    history.finish(#"{"items":[{"id":17,"kind":"task","state":"start_not_observed","text":"Keep this draft.","at_ms":17}],"before":null}"#)
+    await lookup.value
+    let api = try #require(f.store.api)
+    let restored = try #require(MobileStore(api: api, journalDirectory: f.directory).chats["a"])
+    #expect(restored.draft == draft && !restored.canSend(draft))
+    #expect(restored.outbox.first?.taskID == 17 && restored.outbox.first?.needsReview == true)
+    #expect(restored.outbox.first?.delivery == .uncertain("The server has not confirmed delivery."))
+}
+
 @MainActor @Test func trackedTaskOutsideTheTailSettlesAcrossAnOverlappingSessionSwitch() async throws {
     let f = ChatFixture()
     try await f.open()
@@ -598,7 +623,7 @@ private struct TranscriptFixtureView: View {
 
 @MainActor @Test func botListDestinationCanRenderTheFirstChatWithoutAnotherRosterRequest() async throws {
     let f = ChatFixture()
-    let list = Task { await f.store.refresh() }
+    let list = Task { await f.store.refresh(in: f.connection) }
     try await f.next("/api/bots").finish(#"{"bots":[]}"#)
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/approvals").finish(#"{"pending":[]}"#)
@@ -622,8 +647,8 @@ private struct TranscriptFixtureView: View {
     let newRoster = new.workspace.replacingOccurrences(of: "alpha", with: "renamed-shared")
     let helpers = #"{"core":"c","parent":{"address":"t1","created_ms":1},"helpers":[]}"#
 
-    func refreshHoldingDirectory(_ fixture: ChatFixture, _ roster: String) async throws -> (Task<Void, Never>, ChatRequests) {
-        let refresh = Task { await store.refresh() }
+    func refreshHoldingDirectory(_ fixture: ChatFixture, _ roster: String, in connection: UUID) async throws -> (Task<Void, Never>, ChatRequests) {
+        let refresh = Task { await store.refresh(in: connection) }
         let held = try await fixture.next("/api/bots")
         try await fixture.next("/api/workspace").finish(roster)
         try await fixture.next("/api/approvals").finish(#"{"pending":[]}"#)
@@ -633,7 +658,7 @@ private struct TranscriptFixtureView: View {
         return (refresh, held)
     }
 
-    let (oldRefresh, oldDirectory) = try await refreshHoldingDirectory(old, oldRoster)
+    let (oldRefresh, oldDirectory) = try await refreshHoldingDirectory(old, oldRoster, in: old.connection)
     oldDirectory.finish(directory)
     try await old.next("/api/agents/t1/1/helpers").finish(helpers)
     await oldRefresh.value
@@ -661,14 +686,26 @@ private struct TranscriptFixtureView: View {
     let mark = Task { await store.markRead(bot, in: old.connection) }
     let oldMarkLookup = try await old.next("/api/bots/history")
     store.setDraft("keep old draft", for: bot, in: old.connection)
+    let (delayedRefresh, delayedDirectory) = try await refreshHoldingDirectory(old, oldRoster, in: old.connection)
 
     let previousVisit = MobileStore(api: newAPI, journalDirectory: old.directory)
     previousVisit.setDraft("new workspace draft", for: bot, in: previousVisit.connectionID)
+    let newJournal = ChatJournal.file(for: newAPI, directory: old.directory)
+    let journalData = try Data(contentsOf: newJournal)
+    try Data([0xff]).write(to: newJournal)
     let roster = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(newRoster.utf8))
     store.activate(newAPI, workspace: roster)
     let epoch = store.connectionID
-    let (newRefresh, newDirectory) = try await refreshHoldingDirectory(new, newRoster)
+    try journalData.write(to: newJournal)
+    #expect(store.journalProblem != nil && store.chats.isEmpty)
+    await ChatRequests.expectNoRequests(to: [old.host, new.host]) {
+        await store.refresh(in: old.connection)
+    }
+    #expect(store.journalProblem != nil && store.chats.isEmpty && !store.refreshing)
+
+    let (newRefresh, newDirectory) = try await refreshHoldingDirectory(new, newRoster, in: epoch)
     #expect(epoch != old.connection && oldRoute != BotRoute.bot(bot.id, connection: epoch))
+    #expect(store.journalProblem == nil && store.chats["a"]?.draft == "new workspace draft")
     #expect(store.bots.isEmpty && store.mainBot == nil && store.browserBot == nil)
     #expect(store.helperLists.isEmpty && store.folds.isEmpty && store.layout == nil && store.health.lastSuccess == nil)
 
@@ -694,6 +731,9 @@ private struct TranscriptFixtureView: View {
 
     try await ChatRequests.expectNoRequests(to: [old.host, new.host]) {
         try await staleActions(reviewID: item.id)
+        delayedDirectory.finish(directory)
+        await delayedRefresh.value
+        #expect(store.bots.isEmpty && store.mainBot == nil && store.health.lastSuccess == nil && store.refreshing)
         oldMarkLookup.finish(#"{"items":[{"id":52,"kind":"notice","text":"old","at_ms":52,"unread":true}],"more":false}"#)
         await mark.value
         oldReceipt.finish(#"{"items":[{"id":41,"kind":"task","state":"sent","text":"queued on old","at_ms":41}],"before":null}"#)

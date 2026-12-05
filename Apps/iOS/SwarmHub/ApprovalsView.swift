@@ -42,12 +42,12 @@ struct ApprovalsView: View {
                     EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "When an agent asks to run something that needs your yes, it shows here.")
                 }
             }
-            .refreshable { await store.refresh() }
+            .refreshable { await store.refresh(in: connection) }
             .navigationTitle("Approvals")
             .task {
                 // A request expires within a minute: look more often while this tab is open.
                 while !Task.isCancelled {
-                    await store.refresh()
+                    await store.refresh(in: connection)
                     try? await Task.sleep(for: .seconds(5))
                 }
             }
