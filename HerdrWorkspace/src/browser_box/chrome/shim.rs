@@ -13,9 +13,9 @@
 //! unknown browser-level methods refused instead of forwarded, no session or event ever forwarded for a
 //! tab the shim did not attach, and a method policy on sessions that fails closed: only the domains in
 //! `SESSION_DOMAINS` are forwarded, minus the profile-wide `Network` cookie and cache calls
-//! (`NETWORK_DENIED`) and `Page.setDownloadBehavior` (`SESSION_DENIED`); of `Target` only `setAutoAttach`, detaching the tab's own child sessions and a local
-//! `getTargetInfo`; of `Browser` only the window calls, answered locally. Only iframes and dedicated or
-//! shared workers become child sessions.
+//! (`NETWORK_DENIED`) and `Page.setDownloadBehavior` (`SESSION_DENIED`); of `Target` only `setAutoAttach`,
+//! detaching the tab's own child sessions and a local `getTargetInfo`; of `Browser` only the window calls,
+//! answered locally. Only iframes and dedicated or shared workers become child sessions.
 //!
 //! The allow list was checked against every CDP method playwright-core 1.66.0-alpha-2026-11-18 (the version
 //! `@playwright/mcp` 0.0.86 pins) sends on a Chromium page or worker session: Page, Runtime, DOM, CSS,

@@ -303,8 +303,24 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     // The first run of a freshly written script can be slow on a busy Mac; find it up front.
     assert!(boxes.runtime().await.is_some());
     let socket = dir.path().join("browser.sock");
-    serve_on(UnixListener::bind(&socket).unwrap(), lookup, boxes.clone(), dir.path().join("data"));
-    Rig { dir, boxes, socket, seen, asked, kill, release, closed, mode, mode_reads }
+    serve_on(
+        UnixListener::bind(&socket).unwrap(),
+        lookup,
+        boxes.clone(),
+        dir.path().join("data"),
+    );
+    Rig {
+        dir,
+        boxes,
+        socket,
+        seen,
+        asked,
+        kill,
+        release,
+        closed,
+        mode,
+        mode_reads,
+    }
 }
 
 /// The Chrome-mode tool in place of its container: reads the session's secret first, then speaks MCP like the
@@ -1092,8 +1108,15 @@ async fn an_unreadable_mode_refuses_the_call() {
     let mut c = r.open().await;
     c.start().await;
     c.send(call(2, "browser_navigate", "x")).await;
-    assert_eq!(c.recv().await, tool_error(&json!(2), chrome::MODE_UNREADABLE));
-    assert_eq!(r.runs("mode-unreadable"), 0, "the box never starts on a read error");
+    assert_eq!(
+        c.recv().await,
+        tool_error(&json!(2), chrome::MODE_UNREADABLE)
+    );
+    assert_eq!(
+        r.runs("mode-unreadable"),
+        0,
+        "the box never starts on a read error"
+    );
     assert_eq!(r.chrome_spawns(), 0);
 
     r.set_mode(Mode::Chrome);
@@ -1102,8 +1125,15 @@ async fn an_unreadable_mode_refuses_the_call() {
     assert_eq!(text_of(&c.recv().await), "chrome");
     r.mode_unreadable();
     c.send(call(4, "browser_navigate", "x")).await;
-    assert_eq!(c.recv().await, tool_error(&json!(4), chrome::MODE_UNREADABLE));
-    assert_eq!(r.runs("mode-unreadable"), 0, "the Chrome session is not dropped for the box");
+    assert_eq!(
+        c.recv().await,
+        tool_error(&json!(4), chrome::MODE_UNREADABLE)
+    );
+    assert_eq!(
+        r.runs("mode-unreadable"),
+        0,
+        "the Chrome session is not dropped for the box"
+    );
     r.set_mode(Mode::Chrome);
     c.send(call(5, "browser_navigate", "still chrome")).await;
     assert_eq!(text_of(&c.recv().await), "still chrome");
@@ -1117,12 +1147,21 @@ async fn the_mode_is_read_once_per_call() {
     let r = rig("mode-reads").await;
     let mut c = r.open().await;
     c.start().await;
-    c.send(json!({"jsonrpc":"2.0","id":7,"method":"ping"})).await;
+    c.send(json!({"jsonrpc":"2.0","id":7,"method":"ping"}))
+        .await;
     assert_eq!(c.recv().await["id"], 7);
-    assert_eq!(r.mode_reads(), 0, "initialize, notifications and ping do not read the mode");
+    assert_eq!(
+        r.mode_reads(),
+        0,
+        "initialize, notifications and ping do not read the mode"
+    );
     c.send(call(2, "browser_navigate", "one")).await;
     assert_eq!(text_of(&c.recv().await), "one");
-    assert_eq!(r.mode_reads(), 1, "a call that connects reads the mode once");
+    assert_eq!(
+        r.mode_reads(),
+        1,
+        "a call that connects reads the mode once"
+    );
     c.send(call(3, "browser_navigate", "two")).await;
     assert_eq!(text_of(&c.recv().await), "two");
     assert_eq!(r.mode_reads(), 2);

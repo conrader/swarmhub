@@ -1,9 +1,12 @@
-use super::{mode, pairing::*, set_mode, Mode};
+use super::{Mode, mode, pairing::*, set_mode};
 use crate::bots::testing::journal;
 use sha2::{Digest, Sha256};
 
 fn sha(t: &str) -> String {
-    Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(t.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[test]
@@ -14,7 +17,11 @@ fn mode_defaults_to_box_and_is_per_bot() {
     set_mode(&db, "a", Mode::Chrome).unwrap();
     assert_eq!(mode(&db, "a").unwrap(), Mode::Chrome);
     assert_eq!(mode(&db, "b").unwrap(), Mode::Box);
-    db.execute("UPDATE bot_state SET value='tv' WHERE key='browser_mode:a'", []).unwrap();
+    db.execute(
+        "UPDATE bot_state SET value='tv' WHERE key='browser_mode:a'",
+        [],
+    )
+    .unwrap();
     assert_eq!(mode(&db, "a").unwrap(), Mode::Box);
 }
 
@@ -23,8 +30,12 @@ fn mode_is_not_in_settings() {
     let (s, h) = journal(&["ana"]);
     let db = h.db().unwrap();
     let read = || -> Option<String> {
-        db.query_row("SELECT value FROM bot_state WHERE key='settings'", [], |r| r.get(0))
-            .ok()
+        db.query_row(
+            "SELECT value FROM bot_state WHERE key='settings'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
     };
     assert_eq!(read(), None);
     set_mode(&db, "ana-id", Mode::Chrome).unwrap();
@@ -75,7 +86,11 @@ fn a_token_is_stored_only_as_its_hash() {
     let t = pair(&db, "Mac", "ana").unwrap();
     assert_eq!(t.len(), 64);
     let raw: String = db
-        .query_row("SELECT value FROM bot_state WHERE key='browser_chrome_pairing'", [], |r| r.get(0))
+        .query_row(
+            "SELECT value FROM bot_state WHERE key='browser_chrome_pairing'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert!(raw.contains(&sha(&t)));
     assert!(!raw.contains(&t));

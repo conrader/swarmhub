@@ -1,7 +1,10 @@
 //! Pairing: one-time codes live in memory; only the SHA-256 of the token is stored.
 
-use ring::{constant_time::verify_slices_are_equal, rand::{SecureRandom, SystemRandom}};
-use rusqlite::{params, Connection, OptionalExtension};
+use ring::{
+    constant_time::verify_slices_are_equal,
+    rand::{SecureRandom, SystemRandom},
+};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
@@ -14,15 +17,23 @@ const LIFETIME_MS: i64 = 600_000;
 pub(crate) struct Codes(Mutex<Option<(String, i64)>>);
 
 fn normal(code: &str) -> String {
-    code.chars().filter(|c| *c != '-').map(|c| c.to_ascii_uppercase()).collect()
+    code.chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 impl Codes {
     /// A new code `XXXX-XXXX` and its expiry; it replaces any earlier unused code.
     pub(crate) fn issue(&self, now_ms: i64) -> (String, i64) {
         let mut raw = [0u8; 8];
-        SystemRandom::new().fill(&mut raw).expect("system randomness");
-        let chars: String = raw.iter().map(|b| ALPHABET[(*b & 31) as usize] as char).collect();
+        SystemRandom::new()
+            .fill(&mut raw)
+            .expect("system randomness");
+        let chars: String = raw
+            .iter()
+            .map(|b| ALPHABET[(*b & 31) as usize] as char)
+            .collect();
         let code = format!("{}-{}", &chars[..4], &chars[4..]);
         let expiry = now_ms + LIFETIME_MS;
         *self.0.lock().unwrap() = Some((normal(&code), expiry));
@@ -40,7 +51,8 @@ impl Codes {
         let mut slot = self.0.lock().unwrap();
         let (live, expiry) = slot.as_ref()?;
         let expiry = *expiry;
-        let ok = now_ms < expiry && verify_slices_are_equal(live.as_bytes(), normal(code).as_bytes()).is_ok();
+        let ok = now_ms < expiry
+            && verify_slices_are_equal(live.as_bytes(), normal(code).as_bytes()).is_ok();
         if ok {
             *slot = None;
         }
@@ -72,8 +84,11 @@ fn digest(token: &str) -> String {
 }
 
 fn stored(db: &Connection) -> rusqlite::Result<Option<Stored>> {
-    let value: Option<String> =
-        db.query_row("SELECT value FROM bot_state WHERE key=?1", [KEY], |row| row.get(0)).optional()?;
+    let value: Option<String> = db
+        .query_row("SELECT value FROM bot_state WHERE key=?1", [KEY], |row| {
+            row.get(0)
+        })
+        .optional()?;
     Ok(value.and_then(|v| serde_json::from_str(&v).ok()))
 }
 
@@ -86,7 +101,9 @@ fn now_ms() -> i64 {
 /// Pairs this Mac with the bot, replacing any earlier pairing; returns the 64-hex token.
 pub(crate) fn pair(db: &Connection, mac: &str, bot: &str) -> rusqlite::Result<String> {
     let mut raw = [0u8; 32];
-    SystemRandom::new().fill(&mut raw).expect("system randomness");
+    SystemRandom::new()
+        .fill(&mut raw)
+        .expect("system randomness");
     let token = hex(&raw);
     let value = serde_json::to_string(&Stored {
         token_sha256: digest(&token),
@@ -103,13 +120,23 @@ pub(crate) fn pair(db: &Connection, mac: &str, bot: &str) -> rusqlite::Result<St
 }
 
 pub(crate) fn check(db: &Connection, token: &str) -> rusqlite::Result<Option<Paired>> {
-    Ok(stored(db)?.filter(|s| verify_slices_are_equal(s.token_sha256.as_bytes(), digest(token).as_bytes()).is_ok()).map(
-        |s| Paired { mac: s.mac, bot: s.bot, paired_ms: s.paired_ms },
-    ))
+    Ok(stored(db)?
+        .filter(|s| {
+            verify_slices_are_equal(s.token_sha256.as_bytes(), digest(token).as_bytes()).is_ok()
+        })
+        .map(|s| Paired {
+            mac: s.mac,
+            bot: s.bot,
+            paired_ms: s.paired_ms,
+        }))
 }
 
 pub(crate) fn paired(db: &Connection) -> rusqlite::Result<Option<Paired>> {
-    Ok(stored(db)?.map(|s| Paired { mac: s.mac, bot: s.bot, paired_ms: s.paired_ms }))
+    Ok(stored(db)?.map(|s| Paired {
+        mac: s.mac,
+        bot: s.bot,
+        paired_ms: s.paired_ms,
+    }))
 }
 
 pub(crate) fn unpair(db: &Connection) -> rusqlite::Result<()> {

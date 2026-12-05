@@ -2230,7 +2230,11 @@ exec python3 -S '{fixture}' "$@"
         let owner = f.owner(bot);
         let runtime = f.boxes.runtime().await.unwrap();
         runtime
-            .exec(runtime.run_chrome_tool(&owner, f.boxes.image(), &f.data().join("browser-chrome")))
+            .exec(runtime.run_chrome_tool(
+                &owner,
+                f.boxes.image(),
+                &f.data().join("browser-chrome"),
+            ))
             .await
             .unwrap();
         assert!(f.present("container", &owner.chrome_name()));

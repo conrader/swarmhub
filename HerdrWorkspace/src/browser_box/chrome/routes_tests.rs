@@ -277,7 +277,10 @@ async fn refusals_say_why_in_a_code() {
     let mut socket = r.open().await;
     send(&mut socket, hello()).await;
     let refused = recv(&mut socket).await.unwrap();
-    assert_eq!(refused["code"], "unavailable", "a store error is not 'not paired': {refused}");
+    assert_eq!(
+        refused["code"], "unavailable",
+        "a store error is not 'not paired': {refused}"
+    );
     let code = r.code().await;
     let mut socket = r.open().await;
     send(&mut socket, json!({"type":"pair","code":code,"mac":"Mac"})).await;
@@ -366,7 +369,10 @@ async fn pairing_waits_for_allow() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting","bot":"ana"})));
+    assert_eq!(
+        recv(&mut socket).await,
+        Some(json!({"type":"waiting","bot":"ana"}))
+    );
     let request = r.status().await["pairing_request"].clone();
     assert_eq!(request["mac"], "Konrad's Mac", "{request}");
     assert_eq!(request["bot"], "ana");
@@ -425,7 +431,10 @@ async fn deny_closes_the_pairing_socket() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting","bot":"ana"})));
+    assert_eq!(
+        recv(&mut socket).await,
+        Some(json!({"type":"waiting","bot":"ana"}))
+    );
     let id = r.status().await["pairing_request"]["id"]
         .as_str()
         .unwrap()
@@ -455,7 +464,10 @@ async fn a_used_code_is_refused() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut first).await, Some(json!({"type":"waiting","bot":"ana"})));
+    assert_eq!(
+        recv(&mut first).await,
+        Some(json!({"type":"waiting","bot":"ana"}))
+    );
     let mut second = r.open().await;
     send(
         &mut second,
@@ -478,7 +490,10 @@ async fn a_used_code_is_refused() {
     assert_eq!(recv(&mut long).await.unwrap()["type"], "refused");
     let mut ok = r.open().await;
     send(&mut ok, json!({"type":"pair","code":fresh,"mac":"Mac"})).await;
-    assert_eq!(recv(&mut ok).await, Some(json!({"type":"waiting","bot":"ana"})));
+    assert_eq!(
+        recv(&mut ok).await,
+        Some(json!({"type":"waiting","bot":"ana"}))
+    );
     // A newer request denies the older one.
     assert_eq!(recv(&mut first).await.unwrap()["type"], "refused");
 }
@@ -496,7 +511,10 @@ async fn pairing_again_kicks_the_old_socket() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut b).await, Some(json!({"type":"waiting","bot":"ana"})));
+    assert_eq!(
+        recv(&mut b).await,
+        Some(json!({"type":"waiting","bot":"ana"}))
+    );
     let id = r.status().await["pairing_request"]["id"]
         .as_str()
         .unwrap()
@@ -797,7 +815,10 @@ async fn unpair_denies_a_waiting_pairing() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting","bot":"ana"})));
+    assert_eq!(
+        recv(&mut socket).await,
+        Some(json!({"type":"waiting","bot":"ana"}))
+    );
     let id = r.status().await["pairing_request"]["id"]
         .as_str()
         .unwrap()
@@ -826,7 +847,10 @@ async fn a_holder_change_refuses_the_allowed_pairing() {
         json!({"type":"pair","code":code,"mac":"Konrad's Mac"}),
     )
     .await;
-    assert_eq!(recv(&mut socket).await, Some(json!({"type":"waiting","bot":"ana"})));
+    assert_eq!(
+        recv(&mut socket).await,
+        Some(json!({"type":"waiting","bot":"ana"}))
+    );
     let id = r.status().await["pairing_request"]["id"]
         .as_str()
         .unwrap()
@@ -932,9 +956,7 @@ async fn switching_to_the_box_unpairing_or_a_new_holder_ends_the_chrome_session(
     assert!(!admits(&link, &secret), "a new holder ends the session");
 
     let secret = mint(&link);
-    let (status, body) = r
-        .post("/api/browser-box", json!({"enabled": false}))
-        .await;
+    let (status, body) = r.post("/api/browser-box", json!({"enabled": false})).await;
     assert_eq!(status, 200, "{body}");
     assert!(
         !admits(&link, &secret),

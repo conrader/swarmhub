@@ -770,8 +770,14 @@ impl Relay {
             Line::TooLong { head, tail } => {
                 // Stdio MCP servers are not restarted, so the agent's session stays: only the
                 // box connection goes, and the next call opens a new one.
-                match id_of_long_line(&head, &tail).map(|id| id.to_string()).filter(|id| self.pending.contains_key(id)) {
-                    Some(owner) => self.drop_upstream(self.lost_text(), Some((owner, TOO_LARGE))).await,
+                match id_of_long_line(&head, &tail)
+                    .map(|id| id.to_string())
+                    .filter(|id| self.pending.contains_key(id))
+                {
+                    Some(owner) => {
+                        self.drop_upstream(self.lost_text(), Some((owner, TOO_LARGE)))
+                            .await
+                    }
                     None => self.drop_upstream(TOO_LARGE, None).await,
                 }
             }
@@ -1045,8 +1051,19 @@ impl Relay {
         };
         self.connections += 1;
         let connection = self.connections;
-        let reader = Reader(tokio::spawn(read_lines(BufReader::new(read), connection, self.box_tx.clone())));
-        self.upstream = Some(Upstream { write, connection, mode, last_call: Instant::now(), _reader: reader, hold });
+        let reader = Reader(tokio::spawn(read_lines(
+            BufReader::new(read),
+            connection,
+            self.box_tx.clone(),
+        )));
+        self.upstream = Some(Upstream {
+            write,
+            connection,
+            mode,
+            last_call: Instant::now(),
+            _reader: reader,
+            hold,
+        });
         let replayed = self.replay(connection, box_lines).await;
         if replayed.is_err() {
             self.drop_upstream(self.lost_text(), None).await;
