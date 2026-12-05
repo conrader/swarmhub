@@ -241,7 +241,7 @@ struct ReviewUpdatesButton: View {
             let queued = notice.manualCheckQueued
             let title = queued ? "Update check queued" : "Review updates"
             Button {
-                store.settingsPane = .updates
+                store.settingsDestination = .pane(.updates)
                 openSettings()
             } label: {
                 if compact {

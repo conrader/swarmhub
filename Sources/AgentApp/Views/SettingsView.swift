@@ -5,6 +5,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var pane = SettingsLayout.Pane.general
+    @State private var serverAIsRequest: HerdrServer?
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     var body: some View {
         Group {
@@ -20,8 +21,18 @@ struct SettingsView: View {
                     Group {
                         switch pane {
                         case .general: SettingsSimplePane()
-                        case .ais: SettingsAIsPane()
-                        case .servers: ScrollView { SettingsAccountPane().padding(.horizontal, 28).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading) }
+                        case .servers:
+                            ScrollViewReader { proxy in
+                                ScrollView {
+                                    SettingsAccountPane(serverAIsRequest: $serverAIsRequest)
+                                        .padding(.horizontal, 28).padding(.vertical, 22)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .id(SettingsLayout.Pane.servers)
+                                }
+                                .onChange(of: serverAIsRequest, initial: true) { _, request in
+                                    if request != nil { proxy.scrollTo(SettingsLayout.Pane.servers, anchor: .top) }
+                                }
+                            }
                         case .vault: HerdrVaultSettings()
                         case .updates: ScrollView { SoftwareUpdatePane().padding(.horizontal, 28).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading) }
                         case .whatsNew: WhatsNewPane()
@@ -32,18 +43,43 @@ struct SettingsView: View {
             }
         }
         .frame(width: 760, height: 560).background(AppColor.panel).tint(AppTheme.accentColor(for: accent))
-        .onAppear(perform: showRequestedPane).onChange(of: store.settingsPane) { showRequestedPane() }
+        .onChange(of: store.settingsDestination, initial: true) { showRequestedDestination() }
     }
-    private func showRequestedPane() {
-        guard let requested = store.settingsPane else { return }
-        pane = requested; store.settingsPane = nil
+    private func showRequestedDestination() {
+        guard let requested = store.settingsDestination else { return }
+        store.settingsDestination = nil
+        switch requested {
+        case .pane(let destination):
+            serverAIsRequest = nil
+            pane = destination
+        case .serverAIs(let server):
+            guard store.theHerdrServer == server else { return }
+            serverAIsRequest = server
+            pane = .servers
+        }
     }
 }
 
-/// Opens the Settings window on one pane (a plain `SettingsLink` opens wherever Settings last was).
+/// Opens the Settings window at an explicit destination. A plain SettingsLink opens wherever Settings last was.
 struct SettingsPaneButton: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.openSettings) private var openSettings
-    let title: String; let pane: SettingsLayout.Pane
-    var body: some View { Button(title) { store.settingsPane = pane; openSettings() } }
+    let title: String
+    let destination: SettingsLayout.Destination
+
+    init(title: String, pane: SettingsLayout.Pane) {
+        self.init(title: title, destination: .pane(pane))
+    }
+
+    init(title: String, destination: SettingsLayout.Destination) {
+        self.title = title
+        self.destination = destination
+    }
+
+    var body: some View {
+        Button(title) {
+            store.settingsDestination = destination
+            openSettings()
+        }
+    }
 }

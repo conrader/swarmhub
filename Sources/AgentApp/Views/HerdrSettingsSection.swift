@@ -1,14 +1,14 @@
 import SwiftUI
 
 /// Settings → Server: THE server (one server, 0.8.154) and its parts, one at a time: its connection (name, access key
-/// in the Keychain, Test, starter bots), its helper settings (`HerdrHelperPolicySection`), its skill library
+/// in the Keychain, Test, starter bots), its AIs, its helper settings (`HerdrHelperPolicySection`), its skill library
 /// (`HerdrSkillsSection`) and its project servers (`HerdrProjectsSection`). "Change server…" replaces it with another
 /// machine, over SSH or by address; nothing adds a second one. This Mac's own service, when it is not THE server, can
 /// be removed here too.
 struct HerdrSettingsSection: View {
     /// What of a server is showing.
     enum Part: String, CaseIterable, Identifiable {
-        case connection = "Connection", helpers = "Helpers", skills = "Skills", projects = "Projects"
+        case connection = "Connection", ais = "AIs", helpers = "Helpers", skills = "Skills", projects = "Projects"
         var id: String { rawValue }
     }
     private static let addID = "+"
@@ -16,16 +16,22 @@ struct HerdrSettingsSection: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage(HerdrBackend.templateKey) private var template = ""
     @State private var templates: [HerdrClient.Template] = []
+    @State private var templatesServer: HerdrServer?
     @State private var draft = HerdrServerDraft(kind: .ssh); @State private var adding = false; @State private var addResult = ""; @State private var addFailed = false
     /// The server whose parts show (nil: the first), or `addID` for the form that adds one.
     @State private var setupOffer: (draft: HerdrServerDraft, server: HerdrServer)?
     @State private var chosen: String?
     @State private var loginServer: HerdrServer?
     @State private var part: Part
+    @Binding private var serverAIsRequest: HerdrServer?
     @State private var localRemoval = false
 
     /// `chosen` and `part` (renders) open the section on one server's part, or on adding (`"+"`).
-    init(chosen: String? = nil, part: Part = .connection) { _chosen = State(initialValue: chosen); _part = State(initialValue: part) }
+    init(chosen: String? = nil, part: Part = .connection, serverAIsRequest: Binding<HerdrServer?> = .constant(nil)) {
+        _chosen = State(initialValue: chosen)
+        _part = State(initialValue: part)
+        _serverAIsRequest = serverAIsRequest
+    }
 
     var body: some View {
         // One server (0.8.154): THE server only. "Change server…" opens the form that replaces it; nothing adds a second.
@@ -52,9 +58,21 @@ struct HerdrSettingsSection: View {
                     switch part {
                     case .connection:
                         VStack(alignment: .leading, spacing: 0) {
-                            HerdrServerSection(server: current, canRemove: false) { templates = $0 }
+                            HerdrServerSection(server: current, canRemove: false) { loaded in
+                                guard store.theHerdrServer == current else { return }
+                                templates = loaded
+                                templatesServer = current
+                            }
                             PhonePairingBlock(server: current)
                         }.id(current.id)
+                    case .ais:
+                        Group {
+                            if current.kind == .local && (!store.herdrConfigured || store.localService.isPlaced) {
+                                SettingsAIsPane(server: current)
+                            } else {
+                                HerdrServerAIsBlock(server: current, openConnection: { part = .connection })
+                            }
+                        }.id(current)
                     case .helpers:
                         VStack(alignment: .leading, spacing: 22) {
                             HerdrHelperPolicySection(server: current, named: false)
@@ -66,14 +84,13 @@ struct HerdrSettingsSection: View {
                 }
             } else { addForm }
             // Known once a server was read (its Connection part does that when it shows, and on "Check connection").
-            if !templates.isEmpty {
+            if let current, current == templatesServer, !templates.isEmpty {
                 SettingBlock(title: "New bots run on") {
                     HerdrTemplatePicker(selection: $template, templates: templates, defaultName: templates.first?.name, defaultNote: "Default")
                 }
                 .padding(.top, AppleMetrics.groupSpacing)
             }
             if let current { HerdrAllBotsModelBlock(server: current).id(current.id) }
-            if let current { HerdrServerAIsBlock(server: current).id(current.id) }
             if let current { BrowserBoxServerBlock(server: current).id(current.id) }
             if let current { HerdrAlertAddressBlock(server: current).id(current.id) }
             // This Mac's own service is no longer used once THE server is elsewhere; it is never removed by itself.
@@ -81,12 +98,21 @@ struct HerdrSettingsSection: View {
                 LocalServiceRemoval(shown: $localRemoval).padding(.top, AppleMetrics.groupSpacing)
             }
         }
+        .onChange(of: serverAIsRequest, initial: true) { showRequestedAIs() }
         .sheet(item: $loginServer) { server in
             SSHLoginSheet(server: server) { signedIn in
                 draft.sshDestination = signedIn.sshUser + "@" + signedIn.sshHost
                 add()
             }
         }
+    }
+
+    private func showRequestedAIs() {
+        guard let server = serverAIsRequest else { return }
+        serverAIsRequest = nil
+        guard store.theHerdrServer == server else { return }
+        if !adding, loginServer == nil { chosen = nil }
+        part = .ais
     }
 
     private func mainBotPicker(on server: HerdrServer) -> some View {
@@ -251,7 +277,11 @@ struct HerdrServerSection: View {
         }
         .onAppear { name = server.name }
         // The real app reads what the server can run when its connection shows, so "New bots run on" needs no Check first.
-        .task(id: server.id) { if store.launchWorkEnabled, let read = try? await store.herdrTemplates(on: server) { loaded(read) } }
+        .task(id: server) {
+            if store.launchWorkEnabled, let read = try? await store.herdrTemplates(on: server), !Task.isCancelled {
+                loaded(read)
+            }
+        }
         .sheet(item: $loginServer) { target in
             SSHLoginSheet(server: target) { signedIn in
                 if signedIn.sshUser != server.sshUser { store.saveHerdrServer(signedIn, token: nil) }
@@ -379,6 +409,12 @@ struct HerdrAgentControls: View {
         let helper: HerdrClient.BotAgentSettings
     }
     private let preset: Preset?
+    private struct CatalogRequest: Equatable {
+        let botID: UUID
+        let server: HerdrServer
+        let revision: Int
+    }
+    @State private var catalogServer: HerdrServer?
 
     init(bot: Bot, preset: Preset? = nil) {
         self.bot = bot
@@ -405,8 +441,8 @@ struct HerdrAgentControls: View {
                                     defaultName: bot.documentReadOnly || bot.sessionCapCents != nil ? nil : defaultTemplate?.name, defaultNote: "Default", inInspector: true)
                     .disabled(!loaded)
                     .accessibilityElement(children: .contain).accessibilityLabel("AI program")
-                if server.kind == .local {
-                    SettingsPaneButton(title: "Manage AIs on this Mac…", pane: .ais)
+                if server == store.theHerdrServer {
+                    SettingsPaneButton(title: "Manage AIs…", destination: .serverAIs(server))
                 }
                 if let effective, effective.takesModel {
                     HerdrModelPicker(model: Binding(get: { model }, set: chooseModel),
@@ -503,10 +539,20 @@ struct HerdrAgentControls: View {
             Task { await loadModels() }
         }
         .onChange(of: store.herdrModel(for: bot)) { _, saved in model = saved }
-        .task(id: "\(bot.id)-\(server.id)-\(server.kind == .local ? store.localAIRevision : 0)") {
+        .task(id: CatalogRequest(botID: bot.id, server: server, revision: store.serverAIRevision)) {
             template = store.defaults.string(forKey: HerdrBackend.botTemplateKey(bot.id)) ?? ""; model = store.herdrModel(for: bot)
             loaded = true
-            if preset == nil { await loadTemplates(); await loadModels(); await store.refreshHerdrAgentReading(for: bot) }
+            guard preset == nil else { return }
+            if catalogServer != server {
+                catalogServer = server
+                templates = []; models = []
+                listed = false; templateError = nil; modelListError = nil
+            }
+            await loadTemplates(on: server)
+            guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
+            await loadModels()
+            guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
+            await store.refreshHerdrAgentReading(for: bot)
         }
     }
 
@@ -540,13 +586,14 @@ struct HerdrAgentControls: View {
         Task { await applyChoice() }
     }
 
-    private func loadTemplates() async {
+    private func loadTemplates(on server: HerdrServer) async {
+        guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
         do {
-            let available = try await store.herdrTemplates(on: store.herdrServer(for: bot))
-            try Task.checkCancellation()
+            let available = try await store.herdrTemplates(on: server)
+            guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
             templates = available; templateError = nil; listed = true
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, store.herdrServer(for: bot) == server else { return }
             templates = []; templateError = error.localizedDescription; listed = false
         }
     }

@@ -353,7 +353,7 @@ struct SetupView: View {
         Task {
             do {
                 _ = try await work(client)
-                if server.kind == .local { store.localAIRevision += 1 }
+                if server.kind == .local { store.serverAIRevision += 1 }
                 guard !closed, flow.herdrServer == server else { return }
                 readAIs(refreshOffer: true)
             } catch {

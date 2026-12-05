@@ -279,7 +279,7 @@ struct UpdateCheckRow: View {
                 Text(notice.line ?? SimpleCopy.autoCheckCaption).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Button(notice.line == nil ? SimpleCopy.checkForUpdates : SimpleCopy.showUpdates) { store.settingsPane = .updates }
+            Button(notice.line == nil ? SimpleCopy.checkForUpdates : SimpleCopy.showUpdates) { store.settingsDestination = .pane(.updates) }
         }
     }
 }

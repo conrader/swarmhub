@@ -101,7 +101,13 @@ import Vision
         switch request.url?.path {
         case "/api/alerts": (200, ["address": "https://alerts.example.test"])
         case "/api/workspace": (200, ["templates": [["name": "Fixture model"]], "agents": []] as [String: Any])
-        case "/api/ais": (200, ["programs": [["id": "fixture", "name": "Fixture program", "installed": true, "how": ""]]])
+        case "/api/ais": (200, [
+            "can_add_ai": true,
+            "programs": [
+                ["id": "fixture", "name": "Fixture program", "installed": true, "template_written": false, "how": ""],
+                ["id": "missing", "name": "Missing program", "installed": false, "can_install": false, "how": "Install this program on Fixture."],
+            ],
+        ] as [String: Any])
         default: (404, [:] as [String: String])
         }
     }
@@ -115,6 +121,7 @@ import Vision
         let text = try await mountedText(host)
         #expect(text.contains("Alerts when SwarmHub is closed"))
         #expect(text.contains("All bots on Fixture"))
-        #expect(text.contains("Fixture program"))
+        #expect(text.contains("AIs on Fixture") && text.contains("Fixture program") && text.contains("Scan again"))
+        #expect(text.contains("Not installed") && text.contains("Install this program on Fixture."))
     }
 }

@@ -74,8 +74,8 @@ import UserNotifications
             if let conversation = openConversation { draftReplyIDs[conversation.id] = newValue?.id }
         }
     }
-    /// The pane the Settings window shows when it next opens or is already open; it clears it.
-    @Published var settingsPane: SettingsLayout.Pane?
+    /// The destination the Settings window opens and then clears.
+    @Published var settingsDestination: SettingsLayout.Destination?
     /// The Grok Bot import sheet, and whether Grok Bot is on this Mac at all (existence checks only, run once, on first
     /// use; false hides every door).
     @Published var showingGrokImport = false
@@ -165,7 +165,9 @@ import UserNotifications
     var herdrPromptBook = HerdrPromptBook()
     @Published var summarizingChats: Set<UUID> = []
     var herdrWarming: [UUID: Task<Void, Never>] = [:]
-    @Published var localAIRevision = 0
+    @Published var serverAIRevision = 0
+    /// An AI registration or installation stays in flight when its Settings section closes.
+    @Published var serversChangingAIs: Set<String> = []
     var localServiceSetupInProgress = false
     @Published var herdrNoWarmStarts: Set<String> = []
     /// Applied to every Herdr client the store makes; tests point it at a scripted server.

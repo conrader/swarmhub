@@ -1497,7 +1497,7 @@ def ai_inventory(source_app, service_binary):
                     if ax.AXUIElementPerformAction(model(), "AXPress") != 0:
                         raise RuntimeError("Could not open model settings")
                     wait_for("existing provider", lambda: any(label(b) == "Claude, Default" for b in buttons(window)))
-                    press(window, "Manage AIs on this Mac…")
+                    press(window, "Manage AIs…")
                     app_element = attribute(window, "AXParent")
 
                     def settings_window():
@@ -1506,7 +1506,20 @@ def ai_inventory(source_app, service_binary):
 
                     wait_for("AI settings window", settings_window)
                     settings = settings_window()
-                    wait_for("initial inventory", lambda: has_text(settings, "Antigravity CLI"))
+                    wait_for("initial inventory in Servers", lambda: attribute(settings, "AXTitle") == "Servers"
+                             and has_text(settings, "AIs on QA Mac") and has_text(settings, "Antigravity CLI"))
+                    if sum(label(b) == "Scan again" for b in buttons(settings)) != 1:
+                        raise RuntimeError("Servers showed more than one AI inventory")
+                    press_transition(settings, "Connection", "server connection",
+                                     lambda: any(label(b) == "Check connection" for b in buttons(settings)))
+                    if any(label(b) == "Scan again" for b in buttons(settings)):
+                        raise RuntimeError("Connection showed a second AI inventory")
+                    press_transition(settings, "AIs", "server AI section",
+                                     lambda: has_text(settings, "Antigravity CLI"))
+                    press_transition(settings, "Connection", "server connection again",
+                                     lambda: any(label(b) == "Check connection" for b in buttons(settings)))
+                    press_transition(window, "Manage AIs…", "AI settings reopened on the current server",
+                                     lambda: has_text(settings, "AIs on QA Mac") and has_text(settings, "Antigravity CLI"))
                     for bin_name in ("agy", "opencode2"):
                         executable = installed / bin_name
                         executable.write_text('#!/bin/sh\n: > "${0%/*}/unexpected-launch"\n')
@@ -1523,10 +1536,10 @@ def ai_inventory(source_app, service_binary):
                     if has_text(settings, "Added"):
                         raise RuntimeError("An offline workspace was shown as having accepted the new AI")
                     # Wait for the failed catalog read to finish before requesting another scan.
-                    wait_for("completed offline scan", lambda: any(label(b) == "Scan again" and attribute(b, "AXEnabled")
-                                                                 for b in buttons(settings)))
+                    wait_for("retry after failed workspace check", lambda: any(label(b) == "Retry" and attribute(b, "AXEnabled")
+                                                                             for b in buttons(settings)))
                     offline = False
-                    press(settings, "Scan again")
+                    press(settings, "Retry")
                     wait_for("workspace registration confirmed", lambda: has_text(settings, "Added"))
                     if ax.AXUIElementPerformAction(attribute(settings, "AXCloseButton"), "AXPress") != 0:
                         raise RuntimeError("Could not close Settings")

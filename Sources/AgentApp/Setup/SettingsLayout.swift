@@ -6,7 +6,7 @@ import SwiftUI
 /// The views read the panes from here; the tests assert that nothing is listed twice or without a home.
 enum SettingsLayout {
     enum Pane: String, CaseIterable, Identifiable {
-        case general = "General", ais = "AIs", servers = "Servers"
+        case general = "General", servers = "Servers"
         // The app's version and each server's, and the one button when something is behind (`SoftwareUpdatePane`).
         case vault = "Vault"
         case updates = "Software Update"
@@ -16,7 +16,6 @@ enum SettingsLayout {
         var icon: String {
             switch self {
             case .general: "gearshape.fill"
-            case .ais: "cpu"
             case .servers: "server.rack"
             case .vault: "lock.shield.fill"
             case .updates: "arrow.down.circle.fill"
@@ -28,7 +27,6 @@ enum SettingsLayout {
         var colour: Color {
             switch self {
             case .general: AppColor.olive
-            case .ais: AppColor.plum
             case .servers: AppColor.sage
             case .vault: AppColor.sky
             case .updates: AppColor.plum
@@ -36,6 +34,11 @@ enum SettingsLayout {
             case .about: AppColor.sky
             }
         }
+    }
+
+    enum Destination: Equatable {
+        case pane(Pane)
+        case serverAIs(HerdrServer)
     }
 
     /// The words for where something is, e.g. "Settings → Servers → Projects".
@@ -46,7 +49,7 @@ enum SettingsLayout {
     static let entries: [(id: String, home: Pane)] = [
         ("you.name", .general), ("you.about", .general), ("you.timeZone", .general), ("you.location", .general), ("appearance.theme", .general), ("appearance.accent", .general), ("appearance.appIcon", .general),
         ("appearance.avatarMotion", .general), ("turnLimits.perConnection", .general), ("turnLimits.total", .general), ("notifications.master", .general),
-        ("ais.localPrograms", .ais), ("servers.herdr", .servers), ("servers.helpers", .servers), ("servers.skills", .servers), ("servers.projects", .servers), ("servers.grokBot", .servers),
+        ("servers.herdr", .servers), ("servers.ais", .servers), ("servers.helpers", .servers), ("servers.skills", .servers), ("servers.projects", .servers), ("servers.grokBot", .servers),
         ("vault.entries", .vault), ("releases.history", .whatsNew),
         ("updates.app", .updates), ("updates.autoCheck", .updates), ("updates.autoInstall", .updates), ("updates.servers", .updates),
         // About names the version and opens Software Update; everything else about updates is there.
