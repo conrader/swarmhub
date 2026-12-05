@@ -12,6 +12,9 @@
 // Everything else is refused: Browser.close and the rest of Browser, Target.createTarget / attachToTarget /
 // getTargets and other targets, Storage.*, ServiceWorker.*, IndexedDB.*, CacheStorage.*, SystemInfo.*,
 // Tracing.*, unknown domains, and anything that is not "Domain.method".
+//
+// The end-to-end test (Playwright MCP 0.0.86 navigating and snapshotting, `chrome/e2e_tests.rs`) had nothing
+// refused here or in the shim.
 
 export const SESSION_DOMAINS = Object.freeze([
   "Page",

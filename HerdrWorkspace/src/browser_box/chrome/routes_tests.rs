@@ -23,10 +23,11 @@ const SOCKET: &str = "/api/browser-chrome/socket";
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// A bridge on a loopback port with the given bots (the first is the main bot, so it holds the browser).
-struct Rig {
+/// Also the end-to-end test's bridge (`e2e_tests`).
+pub(super) struct Rig {
     _journal: tempfile::TempDir,
-    w: Workspace,
-    port: u16,
+    pub(super) w: Workspace,
+    pub(super) port: u16,
     http: reqwest::Client,
     server: JoinHandle<()>,
 }
@@ -37,7 +38,7 @@ impl Drop for Rig {
     }
 }
 
-async fn rig(names: &[&str]) -> Rig {
+pub(super) async fn rig(names: &[&str]) -> Rig {
     let (journal_dir, history) = journal(names);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

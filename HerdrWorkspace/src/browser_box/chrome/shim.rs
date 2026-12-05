@@ -23,7 +23,10 @@
 //! the Target and Browser subsets above. Nothing had to be added beyond the reviewed list. Known gaps:
 //! `context.clearCache()` does not work (`Network.clearBrowserCache` is refused), nor do `context.cookies()`,
 //! `addCookies()` and `clearCookies()` (browser-level `Storage.*` is refused), and `Browser.setDockTile`
-//! (Playwright's app mode only) is refused.
+//! (Playwright's app mode only) is refused. The end-to-end run (`e2e_tests`: Playwright MCP 0.0.86 navigating
+//! and snapshotting in headless Chromium 159 through this shim and the extension's code) had nothing refused;
+//! on the tab's session it sent only Page, Runtime, Log, Network, `Target.setAutoAttach` and
+//! `Target.getTargetInfo` (no `IO.*`, no `Page.setDownloadBehavior`).
 //!
 //! `Browser.getVersion` answers the user agent the extension's first message named (`userAgent`), or "".
 

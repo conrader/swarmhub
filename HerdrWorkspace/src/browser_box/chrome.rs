@@ -1,6 +1,8 @@
 //! Konrad's own Chrome as the holder bot's browser: the per-bot mode, the pairing store, the extension's
 //! connection (`Link`), and the CDP shim with its endpoint on `cdp.sock`.
 
+#[cfg(test)]
+mod e2e_tests;
 pub(crate) mod endpoint;
 #[cfg(test)]
 mod endpoint_tests;
