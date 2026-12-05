@@ -3,7 +3,7 @@
 //! container runtime directly.
 
 use super::{
-    PULL_NOTE, cleanup, configured_runtime, prepare_image, runtime, runtime::Kind, save, settings,
+    PULL_NOTE, cleanup, configured_runtime, prepare_image, runtime, runtime::Kind, settings, update_settings,
 };
 use serde_json::{Value, json};
 use std::{
@@ -121,12 +121,14 @@ pub(crate) async fn enable(
     }
     prepare_image(&found, image, true, PULL_NOTE, Some(say)).await?;
     say("The image is ready.");
-    let mut set = settings(data);
-    set.enabled = true;
-    set.runtime = Some(found.kind);
-    set.rootful_ok = !found.rootless;
-    set.daemon = found.daemon.clone();
-    save(data, &set).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
+    update_settings(data, |set| {
+        set.enabled = true;
+        set.runtime = Some(found.kind);
+        set.rootful_ok = !found.rootless;
+        set.daemon = found.daemon.clone();
+        true
+    })
+    .map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
     say("The browser box is on.");
     Ok(status(data, folders, image).await)
 }
@@ -148,12 +150,15 @@ pub(super) async fn disable_with(
     on_disabled: impl FnOnce(),
 ) -> Result<Value, String> {
     let _setup = lifecycle_guard(data, true).await?;
-    let mut set = settings(data);
-    if set.enabled {
+    update_settings(data, |set| {
+        if !set.enabled {
+            return false;
+        }
         set.enabled = false;
         set.pairing_revision += 1;
-        save(data, &set).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
-    }
+        true
+    })
+    .map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
     on_disabled();
     stop_all_locked(data, folders).await?;
     let mut value = status(data, folders, image).await;

@@ -151,8 +151,8 @@ async fn unpair(State(w): State<Workspace>) -> Result<Json<Value>, ApiError> {
         let db = w.history.db()?;
         pairing::unpair(&db).map_err(StoreError::from)?;
         w.browser_boxes.chrome.invalidate_pairing();
+        w.browser_boxes.chrome.kick();
     }
-    w.browser_boxes.chrome.kick();
     super::endpoint::revoke_all(&w.browser_boxes.chrome);
     eprintln!("Browser Box: Chrome unpaired");
     Ok(Json(status_of(&w)?))

@@ -69,9 +69,7 @@ pub(crate) fn removed(ctx: &Ctx<'_>, bot: &str, held: Option<&str>) -> rusqlite:
     if held != Some(bot) {
         return Ok(());
     }
-    if crate::browser_box::settings(&data(ctx)).bot.as_deref() == Some(bot)
-        && let Err(why) = crate::browser_box::set_holder(&data(ctx), None, BY_REMOVAL)
-    {
+    if let Err(why) = crate::browser_box::clear_removed_holder(&data(ctx), bot, BY_REMOVAL) {
         // `holder` skips a removed bot anyway: the main bot has the browser either way.
         eprintln!("Browser Box: could not clear the removed browser bot: {why}");
     }

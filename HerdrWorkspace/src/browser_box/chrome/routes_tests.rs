@@ -573,6 +573,29 @@ async fn unpair_closes_the_socket() {
 }
 
 #[tokio::test]
+async fn bridge_disable_disconnects_chrome_and_allows_hello_after_reenable() {
+    let r = rig(&["ana"]).await;
+    let token = r.paired_token();
+    let mut socket = r.connected(&token).await;
+    let (status, body) = r.post("/api/browser-box", json!({"enabled":false})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(recv(&mut socket).await, None);
+    assert_eq!(r.status().await["connected"], false);
+
+    let mut retry = r.open().await;
+    send(&mut retry, json!({"type":"hello","token":token})).await;
+    let refusal = recv(&mut retry).await.unwrap();
+    assert_eq!(refusal["type"], "refused");
+    assert_eq!(refusal["code"], "unavailable");
+
+    let data = crate::browser_box::data(&r.w);
+    let mut set = crate::browser_box::settings(data);
+    set.enabled = true;
+    crate::browser_box::save(data, &set).unwrap();
+    let _socket = r.connected(&token).await;
+}
+
+#[tokio::test]
 async fn routes_need_the_token() {
     let r = rig(&["ana"]).await;
     let response = r
@@ -736,8 +759,7 @@ async fn silence_closes_after_sixty_seconds() {
         link.clone(),
         incoming,
         outgoing,
-        json!({"type":"welcome"}),
-        None,
+        super::socket::Active::new(&link, json!({"type":"welcome"}), None),
     ));
     assert!(matches!(from_server.recv().await, Some(Frame::Text(_))));
     assert!(link.status().connected);

@@ -142,30 +142,11 @@ pub(super) async fn upgrade(
         .on_upgrade(move |socket| session(w, socket, permit))
 }
 
-/// The holder's id and name, if any bot has the browser; Err when the store cannot be read.
-fn holder(w: &Workspace) -> Result<Option<(String, String)>, ()> {
-    let db = w.history.db().map_err(|_| ())?;
-    crate::browser_box::holder(&db, crate::browser_box::data(w))
-        .map(|bot| bot.map(|bot| (bot.id, bot.name)))
-        .map_err(|_| ())
-}
-
-/// The holder, or the refusal to send: `no_holder` when no bot has the browser, `unavailable` on a store error.
-fn holder_or_refusal(w: &Workspace) -> Result<(String, String), (Code, String)> {
-    match holder(w) {
-        Ok(Some(holder)) => Ok(holder),
-        Ok(None) => Err((Code::NoHolder, crate::browser_box::not_holder(None))),
-        Err(()) => Err((Code::Unavailable, UNAVAILABLE.to_owned())),
-    }
-}
-
 /// Why a token paired for another bot is refused; the bot is named when it is still known.
-fn paired_elsewhere(w: &Workspace, paired: &str, holder: &str) -> String {
-    let old = w
-        .history
-        .db()
+fn paired_elsewhere(db: &rusqlite::Connection, paired: &str, holder: &str) -> String {
+    let old = crate::bots::one(db, paired)
         .ok()
-        .and_then(|db| crate::bots::one(&db, paired).ok().flatten())
+        .flatten()
         .map_or_else(|| "another bot".to_owned(), |bot| bot.name);
     format!("Chrome was paired for {old}; pair it again for {holder}.")
 }
@@ -216,37 +197,14 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             user_agent: agent,
             ..
         } => {
-            // Only a token the store does not know is "not paired"; a store error is not.
-            let paired = w
-                .history
-                .db()
-                .map_err(|_| ())
-                .and_then(|db| pairing::check(&db, &token).map_err(|_| ()));
-            drop(token);
-            let paired = match paired {
-                Ok(Some(paired)) => paired,
-                Ok(None) => return refuse(socket, Code::NotPaired, NOT_PAIRED).await,
-                Err(()) => return refuse(socket, Code::Unavailable, UNAVAILABLE).await,
-            };
-            let (id, name) = match holder_or_refusal(&w) {
-                Ok(holder) => holder,
+            let active = match restore(&w, &token, user_agent(agent)).await {
+                Ok(active) => active,
                 Err((code, reason)) => return refuse(socket, code, &reason).await,
             };
-            // Konrad allowed Chrome for one bot: another holder needs his Allow again.
-            if paired.bot != id {
-                let reason = paired_elsewhere(&w, &paired.bot, &name);
-                return refuse(socket, Code::HolderChanged, &reason).await;
-            }
+            drop(token);
             drop(permit);
             let (sink, stream) = socket.split();
-            run(
-                link,
-                stream,
-                sink,
-                json!({"type":"welcome","bot":name,"group":group_title(&name)}),
-                user_agent(agent),
-            )
-            .await;
+            run(link, stream, sink, active).await;
         }
         First::Pair {
             code,
@@ -290,20 +248,13 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             if !allowed {
                 return refuse(socket, Code::Denied, DENIED).await;
             }
-            let token = match finish_pairing(&w, &receipt, &mac).await {
-                Ok(token) => token,
+            let active = match finish_pairing(&w, &receipt, &mac, user_agent(agent)).await {
+                Ok(active) => active,
                 Err((code, reason)) => return refuse(socket, code, &reason).await,
             };
             eprintln!("Browser Box: Chrome on {mac} paired with {name}");
             let (sink, stream) = socket.split();
-            run(
-                link,
-                stream,
-                sink,
-                json!({"type":"paired","token":token,"bot":name,"group":group_title(&name)}),
-                user_agent(agent),
-            )
-            .await;
+            run(link, stream, sink, active).await;
         }
     }
 }
@@ -346,26 +297,79 @@ async fn begin_pairing(
     Ok(WaitingPairing { name, receipt, expiry, request, answer })
 }
 
-async fn finish_pairing(w: &Workspace, receipt: &str, mac: &str) -> Result<String, Refusal> {
-    let unavailable = || (Code::Unavailable, UNAVAILABLE.to_owned());
+fn unavailable() -> Refusal {
+    (Code::Unavailable, UNAVAILABLE.to_owned())
+}
+
+/// Order activation against both bridge and CLI disable. Take this before the history DB
+/// and Link mutexes, and release it before the socket performs any network I/O.
+async fn activation_guard(w: &Workspace) -> Result<std::fs::File, Refusal> {
     let data = crate::browser_box::data(w);
-    let _setup = crate::browser_box::setup::lifecycle_guard(data, false)
+    let setup = crate::browser_box::setup::lifecycle_guard(data, false)
         .await
         .map_err(|_| unavailable())?;
+    if !crate::browser_box::enabled(data) {
+        return Err((Code::Unavailable, DISABLED.to_owned()));
+    }
+    Ok(setup)
+}
+
+pub(super) struct Active {
+    hello: Value,
+    generation: u64,
+    out: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
+
+impl Active {
+    pub(super) fn new(link: &Link, hello: Value, user_agent: Option<String>) -> Self {
+        let (generation, out) = link.connect(user_agent);
+        Self { hello, generation, out }
+    }
+}
+
+async fn restore(w: &Workspace, token: &str, user_agent: Option<String>) -> Result<Active, Refusal> {
+    let _setup = activation_guard(w).await?;
+    let db = w.history.db().map_err(|_| unavailable())?;
+    // Only a token the store does not know is "not paired"; a store error is not.
+    let paired = pairing::check(&db, token)
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| (Code::NotPaired, NOT_PAIRED.to_owned()))?;
+    let bot = crate::browser_box::holder(&db, crate::browser_box::data(w))
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| (Code::NoHolder, crate::browser_box::not_holder(None)))?;
+    // Konrad allowed Chrome for one bot: another holder needs his Allow again.
+    if paired.bot != bot.id {
+        return Err((Code::HolderChanged, paired_elsewhere(&db, &paired.bot, &bot.name)));
+    }
+    Ok(Active::new(
+        &w.browser_boxes.chrome,
+        json!({"type":"welcome","bot":bot.name,"group":group_title(&bot.name)}),
+        user_agent,
+    ))
+}
+
+async fn finish_pairing(
+    w: &Workspace,
+    receipt: &str,
+    mac: &str,
+    user_agent: Option<String>,
+) -> Result<Active, Refusal> {
+    let _setup = activation_guard(w).await?;
     let db = w.history.db().map_err(|_| unavailable())?;
     let changed = || (Code::HolderChanged, HOLDER_CHANGED.to_owned());
-    let (scope, _) = pairing::scope(&db, data)
+    let (scope, name) = pairing::scope(&db, crate::browser_box::data(w))
         .map_err(|_| unavailable())?
         .ok_or_else(changed)?;
-    w.browser_boxes
-        .chrome
-        .codes
+    let link = &w.browser_boxes.chrome;
+    link.codes
         .finish(receipt, crate::history::now(), &scope, || {
-            if !crate::browser_box::enabled(data) {
-                return Err((Code::Unavailable, DISABLED.to_owned()));
-            }
-            pairing::pair(&db, mac, &scope.bot)
-                .map_err(|_| (Code::Unavailable, NOT_SAVED.to_owned()))
+            let token = pairing::pair(&db, mac, &scope.bot)
+                .map_err(|_| (Code::Unavailable, NOT_SAVED.to_owned()))?;
+            Ok(Active::new(
+                link,
+                json!({"type":"paired","token":token,"bot":name,"group":group_title(&name)}),
+                user_agent,
+            ))
         })
         .ok_or_else(changed)?
 }
@@ -376,13 +380,16 @@ pub(super) async fn run<I, O>(
     link: Arc<Link>,
     mut incoming: I,
     mut outgoing: O,
-    hello: Value,
-    user_agent: Option<String>,
+    active: Active,
 ) where
     I: Stream<Item = Result<Message, axum::Error>> + Unpin,
     O: Sink<Message> + Unpin,
 {
-    let (generation, mut out) = link.connect(user_agent);
+    let Active { hello, generation, mut out } = active;
+    if out.is_closed() {
+        let _ = outgoing.send(Message::Close(None)).await;
+        return;
+    }
     if outgoing
         .send(Message::Text(hello.to_string().into()))
         .await
@@ -434,7 +441,7 @@ mod tests {
         let data = data(&r.w);
         let receipt = grant_receipt(&r.w);
         let disable = setup::lifecycle_guard(data, true).await.unwrap();
-        let finish = finish_pairing(&r.w, &receipt, "Mac");
+        let finish = finish_pairing(&r.w, &receipt, "Mac", None);
         tokio::pin!(finish);
         assert!(futures_util::poll!(&mut finish).is_pending());
 
@@ -443,7 +450,8 @@ mod tests {
         settings.enabled = false;
         save(data, &settings).unwrap();
         drop(disable);
-        assert_eq!(finish.await, Err((Code::Unavailable, DISABLED.to_owned())));
+        assert!(matches!(finish.await, Err((Code::Unavailable, reason)) if reason == DISABLED));
+        assert!(!r.w.browser_boxes.chrome.status().connected);
         assert!(pairing::paired(&r.w.history.db().unwrap()).unwrap().is_none());
     }
 
@@ -457,8 +465,38 @@ mod tests {
         settings.enabled = true;
         save(data, &settings).unwrap();
 
-        assert!(finish_pairing(&r.w, &receipt, "Mac").await.is_err());
+        assert!(finish_pairing(&r.w, &receipt, "Mac", None).await.is_err());
         assert!(pairing::paired(&r.w.history.db().unwrap()).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_waits_for_disable_and_retains_the_token_for_retry() {
+        let r = rig(&["ana"]).await;
+        let data = data(&r.w);
+        let token = pairing::pair(
+            &r.w.history.db().unwrap(),
+            "Mac",
+            &crate::bots::testing::id_of("ana"),
+        )
+        .unwrap();
+        let disable = setup::lifecycle_guard(data, true).await.unwrap();
+        let hello = restore(&r.w, &token, None);
+        tokio::pin!(hello);
+        assert!(futures_util::poll!(&mut hello).is_pending());
+
+        let mut settings = settings(data);
+        settings.enabled = false;
+        save(data, &settings).unwrap();
+        drop(disable);
+        assert!(matches!(hello.await, Err((Code::Unavailable, reason)) if reason == DISABLED));
+        assert!(!r.w.browser_boxes.chrome.status().connected);
+
+        settings.enabled = true;
+        save(data, &settings).unwrap();
+        let active = restore(&r.w, &token, None).await.unwrap();
+        assert_eq!(active.hello["type"], "welcome");
+        assert!(r.w.browser_boxes.chrome.status().connected);
+        r.w.browser_boxes.chrome.ended(active.generation);
     }
 
     fn grant_receipt(w: &Workspace) -> String {

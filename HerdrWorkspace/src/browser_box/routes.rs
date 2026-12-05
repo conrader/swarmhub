@@ -99,6 +99,7 @@ async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Respo
     } else {
         let done = super::setup::disable_with(data, &folders, image, || {
             w.browser_boxes.chrome.invalidate_pairing();
+            w.browser_boxes.chrome.kick();
             super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
         }).await;
         // Drops the records of boxes the runtime just stopped.
