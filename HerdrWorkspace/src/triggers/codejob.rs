@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 const WINDOW_MS: i64 = 60_000;
-const BURST_THRESHOLD: i64 = 5;
+pub(super) const BURST_THRESHOLD: i64 = 5;
 pub(super) const HELD: &str = "Held until the 60-second sb-codejob window closes.";
 
 pub(super) fn stale_reason(payload: &Value, now: i64) -> Option<String> {
@@ -45,7 +45,9 @@ pub(super) fn hold_follower(ctx: &Ctx<'_>, trigger: i64, event: i64) -> rusqlite
 const RETRY_DUE: &str = "(loose.batch IS NULL OR NOT EXISTS
     (SELECT 1 FROM bot_outbox o WHERE o.id=loose.batch AND o.created_ms>?1))";
 
-pub(super) fn release(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
+/// On ingest, give the owner's digests first claim on newly available turns.
+/// Small windows are released into normal batching by the clock.
+pub(super) fn release(ctx: &Ctx<'_>, owner: Option<&str>) -> rusqlite::Result<usize> {
     let retry_before = ctx.now - 3_600_000;
     let windows = ctx
         .db
@@ -56,12 +58,13 @@ pub(super) fn release(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
          FROM trigger_loose_events loose JOIN trigger_codejob_events j ON j.event=loose.event
          JOIN triggers t ON t.id=j.trigger_id
          WHERE j.window_delivery AND j.closes_ms<=?2 AND {RETRY_DUE}
+           AND (?4 IS NULL OR t.owner_bot=?4)
            AND NOT EXISTS (SELECT 1 FROM trigger_codejob_events first JOIN trigger_loose_events missing
                            ON missing.event=first.event WHERE first.trigger_id=j.trigger_id
                            AND first.closes_ms=j.closes_ms AND first.position=1)
          ORDER BY j.closes_ms,j.trigger_id"
         ))?
-        .query_map(params![retry_before, ctx.now, BURST_THRESHOLD + 1], |r| {
+        .query_map(params![retry_before, ctx.now, BURST_THRESHOLD + 1, owner], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -73,7 +76,10 @@ pub(super) fn release(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut written = 0;
-    for (trigger, closes, owner, cap, burst) in windows {
+    for (trigger, closes, window_owner, cap, burst) in windows {
+        if owner.is_some() && !burst {
+            continue;
+        }
         let members = "SELECT event FROM trigger_codejob_events WHERE trigger_id=?1 AND closes_ms=?2 AND window_delivery";
         let capped = turns_reserved(ctx, trigger, None)? >= cap;
         ctx.db.execute(
@@ -90,7 +96,7 @@ pub(super) fn release(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
         } else if !capped {
             // Keep the entire digest separate even if its first wake is still pending. Its membership
             // also keeps later arrivals out of it and survives an outbox retry or a process restart.
-            let row = new_batch(ctx, &owner)?;
+            let row = new_batch(ctx, &window_owner)?;
             ctx.db.execute(
                 &format!("UPDATE trigger_event_batches AS b SET batch=?4 FROM trigger_loose_events loose
                     JOIN trigger_codejob_events j ON j.event=loose.event WHERE loose.event=b.event AND j.trigger_id=?2

@@ -531,6 +531,7 @@ fn record_event(
         return Ok(Some((event_id, true)));
     }
     prune_waiting(ctx, trigger.id)?;
+    codejob::release(ctx, Some(&trigger.owner_bot))?;
     wake_owner(ctx, &trigger.owner_bot)?;
     let waits: bool = ctx.db.query_row(
         "SELECT batch IS NULL FROM trigger_event_batches WHERE event=?1",
@@ -562,23 +563,27 @@ const SEEN: &str = "EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=b.batch
 
 /// Drops the trigger's waiting events past the keep limits (7 days, 500), oldest first, and counts them. Only
 /// events the owner never saw are dropped. A dropped event keeps its row (state `dropped`), so its dedupe key
-/// still turns a replay into a duplicate; it leaves its wake, whose text is written again.
+/// still turns a replay into a duplicate. Pending digest members and followers whose windows remain open
+/// are exempt from these limits.
 fn prune_waiting(ctx: &Ctx<'_>, trigger_id: i64) -> rusqlite::Result<usize> {
+    // Keep open followers until the threshold is known. After close, keep only burst followers
+    // exempt, even if a small window is still waiting for its leader to get a wake.
+    let protected = "EXISTS (SELECT 1 FROM trigger_codejob_events j WHERE j.event=b.event AND j.window_delivery
+        AND (j.closes_ms>?4 OR EXISTS (SELECT 1 FROM trigger_codejob_events sixth
+            WHERE sixth.trigger_id=j.trigger_id AND sixth.closes_ms=j.closes_ms AND sixth.position=?5)))";
     let gone: Vec<(i64, Option<i64>)> = ctx
         .db
         .prepare_cached(&format!(
             "SELECT e.id,b.batch FROM trigger_events e JOIN trigger_event_batches b ON b.event=e.id
              WHERE e.trigger_id=?1 AND e.state='dispatched' AND b.delivered_ms IS NULL AND NOT {SEEN}
-               AND NOT EXISTS (SELECT 1 FROM trigger_codejob_events j WHERE j.event=e.id)
+               AND NOT {protected}
                AND (e.created_ms<?2 OR e.id<=coalesce((SELECT x.id FROM trigger_events x
-                    JOIN trigger_event_batches xb ON xb.event=x.id
-                    WHERE x.trigger_id=?1 AND x.state='dispatched' AND xb.delivered_ms IS NULL
-                      AND NOT EXISTS (SELECT 1 FROM trigger_codejob_events j WHERE j.event=x.id)
-                      AND NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.id=xb.batch
-                                      AND (o.state IN ('typing','typed') OR o.delivery_receipt IS 'uncertain'))
+                    JOIN trigger_event_batches b ON b.event=x.id
+                    WHERE x.trigger_id=?1 AND x.state='dispatched' AND b.delivered_ms IS NULL
+                      AND NOT {protected} AND NOT {SEEN}
                     ORDER BY x.id DESC LIMIT 1 OFFSET ?3),0))"
         ))?
-        .query_map(params![trigger_id, ctx.now - KEEP_WAITING_MS, KEEP_WAITING], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map(params![trigger_id, ctx.now - KEEP_WAITING_MS, KEEP_WAITING, ctx.now, codejob::BURST_THRESHOLD + 1], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (event, _) in &gone {
         ctx.db.execute("DELETE FROM trigger_event_batches WHERE event=?1", [event])?;
@@ -771,7 +776,7 @@ fn write_batch(ctx: &Ctx<'_>, row: i64, codejob_digest: bool) -> rusqlite::Resul
 /// had to wait (for the daily cap, or because their wake could not be typed an hour or more ago), once a
 /// trigger of theirs is under its cap again. Returns how many new wakes it wrote.
 pub(crate) fn release_waiting(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
-    let mut written = codejob::release(ctx)?;
+    let mut written = codejob::release(ctx, None)?;
     let waiting: Vec<(i64, String)> = ctx
         .db
         .prepare_cached(

@@ -220,9 +220,82 @@ fn digest_respects_the_cap_and_retries_only_a_definitively_unsent_wake() {
 }
 
 #[test]
+fn closed_digest_reserves_the_turn_when_ingest_beats_the_clock() {
+    for source in ["sb-codejob", "unrelated"] {
+        let (_scratch, history) = testing::journal(&["Infra"]);
+        let trigger = webhook(&history, "Infra", "Mixed", Some(1));
+        for n in 0..6 {
+            job(&history, &trigger, T0 + n, n);
+        }
+        let first = wakes(&history, "infra-id")[0].0;
+        type_row(&history, T0 + 10, first);
+        tick(&history, T0 + 60_000);
+        assert_eq!(wakes(&history, "infra-id").len(), 1);
+
+        let at = T0 + 10 + DAY_MS + 1;
+        let (next, kept) = receive(
+            &history,
+            &trigger,
+            at,
+            json!({"source": source, "id": "next", "summary": "New arrival"}),
+        );
+        assert!(kept);
+        let rows = wakes(&history, "infra-id");
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].3.contains("sb-codejob burst digest"));
+        assert!(!rows[1].3.contains("New arrival"));
+        assert_eq!(events(&history.db().unwrap(), trigger.id, 1).unwrap()[0].batch, None);
+        tick(&history, at);
+        assert_eq!(wakes(&history, "infra-id"), rows);
+
+        type_row(&history, at + 1, rows[1].0);
+        tick(&history, at + DAY_MS + 2);
+        let rows = wakes(&history, "infra-id");
+        assert_eq!(rows.len(), 3);
+        assert!(rows[2].3.contains(&format!("Event #{next} ")));
+    }
+}
+
+#[test]
+fn closed_small_window_uses_ordinary_waiting_retention() {
+    let (_scratch, history) = testing::journal(&["Infra"]);
+    let trigger = webhook(&history, "Infra", "Jobs", Some(1));
+    job(&history, &trigger, T0, 0);
+    for n in 1..=5 {
+        job(&history, &trigger, T0 + 60_000 + n, n);
+    }
+    // The first window's pending wake holds the cap while the second leader is still loose.
+    tick(&history, T0 + 60_000 + 5 + KEEP_WAITING_MS + 1);
+    assert_eq!(waiting(&history, trigger.id), 0);
+    let db = history.db().unwrap();
+    assert_eq!(one(&db, trigger.id).unwrap().unwrap().dropped_total, 6);
+    assert!(events(&db, trigger.id, 6).unwrap().iter().all(|e| e.state == "dropped"));
+}
+
+#[test]
+fn explicit_codejob_delivery_keys_distinguish_same_summary_and_dedup_replays() {
+    let (_scratch, history) = testing::journal(&["Infra"]);
+    let mut trigger = webhook(&history, "Infra", "Jobs", None);
+    trigger.cooldown_secs = 300;
+    for n in 0..6 {
+        let body = json!({
+            "message": "source: sb-codejob-watch",
+            "summary": "Job completed",
+            "dedupe_key": format!("delivery-{n}")
+        });
+        assert!(receive(&history, &trigger, T0 + n * 2, body.clone()).1);
+        assert!(!receive(&history, &trigger, T0 + n * 2 + 1, body).1);
+    }
+    tick(&history, T0 + 60_000);
+    let rows = wakes(&history, "infra-id");
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].3.contains("5 events"));
+}
+
+#[test]
 fn overdue_large_window_keeps_every_member_and_rolls_over_at_sixty_seconds() {
     let (_scratch, history) = testing::journal(&["Infra"]);
-    let trigger = webhook(&history, "Infra", "Jobs", None);
+    let trigger = webhook(&history, "Infra", "Jobs", Some(1));
     let total = KEEP_WAITING + 5;
     let ids = testing::at(&history, T0, &Settings::default(), |ctx| {
         let mut ids = Vec::new();
@@ -242,12 +315,12 @@ fn overdue_large_window_keeps_every_member_and_rolls_over_at_sixty_seconds() {
     type_row(&history, T0 + 10, row);
     // New ingest can precede the clock step at the exact boundary.
     let next = job(&history, &trigger, T0 + 60_000, total);
-    let next_wake = wakes(&history, "infra-id").pop().unwrap();
-    assert!(next_wake.3.contains(&format!("Event #{next} ")));
-    tick(&history, T0 + KEEP_WAITING_MS + 1);
+    assert_eq!(wakes(&history, "infra-id").len(), 1);
+    let expired = T0 + 60_000 + KEEP_WAITING_MS + 1;
+    tick(&history, expired);
     let rows = wakes(&history, "infra-id");
-    assert_eq!(rows.len(), 3);
-    let digest = &rows[2];
+    assert_eq!(rows.len(), 2);
+    let digest = &rows[1];
     let db = history.db().unwrap();
     let members = db
         .prepare("SELECT event FROM trigger_event_batches WHERE batch=?1 ORDER BY event")
@@ -258,12 +331,14 @@ fn overdue_large_window_keeps_every_member_and_rolls_over_at_sixty_seconds() {
         .unwrap();
     assert_eq!(members, ids[1..]);
     assert!(digest.3.contains("trigger_events"));
-    assert_eq!(one(&db, trigger.id).unwrap().unwrap().dropped_total, 0);
+    assert_eq!(one(&db, trigger.id).unwrap().unwrap().dropped_total, 1);
+    let next_event = events(&db, trigger.id, 1).unwrap().pop().unwrap();
+    assert_eq!((next_event.id, next_event.state.as_str()), (next, "dropped"));
     drop(db);
     let owner = testing::bot(&history, "Infra");
     let last_page = testing::at(
         &history,
-        T0 + KEEP_WAITING_MS + 2,
+        expired + 1,
         &Settings::default(),
         |ctx| batch_text(ctx, &owner, ids[1], 500),
     )
