@@ -101,7 +101,9 @@ import Testing
     #expect(store.send(text: "shorter"))
     try await waitUntil { bot.messages.contains { $0.metadata[SteerKey.steer] == "uncertain" } }
     let bubble = try #require(bot.messages.first { $0.content == "shorter" })
-    #expect(SteerCopy.caption(bubble) == "Delivery unconfirmed")
+    store.storeAcknowledgement("I’ll add this to my current work.", on: bubble, bot: bot)
+    #expect(SteerCopy.caption(bubble) == "Delivery unconfirmed. Check the chat before sending again.")
+    #expect(bubble.metadata[QuickAckKey.sentence] == nil)
     #expect(!store.canSendAsNextMessage(bubble) && !store.hasConfirmedSendFailure(bot))
     store.stop()
     try await waitUntil { !store.anyTurnRunning }

@@ -15,9 +15,10 @@ enum SteerCopy {
     static let hint = "Follow-ups go to the current turn. Check the receipt below your message."
     /// Legacy automatic wait caption, used to recover old queues.
     static let afterTurn = "Sends when the current answer ends."
-    /// The status line under a failed steer: only the reason (the bubble's caption already says "Not delivered").
+    /// The reason below a failed steer's delivery caption.
     static let endedFirst = "The answer ended first."
     static let sendAsNext = "Send as next message"
+    static let notDelivered = "Not delivered"
 
     /// The caption over a steer or correction bubble; nil for any other message.
     static func caption(_ message: ChatMessage, botName: String? = nil) -> String? {
@@ -31,8 +32,8 @@ enum SteerCopy {
         case nil: return message.metadata[SteerKey.explicitNext] == "1" ? "Requested as the next message" : nil
         case "sent": return "Sending to the current answer…"
         case "queued": return "Accepted · delivery unconfirmed"
-        case "uncertain": return "Delivery unconfirmed"
-        case "failed", "draftReturned": return "Not delivered"
+        case "uncertain": return "Delivery unconfirmed. Check the chat before sending again."
+        case "failed", "draftReturned": return notDelivered
         case "goalContext": return "Saved to goal context"
         case "next": return "Sends as the next message when the answer ends"
         case "sentNext": return "It did not get into that answer, so it was sent as your next message"
@@ -200,6 +201,7 @@ extension AppStore {
                 let uncertain = steerDeliveryIsUncertain(error)
                 state = uncertain ? .uncertain : .removed
                 if uncertain {
+                    message.discardQuickAcknowledgement()
                     message.metadata[SteerKey.steer] = "uncertain"
                 } else {
                     markSteerFailure(message, recipient: recipient)
@@ -215,6 +217,7 @@ extension AppStore {
     }
 
     func markSteerFailure(_ message: ChatMessage, recipient: UUID?) {
+        message.discardQuickAcknowledgement()
         message.metadata[SteerKey.failedRecipient] = recipient?.uuidString
         message.metadata[SteerKey.steer] = "failed"
     }
