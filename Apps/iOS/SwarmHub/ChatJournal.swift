@@ -17,12 +17,13 @@ import Foundation
             outbox = chat.outbox
         }
 
-        func restored() -> MobileStore.Chat {
+        func restored(interrupted: Bool = true) -> MobileStore.Chat {
             var chat = MobileStore.Chat()
             chat.select(session)
             chat.draft = draft
             chat.draftRevision = draftRevision
             chat.outbox = outbox.map { original in
+                guard interrupted else { return original }
                 var item = original
                 switch item.delivery {
                 case .waiting: item.delivery = .failed("Sending was interrupted before the request started.")

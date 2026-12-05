@@ -39,9 +39,13 @@ import SwiftUI
     private var identityReads: [String: UUID] = [:]
     private var noticeReads: [String: UUID] = [:]
     private var writes: [String: Task<Void, Never>] = [:]
-    private var connectionID = UUID()
+    @Published private(set) var connectionID = UUID()
 
-    private func resetChats() {
+    private func api(for connection: UUID) -> WorkspaceAPI? {
+        connection == connectionID ? api : nil
+    }
+
+    private func resetPairing() {
         connectionID = UUID()
         chatReads.removeAll()
         identityReads.removeAll()
@@ -50,7 +54,21 @@ import SwiftUI
         chats.removeAll()
         journal = nil
         journalProblem = nil
+        bots = []
+        mainBot = nil
+        browserBot = nil
+        missions = [:]
+        approvals = []
+        problem = nil
+        approvalsProblem = nil
+        serverVersion = nil
+        layout = nil
+        avatars = [:]
         workspace = nil
+        helperLists = [:]
+        folds = [:]
+        health = ConnectionHealth()
+        openAtLaunch = nil
         refreshing = false
     }
 
@@ -87,8 +105,8 @@ import SwiftUI
 
     private static let storageProblem = "Chat storage is unavailable. Keep this app open to preserve unsaved text."
 
-    func retryChatStorage() {
-        guard let journal, journalProblem != nil else { return }
+    func retryChatStorage(in connection: UUID) {
+        guard connection == connectionID, let journal, journalProblem != nil else { return }
         if !journal.loaded { restore(journal) }
         else {
             do { try journal.flush(); journalProblem = nil }
@@ -158,12 +176,7 @@ import SwiftUI
             let workspace = try await candidate.workspace()
             try keychain.write(token, account: Self.tokenAccount)
             defaults.set(url.absoluteString, forKey: Self.addressKey)
-            address = url.absoluteString
-            resetChats()
-            self.workspace = workspace
-            api = candidate
-            openJournal(for: candidate)
-            serverVersion = workspace.bridge?.version
+            activate(candidate, workspace: workspace)
             await refresh()
             return nil
         } catch {
@@ -171,20 +184,31 @@ import SwiftUI
         }
     }
 
+    /// Install a verified pairing before its directory request can suspend.
+    func activate(_ candidate: WorkspaceAPI, workspace: Workspace) {
+        if journal?.file != ChatJournal.file(for: candidate, directory: journalDirectory) {
+            resetPairing()
+            openJournal(for: candidate)
+        }
+        address = candidate.base.absoluteString
+        api = candidate
+        self.workspace = workspace
+        serverVersion = workspace.bridge?.version
+    }
+
     func disconnect() {
         try? keychain.remove(Self.tokenAccount)
         defaults.removeObject(forKey: Self.addressKey)
-        resetChats()
-        api = nil; bots = []; browserBot = nil; missions = [:]; approvals = []; serverVersion = nil; problem = nil
-        layout = nil; workspace = nil; helperLists = [:]; health = ConnectionHealth(); folds = [:]
+        resetPairing()
+        api = nil
     }
 
     // MARK: Reading
 
     func refresh() async {
         guard let api else { return }
-        retryChatStorage()
         let connection = connectionID
+        retryChatStorage(in: connection)
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
         refreshing = true
         defer { if connection == connectionID { refreshing = false } }
@@ -281,9 +305,10 @@ import SwiftUI
     }
 
     /// A helper's conversation, read-only.
-    func helperTranscript(_ session: SessionRef) async throws -> [ChatLine] {
-        guard let api else { return [] }
-        return Transcript.lines(from: try await api.history(session).items)
+    func helperTranscript(_ session: SessionRef, in connection: UUID) async throws -> [ChatLine] {
+        guard let api = api(for: connection) else { return [] }
+        let page = try await api.history(session)
+        return connection == connectionID ? Transcript.lines(from: page.items) : []
     }
 
     /// The main bot first, then the ones with unread lines, then by name.
@@ -317,15 +342,15 @@ import SwiftUI
         return SessionRef(core: workspace.core, address: agent.address, createdMs: agent.createdMs)
     }
 
-    private func resolveSession(_ bot: Bot, api: WorkspaceAPI) async throws -> SessionRef? {
+    private func resolveSession(_ bot: Bot, api: WorkspaceAPI, connection: UUID) async throws -> SessionRef? {
         let roster = try await api.workspace()
-        try Task.checkCancellation()
+        guard connection == connectionID, !Task.isCancelled else { throw CancellationError() }
         if let live = liveSession(of: bot, in: roster) { return live }
         return Self.profile(of: bot, in: try await api.profiles())?.sessions.first
     }
 
-    func loadChat(_ bot: Bot) async {
-        guard let api else { return }
+    func loadChat(_ bot: Bot, in connection: UUID) async {
+        guard let api = api(for: connection) else { return }
         let read = UUID()
         chatReads[bot.id] = read
         func current() -> Bool { !Task.isCancelled && chatReads[bot.id] == read }
@@ -333,7 +358,7 @@ import SwiftUI
             let session: SessionRef?
             if let chat = chats[bot.id], chat.loaded || chat.session != nil { session = chat.session }
             else if let live = liveSession(of: bot, in: workspace) { session = live }
-            else { session = try await resolveSession(bot, api: api) }
+            else { session = try await resolveSession(bot, api: api, connection: connection) }
             guard current() else { return }
             let page: HistoryPage?
             if let session { page = try await api.history(session) } else { page = nil }
@@ -352,12 +377,12 @@ import SwiftUI
     }
 
     /// The visible transcript can keep polling its cached destination during a slow roster read.
-    func refreshChatIdentity(_ bot: Bot) async {
-        guard let api, let previous = chats[bot.id], previous.loaded || previous.session != nil else { return }
+    func refreshChatIdentity(_ bot: Bot, in connection: UUID) async {
+        guard let api = api(for: connection), let previous = chats[bot.id], previous.loaded || previous.session != nil else { return }
         let read = UUID()
         identityReads[bot.id] = read
         do {
-            let session = try await resolveSession(bot, api: api)
+            let session = try await resolveSession(bot, api: api, connection: connection)
             guard !Task.isCancelled, identityReads[bot.id] == read, var chat = chats[bot.id],
                   chat.session == previous.session, chat.session != session else { return }
             chatReads[bot.id] = nil
@@ -367,12 +392,12 @@ import SwiftUI
             chat.problem = nil
             chats[bot.id] = chat
             save(chat, for: bot.id)
-            if session != nil { await loadChat(bot) }
+            if session != nil { await loadChat(bot, in: connection) }
         } catch { /* Continue reading the last known session. */ }
     }
 
-    func loadNotices(_ bot: Bot) async {
-        guard let api, chats[bot.id]?.loaded == true else { return }
+    func loadNotices(_ bot: Bot, in connection: UUID) async {
+        guard let api = api(for: connection), chats[bot.id]?.loaded == true else { return }
         let read = UUID()
         noticeReads[bot.id] = read
         guard let feed = try? await api.botHistory(bot: bot.id, limit: 40),
@@ -389,13 +414,14 @@ import SwiftUI
         }
     }
 
-    func trackReceipts() async {
+    func trackReceipts(in connection: UUID) async {
+        guard connection == connectionID else { return }
         await withTaskGroup(of: Void.self) { group in
             for (botID, items) in outstandingReceipts {
                 for item in items {
                     group.addTask {
                         while !Task.isCancelled {
-                            await self.refreshReceipt(item, for: botID)
+                            await self.refreshReceipt(item, for: botID, in: connection)
                             try? await Task.sleep(for: .seconds(4))
                         }
                     }
@@ -406,19 +432,23 @@ import SwiftUI
 
     /// The exclusive before cursor fetches the page ending at the receipt, even
     /// after the task has left the latest page or the bot has switched sessions.
-    func refreshReceipt(_ item: Chat.Outgoing, for botID: String) async {
-        guard !Task.isCancelled, let api, let session = item.session, let id = item.taskID, id > 0,
+    func refreshReceipt(_ item: Chat.Outgoing, for botID: String, in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection), let journal, let session = item.session, let id = item.taskID, id > 0,
               chats[botID]?.outbox.contains(where: { $0.id == item.id && $0.tracksReceipt }) == true else { return }
-        let connection = connectionID
         let page = try? await api.history(session, before: id == Int.max ? nil : id + 1)
-        guard !Task.isCancelled, connectionID == connection,
-              let row = page?.items.first(where: { $0.id == id && $0.kind == "task" }),
-              var chat = chats[botID], chat.settle(item, with: row) else { return }
-        if chats[botID] != chat { chats[botID] = chat; save(chat, for: botID) }
+        guard let row = page?.items.first(where: { $0.id == id && $0.kind == "task" }) else { return }
+        // Once the view's epoch ends, only a terminal receipt can improve its journal.
+        if connection != connectionID && row.state != "sent" && row.state != "not_sent" { return }
+        if self.journal === journal {
+            guard !Task.isCancelled || connection != connectionID, var chat = chats[botID], chat.settle(item, with: row) else { return }
+            if chats[botID] != chat { chats[botID] = chat; save(chat, for: botID) }
+        } else if var chat = journal.saved[botID]?.restored(interrupted: false), chat.settle(item, with: row) {
+            try? journal.save(chat, for: botID)
+        }
     }
 
-    func allowAnotherSend(_ id: String, for bot: Bot) {
-        guard var chat = chats[bot.id], let i = chat.outbox.firstIndex(where: { $0.id == id }),
+    func allowAnotherSend(_ id: String, for bot: Bot, in connection: UUID) {
+        guard connection == connectionID, var chat = chats[bot.id], let i = chat.outbox.firstIndex(where: { $0.id == id }),
               chat.outbox[i].needsReview else { return }
         chat.outbox[i].reviewed = true
         if chat.draft.isEmpty {
@@ -431,9 +461,8 @@ import SwiftUI
 
     /// Runs in the visible chat's task. Leaving it or advancing its target cancels
     /// the request/backoff. A slow receipt never holds the next transcript refresh.
-    func acknowledgeWhileOpen(_ bot: Bot, through target: Int) async {
-        guard let api else { return }
-        let connection = connectionID
+    func acknowledgeWhileOpen(_ bot: Bot, through target: Int, in connection: UUID) async {
+        guard let api = api(for: connection) else { return }
         while !Task.isCancelled, connectionID == connection, let chat = chats[bot.id],
               chat.readTarget == target, target > max(chat.acknowledgedThrough, bot.readThrough) {
             do {
@@ -455,38 +484,40 @@ import SwiftUI
     nonisolated static func readMark(newest: Int?, of bot: Bot) -> Int { max(newest ?? bot.readThrough, bot.readThrough) }
 
     /// Marks the bot's conversation read up to its newest line, without opening it.
-    func markRead(_ bot: Bot) async {
-        do { try await sendRead(bot) } catch { problem = error.localizedDescription }
+    func markRead(_ bot: Bot, in connection: UUID) async {
+        do { try await sendRead(bot, in: connection) } catch {
+            if connection == connectionID { problem = error.localizedDescription }
+        }
     }
 
     /// Every unread bot; one problem line names the bots that could not be marked.
-    func markAllRead() async {
+    func markAllRead(in connection: UUID) async {
         var failed: [String] = []
         var reason: String?
         for bot in bots where bot.unread > 0 {
-            do { try await sendRead(bot) } catch {
+            do { try await sendRead(bot, in: connection) } catch {
                 failed.append(bot.name)
                 reason = reason ?? error.localizedDescription
             }
         }
-        if let reason { problem = Self.markAllProblem(failed: failed, reason: reason) }
+        if connection == connectionID, let reason { problem = Self.markAllProblem(failed: failed, reason: reason) }
     }
 
     nonisolated static func markAllProblem(failed: [String], reason: String) -> String {
         "Couldn’t mark \(failed.joined(separator: ", ")) as read: \(reason)"
     }
 
-    private func sendRead(_ bot: Bot) async throws {
-        guard let api, bot.unread > 0 else { return }
+    private func sendRead(_ bot: Bot, in connection: UUID) async throws {
+        guard let api = api(for: connection), bot.unread > 0 else { return }
         let newest = try await api.botHistory(bot: bot.id, limit: 1).items.last?.id
+        guard connection == connectionID else { return }
         try await api.markRead(bot: bot.id, through: Self.readMark(newest: newest, of: bot))
-        if let index = bots.firstIndex(where: { $0.id == bot.id }) { bots[index].unread = 0 }
+        if connection == connectionID, let index = bots.firstIndex(where: { $0.id == bot.id }) { bots[index].unread = 0 }
     }
 
-    func loadOlder(_ bot: Bot) async {
-        guard let api, let chat = chats[bot.id], let session = chat.session, let cursor = chat.before,
+    func loadOlder(_ bot: Bot, in connection: UUID) async {
+        guard let api = api(for: connection), let chat = chats[bot.id], let session = chat.session, let cursor = chat.before,
               chat.loadingOlder == nil else { return }
-        let connection = connectionID
         let requestID = UUID()
         chats[bot.id]?.loadingOlder = requestID
         func current() -> Bool {
@@ -507,7 +538,8 @@ import SwiftUI
 
     // MARK: Sending
 
-    func setDraft(_ draft: String, for bot: Bot) {
+    func setDraft(_ draft: String, for bot: Bot, in connection: UUID) {
+        guard connection == connectionID else { return }
         var chat = chats[bot.id] ?? Chat()
         chat.draft = draft
         chat.draftRevision += 1
@@ -518,11 +550,12 @@ import SwiftUI
     /// Keep a copy and register the write synchronously in tap order. The next draft may be
     /// edited while this one is in flight. Only the matching acknowledged draft is cleared.
     @discardableResult
-    func submit(_ text: String, to bot: Bot) -> Task<Void, Never>? {
+    func submit(_ text: String, to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
+        guard let api = api(for: connection) else { return nil }
         let message = text
-        retryChatStorage()
+        retryChatStorage(in: connection)
         var chat = chats[bot.id] ?? Chat()
-        guard let api, let journal, chat.canSend(message) else { return nil }
+        guard let journal, chat.canSend(message) else { return nil }
         let item = Chat.Outgoing(id: "local" + UUID().uuidString, text: message,
                                  atMs: Int64(Date.now.timeIntervalSince1970 * 1000), draftRevision: chat.draftRevision)
         chat.outbox.append(item)
@@ -536,7 +569,6 @@ import SwiftUI
             return nil
         }
         let previous = writes[bot.id]
-        let connection = connectionID
         let write = Task {
             await previous?.value
             guard connectionID == connection else { return }
@@ -549,7 +581,7 @@ import SwiftUI
                 receipt = SendResult(delivery: .failed(error.localizedDescription))
             }
             let active = self.journal === journal
-            guard var latest = active ? chats[bot.id] : journal.saved[bot.id]?.restored(),
+            guard var latest = active ? chats[bot.id] : journal.saved[bot.id]?.restored(interrupted: false),
                   let index = latest.outbox.firstIndex(where: { $0.id == item.id }) else { return }
             latest.lastCompletedWrite = item.id
             latest.outbox[index].session = receipt.session
@@ -561,7 +593,7 @@ import SwiftUI
             if active {
                 chats[bot.id] = latest
                 save(latest, for: bot.id)
-                if !latest.sending { writes[bot.id] = nil }
+                if connection == connectionID && !latest.sending { writes[bot.id] = nil }
             } else {
                 // A response can arrive after switching accounts. Keep it with its original pairing.
                 try? journal.save(latest, for: bot.id)
@@ -571,11 +603,10 @@ import SwiftUI
         return write
     }
 
-    func send(_ text: String, to bot: Bot) async {
-        guard let write = submit(text, to: bot) else { return }
-        let connection = connectionID
+    func send(_ text: String, to bot: Bot, in connection: UUID) async {
+        guard let write = submit(text, to: bot, in: connection) else { return }
         await write.value
-        if connectionID == connection { await loadChat(bot) }
+        if connectionID == connection { await loadChat(bot, in: connection) }
     }
 
     private func writeFailure(_ error: Error, session: SessionRef? = nil) -> SendResult {
@@ -604,12 +635,15 @@ import SwiftUI
             chats[bot.id] = chat
         }
         var workspace = try await api.workspace()
+        guard connection == connectionID else { throw CancellationError() }
         if let agent = Self.liveAgent(of: bot, in: workspace) {
             // Wait for the turn it is on, like the Mac app: typing into a working agent would cut into it.
             var agent = agent
             for _ in 0..<45 where agent.status?.state == "working" {
                 try await Task.sleep(for: .seconds(2))
+                guard connection == connectionID else { throw CancellationError() }
                 workspace = try await api.workspace()
+                guard connection == connectionID else { throw CancellationError() }
                 guard let now = Self.liveAgent(of: bot, in: workspace) else { break }
                 agent = now
             }
@@ -674,35 +708,38 @@ import SwiftUI
         return body
     }
 
-    func answer(_ option: String, to choices: ChatLine.Choices, from bot: Bot) async {
-        await send(Transcript.answer(option, to: choices.prompt, from: bot.name), to: bot)
+    func answer(_ option: String, to choices: ChatLine.Choices, from bot: Bot, in connection: UUID) async {
+        await send(Transcript.answer(option, to: choices.prompt, from: bot.name), to: bot, in: connection)
     }
 
     // MARK: Approvals and missions
 
-    func decide(_ approval: Approvals.Pending, _ decision: String) async {
-        guard let api else { return }
+    func decide(_ approval: Approvals.Pending, _ decision: String, in connection: UUID) async {
+        guard let api = api(for: connection) else { return }
         do {
             try await api.decide(approval: approval.id, decision)
+            guard connection == connectionID else { return }
             approvals.removeAll { $0.id == approval.id }
         } catch {
+            guard connection == connectionID else { return }
             problem = error.localizedDescription
-            if let fresh = try? await api.approvals() { approvals = fresh.pending }
+            if let fresh = try? await api.approvals(), connection == connectionID { approvals = fresh.pending }
         }
     }
 
-    func missionPage(_ bot: Bot) async -> MissionPage? {
-        guard let api else { return nil }
+    func missionPage(_ bot: Bot, in connection: UUID) async -> MissionPage? {
+        guard let api = api(for: connection) else { return nil }
         let page = try? await api.mission(bot: bot.id)
+        guard connection == connectionID else { return nil }
         if let mission = page?.mission { missions[bot.id] = mission }
         return page
     }
 
-    func changeMission(_ bot: Bot, _ action: String) async -> String? {
-        guard let api else { return nil }
+    func changeMission(_ bot: Bot, _ action: String, in connection: UUID) async -> String? {
+        guard let api = api(for: connection) else { return nil }
         do {
             try await api.changeMission(bot: bot.id, action)
-            _ = await missionPage(bot)
+            _ = await missionPage(bot, in: connection)
             return nil
         } catch { return error.localizedDescription }
     }

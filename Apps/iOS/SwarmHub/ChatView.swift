@@ -5,10 +5,11 @@ import SwiftUI
 struct ChatView: View {
     @EnvironmentObject private var store: MobileStore
     let bot: Bot
+    let connection: UUID
     @State private var showsMission = false
     @FocusState private var typing: Bool
 
-    private var chat: MobileStore.Chat { store.chats[bot.id] ?? .init() }
+    private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -18,7 +19,7 @@ struct ChatView: View {
                         ContentUnavailableView {
                             Label("Couldn’t load messages", systemImage: "exclamationmark.triangle")
                         } description: { Text(problem) } actions: {
-                            Button("Try again") { Task { await store.loadChat(bot) } }
+                            Button("Try again") { Task { await store.loadChat(bot, in: connection) } }
                         }
                     } else if chat.loaded {
                         EmptyDestination(title: "No messages yet", symbol: "bubble.left", description: "Write to \(bot.name). Its agent starts on the server if it is not running.")
@@ -26,10 +27,10 @@ struct ChatView: View {
                         ProgressView("Loading messages")
                     }
                 } else {
-                    ChatTranscriptView(chat: chat, loadOlder: { Task { await store.loadOlder(bot) } },
-                                       answer: { option, choices in Task { await store.answer(option, to: choices, from: bot) } },
-                                       restore: { store.setDraft($0, for: bot) },
-                                       allowAnotherSend: { store.allowAnotherSend($0, for: bot) })
+                    ChatTranscriptView(chat: chat, loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
+                                       answer: { option, choices in Task { await store.answer(option, to: choices, from: bot, in: connection) } },
+                                       restore: { store.setDraft($0, for: bot, in: connection) },
+                                       allowAnotherSend: { store.allowAnotherSend($0, for: bot, in: connection) })
                         .id(chat.session)
                 }
             }
@@ -37,7 +38,7 @@ struct ChatView: View {
             composer
         }
         .safeAreaInset(edge: .top) {
-            if let mission = store.missions[bot.id], mission.state != "stopped" {
+            if connection == store.connectionID, let mission = store.missions[bot.id], mission.state != "stopped" {
                 Button { showsMission = true } label: { MissionStrip(mission: mission) }
                     .buttonStyle(.plain)
             }
@@ -50,27 +51,27 @@ struct ChatView: View {
                     .accessibilityLabel("Mission")
             }
         }
-        .sheet(isPresented: $showsMission) { MissionView(bot: bot) }
+        .sheet(isPresented: $showsMission) { MissionView(bot: bot, connection: connection) }
         .task(id: chat.loaded) {
             guard chat.loaded else { return }
             while !Task.isCancelled {
-                await store.loadNotices(bot)
+                await store.loadNotices(bot, in: connection)
                 try? await Task.sleep(for: .seconds(4))
             }
         }
         .task(id: chat.readTarget) {
-            if let target = chat.readTarget { await store.acknowledgeWhileOpen(bot, through: target) }
+            if let target = chat.readTarget { await store.acknowledgeWhileOpen(bot, through: target, in: connection) }
         }
         .task(id: bot.id) {
             while !Task.isCancelled {
-                await store.refreshChatIdentity(bot)
+                await store.refreshChatIdentity(bot, in: connection)
                 try? await Task.sleep(for: .seconds(4))
             }
         }
         .task(id: chat.lastCompletedWrite) {
             // The open chat follows its session while it is on screen.
             while !Task.isCancelled {
-                await store.loadChat(bot)
+                await store.loadChat(bot, in: connection)
                 try? await Task.sleep(for: .seconds(chat.sending ? 2 : 4))
             }
         }
@@ -78,22 +79,22 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(spacing: 6) {
-            if let problem = store.journalProblem {
+            if connection == store.connectionID, let problem = store.journalProblem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
-                Button("Retry saving") { store.retryChatStorage() }.font(.footnote)
+                Button("Retry saving") { store.retryChatStorage(in: connection) }.font(.footnote)
             }
             if let problem = chat.problem, !chat.lines.isEmpty {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message \(bot.name)", text: Binding(get: { chat.draft }, set: { store.setDraft($0, for: bot) }), axis: .vertical)
+                TextField("Message \(bot.name)", text: Binding(get: { chat.draft }, set: { store.setDraft($0, for: bot, in: connection) }), axis: .vertical)
                     .lineLimit(1...6).focused($typing)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
                     .accessibilityIdentifier("chat.input")
                 Button {
-                    store.submit(chat.draft, to: bot)
+                    store.submit(chat.draft, to: bot, in: connection)
                 } label: {
                     Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
                 }

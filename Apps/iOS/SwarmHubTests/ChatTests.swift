@@ -11,9 +11,31 @@ private let chatSession = SessionRef(core: "c", address: "t1", createdMs: 1)
 private final class ChatRequests: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var pending: [ChatRequests] = []
+    nonisolated(unsafe) private static var unexpected: [String: [String]] = [:]
+
+    /// Count and immediately answer stray requests so a broken guard fails deterministically.
+    @MainActor static func expectNoRequests(to hosts: [String], during action: @MainActor () async throws -> Void) async rethrows {
+        lock.withLock { for host in hosts { unexpected[host] = [] } }
+        defer {
+            let paths = lock.withLock { hosts.flatMap { unexpected.removeValue(forKey: $0) ?? [] } }
+            #expect(paths.isEmpty)
+        }
+        try await action()
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() { Self.lock.withLock { Self.pending.append(self) } }
+    override func startLoading() {
+        let stray = Self.lock.withLock {
+            if let url = request.url, let host = url.host, Self.unexpected[host] != nil {
+                Self.unexpected[host]?.append(url.path)
+                return true
+            }
+            Self.pending.append(self)
+            return false
+        }
+        if stray { finish("{}") }
+    }
     override func stopLoading() { Self.lock.withLock { Self.pending.removeAll { $0 === self } } }
 
     static func next(_ path: String, host: String) async throws -> ChatRequests {
@@ -39,6 +61,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
 @MainActor private struct ChatFixture {
     let host = UUID().uuidString.lowercased() + ".test"
     let store: MobileStore
+    let connection: UUID
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let workspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1}],"templates":[]}"#
     let emptyFeed = #"{"items":[],"more":false}"#
@@ -49,14 +72,15 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
         var api = WorkspaceAPI(base: URL(string: "https://" + host)!, token: "fixture")
         api.session = URLSession(configuration: config)
         store = MobileStore(api: api, journalDirectory: directory)
+        connection = store.connectionID
     }
     func next(_ path: String) async throws -> ChatRequests { try await ChatRequests.next(path, host: host) }
     func open() async throws {
-        let open = Task { await store.loadChat(chatBot) }
+        let open = Task { await store.loadChat(chatBot, in: connection) }
         try await next("/api/workspace").finish(workspace)
         try await next("/api/history/c/t1/1").finish(oldPage)
         await open.value
-        let notices = Task { await store.loadNotices(chatBot) }
+        let notices = Task { await store.loadNotices(chatBot, in: connection) }
         let feed = try await next("/api/bots/history")
         #expect(store.chats["a"]?.lines.last?.id == "h10", "first paint is independent of the held notice feed")
         feed.finish(emptyFeed)
@@ -67,20 +91,20 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
 @MainActor @Test func twoSendsSurviveHeldPaginationAndARefreshAndKeepANewerDraft() async throws {
     let f = ChatFixture()
     try await f.open()
-    let older = Task { await f.store.loadOlder(chatBot) }
+    let older = Task { await f.store.loadOlder(chatBot, in: f.connection) }
     let old = try await f.next("/api/history/c/t1/1")
     #expect(old.request.url?.query == "before=10")
-    let refresh = Task { await f.store.loadChat(chatBot) }
+    let refresh = Task { await f.store.loadChat(chatBot, in: f.connection) }
     let held = try await f.next("/api/history/c/t1/1")
 
-    f.store.setDraft("repeat", for: chatBot)
-    let first = try #require(f.store.submit("repeat", to: chatBot))
+    f.store.setDraft("repeat", for: chatBot, in: f.connection)
+    let first = try #require(f.store.submit("repeat", to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     let post = try await f.next("/api/agents/t1/1/messages")
-    f.store.setDraft("second", for: chatBot)
-    let second = try #require(f.store.submit("second", to: chatBot))
-    f.store.setDraft("newer draft", for: chatBot)
+    f.store.setDraft("second", for: chatBot, in: f.connection)
+    let second = try #require(f.store.submit("second", to: chatBot, in: f.connection))
+    f.store.setDraft("newer draft", for: chatBot, in: f.connection)
     held.finish(f.oldPage)
     await refresh.value
     old.finish(#"{"items":[{"id":3,"kind":"reply","text":"earlier","state":"saved","at_ms":3}],"before":null}"#)
@@ -92,7 +116,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     try await f.next("/api/agents/t1/1/messages").loseResponse()
     await second.value
-    let loaded = Task { await f.store.loadChat(chatBot) }
+    let loaded = Task { await f.store.loadChat(chatBot, in: f.connection) }
     try await f.next("/api/history/c/t1/1").finish(#"{"items":[{"id":11,"kind":"task","text":"repeat","state":"sent","at_ms":11},{"id":12,"kind":"task","text":"second","state":"sent","at_ms":12}],"before":11}"#)
     await loaded.value
     let chat = try #require(f.store.chats["a"])
@@ -101,25 +125,25 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     #expect(chat.draft == "newer draft")
     #expect(chat.outbox.count == 1 && chat.outbox.first?.text == "second")
     #expect(!chat.canSend("second"), "a successful poll cannot prove whose matching task was accepted after a lost response")
-    #expect(f.store.submit("second", to: chatBot) == nil)
+    #expect(f.store.submit("second", to: chatBot, in: f.connection) == nil)
 }
 
 @MainActor @Test func blockedBeforePostAndLaunchWithoutAcknowledgementPreserveTheDraft() async throws {
     let f = ChatFixture()
-    f.store.setDraft("hello", for: chatBot)
-    let blocked = try #require(f.store.submit("hello", to: chatBot))
+    f.store.setDraft("hello", for: chatBot, in: f.connection)
+    let blocked = try #require(f.store.submit("hello", to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(#"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"blocked"}}],"templates":[]}"#)
     await blocked.value
     #expect(f.store.chats["a"]?.lines.last?.delivery?.label.hasPrefix("Not sent") == true)
     #expect(f.store.chats["a"]?.draft == "hello")
-    let launch = try #require(f.store.submit("hello", to: chatBot))
+    let launch = try #require(f.store.submit("hello", to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(#"{"core":"c","agents":[],"templates":[{"name":"codex"}]}"#)
     try await f.next("/api/profiles").finish("[]")
     try await f.next("/api/agents").finish(#"{"address":"t2","created_ms":20}"#, status: 201)
     await launch.value
     #expect(f.store.chats["a"]?.lines.last?.delivery?.label.hasPrefix("Delivery unconfirmed") == true)
     #expect(f.store.chats["a"]?.draft == "hello")
-    #expect(f.store.submit("hello", to: chatBot) == nil)
+    #expect(f.store.submit("hello", to: chatBot, in: f.connection) == nil)
 }
 
 @Test func receiptSemanticsMatchTheServer() throws {
@@ -147,7 +171,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
 
 @MainActor @Test func cancelledOpenCannotOverwriteANewerOpenOfTheSameBot() async throws {
     let f = ChatFixture()
-    let stale = Task { await f.store.loadChat(chatBot) }
+    let stale = Task { await f.store.loadChat(chatBot, in: f.connection) }
     let oldWorkspace = try await f.next("/api/workspace")
     try await f.open()
     oldWorkspace.finish(#"{"core":"c","agents":[],"templates":[]}"#, status: 500)
@@ -250,11 +274,11 @@ private struct TranscriptFixtureView: View {
 @MainActor @Test func aHeldOrCancelledReadReceiptCannotHoldTheNextPageOrAdvanceItsCursor() async throws {
     let f = ChatFixture()
     func poll(through id: Int) async throws {
-        let load = Task { await f.store.loadChat(chatBot) }
+        let load = Task { await f.store.loadChat(chatBot, in: f.connection) }
         if f.store.chats["a"]?.session == nil { try await f.next("/api/workspace").finish(f.workspace) }
         try await f.next("/api/history/c/t1/1").finish(f.oldPage)
         await load.value
-        let notice = Task { await f.store.loadNotices(chatBot) }
+        let notice = Task { await f.store.loadNotices(chatBot, in: f.connection) }
         let feed = try await f.next("/api/bots/history")
         #expect(f.store.chats["a"]?.lines.first?.id == "h10")
         feed.finish("""
@@ -263,7 +287,7 @@ private struct TranscriptFixtureView: View {
         await notice.value
     }
     try await poll(through: 20)
-    let first = Task { await f.store.acknowledgeWhileOpen(chatBot, through: 20) }
+    let first = Task { await f.store.acknowledgeWhileOpen(chatBot, through: 20, in: f.connection) }
     _ = try await f.next("/api/bots/a/read")
     try await poll(through: 26)
     #expect(f.store.chats["a"]?.readTarget == 26)
@@ -271,14 +295,14 @@ private struct TranscriptFixtureView: View {
     first.cancel()
     await first.value
     #expect(f.store.chats["a"]?.acknowledgedThrough == 0)
-    let second = Task { await f.store.acknowledgeWhileOpen(chatBot, through: 26) }
+    let second = Task { await f.store.acknowledgeWhileOpen(chatBot, through: 26, in: f.connection) }
     try await f.next("/api/bots/a/read").finish(#"{"read_through":26}"#)
     await second.value
     #expect(f.store.chats["a"]?.acknowledgedThrough == 26)
     try await poll(through: 21)
     #expect(f.store.chats["a"]?.readTarget == 26)
     // An already confirmed cursor returns without another POST.
-    await f.store.acknowledgeWhileOpen(chatBot, through: 26)
+    await f.store.acknowledgeWhileOpen(chatBot, through: 26, in: f.connection)
 }
 
 @MainActor @Test func aLateOlderPageCannotResurrectAnItemHiddenByTheCurrentTail() {
@@ -295,18 +319,18 @@ private struct TranscriptFixtureView: View {
 
 @MainActor @Test func supersededFeedCannotScheduleAReadOrReplaceTheNewerSession() async throws {
     let f = ChatFixture()
-    let open = Task { await f.store.loadChat(chatBot) }
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     await open.value
-    let notices = Task { await f.store.loadNotices(chatBot) }
+    let notices = Task { await f.store.loadNotices(chatBot, in: f.connection) }
     let held = try await f.next("/api/bots/history")
-    let replacement = Task { await f.store.refreshChatIdentity(chatBot) }
+    let replacement = Task { await f.store.refreshChatIdentity(chatBot, in: f.connection) }
     try await f.next("/api/workspace").finish(#"{"core":"c","agents":[],"templates":[]}"#)
     try await f.next("/api/profiles").finish(#"[{"id":1,"runtime_name":"alpha","sessions":[{"core":"c","address":"t2","created_ms":2}]}]"#)
     try await f.next("/api/history/c/t2/2").finish(#"{"items":[{"id":1,"kind":"task","state":"sent","text":"replacement","at_ms":10}],"before":null}"#)
     await replacement.value
-    let replacementNotices = Task { await f.store.loadNotices(chatBot) }
+    let replacementNotices = Task { await f.store.loadNotices(chatBot, in: f.connection) }
     let newFeed = try await f.next("/api/bots/history")
     #expect(f.store.chats["a"]?.lines.map(\.text) == ["replacement"])
     newFeed.finish(f.emptyFeed)
@@ -320,8 +344,8 @@ private struct TranscriptFixtureView: View {
 @MainActor @Test func legacyQueueKeepsDraftAndOnlyAnExplicitReviewUnlocksIt() async throws {
     let f = ChatFixture()
     try await f.open()
-    f.store.setDraft("repeat", for: chatBot)
-    let write = try #require(f.store.submit("repeat", to: chatBot))
+    f.store.setDraft("repeat", for: chatBot, in: f.connection)
+    let write = try #require(f.store.submit("repeat", to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     try await f.next("/api/agents/t1/1/messages").finish("{}", status: 202)
@@ -329,9 +353,9 @@ private struct TranscriptFixtureView: View {
     let item = try #require(f.store.chats["a"]?.outbox.first)
     #expect(item.needsReview && item.taskID == nil)
     #expect(f.store.chats["a"]?.draft == "repeat")
-    #expect(f.store.submit("repeat", to: chatBot) == nil)
-    f.store.setDraft("another draft", for: chatBot)
-    f.store.allowAnotherSend(item.id, for: chatBot)
+    #expect(f.store.submit("repeat", to: chatBot, in: f.connection) == nil)
+    f.store.setDraft("another draft", for: chatBot, in: f.connection)
+    f.store.allowAnotherSend(item.id, for: chatBot, in: f.connection)
     #expect(f.store.chats["a"]?.canSend("repeat") == true)
     #expect(f.store.chats["a"]?.outbox.count == 1 && f.store.chats["a"]?.draft == "another draft")
 }
@@ -339,15 +363,15 @@ private struct TranscriptFixtureView: View {
 @MainActor @Test func legacyMatchingUsesThePreflightOfTheActualDestination() async throws {
     let f = ChatFixture()
     try await f.open()
-    f.store.setDraft("repeat", for: chatBot)
-    let write = try #require(f.store.submit("repeat", to: chatBot))
+    f.store.setDraft("repeat", for: chatBot, in: f.connection)
+    let write = try #require(f.store.submit("repeat", to: chatBot, in: f.connection))
     let changed = f.workspace.replacingOccurrences(of: "t1", with: "t2")
     try await f.next("/api/workspace").finish(changed)
     let oldTwin = #"{"items":[{"id":85,"kind":"task","state":"sent","text":"repeat","at_ms":10}],"before":null}"#
     try await f.next("/api/history/c/t2/1").finish(oldTwin)
     try await f.next("/api/agents/t2/1/messages").finish(#"{"started":true}"#)
     await write.value
-    let reload = Task { await f.store.refreshChatIdentity(chatBot) }
+    let reload = Task { await f.store.refreshChatIdentity(chatBot, in: f.connection) }
     try await f.next("/api/workspace").finish(changed)
     try await f.next("/api/history/c/t2/1").finish(oldTwin)
     await reload.value
@@ -365,8 +389,8 @@ private struct TranscriptFixtureView: View {
         (#"{"error":"Some other conflict"}"#, false)
     ] {
         let f = ChatFixture()
-        f.store.setDraft("fixture", for: chatBot)
-        let write = try #require(f.store.submit("fixture", to: chatBot))
+        f.store.setDraft("fixture", for: chatBot, in: f.connection)
+        let write = try #require(f.store.submit("fixture", to: chatBot, in: f.connection))
         try await f.next("/api/workspace").finish(f.workspace)
         try await f.next("/api/history/c/t1/1").finish(f.oldPage)
         try await f.next("/api/agents/t1/1/messages").finish(body, status: 409)
@@ -381,16 +405,16 @@ private struct TranscriptFixtureView: View {
 @MainActor @Test func trackedTaskOutsideTheTailSettlesAcrossAnOverlappingSessionSwitch() async throws {
     let f = ChatFixture()
     try await f.open()
-    let write = try #require(f.store.submit("outstanding", to: chatBot))
+    let write = try #require(f.store.submit("outstanding", to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":11}"#, status: 202)
     await write.value
     let item = try #require(f.store.chats["a"]?.outbox.first)
-    let read = Task { await f.store.refreshReceipt(item, for: chatBot.id) }
+    let read = Task { await f.store.refreshReceipt(item, for: chatBot.id, in: f.connection) }
     let pending = try await f.next("/api/history/c/t1/1")
     #expect(pending.request.url?.query == "before=12")
-    let next = Task { await f.store.refreshChatIdentity(chatBot) }
+    let next = Task { await f.store.refreshChatIdentity(chatBot, in: f.connection) }
     try await f.next("/api/workspace").finish(f.workspace.replacingOccurrences(of: "t1", with: "t2"))
     try await f.next("/api/history/c/t2/1").finish(#"{"items":[{"id":90,"kind":"reply","text":"current session","state":"sent","at_ms":90}],"before":90}"#)
     await next.value
@@ -404,16 +428,16 @@ private struct TranscriptFixtureView: View {
 @MainActor @Test func aFailedSlowNoticeReadLeavesSuccessfulEmptyHistoryLoaded() async throws {
     let f = ChatFixture()
     try await f.open()
-    let notices = Task { await f.store.loadNotices(chatBot) }
+    let notices = Task { await f.store.loadNotices(chatBot, in: f.connection) }
     let held = try await f.next("/api/bots/history")
-    let reload = Task { await f.store.refreshChatIdentity(chatBot) }
+    let reload = Task { await f.store.refreshChatIdentity(chatBot, in: f.connection) }
     try await f.next("/api/workspace").finish(f.workspace.replacingOccurrences(of: "t1", with: "empty"))
     try await f.next("/api/history/c/empty/1").finish(#"{"items":[],"before":null}"#)
     await reload.value
     #expect(f.store.chats["a"]?.loaded == true && f.store.chats["a"]?.lines.isEmpty == true)
     held.finish("{}", status: 500)
     await notices.value
-    let failed = Task { await f.store.loadNotices(chatBot) }
+    let failed = Task { await f.store.loadNotices(chatBot, in: f.connection) }
     try await f.next("/api/bots/history").finish("{}", status: 500)
     await failed.value
     #expect(f.store.chats["a"]?.problem == nil && f.store.chats["a"]?.loaded == true)
@@ -440,8 +464,8 @@ private struct TranscriptFixtureView: View {
 @MainActor @Test func aLegacyReceiptWithoutAPreflightStaysUnconfirmed() async throws {
     let f = ChatFixture()
     try await f.open()
-    f.store.setDraft("repeat", for: chatBot)
-    let write = try #require(f.store.submit("repeat", to: chatBot))
+    f.store.setDraft("repeat", for: chatBot, in: f.connection)
+    let write = try #require(f.store.submit("repeat", to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").loseResponse()
     try await f.next("/api/agents/t1/1/messages").finish(#"{"started":true}"#)
@@ -458,15 +482,15 @@ private struct TranscriptFixtureView: View {
     let first = "  first\n"
     let second = " second\nline two  "
     let draft = " an unfinished thought\n"
-    f.store.setDraft(first, for: chatBot)
-    let one = try #require(f.store.submit(first, to: chatBot))
+    f.store.setDraft(first, for: chatBot, in: f.connection)
+    let one = try #require(f.store.submit(first, to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     let held = try await f.next("/api/agents/t1/1/messages")
-    f.store.setDraft(second, for: chatBot)
-    let two = try #require(f.store.submit(second, to: chatBot))
-    f.store.setDraft(draft, for: chatBot)
-    f.store.setDraft("different bot", for: otherBot)
+    f.store.setDraft(second, for: chatBot, in: f.connection)
+    let two = try #require(f.store.submit(second, to: chatBot, in: f.connection))
+    f.store.setDraft(draft, for: chatBot, in: f.connection)
+    f.store.setDraft("different bot", for: otherBot, in: f.connection)
 
     let restarted = MobileStore(api: api, journalDirectory: f.directory)
     let chat = try #require(restarted.chats["a"])
@@ -499,8 +523,8 @@ private struct TranscriptFixtureView: View {
 @MainActor @Test func aReceiptSurvivesRestartAndIsSettledWithoutPosting() async throws {
     let f = ChatFixture()
     let api = try #require(f.store.api)
-    f.store.setDraft("queued", for: chatBot)
-    let write = try #require(f.store.submit("queued", to: chatBot))
+    f.store.setDraft("queued", for: chatBot, in: f.connection)
+    let write = try #require(f.store.submit("queued", to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":42}"#, status: 202)
@@ -508,7 +532,7 @@ private struct TranscriptFixtureView: View {
     let restored = MobileStore(api: api, journalDirectory: f.directory)
     let receipt = try #require(restored.outstandingReceipts["a"]?.first)
     #expect(receipt.taskID == 42 && receipt.session == chatSession && receipt.delivery == .queued)
-    let check = Task { await restored.refreshReceipt(receipt, for: "a") }
+    let check = Task { await restored.refreshReceipt(receipt, for: "a", in: restored.connectionID) }
     let lookup = try await f.next("/api/history/c/t1/1")
     #expect(lookup.request.url?.query == "before=43")
     lookup.finish(#"{"items":[{"id":42,"kind":"task","state":"sent","text":"queued","at_ms":42}],"before":null}"#)
@@ -519,13 +543,13 @@ private struct TranscriptFixtureView: View {
 @MainActor @Test func cachedReopenPaintsDuringHeldRosterAndDropsLateHistoryAfterSessionSwitch() async throws {
     let f = ChatFixture()
     try await f.open()
-    let identity = Task { await f.store.refreshChatIdentity(chatBot) }
+    let identity = Task { await f.store.refreshChatIdentity(chatBot, in: f.connection) }
     let roster = try await f.next("/api/workspace")
-    let reopen = Task { await f.store.loadChat(chatBot) }
+    let reopen = Task { await f.store.loadChat(chatBot, in: f.connection) }
     try await f.next("/api/history/c/t1/1").finish(#"{"items":[{"id":11,"kind":"reply","state":"sent","text":"fresh","at_ms":11}],"before":10}"#)
     await reopen.value
     #expect(f.store.chats["a"]?.lines.last?.text == "fresh")
-    let stale = Task { await f.store.loadChat(chatBot) }
+    let stale = Task { await f.store.loadChat(chatBot, in: f.connection) }
     let oldPage = try await f.next("/api/history/c/t1/1")
     roster.finish(f.workspace.replacingOccurrences(of: "t1", with: "t2"))
     let replacement = try await f.next("/api/history/c/t2/1")
@@ -542,11 +566,11 @@ private struct TranscriptFixtureView: View {
     let api = try #require(f.store.api)
     // Occupy the directory path with an ordinary file to force a real filesystem error.
     try Data().write(to: f.directory)
-    f.store.setDraft("  keep me\n", for: chatBot)
-    #expect(f.store.submit("  keep me\n", to: chatBot) == nil)
+    f.store.setDraft("  keep me\n", for: chatBot, in: f.connection)
+    #expect(f.store.submit("  keep me\n", to: chatBot, in: f.connection) == nil)
     #expect(f.store.journalProblem != nil && f.store.chats["a"]?.draft == "  keep me\n")
     try FileManager.default.removeItem(at: f.directory)
-    f.store.retryChatStorage()
+    f.store.retryChatStorage(in: f.connection)
     #expect(f.store.journalProblem == nil)
     #expect(MobileStore(api: api, journalDirectory: f.directory).chats["a"]?.draft == "  keep me\n")
 }
@@ -554,18 +578,18 @@ private struct TranscriptFixtureView: View {
 @MainActor @Test func unreadableJournalIsPreservedUntilBothDraftsCanBeRecovered() throws {
     let f = ChatFixture()
     let api = try #require(f.store.api)
-    f.store.setDraft("old draft", for: chatBot)
+    f.store.setDraft("old draft", for: chatBot, in: f.connection)
     let file = ChatJournal.file(for: api, directory: f.directory)
     let original = try Data(contentsOf: file)
     let unreadable = Data([0xff])
     try unreadable.write(to: file)
     let locked = MobileStore(api: api, journalDirectory: f.directory)
     #expect(locked.journalProblem != nil)
-    locked.setDraft("new draft", for: chatBot)
-    #expect(locked.submit("choice reply", to: chatBot) == nil)
+    locked.setDraft("new draft", for: chatBot, in: locked.connectionID)
+    #expect(locked.submit("choice reply", to: chatBot, in: locked.connectionID) == nil)
     #expect(try Data(contentsOf: file) == unreadable)
     try original.write(to: file)
-    locked.retryChatStorage()
+    locked.retryChatStorage(in: locked.connectionID)
     #expect(locked.journalProblem == nil)
     let reopened = MobileStore(api: api, journalDirectory: f.directory)
     #expect(reopened.chats["a"]?.draft == "new draft")
@@ -582,8 +606,158 @@ private struct TranscriptFixtureView: View {
     try await f.next("/api/app/layout").finish("{}", status: 404)
     try await f.next("/api/browser-box/bot").finish("{}")
     await list.value
-    let open = Task { await f.store.loadChat(chatBot) }
+    let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
     await open.value
     #expect(f.store.chats["a"]?.lines.last?.id == "h10")
+}
+
+@MainActor @Test func switchingPairingsWhileTheNewDirectoryIsHeldIsolatesBothChats() async throws {
+    let old = ChatFixture(), new = ChatFixture()
+    let store = old.store
+    let oldAPI = try #require(store.api)
+    let newAPI = try #require(new.store.api)
+    let directory = #"{"bots":[{"id":"a","name":"Alpha","agent_name":"alpha-shared","main":true,"template":"codex","model":"","instructions":"","projects":[],"unread":1,"read_through":0}],"main":"a"}"#
+    let oldRoster = old.workspace.replacingOccurrences(of: "alpha", with: "alpha-shared")
+    let newRoster = new.workspace.replacingOccurrences(of: "alpha", with: "renamed-shared")
+    let helpers = #"{"core":"c","parent":{"address":"t1","created_ms":1},"helpers":[]}"#
+
+    func refreshHoldingDirectory(_ fixture: ChatFixture, _ roster: String) async throws -> (Task<Void, Never>, ChatRequests) {
+        let refresh = Task { await store.refresh() }
+        let held = try await fixture.next("/api/bots")
+        try await fixture.next("/api/workspace").finish(roster)
+        try await fixture.next("/api/approvals").finish(#"{"pending":[]}"#)
+        try await fixture.next("/api/bots/history").finish(fixture.emptyFeed)
+        try await fixture.next("/api/app/layout").finish(#"{"layout":{"pinned":["a"]}}"#)
+        try await fixture.next("/api/browser-box/bot").finish(#"{"bot":"a"}"#)
+        return (refresh, held)
+    }
+
+    let (oldRefresh, oldDirectory) = try await refreshHoldingDirectory(old, oldRoster)
+    oldDirectory.finish(directory)
+    try await old.next("/api/agents/t1/1/helpers").finish(helpers)
+    await oldRefresh.value
+    let bot = try #require(store.bots.first)
+    let oldRoute = BotRoute.bot(bot.id, connection: old.connection)
+    let oldView = try #require(oldRoute.chat(in: store))
+    store.folds = ["old section": true]
+    #expect(store.mainBot == "a" && store.browserBot == "a" && store.helperLists["a"] != nil && store.layout != nil)
+
+    let open = Task { await store.loadChat(bot, in: old.connection) }
+    try await old.next("/api/history/c/t1/1").finish(old.oldPage)
+    await open.value
+    let queued = try #require(store.submit("queued on old", to: bot, in: old.connection))
+    try await old.next("/api/workspace").finish(oldRoster)
+    try await old.next("/api/history/c/t1/1").finish(old.oldPage)
+    try await old.next("/api/agents/t1/1/messages").finish(#"{"task_id":41}"#, status: 202)
+    await queued.value
+    let item = try #require(store.outstandingReceipts["a"]?.first)
+    let lookup = Task { await store.refreshReceipt(item, for: "a", in: old.connection) }
+    let oldReceipt = try await old.next("/api/history/c/t1/1")
+    let sending = try #require(store.submit("old POST", to: bot, in: old.connection))
+    try await old.next("/api/workspace").finish(oldRoster)
+    try await old.next("/api/history/c/t1/1").finish(old.oldPage)
+    let oldPost = try await old.next("/api/agents/t1/1/messages")
+    let mark = Task { await store.markRead(bot, in: old.connection) }
+    let oldMarkLookup = try await old.next("/api/bots/history")
+    store.setDraft("keep old draft", for: bot, in: old.connection)
+
+    let previousVisit = MobileStore(api: newAPI, journalDirectory: old.directory)
+    previousVisit.setDraft("new workspace draft", for: bot, in: previousVisit.connectionID)
+    let roster = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(newRoster.utf8))
+    store.activate(newAPI, workspace: roster)
+    let epoch = store.connectionID
+    let (newRefresh, newDirectory) = try await refreshHoldingDirectory(new, newRoster)
+    #expect(epoch != old.connection && oldRoute != BotRoute.bot(bot.id, connection: epoch))
+    #expect(store.bots.isEmpty && store.mainBot == nil && store.browserBot == nil)
+    #expect(store.helperLists.isEmpty && store.folds.isEmpty && store.layout == nil && store.health.lastSuccess == nil)
+
+    func staleActions(reviewID: String) async throws {
+        let stale = oldView.connection
+        store.setDraft("stale edit", for: oldView.bot, in: stale)
+        store.allowAnotherSend(reviewID, for: bot, in: stale)
+        let write = store.submit("stale send", to: bot, in: stale)
+        #expect(write == nil)
+        await write?.value
+        await store.answer("yes", to: .init(prompt: "Continue?", options: ["yes"]), from: bot, in: stale)
+        await store.loadChat(bot, in: stale)
+        await store.loadOlder(bot, in: stale)
+        await store.refreshChatIdentity(bot, in: stale)
+        await store.loadNotices(bot, in: stale)
+        await store.acknowledgeWhileOpen(bot, through: 52, in: stale)
+        await store.markRead(bot, in: stale)
+        await store.markAllRead(in: stale)
+        _ = await store.changeMission(bot, "run", in: stale)
+        _ = await store.missionPage(bot, in: stale)
+        _ = try await store.helperTranscript(chatSession, in: stale)
+    }
+
+    try await ChatRequests.expectNoRequests(to: [old.host, new.host]) {
+        try await staleActions(reviewID: item.id)
+        oldMarkLookup.finish(#"{"items":[{"id":52,"kind":"notice","text":"old","at_ms":52,"unread":true}],"more":false}"#)
+        await mark.value
+        oldReceipt.finish(#"{"items":[{"id":41,"kind":"task","state":"sent","text":"queued on old","at_ms":41}],"before":null}"#)
+        await lookup.value
+        oldPost.finish(#"{"task_id":42,"started":false,"status":"idle"}"#)
+        await sending.value
+    }
+    #expect(store.chats["a"]?.draft == "new workspace draft" && store.chats["a"]?.outbox.isEmpty == true)
+    let saved = try #require(MobileStore(api: oldAPI, journalDirectory: old.directory).chats["a"])
+    #expect(saved.draft == "keep old draft" && saved.outbox.map(\.taskID) == [42])
+    #expect(!saved.canSend("old POST") && saved.outbox.first?.needsReview == true)
+
+    newDirectory.finish(directory)
+    try await new.next("/api/agents/t1/1/helpers").finish(helpers)
+    await newRefresh.value
+    let current = try #require(store.bots.first)
+    #expect(current == bot && store.mainBot == current.id)
+    #expect(oldRoute.chat(in: store) == nil)
+    #expect(BotRoute.bot(current.id, connection: epoch).chat(in: store)?.connection == epoch)
+    let reopen = Task { await store.loadChat(current, in: epoch) }
+    try await new.next("/api/history/c/t1/1").finish(new.oldPage)
+    await reopen.value
+    let notices = Task { await store.loadNotices(current, in: epoch) }
+    try await new.next("/api/bots/history").finish(#"{"items":[{"id":52,"kind":"notice","text":"new","at_ms":52,"unread":true}],"more":false}"#)
+    await notices.value
+    let fresh = try #require(store.submit("new workspace draft", to: current, in: epoch))
+    try await new.next("/api/workspace").finish(newRoster)
+    try await new.next("/api/history/c/t1/1").finish(new.oldPage)
+    try await new.next("/api/agents/t1/1/messages").finish(#"{"task_id":42,"started":false,"status":"idle"}"#)
+    await fresh.value
+    let uncertain = try #require(store.outstandingReceipts["a"]?.first)
+    // Re-verifying the same endpoint and token preserves its open chat.
+    store.activate(newAPI, workspace: roster)
+    #expect(store.connectionID == epoch && store.chats["a"]?.loaded == true)
+    try await ChatRequests.expectNoRequests(to: [old.host, new.host]) {
+        try await staleActions(reviewID: uncertain.id)
+    }
+    #expect(store.chats["a"]?.draft == "new workspace draft" && store.chats["a"]?.canSend("new workspace draft") == false)
+    #expect(store.chats["a"]?.acknowledgedThrough == 0 && store.bots.first?.unread == 1)
+    let reconcile = Task { await store.refreshReceipt(uncertain, for: "a", in: epoch) }
+    try await new.next("/api/history/c/t1/1").finish(#"{"items":[{"id":42,"kind":"task","state":"sent","text":"new workspace draft","at_ms":42}],"before":null}"#)
+    await reconcile.value
+    #expect(store.chats["a"]?.outbox.isEmpty == true && store.chats["a"]?.draft == "")
+
+    store.activate(oldAPI, workspace: try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(oldRoster.utf8)))
+    #expect(store.connectionID != oldView.connection && store.chats["a"]?.draft == "keep old draft")
+    #expect(store.chats["a"]?.outbox == saved.outbox)
+}
+
+@MainActor @Test func rotatingOnlyThePairingTokenDuringSendPreflightCannotStartAPost() async throws {
+    let f = ChatFixture()
+    let original = try #require(f.store.api)
+    let replacement = WorkspaceAPI(base: original.base, token: "replacement-fixture", session: original.session)
+    f.store.setDraft("old preflight", for: chatBot, in: f.connection)
+    let send = try #require(f.store.submit("old preflight", to: chatBot, in: f.connection))
+    let held = try await f.next("/api/workspace")
+    let roster = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(f.workspace.utf8))
+    f.store.activate(replacement, workspace: roster)
+    #expect(f.store.connectionID != f.connection)
+    await ChatRequests.expectNoRequests(to: [f.host]) {
+        held.finish(f.workspace)
+        await send.value
+    }
+    #expect(f.store.chats.isEmpty)
+    let old = try #require(MobileStore(api: original, journalDirectory: f.directory).chats["a"])
+    #expect(old.draft == "old preflight" && old.outbox.first?.delivery.isFailure == true && old.canSend(old.draft))
 }

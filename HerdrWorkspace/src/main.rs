@@ -1937,14 +1937,17 @@ async fn send_message(
             Json(json!({"task_id":record,"status":null,"started":null,"queued":true})),
         ).into_response());
     }
+    message_receipt(record, action.await.unwrap_or(Err(Failure::Uncertain)))
+}
+
+fn message_receipt(record: i64, outcome: Result<core::Delivery, Failure>) -> Result<Response, ApiError> {
     #[derive(serde::Serialize)]
     struct MessageReceipt {
         task_id: i64,
         #[serde(flatten)]
         delivery: core::Delivery,
     }
-    let delivery = action.await.unwrap_or(Err(Failure::Uncertain))
-        .map_err(|error| ApiError::Core(error).recorded(record))?;
+    let delivery = outcome.map_err(|error| ApiError::Core(error).recorded(record))?;
     Ok(Json(MessageReceipt { task_id: record, delivery }).into_response())
 }
 

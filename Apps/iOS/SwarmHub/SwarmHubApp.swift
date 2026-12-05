@@ -19,14 +19,19 @@ struct RootView: View {
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
+        let connection = store.connectionID
         Group {
             if store.connected {
                 TabView {
-                    Tab("Bots", systemImage: "bubble.left.and.bubble.right") { BotListView() }
-                    Tab("Approvals", systemImage: "checkmark.shield") { ApprovalsView() }
+                    Tab("Bots", systemImage: "bubble.left.and.bubble.right") { BotListView(connection: connection) }
+                    Tab("Approvals", systemImage: "checkmark.shield") { ApprovalsView(connection: connection) }
                         .badge(store.approvals.count)
                     Tab("Settings", systemImage: "gearshape") { SettingsView() }
                 }
+                .task(id: phase == .active ? store.outstandingReceipts : [:]) {
+                    if phase == .active { await store.trackReceipts(in: connection) }
+                }
+                .id(connection)
             } else {
                 SetupView()
             }
@@ -41,9 +46,6 @@ struct RootView: View {
             Button("Cancel", role: .cancel) { store.pendingPairing = nil }
         } message: {
             Text("This replaces the server this iPhone is connected to with \(store.pendingPairing?.address.host ?? "the one in the code").")
-        }
-        .task(id: phase == .active ? store.outstandingReceipts : [:]) {
-            if phase == .active { await store.trackReceipts() }
         }
         .task(id: phase) {
             if PhoneAvatarActivity.shared.active != (phase == .active) { PhoneAvatarActivity.shared.active = phase == .active }
