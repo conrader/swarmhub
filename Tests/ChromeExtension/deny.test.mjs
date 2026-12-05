@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { denied, SESSION_DOMAINS, NETWORK_DENIED, BROWSER_ALLOWED } from "../../Resources/ChromeExtension/deny.js";
+import { denied, SESSION_DOMAINS, NETWORK_DENIED, SESSION_DENIED, BROWSER_ALLOWED } from "../../Resources/ChromeExtension/deny.js";
 
 const shim = readFileSync(new URL("../../HerdrWorkspace/src/browser_box/chrome/shim.rs", import.meta.url), "utf8");
 
@@ -17,6 +17,8 @@ function rustList(name) {
 test("the allow list is the shim's", () => {
   assert.deepEqual([...SESSION_DOMAINS], rustList("SESSION_DOMAINS"));
   assert.deepEqual([...NETWORK_DENIED], rustList("NETWORK_DENIED"));
+  assert.deepEqual([...SESSION_DENIED], rustList("SESSION_DENIED"));
+  assert.ok(SESSION_DENIED.includes("Page.setDownloadBehavior"));
   for (const method of BROWSER_ALLOWED) assert.ok(shim.includes(`"${method}" =>`), `${method} in the shim's session subset`);
   for (const method of ["Target.setAutoAttach", "Target.detachFromTarget", "Target.getTargetInfo"]) {
     assert.ok(shim.includes(`"${method}"`), method);

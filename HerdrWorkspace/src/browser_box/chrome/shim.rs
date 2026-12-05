@@ -13,7 +13,7 @@
 //! unknown browser-level methods refused instead of forwarded, no session or event ever forwarded for a
 //! tab the shim did not attach, and a method policy on sessions that fails closed: only the domains in
 //! `SESSION_DOMAINS` are forwarded, minus the profile-wide `Network` cookie and cache calls
-//! (`NETWORK_DENIED`); of `Target` only `setAutoAttach`, detaching the tab's own child sessions and a local
+//! (`NETWORK_DENIED`) and `Page.setDownloadBehavior` (`SESSION_DENIED`); of `Target` only `setAutoAttach`, detaching the tab's own child sessions and a local
 //! `getTargetInfo`; of `Browser` only the window calls, answered locally. Only iframes and dedicated or
 //! shared workers become child sessions.
 //!
@@ -154,6 +154,10 @@ const NETWORK_DENIED: [&str; 8] = [
     "Network.clearBrowserCache",
     "Network.getAllCookies",
 ];
+
+/// Session methods refused although their domain is allowed: downloads stay where Konrad set them. The
+/// extension refuses the same (`SESSION_DENIED` in deny.js).
+const SESSION_DENIED: [&str; 1] = ["Page.setDownloadBehavior"];
 
 /// Every attached tab reports a browser context; Playwright's `CRBrowser` asserts one. A tab whose attach did
 /// not name one gets this, which Playwright files under its default context.
@@ -296,7 +300,7 @@ impl Shim {
             }
             "Browser.getWindowBounds" => Some(json!({"bounds":{"windowState":"normal"}})),
             "Browser.setWindowBounds" => Some(json!({})),
-            _ if NETWORK_DENIED.contains(&method) => {
+            _ if NETWORK_DENIED.contains(&method) || SESSION_DENIED.contains(&method) => {
                 return refuse(&id, Some(&session), method, out);
             }
             // Fails closed: a domain is forwarded only when it is on the allow list.

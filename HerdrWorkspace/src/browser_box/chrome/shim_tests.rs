@@ -531,6 +531,7 @@ fn session_methods_that_reach_beyond_the_tab_are_refused() {
         "Network.getAllCookies",
         "Network.clearBrowserCookies",
         "Network.clearBrowserCache",
+        "Page.setDownloadBehavior",
         "Storage.clearDataForOrigin",
         "Storage.getCookies",
         "SystemInfo.getInfo",
