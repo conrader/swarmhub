@@ -703,7 +703,7 @@ fn gapplan_02_int_journal_v53_fresh_upgrade_and_reopen() {
 
 mod job_delivery {
     use super::*;
-    use crate::{Core, Workspace, bots::{self, Ask, desk}, core::{COMPLETION_SEND, COMPLETION_START}};
+    use crate::{Core, Workspace, bots::{self, Ask, desk}, core::{BOUND_PUT, BOUND_SEND, COMPLETION_SEND, COMPLETION_START}};
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use std::sync::Arc;
@@ -735,6 +735,12 @@ mod job_delivery {
         before_guarded_write: Option<Value>,
         reject_next_send: Option<&'static str>,
         unsupported: bool,
+        legacy_direct_send: bool,
+        core_id: Option<&'static str>,
+        agent_checks: usize,
+        replace_process_on_bound_send: bool,
+        bound_start_unobserved: bool,
+        rejected_attachment: Option<&'static str>,
         /// Core can stage files into a terminal (`terminal.put`).
         stages_files: bool,
     }
@@ -813,12 +819,46 @@ mod job_delivery {
         pub(super) fn stages_files(&self) {
             self.state.lock().unwrap().stages_files = true;
         }
+
+        pub(super) fn legacy_direct_send(&self) {
+            self.state.lock().unwrap().legacy_direct_send = true;
+        }
+
+        pub(super) fn change_core(&self, id: &'static str) {
+            self.state.lock().unwrap().core_id = Some(id);
+        }
+
+        pub(super) fn agent_checks(&self) -> usize {
+            self.state.lock().unwrap().agent_checks
+        }
+
+        pub(super) fn replace_process_on_bound_send(&self) {
+            self.state.lock().unwrap().replace_process_on_bound_send = true;
+        }
+
+        pub(super) fn bound_start_unobserved(&self) {
+            self.state.lock().unwrap().bound_start_unobserved = true;
+        }
+
+        pub(super) fn reject_attachment(&self, name: &'static str) {
+            self.state.lock().unwrap().rejected_attachment = Some(name);
+        }
+
+        pub(super) fn hold_next_send_reply(&self) -> Arc<Notify> {
+            let hold = Arc::new(Notify::new());
+            self.state.lock().unwrap().hold_reply = Some(hold.clone());
+            hold
+        }
     }
 
     impl CoreState {
         fn reply(&mut self, q: &Value, wrote: &Notify) -> (Result<Value, &'static str>, Option<Arc<Notify>>) {
             let p = &q["params"];
             let method = q["method"].as_str().unwrap();
+            let core = self.core_id.unwrap_or("core");
+            let binds = |agent: &Value| p["core"] == core && p["created_ms"] == agent["created_ms"]
+                && p["launch"] == agent["labels"]["swarmhub.launch"] && p["binding"] == agent["direct_binding"]
+                && p["binding"].as_str().is_some() && agent["state"] == "live";
             let data = match method {
                 "hello" => {
                     let mut methods = vec!["templates.list", "terminal.get", "terminal.list", "terminal.run",
@@ -826,8 +866,12 @@ mod job_delivery {
                     if !self.unsupported {
                         methods.extend([COMPLETION_SEND, COMPLETION_START]);
                     }
-                    if self.stages_files { methods.push("terminal.put"); }
-                    json!({"generation":1,"version":"fixture","core":{"id":"core"},"methods":methods})
+                    if !self.legacy_direct_send { methods.push(BOUND_SEND); }
+                    if self.stages_files {
+                        methods.push("terminal.put");
+                        if !self.legacy_direct_send { methods.push(BOUND_PUT); }
+                    }
+                    json!({"generation":1,"version":"fixture","core":{"id":core},"methods":methods})
                 }
                 "machine.list" => json!({"machines":self.machines}),
                 "terminal.list" => json!({"terminals":self.agents}),
@@ -840,6 +884,7 @@ mod job_delivery {
                     agent.clone()
                 }
                 "terminal.get" => {
+                    self.agent_checks += 1;
                     if let Some(pty) = &mut self.status_pty {
                         let mut bytes = [0; 128];
                         if let Ok(n) = pty.read(&mut bytes) {
@@ -853,8 +898,14 @@ mod job_delivery {
                     agent.clone()
                 }
                 "templates.list" => json!({"templates":[{"name":"fixture","description":"Offline fixture"}]}),
-                "terminal.put" => {
+                "terminal.put" | BOUND_PUT => {
                     assert!(self.stages_files);
+                    if method == BOUND_PUT && !self.agents.iter().any(|agent| agent["address"] == p["terminal"] && binds(agent)) {
+                        return (Err("binding_mismatch"), None);
+                    }
+                    if p["name"].as_str() == self.rejected_attachment && self.rejected_attachment.is_some() {
+                        return (Err("invalid_params"), None);
+                    }
                     self.writes.push(p.clone());
                     let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, p["data"].as_str().unwrap()).unwrap().len();
                     json!({"path":format!("/staged/{}", p["name"].as_str().unwrap()),"bytes":bytes})
@@ -872,16 +923,20 @@ mod job_delivery {
                     self.agents.push(agent.clone());
                     agent
                 }
-                COMPLETION_SEND | "terminal.send" => {
+                COMPLETION_SEND | "terminal.send" | BOUND_SEND => {
                     if let Some(kind) = self.reject_next_send.take() {
                         return (Err(kind), None);
+                    }
+                    if method == BOUND_SEND && std::mem::take(&mut self.replace_process_on_bound_send) {
+                        self.agents[0]["direct_binding"] = json!("replacement-process");
                     }
                     if method == COMPLETION_SEND && let Some(status) = self.before_guarded_write.take() {
                         self.agents[0]["status"] = status;
                     }
                     let Some(agent) = self.agents.iter_mut().find(|agent| agent["address"] == p["terminal"]) else {
-                        return (Err("status_mismatch"), None);
+                        return (Err(if method == BOUND_SEND { "binding_mismatch" } else { "status_mismatch" }), None);
                     };
+                    if method == BOUND_SEND && !binds(agent) { return (Err("binding_mismatch"), None); }
                     if method == COMPLETION_SEND && (p["core"] != "core"
                         || p["created_ms"] != agent["created_ms"]
                         || p["launch"] != agent["labels"]["swarmhub.launch"]
@@ -891,10 +946,11 @@ mod job_delivery {
                         return (Err("status_mismatch"), None);
                     }
                     if agent["status"]["state"] == "blocked" { return (Err("blocked"), None); }
-                    agent["status"] = json!({"state":"working"});
+                    let started = method != BOUND_SEND || !self.bound_start_unobserved;
+                    if started { agent["status"] = json!({"state":"working"}); }
                     self.writes.push(p.clone());
                     wrote.notify_one();
-                    return (Ok(json!({"status":"working","started":true})), self.hold_reply.take());
+                    return (Ok(json!({"status":agent["status"]["state"],"started":started})), self.hold_reply.take());
                 }
                 // A program start the fixture does not run (`POST /api/agents`).
                 "terminal.run" => return (Err("unsupported"), None),
@@ -966,7 +1022,7 @@ mod job_delivery {
     pub(super) fn terminal(name: &str, key: &str, address: &str, created: u64, status: &str) -> Value {
         json!({
             "address":address,"created_ms":created,"name":name,"state":"live","template":"fixture",
-            "status":{"state":status},"turn":0,
+            "status":{"state":status},"turn":0,"direct_binding":format!("{key}-{created}"),
             "labels":{"swarmhub.workspace":"agent","swarmhub.launch":key}
         })
     }

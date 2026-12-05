@@ -868,6 +868,7 @@ enum ApiError {
     Core(Failure),
     Storage(StoreError),
     Journal(history_http::Error),
+    DirectSend(DirectSendError),
     NotFound,
     Conflict(&'static str),
     PayloadTooLarge(&'static str),
@@ -893,6 +894,7 @@ impl IntoResponse for ApiError {
             Self::Core(error) => error.into_response(),
             Self::Storage(error) => error.into_response(),
             Self::Journal(error) => error.into_response(),
+            Self::DirectSend(error) => error.into_response(),
             Self::Conflict(error) => {
                 (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response()
             }
@@ -1052,6 +1054,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
                "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
+               "direct_send":{"version":DIRECT_SEND_VERSION,"available":supports_direct_send(&hello, false),"attachments":supports_direct_send(&hello, true)},
                "remote_hosts":remote_hosts(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
@@ -1589,19 +1592,66 @@ struct ReplyTarget {
     id: i64,
 }
 
+const DIRECT_SEND_HEADER: &str = "x-swarmhub-direct-send";
+const DIRECT_SEND_VERSION: &str = "1";
+
+#[derive(Debug)]
+enum DirectSendError {
+    ClientUpgrade,
+    Unsupported,
+    NotSent(i64, &'static str),
+    Unconfirmed(i64),
+}
+
+impl IntoResponse for DirectSendError {
+    fn into_response(self) -> Response {
+        let (status, kind, outcome, error, task) = match self {
+            Self::ClientUpgrade => (StatusCode::UPGRADE_REQUIRED, "direct_send_client_required", "not_sent",
+                "Update your SwarmHub client before sending direct messages.", None),
+            Self::Unsupported => (StatusCode::SERVICE_UNAVAILABLE, "direct_send_binding_required", "not_sent",
+                "This Core or agent transport cannot safely receive bound direct messages.", None),
+            Self::NotSent(id, reason) => (StatusCode::CONFLICT, "direct_send_refused", "not_sent", reason, Some(id)),
+            Self::Unconfirmed(id) => (StatusCode::BAD_GATEWAY, "direct_send_unconfirmed", "unconfirmed",
+                "The workspace could not confirm delivery. Check the saved task before sending again.", Some(id)),
+        };
+        let mut problem = json!({"kind":kind,"outcome":outcome,"error":error});
+        if let Some(task) = task {
+            problem["task_id"] = task.into();
+        }
+        (status, Json(problem)).into_response()
+    }
+}
+
+fn require_direct_send_client(headers: &HeaderMap) -> Result<(), ApiError> {
+    let values = headers.get_all(DIRECT_SEND_HEADER);
+    let mut values = values.iter();
+    if values.next().is_some_and(|version| version == DIRECT_SEND_VERSION) && values.next().is_none() {
+        Ok(())
+    } else {
+        Err(ApiError::DirectSend(DirectSendError::ClientUpgrade))
+    }
+}
+
 async fn send(
     State(w): State<Workspace>,
     Path((id, created)): Path<(String, u64)>,
+    headers: HeaderMap,
     Json(body): Json<Message>,
 ) -> Result<Response, ApiError> {
+    require_direct_send_client(&headers)?;
+    if body.expected_core.is_none() {
+        return Err(Failure::Input("Choose the agent’s current Herdr Core before sending.").into());
+    }
     send_message(w, id, created, body, vec![]).await
 }
 
 async fn send_with_files(
     State(w): State<Workspace>,
     Path((id, created)): Path<(String, u64)>,
+    headers: HeaderMap,
     multipart: Multipart,
 ) -> Result<Response, ApiError> {
+    require_direct_send_client(&headers)?;
     let (body, files): (Message, _) = task_files::read(multipart).await?;
     if body.expected_core.is_none() {
         return Err(Failure::Input(
@@ -1663,9 +1713,7 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
         }
         paths.push((file.name.as_str(), staged.path));
     }
-    let text = if paths.is_empty() {
-        text.to_owned()
-    } else {
+    if !paths.is_empty() {
         if w.core.identify().await?.core.id != core_id {
             return Err(CHANGED);
         }
@@ -1674,6 +1722,14 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
         if current.launch_key() != agent.launch_key() {
             return Err(CHANGED);
         }
+    }
+    Ok(task_with_attachment_paths(text, &paths))
+}
+
+fn task_with_attachment_paths(text: &str, paths: &[(&str, String)]) -> String {
+    if paths.is_empty() {
+        text.to_owned()
+    } else {
         let attachment_list: Vec<_> = paths
             .iter()
             .map(|(name, path)| json!({"name":name,"path":path}))
@@ -1683,8 +1739,7 @@ async fn stage_message(w: &Workspace, agent: &core::Terminal, core_id: &str, tex
             text,
             json!(attachment_list)
         )
-    };
-    Ok(text)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1800,14 +1855,20 @@ async fn send_message(
     {
         return Err(CHANGED);
     }
-    if !files.is_empty() && (!hello.supports("terminal.put") || body.text.len() > 12 * 1024) {
+    if !files.is_empty() && body.text.len() > 12 * 1024 {
         return Err(Failure::Input(
-            "Attachments require file staging support and a task of 12 KiB or less.",
+            "Attachments require a task of 12 KiB or less.",
         )
         .into());
     }
+    if !supports_direct_send(&hello, !files.is_empty()) {
+        return Err(ApiError::DirectSend(DirectSendError::Unsupported));
+    }
     let agent = w.core.agent(&id, created).await?;
     agent.require_live()?;
+    if agent.uses_opencode_api() || agent.direct_binding().is_none() {
+        return Err(ApiError::DirectSend(DirectSendError::Unsupported));
+    }
     let quote = if let Some(target) = body.reply_to {
         if target.core != hello.core.id {
             return Err(ApiError::NotFound);
@@ -1827,11 +1888,10 @@ async fn send_message(
         None
     };
     let task = runtime_task(&body.text, body.turn_reference.as_deref())?;
-    let text = stage_message(&w, &agent, &hello.core.id, &task, &files).await?;
     const INTRO: &str = "The user is replying to this excerpt from your earlier message (a JSON string for context):";
     let base = quote
         .as_ref()
-        .map(|quote| format!("{INTRO}\n{}\n\nCurrent task:\n{}", json!(quote.text), text));
+        .map(|quote| format!("{INTRO}\n{}\n\nCurrent task:\n{task}", json!(quote.text)));
     let instruction = (base.is_some() && agent.launch_key().is_some())
         .then(|| std::env::current_exe().ok())
         .flatten()
@@ -1842,7 +1902,7 @@ async fn send_message(
             agent::shell_quote(&exe)
         ))
         .filter(|instruction| base.as_ref().is_some_and(|base| base.len() + instruction.len() + 32 <= 16_384));
-    core::validate_task(base.as_deref().unwrap_or(&text))?;
+    core::validate_task(base.as_deref().unwrap_or(&task))?;
     // A token the person pasted is typed to the agent for this turn, but kept out of the saved history.
     let (record, token) = w.history.start_message(
         &hello.core.id,
@@ -1853,42 +1913,114 @@ async fn send_message(
         &files,
     ).await.map_err(|error| ApiError::Journal(history_http::Error::writing(error)))?
         .ok_or(ApiError::Journal(history_http::Error::AdmissionBusy))?;
-    // The person asked this agent for something: a bot may take its browser back from a take-over.
-    browser_box::person_wrote(&agent.display_name());
-    let mut prompt = base.unwrap_or(text);
+    let mut prompt = base.unwrap_or(task);
     if let (Some(instruction), Some(token)) = (instruction, token) {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
-    // The journal keeps the person's own words; a bot's agent is typed its waiting quiet tells in front of them.
-    let (prompt, riding) = bots::desk::with_person_riders(&w.history, &agent, prompt);
-    let queued = warm::starting(&w.history, &agent);
+    let (notify_queued, queued) = tokio::sync::oneshot::channel();
+    let core_id = hello.core.id;
+    // Keep an admitted task under one owner if the HTTP caller disconnects.
     let action = tokio::spawn(async move {
         let _turn = task_turn(&w, &agent.address, agent.created_ms).await;
+        let current = match direct_destination(&w, &core_id, &agent, !files.is_empty()).await {
+            Ok(current) => current,
+            Err(reason) => return refuse_direct(&w.history, record, reason),
+        };
+        let prompt = match stage_direct_files(&w.core, &core_id, &current, &prompt, &files).await {
+            Ok(prompt) => prompt,
+            Err(reason) => return refuse_direct(&w.history, record, reason),
+        };
+        // The journal keeps the person's words. Waiting quiet tells ride in front of the prompt.
+        let (prompt, riding) = bots::desk::with_person_riders(&w.history, &current, prompt);
+        browser_box::person_wrote(&current.display_name());
+        let queued = warm::starting(&w.history, &current);
         let wait = if queued {
+            let _ = notify_queued.send(());
             warm::Wait::Queued
         } else {
             warm::Wait::Held
         };
-        let sent = type_recorded_task(&w, &agent, record, prompt, wait).await;
-        if sent.is_ok() {
-            bots::desk::person_rode(&w.history, &riding, record);
-        }
-        sent
+        let delivery = warm::send_direct(&w, &current, prompt, record, wait, &core_id).await;
+        let response = finish_direct(&w.history, record, delivery)?;
+        bots::desk::person_rode(&w.history, &riding, record);
+        Ok(response)
     });
-    if queued {
-        return Ok((
+    tokio::select! {
+        biased;
+        Ok(()) = queued => Ok((
             StatusCode::ACCEPTED,
-            Json(json!({"status":null,"started":null,"queued":true})),
-        ).into_response());
+            Json(json!({"task_id":record,"status":null,"started":null,"queued":true})),
+        ).into_response()),
+        result = action => result.unwrap_or_else(|_| Err(ApiError::DirectSend(DirectSendError::Unconfirmed(record)))),
     }
-    let delivery = action.await.unwrap_or(Err(Failure::Uncertain)).map_err(|error| {
-        if matches!(delivery_failure(&error).0, DeliveryState::Unconfirmed) {
-            Failure::Uncertain
-        } else {
-            error
+}
+
+fn supports_direct_send(hello: &core::Hello, files: bool) -> bool {
+    hello.supports(core::BOUND_SEND) && (!files || hello.supports(core::BOUND_PUT))
+}
+
+async fn direct_destination(
+    w: &Workspace, core: &str, agent: &core::Terminal, files: bool,
+) -> Result<core::Terminal, &'static str> {
+    const CHANGED: &str = "The original Herdr Core or agent session could not be verified. Your message was not sent.";
+    let hello = w.core.identify().await.map_err(|_| CHANGED)?;
+    if hello.core.id != core || !supports_direct_send(&hello, files) {
+        return Err(CHANGED);
+    }
+    let current = w.core.agent(&agent.address, agent.created_ms).await.map_err(|_| CHANGED)?;
+    if current.launch_key() != agent.launch_key() || current.direct_binding() != agent.direct_binding()
+        || current.uses_opencode_api() || current.require_live().is_err() {
+        return Err(CHANGED);
+    }
+    Ok(current)
+}
+
+async fn stage_direct_files(
+    core: &Core, core_id: &str, agent: &core::Terminal, prompt: &str, files: &[groups::Upload],
+) -> Result<String, &'static str> {
+    const ATTACHMENT: &str = "A file could not be attached. Your message was not sent.";
+    let mut paths = Vec::new();
+    for file in files {
+        let staged = core.stage_bound(core_id, agent, &file.name, &file.data).await.map_err(|_| ATTACHMENT)?;
+        if staged.bytes != file.data.len() || staged.path.is_empty() || staged.path.chars().any(char::is_control) {
+            return Err(ATTACHMENT);
         }
-    })?;
-    Ok(Json(delivery).into_response())
+        paths.push((file.name.as_str(), staged.path));
+    }
+    let prompt = task_with_attachment_paths(prompt, &paths);
+    core::validate_task(&prompt).map_err(|_| "The message and its attachment paths are too long. Your message was not sent.")?;
+    Ok(prompt)
+}
+
+fn refuse_direct(history: &History, task: i64, reason: &'static str) -> Result<Response, ApiError> {
+    history.finish(task, DeliveryState::NotSent, Some(reason), None)
+        .map_err(|_| ApiError::DirectSend(DirectSendError::Unconfirmed(task)))?;
+    Err(ApiError::DirectSend(DirectSendError::NotSent(task, reason)))
+}
+
+fn finish_direct(history: &History, task: i64, result: Result<core::Delivery, Failure>) -> Result<Response, ApiError> {
+    let uncertain = || ApiError::DirectSend(DirectSendError::Unconfirmed(task));
+    let mut delivery = match result {
+        Ok(delivery) => delivery,
+        Err(Failure::Input(reason)) => return refuse_direct(history, task, reason),
+        Err(Failure::Missing | Failure::Unreachable) => {
+            return refuse_direct(history, task, "The agent could not be reached. Your message was not sent.");
+        }
+        Err(Failure::Rejected(kind, _)) if matches!(kind.as_str(), "binding_mismatch" | "blocked") => {
+            return refuse_direct(history, task, "The intended agent session was unavailable. Your message was not sent.");
+        }
+        Err(_) => {
+            history.finish(task, DeliveryState::Unconfirmed, None, None).map_err(|_| uncertain())?;
+            return Err(uncertain());
+        }
+    };
+    let state = if delivery.started == Some(true) { DeliveryState::Sent } else { DeliveryState::StartNotObserved };
+    let saved = history.finish_state(task, state, None, None).map_err(|_| uncertain())?;
+    if saved != "sent" {
+        return Err(uncertain());
+    }
+    delivery.started = Some(true);
+    Ok(Json(json!({"task_id":task,"status":delivery.status,"started":delivery.started})).into_response())
 }
 
 async fn deliver_task(
