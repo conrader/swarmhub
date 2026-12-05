@@ -96,6 +96,53 @@ import Vision
     }
 }
 
+@Test @MainActor func fleetNotesDestinationLoadsOnlyNotesAndClearsOnEndpointChange() async throws {
+    let fixture = ServerFixture { request in
+        guard request.url?.path == "/api/bots/fleet-notes" else { return (404, [:]) }
+        return (200, ["notes": [["key": "deploy", "text": "Original note text.", "author": "person", "updated_ms": 42]]])
+    }
+    let replacement = MockHTTPProtocol.serve { _ in (200, MockHTTPProtocol.PendingResponse()) }
+    fixture.store.settingsDestination = .pane(.fleetNotes)
+
+    try await withMountedBlock(SettingsView(), fixture: fixture, size: CGSize(width: 760, height: 560)) { host in
+        try await waitUntil { (try? await mountedText(host))?.contains("Original note text.") == true }
+        #expect(!fixture.paths.contains("/api/bots/settings"))
+        let request = try #require(MockHTTPProtocol.recorded(fixture.host).first { $0.url?.path == "/api/bots/fleet-notes" })
+        #expect(request.httpMethod == "GET")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer \(fixture.store.herdrToken(for: fixture.server))")
+
+        var moved = fixture.server
+        moved.address = "http://" + replacement.host
+        fixture.store.saveHerdrServers([moved])
+        try await waitUntil { MockHTTPProtocol.recorded(replacement.host).contains { $0.url?.path == "/api/bots/fleet-notes" } }
+        let text = try await mountedText(host)
+        #expect(text.contains("Loading fleet notes"))
+        #expect(!text.contains("Original note text.") && !text.contains("Save note"))
+    }
+}
+
+@Test @MainActor func serverHelpersMountKeepsItsSettingsWithoutLoadingFleetNotes() async throws {
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/bots/settings":
+            let settings: [String: Any] = ["default_models": ["codex": "gpt-6"], "fallback_models": [], "trigger_quiet_seconds": 120]
+            return (200, ["settings": settings])
+        case "/api/workspace":
+            return (200, ["agents": [], "templates": []])
+        default:
+            return (404, [:])
+        }
+    }
+    try await withMountedBlock(HerdrSettingsSection(part: .helpers), fixture: fixture, size: CGSize(width: 650, height: 850)) { host in
+        try await waitUntil { fixture.paths.contains("/api/bots/settings") }
+        let text = try await mountedText(host)
+        #expect(text.contains("Default models"))
+        #expect(text.contains("Fallback when a provider is out of quota"))
+        #expect(text.contains("Quiet period for chat messages"))
+        #expect(!fixture.paths.contains("/api/bots/fleet-notes"))
+    }
+}
+
 @Test @MainActor func serverCapabilitiesMountAndRenderFromHiddenState() async throws {
     let fixture = ServerFixture { request in
         switch request.url?.path {

@@ -33,6 +33,15 @@ struct SettingsView: View {
                                     if request != nil { proxy.scrollTo(SettingsLayout.Pane.servers, anchor: .top) }
                                 }
                             }
+                        case .fleetNotes:
+                            let server = store.theHerdrServer
+                            ScrollView {
+                                HerdrFleetNotesSection(server: server)
+                                    // A changed endpoint may keep the same server ID. Clear the editor in that case too.
+                                    .id(server)
+                                    .padding(.horizontal, 28).padding(.vertical, 22)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         case .vault: HerdrVaultSettings()
                         case .updates: ScrollView { SoftwareUpdatePane().padding(.horizontal, 28).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading) }
                         case .whatsNew: WhatsNewPane()

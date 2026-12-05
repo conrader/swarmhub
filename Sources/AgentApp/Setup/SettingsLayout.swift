@@ -7,6 +7,7 @@ import SwiftUI
 enum SettingsLayout {
     enum Pane: String, CaseIterable, Identifiable {
         case general = "General", servers = "Servers"
+        case fleetNotes = "Fleet Notes"
         // The app's version and each server's, and the one button when something is behind (`SoftwareUpdatePane`).
         case vault = "Vault"
         case updates = "Software Update"
@@ -17,6 +18,7 @@ enum SettingsLayout {
             switch self {
             case .general: "gearshape.fill"
             case .servers: "server.rack"
+            case .fleetNotes: "note.text"
             case .vault: "lock.shield.fill"
             case .updates: "arrow.down.circle.fill"
             case .whatsNew: "newspaper.fill"
@@ -28,6 +30,7 @@ enum SettingsLayout {
             switch self {
             case .general: AppColor.olive
             case .servers: AppColor.sage
+            case .fleetNotes: AppColor.clay
             case .vault: AppColor.sky
             case .updates: AppColor.plum
             case .whatsNew: AppColor.clay
@@ -50,6 +53,8 @@ enum SettingsLayout {
         ("you.name", .general), ("you.about", .general), ("you.timeZone", .general), ("you.location", .general), ("appearance.theme", .general), ("appearance.accent", .general), ("appearance.appIcon", .general),
         ("appearance.avatarMotion", .general), ("turnLimits.perConnection", .general), ("turnLimits.total", .general), ("notifications.master", .general),
         ("servers.herdr", .servers), ("servers.ais", .servers), ("servers.helpers", .servers), ("servers.skills", .servers), ("servers.projects", .servers), ("servers.grokBot", .servers),
+        ("servers.helpers.defaultModels", .servers), ("servers.helpers.fallbackModels", .servers), ("servers.helpers.quietPeriod", .servers),
+        ("fleetNotes.notes", .fleetNotes),
         ("vault.entries", .vault), ("releases.history", .whatsNew),
         ("updates.app", .updates), ("updates.autoCheck", .updates), ("updates.autoInstall", .updates), ("updates.servers", .updates),
         // About names the version and opens Software Update; everything else about updates is there.

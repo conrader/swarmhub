@@ -76,7 +76,7 @@ struct HerdrSettingsSection: View {
                     case .helpers:
                         VStack(alignment: .leading, spacing: 22) {
                             HerdrHelperPolicySection(server: current, named: false)
-                            HerdrFleetNotesSection(server: current, named: false)
+                            HerdrHelperDefaultsSection(server: current)
                         }.id(current.id)
                     case .skills: HerdrSkillsSection(server: current, named: false).id(current.id)
                     case .projects: HerdrProjectsSection(server: current, named: false).id(current.id)
