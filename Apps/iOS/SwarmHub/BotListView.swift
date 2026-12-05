@@ -91,11 +91,13 @@ struct BotListView: View {
 
     @ViewBuilder private func rows(_ bots: [Bot]) -> some View {
         ForEach(bots) { bot in
+            let failed = store.hasConfirmedSendFailure(for: bot, in: connection)
             NavigationLink(value: BotRoute.bot(bot.id, connection: connection)) {
                 BotRow(bot: bot, main: bot.main || bot.id == store.mainBot, mission: store.missions[bot.id],
                        avatar: store.avatar(of: bot), activity: store.activity(of: bot),
-                       browserBot: BotListModel.isBrowserBot(bot, holder: store.browserBot))
+                       browserBot: BotListModel.isBrowserBot(bot, holder: store.browserBot), failedSend: failed)
             }
+            .accessibilityValue(failed ? MessageDelivery.failureLabel : "")
             .swipeActions(edge: .trailing) {
                 if bot.unread > 0 {
                     Button("Mark as Read", systemImage: "envelope.open") { Task { await store.markRead(bot, in: connection) } }.tint(.blue)
@@ -169,12 +171,23 @@ struct BotRow: View {
     let activity: BotActivity
     /// It holds the server's Browser Box: a globe on its avatar, as on the Mac.
     var browserBot = false
+    var failedSend = false
 
     var body: some View {
         HStack(spacing: 12) {
             BotMark(botID: bot.id, avatar: avatar, size: 40, working: activity != .idle)
                 .overlay(alignment: .bottomLeading) {
                     if browserBot { BrowserBotBadge(avatarSize: 40).offset(x: -1, y: 1) }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if failedSend {
+                        Image(systemName: "exclamationmark")
+                            .font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                            .frame(width: 15, height: 15)
+                            .background(.red, in: Circle())
+                            .offset(x: 1, y: 1)
+                            .accessibilityHidden(true)
+                    }
                 }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {

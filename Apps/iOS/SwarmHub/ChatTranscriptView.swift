@@ -6,6 +6,7 @@ struct ChatTranscriptView: View {
     let answer: (String, ChatLine.Choices) -> Void
     var restore: ((String) -> Void)? = nil
     var allowAnotherSend: ((String) -> Void)? = nil
+    var dismissSendFailure: ((String) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var focusedLine: String?
     @State private var viewport = ChatViewport()
@@ -49,6 +50,7 @@ struct ChatTranscriptView: View {
                             let item = chat.outbox.first { $0.id == line.displayID }
                             LineView(line: line, time: entry.time, restore: chat.draft.isEmpty ? { restore?(item?.text ?? $0) } : nil,
                                      reviewed: item?.reviewed == true, review: item?.needsReview == true ? { allowAnotherSend?(line.displayID) } : nil,
+                                     dismissFailure: chat.showsSendFailureBadge(for: line) ? dismissSendFailure : nil,
                                      choose: answer)
                                 .accessibilityFocused($focusedLine, equals: line.displayID)
                                 .onGeometryChange(for: Anchor?.self) { proxy in
