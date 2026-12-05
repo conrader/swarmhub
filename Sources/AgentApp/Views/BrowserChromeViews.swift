@@ -33,10 +33,23 @@ import SwiftUI
     var install: () throws -> URL = { try ChromeExtensionFolder.install() }
     /// Shows the installed folder in Finder (`NSWorkspace.activateFileViewerSelecting` through `ExternalLink`); a test sets its own.
     var reveal: @MainActor (URL) -> Void = { ExternalLink.revealInFinder($0) }
+    /// The clock for remembering an older server; a test sets its own.
+    var now: () -> Date = { .now }
+    /// An older server (no Chrome routes) answered 404 at this address: it is not asked again until then, or until
+    /// the server's address changes.
+    private var olderServer: (address: URL, until: Date)?
+    static let olderServerAskAgain: TimeInterval = 5 * 60
 
     func refresh() async {
-        // A 404 (an older server) hides the section; a failed read keeps the last status (the box's line reports it).
-        do { apply(try await client().browserChromeStatus()) } catch {}
+        // A 404 (an older server) hides the section and is remembered for 5 minutes; a failed read keeps the last
+        // status (the box's line reports it).
+        guard let client = try? client() else { return }
+        if let older = olderServer, older.address == client.baseURL, now() < older.until { return }
+        do {
+            let next = try await client.browserChromeStatus()
+            olderServer = next == nil ? (client.baseURL, now().addingTimeInterval(Self.olderServerAskAgain)) : nil
+            apply(next)
+        } catch {}
     }
 
     private func apply(_ next: BrowserChromeStatus?) {

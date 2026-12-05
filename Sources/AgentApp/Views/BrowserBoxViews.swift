@@ -182,6 +182,8 @@ struct BrowserBoxScreen: NSViewRepresentable {
     let chrome = BrowserChromeModel()
     /// Chrome mode: the bot works in Konrad's Chrome, so the box's screen is not opened.
     var chromeMode: Bool { chrome.status?.mode == .chrome }
+    /// This bot holds the browser (the Chrome status names it): only its Desktop tab shows `BrowserChromeSection`.
+    var holdsBrowser: Bool { chrome.status?.bot.flatMap { UUID(uuidString: $0) } == bot }
 
     init(bot: UUID, serverID: String = "", serverAddress: String = "") {
         self.bot = bot; self.serverID = serverID; self.serverAddress = serverAddress
@@ -244,11 +246,23 @@ struct BrowserBoxScreen: NSViewRepresentable {
         if !shown { Task { await refresh() } }
     }
 
-    func refresh() async {
+    func refresh() async { await refresh(readingChrome: false) }
+
+    /// The box's state and, at the same time, the holder's Chrome status (`follow`).
+    func poll() async { await refresh(readingChrome: true) }
+
+    private func readChrome(_ yes: Bool) async {
+        if yes { await chrome.refresh() }
+    }
+
+    private func refresh(readingChrome: Bool) async {
         do {
             let client = try client()
             screenReachable = reachable(client.baseURL)
+            async let chromeRead: Void = readChrome(readingChrome)
             let (next, said) = try await client.browserBoxStatus(bot: bot)
+            // The mode decides whether the screen opens: both reads are in.
+            await chromeRead
             state = next
             problem = nil
             if let said, said != note {
@@ -273,10 +287,7 @@ struct BrowserBoxScreen: NSViewRepresentable {
         followers.append(me)
         defer { followers.removeAll { $0 == me } }
         while !Task.isCancelled {
-            if followers.first == me {
-                await chrome.refresh()
-                await refresh()
-            }
+            if followers.first == me { await poll() }
             try? await Task.sleep(for: pollInterval)
         }
     }
@@ -443,7 +454,7 @@ struct BrowserBoxContent: View {
             } else if let state = model.state, state == .unavailable || state == .unknownBot {
                 Text(state.label).font(.callout).foregroundStyle(.secondary)
             } else {
-                if chrome.status != nil { BrowserChromeSection(model: chrome) }
+                if model.holdsBrowser { BrowserChromeSection(model: chrome) }
                 controls
                 if !chromeMode { screen }
                 if let importProblem { Text(importProblem).font(.caption).foregroundStyle(.red) }

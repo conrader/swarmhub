@@ -241,3 +241,59 @@ private func statusBody(mode: String = "chrome", request: Any = NSNull()) -> [St
     #expect(revealed == [folder])
     #expect(model.installed?.steps.hasPrefix("1. Open chrome://extensions.") == true)
 }
+
+@MainActor @Test func anOlderServerIsAskedAgainOnlyAfterFiveMinutesOrAnotherAddress() async throws {
+    let (old, oldHost) = client { _ in (404, Data()) }
+    let (other, otherHost) = client { _ in (404, Data()) }
+    var now = Date(timeIntervalSince1970: 1_000_000)
+    let model = BrowserChromeModel()
+    model.now = { now }
+    model.client = { old }
+    await model.refresh()
+    await model.refresh()
+    #expect(MockHTTPProtocol.recorded(oldHost).count == 1, "a 404 is remembered")
+    now += 299
+    await model.refresh()
+    #expect(MockHTTPProtocol.recorded(oldHost).count == 1)
+    now += 2
+    await model.refresh()
+    #expect(MockHTTPProtocol.recorded(oldHost).count == 2, "asked again after 5 minutes")
+    model.client = { other }
+    await model.refresh()
+    #expect(MockHTTPProtocol.recorded(otherHost).count == 1, "another server address is asked at once")
+    #expect(model.status == nil)
+}
+
+@MainActor @Test func theBoxAndChromeStatusAreReadTogether() async throws {
+    let (c, _) = client { request -> (Int, Any) in
+        switch request.url?.path {
+        case "/api/browser-chrome": return (200, MockHTTPProtocol.Later(after: 0.6, status: 200, body: statusBody(mode: "box")))
+        case "/api/browser-boxes/2ffd6e56-0000-4000-8000-00000000abcd":
+            return (200, MockHTTPProtocol.Later(after: 0.6, status: 200, body: ["state": "stopped"]))
+        default: return (404, Data())
+        }
+    }
+    let model = BrowserBoxModel(bot: UUID(uuidString: "2FFD6E56-0000-4000-8000-00000000ABCD")!)
+    model.client = { c }
+    model.reachable = { _ in true }
+    let started = Date.now
+    await model.poll()
+    #expect(Date.now.timeIntervalSince(started) < 1.1, "the two reads overlap")
+    #expect(model.chrome.status?.mode == .box)
+    #expect(model.state == .stopped)
+}
+
+@MainActor @Test func onlyTheHolderShowsTheChromeSection() async throws {
+    let (c, _) = client { request -> (Int, Any) in
+        request.url?.path == "/api/browser-chrome" ? (200, statusBody(mode: "chrome")) : (404, Data())
+    }
+    let holder = BrowserBoxModel(bot: UUID(uuidString: "2FFD6E56-0000-4000-8000-00000000ABCD")!)
+    holder.client = { c }
+    await holder.chrome.refresh()
+    #expect(holder.holdsBrowser)
+    let other = BrowserBoxModel(bot: UUID())
+    other.client = { c }
+    await other.chrome.refresh()
+    #expect(other.chrome.status != nil)
+    #expect(!other.holdsBrowser, "another bot's Desktop tab has no Chrome section")
+}

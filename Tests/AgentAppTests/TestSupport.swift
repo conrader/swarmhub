@@ -238,6 +238,8 @@ func namedDefaults(_ name: String = "Konrad") -> UserDefaults {
 /// Synthetic HTTP server keyed by a unique host per test, so parallel tests never share state.
 final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
     struct PendingResponse {}
+    /// An answer sent `after` seconds, off the loading thread: requests in flight together overlap.
+    struct Later: @unchecked Sendable { let after: Double; let status: Int; let body: Any }
     typealias Handler = @Sendable (URLRequest) -> (Int, Any)
     private static let lock = NSLock()
     nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
@@ -263,6 +265,15 @@ final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
         Self.lock.lock(); let handler = Self.handlers[host]; Self.lock.unlock(); Self.log(host).append(request)
         let (status, body) = handler?(request) ?? (404, ["error": "no route"])
         if body is PendingResponse { return }
+        if let later = body as? Later {
+            nonisolated(unsafe) let me = self, answer = later.body
+            DispatchQueue.global().asyncAfter(deadline: .now() + later.after) { me.answer(status: later.status, body: answer) }
+            return
+        }
+        answer(status: status, body: body)
+    }
+
+    private func answer(status: Int, body: Any) {
         if let error = body as? Error {
             client?.urlProtocol(self, didFailWithError: error)
             return
