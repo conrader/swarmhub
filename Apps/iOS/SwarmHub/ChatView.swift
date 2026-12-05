@@ -61,6 +61,12 @@ struct ChatView: View {
         .task(id: chat.readTarget) {
             if let target = chat.readTarget { await store.acknowledgeWhileOpen(bot, through: target) }
         }
+        .task(id: bot.id) {
+            while !Task.isCancelled {
+                await store.refreshChatIdentity(bot)
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
         .task(id: chat.lastCompletedWrite) {
             // The open chat follows its session while it is on screen.
             while !Task.isCancelled {
@@ -72,6 +78,10 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(spacing: 6) {
+            if let problem = store.journalProblem {
+                Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
+                Button("Retry saving") { store.retryChatStorage() }.font(.footnote)
+            }
             if let problem = chat.problem, !chat.lines.isEmpty {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -91,6 +91,9 @@ while True:
                 (folder / ".unfinished").write_text("Draft still in progress.")
                 with (folder / "Oversize.bin").open("wb") as oversized:
                     oversized.truncate(8 * 1024 * 1024 + 1)
+        if task == "phone receipt permission fixture":
+            status("blocked:kind=permission")
+            continue
         if task == "wait here":
             time.sleep(120)
         status("done")
@@ -1944,6 +1947,15 @@ def smoke(hc, bridge, chrome=None):
                     delivered = request(f"/api/agents/{key}/messages", {"text":"second receipt fixture"})
                     assert delivered["task_id"] != launched["task_id"]
                     assert any(row["id"] == delivered["task_id"] and row["text"] == "second receipt fixture"
+                               for row in request(history)["items"])
+                    refused = request(f"/api/agents/{key}/messages", {"text":"wrong core", "expected_core":"stale"}, status=409)
+                    assert refused["outcome"] == "not_sent" and "task_id" not in refused
+                    request(f"/api/agents/{key}/messages", {"text":"phone receipt permission fixture"})
+                    until(lambda: any(a["address"] == launched["address"] and (a.get("status") or {}).get("state") == "blocked"
+                                      for a in request("/api/workspace")["agents"]))
+                    refused = request(f"/api/agents/{key}/messages", {"text":"after preflight"}, status=409)
+                    assert refused["outcome"] == "not_sent" and refused["error"]
+                    assert any(row["id"] == refused["task_id"] and row["state"] == "not_sent"
                                for row in request(history)["items"])
                     return
                 expected_templates = {

@@ -39,6 +39,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
 @MainActor private struct ChatFixture {
     let host = UUID().uuidString.lowercased() + ".test"
     let store: MobileStore
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let workspace = #"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1}],"templates":[]}"#
     let emptyFeed = #"{"items":[],"more":false}"#
     let oldPage = #"{"items":[{"id":10,"kind":"task","state":"sent","text":"repeat","at_ms":10}],"before":10}"#
@@ -47,7 +48,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
         config.protocolClasses = [ChatRequests.self]
         var api = WorkspaceAPI(base: URL(string: "https://" + host)!, token: "fixture")
         api.session = URLSession(configuration: config)
-        store = MobileStore(api: api)
+        store = MobileStore(api: api, journalDirectory: directory)
     }
     func next(_ path: String) async throws -> ChatRequests { try await ChatRequests.next(path, host: host) }
     func open() async throws {
@@ -70,7 +71,6 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     let old = try await f.next("/api/history/c/t1/1")
     #expect(old.request.url?.query == "before=10")
     let refresh = Task { await f.store.loadChat(chatBot) }
-    try await f.next("/api/workspace").finish(f.workspace)
     let held = try await f.next("/api/history/c/t1/1")
 
     f.store.setDraft("repeat", for: chatBot)
@@ -93,7 +93,6 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     try await f.next("/api/agents/t1/1/messages").loseResponse()
     await second.value
     let loaded = Task { await f.store.loadChat(chatBot) }
-    try await f.next("/api/workspace").finish(f.workspace)
     try await f.next("/api/history/c/t1/1").finish(#"{"items":[{"id":11,"kind":"task","text":"repeat","state":"sent","at_ms":11},{"id":12,"kind":"task","text":"second","state":"sent","at_ms":12}],"before":11}"#)
     await loaded.value
     let chat = try #require(f.store.chats["a"])
@@ -252,7 +251,7 @@ private struct TranscriptFixtureView: View {
     let f = ChatFixture()
     func poll(through id: Int) async throws {
         let load = Task { await f.store.loadChat(chatBot) }
-        try await f.next("/api/workspace").finish(f.workspace)
+        if f.store.chats["a"]?.session == nil { try await f.next("/api/workspace").finish(f.workspace) }
         try await f.next("/api/history/c/t1/1").finish(f.oldPage)
         await load.value
         let notice = Task { await f.store.loadNotices(chatBot) }
@@ -302,7 +301,7 @@ private struct TranscriptFixtureView: View {
     await open.value
     let notices = Task { await f.store.loadNotices(chatBot) }
     let held = try await f.next("/api/bots/history")
-    let replacement = Task { await f.store.loadChat(chatBot) }
+    let replacement = Task { await f.store.refreshChatIdentity(chatBot) }
     try await f.next("/api/workspace").finish(#"{"core":"c","agents":[],"templates":[]}"#)
     try await f.next("/api/profiles").finish(#"[{"id":1,"runtime_name":"alpha","sessions":[{"core":"c","address":"t2","created_ms":2}]}]"#)
     try await f.next("/api/history/c/t2/2").finish(#"{"items":[{"id":1,"kind":"task","state":"sent","text":"replacement","at_ms":10}],"before":null}"#)
@@ -348,7 +347,7 @@ private struct TranscriptFixtureView: View {
     try await f.next("/api/history/c/t2/1").finish(oldTwin)
     try await f.next("/api/agents/t2/1/messages").finish(#"{"started":true}"#)
     await write.value
-    let reload = Task { await f.store.loadChat(chatBot) }
+    let reload = Task { await f.store.refreshChatIdentity(chatBot) }
     try await f.next("/api/workspace").finish(changed)
     try await f.next("/api/history/c/t2/1").finish(oldTwin)
     await reload.value
@@ -361,6 +360,8 @@ private struct TranscriptFixtureView: View {
     for (body, refused) in [
         (#"{"error":"Herdr Core changed. The task was not sent."}"#, true),
         (#"{"error":"Agent is starting","kind":"not_ready"}"#, true),
+        (#"{"error":"Waiting for input","outcome":"not_sent","task_id":17}"#, true),
+        (#"{"error":"Connection lost","outcome":"unconfirmed","task_id":17}"#, false),
         (#"{"error":"Some other conflict"}"#, false)
     ] {
         let f = ChatFixture()
@@ -373,6 +374,7 @@ private struct TranscriptFixtureView: View {
         let chat = try #require(f.store.chats["a"])
         #expect(chat.draft == "fixture" && chat.canSend("fixture") == refused)
         #expect(chat.outbox.first?.needsReview == !refused)
+        if body.contains("task_id") { #expect(chat.outbox.first?.taskID == 17) }
     }
 }
 
@@ -388,7 +390,7 @@ private struct TranscriptFixtureView: View {
     let read = Task { await f.store.refreshReceipt(item, for: chatBot.id) }
     let pending = try await f.next("/api/history/c/t1/1")
     #expect(pending.request.url?.query == "before=12")
-    let next = Task { await f.store.loadChat(chatBot) }
+    let next = Task { await f.store.refreshChatIdentity(chatBot) }
     try await f.next("/api/workspace").finish(f.workspace.replacingOccurrences(of: "t1", with: "t2"))
     try await f.next("/api/history/c/t2/1").finish(#"{"items":[{"id":90,"kind":"reply","text":"current session","state":"sent","at_ms":90}],"before":90}"#)
     await next.value
@@ -404,7 +406,7 @@ private struct TranscriptFixtureView: View {
     try await f.open()
     let notices = Task { await f.store.loadNotices(chatBot) }
     let held = try await f.next("/api/bots/history")
-    let reload = Task { await f.store.loadChat(chatBot) }
+    let reload = Task { await f.store.refreshChatIdentity(chatBot) }
     try await f.next("/api/workspace").finish(f.workspace.replacingOccurrences(of: "t1", with: "empty"))
     try await f.next("/api/history/c/empty/1").finish(#"{"items":[],"before":null}"#)
     await reload.value
@@ -447,4 +449,141 @@ private struct TranscriptFixtureView: View {
     let chat = try #require(f.store.chats["a"])
     #expect(chat.draft == "repeat" && chat.outbox.first?.needsReview == true)
     #expect(!chat.canSend("repeat") && chat.lines.first { $0.id == "h10" }?.localID == nil)
+}
+
+@MainActor @Test func restartDuringHeldPostRestoresQueuedTextAndScopesTheJournal() async throws {
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    let otherBot = Bot(id: "b", name: "Beta", agentName: "beta", main: false, template: "", model: "", instructions: "")
+    let first = "  first\n"
+    let second = " second\nline two  "
+    let draft = " an unfinished thought\n"
+    f.store.setDraft(first, for: chatBot)
+    let one = try #require(f.store.submit(first, to: chatBot))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    let held = try await f.next("/api/agents/t1/1/messages")
+    f.store.setDraft(second, for: chatBot)
+    let two = try #require(f.store.submit(second, to: chatBot))
+    f.store.setDraft(draft, for: chatBot)
+    f.store.setDraft("different bot", for: otherBot)
+
+    let restarted = MobileStore(api: api, journalDirectory: f.directory)
+    let chat = try #require(restarted.chats["a"])
+    #expect(chat.draft == draft && restarted.chats["b"]?.draft == "different bot")
+    #expect(chat.outbox.map(\.text) == [first, second])
+    #expect(chat.outbox[0].needsReview && chat.outbox[0].session == chatSession && !chat.canSend(first))
+    #expect(chat.outbox[1].delivery.isFailure && chat.canSend(second) && !chat.sending)
+    let otherAccount = WorkspaceAPI(base: api.base, token: "another-pairing")
+    let otherWorkspace = WorkspaceAPI(base: URL(string: "https://other.example")!, token: api.token)
+    for pairing in [otherAccount, otherWorkspace] {
+        let isolated = MobileStore(api: pairing, journalDirectory: f.directory)
+        #expect(isolated.chats.isEmpty)
+    }
+    let file = ChatJournal.file(for: api, directory: f.directory)
+    #expect(!(try String(contentsOf: file, encoding: .utf8)).contains(api.token))
+    #expect(try f.directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+    #if !targetEnvironment(simulator)
+    // Apple's simulator has no protected-data keybag. Check the actual protection class on device.
+    let protection = try FileManager.default.attributesOfItem(atPath: file.path)[.protectionKey]
+    #expect(protection as? FileProtectionType == .complete || protection as? String == FileProtectionType.complete.rawValue)
+    #endif
+
+    // Finish the original instance's held requests so the fixture leaves no work behind.
+    held.loseResponse()
+    await one.value
+    try await f.next("/api/workspace").finish("{}", status: 500)
+    await two.value
+}
+
+@MainActor @Test func aReceiptSurvivesRestartAndIsSettledWithoutPosting() async throws {
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    f.store.setDraft("queued", for: chatBot)
+    let write = try #require(f.store.submit("queued", to: chatBot))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":42}"#, status: 202)
+    await write.value
+    let restored = MobileStore(api: api, journalDirectory: f.directory)
+    let receipt = try #require(restored.outstandingReceipts["a"]?.first)
+    #expect(receipt.taskID == 42 && receipt.session == chatSession && receipt.delivery == .queued)
+    let check = Task { await restored.refreshReceipt(receipt, for: "a") }
+    let lookup = try await f.next("/api/history/c/t1/1")
+    #expect(lookup.request.url?.query == "before=43")
+    lookup.finish(#"{"items":[{"id":42,"kind":"task","state":"sent","text":"queued","at_ms":42}],"before":null}"#)
+    await check.value
+    #expect(MobileStore(api: api, journalDirectory: f.directory).chats["a"]?.outbox.isEmpty == true)
+}
+
+@MainActor @Test func cachedReopenPaintsDuringHeldRosterAndDropsLateHistoryAfterSessionSwitch() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    let identity = Task { await f.store.refreshChatIdentity(chatBot) }
+    let roster = try await f.next("/api/workspace")
+    let reopen = Task { await f.store.loadChat(chatBot) }
+    try await f.next("/api/history/c/t1/1").finish(#"{"items":[{"id":11,"kind":"reply","state":"sent","text":"fresh","at_ms":11}],"before":10}"#)
+    await reopen.value
+    #expect(f.store.chats["a"]?.lines.last?.text == "fresh")
+    let stale = Task { await f.store.loadChat(chatBot) }
+    let oldPage = try await f.next("/api/history/c/t1/1")
+    roster.finish(f.workspace.replacingOccurrences(of: "t1", with: "t2"))
+    let replacement = try await f.next("/api/history/c/t2/1")
+    oldPage.finish(f.oldPage)
+    await stale.value
+    #expect(f.store.chats["a"]?.session?.address == "t2" && f.store.chats["a"]?.lines.isEmpty == true)
+    replacement.finish(#"{"items":[{"id":1,"kind":"reply","state":"sent","text":"new destination","at_ms":1}],"before":null}"#)
+    await identity.value
+    #expect(f.store.chats["a"]?.lines.map(\.text) == ["new destination"])
+}
+
+@MainActor @Test func unavailableStorageKeepsTheDraftAndRefusesToStartAWrite() throws {
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    // Occupy the directory path with an ordinary file to force a real filesystem error.
+    try Data().write(to: f.directory)
+    f.store.setDraft("  keep me\n", for: chatBot)
+    #expect(f.store.submit("  keep me\n", to: chatBot) == nil)
+    #expect(f.store.journalProblem != nil && f.store.chats["a"]?.draft == "  keep me\n")
+    try FileManager.default.removeItem(at: f.directory)
+    f.store.retryChatStorage()
+    #expect(f.store.journalProblem == nil)
+    #expect(MobileStore(api: api, journalDirectory: f.directory).chats["a"]?.draft == "  keep me\n")
+}
+
+@MainActor @Test func unreadableJournalIsPreservedUntilBothDraftsCanBeRecovered() throws {
+    let f = ChatFixture()
+    let api = try #require(f.store.api)
+    f.store.setDraft("old draft", for: chatBot)
+    let file = ChatJournal.file(for: api, directory: f.directory)
+    let original = try Data(contentsOf: file)
+    let unreadable = Data([0xff])
+    try unreadable.write(to: file)
+    let locked = MobileStore(api: api, journalDirectory: f.directory)
+    #expect(locked.journalProblem != nil)
+    locked.setDraft("new draft", for: chatBot)
+    #expect(locked.submit("choice reply", to: chatBot) == nil)
+    #expect(try Data(contentsOf: file) == unreadable)
+    try original.write(to: file)
+    locked.retryChatStorage()
+    #expect(locked.journalProblem == nil)
+    let reopened = MobileStore(api: api, journalDirectory: f.directory)
+    #expect(reopened.chats["a"]?.draft == "new draft")
+    #expect(reopened.chats["a"]?.outbox.map(\.text) == ["old draft", "choice reply"])
+}
+
+@MainActor @Test func botListDestinationCanRenderTheFirstChatWithoutAnotherRosterRequest() async throws {
+    let f = ChatFixture()
+    let list = Task { await f.store.refresh() }
+    try await f.next("/api/bots").finish(#"{"bots":[]}"#)
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/approvals").finish(#"{"pending":[]}"#)
+    try await f.next("/api/bots/history").finish(f.emptyFeed)
+    try await f.next("/api/app/layout").finish("{}", status: 404)
+    try await f.next("/api/browser-box/bot").finish("{}")
+    await list.value
+    let open = Task { await f.store.loadChat(chatBot) }
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    await open.value
+    #expect(f.store.chats["a"]?.lines.last?.id == "h10")
 }

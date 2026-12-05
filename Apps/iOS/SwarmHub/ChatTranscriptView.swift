@@ -47,7 +47,7 @@ struct ChatTranscriptView: View {
                             DayLine(title: day)
                         } else if let line = entry.line {
                             let item = chat.outbox.first { $0.id == line.displayID }
-                            LineView(line: line, time: entry.time, restore: chat.draft.isEmpty ? restore : nil,
+                            LineView(line: line, time: entry.time, restore: chat.draft.isEmpty ? { restore?(item?.text ?? $0) } : nil,
                                      reviewed: item?.reviewed == true, review: item?.needsReview == true ? { allowAnotherSend?(line.displayID) } : nil,
                                      choose: answer)
                                 .accessibilityFocused($focusedLine, equals: line.displayID)

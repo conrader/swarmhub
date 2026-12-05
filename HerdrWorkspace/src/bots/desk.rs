@@ -974,6 +974,7 @@ enum Outcome {
 
 fn explain(error: ApiError) -> String {
     match error {
+        ApiError::Recorded(error, _) => explain(*error),
         ApiError::Core(failure) => crate::helpers::explain(failure),
         ApiError::Conflict(why) | ApiError::TooMany(why) | ApiError::PayloadTooLarge(why) => {
             why.to_owned()

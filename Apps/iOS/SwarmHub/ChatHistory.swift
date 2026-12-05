@@ -1,6 +1,6 @@
 import Foundation
 
-enum MessageDelivery: Equatable, Sendable {
+enum MessageDelivery: Codable, Equatable, Sendable {
     case waiting, sending, queued, accepted, failed(String), uncertain(String)
 
     init?(journalState: String) {
@@ -31,7 +31,7 @@ enum MessageDelivery: Equatable, Sendable {
 
 extension MobileStore {
     struct Chat: Equatable {
-        struct Outgoing: Equatable {
+        struct Outgoing: Codable, Equatable {
             let id: String
             let text: String
             let atMs: Int64
@@ -42,7 +42,7 @@ extension MobileStore {
             var baseline: Int?
             var reviewed = false
             var tracksReceipt: Bool {
-                taskID != nil && !delivery.isFailure
+                session != nil && taskID != nil && !delivery.isFailure
             }
             var needsReview: Bool {
                 if case .uncertain = delivery { return !reviewed }
@@ -132,7 +132,7 @@ extension MobileStore {
         func canSend(_ text: String) -> Bool {
             let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return !message.isEmpty && !outbox.contains {
-                guard $0.text == message else { return false }
+                guard $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == message else { return false }
                 switch $0.delivery {
                 case .waiting, .sending, .queued: return true
                 case .uncertain: return !$0.reviewed
@@ -165,7 +165,7 @@ extension MobileStore {
 
         mutating func clearAcknowledgedDraft(_ item: Outgoing) {
             guard item.draftRevision == draftRevision,
-                  draft.trimmingCharacters(in: .whitespacesAndNewlines) == item.text else { return }
+                  draft == item.text else { return }
             draft = ""
             draftRevision += 1
         }
@@ -175,6 +175,7 @@ extension MobileStore {
             // Legacy success receipts can coalesce with a new, matching task in the acknowledged session.
             // Never infer success for an uncertain write from somebody else's identical words.
             var hidden = Set<String>()
+            var hiddenRefusals = Set<Int>()
             var remaining: [Outgoing] = []
             for item in outbox {
                 var match = item.taskID
@@ -188,15 +189,20 @@ extension MobileStore {
                 }
                 if let match, item.session == session, let state = taskStates[match] {
                     history[match]?.localID = item.id
+                    if item.delivery.isFailure && state != "sent" {
+                        // A poll started before the refusal may still describe a pending row.
+                        hiddenRefusals.insert(match)
+                        remaining.append(item)
+                        continue
+                    }
                     switch state {
                     case "sent":
                         clearAcknowledgedDraft(item)
                     case "not_sent":
-                        if history[match] == nil {
-                            var failed = item
-                            failed.delivery = .failed("The server recorded that the message was not sent.")
-                            remaining.append(failed)
-                        }
+                        var failed = item
+                        failed.delivery = .failed("The server recorded that the message was not sent.")
+                        remaining.append(failed)
+                        hiddenRefusals.insert(match)
                     default:
                         // Keep the draft and retry interlock until a later refresh settles this row.
                         var tracked = item
@@ -209,7 +215,7 @@ extension MobileStore {
                 }
             }
             outbox = remaining
-            var visible = history.sorted { $0.key < $1.key }.map(\.value) + notices
+            var visible = history.filter { !hiddenRefusals.contains($0.key) }.sorted { $0.key < $1.key }.map(\.value) + notices
             visible += remaining.filter { !hidden.contains($0.id) }.map {
                 ChatLine(id: $0.id, role: .person, text: $0.text, atMs: $0.atMs,
                          pending: $0.delivery != .accepted, delivery: $0.delivery)
