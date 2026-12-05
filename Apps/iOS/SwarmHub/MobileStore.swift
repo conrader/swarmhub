@@ -231,9 +231,19 @@ import SwiftUI
                 lines = Transcript.lines(from: page.items)
                 chat.before = page.before
             }
-            let notices = (try? await api.botHistory(bot: bot.id, limit: 40))?.items ?? []
             let since = lines.first?.atMs ?? 0
-            lines += notices.filter { $0.atMs >= since }.compactMap(Transcript.line)
+            var readThrough: Int?
+            var noticeProblem: String?
+            do {
+                let notices = try await api.botHistory(bot: bot.id, limit: 40).items
+                lines += notices.filter { $0.atMs >= since }.compactMap(Transcript.line)
+                readThrough = notices.last?.id
+            } catch {
+                if chat.session == session {
+                    lines += chat.lines.filter { $0.id.hasPrefix("b") && $0.atMs >= since }
+                }
+                noticeProblem = error.localizedDescription
+            }
             lines.sort { $0.atMs < $1.atMs }
             // A message still on its way stays until the server has it.
             let waiting = chat.lines.filter { mine in
@@ -242,8 +252,8 @@ import SwiftUI
             chat.session = session
             chat.lines = lines + waiting
             chat.loaded = true
-            chat.problem = nil
-            if let last = notices.last?.id, last > bot.readThrough {
+            chat.problem = noticeProblem
+            if let last = readThrough, last > bot.readThrough {
                 try? await api.markRead(bot: bot.id, through: last)
             }
         } catch {
