@@ -1076,6 +1076,8 @@ struct Launch {
     expected_session_cap_cents: Option<i64>,
     #[serde(default)]
     expected_document_read_only: bool,
+    #[serde(default)]
+    expected_tool_review: bool,
     expected_core: Option<String>,
     standing_instructions: Option<String>,
     instructions_revision: Option<i64>,
@@ -1088,6 +1090,7 @@ struct Launch {
 
 #[derive(serde::Serialize)]
 struct CreatedLaunch {
+    launch_tool_review: bool,
     #[serde(flatten)]
     terminal: core::Terminal,
     core: String,
@@ -1193,6 +1196,13 @@ async fn launch_agent(
         .ok_or(Failure::Input("Choose an available Herdr template."))?;
     if catalog.retired(&template) {
         return Err(Failure::Input(runtimes::GEMINI_RETIRED).into());
+    }
+    if body.expected_tool_review {
+        let program = runtimes::tool_review_program(&template.command)
+            .ok_or(ApiError::Conflict("The selected runtime cannot enforce per-tool approval."))?;
+        if !service::review_program_enabled(program.to_owned()).await {
+            return Err(ApiError::Conflict("The reviewed runtime is no longer enabled on this server."));
+        }
     }
     let api_first_task = opencode_agent::first_task::OptIn::new(&template).is_some();
     if !api_first_task && opencode_agent::first_task::OptIn::requested(&template) {
@@ -1335,6 +1345,9 @@ async fn launch_agent(
     if body.expected_session_cap_cents.is_some() && body.expected_session_cap_cents != settings.session_cap_cents {
         return Err(ApiError::Conflict("The workspace has a different session spending limit for this bot. Check its settings before sending."));
     }
+    if body.expected_tool_review && (!review_every_tool || auto_mode || body.workspace_id.is_none()) {
+        return Err(ApiError::Conflict("The workspace could not confirm per-tool approval for this bot."));
+    }
     if body.expected_document_read_only && !settings.document_read_only {
         return Err(ApiError::Conflict("Read-only document access has not been set up for this bot."));
     }
@@ -1345,7 +1358,7 @@ async fn launch_agent(
         return Err(Failure::Input("This bot has a session spending limit. Choose the standard OpenCode API template.").into());
     }
     if review_every_tool && !runtimes::supports_tool_review(&template.command) {
-        return Err(Failure::Input("This bot requires approval before each tool call. Choose a standard Claude template.").into());
+        return Err(Failure::Input("This bot requires approval before each tool call. Choose a template that supports per-tool approval.").into());
     }
     let started = if body.warm {
         warm::start(
@@ -1522,6 +1535,7 @@ async fn launch_agent(
                     });
                 }
                 Ok(CreatedLaunch {
+                    launch_tool_review: review_every_tool,
                     start: warm::Start::of(&w.history, &terminal),
                     terminal,
                     core: hello.core.id,

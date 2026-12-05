@@ -10,7 +10,17 @@ def exercise(root, bridge, request, until):
     policy_url = "/api/bot-agent-settings/" + owner
     assert request(policy_url)["review_every_tool"] is False
     request(policy_url, {"auto_mode": True})
-    settings = request(policy_url, {"review_every_tool": True})
+    role = dict(bot=owner, program="claude", template="standard-claude", core=request("/api/workspace")["core"])
+    edit = dict(review_every_tool=True, expected_role=role)
+    managed = root / "config/herdr-core/templates/swarmhub-claude.md"
+    # Core still offers the custom template, but the managed program is disabled.
+    request(policy_url, edit, status=409)
+    assert not request(policy_url)["review_every_tool"]
+    managed.write_bytes(managed.with_name("standard-claude.md").read_bytes())
+    request(policy_url, dict(edit, expected_role=dict(role, template="standard-codex")), status=409)
+    assert not request(policy_url)["review_every_tool"]
+    settings = request(policy_url, edit)
+    assert settings["reviewed_role"] == role
     assert settings["review_every_tool"] and not settings["auto_mode"]
     request(policy_url, {"auto_mode": True}, status=409)
     request("/api/agents", {"name":"blocked", "template":"fixture", "task":"Start",
@@ -19,8 +29,18 @@ def exercise(root, bridge, request, until):
     templates = request("/api/workspace")["templates"]
     assert next(t for t in templates if t["name"] == "standard-claude")["supports_tool_review"]
     assert not next(t for t in templates if t["name"] == "fixture")["supports_tool_review"]
+    other = "20000000-0000-4000-8000-000000000002"
+    request("/api/agents", dict(name="unconfirmed", template="standard-claude", task="Start",
+                                workspace_id=other, expected_tool_review=True), status=409)
+    refused = request("/api/bots", {"bots": [dict(id=other, name="Unconfirmed", expected_tool_review=True)]}, status=422)
+    assert "per-tool approval" in refused["error"]
+    managed.unlink()
+    request("/api/agents", dict(name="disabled", template="standard-claude", task="Start",
+                                workspace_id=owner, expected_tool_review=True), status=409)
+    managed.write_bytes(managed.with_name("standard-claude.md").read_bytes())
     protected = request("/api/agents", {"name":"reviewed", "template":"standard-claude", "task":"Start",
-                                       "workspace_id":owner}, status=201)
+                                       "workspace_id":owner, "expected_tool_review":True}, status=201)
+    assert protected["launch_tool_review"]
     journal = root / "workspace/workspace.sqlite3"
     with sqlite3.connect(journal) as db:
         protected_key, active = db.execute("SELECT launch_key,launch_tool_review FROM journal WHERE address=? AND created_ms=?",
@@ -63,6 +83,7 @@ def exercise(root, bridge, request, until):
 
     for choice, expected in [("approve", "allow"), ("deny", "deny")]:
         check("Read", {"file_path": "invoice.txt"}, choice, expected)
+    check("mcp__swarmhub_browser__click", {"target": "sample"}, "deny", "deny")
     check("mcp__invoices__prepare", {"invoice": "sample"}, "deny", "deny")
     check("Bash", {"command": "pwd"}, "terminal", "ask")
     broken = dict(env, SWARMHUB_APPROVAL_SOCKET=str(root / "missing"))

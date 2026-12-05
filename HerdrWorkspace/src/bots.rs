@@ -439,6 +439,8 @@ pub(crate) fn of_launch(db: &Connection, key: &str) -> rusqlite::Result<Who> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Registration {
+    #[serde(default)]
+    pub expected_tool_review: bool,
     pub id: String,
     pub name: Option<String>,
     pub agent_name: Option<String>,
@@ -565,6 +567,12 @@ pub(crate) fn register(
     let id = wanted.id.to_ascii_lowercase();
     if !valid_id(&id) {
         return Ok(Err(Refused::Invalid(ID_SHAPE.into())));
+    }
+    if wanted.expected_tool_review {
+        let policy = crate::bot_agent_settings::for_bot(db, &id)?;
+        if !policy.review_every_tool || policy.auto_mode {
+            return Ok(Err(Refused::Invalid("The workspace has not confirmed per-tool approval for this bot.".into())));
+        }
     }
     let before = one(db, &id)?;
     if before.is_none() && wanted.base_revision == Some(0) {

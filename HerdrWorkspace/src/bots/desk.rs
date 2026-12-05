@@ -1265,10 +1265,12 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
     let templates = w.core.templates().await.map_err(crate::helpers::explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     // During a quota fallback the agent starts on the fallback's template and model; the saved ones stay.
-    let (template, model_id) = {
+    let (template, model_id, expected_tool_review) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
         let defaults = Settings::load(&db).map_err(|_| STORAGE)?.default_models;
-        launch_template_model(&db, bot, &templates, &catalog, &defaults)?
+        let (template, model) = launch_template_model(&db, bot, &templates, &catalog, &defaults)?;
+        let settings = crate::bot_agent_settings::for_bot(&db, &bot.id).map_err(|_| STORAGE)?;
+        (template, model, settings.review_every_tool)
     };
     let (profile, name, projects) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
@@ -1317,6 +1319,7 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
         expected_runtime: None,
         expected_session_cap_cents: None,
         expected_document_read_only: false,
+        expected_tool_review,
         model_choice: None,
         model_id,
         expected_core: None,

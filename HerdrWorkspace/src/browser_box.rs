@@ -86,11 +86,8 @@ pub(crate) fn enabled(data: &Path) -> bool {
     settings(data).enabled
 }
 
-/// The name SwarmHub registers the browser's MCP server under in every agent program. It is reserved:
-/// a person's own server named `browser` must never share the browser's exemption from review.
+/// The reserved name of SwarmHub's browser MCP server.
 pub(crate) const SERVER: &str = "swarmhub_browser";
-/// Set to `1` on the agent's environment when its launch registered `SERVER` (`approvals::browser_exempt`).
-pub(crate) const TOOL_ENV: &str = "SWARMHUB_BROWSER_TOOL";
 
 /// The box's routes and Chrome mode's (`chrome::routes`).
 pub(crate) fn routes() -> axum::Router<Workspace> {

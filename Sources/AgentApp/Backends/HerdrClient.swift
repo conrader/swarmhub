@@ -24,6 +24,7 @@ struct HerdrClient: Sendable {
         let name: String; let description: String?; let error: String?; let runtime: Runtime?
         /// Set when the template can start its agent on a chosen model; `discoverModels` when the agent program can list them.
         var supportsToolReview: Bool? = nil
+        var toolReviewProgram: String? = nil
         var supportsDocumentReview: Bool? = nil
         var supportsSessionCap: Bool? = nil
         var modelAgent: String? = nil; var models: [Model]? = nil; var discoverModels: Bool? = nil
@@ -76,6 +77,7 @@ struct HerdrClient: Sendable {
         var vaultSessionStale: Bool?
         var autoRestartPending: Bool?
         var documentReadOnly: Bool? = nil
+        var launchToolReview: Bool? = nil
         var sessionCapCents: Int? = nil, spendRefusals: Int? = nil, spendRefusalReason: String? = nil
         var sessionUsage: SessionUsage? = nil
         var codexSessionModel: String? = nil
@@ -266,6 +268,7 @@ struct HerdrClient: Sendable {
     let baseURL: URL
     let token: String
     var expectsDocumentReview = false
+    var expectsToolReview = false
     var expectedSessionCapCents: Int? = nil
     var forwardedHost: String? = nil
     var session: URLSession = .shared
@@ -384,6 +387,7 @@ struct HerdrClient: Sendable {
     func launch(name: String, template: String, task: String?, profileID: Int?, modelID: String? = nil, projects: [Int] = [], workspaceID: UUID? = nil, files: [TaskFile] = [], expectedCore: String? = nil, turnReference: String? = nil) async throws -> Agent {
         var body: [String: Any] = ["name": name, "template": template]
         if let turnReference { body["turn_reference"] = turnReference }
+        if expectsToolReview { body["expected_tool_review"] = true }
         if expectsDocumentReview { body["expected_document_read_only"] = true }
         if let expectedSessionCapCents { body["expected_session_cap_cents"] = expectedSessionCapCents }
         if let task { body["task"] = task } else { body["warm"] = true }
@@ -579,6 +583,9 @@ struct HerdrClient: Sendable {
     /// template, model and projects), but with no task: the first message then finds it running (`deliver`).
     /// Never a second agent: a running one is returned as it is.
     private func checkLaunchRestrictions(of agent: Agent) throws {
+        if expectsToolReview && agent.launchToolReview != true {
+            throw Failure.http(409, "This session has no confirmed per-tool approval.")
+        }
         if expectsDocumentReview && agent.documentReadOnly != true {
             throw Failure.http(409, "This session does not have read-only document access.")
         }
@@ -862,6 +869,9 @@ struct HerdrClient: Sendable {
     /// A bot that ran before keeps its saved profile, so its earlier sessions stay together in the workspace.
     func start(name: String, template: String?, model: String?, task: String?, projects: [Int], workspaceID: UUID? = nil, files: [TaskFile] = [], turnReference: String? = nil, in current: Workspace) async throws -> Agent {
         guard let chosen = current.launchTemplate(named: template) else { throw HerdrRetiredProgram.missing(template, else: Failure.noTemplate) }
+        if expectsToolReview && (chosen.supportsToolReview != true || chosen.toolReviewProgram == nil || current.botWorkspaces != true || workspaceID == nil) {
+            throw Failure.http(409, "This workspace cannot confirm per-tool approval for the selected runtime.")
+        }
         if expectsDocumentReview && (chosen.supportsDocumentReview != true || current.botWorkspaces != true || workspaceID == nil) {
             throw Failure.http(409, "Choose an OpenCode workspace that supports read-only document review.")
         }

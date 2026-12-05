@@ -437,6 +437,10 @@ extension HerdrClient {
         }
         let choice: HerdrHelperPolicy.Tier?
         let autoMode: Bool
+        struct ReviewedRole: Decodable, Equatable {
+            let bot, template, program, core: String
+        }
+        var reviewedRole: ReviewedRole? = nil
         var reviewEveryTool: Bool? = nil
         var documentReadOnly: Bool? = nil
         var sessionCapCents: Int? = nil
@@ -482,6 +486,16 @@ extension HerdrClient {
 
     func setToolReview(_ enabled: Bool, for bot: UUID, existingAgents: [String] = []) async throws -> BotAgentSettings {
         try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", ["review_every_tool": enabled, "existing_agents": existingAgents])
+    }
+
+    func confirmToolReview(for id: UUID, template: String, program: String, core: String) async throws {
+        let bot = id.uuidString.lowercased()
+        let expected = ["bot": bot, "template": template, "program": program, "core": core]
+        let saved: BotAgentSettings = try await post("/api/bot-agent-settings/\(bot)", ["review_every_tool": true, "expected_role": expected])
+        let role = BotAgentSettings.ReviewedRole(bot: bot, template: template, program: program, core: core)
+        guard saved.reviewEveryTool == true, !saved.autoMode, saved.reviewedRole == role else {
+            throw BackendError.unavailable("The workspace did not confirm per-tool approval for this bot and template.")
+        }
     }
 
     func setAutonomy(_ level: String, for bot: UUID) async throws -> BotAgentSettings {

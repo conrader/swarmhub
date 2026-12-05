@@ -2307,7 +2307,9 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
             if self.headers.get("Authorization") != "Bearer " + token:
                 self.send_error(403)
             elif route == "/api/workspace":
-                self.reply(dict(core="qa", agents=[agent], templates=[dict(name="claude", supports_tool_review=True)] if proposals_only else []))
+                self.reply(dict(core="qa", agents=[agent], bot_workspaces=True, templates=[dict(name="reviewed", supports_tool_review=True, tool_review_program="claude")] if proposals_only else []))
+            elif route == "/api/ais" and proposals_only:
+                self.reply(dict(programs=[dict(id="claude", name="Claude", installed=True, template_written=True, how="fixture")]))
             elif route == "/api/project-command-rules":
                 self.reply(rules.copy())
             elif route == "/api/attention":
@@ -2323,7 +2325,8 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 assert body["review_every_tool"] is True
                 tool_reviews.add(self.path.rsplit("/", 1)[1])
-                self.reply(dict(auto_mode=False, review_every_tool=True))
+                assert body["expected_role"] == dict(bot=self.path.rsplit("/", 1)[1], template="reviewed", program="claude", core="qa")
+                self.reply(dict(auto_mode=False, review_every_tool=True, reviewed_role=body["expected_role"]))
                 return
             if self.path == "/api/attention/ci/7/review" and self.headers.get("Authorization") == "Bearer " + token:
                 reviewed.append(7)
@@ -2387,7 +2390,7 @@ def activity_decisions(source_app, named_review_only=False, proposals_only=False
                 if proposals_only:
                     qa_inbox_proposals(window, store, pending[0], decisions, declined_attempts)
                     payment = next(b for b in json.loads(store.read_text())["bots"] if b["name"] == "Payments")
-                    assert not payment.get("requiresToolReview") and payment["id"].lower() not in tool_reviews
+                    assert payment.get("requiresToolReview") and payment["id"].lower() in tool_reviews
                     return
                 if named_review_only:
                     # Watch a named review arrive while the chat remains open on the same request.

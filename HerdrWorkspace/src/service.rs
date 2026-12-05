@@ -1630,6 +1630,16 @@ fn ai_inventory() -> Result<Value, Stop> {
     Ok(json!({"programs": programs, "can_add_ai": true}))
 }
 
+/// Enforce the same installed/added conditions exposed by GET /api/ais.
+pub(crate) async fn review_program_enabled(id: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let Some(program) = PROGRAMS.iter().find(|p| p.id == id && !retired(p)) else { return false };
+        let Ok(places) = Places::from_env() else { return false };
+        places.templates.join(format!("{}.md", program.template)).is_file()
+            && find(program.bin, &search_folders(&places.home)).is_some()
+    }).await.unwrap_or(false)
+}
+
 fn ai_answer(result: Result<Value, Stop>) -> axum::response::Response {
     use axum::response::IntoResponse;
     match result {

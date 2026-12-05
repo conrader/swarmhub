@@ -1382,6 +1382,7 @@ def smoke(hc, bridge, chrome=None):
                 + "os.execv('/usr/bin/python3', ['python3'," + repr(str(fixture)) + "])\n")
             strict_probe.chmod(0o700)
             core_env["SWARMHUB_CLAUDE_BIN"] = str(strict_probe)
+            (root / "claude").symlink_to(strict_probe)
             (templates / "standard-claude.md").write_text(f"---\ndescription: Reviewed Claude\ncommand: {bridge} run-claude --workspace-approvals\n---\n")
             (templates / "standard-codex.md").write_text(f"---\ndescription: Codex\ncommand: {bridge} run-codex\n---\n")
 
@@ -1405,6 +1406,8 @@ def smoke(hc, bridge, chrome=None):
                 "HC_SOCKET": str(socket), "SWARMHUB_ACCESS_TOKEN": token, "SWARMHUB_PORT": port,
                 "SWARMHUB_DATA_DIR": str(root / "workspace"),
                 **({"SWARMHUB_CLAUDE_BIN": str(claude)} if selected_focus == "command-reviewer" else {}),
+                **({"HOME": temp, "XDG_CONFIG_HOME": str(root / "config"), "SWARMHUB_SERVICE_PATH": temp}
+                   if selected_focus == "every-tool-review" else {}),
                 **(dav[0] if dav else {}),
                 **(github[0] if github else {}),
                 **({"SWARMHUB_VAULT_KEY_FILE":str(vault_key)} if vault_key else {}),

@@ -66,7 +66,7 @@ enum HerdrMoveError: LocalizedError {
         case .selectionChanged: "The selected bots changed. Review the bot list and try again."
         case .documentReviewUnavailable: "Choose a standard OpenCode API template on a workspace that supports read-only document review."
         case .sessionCapUnavailable: "Choose a standard OpenCode API template on a workspace that supports session spending limits."
-        case .toolReviewUnavailable: "Choose a standard Claude template on a workspace that supports review before every tool call."
+        case .toolReviewUnavailable: "Choose an available runtime that supports review before every tool call."
         case .aiUnavailable: "The selected AI or model is unavailable on the destination server. Go back and check the connection."
         case .undoUnavailable: "A moved bot’s settings changed. This move can no longer be undone as a group."
         case .undoBusy: "A moved bot is still answering. Wait for the reply to finish, then try Undo again."
@@ -206,7 +206,7 @@ extension AppStore {
                 guard let bot = byID[change.botID] else { continue }
                 try await copyRoleRestrictions(for: bot, to: destinationClient, template: change.after.template, templates: templates)
                 var preference = bot.requiresToolReview
-                if workspace.templates.contains(where: { $0.supportsToolReview != nil }) {
+                if preference != true && workspace.templates.contains(where: { $0.supportsToolReview != nil }) {
                     preference = try await sourceClient.botAgentSettings(for: bot.id).reviewEveryTool ?? preference
                 }
                 try await copyToolReview(preference, for: bot, to: destinationClient, template: change.after.template, templates: templates)
@@ -269,7 +269,7 @@ extension AppStore {
             let canRead = try await destination.workspace().templates.contains { $0.supportsToolReview != nil }
             for (bot, change) in beforeUndo {
                 var current = bot.requiresToolReview
-                if canRead && current != nil { current = try await destination.botAgentSettings(for: bot.id).reviewEveryTool ?? current }
+                if canRead && current == false { current = try await destination.botAgentSettings(for: bot.id).reviewEveryTool ?? current }
                 let original = change.before.template.isEmpty ? herdrMoveDefault(in: templates)?.name : change.before.template
                 try await copyRoleRestrictions(for: bot, to: source, template: original, templates: templates)
                 try await copyToolReview(current, for: bot, to: source, template: original, templates: templates)

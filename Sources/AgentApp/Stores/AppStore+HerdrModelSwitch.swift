@@ -3,6 +3,7 @@ import Foundation
 extension Bot {
     func canSwitch(to template: HerdrClient.Template) -> Bool {
         template.error == nil && (!documentReadOnly || template.supportsDocumentReview == true)
+            && (requiresToolReview != true || template.supportsToolReview == true)
             && (sessionCapCents == nil || template.supportsSessionCap == true)
     }
 }
