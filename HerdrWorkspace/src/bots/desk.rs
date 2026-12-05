@@ -108,6 +108,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
     let cmd = ctx.cmd;
     Ok(match ask {
         Ask::List => Ok(rules::list_text(ctx, &bot)?),
+        Ask::ProjectNote { command } => crate::project_notes::bot_command(ctx.db, key, &bot, command, ctx.now)?,
         Ask::DeliveryRead { id } => ctx.db.query_row(
             "SELECT o.text FROM bot_outbox o JOIN journal t ON t.id=o.task
              JOIN journal l ON l.core_id=t.core_id AND l.address=t.address AND l.created_ms=t.created_ms

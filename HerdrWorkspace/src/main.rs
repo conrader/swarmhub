@@ -62,6 +62,7 @@ mod portable_profiles;
 mod profile_avatars;
 mod profiles;
 mod projects;
+mod project_notes;
 mod pwa;
 mod ci_push;
 mod reactions;
@@ -430,6 +431,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(drive_access::routes())
         .merge(roster_sections::routes())
         .merge(pages::routes())
+        .merge(project_notes::routes())
         .merge(page_share::routes())
         .merge(pdf_assets::routes())
         .merge(search::routes())
