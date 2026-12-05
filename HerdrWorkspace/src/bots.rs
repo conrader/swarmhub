@@ -441,6 +441,8 @@ pub(crate) fn of_launch(db: &Connection, key: &str) -> rusqlite::Result<Who> {
 pub(crate) struct Registration {
     #[serde(default)]
     pub expected_tool_review: bool,
+    #[serde(skip)]
+    pub(crate) verified_role: Option<crate::bot_agent_settings::ReviewedRole>,
     pub id: String,
     pub name: Option<String>,
     pub agent_name: Option<String>,
@@ -568,10 +570,13 @@ pub(crate) fn register(
     if !valid_id(&id) {
         return Ok(Err(Refused::Invalid(ID_SHAPE.into())));
     }
-    if wanted.expected_tool_review {
+    let role = crate::bot_agent_settings::ReviewedRole::load(db, &id)?;
+    if wanted.expected_tool_review || role.is_some() {
         let policy = crate::bot_agent_settings::for_bot(db, &id)?;
-        if !policy.review_every_tool || policy.auto_mode {
-            return Ok(Err(Refused::Invalid("The workspace has not confirmed per-tool approval for this bot.".into())));
+        if !policy.review_every_tool || policy.auto_mode
+            || (wanted.expected_tool_review && (role.is_none() || role != wanted.verified_role))
+        {
+            return Ok(Err(Refused::Invalid(crate::bot_agent_settings::ROLE_UNAVAILABLE.into())));
         }
     }
     let before = one(db, &id)?;
@@ -604,6 +609,11 @@ pub(crate) fn register(
         wanted.template.as_ref(),
         before.as_ref().map(|b| &b.template),
     );
+    if let Some(role) = &role
+        && (template != role.template || (before.is_none() && !wanted.expected_tool_review))
+    {
+        return Ok(Err(Refused::Invalid(crate::bot_agent_settings::ROLE_UNAVAILABLE.into())));
+    }
     let model = keep(wanted.model.as_ref(), before.as_ref().map(|b| &b.model));
     let instructions = keep(
         wanted.instructions.as_ref(),

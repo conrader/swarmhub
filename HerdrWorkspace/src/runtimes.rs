@@ -230,6 +230,8 @@ pub struct Choice {
     supports_tool_review: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_review_program: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_review_command_sha256: Option<String>,
     supports_session_cap: bool,
     supports_document_review: bool,
     name: String,
@@ -364,6 +366,8 @@ impl Catalog {
         Choice {
             supports_tool_review: supports_tool_review(&template.command),
             tool_review_program: tool_review_program(&template.command),
+            tool_review_command_sha256: review_wrapper(&template.command)
+                .then(|| crate::bot_agent_settings::ReviewedRole::command_digest(&template.command)),
             supports_session_cap: api_launch,
             supports_document_review: api_launch,
             name: template.name,
@@ -579,6 +583,16 @@ pub(crate) fn tool_review_program(command: &str) -> Option<&'static str> {
         return None;
     }
     model_agent(command).filter(|agent| matches!(agent, ModelAgent::Claude)).map(ModelAgent::tag)
+}
+
+/// A reviewed role needs the running bridge's wrapper. A same-named executable is insufficient.
+pub(crate) fn review_wrapper(command: &str) -> bool {
+    if tool_review_program(command).is_none() {
+        return false;
+    }
+    let Some(path) = command.split_ascii_whitespace().next().map(std::path::Path::new) else { return false };
+    path.is_absolute() && std::env::current_exe().ok().is_some_and(|exe|
+        path.canonicalize().ok().zip(exe.canonicalize().ok()).is_some_and(|(path, exe)| path == exe))
 }
 
 fn model_agent(command: &str) -> Option<ModelAgent> {

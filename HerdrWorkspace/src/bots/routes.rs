@@ -324,16 +324,34 @@ fn conflict(bot: &Bot, removed: bool) -> Value {
     answer
 }
 
+async fn verify_registration(w: &Workspace, wanted: &mut Registration) -> Result<(), Refusal> {
+    if wanted.expected_tool_review {
+        let role = crate::bot_agent_settings::ReviewedRole::load(
+            &*w.history.db().map_err(storage)?, &wanted.id.to_ascii_lowercase(),
+        ).map_err(storage)?.ok_or_else(|| invalid(crate::bot_agent_settings::ROLE_UNAVAILABLE))?;
+        role.validate(w).await.map_err(|_| invalid(crate::bot_agent_settings::ROLE_UNAVAILABLE))?;
+        wanted.verified_role = Some(role);
+    }
+    Ok(())
+}
+
 async fn sync(State(w): State<Workspace>, bytes: Bytes) -> Response {
-    answered((|| {
-        let (saved, removed) = sync_bots(&w.history, &body(&bytes, SYNC_SHAPE)?)?;
+    answered(async {
+        let mut wanted: Sync = body(&bytes, SYNC_SHAPE)?;
+        if wanted.bots.len() > 200 {
+            return Err(invalid("A server takes at most 200 bots."));
+        }
+        for bot in &mut wanted.bots {
+            verify_registration(&w, bot).await?;
+        }
+        let (saved, removed) = sync_bots(&w.history, &wanted)?;
         // The removal has committed: a removed bot's browser box, network and profile go with it.
         for bot in removed {
             crate::browser_box::finish_bot_removal(w.clone(), bot);
         }
         desk::kick();
         Ok(Json(saved).into_response())
-    })())
+    }.await)
 }
 
 /// Saves the bots and answers the directory. A bot refused for a conflict (`base_revision`) is listed in
@@ -375,23 +393,32 @@ fn sync_bots(history: &crate::history::History, wanted: &Sync) -> Result<(Value,
 }
 
 async fn update(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
-    answered((|| {
-        let bot = update_bot(&w.history, id, &bytes)?;
+    answered(async {
+        let mut wanted: Registration = update_registration(id, &bytes)?;
+        verify_registration(&w, &mut wanted).await?;
+        let bot = save_update(&w.history, &wanted)?;
         desk::kick();
         Ok(Json(json!({"bot":bot})).into_response())
-    })())
+    }.await)
 }
 
-/// Saves the fields of one bot. A conflict (`base_revision`) answers 409 with the bot as the server has it.
-fn update_bot(history: &crate::history::History, id: String, bytes: &[u8]) -> Result<Bot, Refusal> {
+fn update_registration(id: String, bytes: &[u8]) -> Result<Registration, Refusal> {
     let mut wanted: Value = body(bytes, "Send the fields of the bot that change.")?;
     if !wanted.is_object() {
         return Err(invalid("Send the fields of the bot that change."));
     }
     wanted["id"] = id.into();
-    let wanted: Registration = serde_json::from_value(wanted)
-        .map_err(|_| invalid("Send the fields of the bot that change."))?;
-    super::attempt(history, |ctx| save(ctx, &wanted))
+    serde_json::from_value(wanted).map_err(|_| invalid("Send the fields of the bot that change."))
+}
+
+#[cfg(test)]
+fn update_bot(history: &crate::history::History, id: String, bytes: &[u8]) -> Result<Bot, Refusal> {
+    save_update(history, &update_registration(id, bytes)?)
+}
+
+/// A conflict (`base_revision`) answers 409 with the bot's current settings.
+fn save_update(history: &crate::history::History, wanted: &Registration) -> Result<Bot, Refusal> {
+    super::attempt(history, |ctx| save(ctx, wanted))
         .map_err(storage)?
         .map_err(|refused| match refused {
             Refused::Conflict(current) => (StatusCode::CONFLICT, Json(conflict(&current, false))),
