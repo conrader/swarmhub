@@ -5,41 +5,35 @@ import SwiftUI
 struct ChatView: View {
     @EnvironmentObject private var store: MobileStore
     let bot: Bot
-    @State private var draft = ""
     @State private var showsMission = false
     @FocusState private var typing: Bool
 
     private var chat: MobileStore.Chat { store.chats[bot.id] ?? .init() }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if chat.before != nil {
-                        Button("Earlier messages") { Task { await store.loadOlder(bot) } }
-                            .font(.footnote).frame(maxWidth: .infinity)
-                    }
-                    if chat.loaded && chat.lines.isEmpty {
-                        EmptyDestination(title: "No messages yet", symbol: "bubble.left", description: "Write to \(bot.name). Its agent starts on the server if it is not running.")
-                            .padding(.top, 60)
-                    }
-                    ForEach(ChatTimeline.entries(chat.lines)) { entry in
-                        if let day = entry.dayTitle {
-                            DayLine(title: day)
-                        } else if let line = entry.line {
-                            LineView(line: line, time: entry.time) { option, choices in
-                                Task { await store.answer(option, to: choices, from: bot) }
-                            }
-                            .id(line.id)
+        VStack(spacing: 0) {
+            Group {
+                if chat.lines.isEmpty && chat.before == nil {
+                    if let problem = chat.problem {
+                        ContentUnavailableView {
+                            Label("Couldn’t load messages", systemImage: "exclamationmark.triangle")
+                        } description: { Text(problem) } actions: {
+                            Button("Try again") { Task { await store.loadChat(bot) } }
                         }
+                    } else if chat.loaded {
+                        EmptyDestination(title: "No messages yet", symbol: "bubble.left", description: "Write to \(bot.name). Its agent starts on the server if it is not running.")
+                    } else {
+                        ProgressView("Loading messages")
                     }
-                    Color.clear.frame(height: 1).id("end")
+                } else {
+                    ChatTranscriptView(chat: chat, loadOlder: { Task { await store.loadOlder(bot) } },
+                                       answer: { option, choices in Task { await store.answer(option, to: choices, from: bot) } },
+                                       restore: { store.setDraft($0, for: bot) })
+                        .id(chat.session)
                 }
-                .padding(.horizontal, 14).padding(.vertical, 10)
             }
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: chat.lines.count) { _, _ in withAnimation { proxy.scrollTo("end", anchor: .bottom) } }
-            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            composer
         }
         .safeAreaInset(edge: .top) {
             if let mission = store.missions[bot.id], mission.state != "stopped" {
@@ -47,7 +41,6 @@ struct ChatView: View {
                     .buttonStyle(.plain)
             }
         }
-        .safeAreaInset(edge: .bottom) { composer }
         .navigationTitle(bot.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -57,7 +50,7 @@ struct ChatView: View {
             }
         }
         .sheet(isPresented: $showsMission) { MissionView(bot: bot) }
-        .task(id: bot.id) {
+        .task(id: chat.lastCompletedWrite) {
             // The open chat follows its session while it is on screen.
             while !Task.isCancelled {
                 await store.loadChat(bot)
@@ -68,24 +61,22 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(spacing: 6) {
-            if let problem = chat.problem {
+            if let problem = chat.problem, !chat.lines.isEmpty {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message \(bot.name)", text: $draft, axis: .vertical)
+                TextField("Message \(bot.name)", text: Binding(get: { chat.draft }, set: { store.setDraft($0, for: bot) }), axis: .vertical)
                     .lineLimit(1...6).focused($typing)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
                     .accessibilityIdentifier("chat.input")
                 Button {
-                    let text = draft
-                    draft = ""
-                    Task { await store.send(text, to: bot) }
+                    store.submit(chat.draft, to: bot)
                 } label: {
                     Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
                 }
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.sending)
+                .disabled(!chat.canSend(chat.draft))
                 .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
             }
         }
@@ -110,6 +101,7 @@ struct LineView: View {
     let line: ChatLine
     /// The line's time ("14:05"), shown small under it.
     var time: String = ""
+    var restore: ((String) -> Void)? = nil
     let choose: (String, ChatLine.Choices) -> Void
 
     private var stamp: some View {
@@ -130,6 +122,12 @@ struct LineView: View {
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
                     .foregroundStyle(.white)
+                if let delivery = line.delivery {
+                    Text(delivery.label).font(.caption).foregroundStyle(.secondary)
+                    if case .failed = delivery, let restore {
+                        Button("Edit message") { restore(line.text) }.font(.footnote)
+                    }
+                }
                 if !time.isEmpty { stamp }
             }
             .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 40)

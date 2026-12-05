@@ -71,7 +71,7 @@ struct BotListView: View {
             .navigationDestination(for: BotRoute.self) { route in
                 switch route {
                 case .bot(let id):
-                    if let bot = store.bots.first(where: { $0.id == id }) { ChatView(bot: bot) }
+                    if let bot = store.bots.first(where: { $0.id == id }) { ChatView(bot: bot).id(id) }
                 case .helper(let session, let title):
                     HelperTranscriptView(session: session, title: title)
                 }

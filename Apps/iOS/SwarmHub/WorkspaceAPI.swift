@@ -54,15 +54,13 @@ struct WorkspaceAPI: Sendable {
         return request
     }
 
-    func send<T: Decodable>(_ request: URLRequest, as type: T.Type = T.self) async throws -> T {
+    private func response(for request: URLRequest) async throws -> (Data, Int) {
         let (data, response): (Data, URLResponse)
         do { (data, response) = try await session.data(for: request) }
         catch { throw Failure.unreachable(error.localizedDescription) }
         guard let http = response as? HTTPURLResponse else { throw Failure.undecodable }
         switch http.statusCode {
-        case 200..<300:
-            do { return try Self.decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data) }
-            catch { throw Failure.undecodable }
+        case 200..<300: return (data, http.statusCode)
         case 401: throw Failure.unauthorized
         case 403: throw Failure.forbidden
         default:
@@ -71,13 +69,23 @@ struct WorkspaceAPI: Sendable {
         }
     }
 
+    private func decode<T: Decodable>(_ data: Data, as type: T.Type) throws -> T {
+        do { return try Self.decoder.decode(type, from: data.isEmpty ? Data("{}".utf8) : data) }
+        catch { throw Failure.undecodable }
+    }
+
+    func send<T: Decodable>(_ request: URLRequest, as type: T.Type = T.self) async throws -> T {
+        let (data, _) = try await response(for: request)
+        return try decode(data, as: type)
+    }
+
     func get<T: Decodable>(_ path: String, as type: T.Type = T.self, timeout: TimeInterval = 20) async throws -> T {
         try await send(request(path, timeout: timeout), as: type)
     }
 
-    func post<T: Decodable>(_ path: String, json: Any, as type: T.Type = T.self) async throws -> T {
+    func post<T: Decodable>(_ path: String, json: Any, timeout: TimeInterval = 20, as type: T.Type = T.self) async throws -> T {
         let body = try JSONSerialization.data(withJSONObject: json, options: [.fragmentsAllowed])
-        return try await send(request(path, method: "POST", body: body), as: type)
+        return try await send(request(path, method: "POST", body: body, timeout: timeout), as: type)
     }
 
     private struct ErrorBody: Decodable { let error: String }
@@ -139,13 +147,21 @@ struct WorkspaceAPI: Sendable {
         let _: Empty = try await post("/api/approvals/\(Self.segment(id))", json: decision)
     }
 
-    func message(_ agent: Agent, core: String, text: String) async throws {
-        let _: Empty = try await post("/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/messages",
-                                      json: ["text": text, "expected_core": core])
+    func message(_ agent: Agent, core: String, text: String) async throws -> MessageReceipt {
+        let body = try JSONSerialization.data(withJSONObject: ["text": text, "expected_core": core])
+        let path = "/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/messages"
+        // Held sends can wait 75 seconds on the server before typing begins.
+        let (data, status) = try await response(for: request(path, method: "POST", body: body, timeout: 180))
+        if status == 202 {
+            var receipt = (try? decode(data, as: MessageReceipt.self)) ?? MessageReceipt()
+            receipt.queued = true
+            return receipt
+        }
+        return try decode(data, as: MessageReceipt.self)
     }
 
     /// Starts an agent; `body` is the JSON of `MobileStore.launchBody`.
-    func launch(_ body: Data) async throws -> Launched { try await send(request("/api/agents", method: "POST", body: body)) }
+    func launch(_ body: Data) async throws -> Launched { try await send(request("/api/agents", method: "POST", body: body, timeout: 180)) }
 
     func changeMission(bot: String, _ action: String) async throws {
         let _: Empty = try await post("/api/bots/\(Self.segment(bot))/mission/\(action)", json: [String: String]())
@@ -247,7 +263,7 @@ struct Profile: Decodable, Sendable {
     var sessions: [SessionRef] = []
 }
 
-struct HistoryPage: Decodable, Sendable {
+struct HistoryPage: Decodable, Sendable, Equatable {
     struct Item: Decodable, Sendable, Equatable, Identifiable {
         let id: Int
         let kind: String
@@ -341,7 +357,37 @@ struct Approvals: Decodable, Sendable {
     let pending: [Pending]
 }
 
+struct MessageReceipt: Decodable, Sendable {
+    var taskId: Int?
+    var queued: Bool?
+    var started: Bool?
+    var status: String?
+
+    var delivery: MessageDelivery {
+        if queued == true { return .queued }
+        if started == false { return .uncertain("The server did not observe the turn starting.") }
+        if started == true || status != nil || taskId != nil { return .accepted }
+        return .uncertain("The server returned no delivery confirmation.")
+    }
+}
+
 struct Launched: Decodable, Sendable {
+    var taskId: Int?
+    var openCodeFirstTask: String?
+    var delivery: MessageDelivery {
+        switch openCodeFirstTask {
+        case "uncertain": return .uncertain("The bot did not confirm its first message.")
+        case "not_sent": return .failed(firstMessage?.reason ?? "The bot did not accept its first message.")
+        case "submitted": return .accepted
+        default:
+            switch firstMessage?.sent {
+            case true: return .accepted
+            case false: return .failed(firstMessage?.reason ?? "The bot did not accept its first message.")
+            default: return .uncertain("The bot started without confirming its first message.")
+            }
+        }
+    }
+
     struct FirstMessage: Decodable, Sendable { let sent: Bool; var reason: String? = nil }
     let address: String
     let createdMs: Int64

@@ -13,6 +13,10 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var choices: Choices? = nil
     /// The line has not reached the agent (yet).
     var pending: Bool = false
+    var delivery: MessageDelivery? = nil
+    /// Retain the identity of a local bubble when its journal row arrives.
+    var localID: String? = nil
+    var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
         let prompt: String
@@ -45,7 +49,9 @@ enum Transcript {
         let id = "h\(item.id)"
         switch item.kind {
         case "task":
-            return task(item.text, id: id, at: item.atMs, state: item.state)
+            var line = task(item.text, id: id, at: item.atMs, state: item.state)
+            if line?.role == .person { line?.delivery = MessageDelivery(journalState: item.state) }
+            return line
         case "reply":
             let (text, choices) = reply(item.text)
             guard !text.isEmpty || choices != nil else { return nil }

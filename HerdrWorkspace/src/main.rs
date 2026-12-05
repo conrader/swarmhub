@@ -1088,6 +1088,7 @@ struct Launch {
 
 #[derive(serde::Serialize)]
 struct CreatedLaunch {
+    task_id: i64,
     #[serde(flatten)]
     terminal: core::Terminal,
     core: String,
@@ -1522,6 +1523,7 @@ async fn launch_agent(
                     });
                 }
                 Ok(CreatedLaunch {
+                    task_id: record,
                     start: warm::Start::of(&w.history, &terminal),
                     terminal,
                     core: hello.core.id,
@@ -1869,10 +1871,17 @@ async fn send_message(
     if queued {
         return Ok((
             StatusCode::ACCEPTED,
-            Json(json!({"status":null,"started":null,"queued":true})),
+            Json(json!({"task_id":record,"status":null,"started":null,"queued":true})),
         ).into_response());
     }
-    Ok(Json(action.await.map_err(|_| Failure::Uncertain)??).into_response())
+    #[derive(serde::Serialize)]
+    struct MessageReceipt {
+        task_id: i64,
+        #[serde(flatten)]
+        delivery: core::Delivery,
+    }
+    let delivery = action.await.map_err(|_| Failure::Uncertain)??;
+    Ok(Json(MessageReceipt { task_id: record, delivery }).into_response())
 }
 
 async fn deliver_task(

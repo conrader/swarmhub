@@ -1934,6 +1934,18 @@ def smoke(hc, bridge, chrome=None):
                 finally:
                     foreign.close()
                 core = state["core"]
+                if selected_focus == "phone-delivery-receipts":
+                    launched = request("/api/agents", {"name":"phone-receipt", "template":"fixture",
+                                                       "task":"first receipt fixture"}, status=201)
+                    key = f"{launched['address']}/{launched['created_ms']}"
+                    history = f"/api/history/{core}/{key}"
+                    until(lambda: any(row["id"] == launched["task_id"] and row["kind"] == "task"
+                                      and row["state"] == "sent" for row in request(history)["items"]))
+                    delivered = request(f"/api/agents/{key}/messages", {"text":"second receipt fixture"})
+                    assert delivered["task_id"] != launched["task_id"]
+                    assert any(row["id"] == delivered["task_id"] and row["text"] == "second receipt fixture"
+                               for row in request(history)["items"])
+                    return
                 expected_templates = {
                     "fixture": False, "invalid": True, "claude-fixture": False, "approval-fixture": False, "codex-fixture": False,
                     "gemini-fixture": False, "gemini-unsigned": False,
