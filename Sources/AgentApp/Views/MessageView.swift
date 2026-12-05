@@ -69,7 +69,11 @@ struct MessageView: View {
                     Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
                 }
                 if let caption = SteerCopy.caption(message) {
-                    Label(caption, systemImage: "arrow.turn.down.right").font(.caption2).foregroundStyle(.secondary)
+                    if message.failedSteerRecipient != nil {
+                        Label(TurnKey.notSentLabel, systemImage: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(AppColor.failure)
+                    } else {
+                        Label(caption, systemImage: "arrow.turn.down.right").font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
                 if showsHeading {
                     HStack(spacing: 6) {

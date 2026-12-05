@@ -138,10 +138,30 @@ actor EndingBackend: AgentBackend {
     #expect(eof.state == .incomplete && eof.round == .continues)
     #expect(TurnOutcome.classify(.endedWithoutTerminal).state == .incomplete && TurnOutcome.classify(.failedByAgent("x")).round == .continues)
     // Footers.
-    #expect(TurnOutcome.footer(state: .notSent, why: "offline", ambiguous: false, empty: true) == "Not sent (offline)")
+    #expect(TurnOutcome.footer(state: .notSent, why: "offline", ambiguous: false, empty: true) == "Message wasn’t sent (offline)")
     #expect(TurnOutcome.footer(state: .notSent, why: "timeout", ambiguous: true, empty: true) == "Not confirmed (timeout) — the bot may have it")
     #expect(TurnOutcome.footer(state: .incomplete, why: nil, ambiguous: false, empty: false) == "Incomplete")
     #expect(TurnOutcome.footer(state: .stopped, why: nil, ambiguous: false, empty: true) == "Stopped" && TurnOutcome.footer(state: .stopped, why: nil, ambiguous: false, empty: false) == nil)
     #expect(TurnOutcome.footer(state: .finished, why: "later", ambiguous: false, empty: true) == "Delivered with a later message")
     #expect(TurnOutcome.footer(state: .finished, why: nil, ambiguous: false, empty: false) == nil && TurnOutcome.footer(state: nil, why: nil, ambiguous: false, empty: true) == nil)
+}
+
+@Test func taskRefusalsDistinguishHistoryStorageFromAnUnconfirmedWrite() {
+    let storage = Data(#"{"error":"The workspace could not access its saved history. Check the workspace server."}"#.utf8)
+    let refusal = Data(#"{"error":"The bot never got ready","outcome":"not_sent"}"#.utf8)
+    let unknown = Data(#"{"error":"The response was lost","outcome":"unconfirmed"}"#.utf8)
+    let plain = Data(#"{"error":"Gateway unavailable"}"#.utf8)
+    for (body, confirmed) in [(storage, true), (refusal, true), (unknown, false), (plain, false)] {
+        let error = HerdrClient.failure(status: 500, body: body, sendingTask: true)
+        let outcome = TurnOutcome.classify(.error(error))
+        #expect(outcome.state == .notSent && outcome.ambiguous == !confirmed)
+    }
+    #expect(TurnOutcome.classify(.error(HerdrClient.failure(status: 500, body: storage))).ambiguous)
+
+    var follower = HerdrTurnFollower(after: 10, submittedText: "question")
+    follower.take(rows: [.init(id: 11, kind: "task", text: "somebody else’s task", state: "not_sent")])
+    #expect(follower.judgeSaved(now: ContinuousClock.now) == .waiting)
+    follower.take(rows: [.init(id: 12, kind: "task", text: "question", state: "not_sent", detail: "The agent never started.")])
+    let verdict = follower.judgeSaved(now: ContinuousClock.now)
+    #expect(verdict == .failed(.notDelivered("The agent never started.")))
 }

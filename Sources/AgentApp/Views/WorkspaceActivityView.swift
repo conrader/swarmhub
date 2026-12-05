@@ -127,10 +127,10 @@ extension AppStore {
             }
         }
         let last = conversation.messages.last(where: { $0.role == .assistant })
-        if let last, last.needsTurnAttention {
-            let turn = AttentionMark.turn(last, in: chat)
-            if !isDismissed(turn) { pending.clearable = [turn] }
-            offer(turn, last.turnAttentionDetail)
+        for row in attentionCache.turnAttentionRows(in: chat) {
+            let turn = AttentionMark.turn(row, in: chat)
+            if !isDismissed(turn) { pending.clearable.append(turn) }
+            offer(turn, row.turnAttentionDetail)
         }
         pending.chatAction = action?.mark
         var detail = action?.detail

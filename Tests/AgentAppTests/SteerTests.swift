@@ -84,12 +84,27 @@ import Testing
     #expect(await backend.calls.all == ["send:go", "steer-failed:shorter"], "no Stop")
     let bubble = try #require(bot.messages.first { $0.content == "shorter" })
     #expect(store.canSendAsNextMessage(bubble), "Send as next message is offered")
+    #expect(bubble.failedSteerRecipient == bot.id && store.hasConfirmedSendFailure(bot))
     #expect(store.anyTurnRunning && bot.messages[1].turnState == .incomplete, "the answer keeps streaming")
     let original = bot.messages[1]
     await backend.emit(.token("More."))
     try await waitUntil { original.content == "Before. More." }
     #expect(bot.messages[1] === original && bot.messages[2] === bubble)
     store.stop(); try await waitUntil { !store.anyTurnRunning }
+    #expect(store.hasConfirmedSendFailure(bot))
+}
+
+@MainActor @Test func anUnconfirmedLiveFollowUpOffersNoSendAgainActionOrFailureBadge() async throws {
+    let backend = ScriptedTurnBackend(steerFails: true, steerError: .http(502, "lost response"))
+    let (store, bot) = steerStore(backend)
+    try await startSteerableTurn(store, backend, running: false)
+    #expect(store.send(text: "shorter"))
+    try await waitUntil { bot.messages.contains { $0.metadata[SteerKey.steer] == "uncertain" } }
+    let bubble = try #require(bot.messages.first { $0.content == "shorter" })
+    #expect(SteerCopy.caption(bubble) == "Delivery unconfirmed")
+    #expect(!store.canSendAsNextMessage(bubble) && !store.hasConfirmedSendFailure(bot))
+    store.stop()
+    try await waitUntil { !store.anyTurnRunning }
 }
 
 // MARK: D5 order on screen

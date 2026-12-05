@@ -46,12 +46,13 @@ private struct PinnedBotTile: View {
     let requestDelete: () -> Void
     @State private var hovering = false
 
-    // The badge reads the newest reply's state, which publishes on the attention cache.
+    // Delivery and attention changes publish on the attention cache.
     var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
 
     @ViewBuilder private var content: some View {
         let selected = !store.showOnlyAttention && store.selectedBot?.id == bot.id && store.selectedGroup == nil && store.openHerdrHelper?.botID != bot.id
         let coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
+        let failed = store.hasConfirmedSendFailure(bot)
         let main = store.herdrMainBotLabel(bot)
         Button { store.openAndFocusComposer(.bot(bot)) } label: {
             PinnedTileFrame(name: bot.name, unread: bot.isUnread, selected: selected, hovering: hovering) {
@@ -63,16 +64,12 @@ private struct PinnedBotTile: View {
                         }
                     }
                     .overlay(alignment: .bottomTrailing) {
-                        if attention {
-                            Circle().fill(AppColor.clay).frame(width: SidebarMetrics.badge, height: SidebarMetrics.badge)
-                                .overlay(Circle().stroke(selected ? AppColor.selection : AppColor.sidebar, lineWidth: 2))
-                                .offset(x: 2, y: 2).accessibilityHidden(true)
-                        }
+                        SidebarBotBadge(failed: failed, needsAttention: attention, attentionColor: AppColor.clay, selected: selected)
                     }
             }.onHover { hovering = $0 }
         }.buttonStyle(.plain)
             .accessibilityLabel([bot.name, "pinned", main, store.isBrowserBot(bot) ? BrowserBotBadge.label : nil, coding ? "coding agent active" : nil].compactMap { $0 }.joined(separator: ", "))
-            .accessibilityValue([store.isSleeping(bot) ? "Sleeping" : nil, attention ? "Needs attention" : nil, bot.isUnread ? "Unread" : nil].compactMap { $0 }.joined(separator: ", "))
+            .accessibilityValue(SidebarBotBadge.accessibilityValue(sleeping: store.isSleeping(bot), unread: bot.isUnread, attention: attention, failed: failed))
             .accessibilityAddTraits(selected ? .isSelected : [])
             .contextMenu { SidebarChatMenu(chat: .bot(bot), askNewSection: askNewSection, requestDelete: requestDelete) }
     }

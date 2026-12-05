@@ -80,6 +80,33 @@ private struct UnreadDot: View {
     var body: some View { Circle().fill(.tint).frame(width: 8, height: 8).accessibilityHidden(true) }
 }
 
+struct SidebarBotBadge: View {
+    let failed: Bool
+    let needsAttention: Bool
+    let attentionColor: Color
+    let selected: Bool
+
+    static func accessibilityValue(sleeping: Bool, unread: Bool, attention: Bool, failed: Bool) -> String {
+        [sleeping ? "Sleeping" : nil, unread ? "Unread" : nil, attention ? "Needs attention" : nil,
+         failed ? TurnKey.notSentLabel : nil].compactMap { $0 }.joined(separator: ", ")
+    }
+
+    var body: some View {
+        if failed || needsAttention {
+            Circle().fill(failed ? AppColor.failure : attentionColor)
+                .frame(width: SidebarMetrics.badge, height: SidebarMetrics.badge)
+                .overlay {
+                    if failed {
+                        Image(systemName: "exclamationmark")
+                            .font(.system(size: 7, weight: .bold)).foregroundStyle(AppColor.sidebar)
+                    }
+                }
+                .overlay(Circle().stroke(selected ? AppColor.selection : AppColor.sidebar, lineWidth: failed ? 1 : 2))
+                .offset(x: 2, y: 2).accessibilityHidden(true)
+        }
+    }
+}
+
 /// A bot in the sidebar: its mark (with a badge when it needs attention), name, latest-message line and context actions.
 struct BotRow: View {
     @EnvironmentObject private var store: AppStore
@@ -89,11 +116,12 @@ struct BotRow: View {
     var askNewSection: (UUID?) -> Void = { _ in }
     var headerInset: CGFloat = 0
     @State private var hovering = false
-    // The badge reads the newest reply's state, which publishes on the attention cache.
+    // Delivery and attention changes publish on the attention cache.
     var body: some View { AttentionObserving(cache: store.attentionCache) { content } }
 
     @ViewBuilder private var content: some View {
         let answering = store.isAnswering(bot), coding = store.hasActiveCodingAgent(bot), attention = store.needsAttention(bot)
+        let failed = store.hasConfirmedSendFailure(bot)
         let main = store.herdrMainBotLabel(bot)
         // Sample bots say so instead of showing their canned last message.
         let fragment = { (now: Date) in
@@ -118,11 +146,7 @@ struct BotRow: View {
                 BotAvatar(bot: bot, size: SidebarMetrics.mark, motion: .list, isWorking: answering, isHovered: hovering,
                           probe: "sidebar", hasActiveCodingAgent: coding, isBrowserBot: store.isBrowserBot(bot))
                     .overlay(alignment: .bottomTrailing) {
-                        if attention {
-                            Circle().fill(AppColor.caution).frame(width: SidebarMetrics.badge, height: SidebarMetrics.badge)
-                                .overlay(Circle().stroke(selected ? AppColor.selection : AppColor.sidebar, lineWidth: 2))
-                                .offset(x: 2, y: 2).accessibilityHidden(true)
-                        }
+                        SidebarBotBadge(failed: failed, needsAttention: attention, attentionColor: AppColor.caution, selected: selected)
                     }
                 // Re-read the phase during a pause in text, even when no stream event arrives (`SidebarClock`, every 5 s).
                 if answering {
@@ -136,9 +160,8 @@ struct BotRow: View {
                 if bot.isUnread { UnreadDot().offset(y: headerInset > 0 ? 9 : 0) }
             }.modifier(RowChrome(selected: selected, hovering: hovering)).onHover { hovering = $0 }
         }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityValue([store.isSleeping(bot) ? "Sleeping" : nil, bot.isUnread ? "Unread" : nil, attention ? "Needs attention" : nil].compactMap { $0 }.joined(separator: ", ")).contextMenu {
-            SidebarChatMenu(chat: .bot(bot), askNewSection: askNewSection) { botToDelete = bot }
-        }
+            .accessibilityValue(SidebarBotBadge.accessibilityValue(sleeping: store.isSleeping(bot), unread: bot.isUnread, attention: attention, failed: failed))
+            .contextMenu { SidebarChatMenu(chat: .bot(bot), askNewSection: askNewSection) { botToDelete = bot } }
     }
 }
 

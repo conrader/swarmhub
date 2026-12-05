@@ -11,6 +11,7 @@ struct HerdrTurnFollower: Sendable {
 
     /// The newest saved row and tool call before the turn: its own are the ones after those.
     let after: Int, afterTool: UInt64
+    let submittedText: String?
     var quietLimit: Duration = .seconds(45)
     /// After a reply with a steered message still unanswered: how long the agent may stay idle before the turn is over.
     var settle: Duration = .seconds(5)
@@ -39,8 +40,10 @@ struct HerdrTurnFollower: Sendable {
     private var loginPrompt: HerdrClient.AgentRef?
     private var nextLoginCheck: ContinuousClock.Instant?
 
-    init(after: Int, afterTool: UInt64 = 0, quietLimit: Duration = .seconds(45), program: String? = nil, starting: Bool = false) {
+    init(after: Int, afterTool: UInt64 = 0, quietLimit: Duration = .seconds(45), program: String? = nil, starting: Bool = false,
+         submittedText: String? = nil) {
         self.after = after; self.afterTool = afterTool; self.quietLimit = quietLimit; self.program = program; self.starting = starting
+        self.submittedText = submittedText
     }
 
     /// The newest saved row this turn has seen, to resume a stream from.
@@ -138,7 +141,12 @@ struct HerdrTurnFollower: Sendable {
     mutating func judgeSaved(now: ContinuousClock.Instant) -> Verdict {
         let replies = replies, tasks = rows.values.filter(\.reachedAgent).count, answered = answered
         // A message the bridge kept for an agent that was still starting, and then gave up: it was never typed.
-        if replies.isEmpty, let lost = rows.values.first(where: \.wasNotSent) { return .failed(.notDelivered(lost.detail.flatMap { $0.isEmpty ? nil : $0 })) }
+        if replies.isEmpty, rows.values.contains(where: \.wasNotSent) {
+            let matching = rows.values.filter { row in row.kind == "task" && (submittedText == nil || row.text == submittedText) }
+            if matching.count == 1, let lost = matching.first, lost.wasNotSent {
+                return .failed(.notDelivered(lost.detail.flatMap { $0.isEmpty ? nil : $0 }))
+            }
+        }
         if !replies.isEmpty {
             if replies.count >= max(tasks, 1) { return .reply(answered) }
             if replies.count != repliesSeen { repliesSeen = replies.count; settleSince = now; steps.append(.partial(answered)); wantsAgentNow = true }

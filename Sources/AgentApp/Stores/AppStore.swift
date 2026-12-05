@@ -526,12 +526,19 @@ import UserNotifications
 
     /// Writes at once and waits. For terminate, an update relaunch, and a save the caller checks right after
     /// (`turns.saveFailing`): those order store.json before the runtime ledger or undo a change that did not save.
-    func saveNow() {
+    @discardableResult func saveNow() -> String? {
         pendingSave?.cancel(); pendingSave = nil
-        guard persistenceEnabled else { return }
+        guard persistenceEnabled else { return nil }
         saveSequence += 1; let sequence = saveSequence
-        do { try storeWriter.write(storeSnapshot()); applySaveOutcome(sequence, failure: nil) }
-        catch { applySaveOutcome(sequence, failure: error.localizedDescription) }
+        do {
+            try storeWriter.write(storeSnapshot())
+            applySaveOutcome(sequence, failure: nil)
+            return nil
+        } catch {
+            let failure = error.localizedDescription
+            applySaveOutcome(sequence, failure: failure)
+            return failure
+        }
     }
 
     var hasPendingSave: Bool { pendingSave != nil }
@@ -725,7 +732,16 @@ import UserNotifications
         turn.goalAttempt = user.metadata[GoalKey.attempt].flatMap(UUID.init(uuidString:))
         assistant.metadata[GoalKey.attempt] = user.metadata[GoalKey.attempt]
         // The sent row and its reply placeholder are on disk before the message can reach the server.
-        objectWillChange.send(); saveNow()
+        objectWillChange.send()
+        if let failure = saveBeforeSending() {
+            let outcome = finishTurn(.error(failure), assistant: assistant, bot: bot, in: conversation)
+            if let attempt = turn.goalAttempt {
+                settleGoalTurn(in: bot, attempt: attempt, row: assistant, outcome: outcome, waitingForPerson: false)
+            }
+            endTurn(turn.token)
+            save()
+            return true
+        }
         let streamToken = turn.token
         let history = chatHistory(conversation, upTo: conversation.messages.contains { $0 === user } ? user : nil, excluding: assistant, inlineFiles: !herdr)
         turn.task = Task { [weak self] in
@@ -734,6 +750,11 @@ import UserNotifications
         }
         return true
     }
+
+    func saveBeforeSending() -> BackendError? {
+        saveNow().map { .unavailable("Could not save this message in chat history. \($0)") }
+    }
+
     func notifyIfNeeded(bot: Bot, message: String) {
         guard !SilentReply.isSilent(message), Bundle.main.bundleIdentifier != nil, bot.notificationsEnabled, UserDefaults.standard.bool(forKey: "notifications"), let app = NSApp, !app.isActive else { return }
         let content = UNMutableNotificationContent(); content.title = bot.name; content.body = String(message.prefix(140)); content.sound = .default

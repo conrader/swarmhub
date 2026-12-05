@@ -427,7 +427,8 @@ extension AppStore {
 
     /// How long to wait before a turn that provably never started is sent again; nil when it is not sent again.
     func sendRetryDelay(after end: TurnEnd, failures: Int) -> Duration? {
-        guard failures < sendRetryDelays.count, case .error(let error) = end, Self.isTransient(error) else { return nil }
+        guard failures < sendRetryDelays.count, case .error(let error) = end,
+              Self.isTransient(error), !TurnOutcome.classify(end).ambiguous else { return nil }
         return sendRetryDelays[failures]
     }
 

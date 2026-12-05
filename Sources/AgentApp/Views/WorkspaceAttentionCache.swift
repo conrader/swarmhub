@@ -23,7 +23,7 @@ struct WorkspaceAttentionSnapshot {
 }
 
 /// The Needs Attention snapshot, rebuilt only when one of its inputs changed. It watches each bot's and group's own
-/// publishers (kept across rebuilds), the newest reply of each, and the store itself, whose own state (dismissals,
+/// publishers (kept across rebuilds), their newest replies and delivery states, and the store itself, whose own state (dismissals,
 /// prompts, running turns, saved requests) has no finer publisher. A change of a nested model publishes on this
 /// cache, never on the store: the views that show attention observe it (`AttentionObserving`).
 @MainActor final class WorkspaceAttentionCache: ObservableObject {
@@ -38,6 +38,7 @@ struct WorkspaceAttentionSnapshot {
     /// Every subscription made so far (tests: a rebuild makes none).
     private(set) var subscribed = 0
     private var cardIndexes: [UUID: OpenCardIndex] = [:]
+    private var turnIndexes: [UUID: TurnIndex] = [:]
     /// Whether each open choice has closed (`ChoiceLifecycle`), and what it was read from.
     private var closedCards: [String: (stamp: String, closed: Bool)] = [:]
 
@@ -50,6 +51,14 @@ struct WorkspaceAttentionSnapshot {
         /// The newest reply's, while it is the newest.
         weak var reply: ChatMessage?
         var replySinks: [AnyCancellable] = []
+        var deliverySinks: [ObjectIdentifier: [AnyCancellable]] = [:]
+        var deliveryRevision: Int?
+    }
+
+    private struct TurnIndex {
+        weak var owner: AnyObject?
+        let revision: Int
+        let rows: [ChatMessage]
     }
 
     /// Metadata a streaming reply rewrites on every tool or status event; the snapshot never reads it
@@ -96,6 +105,47 @@ struct WorkspaceAttentionSnapshot {
         ]
     }
 
+    /// Keep confirmed failures discoverable after other replies arrive. Index on
+    /// history changes, and observe only rows whose delivery can still change.
+    private func deliveryRows(in chat: SidebarChat) -> TurnIndex {
+        let owner: AnyObject, revision: Int, messages: [ChatMessage]
+        switch chat {
+        case .bot(let bot): (owner, revision, messages) = (bot, bot.historyRevision, bot.messages)
+        case .group(let group): (owner, revision, messages) = (group, group.historyRevision, group.messages)
+        }
+        if let index = turnIndexes[chat.id], index.owner === owner, index.revision == revision { return index }
+        let newest = messages.last { $0.role == .assistant }
+        let rows = messages.reversed().filter {
+            if $0.role == .assistant { return $0 === newest || $0.isStreaming || $0.turnState == .notSent }
+            return $0.role == .user && ($0.metadata[SteerKey.steer] == "sent" || $0.failedSteerRecipient != nil)
+        }
+        let index = TurnIndex(owner: owner, revision: revision, rows: rows)
+        turnIndexes[chat.id] = index
+        return index
+    }
+
+    func turnAttentionRows(in chat: SidebarChat) -> [ChatMessage] {
+        let rows = deliveryRows(in: chat).rows
+        let newest = rows.first { $0.role == .assistant }
+        return rows.filter { $0.isConfirmedSendFailure || ($0 === newest && $0.needsTurnAttention) }
+    }
+
+    private func watchDelivery(in chat: SidebarChat, watch: inout Watch) {
+        let index = deliveryRows(in: chat)
+        guard watch.deliveryRevision != index.revision else { return }
+        watch.deliveryRevision = index.revision
+        var sinks: [ObjectIdentifier: [AnyCancellable]] = [:]
+        for row in index.rows where row !== watch.reply {
+            let identity = ObjectIdentifier(row)
+            sinks[identity] = watch.deliverySinks[identity] ?? [
+                self.watch(row.$turnState), self.watch(row.$isStreaming),
+                self.watch(row.$metadata.map { [$0[TurnKey.ambiguous], $0[TurnKey.why], $0[SteerKey.steer], $0[SteerKey.failedRecipient]] }
+                    .removeDuplicates())
+            ]
+        }
+        watch.deliverySinks = sinks
+    }
+
     /// Subscribes to the chats new since the last build; keeps the rest.
     private func watchInputs() {
         var live: [UUID: Watch] = [:]
@@ -106,12 +156,14 @@ struct WorkspaceAttentionSnapshot {
             }
             if bot.isHidden {
                 watch.shown = nil; watch.reply = nil; watch.replySinks = []
+                watch.deliverySinks = [:]; watch.deliveryRevision = nil
             } else {
                 if watch.shown == nil {
                     watch.shown = [self.watch(bot.$messages), self.watch(bot.$goal), self.watch(bot.$sampleDecision),
                                    self.watch(bot.$sampleWalkthrough), self.watch(bot.$manualUnread), self.watch(bot.$unreadCount)]
                 }
                 watchReply(bot.messages, in: &watch)
+                watchDelivery(in: .bot(bot), watch: &watch)
             }
             live[bot.id] = watch
         }
@@ -120,12 +172,14 @@ struct WorkspaceAttentionSnapshot {
             if watch.always.isEmpty { watch.always = [self.watch(group.$isHidden)] }
             if group.isHidden {
                 watch.shown = nil; watch.reply = nil; watch.replySinks = []
+                watch.deliverySinks = [:]; watch.deliveryRevision = nil
             } else {
                 if watch.shown == nil {
                     watch.shown = [self.watch(group.$name), self.watch(group.$memberIDs), self.watch(group.$messages),
                                    self.watch(group.$manualUnread), self.watch(group.$unreadCount)]
                 }
                 watchReply(group.messages, in: &watch)
+                watchDelivery(in: .group(group), watch: &watch)
             }
             live[group.id] = watch
         }
@@ -178,6 +232,7 @@ struct WorkspaceAttentionSnapshot {
         inputs = inboxes
         let live = Set(store.bots.map(\.id) + store.groups.map(\.id))
         cardIndexes = cardIndexes.filter { live.contains($0.key) }
+        turnIndexes = turnIndexes.filter { live.contains($0.key) }
         let result = WorkspaceAttentionSnapshot(store.workspaceActivity(inboxes: inboxes), store: store)
         cached = result
         builds += 1
