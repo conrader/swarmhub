@@ -34,6 +34,7 @@ pub(crate) const NOT_PAIRED: &str =
 pub(crate) const DENIED: &str = "The pairing was not allowed in the SwarmHub app.";
 const BAD_FIRST: &str = "The extension must say hello or pair first.";
 const BAD_MAC: &str = "The Mac's name must be 1 to 64 characters.";
+const DISABLED: &str = "The browser is disabled on this server.";
 const NOT_SAVED: &str = "The pairing could not be saved on this server.";
 const HOLDER_CHANGED: &str =
     "The browser moved to another bot while the pairing waited. Pair again in the SwarmHub app.";
@@ -261,7 +262,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
                 return refuse(socket, Code::BadFirst, BAD_MAC).await;
             }
             let WaitingPairing { name, receipt, expiry, request, answer } =
-                match begin_pairing(&w, &code, &mac, holder.as_ref()) {
+                match begin_pairing(&w, &code, &mac, holder.as_ref()).await {
                     Ok(pairing) => pairing,
                     Err((code, reason)) => return refuse(socket, code, &reason).await,
                 };
@@ -289,7 +290,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             if !allowed {
                 return refuse(socket, Code::Denied, DENIED).await;
             }
-            let token = match finish_pairing(&w, &receipt, &mac) {
+            let token = match finish_pairing(&w, &receipt, &mac).await {
                 Ok(token) => token,
                 Err((code, reason)) => return refuse(socket, code, &reason).await,
             };
@@ -317,15 +318,22 @@ struct WaitingPairing {
     answer: tokio::sync::oneshot::Receiver<bool>,
 }
 
-fn begin_pairing(
+async fn begin_pairing(
     w: &Workspace,
     code: &str,
     mac: &str,
     expected: Option<&ExpectedHolder>,
 ) -> Result<WaitingPairing, Refusal> {
     let unavailable = || (Code::Unavailable, UNAVAILABLE.to_owned());
+    let data = crate::browser_box::data(w);
+    let _setup = crate::browser_box::setup::lifecycle_guard(data, false)
+        .await
+        .map_err(|_| unavailable())?;
+    if !crate::browser_box::enabled(data) {
+        return Err((Code::Unavailable, DISABLED.to_owned()));
+    }
     let db = w.history.db().map_err(|_| unavailable())?;
-    let (scope, name) = pairing::scope(&db, crate::browser_box::data(w))
+    let (scope, name) = pairing::scope(&db, data)
         .map_err(|_| unavailable())?
         .ok_or_else(|| (Code::NoHolder, crate::browser_box::not_holder(None)))?;
     if expected.is_some_and(|expected| expected.bot != scope.bot || expected.name != name) {
@@ -338,18 +346,28 @@ fn begin_pairing(
     Ok(WaitingPairing { name, receipt, expiry, request, answer })
 }
 
-fn finish_pairing(w: &Workspace, receipt: &str, mac: &str) -> Result<String, Refusal> {
+async fn finish_pairing(w: &Workspace, receipt: &str, mac: &str) -> Result<String, Refusal> {
     let unavailable = || (Code::Unavailable, UNAVAILABLE.to_owned());
+    let data = crate::browser_box::data(w);
+    let _setup = crate::browser_box::setup::lifecycle_guard(data, false)
+        .await
+        .map_err(|_| unavailable())?;
     let db = w.history.db().map_err(|_| unavailable())?;
     let changed = || (Code::HolderChanged, HOLDER_CHANGED.to_owned());
-    let (scope, _) = pairing::scope(&db, crate::browser_box::data(w))
+    let (scope, _) = pairing::scope(&db, data)
         .map_err(|_| unavailable())?
         .ok_or_else(changed)?;
-    w.browser_boxes.chrome.codes.finish(receipt, crate::history::now(), &scope, || {
-        pairing::pair(&db, mac, &scope.bot)
-    })
-    .ok_or_else(changed)?
-    .map_err(|_| (Code::Unavailable, NOT_SAVED.to_owned()))
+    w.browser_boxes
+        .chrome
+        .codes
+        .finish(receipt, crate::history::now(), &scope, || {
+            if !crate::browser_box::enabled(data) {
+                return Err((Code::Unavailable, DISABLED.to_owned()));
+            }
+            pairing::pair(&db, mac, &scope.bot)
+                .map_err(|_| (Code::Unavailable, NOT_SAVED.to_owned()))
+        })
+        .ok_or_else(changed)?
 }
 
 /// The authenticated session: calls out, answers and events in, closed when the extension goes silent, when
@@ -403,4 +421,52 @@ pub(super) async fn run<I, O>(
         }
     }
     link.ended(generation);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser_box::{chrome::routes_tests::rig, data, save, settings, setup};
+
+    #[tokio::test]
+    async fn approval_waits_for_disable_and_rechecks_enabled_before_saving() {
+        let r = rig(&["ana"]).await;
+        let data = data(&r.w);
+        let receipt = grant_receipt(&r.w);
+        let disable = setup::lifecycle_guard(data, true).await.unwrap();
+        let finish = finish_pairing(&r.w, &receipt, "Mac");
+        tokio::pin!(finish);
+        assert!(futures_util::poll!(&mut finish).is_pending());
+
+        // Reproduce the gap after the disabled setting is written but before grants are invalidated.
+        let mut settings = settings(data);
+        settings.enabled = false;
+        save(data, &settings).unwrap();
+        drop(disable);
+        assert_eq!(finish.await, Err((Code::Unavailable, DISABLED.to_owned())));
+        assert!(pairing::paired(&r.w.history.db().unwrap()).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cli_disable_invalidates_a_grant_even_after_the_browser_is_reenabled() {
+        let r = rig(&["ana"]).await;
+        let data = data(&r.w);
+        let receipt = grant_receipt(&r.w);
+        setup::disable(data, &[], r.w.browser_boxes.image()).await.unwrap();
+        let mut settings = settings(data);
+        settings.enabled = true;
+        save(data, &settings).unwrap();
+
+        assert!(finish_pairing(&r.w, &receipt, "Mac").await.is_err());
+        assert!(pairing::paired(&r.w.history.db().unwrap()).unwrap().is_none());
+    }
+
+    fn grant_receipt(w: &Workspace) -> String {
+        let db = w.history.db().unwrap();
+        let (scope, _) = pairing::scope(&db, data(w)).unwrap().unwrap();
+        let codes = &w.browser_boxes.chrome.codes;
+        let now = crate::history::now();
+        let (code, _) = codes.issue(now, scope.clone());
+        codes.take(&code, now, &scope).unwrap().0
+    }
 }

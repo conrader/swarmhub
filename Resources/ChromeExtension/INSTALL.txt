@@ -11,9 +11,10 @@ SwarmHub extension for Chrome
    You can also enter the server address and code separately.
 9. Review the connection and Mac label in Chrome, then choose Confirm pairing. Return to SwarmHub and choose Allow.
 
-The bot works only in the tabs of its "SwarmHub · <bot>" tab group. Drag a tab into the group to hand it
-over; drag it out to take it back. Pause in the SwarmHub popup, or Cancel on Chrome's debugging bar, stops
-the bot at once.
+The extension creates a "SwarmHub · <bot>" tab group when the bot first opens a tab for the current
+pairing. To share an existing tab, drag it into that group. Drag it out to take it back. If you pair
+again or have a group from an older extension version, move the tabs you want to share into the new
+group. Pause in the SwarmHub popup or choose Cancel on Chrome's debugging bar to stop the bot.
 
 The tab and debugger code is partly ported from Microsoft's Playwright MCP Bridge extension (Apache-2.0);
 see LICENSE-playwright-mcp.txt.

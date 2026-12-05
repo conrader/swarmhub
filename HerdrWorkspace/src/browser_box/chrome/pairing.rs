@@ -17,6 +17,7 @@ pub(super) struct Scope {
     pub(super) bot: String,
     pub(super) holder_revision: (Option<i64>, i64),
     pub(super) mode: super::Mode,
+    pub(super) pairing_revision: u64,
 }
 
 struct Grant {
@@ -91,6 +92,7 @@ impl Codes {
 pub(super) fn scope(
     db: &Connection, data: &std::path::Path,
 ) -> rusqlite::Result<Option<(Scope, String)>> {
+    let settings = crate::browser_box::settings(data);
     let Some(bot) = crate::browser_box::holder(db, data)? else {
         return Ok(None);
     };
@@ -101,7 +103,8 @@ pub(super) fn scope(
     ).optional()?.unwrap_or_default();
     let scope = Scope {
         mode: super::mode(db, &bot.id)?,
-        holder_revision: (crate::browser_box::settings(data).bot_at_ms, revision),
+        holder_revision: (settings.bot_at_ms, revision),
+        pairing_revision: settings.pairing_revision,
         bot: bot.id,
     };
     Ok(Some((scope, bot.name)))

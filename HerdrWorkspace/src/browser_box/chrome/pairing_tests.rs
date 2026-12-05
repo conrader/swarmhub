@@ -49,6 +49,7 @@ fn scope(revision: i64) -> Scope {
         bot: "ana".into(),
         holder_revision: (None, revision),
         mode: Mode::Chrome,
+        pairing_revision: 0,
     }
 }
 

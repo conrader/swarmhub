@@ -100,8 +100,16 @@ struct IssueCode {
 async fn code(
     State(w): State<Workspace>, body: Option<Json<IssueCode>>,
 ) -> Result<Response, ApiError> {
+    let data = crate::browser_box::data(&w);
+    let _setup = match crate::browser_box::setup::lifecycle_guard(data, false).await {
+        Ok(guard) => guard,
+        Err(why) => return Ok((StatusCode::CONFLICT, Json(json!({"error":why}))).into_response()),
+    };
+    if !crate::browser_box::enabled(data) {
+        return Ok((StatusCode::CONFLICT, Json(json!({"error":"The browser is disabled on this server."}))).into_response());
+    }
     let db = w.history.db()?;
-    let scope = pairing::scope(&db, crate::browser_box::data(&w)).map_err(StoreError::from)?;
+    let scope = pairing::scope(&db, data).map_err(StoreError::from)?;
     let expected = body.and_then(|Json(body)| body.bot);
     let Some((scope, _)) = scope.filter(|(scope, _)| {
         expected.as_ref().is_none_or(|bot| *bot == scope.bot && scope.mode == Mode::Chrome)

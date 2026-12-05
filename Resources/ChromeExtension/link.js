@@ -75,7 +75,8 @@ export function readInvitation(text) {
 
 export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent = globalThis.navigator?.userAgent ?? "" }) {
   let ws = null;
-  /// "hello" or "pair" until the server welcomes the socket, then "session".
+  let credentials = Promise.resolve();
+  /// "hello" or "pair", then "accepting" during local setup, then "session".
   let mode = null;
   let openedAt = 0;
   let status = "Not paired";
@@ -124,8 +125,15 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     await chrome.alarms.create(ALARM, { periodInMinutes: 0.5 });
   }
 
-  function open(url, first, kind) {
-    const socket = new WebSocket(url);
+  function writeCredentials(change) {
+    const written = credentials.then(change);
+    credentials = written.catch(() => {});
+    return written;
+  }
+
+  function open(target, first, kind) {
+    const socket = new WebSocket(target.url);
+    let accepting;
     ws = socket;
     mode = kind;
     forget = false;
@@ -138,8 +146,19 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     socket.onopen = () => {
       if (ws === socket) socket.send(JSON.stringify(first));
     };
+    // Hold calls arriving immediately after the welcome until tab ownership is ready.
     socket.onmessage = (e) => {
-      if (ws === socket) receive(socket, e.data).catch(() => {});
+      const handle = () => {
+        if (ws !== socket) return;
+        const received = receive(socket, e.data, target.server, first.token).catch(() => {
+          if (ws === socket && mode === "accepting") socket.close();
+        });
+        if (mode === "accepting" && !accepting) {
+          accepting = received.finally(() => { accepting = null; });
+        }
+        return received;
+      };
+      return accepting ? accepting.then(handle) : handle();
     };
     socket.onerror = () => {};
     socket.onclose = () => closed(socket);
@@ -153,6 +172,7 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     const old = ws;
     ws = null;
     mode = null;
+    const detached = tabs.setSession(null);
     if (old) {
       try {
         old.close();
@@ -162,9 +182,10 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
       pairing.reject(new Error("The pairing was replaced."));
       pairing = null;
     }
+    return detached;
   }
 
-  async function receive(socket, data) {
+  async function receive(socket, data, origin, helloToken) {
     let message;
     try {
       message = JSON.parse(data);
@@ -181,20 +202,32 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
         return;
       case "paired":
       case "welcome": {
-        if (message.type === "paired") {
-          if (mode !== "pair" || typeof message.token !== "string") return;
-          await chrome.storage.local.set({ server, token: message.token });
-        } else if (mode !== "hello") {
-          return;
+        const paired = message.type === "paired";
+        if (mode !== (paired ? "pair" : "hello")) return;
+        const token = paired ? message.token : helloToken;
+        if (typeof token !== "string" || !token) return;
+        mode = "accepting";
+        // The server issues a new token per approved pairing and verifies its holder on hello.
+        // Derive a separate storage identifier to avoid duplicating the credential in the pin.
+        const hash = await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify([
+          "SwarmHub tab group", origin, token,
+        ])));
+        const pairingId = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        if (ws !== socket) return;
+        if (paired) {
+          await writeCredentials(() => {
+            if (ws === socket) return chrome.storage.local.set({ server: origin, token });
+          });
         }
+        if (ws !== socket) return;
+        bot = typeof message.bot === "string" ? message.bot : null;
+        await tabs.setSession(pairingId, bot);
         if (ws !== socket) return;
         cancelHandshake = stop(cancelHandshake);
         mode = "session";
         attempt = 0;
         status = "Connected";
         reason = null;
-        bot = typeof message.bot === "string" ? message.bot : null;
-        tabs.setBot(bot);
         ping();
         tabs.sendState();
         if (pairing) {
@@ -214,7 +247,7 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
           if (FORGET_TOKEN.includes(message.code)) {
             forget = true;
             status = "Not paired";
-            await chrome.storage.local.remove(["token"]);
+            await writeCredentials(() => chrome.storage.local.remove(["token"]));
           }
         } else if (pairing) {
           status = "Not paired";
@@ -280,7 +313,7 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     mode = null;
     cancelPing = stop(cancelPing);
     cancelHandshake = stop(cancelHandshake);
-    tabs.detachAll().catch(() => {});
+    tabs.setSession(null).catch(() => {});
     if (pairing) {
       pairing.reject(new Error(reason ?? "The connection closed before the pairing finished."));
       pairing = null;
@@ -293,6 +326,7 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
   }
 
   async function retry() {
+    await credentials;
     const { token } = await chrome.storage.local.get(["token"]);
     if (ws || cancelRetry) return;
     if (!token) {
@@ -312,6 +346,7 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     await ensureAlarm();
     if (ws) return;
     cancelRetry = stop(cancelRetry);
+    await credentials;
     const stored = await chrome.storage.local.get(["server", "token"]);
     if (ws) return;
     if (!stored.token || !stored.server) {
@@ -329,7 +364,7 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     }
     server = target.server;
     status = "Connecting";
-    open(target.url, { type: "hello", token: stored.token, version: VERSION, userAgent }, "hello");
+    open(target, { type: "hello", token: stored.token, version: VERSION, userAgent }, "hello");
   }
 
   function connect() {
@@ -345,22 +380,21 @@ export function createLink({ chrome, WebSocket, now, setTimer, tabs, userAgent =
     if (!code) throw new Error("Enter the code shown in SwarmHub → Details → Desktop.");
     const mac = String(rawMac ?? "").trim() || "Mac";
     await ensureAlarm();
-    dropSocket();
-    tabs.detachAll().catch(() => {});
+    dropSocket().catch(() => {});
     server = target.server;
     bot = null;
     reason = null;
     status = "Connecting";
     return new Promise((resolve, reject) => {
       pairing = { resolve, reject };
-      open(target.url, { type: "pair", code, mac, userAgent, holder }, "pair");
+      open(target, { type: "pair", code, mac, userAgent, holder }, "pair");
     });
   }
 
   async function unpair() {
-    dropSocket();
-    await tabs.detachAll();
-    await chrome.storage.local.remove(["token"]);
+    const detached = dropSocket();
+    await writeCredentials(() => chrome.storage.local.remove(["token"]));
+    await detached;
     status = "Not paired";
     bot = null;
     reason = null;

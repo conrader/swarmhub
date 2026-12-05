@@ -60,6 +60,11 @@ pub(super) async fn rig(names: &[&str]) -> Rig {
         port,
         token: TOKEN.into(),
     };
+    let data = crate::browser_box::data(&w);
+    std::fs::create_dir_all(data).unwrap();
+    let mut settings = crate::browser_box::settings(data);
+    settings.enabled = true;
+    crate::browser_box::save(data, &settings).unwrap();
     let app = crate::workspace_router(w.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let http = reqwest::Client::builder()

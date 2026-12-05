@@ -97,10 +97,10 @@ async fn server_set(State(w): State<Workspace>, Json(turn): Json<Turn>) -> Respo
     let done = if turn.enabled {
         super::setup::enable(data, &folders, image, turn.allow_rootful, &mut |_| {}).await
     } else {
-        let done = super::setup::disable(data, &folders, image).await;
-        // The box off is the browser tool off: a Chrome session ends too.
-        w.browser_boxes.chrome.invalidate_pairing();
-        super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
+        let done = super::setup::disable_with(data, &folders, image, || {
+            w.browser_boxes.chrome.invalidate_pairing();
+            super::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
+        }).await;
         // Drops the records of boxes the runtime just stopped.
         w.browser_boxes.sweep(data).await;
         done

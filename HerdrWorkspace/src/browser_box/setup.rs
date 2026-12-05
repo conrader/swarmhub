@@ -62,7 +62,7 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
 }
 
 /// A CLI setup change and a bridge start may execute in different processes. Hold the
-/// same inode for the whole operation, so disable cannot settle a still-creating pair.
+/// same inode while launching a box or committing a Chrome pairing so disable can order both.
 pub(super) async fn lifecycle_guard(data: &Path, exclusive: bool) -> Result<fs::File, String> {
     use std::{fs::TryLockError, os::unix::fs::OpenOptionsExt, time::Duration};
 
@@ -137,12 +137,24 @@ pub(crate) async fn disable(
     folders: &[PathBuf],
     image: &str,
 ) -> Result<Value, String> {
+    disable_with(data, folders, image, || {}).await
+}
+
+/// Runs the bridge's Chrome cleanup after saving the setting and before releasing the lifecycle lock.
+pub(super) async fn disable_with(
+    data: &Path,
+    folders: &[PathBuf],
+    image: &str,
+    on_disabled: impl FnOnce(),
+) -> Result<Value, String> {
     let _setup = lifecycle_guard(data, true).await?;
     let mut set = settings(data);
     if set.enabled {
         set.enabled = false;
+        set.pairing_revision += 1;
         save(data, &set).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
     }
+    on_disabled();
     stop_all_locked(data, folders).await?;
     let mut value = status(data, folders, image).await;
     value["did"] = json!([STOPPED]);

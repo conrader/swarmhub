@@ -51,6 +51,9 @@ pub(crate) struct Secrets {
 #[serde(default)]
 pub(crate) struct Settings {
     pub enabled: bool,
+    /// A disable invalidates outstanding Chrome invitations, including across CLI and bridge processes.
+    #[serde(skip_serializing_if = "zero_revision")]
+    pub(crate) pairing_revision: u64,
     pub runtime: Option<Kind>,
     pub rootful_ok: bool,
     pub daemon: Option<String>,
@@ -63,6 +66,10 @@ pub(crate) struct Settings {
     pub bot_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bot_at_ms: Option<i64>,
+}
+
+fn zero_revision(revision: &u64) -> bool {
+    *revision == 0
 }
 
 pub(crate) fn settings(data: &Path) -> Settings {
@@ -1367,6 +1374,7 @@ mod tests {
             bot: Some("ana".into()),
             bot_by: Some("the person".into()),
             bot_at_ms: Some(5),
+            pairing_revision: 0,
         };
         save(dir.path(), &saved).unwrap();
         assert!(enabled(dir.path()));
@@ -2367,6 +2375,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
@@ -2398,6 +2407,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
@@ -2511,6 +2521,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
@@ -2539,6 +2550,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();

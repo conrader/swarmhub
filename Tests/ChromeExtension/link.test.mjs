@@ -1,9 +1,11 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { fakeChrome, FakeWebSocket, fakeTimers, flush } from "./fake-chrome.mjs";
 import { createLink, readInvitation, waitingText, FORGET_TOKEN } from "../../Resources/ChromeExtension/link.js";
 import { createTabs } from "../../Resources/ChromeExtension/tabs.js";
 
+const SERVER = "https://dmt.example.ts.net";
 const TOKEN = "ab".repeat(32);
 const UA = "Mozilla/5.0 (Macintosh) Chrome/131.0.0.0";
 
@@ -25,9 +27,17 @@ async function welcomed(env) {
   const ws = FakeWebSocket.last();
   ws._open();
   await flush();
-  ws._message({ type: "welcome", bot: "Ada", group: "SwarmHub · Ada" });
+  await ws._message({ type: "welcome", bot: "Ada", group: "SwarmHub · Ada" });
   await flush();
   return ws;
+}
+
+function seedGroup(chrome) {
+  const title = "SwarmHub · Ada";
+  const groupId = chrome._addGroup(title);
+  const pairingId = createHash("sha256").update(JSON.stringify(["SwarmHub tab group", SERVER, TOKEN])).digest("hex");
+  chrome._session.group = { pairingId, groupId, title };
+  return groupId;
 }
 
 test("refuses an http server address", async () => {
@@ -131,7 +141,7 @@ test("reconnects with backoff and an alarm wakes it", async () => {
   // A welcome resets the backoff, and keeps the socket alive every 20 s.
   const ws = FakeWebSocket.last();
   ws._open();
-  ws._message({ type: "welcome", bot: "Ada", group: "SwarmHub · Ada" });
+  await ws._message({ type: "welcome", bot: "Ada", group: "SwarmHub · Ada" });
   await flush();
   assert.equal(link.state().status, "Connected");
   await timers.advance(20000);
@@ -196,7 +206,7 @@ test("the waiting popup names where to Allow", () => {
 
 test("calls are answered, errors as text", async () => {
   const env = setup();
-  const group = env.chrome._addGroup("SwarmHub · Ada");
+  const group = seedGroup(env.chrome);
   env.chrome._addTab({ id: 1, url: "https://a.example", groupId: group });
   env.chrome._addTab({ id: 5, url: "https://bank.example" });
   const ws = await welcomed(env);
@@ -218,7 +228,7 @@ test("calls are answered, errors as text", async () => {
 
 test("socket close detaches everything", async () => {
   const env = setup();
-  const group = env.chrome._addGroup("SwarmHub · Ada");
+  const group = seedGroup(env.chrome);
   env.chrome._addTab({ id: 1, groupId: group });
   env.chrome._addTab({ id: 2, groupId: group });
   const ws = await welcomed(env);
@@ -285,7 +295,7 @@ test("a refused frame inside a session is ignored", async () => {
 
 test("an attach racing the socket's drop leaves nothing attached", async () => {
   const env = setup();
-  const group = env.chrome._addGroup("SwarmHub · Ada");
+  const group = seedGroup(env.chrome);
   env.chrome._addTab({ id: 1, groupId: group });
   const ws = await welcomed(env);
   let open;
@@ -303,7 +313,7 @@ test("an attach racing the socket's drop leaves nothing attached", async () => {
 
 test("answers and events too large for the link are not sent", async () => {
   const env = setup();
-  const group = env.chrome._addGroup("SwarmHub · Ada");
+  const group = seedGroup(env.chrome);
   env.chrome._addTab({ id: 1, groupId: group });
   const ws = await welcomed(env);
   await env.tabs.attach(1);
@@ -340,4 +350,45 @@ test("invitations carry a canonical server, holder and editable label", () => {
   assert.equal(readInvitation(invite.code), null);
   assert.throws(() => paste({ ...invite, server: "http://example.test" }));
   assert.throws(() => paste({ ...invite, code: "ABCD-2345" }));
+});
+
+test("a verified pairing reconnects to its own group only", async () => {
+  const env = setup();
+  const first = await welcomed(env);
+  const { tabId } = await env.tabs.createTab("about:blank");
+  const previous = env.chrome._tabs.get(tabId).groupId;
+  const manual = env.chrome._addGroup("SwarmHub · Ada");
+  env.chrome._addTab({ id: 1, groupId: manual });
+
+  first._drop();
+  assert.deepEqual(await env.tabs.listTabs(), []);
+  let ws = await welcomed(env);
+  assert.deepEqual((await env.tabs.listTabs()).map((tab) => tab.tabId), [tabId]);
+
+  for (const [server, token] of [[SERVER, "cd".repeat(32)], ["https://other.example", TOKEN]]) {
+    ws._drop();
+    Object.assign(env.chrome._store, { server, token });
+    ws = await welcomed(env);
+    assert.deepEqual(await env.tabs.listTabs(), []);
+    await assert.rejects(env.tabs.attach(tabId), /not in the SwarmHub group/);
+    await assert.rejects(env.tabs.attach(1), /not in the SwarmHub group/);
+  }
+  const created = await env.tabs.createTab("about:blank");
+  assert.notEqual(env.chrome._tabs.get(created.tabId).groupId, previous);
+  assert.equal(env.chrome._tabs.get(tabId).groupId, previous);
+});
+
+test("pair approval and subsequent token hello select the same pin", async () => {
+  const env = setup({ paired: false });
+  const pending = env.link.pair(SERVER, "code", "Mac");
+  await flush();
+  const ws = FakeWebSocket.last();
+  ws._open();
+  const approved = ws._message({ type: "paired", token: TOKEN, bot: "Ada" });
+  const call = ws._message({ id: 1, method: "createTab", params: {} });
+  await Promise.all([pending, approved, call]);
+  const { tabId } = ws.messages().find((message) => message.id === 1).result;
+  ws._drop();
+  await welcomed(env);
+  assert.deepEqual((await env.tabs.listTabs()).map((tab) => tab.tabId), [tabId]);
 });
