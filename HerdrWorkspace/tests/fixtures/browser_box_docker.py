@@ -98,6 +98,8 @@ elif args[0] == "start":
     save(path, obj)
 elif args[0] in ("stop", "rm"):
     path, obj = load("container", args[-1])
+    if (root / "fail-chrome-rm").exists() and obj["Config"]["Labels"].get("io.swarmhub.browser.role") == "chrome":
+        fail("cannot remove the Chrome tool (fixture)")
     path.unlink()
 elif len(args) > 2 and args[0] in ("network", "volume") and args[1] == "rm":
     path, obj = load(args[0], args[-1])

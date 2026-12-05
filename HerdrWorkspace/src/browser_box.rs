@@ -980,11 +980,18 @@ impl Boxes {
             for bot in runtime.owned_bots(data).await? {
                 let lock = self.start_lock(&bot);
                 let _guard = lock.lock().await;
-                let result = async {
-                    // An earlier run's Chrome-mode tool has no session any more.
+                // An earlier run's Chrome-mode tool has no session any more. A failure to remove it does not
+                // skip the box's cleanup below.
+                let chrome = async {
                     runtime
                         .remove_chrome_tool(&runtime::Owner::new(data, &bot)?)
-                        .await?;
+                        .await
+                }
+                .await;
+                if let Err(why) = chrome {
+                    eprintln!("Browser box startup cleanup for {bot}: {why}");
+                }
+                let result = async {
                     let gone = self.check_present(&bot).is_err_and(|e| e == REMOVED);
                     cleanup::begin(
                         data,
@@ -2216,6 +2223,49 @@ exec python3 -S '{fixture}' "$@"
         assert!(!f.present("container", &owner.box_name()));
         assert!(!f.present("container", &owner.door_name()));
         assert!(f.present("volume", &owner.volume_name()));
+    }
+
+    /// A Chrome-mode tool container for `bot` that the fake CLI cannot remove (`fail-chrome-rm`).
+    async fn stuck_chrome_tool(f: &Fake, bot: &str) -> runtime::Owner {
+        let owner = f.owner(bot);
+        let runtime = f.boxes.runtime().await.unwrap();
+        runtime
+            .exec(runtime.run_chrome_tool(&owner, f.boxes.image(), &f.data().join("browser-chrome")))
+            .await
+            .unwrap();
+        assert!(f.present("container", &owner.chrome_name()));
+        fs::write(f.dir.path().join("fail-chrome-rm"), "").unwrap();
+        owner
+    }
+
+    #[tokio::test]
+    async fn a_failed_chrome_removal_still_stops_leftover_boxes() {
+        let f = fake(true, "").await;
+        f.boxes.ensure(&f.data(), "ana").await.unwrap();
+        let owner = stuck_chrome_tool(&f, "ana").await;
+        // No journal entry: only the runtime's own list finds the box (not `retry_pending`).
+        rusqlite::Connection::open(f.data().join("workspace.sqlite3"))
+            .unwrap()
+            .execute("DELETE FROM browser_box_cleanup", [])
+            .unwrap();
+        let restarted = Arc::new(Boxes::with_folders(f.boxes.folders()));
+        restarted.adopt_or_stop(&f.data()).await;
+        assert!(!f.present("container", &owner.box_name()), "{:#?}", f.log());
+        assert!(!f.present("container", &owner.door_name()));
+        assert!(f.present("container", &owner.chrome_name()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_chrome_removal_still_stops_the_box_on_stop_all() {
+        let f = fake(true, "").await;
+        let (data, folders) = (f.data(), f.boxes.folders());
+        f.boxes.ensure(&data, "ana").await.unwrap();
+        let owner = stuck_chrome_tool(&f, "ana").await;
+        let why = setup::stop_all(&data, &folders).await.unwrap_err();
+        assert!(why.contains("ana") && why.contains("Chrome tool"), "{why}");
+        assert!(!f.present("container", &owner.box_name()), "{why}");
+        assert!(!f.present("container", &owner.door_name()));
+        assert!(!cleanup::record(&data, "ana").unwrap().unwrap().pending);
     }
 
     #[tokio::test]
