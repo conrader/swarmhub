@@ -253,8 +253,8 @@ extension AppStore {
                     save()
                 }
             } catch {
-                unreviewed += 1
                 if dismissedAttentionOwners[mark.key] == clear.id {
+                    unreviewed += 1
                     dismissedAttention[mark.key] = nil
                     dismissedAttentionOwners[mark.key] = nil
                     pendingClearCIKeys.remove(mark.key)

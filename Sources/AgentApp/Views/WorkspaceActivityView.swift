@@ -456,9 +456,10 @@ struct WorkspaceActivityView: View {
                                                     .attentionAction(.botRequest(proposal, in: row.chat), store: store)
                                             }
                                             ForEach(row.sleeps) { proposal in
-                                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [proposal])
+                                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [proposal], showsRecords: false)
                                                     .attentionAction(.sleep(proposal, in: row.chat), store: store)
                                             }
+                                            HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [])
                                             ForEach(row.models) { proposal in
                                                 HerdrModelChangeCard(manager: manager, proposals: [proposal])
                                                     .attentionAction(.model(proposal, in: row.chat), store: store)
