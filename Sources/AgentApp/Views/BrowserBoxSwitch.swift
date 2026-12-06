@@ -342,7 +342,7 @@ struct BrowserBoxServerBlock: View {
                 }
                 HStack(spacing: 8) {
                     if let prepTitle = prepButtonTitle(status.diagnosis), model.prepareDocker != nil,
-                       status.diagnosis != .permissionDenied || status.socket != nil {
+                       HerdrRemoteSetup.dockerPrepScript(for: status.diagnosis, socketPath: status.socket) != nil {
                         Button(model.prepping ? "Preparing…" : prepTitle) { Task { await model.requestPrep() } }
                             .buttonStyle(.appleProminent)
                             .controlSize(.small)

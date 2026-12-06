@@ -197,17 +197,19 @@ async fn output_of(program: &Path, args: &[&str], target: Option<&DockerTarget>)
 
 pub(crate) fn classify_docker_error(host: &str, stderr: &str, user: Option<String>) -> ProbeIssue {
     let lower = stderr.to_ascii_lowercase();
+    let local_unix = host.starts_with("unix://");
     if lower.contains("permission denied") || lower.contains("eacces") {
         ProbeIssue::PermissionDenied {
             host: host.to_owned(),
             user,
         }
-    } else if lower.contains("cannot connect to the docker daemon")
-        || lower.contains("is the docker daemon running")
-        || lower.contains("daemon is not running")
-        || lower.contains("no such file or directory")
-        || lower.contains("connection refused")
-        || lower.contains("error during connect")
+    } else if local_unix
+        && (lower.contains("cannot connect to the docker daemon")
+            || lower.contains("is the docker daemon running")
+            || lower.contains("daemon is not running")
+            || lower.contains("no such file or directory")
+            || lower.contains("connection refused")
+            || lower.contains("error during connect"))
     {
         ProbeIssue::DaemonNotRunning {
             host: host.to_owned(),

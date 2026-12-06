@@ -44,15 +44,13 @@ fn rootful_refusal() -> String {
     }
 }
 
-fn unix_socket_path(host: &str) -> Option<&str> {
-    let raw = host.strip_prefix("unix://")?;
-    (raw.starts_with('/')
-        && !raw.is_empty()
-        && !raw.contains("..")
-        && raw
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
-    .then_some(raw)
+/// Only the standard system Docker daemon sockets are eligible for guided socket prep.
+fn standard_docker_socket(host: &str) -> Option<&'static str> {
+    match host.strip_prefix("unix://")? {
+        "/var/run/docker.sock" => Some("/var/run/docker.sock"),
+        "/run/docker.sock" => Some("/run/docker.sock"),
+        _ => None,
+    }
 }
 
 fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> Option<String> {
@@ -62,12 +60,15 @@ fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> 
     match diagnosis {
         "permission_denied" => {
             let u = user.unwrap_or("<user>");
-            let sock = host.and_then(unix_socket_path)?;
+            let sock = host.and_then(standard_docker_socket)?;
             Some(format!(
                 "sudo usermod -aG docker {u} && (sudo setfacl -m u:{u}:rw {sock} 2>/dev/null || loginctl terminate-user {u})"
             ))
         }
-        "daemon_not_running" => Some("sudo systemctl enable --now docker".into()),
+        "daemon_not_running" => {
+            host.and_then(standard_docker_socket)?;
+            Some("sudo systemctl enable --now docker".into())
+        }
         "not_installed" => {
             if let Some(u) = user {
                 Some(format!(
@@ -117,7 +118,7 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
         }
         Kind::Podman | Kind::AppleContainer => ("unsupported_runtime", None),
     };
-    let socket = host.and_then(unix_socket_path);
+    let socket = host.and_then(standard_docker_socket);
     let prep_command = prep_command_for(diagnosis, host, user.as_deref());
     json!({
         "enabled": set.enabled, "runtime": name(found.kind), "rootless": found.known.then_some(found.rootless),

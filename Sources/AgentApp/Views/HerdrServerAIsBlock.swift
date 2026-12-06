@@ -428,6 +428,9 @@ struct HerdrServerAIsBlock: View {
                 let answer = try await client.serverAIs()
                 guard isCurrent(ticket) else { return }
                 takeInventory(answer)
+                if let checkingProgram {
+                    checkFeedback[checkingProgram.id] = Self.checkInstallationResult(for: checkingProgram, inventory: answer, serverName: server.name)
+                }
             }
             guard isCurrent(ticket) else { return }
             if inventory?.programs.contains(where: { $0.installed && $0.templateName != nil }) == true {
@@ -465,9 +468,6 @@ struct HerdrServerAIsBlock: View {
                 }
             }
             store.serverAIRevision += 1
-            if let checkingProgram {
-                checkFeedback[checkingProgram.id] = Self.checkInstallationResult(for: checkingProgram, inventory: inventory, serverName: server.name)
-            }
             if let program, problem == nil {
                 if codexPreparationIncomplete(for: program) {
                     problem = "Codex preparation is incomplete."
@@ -488,7 +488,7 @@ struct HerdrServerAIsBlock: View {
                 inventoryCurrent = false
                 let detail = error.localizedDescription
                 problem = problem.map { $0 + "\n" + detail } ?? detail
-                if let checkingProgram {
+                if let checkingProgram, checkFeedback[checkingProgram.id] == nil {
                     checkFeedback[checkingProgram.id] = CheckFeedback(found: false, message: "Could not check \(checkingProgram.name): \(detail)")
                 }
             }

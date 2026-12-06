@@ -80,7 +80,10 @@ extension AppStore {
             throw BackendError.unavailable("Automatic Docker setup is only available on Linux hosts. Install OrbStack or Docker Desktop on \(server.name), then click Check again.")
         }
         if lines.contains("SWARMHUB_DOCKER_NEEDS_RESTART") {
-            throw BackendError.unavailable("Added the workspace user to the docker group on \(server.name), but `setfacl` is unavailable so the running workspace service still has its previous groups. Restart the workspace user session on \(server.name), then click Check again.")
+            throw BackendError.unavailable("Added the workspace user to the docker group on \(server.name), but immediate socket ACL access could not be applied. Restart the workspace user session on \(server.name), then click Check again.")
+        }
+        if lines.contains("SWARMHUB_DOCKER_STILL_UNAVAILABLE") {
+            throw BackendError.unavailable("Updated Docker access on \(server.name), but Docker still did not answer. Check the Docker daemon on \(server.name), then click Check again.")
         }
         return "Docker preparation completed on \(server.name)."
     }
@@ -229,31 +232,36 @@ enum HerdrRemoteSetup {
         """#
     }
 
-    static func isSafeUnixSocketPath(_ path: String) -> Bool {
-        path.hasPrefix("/") && !path.contains("..") && path.range(of: #"\A/[A-Za-z0-9._/-]+\z"#, options: .regularExpression) != nil
+    static func standardDockerSocketPath(_ path: String?) -> String? {
+        switch path {
+        case "/var/run/docker.sock": "/var/run/docker.sock"
+        case "/run/docker.sock": "/run/docker.sock"
+        default: nil
+        }
     }
 
     static func dockerPrepScript(for diagnosis: HerdrClient.BrowserBoxServer.Diagnosis, socketPath: String? = nil) -> String? {
         switch diagnosis {
         case .permissionDenied:
-            guard let sock = socketPath, isSafeUnixSocketPath(sock) else { return nil }
+            guard let sock = standardDockerSocketPath(socketPath) else { return nil }
             return #"""
             set -eu
             if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
             sock='\#(sock)'
             if DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
+            if [ -L "$sock" ] || [ ! -S "$sock" ]; then printf 'SWARMHUB_DOCKER_STILL_UNAVAILABLE\n'; exit 0; fi
             user="${USER:-$(id -un)}"
             sudo -n usermod -aG docker "$user"
-            if command -v setfacl >/dev/null 2>&1 && [ -S "$sock" ]; then
-                sudo -n setfacl -m "u:${user}:rw" "$sock"
+            acl_applied=no
+            if command -v setfacl >/dev/null 2>&1; then
+                if sudo -n setfacl -m "u:${user}:rw" "$sock" 2>/dev/null; then acl_applied=yes; fi
             fi
-            if ! DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then
-                printf 'SWARMHUB_DOCKER_NEEDS_RESTART\n'
-            fi
+            if DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then exit 0; fi
+            if [ "$acl_applied" = no ]; then printf 'SWARMHUB_DOCKER_NEEDS_RESTART\n'; else printf 'SWARMHUB_DOCKER_STILL_UNAVAILABLE\n'; fi
             """#
         case .daemonNotRunning:
-            let sock = socketPath.flatMap { isSafeUnixSocketPath($0) ? $0 : nil } ?? "/var/run/docker.sock"
+            guard let sock = standardDockerSocketPath(socketPath) else { return nil }
             return #"""
             set -eu
             if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
@@ -262,6 +270,7 @@ enum HerdrRemoteSetup {
             if systemctl --user start docker >/dev/null 2>&1 && DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
             sudo -n systemctl enable --now docker >/dev/null 2>&1
+            if ! DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then printf 'SWARMHUB_DOCKER_STILL_UNAVAILABLE\n'; fi
             """#
         case .notInstalled:
             return #"""
@@ -280,12 +289,12 @@ enum HerdrRemoteSetup {
             sudo -n systemctl enable --now docker >/dev/null 2>&1
             user="${USER:-$(id -un)}"
             sudo -n usermod -aG docker "$user"
-            if command -v setfacl >/dev/null 2>&1 && [ -S /var/run/docker.sock ]; then
-                sudo -n setfacl -m "u:${user}:rw" /var/run/docker.sock
+            acl_applied=no
+            if command -v setfacl >/dev/null 2>&1 && [ ! -L /var/run/docker.sock ] && [ -S /var/run/docker.sock ]; then
+                if sudo -n setfacl -m "u:${user}:rw" /var/run/docker.sock 2>/dev/null; then acl_applied=yes; fi
             fi
-            if ! DOCKER_HOST="unix:///var/run/docker.sock" docker info >/dev/null 2>&1; then
-                printf 'SWARMHUB_DOCKER_NEEDS_RESTART\n'
-            fi
+            if DOCKER_HOST="unix:///var/run/docker.sock" docker info >/dev/null 2>&1; then exit 0; fi
+            if [ "$acl_applied" = no ]; then printf 'SWARMHUB_DOCKER_NEEDS_RESTART\n'; else printf 'SWARMHUB_DOCKER_STILL_UNAVAILABLE\n'; fi
             """#
         default:
             return nil
