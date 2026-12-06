@@ -192,7 +192,7 @@ extension AppStore {
                     group.messages.append(row)
                     if let reason = turnCapacityProblem(for: [bot]) {
                         if !waitForTurn(row, in: group, reason: reason) {
-                            row.metadata[SteerKey.steer] = "failed"
+                            markSteerFailure(row, recipient: bot.id)
                             if !group.messages.contains(where: { $0 === row }) { group.messages.append(row) }
                             addWarning("The capacity wait could not be saved.", in: group, after: row)
                             save()

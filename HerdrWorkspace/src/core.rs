@@ -22,6 +22,10 @@ const SIGN_IN_TEMPLATE_LABEL: &str = "swarmhub.sign-in-template";
 pub(crate) const COMPLETION_START: &str = "fixture.terminal.run";
 #[cfg(any(test, feature = "fleet-test-fixture"))]
 pub(crate) const COMPLETION_SEND: &str = "fixture.terminal.send_idle";
+// Core must compare the instance and loaded command before running or accepting input.
+pub(crate) const REVIEWED_RUN: &str = "terminal.run_reviewed_v1";
+pub(crate) const REVIEWED_SEND: &str = "terminal.send_reviewed_v1";
+pub(crate) const REVIEWED_LABEL: &str = "swarmhub.reviewed-command-sha256";
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 pub const MAX_FILE: usize = 8 * 1024 * 1024;
 
@@ -56,6 +60,10 @@ impl Hello {
         self.methods.iter().any(|name| name == method)
     }
 
+    pub(crate) fn supports_reviewed_role(&self) -> bool {
+        self.supports(REVIEWED_RUN) && self.supports(REVIEWED_SEND)
+    }
+
     pub(crate) fn supports_completion_start(&self) -> bool {
         #[cfg(any(test, feature = "fleet-test-fixture"))]
         return self.supports(COMPLETION_START);
@@ -71,15 +79,49 @@ impl Hello {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Status {
     pub state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     pub app: String,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     pub msg: String,
+}
+
+impl Status {
+    fn exposed_error_msg(&self) -> Option<String> {
+        if self.state != "error" {
+            return None;
+        }
+        let masked = crate::secret_mask::mask(&self.msg);
+        let single_line = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+        if single_line.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for ch in single_line.chars().take(200) {
+            out.push(ch);
+        }
+        Some(out)
+    }
+}
+
+impl Serialize for Status {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let msg = self.exposed_error_msg();
+        let len = 1 + usize::from(self.kind.is_some()) + usize::from(msg.is_some());
+        let mut s = serializer.serialize_struct("Status", len)?;
+        s.serialize_field("state", &self.state)?;
+        if let Some(kind) = &self.kind {
+            s.serialize_field("kind", kind)?;
+        }
+        if let Some(msg) = &msg {
+            s.serialize_field("msg", msg)?;
+        }
+        s.end()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -152,6 +194,7 @@ pub enum LaunchSource {
     Warm(String),
     FixtureWarm { template: String, core: String },
     DirectOpenCode(String, String),
+    Reviewed { role: crate::bot_agent_settings::ReviewedRole, task: Option<String> },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -265,7 +308,7 @@ impl Core {
     async fn connect(&self) -> Result<UnixStream, Failure> {
         #[cfg(test)]
         if let Some(socket) = tests::connection() {
-            return Ok(socket);
+            return socket;
         }
         timeout(Duration::from_secs(2), UnixStream::connect(&self.0))
             .await
@@ -644,11 +687,17 @@ impl Core {
         source: LaunchSource,
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
+        let mut reviewed = None;
         let (template, task, line, fixture_core) = match source {
             LaunchSource::Template(template, task) => (template, Some(task), None, None),
             LaunchSource::Warm(template) => (template, None, None, None),
             LaunchSource::FixtureWarm { template, core } => (template, None, None, Some(core)),
             LaunchSource::DirectOpenCode(template, command) => (template, None, Some(command), None),
+            LaunchSource::Reviewed { role, task } => {
+                let template = role.template.clone();
+                reviewed = Some(role);
+                (template, task, None, None)
+            }
         };
         if !valid_name(&name) || !valid_name(&template) {
             return Err(Failure::Input(
@@ -720,7 +769,14 @@ impl Core {
         } else if let Some(cwd) = agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))? {
             params["cwd"] = cwd.into();
         }
-        let method = match fixture_core {
+        let method = if let Some(role) = &reviewed {
+            if !env.review_every_tool || env.auto_mode {
+                return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+            }
+            params["expected_core"] = json!(role.core);
+            params["expected_command_sha256"] = json!(role.command_sha256);
+            REVIEWED_RUN
+        } else { match fixture_core {
             #[cfg(any(test, feature = "fleet-test-fixture"))]
             Some(core) => {
                 params["core"] = core.into();
@@ -729,9 +785,16 @@ impl Core {
             #[cfg(not(any(test, feature = "fleet-test-fixture")))]
             Some(_) => return Err(Failure::Input("Fixture launches are disabled.")),
             None => "terminal.run",
-        };
+        }};
         let mut terminal: Terminal = self.rpc(method, params, 85, true).await?;
         terminal.hydrate_template();
+        if let Some(role) = &reviewed
+            && (terminal.launch_key() != Some(env.key)
+                || terminal.template.as_deref() != Some(role.template.as_str())
+                || terminal.labels.get(REVIEWED_LABEL) != Some(&role.command_sha256))
+        {
+            return Err(Failure::Uncertain);
+        }
         // Core returns the initial terminal snapshot with its first-message receipt. If it
         // withheld the task at a dialog, include the current status that explains why.
         if terminal.first_message.as_ref().is_some_and(|receipt| !receipt.sent)
@@ -799,6 +862,30 @@ impl Core {
 
     pub(crate) async fn send(&self, agent: &Terminal, task: &str) -> Result<TerminalSend, Failure> {
         self.send_terminal(agent, task, false).await
+    }
+
+    pub(crate) async fn send_reviewed(
+        &self, role: &crate::bot_agent_settings::ReviewedRole, agent: &Terminal, task: &str,
+        state: Option<&str>,
+    ) -> Result<Delivery, Failure> {
+        crate::person_profile::validate_prompt(task)?;
+        agent.require_live()?;
+        let key = agent.launch_key().ok_or(Failure::Missing)?;
+        let params = json!({
+            "expected_core": role.core, "terminal": agent.address, "created_ms": agent.created_ms,
+            "launch_key": key, "expected_command_sha256": role.command_sha256, "text": task, "if": state,
+        });
+        #[derive(Deserialize)]
+        struct Accepted {
+            accepted: bool,
+            #[serde(flatten)]
+            delivery: Delivery,
+        }
+        let reply: Accepted = self.rpc(REVIEWED_SEND, params, 135, true).await?;
+        if !reply.accepted {
+            return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        Ok(reply.delivery)
     }
 
     /// Type into a live terminal only while it is actively working (mid-turn steer).
@@ -891,16 +978,12 @@ impl Core {
                 5,
                 true,
             );
-            match timeout_at(until, enter).await {
-                Ok(Ok(_)) => {
-                    let _ = timeout_at(until, async {
-                        sleep(Duration::from_millis(1200)).await;
-                        self.still_waiting(agent, turn, &mut delivery).await;
-                    })
-                    .await;
-                }
-                Ok(Err(Failure::Uncertain)) | Err(_) => return Err(Failure::Uncertain),
-                Ok(Err(_)) => {}
+            if matches!(timeout_at(until, enter).await, Ok(Ok(_))) {
+                let _ = timeout_at(until, async {
+                    sleep(Duration::from_millis(1200)).await;
+                    self.still_waiting(agent, turn, &mut delivery).await;
+                })
+                .await;
             }
             return Ok(delivery);
         }
@@ -910,13 +993,15 @@ impl Core {
         }
         // Core guards the retry at the write boundary. The send keeps its own RPC deadline.
         match self.send_terminal(&current, prompt, true).await {
-            Ok(retry) => Ok(retry.delivery),
+            Ok(retry) if retry.delivery.started == Some(true) => Ok(retry.delivery),
             // A status change can refuse the retry after the first send went through.
             Err(Failure::Rejected(kind, _)) if matches!(kind.as_str(), "blocked" | "status_mismatch") => {
                 self.still_waiting(agent, turn, &mut delivery).await;
                 Ok(delivery)
             }
-            Err(error) => Err(error),
+            // The first paste was accepted. A failed retry or a receipt without a start
+            // cannot establish that the original task was never delivered.
+            _ => Ok(delivery),
         }
     }
 
@@ -937,12 +1022,13 @@ impl Core {
         if current.launch_key() != agent.launch_key() {
             return None;
         }
-        let status = &current.status.as_ref()?.state;
-        if current.turn() > turn || !matches!(status.as_str(), "idle" | "done") {
+        let status = current.status.as_ref().map(|status| status.state.as_str());
+        // Match Core's start check. A terminal can get stuck without ever entering a turn.
+        if current.turn() > turn || status == Some("working") {
             delivery.started = Some(true);
             return None;
         }
-        Some(current)
+        matches!(status, Some("idle" | "done")).then_some(current)
     }
 
     /// Fixture protocol: Core compares identity, launch and idle turn at the write boundary.
@@ -1077,6 +1163,10 @@ impl Terminal {
 
     pub fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.address)
+    }
+
+    pub(crate) fn reviewed_command(&self) -> Option<&str> {
+        self.labels.get(REVIEWED_LABEL).map(String::as_str)
     }
 
     pub fn launch_key(&self) -> Option<&str> {
@@ -1278,12 +1368,12 @@ mod tests {
         static CONNECTIONS: mpsc::UnboundedSender<UnixStream>;
     }
 
-    pub(super) fn connection() -> Option<UnixStream> {
+    pub(super) fn connection() -> Option<Result<UnixStream, Failure>> {
         CONNECTIONS
             .try_with(|connections| {
                 let (client, server) = UnixStream::pair().unwrap();
-                connections.send(server).unwrap();
-                client
+                connections.send(server).map_err(|_| Failure::Unreachable)?;
+                Ok(client)
             })
             .ok()
     }
@@ -1304,6 +1394,45 @@ mod tests {
         json!({"generation":1,"version":"fixture","core":{"id":"core"},"methods":methods})
     }
 
+    #[tokio::test]
+    async fn reviewed_launch_pins_core_and_command_and_requires_receipt_proof() {
+        let role = crate::bot_agent_settings::ReviewedRole {
+            bot: "approved".into(), core: "approved-core".into(), template: "reviewed".into(),
+            program: "claude".into(), command_sha256: "a".repeat(64),
+        };
+        let base: Hello = serde_json::from_value(hello(false)).unwrap();
+        assert!(!base.supports_reviewed_role());
+        for (proof, accepted) in [("a".repeat(64), true), ("b".repeat(64), false)] {
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let server = tokio::spawn(async move {
+                let mut stream = BufReader::new(connections.recv().await.unwrap());
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(call["method"], REVIEWED_RUN);
+                assert_eq!(call["params"]["expected_core"], "approved-core");
+                assert_eq!(call["params"]["expected_command_sha256"], "a".repeat(64));
+                assert_eq!(call["params"]["env"][crate::agent::TOOL_REVIEW_ENV], "1");
+                assert_eq!(call["params"]["env"][crate::bot_agent_settings::AUTO_ENV], "");
+                let mut agent = terminal("idle", 1);
+                agent["template"] = json!("reviewed");
+                agent["labels"][LAUNCH_LABEL] = json!("fixture");
+                agent["labels"][REVIEWED_LABEL] = json!(proof);
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":agent});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            });
+            let core = Core(PathBuf::new());
+            let result = CONNECTIONS.scope(connect, core.launch("approved".into(),
+                LaunchSource::Reviewed { role: role.clone(), task: None }, LaunchEnv {
+                    auto_mode: false, review_every_tool: true, key: "fixture", journal: "/fixture/journal",
+                    approval_socket: "/fixture/socket", vault_session: None, model: None, results: None,
+                    opencode_first_task: None, helper: None, workspace: Some("/fixture"),
+                })).await;
+            assert_eq!(result.is_ok(), accepted);
+            server.await.unwrap();
+        }
+    }
+
     async fn terminal_send(
         started: Option<bool>,
         steps: Vec<(&'static str, Value)>,
@@ -1317,15 +1446,25 @@ mod tests {
         retry_delay: Duration,
         allow_write: impl Fn(bool) -> bool,
     ) -> (Delivery, Vec<Value>) {
-        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
-        let mut script = vec![(
-            "terminal.send",
-            json!({"status":"idle","started":started,"turn":3}),
-        )];
+        let mut script = vec![("terminal.send", json!({"status":"idle","started":started,"turn":3}))];
         script.extend(steps);
-        let methods: Vec<_> = script.iter().map(|(method, _)| *method).collect();
+        let (delivery, calls) = scripted_send(script, retry_delay, allow_write).await;
+        (delivery.unwrap(), calls)
+    }
+
+    async fn scripted_send(
+        script: Vec<(&'static str, Value)>,
+        retry_delay: Duration,
+        allow_write: impl Fn(bool) -> bool,
+    ) -> (Result<Delivery, Failure>, Vec<Value>) {
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let methods: Vec<_> = script.iter().map(|(method, _)| *method)
+            .filter(|method| *method != "disconnect").collect();
+        if script.first().is_some_and(|(method, _)| *method == "disconnect") {
+            connections.close();
+        }
         let server = tokio::spawn(async move {
-            let mut script = script.into_iter();
+            let mut script = script.into_iter().peekable();
             let mut calls = Vec::new();
             while let Some(stream) = connections.recv().await {
                 let mut stream = BufReader::new(stream);
@@ -1336,7 +1475,15 @@ mod tests {
                     sleep(retry_delay).await;
                 }
                 let result = script.next().map_or(Value::Null, |(_, reply)| reply);
-                let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                let reply = if let Some(error) = result.get("error") {
+                    json!({"jsonrpc":"2.0","id":request["id"],"error":error})
+                } else {
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                };
+                // Model a listener going away between two RPCs.
+                if script.peek().is_some_and(|(method, _)| *method == "disconnect") {
+                    connections.close();
+                }
                 stream
                     .get_mut()
                     .write_all(format!("{reply}\n").as_bytes())
@@ -1351,8 +1498,8 @@ mod tests {
         let typed = format!("{PROMPT}\n\n[SwarmHub person profile] The user's time zone is Asia/Bangkok.");
         let delivery = CONNECTIONS
             .scope(connect, async {
-                let sent = core.send(&agent, &typed).await.unwrap();
-                core.recover_send(&agent, &typed, PROMPT, sent, || false, allow_write).await.unwrap()
+                let sent = core.send(&agent, &typed).await?;
+                core.recover_send(&agent, &typed, PROMPT, sent, || false, allow_write).await
             })
             .await;
         let calls = server.await.unwrap();
@@ -1364,6 +1511,55 @@ mod tests {
             assert_eq!(call["params"]["text"], typed);
         }
         (delivery, calls)
+    }
+
+    #[tokio::test]
+    async fn retry_failure_preserves_the_first_send_in_the_journal_and_phone_receipt() {
+        let refused = json!({"error":{"message":"Invalid parameters","data":{"kind":"invalid_params"}}});
+        let first = ("terminal.send", json!({"status":"idle","started":false,"turn":3}));
+        let idle = ("terminal.get", terminal("idle", 3));
+        let bare = ("terminal.read", json!({"text":">"}));
+        let retry = ("terminal.send", refused.clone());
+        let mismatch = ("terminal.send", json!({"error":{"message":"Busy","data":{"kind":"status_mismatch"}}}));
+        let agent = serde_json::from_value(terminal("idle", 3)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::History::open_at(&dir.path().join("history")).unwrap();
+        use axum::http::StatusCode;
+        for (steps, expected_state, expected_status) in [
+            (vec![("disconnect", Value::Null)], "not_sent", StatusCode::SERVICE_UNAVAILABLE),
+            (vec![retry.clone()], "not_sent", StatusCode::UNPROCESSABLE_ENTITY),
+            // Same refusal, this time after an accepted paste.
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), retry], "start_not_observed", StatusCode::OK),
+            // The RPC listener disappears just before the recovery write.
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), ("disconnect", Value::Null)], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), ("terminal.read", json!({"text":PROMPT})), ("hello", hello(true)),
+                  idle.clone(), ("terminal.keys", refused)], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), mismatch.clone(),
+                  ("terminal.get", terminal("error", 3))], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(),
+                  ("terminal.send", json!({"error":{"message":"Needs input","data":{"kind":"blocked"}}})),
+                  ("terminal.get", terminal("blocked", 3))], "start_not_observed", StatusCode::OK),
+            (vec![first, idle.clone(), bare, idle, mismatch, ("terminal.get", terminal("working", 3))], "sent", StatusCode::OK),
+        ] {
+            let (id, _) = db.start_task("core", &agent, PROMPT, None, false, &[]).unwrap();
+            let (result, _) = scripted_send(steps, Duration::ZERO, |_| true).await;
+            let outcome = crate::finish_task(&db, id, result);
+            let state: String = db.db().unwrap().query_row(
+                "SELECT state FROM journal WHERE id=?", [id], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(state, expected_state);
+            let response = crate::message_receipt(id, outcome).unwrap_or_else(crate::ApiError::task_response);
+            assert_eq!(response.status(), expected_status);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["task_id"], id);
+            if state == "not_sent" {
+                assert_eq!(body["outcome"], "not_sent");
+            } else {
+                assert_eq!(body["started"], state == "sent");
+                assert!(body.get("outcome").is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1404,11 +1600,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observed_work_ends_recovery_before_another_write() {
-        for (state, turn) in [("working", 3), ("blocked", 3), ("done", 4)] {
+    async fn recovery_confirms_only_working_or_an_advanced_turn_on_the_same_launch() {
+        for (state, turn, started) in [
+            ("working", 3, true), ("blocked", 3, false), ("error", 3, false),
+            ("blocked", 4, true), ("done", 4, true),
+        ] {
             let (delivery, _) = terminal_send(Some(false), vec![("terminal.get", terminal(state, turn))]).await;
-            assert_eq!(delivery.started, Some(true));
+            assert_eq!(delivery.started, Some(started), "{state} at turn {turn}");
         }
+        let mut replacement = terminal("working", 4);
+        replacement["labels"][LAUNCH_LABEL] = json!("replacement-launch");
+        let (delivery, _) = terminal_send(Some(false), vec![("terminal.get", replacement)]).await;
+        assert_eq!(delivery.started, Some(false));
+
         let (delivery, _) = terminal_send(Some(false), vec![
             ("terminal.get", terminal("idle", 3)),
             ("terminal.read", json!({"text":">"})),
@@ -1556,5 +1760,25 @@ mod workspace_tests {
             let folder = bot_workspace_at(root.path(), None, name).unwrap();
             assert!(!folder.join(".swarmhub-workspace").exists());
         }
+    }
+
+    #[test]
+    fn status_serializes_sanitized_msg_only_for_errors() {
+        let err = Status {
+            state: "error".into(),
+            kind: None,
+            app: "antigravity".into(),
+            msg: "  Network\tissue\nconnecting to server  ".into(),
+        };
+        let encoded = serde_json::to_value(&err).unwrap();
+        assert_eq!(encoded, json!({"state": "error", "msg": "Network issue connecting to server"}));
+
+        let working = Status {
+            state: "working".into(),
+            kind: None,
+            app: "antigravity".into(),
+            msg: "Approve plan".into(),
+        };
+        assert_eq!(serde_json::to_value(&working).unwrap(), json!({"state": "working"}));
     }
 }

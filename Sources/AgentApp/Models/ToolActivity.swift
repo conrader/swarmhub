@@ -133,7 +133,7 @@ enum ActivityCopy {
     /// and tool steps: always while the agent waits for the person, otherwise while no text arrives and no step runs
     /// (where the phase alone would say "Thinking…" for an agent that is still starting).
     static func agentStatus(_ status: HerdrTurnStatus?, phase: ChatActivityPhase) -> HerdrTurnStatus? {
-        guard let status, status == .reconnecting || status.needsPerson || phase == .thinking else { return nil }
+        guard let status, status == .reconnecting || status.needsPerson || status.isFailing || phase == .thinking else { return nil }
         return status
     }
 
@@ -182,7 +182,10 @@ enum ActivityCopy {
     /// The same phase as the chat footer, with a current tool's plain-language action and safe preview.
     static func sidebarLine(_ activity: ToolActivity?, lastText: Date?, now: Date, status: HerdrTurnStatus? = nil) -> String {
         let phase = ChatActivityPhase.current(activity, lastText: lastText, now: now)
-        if let status = agentStatus(status, phase: phase) { return status.line }
+        if let status = agentStatus(status, phase: phase) {
+            if status.isFailing, let note = status.note { return "\(status.line) · \(note)" }
+            return status.line
+        }
         guard phase == .working, let step = activity?.current else { return phase.label }
         return "\(phase.label) · \(label(step.name))" + (step.preview.map { " · \($0)" } ?? "")
     }

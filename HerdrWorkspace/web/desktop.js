@@ -103,6 +103,8 @@
       rfb.scaleViewport = true;
       rfb.resizeSession = false;
       rfb.focusOnClick = takeover;
+      rfb.qualityLevel = 5;
+      rfb.compressionLevel = 1;
       rfb.addEventListener("connect", () => {
         if (!attached()) return;
         control.hidden = takeover;

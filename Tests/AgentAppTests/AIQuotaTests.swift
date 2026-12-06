@@ -2,6 +2,24 @@ import Foundation
 import Testing
 @testable import AgentApp
 
+@Test func serverLoadUsesTheAuthenticatedBridgeAndAllowsMissingReadings() async throws {
+    let bridge = MockHTTPProtocol.serve { request in
+        guard request.url?.path == "/api/server-load", request.httpMethod == "GET" else { return (404, [:]) }
+        switch request.value(forHTTPHeaderField: "Authorization") {
+        case "Bearer current": return (200, ["one_minute_load_average": 0.0])
+        case "Bearer unavailable": return (200, ["one_minute_load_average": NSNull()])
+        default: return (404, [:])
+        }
+    }
+    let baseURL = try #require(URL(string: "http://\(bridge.host)"))
+    let current = HerdrClient(baseURL: baseURL, token: "current", session: bridge.session)
+    let unavailable = HerdrClient(baseURL: baseURL, token: "unavailable", session: bridge.session)
+    let older = HerdrClient(baseURL: baseURL, token: "older", session: bridge.session)
+    #expect(try await current.serverLoadAverage() == 0)
+    #expect(try await unavailable.serverLoadAverage() == nil)
+    #expect((try? await older.serverLoadAverage()) == nil)
+}
+
 @Test func aiQuotaDecodesTheWorkspaceFeedAndFindsTheWeeklyWindow() throws {
     let feed = Data("""
     [{"provider":"Codex","plan":"prolite","primary":{"used_percent":12,"window_mins":300,"resets_at":1796060000},

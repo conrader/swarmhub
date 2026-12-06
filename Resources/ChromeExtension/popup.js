@@ -1,6 +1,6 @@
 // The popup: pair, see who is in control, Pause, Unpair. All state lives in the service worker.
 
-import { waitingText } from "./link.js";
+import { checkServer, readInvitation, waitingText } from "./link.js";
 
 const $ = (id) => document.getElementById(id);
 let filled = false;
@@ -18,6 +18,7 @@ function show(state) {
   if (!filled && state.status === "Not paired") {
     $("server").value = state.savedServer || "";
     filled = true;
+    showScope();
   }
 
   const server = state.server ?? state.savedServer ?? "";
@@ -45,13 +46,63 @@ async function refresh() {
   show(await ask({ type: "status" }));
 }
 
+let invitation = null;
+
+function clearInvitation() {
+  invitation = null;
+  $("code").value = "";
+  $("server").readOnly = false;
+  $("code").readOnly = false;
+  $("manual").hidden = true;
+  showScope();
+}
+
+function showScope() {
+  let server = "";
+  try {
+    server = checkServer($("server").value).server;
+  } catch {}
+  $("scope").textContent = server
+    ? invitation
+      ? `Connect to ${server} for ${invitation.botName} (SwarmHub · ${invitation.botName}).`
+      : `Connect to ${server}. Confirm the browser holder in the SwarmHub app.`
+    : "";
+}
+
+$("code").addEventListener("paste", (event) => {
+  try {
+    const incoming = readInvitation(event.clipboardData?.getData("text/plain") ?? "");
+    if (!incoming) return;
+    event.preventDefault();
+    invitation = incoming;
+    $("server").value = incoming.server;
+    $("code").value = incoming.code;
+    $("mac").value = incoming.mac;
+    $("server").readOnly = true;
+    $("code").readOnly = true;
+    $("manual").hidden = false;
+    showScope();
+  } catch (error) {
+    event.preventDefault();
+    $("code").setCustomValidity(error.message);
+    $("code").reportValidity();
+    $("code").setCustomValidity("");
+  }
+});
+
+$("manual").addEventListener("click", clearInvitation);
+$("server").addEventListener("input", showScope);
+
 $("pair").addEventListener("click", async () => {
-  show(await ask({
+  const message = {
     type: "pair",
     server: $("server").value,
     code: $("code").value,
     mac: $("mac").value,
-  }));
+    holder: invitation ? { bot: invitation.bot, name: invitation.botName } : undefined,
+  };
+  if (message.code.trim()) clearInvitation();
+  show(await ask(message));
 });
 
 $("unpair").addEventListener("click", async () => {

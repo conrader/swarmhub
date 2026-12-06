@@ -60,7 +60,7 @@ fn fake_extension(
     link: &Arc<Link>,
     answer: fn(&str, &Value) -> Option<Value>,
 ) -> mpsc::UnboundedReceiver<(String, Value)> {
-    let (generation, mut out) = link.connect(Some(UA.into()));
+    let (generation, mut out, _canceled) = link.connect(Some(UA.into()));
     let (seen, calls) = mpsc::unbounded_channel();
     let link = link.clone();
     tokio::spawn(async move {

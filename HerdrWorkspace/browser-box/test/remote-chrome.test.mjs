@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 const INIT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "box-init.sh");
 const SECRET = "0123456789abcdef".repeat(4);
 const SOCAT_ARGS = "TCP-LISTEN:9222,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/swarmhub/cdp.sock";
-const DESKTOP = ["Xvfb", "x11vnc", "google-chrome-stable", "xauth"];
+const DESKTOP = ["Xvnc", "X0tigervnc", "Xvfb", "x11vnc", "google-chrome-stable", "xauth"];
 
 /// Fakes first on PATH: each logs `<name> <argv>` (and the CDP variable it sees) to `log`; playwright-mcp then
 /// echoes its stdin.

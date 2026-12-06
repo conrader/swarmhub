@@ -161,7 +161,7 @@ struct HerdrHelperModelSection: View {
                     let selected = HerdrAgentReading.template(own: store.herdrTemplate(for: bot), shared: nil, in: approvalsOnly ? approvalTemplates : templates).template
                     if reviewing || selected?.supportsToolReview == true {
                         Toggle("Ask before every tool call", isOn: Binding(get: { reviewing }, set: { value in Task { await setReview(value) } }))
-                            .toggleStyle(.switch).accessibilityLabel("Ask before every tool call").accessibilityIdentifier("bot.reviewEveryTool").disabled(saving)
+                            .toggleStyle(.switch).accessibilityLabel("Ask before every tool call").accessibilityIdentifier("bot.reviewEveryTool").disabled(saving || bot.reviewedRole != nil)
                         Text("New Claude sessions and their Claude helpers ask for one decision per tool call in Needs Attention. Other agent programs cannot start while this is on.")
                             .foregroundStyle(.secondary)
                     }

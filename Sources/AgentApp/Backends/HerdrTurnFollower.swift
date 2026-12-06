@@ -11,6 +11,7 @@ struct HerdrTurnFollower: Sendable {
 
     /// The newest saved row and tool call before the turn: its own are the ones after those.
     let after: Int, afterTool: UInt64
+    let submittedText: String?
     var quietLimit: Duration = .seconds(45)
     /// After a reply with a steered message still unanswered: how long the agent may stay idle before the turn is over.
     var settle: Duration = .seconds(5)
@@ -36,11 +37,14 @@ struct HerdrTurnFollower: Sendable {
     var priorSpendRefusals = 0
     private var spendFailure: HerdrClient.Failure?
     private var agentState: String?
+    private var agentMessage: String?
     private var loginPrompt: HerdrClient.AgentRef?
     private var nextLoginCheck: ContinuousClock.Instant?
 
-    init(after: Int, afterTool: UInt64 = 0, quietLimit: Duration = .seconds(45), program: String? = nil, starting: Bool = false) {
+    init(after: Int, afterTool: UInt64 = 0, quietLimit: Duration = .seconds(45), program: String? = nil, starting: Bool = false,
+         submittedText: String? = nil) {
         self.after = after; self.afterTool = afterTool; self.quietLimit = quietLimit; self.program = program; self.starting = starting
+        self.submittedText = submittedText
     }
 
     /// The newest saved row this turn has seen, to resume a stream from.
@@ -98,6 +102,7 @@ struct HerdrTurnFollower: Sendable {
             spendFailure = .http(409, message)
         }
         agentState = agent.status?.state ?? ""
+        agentMessage = agent.status?.msg
         let current = agentState == "blocked" && agent.status?.kind?.lowercased() == "auth" ? agent.ref : nil
         if current != loginPrompt { nextLoginCheck = nil }
         loginPrompt = current
@@ -138,7 +143,12 @@ struct HerdrTurnFollower: Sendable {
     mutating func judgeSaved(now: ContinuousClock.Instant) -> Verdict {
         let replies = replies, tasks = rows.values.filter(\.reachedAgent).count, answered = answered
         // A message the bridge kept for an agent that was still starting, and then gave up: it was never typed.
-        if replies.isEmpty, let lost = rows.values.first(where: \.wasNotSent) { return .failed(.notDelivered(lost.detail.flatMap { $0.isEmpty ? nil : $0 })) }
+        if replies.isEmpty, rows.values.contains(where: \.wasNotSent) {
+            let matching = rows.values.filter { row in row.kind == "task" && (submittedText == nil || row.text == submittedText) }
+            if matching.count == 1, let lost = matching.first, lost.wasNotSent {
+                return .failed(.notDelivered(lost.detail.flatMap { $0.isEmpty ? nil : $0 }))
+            }
+        }
         if !replies.isEmpty {
             if replies.count >= max(tasks, 1) { return .reply(answered) }
             if replies.count != repliesSeen { repliesSeen = replies.count; settleSince = now; steps.append(.partial(answered)); wantsAgentNow = true }
@@ -166,7 +176,7 @@ struct HerdrTurnFollower: Sendable {
         // Working again after a reply: the queued message is being answered, so keep waiting for it.
         if state == "working", settleSince != nil { settleSince = now }
         if state == "working" { began = true }
-        let status = HerdrTurnStatus.of(agentState: state, program: program, began: began, starting: starting)
+        let status = HerdrTurnStatus.of(agentState: state, program: program, detail: agentMessage, began: began, starting: starting)
         if status != lastStatus { steps.append(.status(status)); lastStatus = status }
         // "done" or "idle" with nothing saved: the hook may still be writing; stop waiting once it cannot be.
         guard state == "done" || state == "idle" else { quietSince = nil; return .waiting }

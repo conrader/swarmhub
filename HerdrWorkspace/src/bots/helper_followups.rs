@@ -4,6 +4,8 @@ use crate::{core, history::History};
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
 
+const READY_SQL: &str = include_str!("helper-followups-ready.sql");
+
 pub(crate) fn register(
     history: &History,
     parent: &str,
@@ -93,7 +95,21 @@ pub(crate) fn check(
         .filter_map(|(task, key)| key.filter(|k| !live.contains(k.as_str())).map(|_| task))
         .collect();
     let ended = serde_json::to_string(&ended).map_err(|_| crate::history::StoreError)?;
+    if !has_ready(history, core, &ended)? {
+        return Ok(());
+    }
+    // The probe releases the journal guard. Stage from the current rows inside the write transaction.
     super::write(history, |ctx| stage(ctx, core, &ended))
+}
+
+fn has_ready(
+    history: &History,
+    core: &str,
+    ended_tasks: &str,
+) -> Result<bool, crate::history::StoreError> {
+    let db = history.db()?;
+    let mut rows = db.prepare_cached(READY_SQL)?;
+    Ok(rows.exists(params![core, ended_tasks])?)
 }
 
 struct Ready {
@@ -115,9 +131,7 @@ fn is_review(db: &rusqlite::Connection, launch: i64) -> bool {
 
 fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
     // Bound each reply to the assignment which requested it, even if the helper is reused before the sweep.
-    let mut rows = ctx
-        .db
-        .prepare_cached(include_str!("helper-followups-ready.sql"))?;
+    let mut rows = ctx.db.prepare_cached(READY_SQL)?;
     let ready = rows
         .query_map(params![core, ended_tasks], |row| {
             Ok(Ready {
@@ -189,6 +203,85 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending_assignment() -> (tempfile::TempDir, History) {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                      (1,'parent-key','core','t1',1,'parent','task','sent','parent work',1),
+                      (2,'child-key','core','t2',2,'helper','task','sent','first assignment',2);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                      VALUES(2,'parent-key','sampler','easy','code','default');",
+            )
+            .unwrap();
+        register(&history, "parent-key", "sampler", "verify first").unwrap();
+        (scratch, history)
+    }
+
+    #[test]
+    fn a_live_unanswered_followup_can_be_checked_while_another_connection_writes() {
+        let (_scratch, history) = pending_assignment();
+        let agents = [serde_json::from_value(serde_json::json!({
+            "address": "t2",
+            "state": "live",
+            "created_ms": 2,
+            "labels": {"swarmhub.launch": "child-key"},
+        }))
+        .unwrap()];
+        history
+            .db()
+            .unwrap()
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let mut writer = crate::history::connection(history.file()).unwrap();
+        let tx = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO journal(core_id,reply_for,agent,kind,state,text,at_ms)
+             VALUES('core','child-key','helper','reply','received','DONE',3)",
+            [],
+        )
+        .unwrap();
+
+        let snapshot = pending(&history).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        check(&history, "core", &agents, snapshot.clone()).unwrap();
+        assert_eq!(pending(&history).unwrap(), snapshot);
+
+        tx.commit().unwrap();
+        check(&history, "core", &agents, snapshot).unwrap();
+        assert!(pending(&history).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stale_readiness_hit_cannot_stage_a_duplicate_followup() {
+        let (_scratch, history) = pending_assignment();
+        let snapshot = pending(&history).unwrap();
+        let ended = "[2]";
+        assert!(has_ready(&history, "core", ended).unwrap());
+
+        // Another sweep stages the ended assignment after our probe and before our write.
+        check(&history, "core", &[], snapshot).unwrap();
+        super::super::write(&history, |ctx| stage(ctx, "core", ended)).unwrap();
+
+        let (count, text): (i64, String) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*), coalesce(max(text),'') FROM bot_outbox WHERE bot='owner'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(text.contains("closed without a saved answer") && text.contains("verify first"));
+    }
 
     #[test]
     fn followups_stay_with_their_assignment_and_resume_only_once() {

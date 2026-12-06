@@ -837,6 +837,9 @@ async fn start(
     }
     let difficulty = Difficulty::parse(difficulty)?;
     let settings = crate::bot_agent_settings::for_launch(&*stored(w.history.db())?, &key).map_err(|_| STORAGE)?;
+    if settings.reviewed_role.is_some() {
+        return Err("Helpers are unavailable for this role until they can be bound to its approved launch policy.".into());
+    }
     let auto_mode = settings.auto_mode;
     // A helper must honor both the active parent session and the bot's saved settings for new work.
     let parent_review: bool = stored(w.history.db())?.query_row(

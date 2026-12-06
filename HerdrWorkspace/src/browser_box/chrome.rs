@@ -51,6 +51,15 @@ pub(crate) enum Mode {
 /// The mode of a bot, looked up by id; Err (`MODE_UNREADABLE`) when the store cannot be read.
 pub(crate) type ModeOf = Arc<dyn Fn(&str) -> Result<Mode, String> + Send + Sync>;
 
+pub(crate) fn holder_changed(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO bot_state (key,value) VALUES ('browser_chrome_holder_revision','1')
+         ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
+        [],
+    )?;
+    Ok(())
+}
+
 pub(crate) const NOT_CONNECTED: &str = "Konrad's Chrome isn't connected (open Chrome on the Mac).";
 pub(crate) const DISCONNECTED: &str = "Konrad's Chrome disconnected during this call; try again.";
 pub(crate) const NO_UPLOAD: &str = "browser_file_upload is not available in Konrad's Chrome yet.";
@@ -118,10 +127,11 @@ pub(crate) struct PairingRequest {
 }
 
 /// The one authenticated extension socket: what to send it, and the calls it has not answered yet.
-/// Dropping it closes the socket (its session sees the sender gone) and fails those calls.
+/// Dropping it cancels the socket independently of the outbound queue and fails those calls.
 struct Conn {
     generation: u64,
     out: mpsc::UnboundedSender<String>,
+    _closed: oneshot::Sender<()>,
     pending: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
 }
 
@@ -144,7 +154,7 @@ struct State {
 pub(crate) struct Link {
     state: Mutex<State>,
     events: broadcast::Sender<Value>,
-    pub(crate) codes: pairing::Codes,
+    codes: pairing::Codes,
     /// One permit per socket that has not authenticated yet (`socket::upgrade`).
     pub(super) handshakes: Arc<Semaphore>,
     /// Who may use the CDP endpoint on `cdp.sock` (`endpoint::mint`).
@@ -289,7 +299,12 @@ impl Link {
         true
     }
 
-    /// Denies the waiting pairing, if any (unpair: an Allow after it must not pair).
+    /// Discards an invitation and denies its outstanding request when its scope changes.
+    pub(crate) fn invalidate_pairing(&self) {
+        self.codes.invalidate();
+        self.deny_pairing();
+    }
+
     pub(crate) fn deny_pairing(&self) {
         if let Some((_, answer)) = self.state.lock().unwrap().request.take() {
             let _ = answer.send(false);
@@ -322,8 +337,9 @@ impl Link {
     pub(super) fn connect(
         &self,
         user_agent: Option<String>,
-    ) -> (u64, mpsc::UnboundedReceiver<String>) {
+    ) -> (u64, mpsc::UnboundedReceiver<String>, oneshot::Receiver<()>) {
         let (out, receiver) = mpsc::unbounded_channel();
+        let (closed, canceled) = oneshot::channel();
         let mut state = self.state.lock().unwrap();
         self.drop_conn(&mut state);
         state.generations += 1;
@@ -331,10 +347,11 @@ impl Link {
         state.conn = Some(Conn {
             generation,
             out,
+            _closed: closed,
             pending: HashMap::new(),
         });
         state.user_agent = user_agent;
-        (generation, receiver)
+        (generation, receiver, canceled)
     }
 
     /// A message from the socket of this generation: an answer to a call, or an event.

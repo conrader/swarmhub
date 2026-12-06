@@ -69,7 +69,8 @@ struct ContentView: View {
         // App commands and pane buttons own the preference. A split view can report
         // a temporary collapse while resizing, even after the window has widened.
         return NavigationSplitView(columnVisibility: .constant(sidebarHidden ? .detailOnly : .all)) {
-            SidebarView(selection: $store.selectedBot, belowWorkflowBar: sampleBot != nil).navigationSplitViewColumnWidth(min: SidebarMetrics.width.min, ideal: SidebarMetrics.width.ideal, max: SidebarMetrics.width.max)
+            SidebarView(selection: $store.selectedBot, belowWorkflowBar: sampleBot != nil, isVisible: !sidebarHidden)
+                .navigationSplitViewColumnWidth(min: SidebarMetrics.width.min, ideal: SidebarMetrics.width.ideal, max: SidebarMetrics.width.max)
                 .background(SidebarWidthClamp())
                 .disabled(store.storeRestoreOffer != nil)
                 .toolbar(removing: .sidebarToggle).ignoresSafeArea(.container, edges: .top)

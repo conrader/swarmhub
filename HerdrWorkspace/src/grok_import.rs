@@ -696,11 +696,11 @@ fn save_bundle(
 }
 
 pub fn page(
-    history: &History,
+    db: &rusqlite::Connection,
     address: &str,
     created: u64,
     before: Option<i64>,
-) -> Result<Page, StoreError> {
+) -> rusqlite::Result<Page> {
     let Some(id) = address
         .strip_prefix("archive-")
         .and_then(|key| key.parse::<i64>().ok())
@@ -711,7 +711,6 @@ pub fn page(
             before: None,
         });
     };
-    let db = history.db()?;
     let mut query = db.prepare(
         "SELECT seq,role,author,text,at_ms,attachment_count FROM grok_messages WHERE archive=?1 AND seq<?2 ORDER BY seq DESC LIMIT 31"
     )?;

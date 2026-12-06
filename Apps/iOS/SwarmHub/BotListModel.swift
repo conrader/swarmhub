@@ -355,7 +355,7 @@ struct ChatTimeline {
                 let key = String(format: "day-%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
                 entries.append(Entry(id: key, dayTitle: dayTitle(date, now: now, calendar: calendar)))
             }
-            entries.append(Entry(id: line.id, line: line, time: clock.string(from: date)))
+            entries.append(Entry(id: line.displayID, line: line, time: clock.string(from: date)))
         }
         return entries
     }

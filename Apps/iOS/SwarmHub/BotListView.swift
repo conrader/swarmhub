@@ -3,13 +3,20 @@ import SwiftUI
 
 /// Where a row leads: a bot's chat, or a helper's conversation.
 enum BotRoute: Hashable {
-    case bot(String)
-    case helper(SessionRef, title: String)
+    case bot(String, connection: UUID)
+    case helper(SessionRef, title: String, connection: UUID)
+
+    @MainActor func chat(in store: MobileStore) -> ChatView? {
+        guard case .bot(let id, let epoch) = self, epoch == store.connectionID,
+              let bot = store.bots.first(where: { $0.id == id }) else { return nil }
+        return ChatView(bot: bot, connection: epoch)
+    }
 }
 
 /// The bots as the Mac's sidebar shows them: Pinned, the Mac's sections in its order (folded ones folded), then
 /// the rest, each bot with its running and recently finished helpers under it.
 struct BotListView: View {
+    let connection: UUID
     @EnvironmentObject private var store: MobileStore
     @State private var search = ""
     @State private var path: [BotRoute] = []
@@ -37,6 +44,7 @@ struct BotListView: View {
                         } header: {
                             SectionHeader(title: title, count: section.bots.count, collapsed: section.collapsed,
                                           unread: section.bots.contains { $0.unread > 0 }) {
+                                guard connection == store.connectionID else { return }
                                 withAnimation(.snappy) { store.folds[section.id] = !section.collapsed }
                             }
                         }
@@ -52,12 +60,12 @@ struct BotListView: View {
                 }
             }
             .searchable(text: $search, prompt: "Bots")
-            .refreshable { await store.refresh() }
+            .refreshable { await store.refresh(in: connection) }
             .navigationTitle("Bots")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu("More", systemImage: "ellipsis.circle") {
-                        Button("Mark All as Read", systemImage: "envelope.open") { Task { await store.markAllRead() } }
+                        Button("Mark All as Read", systemImage: "envelope.open") { Task { await store.markAllRead(in: connection) } }
                             .disabled(!store.bots.contains { $0.unread > 0 })
                     }
                 }
@@ -65,15 +73,17 @@ struct BotListView: View {
             .onChange(of: store.bots) { _, bots in
                 if let name = store.openAtLaunch, let bot = bots.first(where: { $0.name == name }) {
                     store.openAtLaunch = nil
-                    path = [.bot(bot.id)]
+                    path = [.bot(bot.id, connection: connection)]
                 }
             }
             .navigationDestination(for: BotRoute.self) { route in
                 switch route {
-                case .bot(let id):
-                    if let bot = store.bots.first(where: { $0.id == id }) { ChatView(bot: bot) }
-                case .helper(let session, let title):
-                    HelperTranscriptView(session: session, title: title)
+                case .bot:
+                    route.chat(in: store).id(route)
+                case .helper(let session, let title, let epoch):
+                    if epoch == store.connectionID {
+                        HelperTranscriptView(session: session, title: title, connection: epoch)
+                    }
                 }
             }
         }
@@ -81,19 +91,21 @@ struct BotListView: View {
 
     @ViewBuilder private func rows(_ bots: [Bot]) -> some View {
         ForEach(bots) { bot in
-            NavigationLink(value: BotRoute.bot(bot.id)) {
+            let failed = store.hasConfirmedSendFailure(for: bot, in: connection)
+            NavigationLink(value: BotRoute.bot(bot.id, connection: connection)) {
                 BotRow(bot: bot, main: bot.main || bot.id == store.mainBot, mission: store.missions[bot.id],
                        avatar: store.avatar(of: bot), activity: store.activity(of: bot),
-                       browserBot: BotListModel.isBrowserBot(bot, holder: store.browserBot))
+                       browserBot: BotListModel.isBrowserBot(bot, holder: store.browserBot), failedSend: failed)
             }
+            .accessibilityValue(failed ? MessageDelivery.failureLabel : "")
             .swipeActions(edge: .trailing) {
                 if bot.unread > 0 {
-                    Button("Mark as Read", systemImage: "envelope.open") { Task { await store.markRead(bot) } }.tint(.blue)
+                    Button("Mark as Read", systemImage: "envelope.open") { Task { await store.markRead(bot, in: connection) } }.tint(.blue)
                 }
             }
             ForEach(store.helperRows(of: bot)) { helper in
                 if let session = helper.transcript {
-                    NavigationLink(value: BotRoute.helper(session, title: helper.name)) { HelperRowView(helper: helper) }
+                    NavigationLink(value: BotRoute.helper(session, title: helper.name, connection: connection)) { HelperRowView(helper: helper) }
                 } else {
                     HelperRowView(helper: helper)
                 }
@@ -159,12 +171,23 @@ struct BotRow: View {
     let activity: BotActivity
     /// It holds the server's Browser Box: a globe on its avatar, as on the Mac.
     var browserBot = false
+    var failedSend = false
 
     var body: some View {
         HStack(spacing: 12) {
             BotMark(botID: bot.id, avatar: avatar, size: 40, working: activity != .idle)
                 .overlay(alignment: .bottomLeading) {
                     if browserBot { BrowserBotBadge(avatarSize: 40).offset(x: -1, y: 1) }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if failedSend {
+                        Image(systemName: "exclamationmark")
+                            .font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                            .frame(width: 15, height: 15)
+                            .background(.red, in: Circle())
+                            .offset(x: 1, y: 1)
+                            .accessibilityHidden(true)
+                    }
                 }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
@@ -342,6 +365,7 @@ struct HelperTranscriptView: View {
     @EnvironmentObject private var store: MobileStore
     let session: SessionRef
     let title: String
+    let connection: UUID
     @State private var lines: [ChatLine] = []
     @State private var problem: String?
     @State private var loaded = false
@@ -369,7 +393,7 @@ struct HelperTranscriptView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: session) {
             while !Task.isCancelled {
-                do { lines = try await store.helperTranscript(session); problem = nil } catch { problem = error.localizedDescription }
+                do { lines = try await store.helperTranscript(session, in: connection); problem = nil } catch { problem = error.localizedDescription }
                 loaded = true
                 try? await Task.sleep(for: .seconds(5))
             }

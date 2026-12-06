@@ -174,6 +174,7 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     var documentReadOnly = false
     var sessionCapCents: Int?
     var requiresToolReview: Bool?
+    var reviewedRole: HerdrClient.BotAgentSettings.ReviewedRole?
     var pendingRoleReviews: [HerdrCreationProposal] = []
     @Published var goal: ChatGoal?
     var offersReleaseNotesExample = false
@@ -200,7 +201,7 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     var outboundPersona: String { grokSourceID == nil ? persona : SecretFilter.redacted(persona, replacement: GrokRedactor.marker) }
     static func ==(lhs: Bot, rhs: Bot) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
-    enum CodingKeys: CodingKey { case id, name, herdrAgentName, title, botDescription, persona, backend, avatarName, unreadCount, isHidden, notificationsEnabled, sessionID, isDemo, sampleRole, sampleModel, sampleDecision, sampleWalkthrough, accentColor, grokSourceID, grokHistoryCount, archivedMembers, manualUnread, createdAt, messages, avatarMark, canManageBots, retiredBackend, offersReleaseNotesExample, goal, promotedHelper, pendingRoleReviews, requiresToolReview, sessionCapCents, documentReadOnly }
+    enum CodingKeys: CodingKey { case id, name, herdrAgentName, title, botDescription, persona, backend, avatarName, unreadCount, isHidden, notificationsEnabled, sessionID, isDemo, sampleRole, sampleModel, sampleDecision, sampleWalkthrough, accentColor, grokSourceID, grokHistoryCount, archivedMembers, manualUnread, createdAt, messages, avatarMark, canManageBots, retiredBackend, offersReleaseNotesExample, goal, promotedHelper, pendingRoleReviews, requiresToolReview, reviewedRole, sessionCapCents, documentReadOnly }
     required init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let botID = try c.decode(UUID.self, forKey: .id)
@@ -231,6 +232,7 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
         documentReadOnly = try c.decodeIfPresent(Bool.self, forKey: .documentReadOnly) ?? false
         sessionCapCents = try c.decodeIfPresent(Int.self, forKey: .sessionCapCents)
         requiresToolReview = try c.decodeIfPresent(Bool.self, forKey: .requiresToolReview)
+        reviewedRole = try c.decodeIfPresent(HerdrClient.BotAgentSettings.ReviewedRole.self, forKey: .reviewedRole)
         pendingRoleReviews = try c.decodeIfPresent([HerdrCreationProposal].self, forKey: .pendingRoleReviews) ?? []
         promotedHelper = try c.decodeIfPresent(PromotedHelper.self, forKey: .promotedHelper)
         goal = try? c.decodeIfPresent(ChatGoal.self, forKey: .goal)

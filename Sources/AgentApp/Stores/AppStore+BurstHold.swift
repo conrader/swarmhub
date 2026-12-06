@@ -145,7 +145,7 @@ extension AppStore {
         first.attachments = rows.flatMap(\.attachments)
         first.metadata[QuickAckKey.held] = nil
         if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
-        first.metadata[SteerKey.steer] = "failed"
+        markSteerFailure(first, recipient: nil)
         bot.messages.insert(first, at: min(index, bot.messages.endIndex))
         addWarning(TurnWaitCopy.notSent, in: bot, after: first)
         objectWillChange.send(); save()
@@ -204,7 +204,7 @@ extension AppStore {
         let accepted = dispatch(first, bot: bot, conversation: bot, waitWhenFull: true)
         let outcome: BurstOutcome
         if !accepted {
-            first.metadata[SteerKey.steer] = "failed"
+            markSteerFailure(first, recipient: nil)
             if !bot.messages.contains(where: { $0 === first }) { bot.messages.insert(first, at: min(index, bot.messages.endIndex)) }
             addWarning(TurnWaitCopy.notSent, in: bot, after: first)
             outcome = .refused
@@ -256,33 +256,22 @@ extension AppStore {
     }
 
     func deliveryStatusLine(for message: ChatMessage, now: Date) -> String? {
-        guard message.role == .user else { return nil }
-        let held = message.metadata[QuickAckKey.held] != nil
-        let steer = message.metadata[SteerKey.steer].flatMap { ["sent", "delivered", "server"].contains($0) ? $0 : nil }
-        let waiting = message.metadata[TurnWaitCopy.key] == "waiting"
+        // Steers and corrections have their own receipt on the bubble.
+        guard message.role == .user, !message.isSteer, !message.isCorrection else { return nil }
+        if let busy = busyWaitLine(for: message, now: now) { return busy }
+        let held = message.isHeldForBurst
+        let waiting = message.isQueuedUserMessage
         // A plain row has a line only while a turn runs for it; check the cheap facts before any lookup.
-        guard held || steer != nil || waiting || !runningTurns.isEmpty,
+        guard held || waiting || !runningTurns.isEmpty,
               !message.isDraftApproval, message.metadata[GoalKey.attempt] == nil, message.metadata[HerdrBotRelay.Key.kind] == nil,
-              let bot = recentBot(holding: message), bot.backend == .herdr, bot.sampleProfile == nil,
-              busyWaitLine(for: message, now: now) == nil else { return nil }
+              let bot = recentBot(holding: message), bot.backend == .herdr, bot.sampleProfile == nil else { return nil }
         let elapsed = " · " + ActivityCopy.duration(now.timeIntervalSince(message.createdAt))
-        if held { return QuickAckCopy.received + elapsed }
-        if let steer {
-            // A steer has no reply of its own: its line stays while the answer it joined is still streaming, that is
-            // while the row sits after that answer's start.
-            guard let streaming = bot.messages.lastIndex(where: { $0.role == .assistant && $0.isStreaming }),
-                  let index = bot.messages.lastIndex(where: { $0 === message }), index > streaming else { return nil }
-            return QuickAckCopy.steered(bot.name) + (steer == "sent" ? elapsed : "")
-        }
-        if waiting { return QuickAckCopy.queued + elapsed }
-        // Its own reply, found from the end: a finished reply after the row means the exchange is over.
-        for reply in bot.messages.reversed() {
-            if reply === message { break }
-            guard reply.role == .assistant else { continue }
-            if reply.metadata[TurnKey.forUser] == message.id.uuidString {
-                return reply.isStreaming && reply.content.isEmpty ? QuickAckCopy.starting(bot.name) + elapsed : nil
-            }
-        }
-        return nil
+        if held { return "Preparing to send" + elapsed }
+        if waiting { return "Queued · starts after its current step" + elapsed }
+        guard let reply = turn(in: bot)?.assistant, reply.metadata[TurnKey.forUser] == message.id.uuidString,
+              reply.isStreaming, reply.content.isEmpty else { return nil }
+        if reply.deliveryReceipt != nil { return "Accepted by workspace" + elapsed }
+        if reply.metadata[TurnKey.reconnecting] == "1" { return TurnErrorCopy.reconnecting + elapsed }
+        return "Sending" + elapsed
     }
 }

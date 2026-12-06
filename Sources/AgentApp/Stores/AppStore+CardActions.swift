@@ -4,7 +4,7 @@ extension DraftCard {
     static let editedPrefix = "Send this edited draft:\n"
 
     var copyText: String {
-        ([channel.map { "Channel: \($0)" }, to.map { "To: \($0)" }, subject.map { "Subject: \($0)" }]
+        ([channel.map { "Channel: \($0)" }, from.map { "From: \($0)" }, to.map { "To: \($0)" }, subject.map { "Subject: \($0)" }]
             .compactMap { $0 } + [body]).joined(separator: "\n")
     }
 
@@ -16,6 +16,22 @@ extension DraftCard {
             $0.role == .user && $0.replyToID == source.id && $0.metadata[ChoiceReply.cardKey] == key && $0.content.hasPrefix(editedPrefix)
         }.map { String($0.content.dropFirst(editedPrefix.count)) }
         return json.flatMap { try? JSONDecoder().decode(Self.self, from: Data($0.utf8)) }
+    }
+
+    /// Legacy card replies may already be queued on disk. They carry no signed email approval.
+    @MainActor static func permitsLegacyDelivery(_ row: ChatMessage, in conversation: any Conversation) -> Bool {
+        guard row.isDraftSend else { return true }
+        guard let key = row.metadata[ChoiceReply.cardKey],
+              let index = Int(key.dropFirst("draftSent.".count)),
+              let source = conversation.messages.first(where: { $0.id == row.replyToID && $0.role == .assistant }) else {
+            return false
+        }
+        let blocks = ChatCardParser.parseVisibleReply(source.content)
+        guard blocks.indices.contains(index), case .draft(let draft) = blocks[index], !draft.isEmail else { return false }
+        let json = row.content.hasPrefix(editedPrefix) ? String(row.content.dropFirst(editedPrefix.count))
+            : row.metadata[ChoiceReply.quoteKey]
+        guard let json else { return row.content == "Send it" }
+        return (try? JSONDecoder().decode(Self.self, from: Data(json.utf8)))?.isEmail == false
     }
 
     var approvedFields: String? {
@@ -190,6 +206,10 @@ extension AppStore {
             value = pageDecision.rawValue
         case .draft(let original):
             guard canSendDraft(source, at: index, bot: bot, in: conversation) else { return false }
+            guard !original.isEmail, editedDraft?.isEmail != true else {
+                presentError("Email requires a verified sender and signed approval in the workspace.", reason: .card, bot: bot)
+                return false
+            }
             key = "draftSent.\(index)"
             if let editedDraft, editedDraft != original {
                 guard let fields = editedDraft.approvedFields else { return false }

@@ -13,15 +13,16 @@ func aRealServerListsBotsAndABotAnswersAMessage() async throws {
     defer { store.disconnect() }
     #expect(!store.bots.isEmpty)
     let bot = try #require(store.bots.first { $0.name == env["SWARMHUB_IT_BOT"] })
-    await store.loadChat(bot)
+    let connection = store.connectionID
+    await store.loadChat(bot, in: connection)
     let before = store.chats[bot.id]?.lines.filter { $0.role == .bot }.count ?? 0
     let note = "Phone check \(Int.random(in: 1000...9999))"
-    await store.send(note, to: bot)
+    await store.send(note, to: bot, in: connection)
     #expect(store.chats[bot.id]?.problem == nil, "\(store.chats[bot.id]?.problem ?? "")")
     var answered = false
     for _ in 0..<30 where !answered {
         try await Task.sleep(for: .seconds(1))
-        await store.loadChat(bot)
+        await store.loadChat(bot, in: connection)
         let lines = store.chats[bot.id]?.lines ?? []
         answered = lines.contains { $0.role == .person && $0.text == note && !$0.pending } && lines.filter { $0.role == .bot }.count > before
     }

@@ -19,14 +19,19 @@ struct RootView: View {
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
+        let connection = store.connectionID
         Group {
             if store.connected {
                 TabView {
-                    Tab("Bots", systemImage: "bubble.left.and.bubble.right") { BotListView() }
-                    Tab("Approvals", systemImage: "checkmark.shield") { ApprovalsView() }
+                    Tab("Bots", systemImage: "bubble.left.and.bubble.right") { BotListView(connection: connection) }
+                    Tab("Approvals", systemImage: "checkmark.shield") { ApprovalsView(connection: connection) }
                         .badge(store.approvals.count)
                     Tab("Settings", systemImage: "gearshape") { SettingsView() }
                 }
+                .task(id: phase == .active ? store.outstandingReceipts : [:]) {
+                    if phase == .active { await store.trackReceipts(in: connection) }
+                }
+                .id(connection)
             } else {
                 SetupView()
             }
@@ -47,7 +52,7 @@ struct RootView: View {
             guard phase == .active, store.connected else { return }
             // While the app is open, the list, missions and approvals stay current.
             while !Task.isCancelled {
-                await store.refresh()
+                await store.refresh(in: store.connectionID)
                 // Sooner after a failed refresh, so a short drop is over before the banner would show.
                 try? await Task.sleep(for: .seconds(store.health.failuresInARow > 0 ? 5 : 10))
             }
