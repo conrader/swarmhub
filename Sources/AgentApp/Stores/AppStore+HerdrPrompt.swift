@@ -52,6 +52,7 @@ extension AppStore {
     func serverSignIn(for bot: Bot) async -> HerdrClient.SignInStart? {
         let template = herdrTemplate(for: bot)
         guard let client = try? herdrClient(for: herdrServer(for: bot)),
+              (try? await client.workspace())?.relaunchPreservesHandoffs == true,
               (try? await client.runtimeAccount(template: template))?.signIn == true else { return nil }
         return try? await client.startSignIn(template: template)
     }
@@ -72,7 +73,12 @@ extension AppStore {
                 return false
             }
             // Ended only to start again signed in: the server keeps the bot's open hand-offs for the next agent.
-            try? await client.end(agent, relaunch: true)
+            do {
+                try await client.end(agent, relaunch: true)
+            } catch {
+                errorMessage = error.localizedDescription
+                return false
+            }
         }
         guard bots.contains(bot) else { return false }
         if let group {

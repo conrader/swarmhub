@@ -417,6 +417,9 @@ extension AppStore {
         let workspace = try await backend.client.workspace()
         let agent = backend.client.liveAgent(named: backend.agentName, in: workspace)
         guard let agent else { return false }
+        guard workspace.relaunchPreservesHandoffs == true else {
+            throw BackendError.unavailable("Update the workspace server before restarting this agent so open hand-offs are preserved.")
+        }
         // A restart, not a stop: the bot's open hand-offs stay open and go to its next session.
         try await backend.client.end(agent.ref, relaunch: true)
         herdrReadiness[bot.id] = nil

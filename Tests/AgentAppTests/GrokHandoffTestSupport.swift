@@ -193,7 +193,7 @@ final class HandoffBridge: @unchecked Sendable {
                     template["model_agent"] = modelAgent; template["models"] = [["id": "gpt-x", "label": "GPT X"]]; template["discover_models"] = true
                 }
                 let workspace: [String: Any] = ["core": "c", "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
-                                                "codex_turn_steer": codexSteer, "bot_workspaces": true, "agents": agents, "templates": [template]]
+                                                "codex_turn_steer": codexSteer, "bot_workspaces": true, "relaunch_preserves_handoffs": true, "agents": agents, "templates": [template]]
                 return (200, workspace)
             }
             if method == "POST", ackRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "acknowledge" {
