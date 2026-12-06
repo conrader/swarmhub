@@ -62,7 +62,7 @@ fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> 
             let u = user?;
             let sock = host.and_then(standard_docker_socket)?;
             Some(format!(
-                "sudo usermod -aG docker {u} && sudo setfacl -m u:{u}:rw {sock}"
+                "[ ! -L {sock} ] && [ -S {sock} ] && sudo usermod -aG docker {u} && sudo setfacl -m u:{u}:rw {sock}"
             ))
         }
         "daemon_not_running" => {

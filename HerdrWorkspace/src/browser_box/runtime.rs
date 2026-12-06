@@ -212,13 +212,18 @@ async fn output_of(program: &Path, args: &[&str], target: Option<&DockerTarget>)
 pub(crate) fn classify_docker_error(host: &str, stderr: &str, user: Option<String>) -> ProbeIssue {
     let lower = stderr.to_ascii_lowercase();
     let local_socket = host.strip_prefix("unix://");
-    let mentions_socket = local_socket.is_some_and(|sock| {
-        lower.contains(&sock.to_ascii_lowercase())
-            || lower.contains("docker.sock")
-            || lower.contains("docker daemon socket")
-            || lower.contains("connect to the docker daemon")
+    let socket_permission_denied = local_socket.is_some_and(|sock| {
+        let sock_lower = sock.to_ascii_lowercase();
+        stderr.lines().any(|line| {
+            let l = line.to_ascii_lowercase();
+            let mentions_socket = l.contains(&sock_lower)
+                || l.contains("docker.sock")
+                || l.contains("docker daemon socket")
+                || l.contains("connect to the docker daemon");
+            mentions_socket && (l.contains("permission denied") || l.contains("eacces"))
+        })
     });
-    if local_socket.is_some() && mentions_socket && (lower.contains("permission denied") || lower.contains("eacces")) {
+    if socket_permission_denied {
         ProbeIssue::PermissionDenied {
             host: host.to_owned(),
             user,
@@ -1163,8 +1168,12 @@ mod tests {
             ProbeIssue::Unavailable
         );
         assert_eq!(
-            classify_docker_error("unix:///var/run/docker.sock", "WARNING: Error loading config file: /home/u/.docker/config.json: open: permission denied", Some("swarmhub".into())),
-            ProbeIssue::Unavailable
+            classify_docker_error(
+                "unix:///var/run/docker.sock",
+                "WARNING: Error loading config file: /home/u/.docker/config.json: open: permission denied\nCannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+                Some("swarmhub".into()),
+            ),
+            ProbeIssue::DaemonNotRunning { host: "unix:///var/run/docker.sock".into() }
         );
         assert!(matches!(
             classify_docker_error("unix:///var/run/docker.sock", "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock", Some("swarmhub".into())),

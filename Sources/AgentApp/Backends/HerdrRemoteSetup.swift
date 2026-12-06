@@ -252,13 +252,15 @@ enum HerdrRemoteSetup {
         return user
     }
 
-    /// Locally generated, shell-safe command shown and copied in Settings → Servers (never copied verbatim from server text).
-    static func manualDockerPrepCommand(for diagnosis: HerdrClient.BrowserBoxServer.Diagnosis, socketPath: String? = nil, workspaceUser: String? = nil) -> String? {
+    /// Locally generated, shell-safe command shown and copied in Settings → Servers for Linux SSH hosts
+    /// (never copied verbatim from server text, and omitted for local macOS workspaces).
+    static func manualDockerPrepCommand(for diagnosis: HerdrClient.BrowserBoxServer.Diagnosis, socketPath: String? = nil, workspaceUser: String? = nil, serverKind: HerdrServer.Kind = .ssh) -> String? {
+        guard serverKind == .ssh else { return nil }
         switch diagnosis {
         case .permissionDenied:
             guard let sock = standardDockerSocketPath(socketPath),
                   let user = isSafeWorkspaceUser(workspaceUser) else { return nil }
-            return "sudo usermod -aG docker \(user) && sudo setfacl -m u:\(user):rw \(sock)"
+            return "[ ! -L \(sock) ] && [ -S \(sock) ] && sudo usermod -aG docker \(user) && sudo setfacl -m u:\(user):rw \(sock)"
         case .daemonNotRunning:
             guard standardDockerSocketPath(socketPath) != nil else { return nil }
             return "sudo systemctl enable --now docker"
@@ -315,7 +317,7 @@ enum HerdrRemoteSetup {
             target='\#(user)'
             if [ "$(id -un)" != "$target" ]; then printf 'SWARMHUB_DOCKER_USER_MISMATCH\n'; exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
-            if !command -v docker >/dev/null 2>&1; then
+            if ! command -v docker >/dev/null 2>&1; then
                 if command -v apt-get >/dev/null 2>&1; then
                     sudo -n apt-get update
                     sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io

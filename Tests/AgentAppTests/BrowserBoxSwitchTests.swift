@@ -250,10 +250,11 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     #expect(startScript?.contains("sudo -n systemctl enable --now docker\n") == true)
     #expect(startScript?.contains(#"sudo -n DOCKER_HOST="unix://$sock" docker info"#) == true)
 
-    #expect(HerdrRemoteSetup.manualDockerPrepCommand(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: "swarmhub") == "sudo usermod -aG docker swarmhub && sudo setfacl -m u:swarmhub:rw /var/run/docker.sock")
+    #expect(HerdrRemoteSetup.manualDockerPrepCommand(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: "swarmhub") == "[ ! -L /var/run/docker.sock ] && [ -S /var/run/docker.sock ] && sudo usermod -aG docker swarmhub && sudo setfacl -m u:swarmhub:rw /var/run/docker.sock")
     #expect(HerdrRemoteSetup.manualDockerPrepCommand(for: .permissionDenied, socketPath: "/tmp/evil.sock", workspaceUser: "swarmhub") == nil)
+    #expect(HerdrRemoteSetup.manualDockerPrepCommand(for: .notInstalled, socketPath: nil, workspaceUser: "swarmhub", serverKind: .local) == nil)
     let installScript = HerdrRemoteSetup.dockerPrepScript(for: .notInstalled, socketPath: nil, workspaceUser: "swarmhub")
-    #expect(installScript?.contains("get.docker.com") == false && installScript?.contains("apt-get install -y docker.io") == true)
+    #expect(installScript?.contains("get.docker.com") == false && installScript?.contains("if ! command -v docker") == true && installScript?.contains("apt-get install -y docker.io") == true)
 
     let calls = LockedTrace()
     let (c, _) = client { _ -> (Int, Any) in

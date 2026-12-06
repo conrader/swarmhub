@@ -363,7 +363,7 @@ struct BrowserBoxServerBlock: View {
                     Text(BrowserBox.inAppWords(why)).font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
-                let manualCommand = HerdrRemoteSetup.manualDockerPrepCommand(for: status.diagnosis, socketPath: status.socket, workspaceUser: status.user)
+                let manualCommand = HerdrRemoteSetup.manualDockerPrepCommand(for: status.diagnosis, socketPath: status.socket, workspaceUser: status.user, serverKind: server.kind)
                 if let command = manualCommand {
                     Text(command)
                         .font(.system(.caption, design: .monospaced))
