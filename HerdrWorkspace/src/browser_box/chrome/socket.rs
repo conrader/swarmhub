@@ -4,7 +4,10 @@
 //! logged.
 
 use super::{CODE_INVALID, EXTENSION_ID, Link, group_title, pairing};
-use crate::Workspace;
+use crate::{
+    Workspace,
+    browser_box::{settings, settings_lock},
+};
 use axum::{
     extract::{
         State, WebSocketUpgrade,
@@ -16,7 +19,14 @@ use axum::{
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    fs,
+    future::{Future, poll_fn},
+    path::Path,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 
 /// The most one frame or message may carry.
@@ -26,6 +36,8 @@ const FIRST_LIMIT: usize = 4 * 1024;
 const FIRST_MESSAGE: Duration = Duration::from_secs(10);
 /// The extension pings every 20 s; a socket silent this long is closed (a sleeping Mac).
 const SILENCE: Duration = Duration::from_secs(60);
+/// The CLI writes settings from another process, including when the socket is idle.
+const SETTINGS_CHECK: Duration = Duration::from_millis(100);
 const MAC_CHARS: usize = 64;
 const USER_AGENT_CHARS: usize = 512;
 
@@ -204,7 +216,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             drop(token);
             drop(permit);
             let (sink, stream) = socket.split();
-            run(link, stream, sink, active).await;
+            run(link, stream, sink, active, crate::browser_box::data(&w)).await;
         }
         First::Pair {
             code,
@@ -254,7 +266,7 @@ async fn session(w: Workspace, mut socket: WebSocket, permit: OwnedSemaphorePerm
             };
             eprintln!("Browser Box: Chrome on {mac} paired with {name}");
             let (sink, stream) = socket.split();
-            run(link, stream, sink, active).await;
+            run(link, stream, sink, active, crate::browser_box::data(&w)).await;
         }
     }
 }
@@ -303,32 +315,35 @@ fn unavailable() -> Refusal {
 
 /// Order activation against both bridge and CLI disable. Take this before the history DB
 /// and Link mutexes, and release it before the socket performs any network I/O.
-async fn activation_guard(w: &Workspace) -> Result<std::fs::File, Refusal> {
+async fn activation_guard(w: &Workspace) -> Result<(fs::File, u64), Refusal> {
     let data = crate::browser_box::data(w);
     let setup = crate::browser_box::setup::lifecycle_guard(data, false)
         .await
         .map_err(|_| unavailable())?;
-    if !crate::browser_box::enabled(data) {
+    let set = settings(data);
+    if !set.enabled {
         return Err((Code::Unavailable, DISABLED.to_owned()));
     }
-    Ok(setup)
+    Ok((setup, set.pairing_revision))
 }
 
 pub(super) struct Active {
     hello: Value,
     generation: u64,
     out: tokio::sync::mpsc::UnboundedReceiver<String>,
+    canceled: tokio::sync::oneshot::Receiver<()>,
+    revision: u64,
 }
 
 impl Active {
-    pub(super) fn new(link: &Link, hello: Value, user_agent: Option<String>) -> Self {
-        let (generation, out) = link.connect(user_agent);
-        Self { hello, generation, out }
+    pub(super) fn new(link: &Link, hello: Value, user_agent: Option<String>, revision: u64) -> Self {
+        let (generation, out, canceled) = link.connect(user_agent);
+        Self { hello, generation, out, canceled, revision }
     }
 }
 
 async fn restore(w: &Workspace, token: &str, user_agent: Option<String>) -> Result<Active, Refusal> {
-    let _setup = activation_guard(w).await?;
+    let (_setup, revision) = activation_guard(w).await?;
     let db = w.history.db().map_err(|_| unavailable())?;
     // Only a token the store does not know is "not paired"; a store error is not.
     let paired = pairing::check(&db, token)
@@ -345,6 +360,7 @@ async fn restore(w: &Workspace, token: &str, user_agent: Option<String>) -> Resu
         &w.browser_boxes.chrome,
         json!({"type":"welcome","bot":bot.name,"group":group_title(&bot.name)}),
         user_agent,
+        revision,
     ))
 }
 
@@ -354,7 +370,7 @@ async fn finish_pairing(
     mac: &str,
     user_agent: Option<String>,
 ) -> Result<Active, Refusal> {
-    let _setup = activation_guard(w).await?;
+    let (_setup, revision) = activation_guard(w).await?;
     let db = w.history.db().map_err(|_| unavailable())?;
     let changed = || (Code::HolderChanged, HOLDER_CHANGED.to_owned());
     let (scope, name) = pairing::scope(&db, crate::browser_box::data(w))
@@ -369,63 +385,115 @@ async fn finish_pairing(
                 link,
                 json!({"type":"paired","token":token,"bot":name,"group":group_title(&name)}),
                 user_agent,
+                revision,
             ))
         })
         .ok_or_else(changed)?
 }
 
-/// The authenticated session: calls out, answers and events in, closed when the extension goes silent, when
-/// a newer socket takes over, or on unpair. Generic over the socket's halves so a test can drive it in memory.
+/// Polls a send only while its activation revision is current.
+async fn send_active<O: Sink<Message> + Unpin>(
+    outgoing: &mut O,
+    frame: Message,
+    data: &Path,
+    revision: u64,
+) -> bool {
+    while_current(data, revision, outgoing.send(frame))
+        .await
+        .is_some_and(|sent| sent.is_ok())
+}
+
+/// Orders each poll with settings writes. Releases the shared lock before yielding,
+/// including when a send is backpressured or a writer is holding the lock.
+async fn while_current<F: Future>(data: &Path, revision: u64, operation: F) -> Option<F::Output> {
+    tokio::pin!(operation);
+    poll_fn(|cx| {
+        let Ok(lock) = settings_lock(data) else {
+            return Poll::Ready(None);
+        };
+        match lock.try_lock_shared() {
+            Ok(()) if is_current(data, revision) => operation.as_mut().poll(cx).map(Some),
+            // The session's settings timer also wakes this poll after writer contention.
+            Err(fs::TryLockError::WouldBlock) => Poll::Pending,
+            _ => Poll::Ready(None),
+        }
+    })
+    .await
+}
+
+fn is_current(data: &Path, revision: u64) -> bool {
+    let set = settings(data);
+    set.enabled && set.pairing_revision == revision
+}
+
+/// The authenticated session: calls out, answers and events in. Revocation drops the transport
+/// so a close frame cannot flush a partially buffered data frame.
 pub(super) async fn run<I, O>(
     link: Arc<Link>,
     mut incoming: I,
     mut outgoing: O,
     active: Active,
+    data: &Path,
 ) where
     I: Stream<Item = Result<Message, axum::Error>> + Unpin,
     O: Sink<Message> + Unpin,
 {
-    let Active { hello, generation, mut out } = active;
-    if out.is_closed() {
-        let _ = outgoing.send(Message::Close(None)).await;
-        return;
-    }
-    if outgoing
-        .send(Message::Text(hello.to_string().into()))
-        .await
-        .is_err()
-    {
-        return link.ended(generation);
-    }
-    let mut deadline = Instant::now() + SILENCE;
-    loop {
-        tokio::select! {
-            message = incoming.next() => match message {
-                Some(Ok(Message::Text(text))) => {
-                    deadline = Instant::now() + SILENCE;
-                    if let Ok(message) = serde_json::from_str::<Value>(&text) {
-                        link.receive(generation, message);
-                    }
-                }
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                Some(Ok(_)) => deadline = Instant::now() + SILENCE,
-            },
-            line = out.recv() => match line {
-                Some(line) => {
-                    if outgoing.send(Message::Text(line.into())).await.is_err() {
-                        break;
-                    }
-                }
-                None => {
-                    let _ = outgoing.send(Message::Close(None)).await;
-                    break;
-                }
-            },
-            () = tokio::time::sleep_until(deadline) => {
-                let _ = outgoing.send(Message::Close(None)).await;
+    let Active {
+        hello,
+        generation,
+        mut out,
+        canceled,
+        revision,
+    } = active;
+    let changed = async {
+        let mut checks = tokio::time::interval(SETTINGS_CHECK);
+        loop {
+            checks.tick().await;
+            if !is_current(data, revision) {
                 break;
             }
         }
+    };
+    let session = async {
+        if !send_active(&mut outgoing, Message::Text(hello.to_string().into()), data, revision).await {
+            return;
+        }
+        let mut deadline = Instant::now() + SILENCE;
+        loop {
+            tokio::select! {
+                message = incoming.next() => match message {
+                    Some(Ok(Message::Text(text))) => {
+                        deadline = Instant::now() + SILENCE;
+                        if let Ok(message) = serde_json::from_str::<Value>(&text) {
+                            let dispatched = while_current(data, revision, async {
+                                link.receive(generation, message);
+                            })
+                            .await;
+                            if dispatched.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => deadline = Instant::now() + SILENCE,
+                },
+                Some(line) = out.recv() => {
+                    if !send_active(&mut outgoing, Message::Text(line.into()), data, revision).await {
+                        break;
+                    }
+                },
+                () = tokio::time::sleep_until(deadline) => {
+                    let _ = outgoing.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = canceled => {}
+        _ = changed => {}
+        () = session => {}
     }
     link.ended(generation);
 }
@@ -433,7 +501,7 @@ pub(super) async fn run<I, O>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser_box::{chrome::routes_tests::rig, data, save, settings, setup};
+    use crate::browser_box::{chrome::routes_tests::rig, data, save, setup, update_settings};
 
     #[tokio::test]
     async fn approval_waits_for_disable_and_rechecks_enabled_before_saving() {
@@ -467,6 +535,93 @@ mod tests {
 
         assert!(finish_pairing(&r.w, &receipt, "Mac", None).await.is_err());
         assert!(pairing::paired(&r.w.history.db().unwrap()).unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_inbound_state_is_rejected_before_the_settings_watcher_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let mut set = settings(data);
+        set.enabled = true;
+        save(data, &set).unwrap();
+
+        let link = Arc::new(Link::default());
+        let mut events = link.events();
+        let active = Active::new(&link, json!({"type":"welcome"}), None, set.pairing_revision);
+        let current = json!({"event":"state","paused":false,"attached":1});
+        let stale = json!({"event":"state","paused":true,"attached":2});
+        let incoming = futures_util::stream::iter([&current, &stale]).map(|event| {
+            if event == &stale {
+                // Commit disable and re-enable within the stream poll, immediately before
+                // delivering the stale frame. The session's watcher cannot run in between.
+                update_settings(data, |set| {
+                    set.enabled = false;
+                    set.pairing_revision += 1;
+                    true
+                })
+                .unwrap();
+                update_settings(data, |set| {
+                    set.enabled = true;
+                    true
+                })
+                .unwrap();
+            }
+            Ok(Message::Text(event.to_string().into()))
+        });
+
+        run(link.clone(), incoming, futures_util::sink::drain(), active, data).await;
+
+        assert_eq!(events.try_recv().unwrap(), current);
+        assert_eq!(events.try_recv().unwrap(), json!({"event":"gone"}));
+        assert!(!link.status().connected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cli_disable_drops_a_backpressured_send_and_queued_frames() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let mut set = settings(data);
+        set.enabled = true;
+        save(data, &set).unwrap();
+
+        let link = Arc::new(Link::default());
+        let active = Active::new(&link, json!({"type":"welcome"}), None, set.pairing_revision);
+        let (frames, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (blocked, backpressured) = tokio::sync::oneshot::channel();
+        let outgoing = Box::pin(futures_util::sink::unfold(
+            (frames, false, Some((blocked, released))),
+            |(frames, welcomed, mut gate), frame| async move {
+                if welcomed && let Some((blocked, released)) = gate.take() {
+                    let _ = blocked.send(());
+                    let _ = released.await;
+                }
+                frames.send(frame).map_err(|_| ())?;
+                Ok((frames, true, gate))
+            },
+        ));
+        let session_link = link.clone();
+        let session_data = data.to_owned();
+        let session = tokio::spawn(async move {
+            run(session_link, futures_util::stream::pending(), outgoing, active, &session_data).await;
+        });
+
+        assert!(matches!(received.recv().await, Some(Message::Text(_))));
+        link.ask_unpause("Ana");
+        backpressured.await.unwrap();
+        link.ask_unpause("Ana");
+        setup::disable(data, &[], "local/test").await.unwrap();
+        let mut set = settings(data);
+        set.enabled = true;
+        save(data, &set).unwrap();
+        let _ = release.send(());
+
+        assert!(tokio::time::timeout(Duration::from_secs(1), received.recv())
+            .await
+            .expect("the disabled transport closes")
+            .is_none());
+        session.await.unwrap();
+        assert!(!link.status().connected);
     }
 
     #[tokio::test]

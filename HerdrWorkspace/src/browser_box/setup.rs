@@ -133,7 +133,8 @@ pub(crate) async fn enable(
     Ok(status(data, folders, image).await)
 }
 
-/// Saves `enabled: false`, then stops every box through the runtime (volumes stay).
+/// Saves `enabled: false` and advances the revision watched by the bridge's Chrome socket,
+/// then stops every box through the runtime (volumes stay).
 pub(crate) async fn disable(
     data: &Path,
     folders: &[PathBuf],

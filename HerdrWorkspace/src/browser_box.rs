@@ -89,20 +89,24 @@ pub(crate) fn save(data: &Path, settings: &Settings) -> io::Result<()> {
     Ok(())
 }
 
-/// Serializes whole-file settings updates, including across CLI and bridge processes.
-fn update_settings(data: &Path, update: impl FnOnce(&mut Settings) -> bool) -> io::Result<Settings> {
+fn settings_lock(data: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    // Holder changes already hold the history DB. Starts and setup hold the lifecycle lock.
-    // This lock is innermost: no DB access, lifecycle acquisition, or await while holding it.
-    let lock = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(data.join("browser-box-settings.lock"))?;
+        .open(data.join("browser-box-settings.lock"))
+}
+
+/// Serializes whole-file settings updates, including across CLI and bridge processes.
+fn update_settings(data: &Path, update: impl FnOnce(&mut Settings) -> bool) -> io::Result<Settings> {
+    // Holder changes already hold the history DB. Starts and setup hold the lifecycle lock.
+    // This lock is innermost: no DB access, lifecycle acquisition, or await while holding it.
+    let lock = settings_lock(data)?;
     lock.lock()?;
     let mut set = settings(data);
     if update(&mut set) {

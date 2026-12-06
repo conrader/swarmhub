@@ -127,10 +127,11 @@ pub(crate) struct PairingRequest {
 }
 
 /// The one authenticated extension socket: what to send it, and the calls it has not answered yet.
-/// Dropping it closes the socket (its session sees the sender gone) and fails those calls.
+/// Dropping it cancels the socket independently of the outbound queue and fails those calls.
 struct Conn {
     generation: u64,
     out: mpsc::UnboundedSender<String>,
+    _closed: oneshot::Sender<()>,
     pending: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
 }
 
@@ -336,8 +337,9 @@ impl Link {
     pub(super) fn connect(
         &self,
         user_agent: Option<String>,
-    ) -> (u64, mpsc::UnboundedReceiver<String>) {
+    ) -> (u64, mpsc::UnboundedReceiver<String>, oneshot::Receiver<()>) {
         let (out, receiver) = mpsc::unbounded_channel();
+        let (closed, canceled) = oneshot::channel();
         let mut state = self.state.lock().unwrap();
         self.drop_conn(&mut state);
         state.generations += 1;
@@ -345,10 +347,11 @@ impl Link {
         state.conn = Some(Conn {
             generation,
             out,
+            _closed: closed,
             pending: HashMap::new(),
         });
         state.user_agent = user_agent;
-        (generation, receiver)
+        (generation, receiver, canceled)
     }
 
     /// A message from the socket of this generation: an answer to a call, or an event.

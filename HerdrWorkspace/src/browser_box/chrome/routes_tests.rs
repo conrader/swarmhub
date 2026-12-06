@@ -712,7 +712,7 @@ async fn calls_go_over_the_socket() {
 #[tokio::test(start_paused = true)]
 async fn call_times_out_and_drop_fails_pending() {
     let link = Arc::new(super::Link::default());
-    let (generation, mut out) = link.connect(None);
+    let (generation, mut out, _canceled) = link.connect(None);
     let call = |method: &'static str| {
         let link = link.clone();
         tokio::spawn(async move { link.call(method, json!({})).await })
@@ -755,12 +755,15 @@ async fn silence_closes_after_sixty_seconds() {
             Ok::<_, ()>(tx)
         },
     ));
-    let session = tokio::spawn(super::socket::run(
-        link.clone(),
-        incoming,
-        outgoing,
-        super::socket::Active::new(&link, json!({"type":"welcome"}), None),
-    ));
+    let root = tempfile::tempdir().unwrap();
+    let mut set = crate::browser_box::settings(root.path());
+    set.enabled = true;
+    crate::browser_box::save(root.path(), &set).unwrap();
+    let active = super::socket::Active::new(&link, json!({"type":"welcome"}), None, set.pairing_revision);
+    let session_link = link.clone();
+    let session = tokio::spawn(async move {
+        super::socket::run(session_link, incoming, outgoing, active, root.path()).await;
+    });
     assert!(matches!(from_server.recv().await, Some(Frame::Text(_))));
     assert!(link.status().connected);
 
