@@ -1,6 +1,6 @@
 #!/bin/bash
-# Starts the private desktop of one browser box: Xvfb, Chrome, two x11vnc
-# (view-only :5900, control :5901) and the tool port :5902 (Playwright MCP over stdio).
+# Starts the private desktop of one browser box: TigerVNC Xvnc (display :1 + control :5901),
+# X0tigervnc (view-only :5900), Chrome, and the tool port :5902 (Playwright MCP over stdio).
 set -u
 
 # Konrad's own Chrome (`SWARMHUB_MODE=remote-chrome`, one `run -i` container per tool session): no desktop
@@ -46,13 +46,25 @@ pids=()
 cleanup() { kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; exit 0; }
 trap cleanup TERM INT
 
-Xvfb :1 -nolisten tcp -screen 0 1280x800x24 -auth "$XAUTHORITY" &
+# Listen only on the box's address on the internal network, never on loopback, so
+# nothing running in Chrome can connect to the VNC and tool ports directly.
+BOX_IP="$(hostname -i | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)"
+[ -n "$BOX_IP" ] || { echo "box-init: no IPv4 address" >&2; exit 1; }
+
+# TigerVNC Xvnc is both the isolated X11 server (:1) and the interactive control VNC server (:5901).
+# Native RFB ContinuousUpdates + Fence streaming avoids x11vnc's 1-frame-per-RTT lock-step cap and
+# LR_DIALUP throttling over high-latency WAN links, while eliminating Xvfb framebuffer scraping.
+Xvnc :1 -geometry 1280x800 -depth 24 -nolisten tcp -auth "$XAUTHORITY" \
+  -rfbport 5901 -interface "$BOX_IP" -UseIPv6=0 \
+  -SecurityTypes None -AlwaysShared=1 \
+  -AcceptCutText=0 -SendCutText=0 -SetPrimary=0 -SendPrimary=0 \
+  -FrameRate=60 -CompareFB=2 &
 pids+=($!)
 for _ in $(seq 1 600); do
   [ -S /tmp/.X11-unix/X1 ] && break
   sleep 0.1
 done
-[ -S /tmp/.X11-unix/X1 ] || { echo "box-init: Xvfb did not open its display within 60 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+[ -S /tmp/.X11-unix/X1 ] || { echo "box-init: Xvnc did not open its display within 60 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 
 CHROME_FLAGS=(
   --user-data-dir=/profile
@@ -99,7 +111,7 @@ fs.renameSync(file + ".swarmhub", file);
 JS
 }
 # Chrome is started again whenever it exits, so a crash costs the agent one call, not the box:
-# Xvfb, VNC and the tool port stay up and Playwright reconnects to the new Chrome. (Chrome 158
+# Xvnc, VNC and the tool port stay up and Playwright reconnects to the new Chrome. (Chrome 158
 # crashes, for one, on a policy-blocked chrome:// page opened while an error page is still
 # committing.) Five exits in a row, each within 10 s of its start, end the box instead.
 run_chrome() {
@@ -125,10 +137,6 @@ run_chrome() {
 run_chrome &
 pids+=($!)
 
-# Listen only on the box's address on the internal network, never on loopback, so
-# nothing running in Chrome can connect to the VNC and tool ports directly.
-BOX_IP="$(hostname -i | tr ' ' '\n' | grep -E '^[0-9]+\.' | head -1)"
-[ -n "$BOX_IP" ] || { echo "box-init: no IPv4 address" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 DOOR_IP=""
 for _ in $(seq 1 240); do
   DOOR_IP="$(getent ahostsv4 door | awk 'NR==1{print $1}')"
@@ -137,14 +145,12 @@ for _ in $(seq 1 240); do
 done
 [ -n "$DOOR_IP" ] || { echo "box-init: cannot resolve door" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 
-vnc() { # port, extra flags...
-  local port="$1"; shift
-  x11vnc -display :1 -auth "$XAUTHORITY" -rfbport "$port" -listen "$BOX_IP" -noipv6 -forever -shared \
-    -nopw -novncconnect -noremote -nocmds -nolookup -nosel "$@" &
-  pids+=($!)
-}
-vnc 5900 -input "" -viewonly
-vnc 5901 -input KMB
+# View-only VNC server (:5900) enforces input rejection inside the box and stays idle when unwatched.
+X0tigervnc -display :1 -rfbport 5900 -interface "$BOX_IP" -UseIPv6=0 \
+  -SecurityTypes None -AlwaysShared=1 \
+  -AcceptKeyEvents=0 -AcceptPointerEvents=0 \
+  -FrameRate=30 &
+pids+=($!)
 
 # The tool port opens only once Chrome answers on its DevTools port: the bridge counts the box as
 # started when the tool port answers, and a first call before Chrome listens would fail.

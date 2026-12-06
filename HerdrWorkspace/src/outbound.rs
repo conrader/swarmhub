@@ -1,4 +1,5 @@
 //! Immutable outbound drafts, operator consent and provider receipts.
+pub(crate) mod comms;
 mod delivery;
 pub(crate) mod gmail;
 pub(crate) use delivery::{Executor, Receipt, Reservation, reserve, submit};
@@ -346,12 +347,17 @@ fn review_question(park: &ParkRef) -> String {
     format!("Outbound text review {}", park.manifest_digest)
 }
 
-pub(crate) fn preview(db: &Connection, park: &str) -> Result<Option<serde_json::Value>, parks::Error> {
+pub(crate) fn preview(db: &Connection, park: &str, executor: Option<&Executor>) -> Result<Option<serde_json::Value>, parks::Error> {
     let Some(version) = for_park(db, park)? else { return Ok(None) };
     let review = review_for(db, park)?;
+    let verified_from = executor.and_then(|executor| executor.comms_from(&version));
+    let sending_enabled = verified_from.is_some() && is_latest(db, &version)?
+        && version.state == State::Pending && version.receipt.is_none()
+        && version.in_flight.is_empty();
     Ok(Some(serde_json::json!({
         "version": version,
-        "sending_enabled": false,
+        "sending_enabled": sending_enabled,
+        "verified_from": verified_from,
         "text_review": review,
         "review_question": review_question(&version.park),
     })))
@@ -393,6 +399,9 @@ async fn stage_generic(
     } else {
         None
     };
+    if let (Payload::Email(email), Some(executor)) = (&input.payload, w.parks.outbound_executor()) {
+        executor.validate_stage(email)?;
+    }
     let version = stage(&tx, previous, input.version, WORKSPACE_OWNER, &input.project, None, input.payload)?;
     tx.commit()?;
     Ok(Json(version))

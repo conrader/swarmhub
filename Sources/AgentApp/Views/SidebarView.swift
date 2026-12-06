@@ -10,6 +10,7 @@ struct SidebarView: View {
     @Environment(\.openWindow) private var openWindow
     @Binding var selection: Bot?
     var belowWorkflowBar = false
+    var isVisible = true
     @State private var botToDelete: Bot?; @State private var groupToDelete: GroupChat?
     @State private var sectionPrompt: SidebarSectionPrompt?; @State private var sectionToDelete: UUID?
     @AppStorage(SidebarMetrics.accountNameKey) private var accountName = ""
@@ -129,7 +130,13 @@ struct SidebarView: View {
                 VStack(spacing: 0) {
                     let quotas = store.herdrServers.flatMap { store.herdrAIQuotas[$0.id] ?? [] }
                     if !quotas.isEmpty {
-                        AIQuotaFooter(quotas: quotas).font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 0) {
+                            AIQuotaFooter(quotas: quotas)
+                            if isVisible {
+                                let server = store.theHerdrServer
+                                QuotaServerLoad(server: server).id(server)
+                            }
+                        }.font(.caption).foregroundStyle(.secondary)
                             .padding(.horizontal, SidebarMetrics.listInset + 6).padding(.top, 6)
                     }
                     HStack {

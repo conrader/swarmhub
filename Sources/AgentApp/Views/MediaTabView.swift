@@ -12,11 +12,15 @@ struct MediaTabView: View {
     }
 
     @State private var browsingPages = false
+    @State private var browsingNotes = false
     var body: some View {
         let items = index.items(in: bot)
         VStack(alignment: .leading, spacing: 6) {
             if (bot.backend == .herdr && !bot.isDemo) || bot.sampleProfile != nil {
                 Button("Browse published Pages…") { browsingPages = true }
+            }
+            if bot.backend == .herdr && !bot.isDemo && bot.sampleProfile == nil {
+                Button("Browse project notes…") { browsingNotes = true }
             }
             // P38: saved documents first; the chat's images, files and links below.
             if !bot.isDemo { ArtifactLibraryView(bot: bot).padding(.bottom, 12); Text("In this chat").font(.headline) }
@@ -36,6 +40,9 @@ struct MediaTabView: View {
                     if item.kind == .link, let link = item.url.flatMap(URL.init(string:)) { Button { ExternalLink.open(link) } label: { Image(systemName: "arrow.up.right.square") }.buttonStyle(.plain).foregroundStyle(.secondary).help(link.absoluteString) }
                 }.inspectorCard(padding: 8)
             }
+        }
+        .sheet(isPresented: $browsingNotes) {
+            ProjectNoteLibrary(server: store.herdrServer(for: bot))
         }
         .sheet(isPresented: $browsingPages) {
             WorkspacePageLibrary(serverID: store.herdrServer(for: bot).id, query: "")

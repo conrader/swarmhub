@@ -1,4 +1,4 @@
-use super::{job_delivery::{AUTH, ORIGIN, TestApi, workspace}, reopen_journal, schema};
+use super::{fleet_authority::registered_launch, outbound_drafts::{LEGACY, seed_legacy}, job_delivery::{AUTH, ORIGIN, TestApi, workspace}, reopen_journal, schema};
 use crate::{
     Workspace,
     fleet_policy::{PolicyRef, principals::{ParkPin, Principal, Purpose, Signed, Target},
@@ -68,6 +68,16 @@ impl Bridge {
         let park: ParkRef = serde_json::from_value(staged["park"].clone()).unwrap();
         let preview = self.preview(&park).await;
         let pin = serde_json::from_value(preview["pin"].clone()).unwrap();
+        (park, pin, staged)
+    }
+
+    async fn stage_card(&self, path: &str, body: Value, version: i64) -> (ParkRef, ParkPin, Value) {
+        let mut email = body["payload"].clone();
+        email.as_object_mut().unwrap().remove("channel");
+        let staged = post(&self.api, &format!("{path}/stage"),
+            json!({"revision":1,"version":version,"email":email}), StatusCode::OK).await;
+        let park: ParkRef = serde_json::from_value(staged["park"].clone()).unwrap();
+        let pin = serde_json::from_value(self.preview(&park).await["pin"].clone()).unwrap();
         (park, pin, staged)
     }
 
@@ -413,4 +423,177 @@ fn gapplan_14_int_v60_fresh_upgrade_and_reopens_preserve_approvals_and_backfill_
             }
         }
     }
+}
+
+struct CommsStub {
+    sender: Mutex<Option<String>>,
+    requests: Mutex<Vec<Value>>,
+    receipt: &'static str,
+}
+
+impl crate::outbound::comms::Adapter for CommsStub {
+    fn verified_sender(&self, _requested: Option<&str>) -> Option<String> {
+        self.sender.lock().unwrap().clone()
+    }
+
+    fn dispatch(&self, request: &crate::outbound::comms::Dispatch<'_>) -> Result<crate::outbound::comms::Receipt, ()> {
+        let request = serde_json::to_value(request).unwrap();
+        self.requests.lock().unwrap().push(request.clone());
+        let reply = if let Ok(stub) = std::env::var("SWARMHUB_COMMS_STUB_DIR")
+            && self.receipt == "sent"
+        {
+            use std::{io::Write, os::unix::fs::PermissionsExt, process::{Command, Stdio}};
+            let scratch = tempfile::tempdir().unwrap();
+            let fake = scratch.path().join("fake-mail");
+            std::fs::write(&fake, r#"#!/usr/bin/env python3
+import sys
+a = sys.argv[1:]
+assert a == ["--from", "alias@example.test", "--to", "edited@example.test",
+             "--subject", "Edited subject", "--body-file", "/dev/stdin", "--send"], a
+assert sys.stdin.read() == "  Exact Café\n\n--from literal  "
+print("WYSŁANO do edited@example.test (message gmail:123abc)")
+"#).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut python = Command::new("python3").arg("-B").arg("-c").arg(r#"
+import json, sys
+from card_dispatch import dispatch
+from mail_adapter import invoke_mail
+from ledger import provision
+request = json.load(sys.stdin)
+paths = (sys.argv[1], sys.argv[2])
+provision(paths)
+print(json.dumps(dispatch(paths, request["dispatch_id"], request["payload"],
+                          lambda args: invoke_mail(sys.argv[3], args))))
+"#).arg(scratch.path().join("dispatches.sqlite3")).arg(scratch.path().join("witness.sqlite3")).arg(fake)
+                .env("PYTHONPATH", stub).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            serde_json::to_writer(python.stdin.as_mut().unwrap(), &request).unwrap();
+            python.stdin.as_mut().unwrap().flush().unwrap();
+            let output = python.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(receipt["status"], "sent");
+            receipt
+        } else {
+            json!({"dispatch_id":request["dispatch_id"],"status":self.receipt,
+                "message_id":(self.receipt == "sent").then_some("gmail:123abc")})
+        };
+        serde_json::from_value(reply).map_err(|_| ())
+    }
+}
+
+fn comms_draft() -> Value {
+    json!({"version":0,"project":"fixture","payload":{
+        "channel":"email","sender":"alias@example.test","to":["before@example.test"],"cc":[],
+        "bcc":[],"subject":"Original","in_reply_to":null,"thread_id":null,"body":"Original body"
+    }})
+}
+
+#[tokio::test]
+async fn comms_signed_edit_and_sender_switch_race_then_restart() {
+    let mut h = Harness::new(account());
+    let stub = Arc::new(CommsStub {
+        sender: Mutex::new(Some("alias@example.test".into())),
+        requests: Mutex::new(vec![]),
+        receipt: "sent",
+    });
+    h.executor = Executor::for_comms(stub.clone());
+    let mut bridge = h.bridge();
+    let (_, launch) = registered_launch(&bridge.journal, "review-owner", "Review Owner");
+    let card = seed_legacy(&bridge.journal.db().unwrap(), &launch);
+    let path = format!("{LEGACY}{card}");
+    assert_eq!(bridge.api.status(&path).await["verified_from"], "alias@example.test");
+    let (old, old_pin, original) = bridge.stage_card(&path, comms_draft(), 0).await;
+    assert_eq!(bridge.preview(&old).await["outbound"]["verified_from"], "alias@example.test");
+    h.approve(&bridge, &old, &old_pin).await;
+
+    let mut edit = comms_draft();
+    edit["id"] = original["draft_id"].clone();
+    edit["version"] = json!(1);
+    edit["payload"]["to"] = json!(["edited@example.test"]);
+    edit["payload"]["subject"] = json!("Edited subject");
+    edit["payload"]["body"] = json!("  Exact Café\n\n--from literal  ");
+    let (park, pin, revised) = bridge.stage_card(&path, edit.clone(), 1).await;
+    assert_eq!(revised["draft_id"], original["draft_id"]);
+    assert_eq!(revised["approval"], Value::Null);
+    let stale = h.sign(&old_pin, Purpose::Execute, "stale");
+    bridge.decide(&old, &stale, StatusCode::CONFLICT).await;
+
+    let approve = h.sign(&pin, Purpose::AuthorizeOutbound, "approve-edit");
+    let send = h.sign(&pin, Purpose::Execute, "send-edit");
+    assert_eq!(bridge.decide(&park, &send, StatusCode::OK).await["reason"], "outbound_approval");
+    bridge.decide(&park, &approve, StatusCode::OK).await;
+    let unauthenticated = bridge.api.client.post(format!("{ORIGIN}/api/parks/decide")).header("Origin", ORIGIN)
+        .header("Content-Type", "application/json")
+        .body(json!({"park":park,"purpose":"execute","evidence":{"signed":send}}).to_string())
+        .send().await.unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    for sender in [None, Some("different@example.test".into())] {
+        *stub.sender.lock().unwrap() = sender;
+        assert_eq!(bridge.preview(&park).await["outbound"]["verified_from"], Value::Null);
+        assert_eq!(bridge.decide(&park, &send, StatusCode::OK).await["reason"], "outbound_sender");
+    }
+    assert!(stub.requests.lock().unwrap().is_empty());
+    *stub.sender.lock().unwrap() = Some("alias@example.test".into());
+
+    let (entered, wait) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let proceed = Mutex::new(proceed);
+    bridge.after_claim(h.root.path(), move || {
+        entered.send(()).unwrap();
+        proceed.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    let race = async {
+        tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(5))).await.unwrap().unwrap();
+        let pending = bridge.decide(&park, &send, StatusCode::OK).await;
+        release.send(()).unwrap();
+        assert_eq!(pending["receipt"]["status"], "submitting");
+    };
+    let (sent, ()) = tokio::join!(bridge.decide(&park, &send, StatusCode::OK), race);
+    assert_eq!(sent["receipt"]["provider_id"], "gmail:123abc");
+    assert_eq!(stub.requests.lock().unwrap().as_slice(), &[json!({
+        "dispatch_id":revised["draft_id"],"payload":{"from":"alias@example.test",
+            "to":"edited@example.test","subject":"Edited subject","body":"  Exact Café\n\n--from literal  "}
+    })]);
+
+    drop(bridge);
+    tokio::task::yield_now().await;
+    std::fs::remove_file(h.root.path().join("api.sock")).unwrap();
+    let restarted = h.bridge();
+    assert_eq!(restarted.decide(&park, &send, StatusCode::OK).await, sent);
+    edit["version"] = json!(2);
+    edit["payload"]["body"] = json!("Different text");
+    let (later, later_pin, _) = restarted.stage_card(&path, edit.clone(), 2).await;
+    let second = h.sign(&later_pin, Purpose::Execute, "second");
+    restarted.decide(&later, &second, StatusCode::CONFLICT).await;
+    edit["payload"]["body"] = revised["payload"]["body"].clone();
+    let (same, same_pin, _) = restarted.stage_card(&path, edit, 3).await;
+    let same_send = h.sign(&same_pin, Purpose::Execute, "same-payload");
+    assert_eq!(restarted.decide(&same, &same_send, StatusCode::OK).await, sent);
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn comms_pending_receipt_survives_restart_without_retry() {
+    let mut h = Harness::new(account());
+    let stub = Arc::new(CommsStub {
+        sender: Mutex::new(Some("alias@example.test".into())), requests: Mutex::new(vec![]), receipt: "pending",
+    });
+    h.executor = Executor::for_comms(stub.clone());
+    let bridge = h.bridge();
+    let mut unsupported = comms_draft();
+    unsupported["payload"]["bcc"] = json!(["hidden@example.test"]);
+    post(&bridge.api, "/api/outbound/stage", unsupported, StatusCode::BAD_REQUEST).await;
+    let (park, pin, _) = bridge.stage(comms_draft()).await;
+    h.approve(&bridge, &park, &pin).await;
+    let send = h.sign(&pin, Purpose::Execute, "send");
+    let held = bridge.decide(&park, &send, StatusCode::OK).await;
+    assert_eq!(held["receipt"]["status"], "reconciliation");
+    assert_eq!(held["receipt"]["provider_id"], Value::Null);
+    drop(bridge);
+    tokio::task::yield_now().await;
+    std::fs::remove_file(h.root.path().join("api.sock")).unwrap();
+    let restarted = h.bridge();
+    assert_eq!(restarted.decide(&park, &send, StatusCode::OK).await, held);
+    assert_eq!(restarted.reconcile(&park).await["status"], "reconciliation");
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
 }

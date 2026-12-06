@@ -18,7 +18,7 @@ const NOT_ATTACHED = "This tab is not attached.";
 const BAD_URL = "This address can't be opened in the SwarmHub group.";
 
 export function createTabs({ chrome, send }) {
-  let bot = null;
+  let session = null;
   let paused = false;
   /// Tabs this extension attached, by tab id.
   const attached = new Set();
@@ -26,9 +26,9 @@ export function createTabs({ chrome, send }) {
   const attaching = new Map();
   /// Bumped by detachAll and by Pause: an attach that started before it lets go of its tab.
   let generation = 0;
-  /// The bot's group: {bot, groupId}, pinned in chrome.storage.session when createTab made or adopted it.
-  /// `undefined` until read from storage.
+  // Chrome group IDs and their pins last for the browser session.
   let pin;
+  let creating = Promise.resolve();
 
   const emit = (message) => {
     try {
@@ -43,36 +43,25 @@ export function createTabs({ chrome, send }) {
     return `SwarmHub · ${name}`;
   }
 
-  async function setPin(value) {
-    pin = value;
-    if (value) await chrome.storage.session.set({ group: value });
-    else await chrome.storage.session.remove(["group"]);
-  }
-
-  /// The bot's group, as a one-element list (or empty). The pinned group while it exists, and only while it
-  /// keeps its title (a renamed group is Konrad's again). A group with the bot's title is adopted (and pinned)
-  /// only when none is pinned or the pinned one is gone, so a look-alike group never becomes the bot's.
-  async function groupIds() {
-    if (!bot) return [];
-    const title = groupTitle(bot);
+  // A title is only a display label. Legacy pins lack a verified pairing ID and cannot be adopted.
+  async function groupIds(owner = session) {
+    if (!owner || owner !== session) return [];
     if (pin === undefined) {
       const { group } = await chrome.storage.session.get(["group"]);
       if (pin === undefined) pin = group ?? null;
     }
-    if (pin && pin.bot === bot) {
-      let group = null;
-      try {
-        group = await chrome.tabGroups.get(pin.groupId);
-      } catch {}
-      if (group) return group.title === title ? [group.id] : [];
+    if (owner !== session || pin?.pairingId !== owner.pairingId) return [];
+    const pinned = pin;
+    try {
+      const group = await chrome.tabGroups.get(pinned.groupId);
+      if (owner === session && pin === pinned && group.title === pinned.title) return [group.id];
+    } catch {
+      // The pinned group was closed.
     }
-    const groups = (await chrome.tabGroups.query({ title })).filter((g) => g.title === title);
-    if (groups.length === 0) return [];
-    await setPin({ bot, groupId: groups[0].id });
-    return [groups[0].id];
+    return [];
   }
 
-  async function inGroup(tabId) {
+  async function inGroup(tabId, owner = session) {
     if (!Number.isInteger(tabId)) return false;
     let tab;
     try {
@@ -81,11 +70,11 @@ export function createTabs({ chrome, send }) {
       return false;
     }
     if (tab.groupId === undefined || tab.groupId < 0) return false;
-    return (await groupIds()).includes(tab.groupId);
+    return (await groupIds(owner)).includes(tab.groupId);
   }
 
-  async function check(tabId) {
-    if (!(await inGroup(tabId))) throw new Error(NOT_IN_GROUP);
+  async function check(tabId, owner) {
+    if (!(await inGroup(tabId, owner)) || owner !== session) throw new Error(NOT_IN_GROUP);
   }
 
   async function targetInfo(tabId) {
@@ -117,15 +106,18 @@ export function createTabs({ chrome, send }) {
 
   async function attach(tabId) {
     if (paused) throw new Error(PAUSED);
-    await check(tabId);
+    const owner = session;
+    const started = generation;
+    await check(tabId, owner);
+    if (paused) throw new Error(PAUSED);
+    if (started !== generation) throw new Error("The attach was cancelled.");
     if (attached.has(tabId)) return targetInfo(tabId);
     if (attaching.has(tabId)) return attaching.get(tabId);
-    const started = generation;
     const attempt = (async () => {
       await chrome.debugger.attach({ tabId }, "1.3");
       // It may have left the group, Pause may have come on, or everything was let go (the socket dropped)
       // while Chrome attached.
-      const stillOurs = started === generation && !paused && (await inGroup(tabId)) && started === generation;
+      const stillOurs = started === generation && !paused && (await inGroup(tabId, owner)) && started === generation;
       if (!stillOurs) {
         try {
           await chrome.debugger.detach({ tabId });
@@ -156,17 +148,26 @@ export function createTabs({ chrome, send }) {
   }
 
   async function listTabs() {
-    const ids = await groupIds();
+    const owner = session;
+    const ids = await groupIds(owner);
     if (ids.length === 0) return [];
     const tabs = await chrome.tabs.query({});
+    if (owner !== session) return [];
     return tabs
       .filter((t) => ids.includes(t.groupId))
       .map((t) => ({ tabId: t.id, url: t.url ?? "", title: t.title ?? "", attached: attached.has(t.id) }));
   }
 
-  async function createTab(url) {
+  function createTab(url) {
+    const owner = session;
+    const pending = creating.then(() => openTab(url, owner));
+    creating = pending.catch(() => {});
+    return pending;
+  }
+
+  async function openTab(url, owner) {
     if (paused) throw new Error(PAUSED);
-    if (!bot) throw new Error(NOT_IN_GROUP);
+    if (!owner || owner !== session) throw new Error(NOT_IN_GROUP);
     const address = typeof url === "string" && url !== "" ? url : "about:blank";
     let parsed;
     try {
@@ -177,23 +178,35 @@ export function createTabs({ chrome, send }) {
     if (address !== "about:blank" && parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       throw new Error(BAD_URL);
     }
-    const [groupId] = await groupIds();
-    if (groupId !== undefined) {
-      const group = await chrome.tabGroups.get(groupId);
-      const tab = await chrome.tabs.create({ url: address, windowId: group.windowId, active: true });
+    const [groupId] = await groupIds(owner);
+    const group = groupId === undefined ? null : await chrome.tabGroups.get(groupId);
+    if (owner !== session) throw new Error(NOT_IN_GROUP);
+    const properties = { url: address, active: true };
+    if (group) properties.windowId = group.windowId;
+    const tab = await chrome.tabs.create(properties);
+    if (owner !== session) throw new Error(NOT_IN_GROUP);
+    if (group) {
+      // Check again after opening the tab in case the user reclaimed the group.
+      if (!(await groupIds(owner)).includes(groupId) || owner !== session) throw new Error(NOT_IN_GROUP);
       await chrome.tabs.group({ tabIds: [tab.id], groupId });
-      return { tabId: tab.id };
+    } else {
+      const created = await chrome.tabs.group({ tabIds: [tab.id] });
+      if (owner !== session) throw new Error(NOT_IN_GROUP);
+      const title = groupTitle(owner.name);
+      await chrome.tabGroups.update(created, { title, color: "blue" });
+      if (owner !== session) throw new Error(NOT_IN_GROUP);
+      pin = { pairingId: owner.pairingId, groupId: created, title };
+      await chrome.storage.session.set({ group: pin });
     }
-    const tab = await chrome.tabs.create({ url: address, active: true });
-    const created = await chrome.tabs.group({ tabIds: [tab.id] });
-    await setPin({ bot, groupId: created });
-    await chrome.tabGroups.update(created, { title: groupTitle(bot), color: "blue" });
     return { tabId: tab.id };
   }
 
   async function closeTab(tabId) {
-    await check(tabId);
+    const owner = session;
+    await check(tabId, owner);
     await release(tabId, null);
+    await check(tabId, owner);
+    if (owner !== session) throw new Error(NOT_IN_GROUP);
     await chrome.tabs.remove(tabId);
     return {};
   }
@@ -202,7 +215,9 @@ export function createTabs({ chrome, send }) {
     if (paused) throw new Error(PAUSED);
     const refusal = denied(method, params);
     if (refusal) throw new Error(refusal);
-    await check(tabId);
+    const owner = session;
+    await check(tabId, owner);
+    if (paused) throw new Error(PAUSED);
     if (!attached.has(tabId)) throw new Error(NOT_ATTACHED);
     const target = typeof sessionId === "string" && sessionId !== "" ? { tabId, sessionId } : { tabId };
     const result = await chrome.debugger.sendCommand(target, method, params ?? {});
@@ -238,8 +253,9 @@ export function createTabs({ chrome, send }) {
 
   /// Detaches attached tabs that are no longer in the group (a renamed or removed group).
   async function recheck() {
+    const owner = session;
     for (const tabId of [...attached]) {
-      if (!(await inGroup(tabId))) await release(tabId, "detached");
+      if (!(await inGroup(tabId, owner)) && owner === session) await release(tabId, "detached");
     }
   }
 
@@ -278,7 +294,9 @@ export function createTabs({ chrome, send }) {
       if (attached.has(tabId)) await release(tabId, "detached");
       return;
     }
-    const inside = change.groupId >= 0 && (await groupIds()).includes(change.groupId);
+    const owner = session;
+    const inside = (await groupIds(owner)).includes(change.groupId);
+    if (owner !== session) return;
     if (!inside && attached.has(tabId)) {
       await release(tabId, "detached");
     } else if (inside && !attached.has(tabId)) {
@@ -289,19 +307,23 @@ export function createTabs({ chrome, send }) {
   // A tab opened by a group tab (window.open, target=_blank) joins the group.
   chrome.tabs.onCreated.addListener(async (tab) => {
     if (tab.openerTabId === undefined || tab.openerTabId === null) return;
-    const ids = await groupIds();
-    if (ids.length === 0) return;
+    const owner = session;
+    const ids = await groupIds(owner);
+    if (ids.length === 0 || owner !== session) return;
     if (ids.includes(tab.groupId)) {
       emit({ event: "tabAdded", tabId: tab.id });
       return;
     }
+    if (tab.groupId >= 0) return;
     let opener;
+    let current;
     try {
-      opener = await chrome.tabs.get(tab.openerTabId);
+      [opener, current] = await Promise.all([chrome.tabs.get(tab.openerTabId), chrome.tabs.get(tab.id)]);
     } catch {
       return;
     }
-    if (!ids.includes(opener.groupId)) return;
+    if (current.groupId >= 0 || !ids.includes(opener.groupId)) return;
+    if (!(await groupIds(owner)).includes(opener.groupId) || owner !== session) return;
     try {
       // Its onUpdated (groupId) tells the server.
       await chrome.tabs.group({ tabIds: [tab.id], groupId: opener.groupId });
@@ -315,8 +337,9 @@ export function createTabs({ chrome, send }) {
 
   return {
     groupTitle,
-    setBot(name) {
-      bot = typeof name === "string" && name !== "" ? name : null;
+    setSession(pairingId, name) {
+      session = pairingId && name ? { pairingId, name } : null;
+      return detachAll();
     },
     listTabs,
     attach,

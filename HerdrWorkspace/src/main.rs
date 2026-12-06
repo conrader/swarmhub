@@ -5,6 +5,7 @@ mod activity;
 mod ai_quota;
 mod ai_sign_in;
 mod agent;
+mod agent_fifo;
 mod alerts;
 mod app_layout;
 mod appearance;
@@ -42,6 +43,7 @@ mod group_routes;
 mod groups;
 mod helpers;
 mod history;
+mod history_http;
 mod job_reviews;
 mod job_worker;
 mod jobs;
@@ -62,6 +64,7 @@ mod portable_profiles;
 mod profile_avatars;
 mod profiles;
 mod projects;
+mod project_notes;
 mod pwa;
 mod ci_push;
 mod reactions;
@@ -430,6 +433,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(drive_access::routes())
         .merge(roster_sections::routes())
         .merge(pages::routes())
+        .merge(project_notes::routes())
         .merge(page_share::routes())
         .merge(pdf_assets::routes())
         .merge(search::routes())
@@ -443,6 +447,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(github_project::routes())
         .merge(vault::routes())
         .route("/api/workspace", get(workspace_state))
+        .route("/api/server-load", get(server_load))
         .route("/api/agents/{id}/{created}/geometry", get(terminal_geometry))
         .route("/api/agents", post(launch))
         .route(
@@ -823,12 +828,15 @@ fn ssh_forward_requires_a_loopback_listener_and_the_bridge_origin() {
     assert!(!ssh_forward(&headers, 8787));
 }
 
-impl IntoResponse for Failure {
-    fn into_response(self) -> Response {
+impl Failure {
+    fn http_body(self) -> (StatusCode, serde_json::Value) {
         let (status, message) = match self {
             Self::Unreachable => (StatusCode::SERVICE_UNAVAILABLE, "Cannot reach Herdr Core. Check that it is running and that the workspace points to its socket.".into()),
             Self::Protocol => (StatusCode::BAD_GATEWAY, "Herdr Core did not return a compatible response.".into()),
-            Self::Uncertain => (StatusCode::BAD_GATEWAY, "Herdr Core did not confirm the action. Check the agent's output before trying again.".into()),
+            Self::Uncertain => return (StatusCode::BAD_GATEWAY, json!({
+                "error":"Herdr Core did not confirm the action. Check the agent's output before trying again.",
+                "outcome":"unconfirmed"
+            })),
             Self::Missing => (StatusCode::NOT_FOUND, "This agent session is no longer available.".into()),
             Self::Input(message) => (StatusCode::UNPROCESSABLE_ENTITY, message.into()),
             Self::Rejected(kind, message) => {
@@ -840,27 +848,38 @@ impl IntoResponse for Failure {
                 };
                 // A warm agent that is still starting: a client tells this refusal from the others by its kind.
                 if kind == warm::NOT_READY {
-                    return (status, Json(json!({ "error":message, "kind":kind }))).into_response();
+                    return (status, json!({ "error":message, "kind":kind }));
                 }
                 (status, message)
             }
         };
-        (status, Json(json!({ "error":message }))).into_response()
+        (status, json!({ "error":message }))
     }
 }
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let (status, body) = self.http_body();
+        (status, Json(body)).into_response()
+    }
+}
+
+const HISTORY_ERROR: &str = "The workspace could not access its saved history. Check the workspace server.";
 
 impl IntoResponse for StoreError {
     fn into_response(self) -> Response {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({
-            "error":"The workspace could not access its saved history. Check the workspace server."
+            "error":HISTORY_ERROR
         }))).into_response()
     }
 }
 
 #[derive(Debug)]
 enum ApiError {
+    Recorded(Box<ApiError>, i64),
     Core(Failure),
     Storage(StoreError),
+    Journal(history_http::Error),
     NotFound,
     Conflict(&'static str),
     PayloadTooLarge(&'static str),
@@ -880,11 +899,46 @@ impl From<StoreError> for ApiError {
     }
 }
 
+impl ApiError {
+    fn recorded(self, id: i64) -> Self {
+        Self::Recorded(Box::new(self), id)
+    }
+
+    /// Only message/launch routes expose delivery semantics. Keep the existing
+    /// status and human-readable error (including legacy not_ready.kind).
+    fn task_response(self) -> Response {
+        let (error, record) = match self {
+            Self::Recorded(error, id) => (*error, Some(id)),
+            error => (error, None),
+        };
+        let (status, mut body, outcome) = match error {
+            Self::Core(failure) => {
+                let (state, _) = delivery_failure(&failure);
+                let (status, body) = failure.http_body();
+                (status, body, state)
+            }
+            Self::Conflict(reason) => (StatusCode::CONFLICT, json!({"error":reason}), DeliveryState::NotSent),
+            // These are preflight lookup/size refusals, before a task could run.
+            Self::NotFound => (StatusCode::NOT_FOUND, json!({"error":"This saved item is no longer available."}), DeliveryState::NotSent),
+            Self::PayloadTooLarge(reason) => (StatusCode::PAYLOAD_TOO_LARGE, json!({"error":reason}), DeliveryState::NotSent),
+            // Wrapped only after finish(NotSent) succeeds, before dispatch.
+            Self::Storage(_) if record.is_some() => (StatusCode::INTERNAL_SERVER_ERROR, json!({"error":HISTORY_ERROR}), DeliveryState::NotSent),
+            other => return other.into_response(),
+        };
+        if let Some(id) = record { body["task_id"] = json!(id); }
+        if matches!(outcome, DeliveryState::NotSent) { body["outcome"] = json!("not_sent"); }
+        else if record.is_some() { body["outcome"] = json!("unconfirmed"); }
+        (status, Json(body)).into_response()
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
+            recorded @ Self::Recorded(..) => recorded.task_response(),
             Self::Core(error) => error.into_response(),
             Self::Storage(error) => error.into_response(),
+            Self::Journal(error) => error.into_response(),
             Self::Conflict(error) => {
                 (StatusCode::CONFLICT, Json(json!({ "error": error }))).into_response()
             }
@@ -905,6 +959,25 @@ impl IntoResponse for ApiError {
             )
                 .into_response(),
         }
+    }
+}
+
+#[tokio::test]
+async fn phone_delivery_errors_preserve_status_and_journal_identity() {
+    for (failure, status, outcome, legacy_kind) in [
+        (Failure::Rejected("blocked".into(), "Needs input".into()), StatusCode::CONFLICT, "not_sent", None),
+        (Failure::Rejected(warm::NOT_READY.into(), "Still starting".into()), StatusCode::CONFLICT, "not_sent", Some(warm::NOT_READY)),
+        (Failure::Uncertain, StatusCode::BAD_GATEWAY, "unconfirmed", None),
+        (Failure::Rejected("unknown".into(), "Unknown".into()), StatusCode::BAD_GATEWAY, "unconfirmed", None),
+    ] {
+        let response = ApiError::Core(failure).recorded(42).task_response();
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["outcome"], outcome);
+        assert_eq!(body["task_id"], 42);
+        assert!(body["error"].is_string());
+        assert_eq!(body["kind"].as_str(), legacy_kind);
     }
 }
 
@@ -963,6 +1036,8 @@ struct AgentView<'a> {
     /// Set for a bot's own agent: the bot's id, whose browser box the Desktop button opens.
     #[serde(skip_serializing_if = "Option::is_none")]
     bot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed_role: Option<bot_agent_settings::ReviewedRole>,
     /// `ready`, `warm` and `warm_ends_ms`: whether a task sent now is typed at once (`warm`).
     #[serde(flatten)]
     start: warm::Start,
@@ -971,6 +1046,7 @@ struct AgentView<'a> {
 impl<'a> AgentView<'a> {
     fn new(
         w: &Workspace,
+        hello: &core::Hello,
         terminal: &'a core::Terminal,
         parent: Option<helpers::ParentRef>,
     ) -> Self {
@@ -980,6 +1056,9 @@ impl<'a> AgentView<'a> {
             vault_session_stale: terminal.state == "live" && terminal.launch_key().is_some()
                 && w.vault.as_ref().is_some_and(|v| v.predates_session_credentials(terminal.created_ms)),
             launch_status: codex_agent::stream::launch_status(history, terminal.launch_key()),
+            reviewed_role: hello.supports_reviewed_role()
+                .then(|| bot_agent_settings::delivery(w, terminal, Some(&hello.core.id), None).ok().flatten())
+                .flatten(),
             opencode_api: terminal.uses_opencode_api(),
             bot: terminal.launch_key().and_then(|key| match bots::of_launch(&*history.db().ok()?, key) {
                 Ok(bots::Who::Bot(bot)) => Some(bot.id),
@@ -993,6 +1072,14 @@ impl<'a> AgentView<'a> {
             start: warm::Start::of(history, terminal),
         }
     }
+}
+
+async fn server_load() -> Json<serde_json::Value> {
+    let mut load = 0.0_f64;
+    // SAFETY: getloadavg writes at most one double into this writable slot.
+    let count = unsafe { libc::getloadavg(&mut load, 1) };
+    let average = (count == 1 && load.is_finite() && load >= 0.0).then_some(load);
+    Json(json!({ "one_minute_load_average": average }))
 }
 
 #[derive(Default, Deserialize)]
@@ -1034,7 +1121,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         })
         // A helper that has ended leaves the roster; its conversation stays in the history.
         .filter(|(terminal, helper)| helper.is_none() || terminal.state == "live")
-        .map(|(terminal, helper)| AgentView::new(&w, terminal, helper.cloned().flatten()))
+        .map(|(terminal, helper)| AgentView::new(&w, &hello, terminal, helper.cloned().flatten()))
         .collect();
     let timezone = {
         let db = w.history.db()?;
@@ -1045,6 +1132,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
                "runtime_catalog_warning":catalog.warning,
                "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts(),
+               "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
     roster["ai_quota"] = json!(ai_quota::readings(&*w.history.db()?, &hello.core.id).map_err(StoreError::from)?);
@@ -1076,6 +1164,10 @@ struct Launch {
     expected_session_cap_cents: Option<i64>,
     #[serde(default)]
     expected_document_read_only: bool,
+    #[serde(default)]
+    expected_tool_review: bool,
+    #[serde(default)]
+    expected_reviewed_role: bool,
     expected_core: Option<String>,
     standing_instructions: Option<String>,
     instructions_revision: Option<i64>,
@@ -1088,6 +1180,10 @@ struct Launch {
 
 #[derive(serde::Serialize)]
 struct CreatedLaunch {
+    task_id: i64,
+    launch_tool_review: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed_role: Option<bot_agent_settings::ReviewedRole>,
     #[serde(flatten)]
     terminal: core::Terminal,
     core: String,
@@ -1101,10 +1197,10 @@ struct CreatedLaunch {
 async fn launch(
     State(w): State<Workspace>,
     Json(body): Json<Launch>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<impl IntoResponse, Response> {
     Ok((
         StatusCode::CREATED,
-        Json(launch_agent(w, body, None, None, vec![]).await?),
+        Json(launch_agent(w, body, None, None, vec![]).await.map_err(ApiError::task_response)?),
     ))
 }
 
@@ -1237,10 +1333,87 @@ async fn launch_agent(
         (runtime, None)
     };
     let runtime = serde_json::to_string(&runtime).map_err(|_| StoreError)?;
-    let project_hint = projects::launch_hint(
-        &projects::wanted(&w.history, &body.projects)?
-            .ok_or(Failure::Input(projects::LAUNCH_SHAPE))?,
-    );
+    let launch_projects = projects::wanted(&w.history, &body.projects)?
+        .ok_or(Failure::Input(projects::LAUNCH_SHAPE))?;
+    let project_hint = projects::launch_hint(&launch_projects);
+    // The agent of a registered bot reads the workspace's notes for bots with its first task (`bots`).
+    let bot_note = bots::launch_note_for(&w, &body.name, &connected_ais)?;
+    let (owner, settings) = {
+        let db = w.history.db()?;
+        let owner = resolve_launch_owner(
+            &db,
+            body.workspace_id.as_deref(),
+            bot_note.as_ref().map(|(id, _)| id.as_str()),
+            &body.name,
+        )
+        .map_err(StoreError::from)?;
+        let named = bots::of_agent(&db, &body.name).map_err(StoreError::from)?;
+        if let Some(named) = &named
+            && owner.as_deref() != Some(named.id.as_str())
+            && bot_agent_settings::ReviewedRole::load(&db, &named.id).map_err(StoreError::from)?.is_some()
+        {
+            return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        if body.warm && let Some(id) = &owner
+            && bots::one(&db, id).map_err(StoreError::from)?.is_some_and(|bot| bot.sleeping)
+        {
+            return Err(ApiError::Conflict("This bot is sleeping until woken."));
+        }
+        let settings = match owner.as_deref() {
+            Some(id) => bot_agent_settings::for_bot(&db, id).map_err(StoreError::from)?,
+            None => bot_agent_settings::Settings::default(),
+        };
+        if let Some(role) = &settings.reviewed_role
+            && (body.workspace_id.as_deref() != Some(role.bot.as_str())
+                || named.is_none_or(|bot| bot.id != role.bot || bot.agent_name != body.name || bot.template != role.template))
+        {
+            return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        (owner, settings)
+    };
+    let auto_mode = settings.auto_mode;
+    let review_every_tool = settings.review_every_tool;
+    if body.expected_session_cap_cents.is_some() && body.expected_session_cap_cents != settings.session_cap_cents {
+        return Err(ApiError::Conflict("The workspace has a different session spending limit for this bot. Check its settings before sending."));
+    }
+    if body.expected_tool_review && (!review_every_tool || auto_mode) {
+        return Err(ApiError::Conflict("The workspace could not confirm per-tool approval for this bot."));
+    }
+    if body.expected_reviewed_role && settings.reviewed_role.is_none() {
+        return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
+    }
+    let reviewed = settings.reviewed_role;
+    if let Some(role) = &reviewed {
+        if !review_every_tool || auto_mode || !hello.supports_reviewed_role()
+            || role.core != hello.core.id || body.expected_core.as_deref() != Some(role.core.as_str())
+            || !role.matches(&template, &catalog)
+            || !service::review_program_enabled(role.program.clone()).await
+        {
+            return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        let current = w.core.identify().await?;
+        if current.core.id != role.core || !current.supports_reviewed_role() {
+            return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        let db = w.history.db()?;
+        if !bots::one(&db, &role.bot).map_err(StoreError::from)?.is_some_and(|bot|
+            bot.agent_name == body.name && bot.template == role.template && (!body.warm || !bot.sleeping))
+        {
+            return Err(ApiError::Conflict(bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+    }
+    if body.expected_document_read_only && !settings.document_read_only {
+        return Err(ApiError::Conflict("Read-only document access has not been set up for this bot."));
+    }
+    if settings.document_read_only && !api_first_task {
+        return Err(Failure::Input("Read-only document review requires the standard OpenCode API template.").into());
+    }
+    if settings.session_cap_cents.is_some() && !api_first_task {
+        return Err(Failure::Input("This bot has a session spending limit. Choose the standard OpenCode API template.").into());
+    }
+    if review_every_tool && !runtimes::supports_tool_review(&template.command) {
+        return Err(Failure::Input("This bot requires approval before each tool call. Choose a template that supports per-tool approval.").into());
+    }
     // No awaits between checking the saved revision and recording the launch.
     let instructions = if let Some(own) = own_instructions {
         own
@@ -1251,8 +1424,6 @@ async fn launch_agent(
     } else {
         first_instructions.to_owned()
     };
-    // The agent of a registered bot reads the workspace's notes for bots with its first task (`bots`).
-    let bot_note = bots::launch_note_for(&w, &body.name, &connected_ais)?;
     let folder = core::bot_workspace(body.workspace_id.as_deref(), &body.name)
         .map_err(|_| Failure::Input("Could not prepare this bot’s private workspace folder."))?;
     let carry = match (&bot_note, &folder) {
@@ -1310,43 +1481,6 @@ async fn launch_agent(
             return Err(ApiError::Conflict("The owner changed before the fixture launch."));
         }
     }
-    let (owner, settings) = {
-        let db = w.history.db()?;
-        let owner = resolve_launch_owner(
-            &db,
-            body.workspace_id.as_deref(),
-            bot_note.as_ref().map(|(id, _)| id.as_str()),
-            &body.name,
-        )
-        .map_err(StoreError::from)?;
-        if body.warm && let Some(id) = &owner
-            && bots::one(&db, id).map_err(StoreError::from)?.is_some_and(|bot| bot.sleeping)
-        {
-            return Err(ApiError::Conflict("This bot is sleeping until woken."));
-        }
-        let settings = match owner.as_deref() {
-            Some(id) => bot_agent_settings::for_bot(&db, id).map_err(StoreError::from)?,
-            None => bot_agent_settings::Settings::default(),
-        };
-        (owner, settings)
-    };
-    let auto_mode = settings.auto_mode;
-    let review_every_tool = settings.review_every_tool;
-    if body.expected_session_cap_cents.is_some() && body.expected_session_cap_cents != settings.session_cap_cents {
-        return Err(ApiError::Conflict("The workspace has a different session spending limit for this bot. Check its settings before sending."));
-    }
-    if body.expected_document_read_only && !settings.document_read_only {
-        return Err(ApiError::Conflict("Read-only document access has not been set up for this bot."));
-    }
-    if settings.document_read_only && !api_first_task {
-        return Err(Failure::Input("Read-only document review requires the standard OpenCode API template.").into());
-    }
-    if settings.session_cap_cents.is_some() && !api_first_task {
-        return Err(Failure::Input("This bot has a session spending limit. Choose the standard OpenCode API template.").into());
-    }
-    if review_every_tool && !runtimes::supports_tool_review(&template.command) {
-        return Err(Failure::Input("This bot requires approval before each tool call. Choose a standard Claude template.").into());
-    }
     let started = if body.warm {
         warm::start(
             &w.history,
@@ -1373,31 +1507,31 @@ async fn launch_agent(
     ))?;
     if let Some(id) = owner {
         if let Err(error) = w.history.db().and_then(|db| {
-            db.execute("UPDATE journal SET parent_bot_id=?1,launch_auto=?3,launch_tool_review=?4,session_cap_cents=?5,document_read_only=?6 WHERE id=?2", rusqlite::params![id, record, auto_mode, review_every_tool, settings.session_cap_cents, settings.document_read_only])
+            db.execute("UPDATE journal SET parent_bot_id=?1,launch_auto=?3,launch_tool_review=?4,session_cap_cents=?5,document_read_only=?6 WHERE id=?2", rusqlite::params![id, record, auto_mode, review_every_tool && reviewed.is_none(), settings.session_cap_cents, settings.document_read_only])
                 .map(|_| ()).map_err(StoreError::from)
         }) {
             w.history.finish(record, DeliveryState::NotSent, Some("The bot for this launch could not be saved."), None)?;
-            return Err(error.into());
+            return Err(ApiError::from(error).recorded(record));
         }
     }
     if !files.is_empty() {
         if let Err(error) = w.history.save_launch_files(record, &files) {
             w.history.finish(record, DeliveryState::NotSent, Some("The attachments could not be saved."), None)?;
-            return Err(error.into());
+            return Err(ApiError::from(error).recorded(record));
         }
     }
     // The note is left out of a first task that has no room for it; a warm agent gets it with its first task.
     let noted = bot_note
         .filter(|(_, note)| body.warm || message.contains(note.as_str()))
         .map(|(bot, _)| (w.history.clone(), bot, key.clone()));
-    if !body.projects.is_empty() && !projects::grant_launch(&w.history, &key, &body.projects)? {
+    if !launch_projects.is_empty() && !projects::grant_prepared_launch(&w.history, &key, &launch_projects)? {
         w.history.finish(
             record,
             DeliveryState::NotSent,
             Some("A project for this session was removed while it was starting."),
             None,
         )?;
-        return Err(Failure::Input(projects::LAUNCH_SHAPE).into());
+        return Err(ApiError::Core(Failure::Input(projects::LAUNCH_SHAPE)).recorded(record));
     }
     let results = if body.collect_results {
         match results::enable(&w.history, record) {
@@ -1409,10 +1543,9 @@ async fn launch_agent(
                     Some("The results folder could not be created."),
                     None,
                 )?;
-                return Err(Failure::Input(
+                return Err(ApiError::Core(Failure::Input(
                     "Could not create a private folder for this session’s results.",
-                )
-                .into());
+                )).recorded(record));
             }
         }
     } else {
@@ -1448,7 +1581,9 @@ async fn launch_agent(
             .core
             .launch(
                 body.name,
-                if api_first_task {
+                if let Some(role) = reviewed.clone() {
+                    core::LaunchSource::Reviewed { role, task: (!body.warm).then_some(message) }
+                } else if api_first_task {
                     core::LaunchSource::DirectOpenCode(body.template, template.command)
                 } else if let Some(fixture) = fixture {
                     core::LaunchSource::FixtureWarm {
@@ -1477,6 +1612,11 @@ async fn launch_agent(
             .await
         {
             Ok(mut terminal) => {
+                if reviewed.is_some() {
+                    w.history.db().map_err(|_| Failure::Uncertain)?
+                        .execute("UPDATE journal SET launch_tool_review=1 WHERE id=?1", [record])
+                        .map_err(|_| Failure::Uncertain)?;
+                }
                 let open_code_first_task = if let Some(prepared) = prepared {
                     Some(prepared.outcome().await)
                 } else {
@@ -1522,6 +1662,9 @@ async fn launch_agent(
                     });
                 }
                 Ok(CreatedLaunch {
+                    task_id: record,
+                    launch_tool_review: review_every_tool,
+                    reviewed_role: reviewed,
                     start: warm::Start::of(&w.history, &terminal),
                     terminal,
                     core: hello.core.id,
@@ -1541,7 +1684,8 @@ async fn launch_agent(
             }
         }
     });
-    let result = action.await.map_err(|_| Failure::Uncertain)??;
+    let result = action.await.unwrap_or(Err(Failure::Uncertain))
+        .map_err(|error| ApiError::Core(error).recorded(record))?;
     if let Some((history, bot, key)) = noted {
         let _ = bots::noted(&history, &bot, &key);
     }
@@ -1585,8 +1729,8 @@ async fn send(
     State(w): State<Workspace>,
     Path((id, created)): Path<(String, u64)>,
     Json(body): Json<Message>,
-) -> Result<Response, ApiError> {
-    send_message(w, id, created, body, vec![]).await
+) -> Result<Response, Response> {
+    send_message(w, id, created, body, vec![]).await.map_err(ApiError::task_response)
 }
 
 async fn send_with_files(
@@ -1751,8 +1895,15 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     let agent = w.core.agent(&address, created).await?;
     agent.require_live()?;
     let key = agent.launch_key().ok_or(ApiError::Conflict("No steerable session."))?;
+    let reviewed = bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let text = stage_message(&w, &agent, &hello.core.id, &body.text, &files).await?;
     core::validate_task(&text)?;
+    if let Some(role) = reviewed {
+        let _turn = task_turn(&w, &address, created).await;
+        bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), Some(&role.bot))?;
+        w.core.send_reviewed(&role, &agent, &text, Some("working")).await?;
+        return Ok(Json(json!({"delivered":true})).into_response());
+    }
     let templates = w.core.templates().await.unwrap_or_default();
     let catalog = runtimes::Catalog::load(w.history.file());
     let is_codex = codex_agent::stream::has_socket(w.history.file(), key)
@@ -1810,14 +1961,15 @@ async fn send_message(
             )
             .into());
         }
-        Some(
-            w.history
-                .direct_reply_quote(&hello.core.id, &id, created, target.id)?
-                .ok_or(ApiError::NotFound)?,
-        )
+        let address = id.clone();
+        let quote = history_http::read(&w.history, move |db| {
+            History::direct_reply_quote(db, &target.core, &address, created, target.id)
+        }).await.map_err(history_http::Error::before_message)?;
+        Some(quote.ok_or(ApiError::NotFound)?)
     } else {
         None
     };
+    bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let task = runtime_task(&body.text, body.turn_reference.as_deref())?;
     let text = stage_message(&w, &agent, &hello.core.id, &task, &files).await?;
     const INTRO: &str = "The user is replying to this excerpt from your earlier message (a JSON string for context):";
@@ -1836,14 +1988,15 @@ async fn send_message(
         .filter(|instruction| base.as_ref().is_some_and(|base| base.len() + instruction.len() + 32 <= 16_384));
     core::validate_task(base.as_deref().unwrap_or(&text))?;
     // A token the person pasted is typed to the agent for this turn, but kept out of the saved history.
-    let (record, token) = w.history.start_task(
+    let (record, token) = w.history.start_message(
         &hello.core.id,
         &agent,
         &secret_mask::mask(&body.text),
         quote.as_ref(),
         instruction.is_some(),
         &files,
-    )?;
+    ).await.map_err(|error| ApiError::Journal(history_http::Error::writing(error)))?
+        .ok_or(ApiError::Journal(history_http::Error::AdmissionBusy))?;
     // The person asked this agent for something: a bot may take its browser back from a take-over.
     browser_box::person_wrote(&agent.display_name());
     let mut prompt = base.unwrap_or(text);
@@ -1869,10 +2022,21 @@ async fn send_message(
     if queued {
         return Ok((
             StatusCode::ACCEPTED,
-            Json(json!({"status":null,"started":null,"queued":true})),
+            Json(json!({"task_id":record,"status":null,"started":null,"queued":true})),
         ).into_response());
     }
-    Ok(Json(action.await.map_err(|_| Failure::Uncertain)??).into_response())
+    message_receipt(record, action.await.unwrap_or(Err(Failure::Uncertain)))
+}
+
+fn message_receipt(record: i64, outcome: Result<core::Delivery, Failure>) -> Result<Response, ApiError> {
+    #[derive(serde::Serialize)]
+    struct MessageReceipt {
+        task_id: i64,
+        #[serde(flatten)]
+        delivery: core::Delivery,
+    }
+    let delivery = outcome.map_err(|error| ApiError::Core(error).recorded(record))?;
+    Ok(Json(MessageReceipt { task_id: record, delivery }).into_response())
 }
 
 async fn deliver_task(
@@ -1980,6 +2144,9 @@ async fn deliver_completion(
     {
         return defer(Blocker::Changed);
     }
+    if bot_agent_settings::delivery(w, current, Some(core), Some(owner)).is_err() {
+        return defer(Blocker::Unmapped);
+    }
     if current.uses_opencode_api() {
         return defer(Blocker::Unsupported);
     }
@@ -2010,18 +2177,17 @@ async fn conversation(
     State(w): State<Workspace>,
     Path((core, id, created)): Path<(String, String, u64)>,
     Query(query): Query<HistoryQuery>,
-) -> Result<Response, StoreError> {
+) -> Result<Response, history_http::Error> {
     if core == grok_import::ARCHIVE_CORE {
-        return Ok(
-            Json(grok_import::page(&w.history, &id, created, query.before)?).into_response(),
-        );
+        let page = history_http::read(&w.history, move |db| {
+            grok_import::page(db, &id, created, query.before)
+        }).await?;
+        return Ok(Json(page).into_response());
     }
-    Ok(Json(
-        w.history
-            .page(&core, &id, created, query.before)?
-            .with_markup(),
-    )
-    .into_response())
+    let page = history_http::read(&w.history, move |db| {
+        History::page_from(db, &core, &id, created, query.before)
+    }).await?;
+    Ok(Json(page.with_markup()).into_response())
 }
 
 async fn direct_thread(
@@ -2033,8 +2199,9 @@ async fn direct_thread(
         return Err(ApiError::NotFound);
     }
     Ok(Json(
-        w.history
-            .direct_thread(&core, &id, created, root, query.before)?
+        history_http::read(&w.history, move |db| {
+            History::direct_thread(db, &core, &id, created, root, query.before)
+        }).await.map_err(ApiError::Journal)?
             .ok_or(ApiError::NotFound)?
             .with_markup(),
     ))

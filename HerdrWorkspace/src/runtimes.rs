@@ -228,6 +228,10 @@ pub struct Catalog {
 #[derive(Serialize)]
 pub struct Choice {
     supports_tool_review: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_review_program: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_review_command_sha256: Option<String>,
     supports_session_cap: bool,
     supports_document_review: bool,
     name: String,
@@ -361,6 +365,9 @@ impl Catalog {
         let api_launch = crate::opencode_agent::first_task::OptIn::new(&template).is_some();
         Choice {
             supports_tool_review: supports_tool_review(&template.command),
+            tool_review_program: tool_review_program(&template.command),
+            tool_review_command_sha256: review_wrapper(&template.command)
+                .then(|| crate::bot_agent_settings::ReviewedRole::command_digest(&template.command)),
             supports_session_cap: api_launch,
             supports_document_review: api_launch,
             name: template.name,
@@ -568,8 +575,24 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
 
 /// Only the standard Claude wrapper can enforce per-call review. Catalog labels and shell wrappers are insufficient.
 pub(crate) fn supports_tool_review(command: &str) -> bool {
-    command.split_ascii_whitespace().next().and_then(|word| word.rsplit('/').next()) == Some("swarmhub-herdr")
-        && matches!(model_agent(command), Some(ModelAgent::Claude))
+    tool_review_program(command).is_some()
+}
+
+pub(crate) fn tool_review_program(command: &str) -> Option<&'static str> {
+    if command.split_ascii_whitespace().next()?.rsplit('/').next()? != "swarmhub-herdr" {
+        return None;
+    }
+    model_agent(command).filter(|agent| matches!(agent, ModelAgent::Claude)).map(ModelAgent::tag)
+}
+
+/// A reviewed role needs the running bridge's wrapper. A same-named executable is insufficient.
+pub(crate) fn review_wrapper(command: &str) -> bool {
+    if tool_review_program(command).is_none() {
+        return false;
+    }
+    let Some(path) = command.split_ascii_whitespace().next().map(std::path::Path::new) else { return false };
+    path.is_absolute() && std::env::current_exe().ok().is_some_and(|exe|
+        path.canonicalize().ok().zip(exe.canonicalize().ok()).is_some_and(|(path, exe)| path == exe))
 }
 
 fn model_agent(command: &str) -> Option<ModelAgent> {
@@ -625,6 +648,21 @@ fn recognize(command: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::recognize;
+
+    #[test]
+    fn guarded_role_requires_the_actual_review_wrapper() {
+        let standard = "/opt/bin/swarmhub-herdr run-claude --workspace-approvals --workspace-preview";
+        assert_eq!(super::tool_review_program(standard), Some("claude"));
+        for command in [
+            "/opt/bin/swarmhub-herdr run-codex --workspace-approvals",
+            "claude",
+            "SWARMHUB_REVIEW_EVERY_TOOL=0 /opt/bin/swarmhub-herdr run-claude",
+            "/opt/bin/swarmhub-herdr run-claude --settings other",
+        ] {
+            assert_eq!(super::tool_review_program(command), None, "{command}");
+            assert!(!super::supports_tool_review(command));
+        }
+    }
 
     #[test]
     fn recognizes_fixed_harnesses_without_inventing_values_for_wrappers() {

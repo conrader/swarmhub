@@ -64,6 +64,8 @@ html, body { margin: 0; height: 100%; background: #1d1d1f; overflow: hidden; }
     current.scaleViewport = true;
     current.resizeSession = false;
     current.focusOnClick = !!control;
+    current.qualityLevel = 5;
+    current.compressionLevel = 1;
     current.addEventListener("connect", () => {
       if (rfb !== current) return;
       const swap = () => {

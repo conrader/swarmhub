@@ -20,7 +20,7 @@ enum HerdrTurnStatus: Equatable, Sendable {
     case blocked(program: String?)
     /// The agent says it is done; its reply is being saved.
     case finishing
-    case failing(program: String?)
+    case failing(program: String?, detail: String? = nil)
     /// Before the message of a bot that came with an earlier conversation (`HerdrHandoff`): the older part of that
     /// conversation is being summarised. The summary is kept, so this is not repeated once it was made.
     case summarising
@@ -29,8 +29,21 @@ enum HerdrTurnStatus: Equatable, Sendable {
 
     private static let lead = "herdr."
 
+    static func cleanDetail(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let collapsed = raw
+            .replacingOccurrences(of: "|", with: "/")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        return collapsed.count > 160 ? String(collapsed.prefix(159)) + "…" : collapsed
+    }
+
     /// "herdr.starting|Codex": what the chat's stream and the reply row carry.
     var code: String {
+        if case .failing(let program, let detail) = self, let clean = Self.cleanDetail(detail) {
+            return "\(Self.lead)failing|\(program ?? "")|\(clean)"
+        }
         let (name, program): (String, String?) = switch self {
         case .waitingForIdle: ("waitingForIdle", nil)
         case .reconnecting: ("reconnecting", nil)
@@ -40,7 +53,7 @@ enum HerdrTurnStatus: Equatable, Sendable {
         case .working(let program): ("working", program)
         case .blocked(let program): ("blocked", program)
         case .finishing: ("finishing", nil)
-        case .failing(let program): ("failing", program)
+        case .failing(let program, _): ("failing", program)
         case .summarising: ("summarising", nil)
         case .readingHistory: ("reading", nil)
         }
@@ -50,7 +63,8 @@ enum HerdrTurnStatus: Equatable, Sendable {
     /// nil for any other status text a backend sends.
     init?(code: String) {
         guard code.hasPrefix(Self.lead) else { return nil }
-        let parts = code.dropFirst(Self.lead.count).split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        let body = code.dropFirst(Self.lead.count)
+        let parts = body.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
         let program = parts.count > 1 && !parts[1].isEmpty ? String(parts[1]) : nil
         switch parts.first.map(String.init) {
         case "waitingForIdle": self = .waitingForIdle
@@ -61,7 +75,11 @@ enum HerdrTurnStatus: Equatable, Sendable {
         case "working": self = .working(program: program)
         case "blocked": self = .blocked(program: program)
         case "finishing": self = .finishing
-        case "failing": self = .failing(program: program)
+        case "failing":
+            let detailParts = body.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+            let failingProgram = detailParts.count > 1 && !detailParts[1].isEmpty ? String(detailParts[1]) : nil
+            let detail = detailParts.count > 2 ? Self.cleanDetail(String(detailParts[2])) : nil
+            self = .failing(program: failingProgram, detail: detail)
         case "summarising": self = .summarising
         case "reading": self = .readingHistory
         default: return nil
@@ -79,7 +97,7 @@ enum HerdrTurnStatus: Equatable, Sendable {
         case .working(let program): "\(program ?? "The agent") is working…"
         case .blocked(let program): "\(program ?? "The agent") needs a terminal status check"
         case .finishing: "Finishing…"
-        case .failing(let program): "\(program ?? "The agent") reported an error"
+        case .failing(let program, _): "\(program ?? "The agent") reported an error"
         case .summarising: "Summarising your earlier conversation…"
         case .readingHistory: "Reading your earlier conversation…"
         }
@@ -87,8 +105,11 @@ enum HerdrTurnStatus: Equatable, Sendable {
 
     /// What the line adds for a state that needs a word of explanation.
     var note: String? {
-        if case .starting = self { return Self.firstReplyNote }
-        return nil
+        switch self {
+        case .starting: Self.firstReplyNote
+        case .failing(_, let detail): Self.cleanDetail(detail)
+        default: nil
+        }
     }
 
     static let firstReplyNote = "the first reply takes longer"
@@ -106,14 +127,16 @@ enum HerdrTurnStatus: Equatable, Sendable {
     /// (a tool step that waits for a permission is still "running").
     var needsPerson: Bool { if case .blocked = self { true } else { false } }
 
+    var isFailing: Bool { if case .failing = self { true } else { false } }
+
     /// The status for what the agent last reported (`HerdrClient.Agent.Status.state`). `began`: the agent has shown
     /// work in this turn (it said "working", ran a tool, or wrote text). `starting`: this turn started the agent, or
     /// found it still starting. An agent that is "done" or "idle" before it began has not taken the message yet.
-    static func of(agentState state: String, program: String?, began: Bool, starting: Bool) -> HerdrTurnStatus {
+    static func of(agentState state: String, program: String?, detail: String? = nil, began: Bool, starting: Bool) -> HerdrTurnStatus {
         switch state {
         case "working": .working(program: program)
         case "blocked": .blocked(program: program)
-        case "error": .failing(program: program)
+        case "error": .failing(program: program, detail: Self.cleanDetail(detail))
         case "done", "idle": began ? .finishing : (starting ? .starting(program: program) : .delivered(program: program))
         default: began ? .working(program: program) : (starting ? .starting(program: program) : .delivered(program: program))
         }

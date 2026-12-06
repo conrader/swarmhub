@@ -255,11 +255,16 @@ extension AppStore {
             let notes = HerdrClient.plain((backend.notes.map(\.note) + backend.rosters.map(\.note)).joined(separator: "\n\n"), bytes: HerdrClient.notesBytes)
             let instructions = HerdrClient.plain(TeamSync.instructions(persona: own, notes: notes), bytes: TeamSync.instructionsLimit)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            // A legacy Mac selection may preserve a grant the workspace already reported.
+            // Adding a grant requires a project identity obtained from the catalog.
+            let registered = copies[id]?.member.projects ?? []
+            let projects = backend.projects.filter { $0.createdMs != nil || registered.contains($0.id) }.map(\.id)
             return HerdrClient.TeamMember(id: id, name: String(bot.name.prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines),
                 agentName: backend.agentName, template: backend.template ?? "",
                 model: TeamSync.localModel(backend.model ?? "", copy: copies[id]), instructions: instructions,
-                projects: backend.projects.map(\.id), main: main == bot.id,
-                takesMessages: herdrTakesMessages(bot), takesInitiative: takesInitiative(bot), notifications: bot.notificationsEnabled)
+                projects: projects, main: main == bot.id,
+                takesMessages: herdrTakesMessages(bot), takesInitiative: takesInitiative(bot), notifications: bot.notificationsEnabled,
+                expectedToolReview: bot.reviewedRole != nil ? true : nil)
         }
     }
 

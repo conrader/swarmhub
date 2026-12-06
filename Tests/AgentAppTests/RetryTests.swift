@@ -33,6 +33,8 @@ import Testing
 @MainActor @Test func aReplyTheAgentMayAlreadyHaveNeedsASecondTap() async throws {
     let backend = ScriptedTurnBackend()
     let (store, _, row) = unsentChat(backend, ambiguous: true)
+    let later = row.createdAt.addingTimeInterval(3_600)
+    store.now = { later }
     store.retry(row)
     #expect(row.metadata[TurnKey.retry] == "confirm" && !store.anyTurnRunning, "the first tap only asks")
     #expect(await backend.calls.all.isEmpty)

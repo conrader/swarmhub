@@ -328,7 +328,7 @@ private struct HerdrProjectsBody: View {
                        model.projects == catalog { store.reconcileHerdrProjects(on: server, with: catalog) }
                 }
             }
-        } message: { Text("No bot can use it any more. The folder itself is not touched.") }
+        } message: { Text("Removes project grants, notes, revision history and proposals from this workspace. The folder and earlier backups keep their contents.") }
         if !model.projectLocations.isEmpty {
             Text("\(HerdrProjectsCopy.consequence) \(HerdrProjectsCopy.notIsolation)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -415,8 +415,14 @@ private struct HerdrBotProjectsBody: View {
     }
 
     @ViewBuilder private func choices(_ chosen: [HerdrBotProject]) -> some View {
+        if chosen.contains(where: { kept in
+            kept.createdMs == nil && !kept.machine.isEmpty && model.projects.contains { $0.id == kept.id && $0.createdMs != nil }
+        }) {
+            Text("Select projects again to confirm assignments saved by an earlier version.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
         ForEach(model.projects) { project in
-            let on = chosen.contains { $0.id == project.id }
+            let on = chosen.contains { $0.matches(project) }
             HerdrProjectCard(project: project, selected: on) {
                 Toggle("\(bot.name) may use \(project.name)", isOn: Binding(get: { on }, set: { set(project, $0) })).labelsHidden().toggleStyle(.appleSwitch).controlSize(.small)
                     .accessibilityLabel("\(bot.name) may use \(project.name)")

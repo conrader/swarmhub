@@ -245,7 +245,8 @@ private final class SlowHelpers: URLProtocol, @unchecked Sendable {
     var api = WorkspaceAPI(base: URL(string: "https://studio.test")!, token: String(repeating: "a", count: 64))
     api.session = URLSession(configuration: configuration)
     let store = MobileStore(defaults: UserDefaults(suiteName: "slow-\(UUID().uuidString)")!, api: api)
-    let refresh = Task { await store.refresh() }
+    let connection = store.connectionID
+    let refresh = Task { await store.refresh(in: connection) }
     for _ in 0..<200 where SlowHelpers.lock.withLock({ SlowHelpers.held.isEmpty }) { try await Task.sleep(for: .milliseconds(10)) }
     #expect(SlowHelpers.lock.withLock { !SlowHelpers.held.isEmpty }, "the helpers were asked for")
     #expect(store.health.lastSuccess != nil, "the directory answered: the server is reachable")
