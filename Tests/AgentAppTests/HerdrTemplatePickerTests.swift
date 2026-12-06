@@ -17,6 +17,11 @@ import Testing
         var both = scoped
         both.supportsSessionCap = true
         #expect(bot.canSwitch(to: claude))
+        bot.requiresToolReview = true
+        var reviewed = claude
+        reviewed.supportsToolReview = true
+        #expect(bot.canSwitch(to: reviewed) && !bot.canSwitch(to: codex))
+        bot.requiresToolReview = false
         bot.documentReadOnly = true
         #expect(bot.canSwitch(to: scoped) && !bot.canSwitch(to: capped))
         bot.sessionCapCents = 200

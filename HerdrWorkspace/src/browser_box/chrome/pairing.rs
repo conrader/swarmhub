@@ -10,54 +10,104 @@ use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
 const KEY: &str = "browser_chrome_pairing";
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const LIFETIME_MS: i64 = 600_000;
+const LIFETIME_MS: i64 = 120_000;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Scope {
+    pub(super) bot: String,
+    pub(super) holder_revision: (Option<i64>, i64),
+    pub(super) mode: super::Mode,
+    pub(super) pairing_revision: u64,
+}
+
+struct Grant {
+    digest: String,
+    expires_ms: i64,
+    scope: Scope,
+    used: bool,
+}
 
 #[derive(Default)]
-pub(crate) struct Codes(Mutex<Option<(String, i64)>>);
+pub(super) struct Codes(Mutex<Option<Grant>>);
 
-fn normal(code: &str) -> String {
-    code.chars()
-        .filter(|c| *c != '-')
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
+fn code_digest(code: &str) -> String {
+    digest(&code.trim().to_ascii_lowercase())
 }
 
 impl Codes {
-    /// A new code `XXXX-XXXX` and its expiry; it replaces any earlier unused code.
-    pub(crate) fn issue(&self, now_ms: i64) -> (String, i64) {
-        let mut raw = [0u8; 8];
+    /// A 256-bit invitation that replaces the previous invitation on this workspace server.
+    pub(super) fn issue(&self, now_ms: i64, scope: Scope) -> (String, i64) {
+        let mut raw = [0u8; 32];
         SystemRandom::new()
             .fill(&mut raw)
             .expect("system randomness");
-        let chars: String = raw
-            .iter()
-            .map(|b| ALPHABET[(*b & 31) as usize] as char)
-            .collect();
-        let code = format!("{}-{}", &chars[..4], &chars[4..]);
-        let expiry = now_ms + LIFETIME_MS;
-        *self.0.lock().unwrap() = Some((normal(&code), expiry));
-        (code, expiry)
+        let code = hex(&raw);
+        let expires_ms = now_ms + LIFETIME_MS;
+        *self.0.lock().unwrap() = Some(Grant {
+            digest: code_digest(&code),
+            expires_ms,
+            scope,
+            used: false,
+        });
+        (code, expires_ms)
     }
 
-    /// True once for the live code; case and dash do not matter.
-    #[cfg(test)]
-    pub(crate) fn take(&self, code: &str, now_ms: i64) -> bool {
-        self.take_expiry(code, now_ms).is_some()
-    }
-
-    /// As `take`, with the code's expiry: a pairing waits for the person until then.
-    pub(crate) fn take_expiry(&self, code: &str, now_ms: i64) -> Option<i64> {
+    /// The socket receives one chance to ask for desktop approval.
+    pub(super) fn take(&self, code: &str, now_ms: i64, scope: &Scope) -> Option<(String, i64)> {
         let mut slot = self.0.lock().unwrap();
-        let (live, expiry) = slot.as_ref()?;
-        let expiry = *expiry;
-        let ok = now_ms < expiry
-            && verify_slices_are_equal(live.as_bytes(), normal(code).as_bytes()).is_ok();
-        if ok {
+        let grant = slot.as_mut()?;
+        if &grant.scope != scope {
             *slot = None;
+            return None;
         }
-        ok.then_some(expiry)
+        if grant.used || grant.expires_ms <= now_ms
+            || verify_slices_are_equal(grant.digest.as_bytes(), code_digest(code).as_bytes()).is_err()
+        {
+            return None;
+        }
+        grant.used = true;
+        Some((grant.digest.clone(), grant.expires_ms))
     }
+
+    /// Recheck expiry, scope and replacement at the point where approval is committed.
+    pub(super) fn finish<T>(
+        &self, receipt: &str, now_ms: i64, scope: &Scope, save: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let mut slot = self.0.lock().unwrap();
+        let grant = slot.as_ref()?;
+        if !grant.used || grant.expires_ms <= now_ms || &grant.scope != scope
+            || verify_slices_are_equal(grant.digest.as_bytes(), receipt.as_bytes()).is_err()
+        {
+            return None;
+        }
+        *slot = None;
+        Some(save())
+    }
+
+    pub(super) fn invalidate(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+pub(super) fn scope(
+    db: &Connection, data: &std::path::Path,
+) -> rusqlite::Result<Option<(Scope, String)>> {
+    let settings = crate::browser_box::settings(data);
+    let Some(bot) = crate::browser_box::holder(db, data)? else {
+        return Ok(None);
+    };
+    let revision = db.query_row(
+        "SELECT CAST(value AS INTEGER) FROM bot_state WHERE key='browser_chrome_holder_revision'",
+        [],
+        |row| row.get(0),
+    ).optional()?.unwrap_or_default();
+    let scope = Scope {
+        mode: super::mode(db, &bot.id)?,
+        holder_revision: (settings.bot_at_ms, revision),
+        pairing_revision: settings.pairing_revision,
+        bot: bot.id,
+    };
+    Ok(Some((scope, bot.name)))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

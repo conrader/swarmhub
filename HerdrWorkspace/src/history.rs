@@ -17,6 +17,9 @@ pub struct History(Arc<Store>);
 
 struct Store {
     db: Mutex<Connection>,
+    // Keep a warm read-only connection for regular chat polls. Concurrent reads can open their own.
+    cached_reader: Mutex<Option<Connection>>,
+    read_slots: Arc<tokio::sync::Semaphore>,
     file: PathBuf,
     _lock: File,
     /// Counts the times `watch_changes` saw the journal move, for the event streams (`events`).
@@ -271,6 +274,8 @@ impl History {
         )?;
         Ok(Self(Arc::new(Store {
             db: Mutex::new(db),
+            cached_reader: Mutex::new(None),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             file,
             _lock: lock,
             changed: tokio::sync::watch::Sender::new(0),
@@ -324,6 +329,31 @@ impl History {
         self.0.db.lock().map_err(|_| StoreError)
     }
 
+    pub(crate) fn reader_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0.read_slots.clone().try_acquire_owned().ok()
+    }
+
+    pub(crate) fn read_snapshot<T>(
+        &self,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let cache = || self.0.cached_reader.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cached = cache().take();
+        let mut db = match cached {
+            Some(db) => db,
+            None => {
+                let db = Connection::open_with_flags(self.file(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                db.busy_timeout(Duration::from_millis(100))?;
+                db
+            }
+        };
+        let tx = db.transaction()?;
+        let result = work(&tx)?;
+        tx.commit()?;
+        cache().get_or_insert(db);
+        Ok(result)
+    }
+
     pub fn start_launch(
         &self,
         core_id: &str,
@@ -370,6 +400,53 @@ impl History {
     ) -> Result<(i64, Option<String>), StoreError> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Ok(Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files)?)
+    }
+
+    /// The direct-message route has already staged its files. Only a refused BEGIN IMMEDIATE
+    /// can be repeated here. Once acquired, run the complete transaction exactly once.
+    pub(crate) async fn start_message(
+        &self,
+        core_id: &str,
+        agent: &Terminal,
+        task: &str,
+        quote: Option<&ReplyQuote>,
+        allow_thread_answer: bool,
+        files: &[crate::groups::Upload],
+    ) -> rusqlite::Result<Option<(i64, Option<String>)>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut db = match connect(self.file(), Duration::ZERO) {
+            // Connection setup can itself need the schema lock. No transaction has started.
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => return Ok(None),
+            result => result?,
+        };
+        // 4.5 s of async backoff, with no SQLite transaction or shared history mutex held.
+        for delay_ms in [0, 125, 375, 750, 1250, 2000] {
+            if delay_ms != 0 {
+                let next = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+                tokio::time::sleep_until(next.min(deadline)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+            match db.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => return Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files).map(Some),
+                Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    fn insert_task(
+        tx: Transaction<'_>,
+        core_id: &str,
+        agent: &Terminal,
+        task: &str,
+        quote: Option<&ReplyQuote>,
+        allow_thread_answer: bool,
+        files: &[crate::groups::Upload],
+    ) -> rusqlite::Result<(i64, Option<String>)> {
         // The first message to an agent that was started ahead of it is that agent's launch row (`warm`).
         if quote.is_none()
             && let Some(id) = crate::warm::take_first_task(&tx, core_id, agent, task, now())?
@@ -411,13 +488,13 @@ impl History {
     }
 
     pub fn direct_reply_quote(
-        &self,
+        db: &Connection,
         core: &str,
         address: &str,
         created: u64,
         id: i64,
-    ) -> Result<Option<ReplyQuote>, StoreError> {
-        let text: Option<String> = self.db()?.query_row(
+    ) -> rusqlite::Result<Option<ReplyQuote>> {
+        let text: Option<String> = db.query_row(
             "SELECT text FROM journal WHERE id=?1 AND core_id=?2 AND address=?3 AND created_ms=?4 AND kind='reply' AND in_reply_to IS NULL",
             params![id, core, address, created],
             |row| row.get(0),
@@ -479,6 +556,16 @@ impl History {
         before: Option<i64>,
     ) -> Result<Page, StoreError> {
         let db = self.db()?;
+        Ok(Self::page_from(&db, core_id, address, created, before)?)
+    }
+
+    pub(crate) fn page_from(
+        db: &Connection,
+        core_id: &str,
+        address: &str,
+        created: u64,
+        before: Option<i64>,
+    ) -> rusqlite::Result<Page> {
         let mut statement = db.prepare(&format!(
             "SELECT journal.id, CASE WHEN kind='artifact' AND page_id IS NOT NULL THEN 'page' ELSE kind END, state,
                     CASE kind WHEN 'snapshot' THEN '' ELSE text END,
@@ -505,20 +592,19 @@ impl History {
                 item,
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        populate_task_files(&db, &mut items)?;
-        populate_proposals(&db, &mut items)?;
+        populate_task_files(db, &mut items)?;
+        populate_proposals(db, &mut items)?;
         Ok(chronological_page(items))
     }
 
     pub fn direct_thread(
-        &self,
+        db: &Connection,
         core: &str,
         address: &str,
         created: u64,
         root: i64,
         before: Option<i64>,
-    ) -> Result<Option<DirectThread>, StoreError> {
-        let db = self.db()?;
+    ) -> rusqlite::Result<Option<DirectThread>> {
         let Some(original) = db.query_row(
             "SELECT id,kind,state,text,detail,at_ms,NULL,NULL,NULL,NULL,NULL,reaction,NULL,NULL,NULL,NULL,NULL, telemetry.model,telemetry.rerouted
              FROM journal LEFT JOIN codex_turn_models telemetry ON telemetry.launch=journal.reply_for AND telemetry.event=journal.event_key
@@ -541,7 +627,7 @@ impl History {
                 item,
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        populate_task_files(&db, &mut items)?;
+        populate_task_files(db, &mut items)?;
         Ok(Some(DirectThread {
             original,
             history: chronological_page(items),
@@ -895,6 +981,9 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-session-metrics.sql"),
         include_str!("migrate-card-life.sql"),
         include_str!("migrate-helper-worktrees.sql"),
+        include_str!("migrate-codejob-windows.sql"),
+        include_str!("migrate-project-notes.sql"),
+        include_str!("migrate-project-identities.sql"),
     ]
 }
 
@@ -942,6 +1031,7 @@ pub(crate) fn migrate(
         }
         version = target;
     }
+    crate::project_notes::prepare_search(db)?;
     Ok(())
 }
 
@@ -1080,7 +1170,7 @@ fn item(row: &Row<'_>) -> rusqlite::Result<Item> {
     })
 }
 
-fn populate_task_files(db: &Connection, items: &mut [Item]) -> Result<(), StoreError> {
+fn populate_task_files(db: &Connection, items: &mut [Item]) -> rusqlite::Result<()> {
     let mut lookup = db.prepare(
         "SELECT id,name,length(data) FROM direct_task_files WHERE task_id=?1 ORDER BY id",
     )?;
@@ -1098,7 +1188,7 @@ fn populate_task_files(db: &Connection, items: &mut [Item]) -> Result<(), StoreE
     Ok(())
 }
 
-fn populate_proposals(db: &Connection, items: &mut [Item]) -> Result<(), StoreError> {
+fn populate_proposals(db: &Connection, items: &mut [Item]) -> rusqlite::Result<()> {
     for item in items {
         let (field, query) = match item.detail.as_deref() {
             Some("Skill proposal") => (
@@ -1254,8 +1344,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let quote = db
-            .direct_reply_quote("core", "t1", 42, first_reply)
+        let quote = History::direct_reply_quote(&db.db().unwrap(), "core", "t1", 42, first_reply)
             .unwrap()
             .unwrap();
         let (next, token) = db

@@ -109,7 +109,8 @@ impl Rig {
     }
     /// Konrad's Chrome connects (a fake extension); keep the receiver for as long as it stays connected.
     fn chrome_connects(&self) -> (u64, tokio::sync::mpsc::UnboundedReceiver<String>) {
-        self.boxes.chrome.connect(None)
+        let (generation, out, _canceled) = self.boxes.chrome.connect(None);
+        (generation, out)
     }
     fn chrome_pauses(&self, generation: u64, paused: bool) {
         self.boxes.chrome.receive(

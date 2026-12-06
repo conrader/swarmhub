@@ -417,3 +417,6 @@ dialog input,dialog select,dialog textarea { width:100%; min-height:44px; paddin
   [data-mobile-view="agent"] :is(.channel,.composer) { flex:none; }
   .compose-tools small { display:none; }
 }
+
+#note-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+#note-reader { overflow-wrap: anywhere; }

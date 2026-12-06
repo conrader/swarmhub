@@ -16,6 +16,7 @@ use axum::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Serialize)]
 pub(crate) struct Settings {
@@ -24,6 +25,8 @@ pub(crate) struct Settings {
     pub session_cap_cents: Option<i64>,
     pub document_read_only: bool,
     pub review_every_tool: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reviewed_role: Option<ReviewedRole>,
     pub command_reviewer: crate::command_reviewer::Model,
     pub reviewer_bot_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,6 +83,7 @@ impl Default for Settings {
             session_cap_cents: None,
             document_read_only: false,
             review_every_tool: false,
+            reviewed_role: None,
             command_reviewer: Default::default(),
             reviewer_bot_id: None,
             reviewer_bots: None,
@@ -164,8 +168,75 @@ struct AutoEdit {
 #[serde(deny_unknown_fields)]
 struct ToolReviewEdit {
     review_every_tool: bool,
+    expected_role: Option<ReviewedRole>,
     #[serde(default)]
     existing_agents: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewedRole {
+    pub core: String,
+    pub bot: String,
+    pub template: String,
+    pub program: String,
+    pub command_sha256: String,
+}
+
+pub(crate) const ROLE_UNAVAILABLE: &str =
+    "The workspace cannot confirm this bot’s approved per-tool review runtime.";
+
+impl ReviewedRole {
+    fn key(bot: &str) -> String {
+        format!("reviewed-role:{bot}")
+    }
+
+    pub(crate) fn load(db: &Connection, bot: &str) -> rusqlite::Result<Option<Self>> {
+        db.query_row("SELECT value FROM bot_state WHERE key=?1", [Self::key(bot)], |row| {
+            let value: String = row.get(0)?;
+            let role = serde_json::from_str::<Self>(&value).map_err(|error|
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))?;
+            if role.bot != bot {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(role)
+        }).optional()
+    }
+
+    fn save(&self, db: &Connection) -> Result<(), StoreError> {
+        let value = serde_json::to_string(self).map_err(|_| StoreError)?;
+        db.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+            params![Self::key(&self.bot), value]).map_err(StoreError::from)?;
+        Ok(())
+    }
+
+    pub(crate) fn command_digest(command: &str) -> String {
+        format!("{:x}", Sha256::digest(command.as_bytes()))
+    }
+
+    pub(crate) fn matches(&self, template: &crate::core::Template, catalog: &Catalog) -> bool {
+        template.name == self.template && valid_name(&template.name) && template.error.is_none()
+            && !catalog.retired(template)
+            && crate::runtimes::tool_review_program(&template.command) == Some(self.program.as_str())
+            && crate::runtimes::review_wrapper(&template.command)
+            && Self::command_digest(&template.command) == self.command_sha256
+    }
+
+    pub(crate) async fn validate(&self, w: &Workspace) -> Result<(), ApiError> {
+        let hello = w.core.identify().await?;
+        if hello.core.id != self.core || !hello.supports_reviewed_role() {
+            return Err(ApiError::Conflict(ROLE_UNAVAILABLE));
+        }
+        let templates = w.core.templates().await?;
+        let catalog = Catalog::load(w.history.file());
+        if !templates.iter().any(|t| self.matches(t, &catalog))
+            || !crate::service::review_program_enabled(self.program.clone()).await
+            || w.core.identify().await?.core.id != self.core
+        {
+            return Err(ApiError::Conflict(ROLE_UNAVAILABLE));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn routes() -> Router<Workspace> {
@@ -173,7 +244,7 @@ pub(crate) fn routes() -> Router<Workspace> {
 }
 
 pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
-    Ok(db
+    let mut settings = db
         .query_row(
             "SELECT helper_template,helper_model,auto_mode,auto_changed_ms,command_reviewer,reviewer_bot_id,review_every_tool,session_cap_cents,document_read_only,autonomy FROM bot_agent_settings WHERE bot=?1",
             [id],
@@ -184,6 +255,7 @@ pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
                     guarded_autonomy: true,
                     autonomy: Autonomy::stored(r.get::<_, Option<String>>(9)?.as_deref()),
                     review_every_tool: r.get(6)?,
+                    reviewed_role: None,
                     session_cap_cents: r.get(7)?,
                     document_read_only: r.get(8)?,
                     reviewer_bot_id: r.get(5)?,
@@ -198,7 +270,9 @@ pub(crate) fn for_bot(db: &Connection, id: &str) -> rusqlite::Result<Settings> {
             },
         )
         .optional()?
-        .unwrap_or_default())
+        .unwrap_or_default();
+    settings.reviewed_role = ReviewedRole::load(db, id)?;
+    Ok(settings)
 }
 
 pub(crate) fn for_launch(db: &Connection, key: &str) -> rusqlite::Result<Settings> {
@@ -215,6 +289,62 @@ pub(crate) fn for_launch(db: &Connection, key: &str) -> rusqlite::Result<Setting
         bots::Who::Bot(bot) => for_bot(db, &bot.id),
         _ => Ok(Settings::default()),
     }
+}
+
+/// Verify the persisted launch and the receiving terminal before recording or typing a task.
+pub(crate) fn delivery(
+    w: &Workspace, agent: &crate::core::Terminal, core: Option<&str>, owner: Option<&str>,
+) -> Result<Option<ReviewedRole>, Failure> {
+    let fail = |_| Failure::Input(ROLE_UNAVAILABLE);
+    let db = w.history.db().map_err(fail)?;
+    delivery_policy(&db, agent, core, owner).map_err(|_| Failure::Input(ROLE_UNAVAILABLE))
+}
+
+// Kept independent of Core so a stale terminal can be checked against synthetic journal rows.
+fn delivery_policy(
+    db: &Connection, agent: &crate::core::Terminal, core: Option<&str>, owner: Option<&str>,
+) -> rusqlite::Result<Option<ReviewedRole>> {
+    let invalid = || rusqlite::Error::InvalidQuery;
+    let launch = agent.launch_key().map(|key| db.query_row(
+        "SELECT parent_bot_id,core_id,address,created_ms,launch_tool_review,launch_auto FROM journal WHERE launch_key=?1",
+        [key], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?, r.get::<_, Option<u64>>(3)?,
+            r.get::<_, bool>(4)?, r.get::<_, Option<bool>>(5)?)),
+    ).optional()).transpose()?.flatten();
+    let named = bots::of_agent(db, agent.display_name())?;
+    let named_id = named.as_ref().map(|b| b.id.as_str());
+    let saved_owner = launch.as_ref().and_then(|row| row.0.as_deref());
+    // An old launch can lack a stored owner. The explicit work item and runtime name still identify its policy.
+    let mut role = None;
+    for (index, id) in [owner, named_id, saved_owner].into_iter().enumerate() {
+        let Some(id) = id else { continue };
+        if (index > 0 && owner == Some(id)) || (index > 1 && named_id == Some(id)) {
+            continue;
+        }
+        let settings = for_bot(db, id)?;
+        if let Some(binding) = settings.reviewed_role {
+            let Some((saved_owner, saved_core, address, created, review, auto)) = &launch else { return Err(invalid()) };
+            if !settings.review_every_tool || settings.auto_mode || !*review || *auto != Some(false)
+                || address.as_deref() != Some(agent.address.as_str()) || *created != Some(agent.created_ms)
+                || saved_owner.as_deref() != Some(id) || named_id != Some(id) || owner.is_some_and(|owner| owner != id)
+                || saved_core != &binding.core || core.is_some_and(|core| core != binding.core.as_str())
+                || agent.template.as_deref() != Some(binding.template.as_str())
+                || agent.reviewed_command() != Some(binding.command_sha256.as_str())
+                || !named.as_ref().is_some_and(|bot| bot.agent_name == agent.display_name() && bot.template == binding.template)
+            {
+                return Err(invalid());
+            }
+            role = Some(binding);
+        } else if settings.review_every_tool
+            && !launch.as_ref().is_some_and(|row| row.4 && row.5 != Some(true)
+                && row.2.as_deref() == Some(agent.address.as_str()) && row.3 == Some(agent.created_ms)
+                && row.0.as_deref().is_none_or(|saved| saved == id)
+                && core.is_none_or(|core| core == row.1.as_str()))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(role)
 }
 
 async fn read(
@@ -267,6 +397,19 @@ async fn save(
     if !bots::valid_id(&bot) || existing.iter().any(|agent| !valid_name(agent)) {
         return Err(Failure::Input("Invalid bot or agent name.").into());
     }
+    let reviewed_role = match &body {
+        Edit::ToolReview(edit) if edit.expected_role.is_some() => {
+            let role = edit.expected_role.as_ref().unwrap();
+            if !edit.review_every_tool || role.bot != bot || bot != bot.to_ascii_lowercase()
+                || crate::core::bot_folder_name(&bot).is_none() || !existing.is_empty()
+            {
+                return Err(ApiError::Conflict(ROLE_UNAVAILABLE));
+            }
+            role.validate(&w).await?;
+            Some(role)
+        }
+        _ => None,
+    };
     let changes_auto = matches!(&body, Edit::Auto(_));
     let mut choice: Option<Tier> = None;
     if let Edit::Model(edit) = &body {
@@ -295,6 +438,22 @@ async fn save(
             && edit.auto_mode && for_bot(&tx, &bot).map_err(StoreError::from)?.review_every_tool
         {
             return Err(ApiError::Conflict("Turn off review for every tool before enabling Auto mode."));
+        }
+        if let Edit::ToolReview(edit) = &body {
+            let current = ReviewedRole::load(&tx, &bot).map_err(StoreError::from)?;
+            if current.as_ref().is_some_and(|role| !edit.review_every_tool
+                || reviewed_role.is_some_and(|wanted| wanted != role))
+            {
+                return Err(ApiError::Conflict("This bot keeps its approved per-tool review policy."));
+            }
+            if let Some(role) = reviewed_role {
+                if bots::one(&tx, &bot).map_err(StoreError::from)?
+                    .is_some_and(|existing| existing.template != role.template)
+                {
+                    return Err(ApiError::Conflict(ROLE_UNAVAILABLE));
+                }
+                role.save(&tx)?;
+            }
         }
         match &body {
             Edit::GuardedAutonomy(edit) => {
@@ -451,6 +610,46 @@ pub(crate) fn auto_writable_dirs_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_and_delivery_require_the_same_durable_reviewed_role() {
+        let db = Connection::open_in_memory().unwrap();
+        crate::history::migrate(&db, Some("UTC")).unwrap();
+        let id = "10000000-0000-4000-8000-000000000001";
+        let role = ReviewedRole { core: "core".into(), bot: id.into(), template: "reviewed".into(),
+            program: "claude".into(), command_sha256: "a".repeat(64) };
+        let mut wanted = bots::Registration { id: id.into(), name: Some("Approved".into()),
+            agent_name: Some("approved-agent".into()), template: Some(role.template.clone()),
+            expected_tool_review: true, ..Default::default() };
+        db.execute("INSERT INTO bot_agent_settings(bot,review_every_tool,auto_mode) VALUES(?1,1,0)", [id]).unwrap();
+        assert!(bots::register(&db, &wanted, 1).unwrap().is_err());
+        role.save(&db).unwrap();
+        role.save(&db).unwrap();
+        assert_eq!(for_bot(&db, id).unwrap().reviewed_role, Some(role.clone()));
+        wanted.verified_role = Some(ReviewedRole { core: "stale".into(), ..role.clone() });
+        assert!(bots::register(&db, &wanted, 1).unwrap().is_err());
+        wanted.verified_role = Some(role.clone());
+        wanted.template = Some("codex".into());
+        assert!(bots::register(&db, &wanted, 1).unwrap().is_err());
+        wanted.template = Some(role.template.clone());
+        assert!(bots::register(&db, &wanted, 1).unwrap().is_ok());
+
+        let mut view = serde_json::json!({"address":"t1","created_ms":42,"name":"approved-agent",
+            "template":"reviewed","state":"live","labels":{"swarmhub.launch":"key"}});
+        let terminal = |view: &serde_json::Value| serde_json::from_value::<crate::core::Terminal>(view.clone()).unwrap();
+        assert!(delivery_policy(&db, &terminal(&view), Some("core"), Some(id)).is_err());
+        db.execute("INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,launch_key,parent_bot_id,launch_tool_review,launch_auto)
+                    VALUES('core','t1',42,'approved-agent','task','sent','',1,'key',?1,0,0)", [id]).unwrap();
+        view["labels"][crate::core::REVIEWED_LABEL] = serde_json::json!(role.command_sha256);
+        assert!(delivery_policy(&db, &terminal(&view), Some("core"), Some(id)).is_err());
+        db.execute("UPDATE journal SET launch_tool_review=1 WHERE launch_key='key'", []).unwrap();
+        let agent = terminal(&view);
+        assert_eq!(delivery_policy(&db, &agent, Some("core"), Some(id)).unwrap(), Some(role));
+        assert!(delivery_policy(&db, &agent, Some("restarted"), Some(id)).is_err());
+        assert!(delivery_policy(&db, &agent, Some("core"), Some("different-bot")).is_err());
+        view["created_ms"] = serde_json::json!(43);
+        assert!(delivery_policy(&db, &terminal(&view), Some("core"), Some(id)).is_err());
+    }
 
     #[test]
     fn auto_mode_is_on_until_the_person_turns_it_off() {

@@ -95,6 +95,7 @@ impl TellOptions {
 pub(crate) enum Ask {
     List,
     DeliveryRead { id: i64 },
+    ProjectNote { command: crate::project_notes::Command },
     CompletionInbox { id: Option<String> },
     CompletionAck { id: String },
     Park { command: Box<crate::parks::Command> },

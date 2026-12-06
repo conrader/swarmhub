@@ -432,7 +432,7 @@ struct HerdrAgentControls: View {
                 GroupHeading(title: "Bot model", detail: templateError ?? (listed ? (templates.isEmpty ? "This server has no AI set up yet." : nil) : "Checking…"))
                 HerdrTemplatePicker(selection: Binding(get: { template }, set: chooseTemplate),
                                     templates: templates.filter { bot.canSwitch(to: $0) },
-                                    defaultName: bot.documentReadOnly || bot.sessionCapCents != nil ? nil : defaultTemplate?.name, defaultNote: "Default", inInspector: true)
+                                    defaultName: bot.requiresToolReview == true || bot.documentReadOnly || bot.sessionCapCents != nil ? nil : defaultTemplate?.name, defaultNote: "Default", inInspector: true)
                     .disabled(!loaded)
                     .accessibilityElement(children: .contain).accessibilityLabel("AI program")
                 if server == store.theHerdrServer {
@@ -552,22 +552,18 @@ struct HerdrAgentControls: View {
 
     private func chooseTemplate(_ value: String) {
         guard loaded, template != value else { return }
+        if bot.requiresToolReview == true {
+            guard let target = templates.first(where: { $0.name == value }), bot.canSwitch(to: target) else {
+                note = "Choose a runtime that supports this bot’s per-tool approval."
+                return
+            }
+        }
         template = value
         models = []
         model = HerdrModelChoice.recommended
         store.setHerdrTemplate(value, for: bot)
         store.setHerdrModel(model, for: bot)
-        let nextSupportsToolReview = effective?.supportsToolReview == true
         Task {
-            if bot.requiresToolReview == true, !nextSupportsToolReview {
-                let server = store.herdrServer(for: bot)
-                if let client = try? store.herdrClient(for: server),
-                   let saved = try? await client.setToolReview(false, for: bot.id, existingAgents: store.herdrExistingAgentNames(for: bot)),
-                   saved.reviewEveryTool == false {
-                    bot.requiresToolReview = false
-                    store.save()
-                }
-            }
             await loadModels()
             await applyChoice()
         }

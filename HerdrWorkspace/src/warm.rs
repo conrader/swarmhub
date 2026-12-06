@@ -408,6 +408,7 @@ pub(crate) async fn send(
     record: Option<i64>,
     wait: Wait,
 ) -> Result<Delivery, Failure> {
+    crate::bot_agent_settings::delivery(w, agent, None, None)?;
     let Some(key) = agent.launch_key() else {
         return send_prompt(w, agent, prompt, group, None, record, wait).await;
     };
@@ -444,6 +445,19 @@ async fn send_prompt(
     record: Option<i64>,
     wait: Wait,
 ) -> Result<Delivery, Failure> {
+    if let Some(role) = crate::bot_agent_settings::delivery(w, agent, None, None)? {
+        let crate::person_profile::Prompt { text, shown } =
+            crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
+        wait.check_delivery(&w.history, agent)?;
+        let delivery = w.core.send_reviewed(&role, agent, &text, None).await?;
+        if let Some(launch) = warm_launch
+            && delivery.started != Some(false)
+        {
+            mark(&w.history, launch, "delivered_ms").map_err(|_| Failure::Uncertain)?;
+        }
+        shown.delivered(&w.history);
+        return Ok(delivery);
+    }
     if agent.uses_opencode_api() {
         let delivery = w.send_opencode(agent, prompt, group, wait).await?;
         if let Some(launch) = warm_launch {
@@ -505,6 +519,7 @@ pub(crate) async fn send_completion(
     let _one = gate.lock().await;
     let lookup = |_| Failure::Input("The workspace could not read this session. The task was not sent.");
     Wait::Background { queued: false }.check_delivery(&w.history, agent)?;
+    let reviewed = crate::bot_agent_settings::delivery(w, agent, Some(core), None)?;
     let waiting = waiting(&w.history, key).map_err(lookup)?;
     let prompt = if let Some(waiting) = &waiting {
         let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();
@@ -524,7 +539,11 @@ pub(crate) async fn send_completion(
     let crate::person_profile::Prompt { text: prompt, shown } =
         crate::person_profile::prompt(&w.history, agent.display_name(), prompt)?;
     let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, Some(record), &prompt);
-    let mut delivery = w.core.send_completion(core, agent, prompt).await?;
+    let mut delivery = if let Some(role) = reviewed {
+        w.core.send_reviewed(&role, agent, &prompt, Some("idle")).await?
+    } else {
+        w.core.send_completion(core, agent, prompt).await?
+    };
     shown.delivered(&w.history);
     if delivery.started == Some(false) && probe.is_some_and(|p| p.observed(&w.history)) {
         delivery.started = Some(true);

@@ -16,7 +16,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const LEGACY: &str = "/api/history/fixture-core/t1/17/email-drafts/";
+pub(super) const LEGACY: &str = "/api/history/fixture-core/t1/17/email-drafts/";
 
 fn email(body: &str) -> Value {
     json!({
@@ -26,7 +26,7 @@ fn email(body: &str) -> Value {
     })
 }
 
-fn seed_legacy(db: &Connection, launch: &str) -> i64 {
+pub(super) fn seed_legacy(db: &Connection, launch: &str) -> i64 {
     let id = db.query_row(
         "INSERT INTO journal(reply_for,core_id,address,created_ms,agent,kind,state,text,at_ms)
          VALUES(?1,'fixture-core','t1',17,'review-owner','reply','received','Email draft attached',1)

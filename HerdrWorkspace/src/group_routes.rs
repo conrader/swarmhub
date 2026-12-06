@@ -414,6 +414,7 @@ async fn deliver(
     if agent.launch_key() != Some(delivery.launch_key.as_str()) {
         return Err(Failure::Missing.into());
     }
+    crate::bot_agent_settings::delivery(w, &agent, None, None)?;
     let mut paths = vec![];
     for file in files {
         let error = || {

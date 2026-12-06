@@ -108,6 +108,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
     let cmd = ctx.cmd;
     Ok(match ask {
         Ask::List => Ok(rules::list_text(ctx, &bot)?),
+        Ask::ProjectNote { command } => crate::project_notes::bot_command(ctx.db, key, &bot, command, ctx.now)?,
         Ask::DeliveryRead { id } => ctx.db.query_row(
             "SELECT o.text FROM bot_outbox o JOIN journal t ON t.id=o.task
              JOIN journal l ON l.core_id=t.core_id AND l.address=t.address AND l.created_ms=t.created_ms
@@ -974,6 +975,7 @@ enum Outcome {
 
 fn explain(error: ApiError) -> String {
     match error {
+        ApiError::Recorded(error, _) => explain(*error),
         ApiError::Core(failure) => crate::helpers::explain(failure),
         ApiError::Conflict(why) | ApiError::TooMany(why) | ApiError::PayloadTooLarge(why) => {
             why.to_owned()
@@ -1265,10 +1267,12 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
     let templates = w.core.templates().await.map_err(crate::helpers::explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
     // During a quota fallback the agent starts on the fallback's template and model; the saved ones stay.
-    let (template, model_id) = {
+    let (template, model_id, expected_tool_review, reviewed) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
         let defaults = Settings::load(&db).map_err(|_| STORAGE)?.default_models;
-        launch_template_model(&db, bot, &templates, &catalog, &defaults)?
+        let (template, model) = launch_template_model(&db, bot, &templates, &catalog, &defaults)?;
+        let settings = crate::bot_agent_settings::for_bot(&db, &bot.id).map_err(|_| STORAGE)?;
+        (template, model, settings.review_every_tool, settings.reviewed_role)
     };
     let (profile, name, projects) = {
         let db = w.history.db().map_err(|_| STORAGE)?;
@@ -1284,7 +1288,7 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
             .find(|(_, name)| *name == bot.agent_name)
             .or_else(|| {
                 profiles.iter().find(|(_, name)| {
-                    name.contains('-') && super::suffix(name) == super::suffix(&bot.agent_name)
+                    reviewed.is_none() && name.contains('-') && super::suffix(name) == super::suffix(&bot.agent_name)
                 })
             })
             .cloned();
@@ -1317,9 +1321,11 @@ async fn start(w: &Workspace, bot: &Bot, fixture_core: Option<String>) -> Result
         expected_runtime: None,
         expected_session_cap_cents: None,
         expected_document_read_only: false,
+        expected_tool_review,
+        expected_reviewed_role: reviewed.is_some(),
         model_choice: None,
         model_id,
-        expected_core: None,
+        expected_core: reviewed.as_ref().map(|role| role.core.clone()),
         workspace_id: (bot.id.len() == 36).then(|| bot.id.clone()),
         standing_instructions: None,
         instructions_revision: None,
@@ -1426,6 +1432,10 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
             Err(why) => return Outcome::Failed(format!("its agent could not be started: {why}")),
         },
     };
+    if crate::bot_agent_settings::delivery(w, &agent, Some(&hello.core.id), Some(&bot.id)).is_err() {
+        return if item.recoverable { Outcome::Later }
+            else { Outcome::Failed(crate::bot_agent_settings::ROLE_UNAVAILABLE.into()) };
+    }
     let agent = if crate::antigravity_agent::artifact_footer(&agent) {
         crate::antigravity_agent::recover_footer_if_free(w, &agent).await.unwrap_or(agent)
     } else { agent };

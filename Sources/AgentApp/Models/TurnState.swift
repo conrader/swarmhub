@@ -70,11 +70,20 @@ struct TurnOutcome: Equatable {
                 let why = urlError.code == .timedOut ? "timeout" : "offline"
                 return .init(state: .notSent, why: why, ambiguous: true, round: .stopsRest(why: why), reason: reason)
             }
-            return .init(state: .notSent, why: "error", reason: reason)
+            return .init(state: .notSent, why: "error", ambiguous: true, reason: reason)
         }
-        if case BackendError.http(let code, _) = error {
+        if error is DecodingError {
+            return .init(state: .notSent, why: "error", ambiguous: true, reason: reason)
+        }
+        let status: Int?
+        switch error {
+        case BackendError.http(let code, _), HerdrClient.Failure.http(let code, _): status = code
+        default: status = nil
+        }
+        if let code = status {
             if refusedStatuses.contains(code) { return .init(state: .notSent, why: "refused", reason: reason) }
             if (500..<600).contains(code) { return .init(state: .notSent, why: "error", ambiguous: true, round: .stopsRest(why: "timeout"), reason: reason) }
+            if [0, 408, 499].contains(code) { return .init(state: .notSent, why: "error", ambiguous: true, reason: reason) }
         }
         return .init(state: .notSent, why: "error", reason: reason)
     }
@@ -84,7 +93,7 @@ struct TurnOutcome: Equatable {
         switch state {
         case .notSent?:
             let reason = why.map { " (\($0))" } ?? ""
-            return ambiguous ? "Not confirmed\(reason) — the bot may have it" : "Not sent\(reason)"
+            return ambiguous ? "Not confirmed\(reason) — the bot may have it" : TurnKey.notSentLabel + reason
         case .incomplete?: return "Incomplete"
         case .stopped?:
             if why == TurnKey.stopPending { return "Waiting for stop confirmation…" }
@@ -98,10 +107,25 @@ struct TurnOutcome: Equatable {
 
 extension ChatMessage {
     var stopUnconfirmed: Bool { turnState == .stopped && metadata[TurnKey.why] == TurnKey.stopUnconfirmed }
+
+    var failedSteerRecipient: UUID? {
+        guard role == .user, metadata[SteerKey.steer] == "failed" else { return nil }
+        return metadata[SteerKey.failedRecipient].flatMap(UUID.init(uuidString:))
+    }
+
+    var isConfirmedSendFailure: Bool {
+        if failedSteerRecipient != nil { return true }
+        guard role == .assistant, !isStreaming, turnState == .notSent, metadata[TurnKey.ambiguous] != "1" else { return false }
+        switch metadata[TurnKey.why] {
+        case "stopped", "quit", "sleeping until woken": return false
+        default: return true
+        }
+    }
 }
 
 /// Metadata keys and stop-confirmation values on reply rows.
 enum TurnKey {
+    static let notSentLabel = "Message wasn’t sent"
     static let stopPending = "stop-pending"
     static let stopUnconfirmed = "stop-unconfirmed"
     static let forUser = "for", why = "why", ambiguous = "ambiguous", tone = "tone"

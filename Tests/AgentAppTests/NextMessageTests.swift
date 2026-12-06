@@ -5,32 +5,44 @@ import Testing
 // P32 item 9: a failed steer offers "Send as next message"; the text goes out as a normal message once the running
 // turn (or group round) ends, at once when nothing runs. Scripted backend; no network.
 
-@MainActor @Test func aFailedSteerIsSentAsTheNextMessageOnceTheTurnEnds() async throws {
+@MainActor @Test func aFailedSteerResendsItsOriginalMessageWithoutAStaleAcknowledgement() async throws {
     let backend = ScriptedTurnBackend(steerFails: true)
     let (store, bot) = steerStore(backend)
     try await startSteerableTurn(store, backend, running: true)
-    #expect(store.send(text: "fix it"))
-    try await waitUntil { bot.messages.contains { $0.metadata[SteerKey.steer] == "failed" } }
-    let bubble = try #require(bot.messages.first { $0.metadata[SteerKey.steer] == "failed" })
+    let file = ChatAttachment(id: UUID(), kind: .text, name: "notes.txt", mimeType: "text/plain", byteCount: 5, text: "notes")
+    let original = ChatMessage(role: .user, content: "fix it", metadata: [QuickAckKey.held: "1"], attachments: [file])
+    let sentence = "I’ll add this to my current work."
+    bot.messages.append(original)
+    let bubble = store.sendHeldRows([original], bot: bot, sentence: sentence, ack: .forwarded)
+    try await waitUntil { bubble.metadata[SteerKey.steer] == "failed" }
     #expect(SteerCopy.caption(bubble) == "Not delivered")
     #expect(store.canSendAsNextMessage(bubble))
+    #expect(bubble.failedSteerRecipient == bot.id && store.hasConfirmedSendFailure(bot))
+    #expect(bubble.metadata[QuickAckKey.sentence] == nil && bubble.metadata[QuickAckKey.forwarded] == nil)
+    store.storeAcknowledgement(sentence, on: bubble, bot: bot)
+    #expect(bubble.metadata[QuickAckKey.sentence] == nil)
 
     // Still streaming: queued, nothing sent yet, the button is gone.
     #expect(store.sendAsNextMessage(bubble))
+    store.storeAcknowledgement(sentence, on: bubble, bot: bot)
     #expect(bubble.metadata[SteerKey.steer] == "next" && !store.canSendAsNextMessage(bubble))
     #expect(SteerCopy.caption(bubble) == "Sends as the next message when the answer ends")
+    #expect(bubble.metadata[QuickAckKey.sentence] == nil)
     #expect(await backend.calls.all.filter { $0.hasPrefix("send:") } == ["send:go"])
 
     await backend.emit(step(.completed), .token("Done."), .completed); await backend.end(stream: 1)
-    try await backend.calls.wait { $0.contains("send:fix it") }
+    let resent = "send:" + AttachmentEncoder.compose(text: original.content, attachments: [file])
+    try await backend.calls.wait { $0.contains(resent) }
     #expect(bubble.metadata[SteerKey.explicitNext] == "1" && !bubble.isSteer)
-    #expect(SteerCopy.caption(bubble) == "Requested as the next message")
+    store.storeAcknowledgement(sentence, on: bubble, bot: bot)
+    #expect(bubble.metadata[QuickAckKey.sentence] == nil && bubble.modelText == "fix it")
     let users = bot.messages.filter { $0.role == .user }
     #expect(users.map(\.content) == ["go", "fix it"])
-    #expect(users.last?.isSteer == false, "the resend is a normal message")
+    #expect(users.last === original && original.attachments == [file])
     #expect(bot.messages.last?.role == .assistant && bot.messages.last?.isStreaming == true)
     await backend.emit(.token("Fixed."), .completed); await backend.end()
     try await waitUntil { !store.anyTurnRunning }
+    #expect(await backend.calls.all.filter { $0.hasPrefix("send:") } == ["send:go", resent])
     #expect(store.turns.nextMessages.isEmpty)
 }
 

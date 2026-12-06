@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Tool actions an agent is waiting on: allow once, or deny. They expire within a minute on the server.
 struct ApprovalsView: View {
+    let connection: UUID
     @EnvironmentObject private var store: MobileStore
 
     var body: some View {
@@ -29,8 +30,8 @@ struct ApprovalsView: View {
                             Text(cwd).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         }
                         HStack {
-                            Button("Allow") { Task { await store.decide(approval, "approve") } }.buttonStyle(.borderedProminent)
-                            Button("Deny", role: .destructive) { Task { await store.decide(approval, "deny") } }.buttonStyle(.bordered)
+                            Button("Allow") { Task { await store.decide(approval, "approve", in: connection) } }.buttonStyle(.borderedProminent)
+                            Button("Deny", role: .destructive) { Task { await store.decide(approval, "deny", in: connection) } }.buttonStyle(.bordered)
                         }
                     }
                     .padding(.vertical, 4)
@@ -41,12 +42,12 @@ struct ApprovalsView: View {
                     EmptyDestination(title: "Nothing waiting", symbol: "checkmark.shield", description: "When an agent asks to run something that needs your yes, it shows here.")
                 }
             }
-            .refreshable { await store.refresh() }
+            .refreshable { await store.refresh(in: connection) }
             .navigationTitle("Approvals")
             .task {
                 // A request expires within a minute: look more often while this tab is open.
                 while !Task.isCancelled {
-                    await store.refresh()
+                    await store.refresh(in: connection)
                     try? await Task.sleep(for: .seconds(5))
                 }
             }

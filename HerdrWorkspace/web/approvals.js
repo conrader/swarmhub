@@ -272,8 +272,11 @@
     const result = await api("/api/parks/" + encodeURIComponent(id));
     if (!dialog.open || !app.authorized || app.token !== token || request !== parkRequest) return;
     const { detail, pin, classification, outbound } = result;
+    outboundCanSend = outbound?.sending_enabled === true;
+    parkSubmit.textContent = outboundCanSend && outbound.version.approval && !outbound.version.approval_revoked
+      ? "Send signed email" : "Submit signed decision";
     const parkState = detail.view.status ?? detail.view.receipt?.[0];
-    parkTitle.textContent = [id, parkState].filter(Boolean).join(" · ");
+    parkTitle.textContent = [id, parkState, outbound?.verified_from && `From ${outbound.verified_from}`].filter(Boolean).join(" · ");
     parkPreview.textContent = visible(JSON.stringify({
       pin, outbound: outbound ?? undefined, manifest: detail.manifest, classification,
       decision: detail.decision, receipt: detail.view.receipt?.[1],
@@ -284,6 +287,8 @@
       ? "Signed outbound decision JSON (authorize_outbound)" : "Signed park decision JSON";
     textReview.hidden = !outbound || parkState !== "pending" || Boolean(outbound.text_review);
   }
+
+  let outboundCanSend = false;
 
   async function openPark(id) {
     if (!app.authorized) return;
@@ -341,7 +346,13 @@
       parkInput.value = "";
       await showPark(id);
       if (result.result === "outbound_approved") {
-        show("approval-notice", "Signed decision recorded. Sending is disabled.");
+        show("approval-notice", outboundCanSend ? "Approval recorded. Submit the signed Send decision."
+          : "Signed decision recorded. Sending is disabled.");
+      } else if (result.result === "outbound_delivery") {
+        const receipt = result.receipt;
+        show("approval-notice", receipt.status === "accepted" ? `Sent · Receipt ${receipt.provider_id}`
+          : receipt.status === "not_submitted" ? "Dispatch rejected"
+          : "Delivery is pending reconciliation.");
       } else if (result.reason === "outbound_disabled") {
         show("approval-notice", "Sending is disabled.");
       } else {

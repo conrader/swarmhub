@@ -65,8 +65,27 @@ import Testing
             .draft(.init(to: "Maya", body: "Ready?", channel: "WhatsApp")),
         ])
         #expect(ChatCardParser.parse("```EMAIL\nvia: Work email\n\nHi!\n```") == [
-            .draft(.init(body: "Hi!", channel: "Work email")),
+            .draft(.init(body: "Hi!", channel: "Work email", emailFence: true)),
         ])
+    }
+
+    @Test func legacyEmailClickAndQueuedApprovalHaveNoSendAuthority() throws {
+        let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+        let source = ChatMessage(role: .assistant, content: "```email\nFrom: alias@example.test\nTo: to@example.test\nSubject: Review\n\nOriginal\n```")
+        let bot = Bot(name: "Comms", messages: [source])
+        store.bots = [bot]
+        let target = ConversationActionTarget.bot(botID: bot.id)
+        let expected = try #require(ChatCardParser.parse(source.content).first)
+        guard case .draft(let draft) = expected else { Issue.record("Expected an email draft"); return }
+        #expect(draft.from == "alias@example.test" && draft.body == "Original")
+        let edited = DraftCard(to: "new@example.test", subject: "New", body: "Edited", channel: "Email",
+                               from: "other@example.test")
+        #expect(!store.performCardAction(target: target, sourceID: source.id, index: 0,
+                                         expected: expected, editedDraft: edited))
+        let queued = ChatMessage(role: .user, content: "Send it",
+                                 metadata: [ChoiceReply.cardKey: "draftSent.0"], replyToID: source.id)
+        #expect(!DraftCard.permitsLegacyDelivery(queued, in: bot))
+        #expect(source.metadata["draftSent.0"] == nil && bot.messages.count == 1)
     }
 
     @Test func uneditedSendKeepsTheOriginalReplyAndMarker() async throws {
@@ -91,7 +110,7 @@ import Testing
         let backend = GroupBackend(name: "Writer")
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in backend },
                              keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-        let card = ChatMessage(role: .assistant, content: "```email\nTo: Maya\nSubject: Original\n\nHello!\n```")
+        let card = ChatMessage(role: .assistant, content: "```message\nChannel: Slack\nTo: Maya\n\nHello!\n```")
         let bot = Bot(name: "Writer", messages: [card])
         store.bots = [bot]
         var goal = ChatGoal(objective: "Work on the outline", destination: store.goalDestination(for: bot))
@@ -100,8 +119,8 @@ import Testing
         let previousGoal = bot.goal
         let target = ConversationActionTarget.bot(botID: bot.id)
         let expected = try #require(ChatCardParser.parse(card.content).first)
-        let edited = DraftCard(to: "Ari <ari@example.com>", subject: "Revised: “Launch”",
-                               body: "\n  Hi Ari,\n\n```\nSubject: still the body\n```\n\nThanks!  \n", channel: "Email")
+        let edited = DraftCard(to: "Ari",
+                               body: "\n  Hi Ari,\n\n```\nSubject: still the body\n```\n\nThanks!  \n", channel: "Slack")
 
         #expect(store.performCardAction(target: target, sourceID: card.id, index: 0, expected: expected, editedDraft: edited))
         try await waitUntil(timeout: .seconds(5)) { !store.anyTurnRunning }
@@ -109,7 +128,7 @@ import Testing
         let prefix = "Send this edited draft:\n"
         #expect(sent.hasPrefix(prefix))
         let fields = try JSONDecoder().decode([String: String].self, from: Data(sent.dropFirst(prefix.count).utf8))
-        #expect(fields == ["to": "Ari <ari@example.com>", "subject": "Revised: “Launch”", "body": edited.body, "channel": "Email"])
+        #expect(fields == ["to": "Ari", "body": edited.body, "channel": "Slack"])
         #expect(bot.messages.first { $0.role == .user }?.content == sent)
         #expect(bot.messages.first { $0.role == .user }?.replyToID == card.id)
         #expect(card.metadata["draftSent.0"] == "edited")
@@ -129,9 +148,11 @@ import Testing
         store.bots = [bot]
         let approved = DraftCard(to: "Editors", subject: "Revised", body: "Approved text", channel: "Work email")
         let target = ConversationActionTarget.bot(botID: bot.id)
-        #expect(store.performCardAction(target: target, sourceID: source.id, index: 0,
-            expected: try #require(ChatCardParser.parse(source.content).first), editedDraft: approved))
-        try await waitUntil { !store.anyTurnRunning }
+        let fields = try #require(approved.approvedFields)
+        source.metadata["draftSent.0"] = "edited"
+        source.metadata["draftFields.0"] = fields
+        bot.messages.append(ChatMessage(role: .user, content: DraftCard.editedPrefix + fields,
+                                        metadata: [ChoiceReply.cardKey: "draftSent.0"], replyToID: source.id))
         store.save()
         let restored = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         let chat = try #require(restored.bots.first { $0.id == bot.id })
@@ -162,8 +183,8 @@ import Testing
         let writerID = writer.id
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { $0.id == writerID ? backend : otherBackend },
                              keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
-        let first = "```email\nTo: Maya\nSubject: Review\n\nAsk @Reviewer.\n```"
-        let second = "```email\nTo: Ari\n\nDifferent draft\n```"
+        let first = "```message\nChannel: Slack\nTo: Maya\n\nAsk @Reviewer.\n```"
+        let second = "```message\nTo: Ari\n\nDifferent draft\n```"
         let card = ChatMessage(role: .assistant, content: sameMessage ? first + "\n\n" + second : first, authorID: writer.id)
         let messages = sameMessage ? [card] : [card, ChatMessage(role: .assistant, content: second, authorID: writer.id)]
         let group = GroupChat(name: "Team", memberIDs: [writer.id, other.id], messages: messages)
@@ -178,7 +199,7 @@ import Testing
         #expect(row.replyToID == card.id && row.content == "Send it")
         let quote = try #require(row.metadata[ChoiceReply.quoteKey])
         let fields = try JSONDecoder().decode([String: String].self, from: Data(quote.utf8))
-        #expect(fields == ["channel": "Email", "to": "Maya", "subject": "Review", "body": "Ask @Reviewer."])
+        #expect(fields == ["channel": "Slack", "to": "Maya", "body": "Ask @Reviewer."])
         #expect(backend.sent.all.count == 1 && otherBackend.sent.all.isEmpty)
         #expect(backend.sent.all.first?.text.hasSuffix("In reply to “\(quote)”\nSend it") == true)
     }
@@ -214,7 +235,7 @@ import Testing
         let backend = HerdrBackend(client: client, botName: "Writer", botID: UUID(), template: nil)
         let entry = try #require(backend.notes.first { $0.marker == HerdrBackend.draftMarker })
         #expect(backend.launchInstructions?.contains(entry.note) == true)
-        #expect(entry.note.contains("approve before sending") && entry.note.contains("Edit, Copy, and Send"))
+        #expect(entry.note.contains("swarmhub-herdr propose-email") && entry.note.contains("do not authorize email"))
         let fence = try #require(entry.note.range(of: "```draft"))
         #expect(ChatCardParser.parse(String(entry.note[fence.lowerBound...])) == [
             .draft(.init(to: "maya@example.com", subject: "Launch update", body: "Hi Maya, we're ready to launch.", channel: "Email")),
@@ -277,7 +298,7 @@ extension DraftReviewCardTests {
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { $0.id == writer.id ? backend : other },
                              keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         let longBody = String(repeating: "Approved wording. ", count: 500)
-        let card = ChatMessage(role: .assistant, content: "```email\nTo: Team\nSubject: Review\n\n\(longBody)End.\n```\n\n```message\nSecond\n```",
+        let card = ChatMessage(role: .assistant, content: "```message\nChannel: Slack\nTo: Team\n\n\(longBody)End.\n```\n\n```message\nSecond\n```",
                                authorID: writer.id)
         let group = GroupChat(name: "Team", memberIDs: [writer.id, peer.id])
         let chat: any Conversation = inGroup ? group : writer
@@ -292,7 +313,7 @@ extension DraftReviewCardTests {
         turn.steerAvailable = true
         let blocks = ChatCardParser.parse(card.content)
         let second = try #require(blocks.indices.last)
-        let edited = DraftCard(to: "Team", subject: "Revised", body: "Ask @Reviewer.\n\nKeep this wording.", channel: "Email")
+        let edited = DraftCard(to: "Team", body: "Ask @Reviewer.\n\nKeep this wording.", channel: "Slack")
         func approve(_ index: Int, edits: DraftCard? = nil) -> Bool {
             store.performCardAction(target: target, sourceID: card.id, index: index, expected: blocks[index], editedDraft: edits)
         }
@@ -307,11 +328,11 @@ extension DraftReviewCardTests {
         let prefix = "Send this edited draft:\n"
         #expect(rows[0].content.hasPrefix(prefix))
         let approvedEdit = try JSONDecoder().decode([String: String].self, from: Data(rows[0].content.dropFirst(prefix.count).utf8))
-        #expect(approvedEdit == ["to": "Team", "subject": "Revised", "body": edited.body, "channel": "Email"])
+        #expect(approvedEdit == ["to": "Team", "body": edited.body, "channel": "Slack"])
         let quote = try #require(rows[1].metadata[ChoiceReply.quoteKey])
         #expect(rows[1].content == "Send it")
         let original = try JSONDecoder().decode([String: String].self, from: Data(quote.utf8))
-        #expect(original == ["to": "Team", "subject": "Review", "body": longBody + "End.", "channel": "Email"])
+        #expect(original == ["to": "Team", "body": longBody + "End.", "channel": "Slack"])
         #expect(backend.sent.all.isEmpty && other.sent.all.isEmpty)
         let saved = try StoreFile.decode(Data(contentsOf: store.fileURL))
         let messages = inGroup ? saved.groups.first?.messages : saved.bots.first?.messages

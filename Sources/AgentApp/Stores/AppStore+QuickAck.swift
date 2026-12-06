@@ -93,7 +93,7 @@ extension AppStore {
                 guard let sentence = await ask.value, let self,
                       self.turns.quickAckRevisions[first.id] == revision,
                       first.content == expectedContent else { return }
-                self.showAcknowledgement(sentence, on: first, bot: bot)
+                self.storeAcknowledgement(sentence, on: first, bot: bot)
             }
             return
         }
@@ -115,7 +115,7 @@ extension AppStore {
                 Task { [weak self] in
                     let late: String?
                     if let known { late = known } else { late = await ask.value }
-                    if let late { self?.showAcknowledgement(late, on: first, bot: bot) }
+                    if let late { self?.storeAcknowledgement(late, on: first, bot: bot) }
                 }
             }
         }
@@ -125,10 +125,10 @@ extension AppStore {
         Task { let answer = await ask.value; failedEarly.value = answer == nil; pending.complete(answer) }
     }
 
-    /// The sentence reaches a row after it was sent: it is shown, and goes to the bot only if the row is still waiting
-    /// to start (the bot has not been told anything yet).
-    func showAcknowledgement(_ sentence: String, on row: ChatMessage, bot: Bot) {
-        guard bot.messages.contains(where: { $0 === row }) else { return }
+    /// A late sentence only goes to the bot if the original turn is still waiting.
+    func storeAcknowledgement(_ sentence: String, on row: ChatMessage, bot: Bot) {
+        guard !row.isSteer, row.metadata[SteerKey.explicitNext] == nil,
+              bot.messages.contains(where: { $0 === row }) else { return }
         let waiting = row.metadata[TurnWaitCopy.key] == "waiting" && !turns.inFlightSteers.contains(row.id)
         // What the bot was already sent stays as it was told.
         guard waiting || row.metadata[QuickAckKey.forwarded] != "1" else { return }
@@ -154,7 +154,7 @@ extension AppStore {
         Task { [weak self] in
             let sentence = await ask.value
             guard let self, self.turns.quickAckRevisions[bubble.id] == revision, bubble.content == expectedContent else { return }
-            if let sentence { self.showAcknowledgement(sentence, on: bubble, bot: bot) } else { self.dropStaleForward(on: bubble) }
+            if let sentence { self.storeAcknowledgement(sentence, on: bubble, bot: bot) } else { self.dropStaleForward(on: bubble) }
         }
     }
 

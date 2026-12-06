@@ -258,7 +258,7 @@ extension AppStore {
             guard let agent = backend.client.liveAgent(named: backend.agentName, in: workspace) else {
                 return HerdrProjectsCopy.botChanged(running: false)
             }
-            let applied = try await backend.client.setAgentProjects(wanted.map(\.id), for: agent)
+            let applied = try await backend.client.setAgentProjects(wanted, for: agent)
             try checkSelection()
             guard Set(applied.projects.map(\.id)) == Set(wanted.map(\.id)) else {
                 throw BackendError.unavailable("The workspace did not confirm the requested project list.")
@@ -275,7 +275,11 @@ extension AppStore {
         for bot in herdrBots(on: server) {
             let chosen = herdrProjects(for: bot)
             guard !chosen.isEmpty else { continue }
-            let fresh = chosen.compactMap { kept in listed.first { $0.id == kept.id }.map(HerdrBotProject.init) }
+            let fresh = chosen.compactMap { kept -> HerdrBotProject? in
+                guard let project = listed.first(where: { $0.id == kept.id }) else { return nil }
+                if kept.matches(project) { return HerdrBotProject(project) }
+                return kept.createdMs == nil ? kept : nil
+            }
             if fresh != chosen { setHerdrProjects(fresh, for: bot) }
         }
     }

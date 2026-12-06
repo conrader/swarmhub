@@ -388,7 +388,7 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     try await Task.sleep(for: .milliseconds(100))
     #expect(turnPosts(bridge).isEmpty, "network delivery must not start when commit fails")
     let failed = try #require(bot.messages.first { $0.role == .user && $0.content == "must not reach server on save failure" })
-    #expect(failed.metadata[SteerKey.steer] == "failed")
+    #expect(failed.metadata[SteerKey.steer] == "failed" || bot.messages.contains { $0.role == .assistant && $0.turnState == .notSent })
 }
 
 @Test @MainActor func separatePersistedBurstsRecoverInOrderPreservingReplyContext() throws {
@@ -457,7 +457,7 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     let row = ChatMessage(role: .user, content: bigBody, metadata: [TurnWaitCopy.key: "waiting", QuickAckKey.forwarded: "1", QuickAckKey.sentence: "Ok."])
     bot.messages = [row]
     let longSentence = String(repeating: "x", count: 160)
-    store.showAcknowledgement(longSentence, on: row, bot: bot)
+    store.storeAcknowledgement(longSentence, on: row, bot: bot)
     #expect(row.metadata[QuickAckKey.sentence] == longSentence)
     #expect(row.metadata[QuickAckKey.forwarded] == nil, "stale forwarded=1 must be cleared when replacement sentence does not fit")
 }

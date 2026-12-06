@@ -1,7 +1,10 @@
 import Foundation
 
 /// A steer keeps its receipt until an explicit resend converts its row to a normal user message.
-enum SteerKey { static let steer = "steer", correction = "correction", explicitNext = "explicitNext" }
+enum SteerKey {
+    static let steer = "steer", correction = "correction", explicitNext = "explicitNext"
+    static let failedRecipient = "steerFailedRecipient"
+}
 
 /// The plain words.
 enum SteerCopy {
@@ -12,9 +15,10 @@ enum SteerCopy {
     static let hint = "Follow-ups go to the current turn. Check the receipt below your message."
     /// Legacy automatic wait caption, used to recover old queues.
     static let afterTurn = "Sends when the current answer ends."
-    /// The status line under a failed steer: only the reason (the bubble's caption already says "Not delivered").
+    /// The reason below a failed steer's delivery caption.
     static let endedFirst = "The answer ended first."
     static let sendAsNext = "Send as next message"
+    static let notDelivered = "Not delivered"
 
     /// The caption over a steer or correction bubble; nil for any other message.
     static func caption(_ message: ChatMessage, botName: String? = nil) -> String? {
@@ -28,8 +32,8 @@ enum SteerCopy {
         case nil: return message.metadata[SteerKey.explicitNext] == "1" ? "Requested as the next message" : nil
         case "sent": return "Sending to the current answer…"
         case "queued": return "Accepted · delivery unconfirmed"
-        case "uncertain": return "Delivery unconfirmed"
-        case "failed", "draftReturned": return "Not delivered"
+        case "uncertain": return "Delivery unconfirmed. Check the chat before sending again."
+        case "failed", "draftReturned": return notDelivered
         case "goalContext": return "Saved to goal context"
         case "next": return "Sends as the next message when the answer ends"
         case "sentNext": return "It did not get into that answer, so it was sent as your next message"
@@ -70,7 +74,7 @@ extension AppStore {
                             startupTarget: target, predecessor: predecessorForSend(message, in: conversation)) {
                 // Other recipients in a group send may already have accepted their copies.
                 guard conversation is GroupChat else { return false }
-                message.metadata[SteerKey.steer] = "failed"
+                markSteerFailure(message, recipient: bot.id)
                 conversation.messages.append(message)
                 addWarning("The message could not be queued.", in: conversation, after: message)
                 save()
@@ -131,7 +135,7 @@ extension AppStore {
                              sessionID: turnSessionID(in: conversation, bot: bot), backend: backend, bubble: message,
                              files: files, slot: turn, queued: next)
             } catch {
-                message.metadata[SteerKey.steer] = "failed"
+                markSteerFailure(message, recipient: bot.id)
                 addWarning(error.localizedDescription, in: conversation, after: message)
                 saveNow()
                 if !turns.saveFailing { recordNextMessage(next, .removed) }
@@ -194,6 +198,7 @@ extension AppStore {
                     throw BackendError.unavailable("This recipient left the group.")
                 }
                 try validateArtifactAccess(message, botID: recipient)
+                if let failure = saveBeforeSending() { throw failure }
                 try await activeBackend.steer(sessionID: sessionID, text: value, files: files)
                 state = .sent
                 message.metadata[SteerKey.steer] = "delivered"
@@ -203,7 +208,12 @@ extension AppStore {
             } catch {
                 let uncertain = steerDeliveryIsUncertain(error)
                 state = uncertain ? .uncertain : .removed
-                message.metadata[SteerKey.steer] = uncertain ? "uncertain" : "failed"
+                if uncertain {
+                    message.discardQuickAcknowledgement()
+                    message.metadata[SteerKey.steer] = "uncertain"
+                } else {
+                    markSteerFailure(message, recipient: recipient)
+                }
                 for key in turns.steers.keys { turns.steers[key]?.bubbles.removeAll { $0 === message } }
                 addWarning(error.localizedDescription, in: conversation, after: message)
             }
@@ -214,12 +224,19 @@ extension AppStore {
         if slot?.goalAttempt != nil { slot?.guidanceReceipts[message.id] = delivery }
     }
 
+    func markSteerFailure(_ message: ChatMessage, recipient: UUID?) {
+        message.discardQuickAcknowledgement()
+        message.metadata[SteerKey.failedRecipient] = recipient?.uuidString
+        message.metadata[SteerKey.steer] = "failed"
+    }
+
     func steerDeliveryIsUncertain(_ error: Error) -> Bool {
         switch error {
         case BackendError.http(let code, _) where code >= 500: true
+        case HerdrClient.Failure.http(let code, _) where code >= 500: true
         case let network as URLError:
             ![.notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(network.code)
-        case is DecodingError, HerdrClient.Failure.unconfirmedDelivery: true
+        case is DecodingError, is CancellationError, HerdrClient.Failure.unconfirmedDelivery: true
         default: false
         }
     }

@@ -332,9 +332,10 @@ pub(crate) fn launch_as(db: &Connection, bot: &Bot) -> Bot {
 }
 
 /// What the app shows on the bot's row: `{to, until, provider}`, `to` null while the bot waits.
-pub(crate) fn view(db: &Connection, bot: &str) -> Option<serde_json::Value> {
-    let record = load(db, bot).ok().flatten().filter(|record| record.back_ms.is_none())?;
-    Some(serde_json::json!({"to": record.to, "until": record.until_ms, "provider": record.provider}))
+pub(crate) fn view(db: &Connection, bot: &str) -> rusqlite::Result<Option<serde_json::Value>> {
+    Ok(load(db, bot)?.filter(|record| record.back_ms.is_none()).map(|record|
+        serde_json::json!({"to": record.to, "until": record.until_ms, "provider": record.provider})
+    ))
 }
 
 /// Records until when a provider is out of quota, at most a day ahead. A guessed time (the provider stated
@@ -1332,7 +1333,7 @@ mod tests {
     fn a_fallback_on_the_app_row() {
         let f = Fixture::new();
         f.quota(NOW, "swarmhub-antigravity");
-        let view = view(&f.db(), &f.bot().id).unwrap();
+        let view = view(&f.db(), &f.bot().id).unwrap().unwrap();
         assert_eq!(
             view,
             serde_json::json!({"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":NOW + 60 * MINUTE_MS,"provider":"Antigravity"})
