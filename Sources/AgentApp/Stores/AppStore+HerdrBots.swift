@@ -83,6 +83,7 @@ extension AppStore {
     /// requests are no longer offered once the bot has answered again, except those it made for another bot, which
     /// stay until the person answers. Flagged roles also stay available across turns and launches.
     func pendingHerdrBots(for bot: Bot) -> [PendingHerdrBot] {
+        guard createsHerdrBots(bot) else { return [] }
         let key = pendingHerdrBotsKey(for: bot), generation = lookupCaches.settingsGeneration
         if let kept = lookupCaches.pendingBots[bot.id], kept.key == key, kept.generation == generation,
            kept.reviews == bot.pendingRoleReviews { return kept.value }
@@ -105,7 +106,20 @@ extension AppStore {
             hasher.combine(other.canManageBots); hasher.combine(other.isReadOnlyArchive); hasher.combine(other.isDemo)
             hasher.combine(other.sampleRole != nil)
         }
-        for row in bot.messages.suffix(60) {
+        let tail = bot.messages.suffix(60)
+        let multipartTurns = Set(tail.compactMap { row -> String? in
+            guard row.role == .assistant, row.metadata[TurnKey.part] != nil, row.metadata[TurnKey.part] != "1" else { return nil }
+            return TurnReplyText.turnID(of: row)
+        })
+        if !multipartTurns.isEmpty {
+            let earlierCount = bot.messages.count - tail.count
+            for row in bot.messages.prefix(earlierCount) where row.role == .assistant {
+                guard let id = TurnReplyText.turnID(of: row), multipartTurns.contains(id) else { continue }
+                hasher.combine(ObjectIdentifier(row)); hasher.combine(row.isStreaming); hasher.combine(row.content)
+                hasher.combine(row.presentation); hasher.combine(row.metadata)
+            }
+        }
+        for row in tail {
             hasher.combine(ObjectIdentifier(row)); hasher.combine(row.isStreaming); hasher.combine(row.content)
             hasher.combine(row.presentation); hasher.combine(row.metadata)
         }

@@ -71,4 +71,20 @@ private func block(_ json: String) -> String { "```swarmhub\n\(json)\n```" }
         main.canManageBots = false
         #expect(store.pendingHerdrBots(for: main).isEmpty)
     }
+
+    @Test func revisingMultipartPartOutsideNewest60RowsInvalidatesPendingBotsCache() {
+        let (store, main) = mainBotStore()
+        let origin = UUID().uuidString
+        let part1 = ChatMessage(role: .assistant, content: block(#"{"op":"create_bot","name":"Legal"}"#),
+                                metadata: [TurnKey.part: "1", TurnReplyText.origin: origin])
+        let filler = (0..<65).map { ChatMessage(role: .user, content: "filler \($0)") }
+        let part2 = ChatMessage(role: .assistant, content: "Following up.",
+                                metadata: [TurnKey.part: "2", TurnReplyText.origin: origin, TurnReplyText.separator: "\n\n"])
+        main.messages = [part1] + filler + [part2]
+
+        #expect(store.pendingHerdrBots(for: main).map(\.request.name) == ["Legal"])
+        // Revise part 1 in place (outside suffix(60)) without bumping historyRevision.
+        part1.content = "No bot needed after all."
+        #expect(store.pendingHerdrBots(for: main).isEmpty)
+    }
 }
