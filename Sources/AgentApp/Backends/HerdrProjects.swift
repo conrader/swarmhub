@@ -132,6 +132,7 @@ struct HerdrProject: Decodable, Sendable, Equatable, Identifiable {
     var machine: String
     var folder: String
     var note: String = ""
+    var createdMs: Int64? = nil
     /// The server's state; `missing` when Herdr has no such machine any more, `unknown` when Core could not be asked.
     var machineState: String? = nil
     var reachable: Bool? = nil
@@ -145,9 +146,21 @@ struct HerdrBotProject: Codable, Sendable, Equatable, Identifiable {
     let id: Int
     var name: String
     var machine: String
+    let createdMs: Int64?
     var label: String { "\(name) (on \(machine))" }
-    init(id: Int, name: String, machine: String) { self.id = id; self.name = name; self.machine = machine }
-    init(_ project: HerdrProject) { id = project.id; name = project.name; machine = project.machine }
+    init(id: Int, name: String, machine: String, createdMs: Int64? = nil) {
+        self.id = id; self.name = name; self.machine = machine; self.createdMs = createdMs
+    }
+    init(_ project: HerdrProject) {
+        self.init(id: project.id, name: project.name, machine: project.machine, createdMs: project.createdMs)
+    }
+
+    func matches(_ project: HerdrProject) -> Bool {
+        guard id == project.id else { return false }
+        if let createdMs { return createdMs == project.createdMs }
+        // A legacy saved choice cannot identify a current project incarnation by its label.
+        return project.createdMs == nil && name == project.name && machine == project.machine
+    }
 }
 
 /// A running agent's projects (`GET` and `POST /api/agents/{address}/{created_ms}/projects`).
@@ -269,8 +282,31 @@ extension HerdrClient {
     func agentProjects(_ agent: Agent) async throws -> HerdrAgentProjects { try await projectRoute("/api/agents/\(agent.address)/\(agent.createdMs)/projects") }
 
     /// Replaces a running agent's projects; an empty list takes all of them away. The agent is not told by this.
-    @discardableResult func setAgentProjects(_ ids: [Int], for agent: Agent) async throws -> HerdrAgentProjects {
-        try await projectRoute("/api/agents/\(agent.address)/\(agent.createdMs)/projects", method: "POST", body: ["projects": ids])
+    @discardableResult func setAgentProjects(_ wanted: [HerdrBotProject], for agent: Agent) async throws -> HerdrAgentProjects {
+        let ids = try await validateProjectAssignments(wanted, agentName: agent.name)
+        return try await projectRoute("/api/agents/\(agent.address)/\(agent.createdMs)/projects", method: "POST", body: ["projects": ids])
+    }
+
+    func validateProjectAssignments(_ wanted: [HerdrBotProject], agentName: String) async throws -> [Int] {
+        if wanted.isEmpty { return [] }
+        let listed = try await projects()
+        // Team sync can adopt a registry grant before the Mac has its project catalog.
+        // Such a placeholder needs a fresh grant from the server before it can be used.
+        let registered: [Int]
+        if wanted.contains(where: { $0.machine.isEmpty }) {
+            let directory: TeamDirectoryRead = try await get("/api/bots")
+            registered = directory.bots.first { $0.agentName == agentName }?.projects ?? []
+        } else {
+            registered = []
+        }
+        guard wanted.allSatisfy({ selected in
+            listed.contains { project in
+                selected.matches(project) || (selected.machine.isEmpty && selected.id == project.id && registered.contains(project.id))
+            }
+        }) else {
+            throw Failure.http(409, "A saved project assignment changed. Review the current projects for this bot.")
+        }
+        return wanted.map(\.id)
     }
 }
 

@@ -2562,6 +2562,7 @@ fn gapplan_11_int_killed_during_rollback_preserves_intent_without_replay() {
 }
 
 mod outbound_drafts;
+mod project_notes;
 #[path = "fleet_tests/outbound_delivery.rs"]
 mod outbound_delivery;
 

@@ -1319,6 +1319,7 @@ $("library-snapshots").addEventListener("click", () => showLibrary("snapshots"))
 $("library-conversations").addEventListener("click", () => showLibrary("conversations"));
 $("library-grok").addEventListener("click", () => showLibrary("grok"));
 $("library-files").addEventListener("click", () => showLibrary("files"));
+$("library-notes").addEventListener("click", () => showLibrary("notes"));
 $("library-pages").addEventListener("click", () => showLibrary("pages"));
 $("files-back").addEventListener("click", () => {
   if ($("sent-file-dialog").open) $("sent-file-dialog").close();
@@ -1340,6 +1341,9 @@ function libraryTab(kind) {
   $("library-grok").setAttribute("aria-pressed", String(kind === "grok"));
   $("library-files").setAttribute("aria-pressed", String(kind === "files"));
   $("library-pages").setAttribute("aria-pressed", String(kind === "pages"));
+  $("library-notes").hidden = Boolean(scope);
+  $("library-notes").setAttribute("aria-pressed", String(kind === "notes"));
+  $("note-panel").hidden = kind !== "notes" || Boolean(scope);
   $("page-new").hidden = Boolean(scope) || kind !== "pages";
   $("file-view").hidden = true;
   ++app.fileRequest;
@@ -1362,6 +1366,11 @@ async function showLibrary(kind = "snapshots", focusPin = null) {
   $("library-items").replaceChildren();
   $("snapshot-view").hidden = true;
   $("archive-view").hidden = true;
+  if (kind === "notes" && !scope) {
+    $("library-items").hidden = true;
+    show("library-notice", "");
+    return window.projectNotes.open();
+  }
   const label = grok ? "Grok Bot history" : kind;
   show("library-notice", `Loading ${label}…`);
   try {

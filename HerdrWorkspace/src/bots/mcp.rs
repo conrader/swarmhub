@@ -311,6 +311,9 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         _ => {}
     }
     let ask = match name {
+        "note_search" | "note_get" | "note_propose" => cli::Ask::ProjectNote {
+            command: crate::project_notes::Command::parse(name, args)?,
+        },
         "bot_list" => cli::Ask::List,
         "bot_delivery_read" => cli::Ask::DeliveryRead { id: required_id(args, "id")? },
         "bot_ask" => cli::Ask::Send {
@@ -616,7 +619,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
 }
 
 fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "bot_list",
             "description": "List peers on this server with their live (sleeping) state, open asks and hand-offs.",
@@ -1218,7 +1221,9 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         }
-    ])
+    ]);
+    tools.as_array_mut().unwrap().extend(crate::project_notes::definitions());
+    tools
 }
 
 #[cfg(test)]
@@ -1322,9 +1327,12 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 44);
+        assert_eq!(tools.len(), 47);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
+            "note_search",
+            "note_get",
+            "note_propose",
             "bot_list",
             "bot_delivery_read",
             "bot_ask",
@@ -1372,6 +1380,21 @@ mod tests {
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
+    }
+
+    #[test]
+    fn project_notes_dispatch_only_scoped_commands() {
+        for (name, args) in [
+            ("note_search", json!({"project":1,"query":"gasket"})),
+            ("note_get", json!({"project":1,"note":2,"revision":3})),
+            ("note_propose", json!({"project":1,"key":"repair","title":"Repair","body":"Record","source":"Manual"})),
+        ] {
+            assert!(matches!(parse_tool_call(name,&args), Ok(Action::Bot(cli::Ask::ProjectNote { .. }))));
+            let mut forged = args;
+            forged["author"] = json!("operator");
+            assert!(parse_tool_call(name,&forged).is_err());
+        }
+        assert!(parse_tool_call("note_approve",&json!({"project":1,"proposal":1})).is_err());
     }
 
     #[test]

@@ -606,7 +606,7 @@ struct HerdrClient: Sendable {
             return .running(agent, program: current.program(of: agent))
         }
         do {
-            let agent = try await start(name: name, template: template, model: model, task: nil, projects: projects.map(\.id), workspaceID: workspaceID, in: current)
+            let agent = try await start(name: name, template: template, model: model, task: nil, projects: projects, workspaceID: workspaceID, in: current)
             return .started(agent, program: current.program(of: agent))
         }
         // A bridge from before this route knew `warm` refuses the body itself (422), as a newer one refuses a
@@ -812,7 +812,7 @@ struct HerdrClient: Sendable {
         }
         if active == nil, !files.isEmpty, current.launchAttachments != true {
             try Self.validateMessage(text, limit: Self.firstMessageBudget(instructions: instructions, hasFiles: true))
-            let started = try await start(name: name, template: template, model: model, task: nil, projects: projects.map(\.id), workspaceID: workspaceID, in: current)
+            let started = try await start(name: name, template: template, model: model, task: nil, projects: projects, workspaceID: workspaceID, in: current)
             if started.status?.state == "working" {
                 active = try await waitForIdle(started, name: name, core: core, status: status).agent
             } else {
@@ -829,7 +829,7 @@ struct HerdrClient: Sendable {
             let afterTool = (try? await preview(core: core, address: agent.address, createdMs: agent.createdMs))?.tools.map(\.seq).max() ?? 0
             var applied = true
             if resync {
-                do { try await setAgentProjects(projects.map(\.id), for: agent); synced() } catch { applied = false }
+                do { try await setAgentProjects(projects, for: agent); synced() } catch { applied = false }
             }
             let tasks = saved.filter(\.reachedAgent).map(\.text)
             let notes = Self.notes(reminder: reminder, once: once, tasks: tasks, changing: changing,
@@ -860,7 +860,7 @@ struct HerdrClient: Sendable {
         try Self.validateMessage(text, limit: Self.firstMessageBudget(instructions: instructions, hasFiles: !files.isEmpty))
         let first = Self.firstTask(text, instructions: instructions)
         willSubmit()
-        let agent = try await start(name: name, template: template, model: model, task: first, projects: projects.map(\.id), workspaceID: workspaceID, files: files, turnReference: wireReference, in: current)
+        let agent = try await start(name: name, template: template, model: model, task: first, projects: projects, workspaceID: workspaceID, files: files, turnReference: wireReference, in: current)
         if resync { synced() }
         if agent.openCodeFirstTask == "uncertain" { throw Failure.unconfirmedDelivery }
         if agent.openCodeFirstTask == "not_sent" { throw Failure.notDelivered("OpenCode did not accept the first task.") }
@@ -871,7 +871,7 @@ struct HerdrClient: Sendable {
     /// Starts this bot's agent from `template` (nil: the first the server can start), on `model` when the template
     /// takes one, with `task` as its first task, or with none (ahead of time, `launch`).
     /// A bot that ran before keeps its saved profile, so its earlier sessions stay together in the workspace.
-    func start(name: String, template: String?, model: String?, task: String?, projects: [Int], workspaceID: UUID? = nil, files: [TaskFile] = [], turnReference: String? = nil, in current: Workspace) async throws -> Agent {
+    func start(name: String, template: String?, model: String?, task: String?, projects: [HerdrBotProject], workspaceID: UUID? = nil, files: [TaskFile] = [], turnReference: String? = nil, in current: Workspace) async throws -> Agent {
         guard let chosen = current.launchTemplate(named: template) else { throw HerdrRetiredProgram.missing(template, else: Failure.noTemplate) }
         if expectsDocumentReview && (chosen.supportsDocumentReview != true || current.botWorkspaces != true || workspaceID == nil) {
             throw Failure.http(409, "Choose an OpenCode workspace that supports read-only document review.")
@@ -889,7 +889,8 @@ struct HerdrClient: Sendable {
                 ? HerdrModelChoice.suggested(program: chosen.modelAgent ?? chosen.programName, offered: offered)?.id
                 : Self.defaultModel(offered: offered)
         }
-        return try await launch(name: known?.runtimeName ?? name, template: chosen.name, task: task, profileID: known?.id, modelID: modelID, projects: projects, workspaceID: current.botWorkspaces == true ? workspaceID : nil, files: files, expectedCore: current.core, turnReference: turnReference)
+        let projectIDs = try await validateProjectAssignments(projects, agentName: name)
+        return try await launch(name: known?.runtimeName ?? name, template: chosen.name, task: task, profileID: known?.id, modelID: modelID, projects: projectIDs, workspaceID: current.botWorkspaces == true ? workspaceID : nil, files: files, expectedCore: current.core, turnReference: turnReference)
     }
 
     /// The server's name for the agent program a bot's next agent starts ("Codex"); nil when the server names none.

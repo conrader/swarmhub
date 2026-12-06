@@ -64,6 +64,7 @@ mod portable_profiles;
 mod profile_avatars;
 mod profiles;
 mod projects;
+mod project_notes;
 mod pwa;
 mod ci_push;
 mod reactions;
@@ -432,6 +433,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(drive_access::routes())
         .merge(roster_sections::routes())
         .merge(pages::routes())
+        .merge(project_notes::routes())
         .merge(page_share::routes())
         .merge(pdf_assets::routes())
         .merge(search::routes())
@@ -1258,10 +1260,9 @@ async fn launch_agent(
         (runtime, None)
     };
     let runtime = serde_json::to_string(&runtime).map_err(|_| StoreError)?;
-    let project_hint = projects::launch_hint(
-        &projects::wanted(&w.history, &body.projects)?
-            .ok_or(Failure::Input(projects::LAUNCH_SHAPE))?,
-    );
+    let launch_projects = projects::wanted(&w.history, &body.projects)?
+        .ok_or(Failure::Input(projects::LAUNCH_SHAPE))?;
+    let project_hint = projects::launch_hint(&launch_projects);
     // No awaits between checking the saved revision and recording the launch.
     let instructions = if let Some(own) = own_instructions {
         own
@@ -1411,7 +1412,7 @@ async fn launch_agent(
     let noted = bot_note
         .filter(|(_, note)| body.warm || message.contains(note.as_str()))
         .map(|(bot, _)| (w.history.clone(), bot, key.clone()));
-    if !body.projects.is_empty() && !projects::grant_launch(&w.history, &key, &body.projects)? {
+    if !launch_projects.is_empty() && !projects::grant_prepared_launch(&w.history, &key, &launch_projects)? {
         w.history.finish(
             record,
             DeliveryState::NotSent,

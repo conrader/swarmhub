@@ -629,6 +629,13 @@ pub(crate) fn register(
     if projects.len() > 64 {
         return Ok(Err(Refused::Invalid("A bot can be given at most 64 projects.".into())));
     }
+    if wanted.projects.is_some() {
+        for id in &projects {
+            if crate::projects::one(db, *id)?.is_none() {
+                return Ok(Err(Refused::Invalid("A selected project is unavailable. Refresh the project list.".into())));
+            }
+        }
+    }
     let flag = |new: Option<bool>, old: Option<bool>, default: bool| new.or(old).unwrap_or(default);
     let bot = Bot {
         id: id.clone(),
