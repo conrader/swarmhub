@@ -828,15 +828,15 @@ fn ssh_forward_requires_a_loopback_listener_and_the_bridge_origin() {
     assert!(!ssh_forward(&headers, 8787));
 }
 
-impl IntoResponse for Failure {
-    fn into_response(self) -> Response {
+impl Failure {
+    fn http_body(self) -> (StatusCode, serde_json::Value) {
         let (status, message) = match self {
             Self::Unreachable => (StatusCode::SERVICE_UNAVAILABLE, "Cannot reach Herdr Core. Check that it is running and that the workspace points to its socket.".into()),
             Self::Protocol => (StatusCode::BAD_GATEWAY, "Herdr Core did not return a compatible response.".into()),
-            Self::Uncertain => return (StatusCode::BAD_GATEWAY, Json(json!({
+            Self::Uncertain => return (StatusCode::BAD_GATEWAY, json!({
                 "error":"Herdr Core did not confirm the action. Check the agent's output before trying again.",
                 "outcome":"unconfirmed"
-            }))).into_response(),
+            })),
             Self::Missing => (StatusCode::NOT_FOUND, "This agent session is no longer available.".into()),
             Self::Input(message) => (StatusCode::UNPROCESSABLE_ENTITY, message.into()),
             Self::Rejected(kind, message) => {
@@ -848,12 +848,19 @@ impl IntoResponse for Failure {
                 };
                 // A warm agent that is still starting: a client tells this refusal from the others by its kind.
                 if kind == warm::NOT_READY {
-                    return (status, Json(json!({ "error":message, "kind":kind }))).into_response();
+                    return (status, json!({ "error":message, "kind":kind }));
                 }
                 (status, message)
             }
         };
-        (status, Json(json!({ "error":message }))).into_response()
+        (status, json!({ "error":message }))
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let (status, body) = self.http_body();
+        (status, Json(body)).into_response()
     }
 }
 
@@ -869,6 +876,7 @@ impl IntoResponse for StoreError {
 
 #[derive(Debug)]
 enum ApiError {
+    Recorded(Box<ApiError>, i64),
     Core(Failure),
     Storage(StoreError),
     Journal(history_http::Error),
@@ -891,9 +899,43 @@ impl From<StoreError> for ApiError {
     }
 }
 
+impl ApiError {
+    fn recorded(self, id: i64) -> Self {
+        Self::Recorded(Box::new(self), id)
+    }
+
+    /// Only message/launch routes expose delivery semantics. Keep the existing
+    /// status and human-readable error (including legacy not_ready.kind).
+    fn task_response(self) -> Response {
+        let (error, record) = match self {
+            Self::Recorded(error, id) => (*error, Some(id)),
+            error => (error, None),
+        };
+        let (status, mut body, outcome) = match error {
+            Self::Core(failure) => {
+                let (state, _) = delivery_failure(&failure);
+                let (status, body) = failure.http_body();
+                (status, body, state)
+            }
+            Self::Conflict(reason) => (StatusCode::CONFLICT, json!({"error":reason}), DeliveryState::NotSent),
+            // These are preflight lookup/size refusals, before a task could run.
+            Self::NotFound => (StatusCode::NOT_FOUND, json!({"error":"This saved item is no longer available."}), DeliveryState::NotSent),
+            Self::PayloadTooLarge(reason) => (StatusCode::PAYLOAD_TOO_LARGE, json!({"error":reason}), DeliveryState::NotSent),
+            // Wrapped only after finish(NotSent) succeeds, before dispatch.
+            Self::Storage(_) if record.is_some() => (StatusCode::INTERNAL_SERVER_ERROR, json!({"error":HISTORY_ERROR}), DeliveryState::NotSent),
+            other => return other.into_response(),
+        };
+        if let Some(id) = record { body["task_id"] = json!(id); }
+        if matches!(outcome, DeliveryState::NotSent) { body["outcome"] = json!("not_sent"); }
+        else if record.is_some() { body["outcome"] = json!("unconfirmed"); }
+        (status, Json(body)).into_response()
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
+            recorded @ Self::Recorded(..) => recorded.task_response(),
             Self::Core(error) => error.into_response(),
             Self::Storage(error) => error.into_response(),
             Self::Journal(error) => error.into_response(),
@@ -917,6 +959,25 @@ impl IntoResponse for ApiError {
             )
                 .into_response(),
         }
+    }
+}
+
+#[tokio::test]
+async fn phone_delivery_errors_preserve_status_and_journal_identity() {
+    for (failure, status, outcome, legacy_kind) in [
+        (Failure::Rejected("blocked".into(), "Needs input".into()), StatusCode::CONFLICT, "not_sent", None),
+        (Failure::Rejected(warm::NOT_READY.into(), "Still starting".into()), StatusCode::CONFLICT, "not_sent", Some(warm::NOT_READY)),
+        (Failure::Uncertain, StatusCode::BAD_GATEWAY, "unconfirmed", None),
+        (Failure::Rejected("unknown".into(), "Unknown".into()), StatusCode::BAD_GATEWAY, "unconfirmed", None),
+    ] {
+        let response = ApiError::Core(failure).recorded(42).task_response();
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["outcome"], outcome);
+        assert_eq!(body["task_id"], 42);
+        assert!(body["error"].is_string());
+        assert_eq!(body["kind"].as_str(), legacy_kind);
     }
 }
 
@@ -1108,6 +1169,7 @@ struct Launch {
 
 #[derive(serde::Serialize)]
 struct CreatedLaunch {
+    task_id: i64,
     #[serde(flatten)]
     terminal: core::Terminal,
     core: String,
@@ -1121,10 +1183,10 @@ struct CreatedLaunch {
 async fn launch(
     State(w): State<Workspace>,
     Json(body): Json<Launch>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<impl IntoResponse, Response> {
     Ok((
         StatusCode::CREATED,
-        Json(launch_agent(w, body, None, None, vec![]).await?),
+        Json(launch_agent(w, body, None, None, vec![]).await.map_err(ApiError::task_response)?),
     ))
 }
 
@@ -1396,13 +1458,13 @@ async fn launch_agent(
                 .map(|_| ()).map_err(StoreError::from)
         }) {
             w.history.finish(record, DeliveryState::NotSent, Some("The bot for this launch could not be saved."), None)?;
-            return Err(error.into());
+            return Err(ApiError::from(error).recorded(record));
         }
     }
     if !files.is_empty() {
         if let Err(error) = w.history.save_launch_files(record, &files) {
             w.history.finish(record, DeliveryState::NotSent, Some("The attachments could not be saved."), None)?;
-            return Err(error.into());
+            return Err(ApiError::from(error).recorded(record));
         }
     }
     // The note is left out of a first task that has no room for it; a warm agent gets it with its first task.
@@ -1416,7 +1478,7 @@ async fn launch_agent(
             Some("A project for this session was removed while it was starting."),
             None,
         )?;
-        return Err(Failure::Input(projects::LAUNCH_SHAPE).into());
+        return Err(ApiError::Core(Failure::Input(projects::LAUNCH_SHAPE)).recorded(record));
     }
     let results = if body.collect_results {
         match results::enable(&w.history, record) {
@@ -1428,10 +1490,9 @@ async fn launch_agent(
                     Some("The results folder could not be created."),
                     None,
                 )?;
-                return Err(Failure::Input(
+                return Err(ApiError::Core(Failure::Input(
                     "Could not create a private folder for this session’s results.",
-                )
-                .into());
+                )).recorded(record));
             }
         }
     } else {
@@ -1541,6 +1602,7 @@ async fn launch_agent(
                     });
                 }
                 Ok(CreatedLaunch {
+                    task_id: record,
                     start: warm::Start::of(&w.history, &terminal),
                     terminal,
                     core: hello.core.id,
@@ -1560,7 +1622,8 @@ async fn launch_agent(
             }
         }
     });
-    let result = action.await.map_err(|_| Failure::Uncertain)??;
+    let result = action.await.unwrap_or(Err(Failure::Uncertain))
+        .map_err(|error| ApiError::Core(error).recorded(record))?;
     if let Some((history, bot, key)) = noted {
         let _ = bots::noted(&history, &bot, &key);
     }
@@ -1604,8 +1667,8 @@ async fn send(
     State(w): State<Workspace>,
     Path((id, created)): Path<(String, u64)>,
     Json(body): Json<Message>,
-) -> Result<Response, ApiError> {
-    send_message(w, id, created, body, vec![]).await
+) -> Result<Response, Response> {
+    send_message(w, id, created, body, vec![]).await.map_err(ApiError::task_response)
 }
 
 async fn send_with_files(
@@ -1889,17 +1952,21 @@ async fn send_message(
     if queued {
         return Ok((
             StatusCode::ACCEPTED,
-            Json(json!({"status":null,"started":null,"queued":true})),
+            Json(json!({"task_id":record,"status":null,"started":null,"queued":true})),
         ).into_response());
     }
-    let delivery = action.await.unwrap_or(Err(Failure::Uncertain)).map_err(|error| {
-        if matches!(delivery_failure(&error).0, DeliveryState::Unconfirmed) {
-            Failure::Uncertain
-        } else {
-            error
-        }
-    })?;
-    Ok(Json(delivery).into_response())
+    message_receipt(record, action.await.unwrap_or(Err(Failure::Uncertain)))
+}
+
+fn message_receipt(record: i64, outcome: Result<core::Delivery, Failure>) -> Result<Response, ApiError> {
+    #[derive(serde::Serialize)]
+    struct MessageReceipt {
+        task_id: i64,
+        #[serde(flatten)]
+        delivery: core::Delivery,
+    }
+    let delivery = outcome.map_err(|error| ApiError::Core(error).recorded(record))?;
+    Ok(Json(MessageReceipt { task_id: record, delivery }).into_response())
 }
 
 async fn deliver_task(

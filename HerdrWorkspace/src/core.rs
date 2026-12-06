@@ -265,7 +265,7 @@ impl Core {
     async fn connect(&self) -> Result<UnixStream, Failure> {
         #[cfg(test)]
         if let Some(socket) = tests::connection() {
-            return Ok(socket);
+            return socket;
         }
         timeout(Duration::from_secs(2), UnixStream::connect(&self.0))
             .await
@@ -891,16 +891,12 @@ impl Core {
                 5,
                 true,
             );
-            match timeout_at(until, enter).await {
-                Ok(Ok(_)) => {
-                    let _ = timeout_at(until, async {
-                        sleep(Duration::from_millis(1200)).await;
-                        self.still_waiting(agent, turn, &mut delivery).await;
-                    })
-                    .await;
-                }
-                Ok(Err(Failure::Uncertain)) | Err(_) => return Err(Failure::Uncertain),
-                Ok(Err(_)) => {}
+            if matches!(timeout_at(until, enter).await, Ok(Ok(_))) {
+                let _ = timeout_at(until, async {
+                    sleep(Duration::from_millis(1200)).await;
+                    self.still_waiting(agent, turn, &mut delivery).await;
+                })
+                .await;
             }
             return Ok(delivery);
         }
@@ -910,13 +906,15 @@ impl Core {
         }
         // Core guards the retry at the write boundary. The send keeps its own RPC deadline.
         match self.send_terminal(&current, prompt, true).await {
-            Ok(retry) => Ok(retry.delivery),
+            Ok(retry) if retry.delivery.started == Some(true) => Ok(retry.delivery),
             // A status change can refuse the retry after the first send went through.
             Err(Failure::Rejected(kind, _)) if matches!(kind.as_str(), "blocked" | "status_mismatch") => {
                 self.still_waiting(agent, turn, &mut delivery).await;
                 Ok(delivery)
             }
-            Err(error) => Err(error),
+            // The first paste was accepted. A failed retry or a receipt without a start
+            // cannot establish that the original task was never delivered.
+            _ => Ok(delivery),
         }
     }
 
@@ -937,12 +935,13 @@ impl Core {
         if current.launch_key() != agent.launch_key() {
             return None;
         }
-        let status = &current.status.as_ref()?.state;
-        if current.turn() > turn || !matches!(status.as_str(), "idle" | "done") {
+        let status = current.status.as_ref().map(|status| status.state.as_str());
+        // Match Core's start check. A terminal can get stuck without ever entering a turn.
+        if current.turn() > turn || status == Some("working") {
             delivery.started = Some(true);
             return None;
         }
-        Some(current)
+        matches!(status, Some("idle" | "done")).then_some(current)
     }
 
     /// Fixture protocol: Core compares identity, launch and idle turn at the write boundary.
@@ -1278,12 +1277,12 @@ mod tests {
         static CONNECTIONS: mpsc::UnboundedSender<UnixStream>;
     }
 
-    pub(super) fn connection() -> Option<UnixStream> {
+    pub(super) fn connection() -> Option<Result<UnixStream, Failure>> {
         CONNECTIONS
             .try_with(|connections| {
                 let (client, server) = UnixStream::pair().unwrap();
-                connections.send(server).unwrap();
-                client
+                connections.send(server).map_err(|_| Failure::Unreachable)?;
+                Ok(client)
             })
             .ok()
     }
@@ -1317,15 +1316,25 @@ mod tests {
         retry_delay: Duration,
         allow_write: impl Fn(bool) -> bool,
     ) -> (Delivery, Vec<Value>) {
-        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
-        let mut script = vec![(
-            "terminal.send",
-            json!({"status":"idle","started":started,"turn":3}),
-        )];
+        let mut script = vec![("terminal.send", json!({"status":"idle","started":started,"turn":3}))];
         script.extend(steps);
-        let methods: Vec<_> = script.iter().map(|(method, _)| *method).collect();
+        let (delivery, calls) = scripted_send(script, retry_delay, allow_write).await;
+        (delivery.unwrap(), calls)
+    }
+
+    async fn scripted_send(
+        script: Vec<(&'static str, Value)>,
+        retry_delay: Duration,
+        allow_write: impl Fn(bool) -> bool,
+    ) -> (Result<Delivery, Failure>, Vec<Value>) {
+        let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+        let methods: Vec<_> = script.iter().map(|(method, _)| *method)
+            .filter(|method| *method != "disconnect").collect();
+        if script.first().is_some_and(|(method, _)| *method == "disconnect") {
+            connections.close();
+        }
         let server = tokio::spawn(async move {
-            let mut script = script.into_iter();
+            let mut script = script.into_iter().peekable();
             let mut calls = Vec::new();
             while let Some(stream) = connections.recv().await {
                 let mut stream = BufReader::new(stream);
@@ -1336,7 +1345,15 @@ mod tests {
                     sleep(retry_delay).await;
                 }
                 let result = script.next().map_or(Value::Null, |(_, reply)| reply);
-                let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                let reply = if let Some(error) = result.get("error") {
+                    json!({"jsonrpc":"2.0","id":request["id"],"error":error})
+                } else {
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                };
+                // Model a listener going away between two RPCs.
+                if script.peek().is_some_and(|(method, _)| *method == "disconnect") {
+                    connections.close();
+                }
                 stream
                     .get_mut()
                     .write_all(format!("{reply}\n").as_bytes())
@@ -1351,8 +1368,8 @@ mod tests {
         let typed = format!("{PROMPT}\n\n[SwarmHub person profile] The user's time zone is Asia/Bangkok.");
         let delivery = CONNECTIONS
             .scope(connect, async {
-                let sent = core.send(&agent, &typed).await.unwrap();
-                core.recover_send(&agent, &typed, PROMPT, sent, || false, allow_write).await.unwrap()
+                let sent = core.send(&agent, &typed).await?;
+                core.recover_send(&agent, &typed, PROMPT, sent, || false, allow_write).await
             })
             .await;
         let calls = server.await.unwrap();
@@ -1364,6 +1381,55 @@ mod tests {
             assert_eq!(call["params"]["text"], typed);
         }
         (delivery, calls)
+    }
+
+    #[tokio::test]
+    async fn retry_failure_preserves_the_first_send_in_the_journal_and_phone_receipt() {
+        let refused = json!({"error":{"message":"Invalid parameters","data":{"kind":"invalid_params"}}});
+        let first = ("terminal.send", json!({"status":"idle","started":false,"turn":3}));
+        let idle = ("terminal.get", terminal("idle", 3));
+        let bare = ("terminal.read", json!({"text":">"}));
+        let retry = ("terminal.send", refused.clone());
+        let mismatch = ("terminal.send", json!({"error":{"message":"Busy","data":{"kind":"status_mismatch"}}}));
+        let agent = serde_json::from_value(terminal("idle", 3)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::History::open_at(&dir.path().join("history")).unwrap();
+        use axum::http::StatusCode;
+        for (steps, expected_state, expected_status) in [
+            (vec![("disconnect", Value::Null)], "not_sent", StatusCode::SERVICE_UNAVAILABLE),
+            (vec![retry.clone()], "not_sent", StatusCode::UNPROCESSABLE_ENTITY),
+            // Same refusal, this time after an accepted paste.
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), retry], "start_not_observed", StatusCode::OK),
+            // The RPC listener disappears just before the recovery write.
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), ("disconnect", Value::Null)], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), ("terminal.read", json!({"text":PROMPT})), ("hello", hello(true)),
+                  idle.clone(), ("terminal.keys", refused)], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(), mismatch.clone(),
+                  ("terminal.get", terminal("error", 3))], "start_not_observed", StatusCode::OK),
+            (vec![first.clone(), idle.clone(), bare.clone(), idle.clone(),
+                  ("terminal.send", json!({"error":{"message":"Needs input","data":{"kind":"blocked"}}})),
+                  ("terminal.get", terminal("blocked", 3))], "start_not_observed", StatusCode::OK),
+            (vec![first, idle.clone(), bare, idle, mismatch, ("terminal.get", terminal("working", 3))], "sent", StatusCode::OK),
+        ] {
+            let (id, _) = db.start_task("core", &agent, PROMPT, None, false, &[]).unwrap();
+            let (result, _) = scripted_send(steps, Duration::ZERO, |_| true).await;
+            let outcome = crate::finish_task(&db, id, result);
+            let state: String = db.db().unwrap().query_row(
+                "SELECT state FROM journal WHERE id=?", [id], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(state, expected_state);
+            let response = crate::message_receipt(id, outcome).unwrap_or_else(crate::ApiError::task_response);
+            assert_eq!(response.status(), expected_status);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["task_id"], id);
+            if state == "not_sent" {
+                assert_eq!(body["outcome"], "not_sent");
+            } else {
+                assert_eq!(body["started"], state == "sent");
+                assert!(body.get("outcome").is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1404,11 +1470,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observed_work_ends_recovery_before_another_write() {
-        for (state, turn) in [("working", 3), ("blocked", 3), ("done", 4)] {
+    async fn recovery_confirms_only_working_or_an_advanced_turn_on_the_same_launch() {
+        for (state, turn, started) in [
+            ("working", 3, true), ("blocked", 3, false), ("error", 3, false),
+            ("blocked", 4, true), ("done", 4, true),
+        ] {
             let (delivery, _) = terminal_send(Some(false), vec![("terminal.get", terminal(state, turn))]).await;
-            assert_eq!(delivery.started, Some(true));
+            assert_eq!(delivery.started, Some(started), "{state} at turn {turn}");
         }
+        let mut replacement = terminal("working", 4);
+        replacement["labels"][LAUNCH_LABEL] = json!("replacement-launch");
+        let (delivery, _) = terminal_send(Some(false), vec![("terminal.get", replacement)]).await;
+        assert_eq!(delivery.started, Some(false));
+
         let (delivery, _) = terminal_send(Some(false), vec![
             ("terminal.get", terminal("idle", 3)),
             ("terminal.read", json!({"text":">"})),

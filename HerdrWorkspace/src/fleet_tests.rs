@@ -734,6 +734,8 @@ mod job_delivery {
         hold_reply: Option<Arc<Notify>>,
         before_guarded_write: Option<Value>,
         reject_next_send: Option<&'static str>,
+        /// Accept the first paste without observing a start, then change status and refuse the guarded retry.
+        unobserved_send: Option<(&'static str, &'static str)>,
         unsupported: bool,
         /// Core can stage files into a terminal (`terminal.put`).
         stages_files: bool,
@@ -882,6 +884,16 @@ mod job_delivery {
                     let Some(agent) = self.agents.iter_mut().find(|agent| agent["address"] == p["terminal"]) else {
                         return (Err("status_mismatch"), None);
                     };
+                    if method == "terminal.send" && let Some((state, refusal)) = self.unobserved_send {
+                        if p["if"] == "idle" {
+                            self.unobserved_send = None;
+                            agent["status"]["state"] = json!(state);
+                            return (Err(refusal), None);
+                        }
+                        assert!(p["if"].is_null());
+                        self.writes.push(p.clone());
+                        return (Ok(json!({"status":"idle","started":false,"turn":agent["turn"]})), None);
+                    }
                     if method == COMPLETION_SEND && (p["core"] != "core"
                         || p["created_ms"] != agent["created_ms"]
                         || p["launch"] != agent["labels"]["swarmhub.launch"]
@@ -1662,6 +1674,44 @@ mod job_delivery {
         drain(&w).await;
         assert_eq!(state(&w.history, &job).0, "offered");
         assert_eq!(core.writes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn phone_message_route_keeps_recovery_refusals_unconfirmed() {
+        let (temp, w, core) = new_fixture();
+        let agent = session(&w.history, OWNER, "t1", 1, "idle");
+        let api = TestApi::start(temp.path(), &w);
+        let post = || api.client.post(format!("{ORIGIN}/api/agents/t1/1/messages"))
+            .bearer_auth(AUTH).header("origin", ORIGIN).header("content-type", "application/json")
+            .body(r#"{"text":"Keep this draft.","expected_core":"core"}"#).send();
+        let task_state = |body: &Value| {
+            w.history.db().unwrap().query_row("SELECT state FROM journal WHERE id=?1", [body["task_id"].as_i64().unwrap()],
+                |row| row.get::<_, String>(0)).unwrap()
+        };
+        core.screen(">");
+
+        for (state, refusal) in [("blocked", "blocked"), ("error", "status_mismatch")] {
+            core.agents(vec![agent.clone()]);
+            let before = core.writes().len();
+            core.state.lock().unwrap().unobserved_send = Some((state, refusal));
+            let response = post().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            let id = body["task_id"].as_i64().unwrap();
+            assert_eq!(body, json!({"task_id":id,"started":false,"status":"idle"}));
+            assert_eq!(task_state(&body), "start_not_observed");
+            assert!(core.state.lock().unwrap().unobserved_send.is_none(), "Core refused the guarded second paste");
+            assert_eq!(core.writes().len(), before + 1);
+
+            core.agents(vec![agent.clone()]);
+            core.reject_next_send(refusal);
+            let response = post().await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            assert_eq!(body["outcome"], "not_sent");
+            assert_eq!(task_state(&body), "not_sent");
+            assert_eq!(core.writes().len(), before + 1);
+        }
     }
 
     #[tokio::test]
