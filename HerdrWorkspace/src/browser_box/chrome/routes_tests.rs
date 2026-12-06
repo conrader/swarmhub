@@ -261,6 +261,7 @@ async fn socket_refuses_a_bad_token() {
 async fn refusals_say_why_in_a_code() {
     let r = rig(&["ana"]).await;
     let token = r.paired_token();
+    let code = r.code().await;
     let hello = || json!({"type":"hello","token":token,"version":"1"});
 
     r.w.history
@@ -286,7 +287,6 @@ async fn refusals_say_why_in_a_code() {
         refused["code"], "unavailable",
         "a store error is not 'not paired': {refused}"
     );
-    let code = r.code().await;
     let mut socket = r.open().await;
     send(&mut socket, json!({"type":"pair","code":code,"mac":"Mac"})).await;
     let refused = recv(&mut socket).await.unwrap();

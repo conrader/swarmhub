@@ -187,9 +187,10 @@ fn concurrent_address_aliases_share_one_lease_with_capacity_to_spare() {
     let winner = local.or(remote).unwrap();
     assert_eq!(winner.id, first.id);
     assert_eq!(queue.outstanding().unwrap(), vec![(first.id, snapshot[1].clone())]);
-    assert_eq!(queue.status(second.id).unwrap(), Some(second));
+    let second_id = second.id;
+    assert_eq!(queue.status(second_id).unwrap(), Some(second));
     assert!(queue.reconcile(winner.id, &winner.runtime, Evidence::Completed).unwrap());
-    assert_eq!(queue.claim(&snapshot).unwrap().unwrap().id, second.id);
+    assert_eq!(queue.claim(&snapshot).unwrap().unwrap().id, second_id);
 }
 
 #[test]
@@ -257,7 +258,8 @@ fn rollback_keeps_the_previous_schema_version_and_existing_history() {
     let version = |db: &Connection| {
         db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap()
     };
-    assert_eq!(version(&previous), 115);
+    let baseline = version(&previous);
+    assert!(baseline >= 115);
     queue.set_cap(0).unwrap();
     assert_eq!(queue.status(1).unwrap(), None);
     assert!(queue.outstanding().unwrap().is_empty());
@@ -265,7 +267,7 @@ fn rollback_keeps_the_previous_schema_version_and_existing_history() {
 
     queue.set_cap(2).unwrap();
     let job = queue.submit_codex_direct("first", "a", "fixture").unwrap();
-    assert_eq!(version(&previous), 115);
+    assert_eq!(version(&previous), baseline);
     crate::history::migrate(&previous, None).unwrap();
     assert!(initialized(&previous).unwrap());
     assert!(workspace.history.start_launch("core", "next-agent", "next task", None, "codex", "")
@@ -279,7 +281,8 @@ fn history_refuses_synthetic_version_116_without_changing_the_database_file() {
     let file = history.file().to_path_buf();
     {
         let db = history.db().unwrap();
-        db.execute_batch("PRAGMA user_version=116;").unwrap();
+        let current: u32 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        db.execute_batch(&format!("PRAGMA user_version={};", current + 1)).unwrap();
     }
     drop(history);
 

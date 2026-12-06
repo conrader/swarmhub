@@ -597,7 +597,7 @@ mod tests {
                     let _ = released.await;
                 }
                 frames.send(frame).map_err(|_| ())?;
-                Ok((frames, true, gate))
+                Ok::<_, ()>((frames, true, gate))
             },
         ));
         let session_link = link.clone();

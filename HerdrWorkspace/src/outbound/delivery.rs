@@ -218,7 +218,7 @@ pub(crate) fn reserve(
             let approval_id = version.approval_id.ok_or(Error::Conflict)?;
             let attempt = claim(version.receipt.is_some())?;
             let now = history::now();
-            if let Some(receipt) = version.receipt {
+            if let Some(receipt) = &version.receipt {
                 if receipt.attempt != attempt || receipt.provider_account != email.sender
                     || tx.execute(
                         "UPDATE outbound_receipts SET status='submitting',approval_id=?2,updated_ms=?3

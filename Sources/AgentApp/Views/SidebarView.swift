@@ -10,7 +10,7 @@ struct SidebarView: View {
     @Environment(\.openWindow) private var openWindow
     @Binding var selection: Bot?
     var belowWorkflowBar = false
-    let isVisible: Bool
+    var isVisible = true
     @State private var botToDelete: Bot?; @State private var groupToDelete: GroupChat?
     @State private var sectionPrompt: SidebarSectionPrompt?; @State private var sectionToDelete: UUID?
     @AppStorage(SidebarMetrics.accountNameKey) private var accountName = ""

@@ -76,14 +76,14 @@ import Testing
         store.bots = [bot]
         let target = ConversationActionTarget.bot(botID: bot.id)
         let expected = try #require(ChatCardParser.parse(source.content).first)
-        guard case .draft(let draft) = expected else { return Issue.record("Expected an email draft") }
+        guard case .draft(let draft) = expected else { Issue.record("Expected an email draft"); return }
         #expect(draft.from == "alias@example.test" && draft.body == "Original")
         let edited = DraftCard(to: "new@example.test", subject: "New", body: "Edited", channel: "Email",
                                from: "other@example.test")
         #expect(!store.performCardAction(target: target, sourceID: source.id, index: 0,
                                          expected: expected, editedDraft: edited))
-        let queued = ChatMessage(role: .user, content: "Send it", replyToID: source.id,
-                                 metadata: [ChoiceReply.cardKey: "draftSent.0"])
+        let queued = ChatMessage(role: .user, content: "Send it",
+                                 metadata: [ChoiceReply.cardKey: "draftSent.0"], replyToID: source.id)
         #expect(!DraftCard.permitsLegacyDelivery(queued, in: bot))
         #expect(source.metadata["draftSent.0"] == nil && bot.messages.count == 1)
     }
@@ -151,8 +151,8 @@ import Testing
         let fields = try #require(approved.approvedFields)
         source.metadata["draftSent.0"] = "edited"
         source.metadata["draftFields.0"] = fields
-        bot.messages.append(ChatMessage(role: .user, content: DraftCard.editedPrefix + fields, replyToID: source.id,
-                                        metadata: [ChoiceReply.cardKey: "draftSent.0"]))
+        bot.messages.append(ChatMessage(role: .user, content: DraftCard.editedPrefix + fields,
+                                        metadata: [ChoiceReply.cardKey: "draftSent.0"], replyToID: source.id))
         store.save()
         let restored = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         let chat = try #require(restored.bots.first { $0.id == bot.id })
@@ -235,7 +235,7 @@ import Testing
         let backend = HerdrBackend(client: client, botName: "Writer", botID: UUID(), template: nil)
         let entry = try #require(backend.notes.first { $0.marker == HerdrBackend.draftMarker })
         #expect(backend.launchInstructions?.contains(entry.note) == true)
-        #expect(entry.note.contains("approve before sending") && entry.note.contains("Edit, Copy, and Send"))
+        #expect(entry.note.contains("swarmhub-herdr propose-email") && entry.note.contains("do not authorize email"))
         let fence = try #require(entry.note.range(of: "```draft"))
         #expect(ChatCardParser.parse(String(entry.note[fence.lowerBound...])) == [
             .draft(.init(to: "maya@example.com", subject: "Launch update", body: "Hi Maya, we're ready to launch.", channel: "Email")),

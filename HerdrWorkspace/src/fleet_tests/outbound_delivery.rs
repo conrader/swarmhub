@@ -556,6 +556,7 @@ async fn comms_signed_edit_and_sender_switch_race_then_restart() {
     })]);
 
     drop(bridge);
+    tokio::task::yield_now().await;
     std::fs::remove_file(h.root.path().join("api.sock")).unwrap();
     let restarted = h.bridge();
     assert_eq!(restarted.decide(&park, &send, StatusCode::OK).await, sent);
@@ -589,6 +590,7 @@ async fn comms_pending_receipt_survives_restart_without_retry() {
     assert_eq!(held["receipt"]["status"], "reconciliation");
     assert_eq!(held["receipt"]["provider_id"], Value::Null);
     drop(bridge);
+    tokio::task::yield_now().await;
     std::fs::remove_file(h.root.path().join("api.sock")).unwrap();
     let restarted = h.bridge();
     assert_eq!(restarted.decide(&park, &send, StatusCode::OK).await, held);
