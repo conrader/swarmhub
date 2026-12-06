@@ -69,8 +69,11 @@ extension AppStore {
             return
         }
         if selectedGroup?.id == group.id { selectVisibleChat() }
-        discardComposerAttachments(for: group.id)
-        grokHistory.remove(group.id)
+        // Only delete on-disk archives/attachments once the roster deletion actually persisted to store.json.
+        if persistenceEnabled {
+            discardComposerAttachments(for: group.id)
+            grokHistory.remove(group.id)
+        }
     }
 
     func open(_ group: GroupChat, remember: Bool = true) {
@@ -169,12 +172,17 @@ extension AppStore {
                 }
             } catch { presentError(error.localizedDescription, reason: .attachment); return false }
             // Per-recipient receipts distinguish a live steer from a new turn or capacity wait.
+            var dispatchedAny = false
             for bot in recipients {
                 let row = ChatMessage(role: .user, content: text, metadata: message.metadata,
                                       replyToID: message.replyToID, attachments: attachments)
                 row.metadata[TurnWaitCopy.recipients] = bot.id.uuidString
                 if let turn = active.first(where: { $0.botID == bot.id }) {
-                    guard steer(row, bot: bot, turn: turn) else { return false }
+                    guard steer(row, bot: bot, turn: turn) else {
+                        if dispatchedAny && usesComposerReply { draftReplyIDs[group.id] = nil }
+                        return dispatchedAny
+                    }
+                    dispatchedAny = true
                 } else {
                     captureAttachments(row, readers: [bot.id])
                     group.messages.append(row)
@@ -184,10 +192,15 @@ extension AppStore {
                             group.messages.append(row)
                             addWarning("The capacity wait could not be saved.", in: group, after: row)
                             save()
+                        } else {
+                            dispatchedAny = true
                         }
-                    }
-                    else {
-                        guard startGroupMember(bot, in: group, trigger: row, images: images) else { return false }
+                    } else {
+                        guard startGroupMember(bot, in: group, trigger: row, images: images) else {
+                            if dispatchedAny && usesComposerReply { draftReplyIDs[group.id] = nil }
+                            return dispatchedAny
+                        }
+                        dispatchedAny = true
                     }
                 }
             }
