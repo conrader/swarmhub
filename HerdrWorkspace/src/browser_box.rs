@@ -2803,4 +2803,62 @@ exec python3 -S '{fixture}' "$@"
             assert!(seen.insert(address.clone()), "duplicate {address}");
         }
     }
+
+    #[tokio::test]
+    async fn status_distinguishes_docker_permission_denied_stopped_missing_and_rootful() {
+        let empty = tempfile::tempdir().unwrap();
+        let data = empty.path().join("data");
+        let missing = setup::status(&data, &[empty.path().to_path_buf()], "local/test").await;
+        assert_eq!(missing["diagnosis"], "not_installed");
+        assert_eq!(missing["runtime"], serde_json::Value::Null);
+
+        let perm = fake(
+            false,
+            "case \"$*\" in *SecurityOptions*) echo 'permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock' >&2; exit 1 ;; esac",
+        )
+        .await;
+        let perm_status = setup::status(&perm.data(), &perm.boxes.folders(), perm.boxes.image()).await;
+        assert_eq!(perm_status["runtime"], "docker");
+        assert_eq!(perm_status["diagnosis"], "permission_denied");
+        assert!(
+            perm_status["isolates"]
+                .as_str()
+                .is_some_and(|s| s.contains("permission") && s.contains("usermod -aG docker")),
+            "{perm_status}"
+        );
+
+        let stopped = fake(
+            false,
+            "case \"$*\" in *SecurityOptions*) echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2; exit 1 ;; esac",
+        )
+        .await;
+        let stopped_status =
+            setup::status(&stopped.data(), &stopped.boxes.folders(), stopped.boxes.image()).await;
+        assert_eq!(stopped_status["runtime"], "docker");
+        assert_eq!(stopped_status["diagnosis"], "daemon_not_running");
+        assert!(
+            stopped_status["isolates"]
+                .as_str()
+                .is_some_and(|s| s.contains("not running")),
+            "{stopped_status}"
+        );
+
+        let rootful = fake(false, "").await;
+        let rootful_status =
+            setup::status(&rootful.data(), &rootful.boxes.folders(), rootful.boxes.image()).await;
+        assert_eq!(rootful_status["diagnosis"], "rootful_consent_required");
+        assert_eq!(rootful_status["isolates"], true);
+        assert_eq!(rootful_status["rootless"], false);
+
+        let rootless = fake(
+            false,
+            "case \"$*\" in *SecurityOptions*) printf 'fixture\\n[\"name=rootless\"]\\n'; exit 0 ;; esac",
+        )
+        .await;
+        let rootless_status =
+            setup::status(&rootless.data(), &rootless.boxes.folders(), rootless.boxes.image()).await;
+        assert_eq!(rootless_status["diagnosis"], "ready");
+        assert_eq!(rootless_status["isolates"], true);
+        assert_eq!(rootless_status["rootless"], true);
+    }
 }

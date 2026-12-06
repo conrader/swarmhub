@@ -193,9 +193,36 @@ extension AppStore {
 
     /// Held lines in a restored backup were not sent by this run: they come back as unsent messages, never re-sent.
     func keepHeldRowsUnsentAfterRestore() {
+        var changed = false
         for bot in bots {
-            for rows in Self.heldBatches(in: bot.messages) { keepUnsent(rows, bot: bot) }
+            for rows in Self.heldBatches(in: bot.messages) {
+                convertHeldRowsToUnsent(rows, in: bot)
+                changed = true
+            }
         }
+        if changed { objectWillChange.send(); save() }
+    }
+
+    /// Converts held burst rows inside `bots` to unsent messages in place (without saving), so restored snapshots
+    /// can be sanitized before being published to disk.
+    func convertHeldRowsToUnsent(in bots: [Bot]) {
+        for bot in bots {
+            for rows in Self.heldBatches(in: bot.messages) { convertHeldRowsToUnsent(rows, in: bot) }
+        }
+    }
+
+    private func convertHeldRowsToUnsent(_ rows: [ChatMessage], in bot: Bot) {
+        let first = rows[0]
+        let held = Set(rows.map(\.id))
+        let index = bot.messages.firstIndex { $0 === first } ?? bot.messages.endIndex
+        bot.messages.removeAll { held.contains($0.id) }
+        first.content = rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
+        first.attachments = rows.flatMap(\.attachments)
+        first.metadata[QuickAckKey.held] = nil
+        if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
+        first.metadata[SteerKey.steer] = "failed"
+        bot.messages.insert(first, at: min(index, bot.messages.endIndex))
+        addWarning(TurnWaitCopy.notSent, in: bot, after: first)
     }
 
     @discardableResult func sendHeldRows(_ rows: [ChatMessage], bot: Bot, sentence: String? = nil, ack: AckNote = .skipped, ackMs: Int = 0) -> ChatMessage {

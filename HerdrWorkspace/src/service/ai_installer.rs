@@ -14,10 +14,12 @@ const MAX_ARTIFACT: u64 = 512 * 1024 * 1024;
 const CLAUDE_VERSION: &str = "2.1.337";
 const CODEX_VERSION: &str = "0.174.0";
 const OPENCODE_VERSION: &str = "2.3.2";
+const ANTIGRAVITY_BUILD: &str = "1.5.25-4542227695927296";
 
 enum Integrity {
     Sha256(&'static str),
     Sha512(&'static str),
+    Sha512Hex(&'static str),
 }
 
 struct Artifact {
@@ -52,6 +54,13 @@ fn artifact(id: &str, os: &str, arch: &str, musl: bool) -> Option<Artifact> {
         ("opencode", "linux", "x86_64", false) => ("linux-x64-baseline", "c8f1PimJ0dtKcF1sF7I+BSsySOH6HzmELqEfDTduzqBG2OzBH6g1sPwC/R5LhTf6kfG7FeLH5UFr9ZTTlcRdEw=="),
         ("opencode", "linux", "aarch64", true) => ("linux-arm64-musl", "g25SO2YjCaPxwjVu72K4MAzvQPgZtzOLtmEZM+YuJZfcMSiZ7gQvOaWqFaH9+4DqC8X1Qb+4Vd2AQMI1ruxg5A=="),
         ("opencode", "linux", "x86_64", true) => ("linux-x64-baseline-musl", "7i2d0bUI87QHZYYvcc8VE1kKWXESPgKziQHotKs9lnFZC8jsuTNgCY1x2YpgOy38zqPVxeFagF5pzoSCwn+mfw=="),
+        // antigravity.google/cli/install.sh manifests for Antigravity CLI 1.5.25
+        ("antigravity", "macos", "aarch64", _) => ("darwin-arm/cli_mac_arm64.tar.gz", "e007426b67a3fbff14bd954c1061cb839b3229562731a5a4968448bddcf4a68c0d6d55e5ed6de0bbf049673e31a4fd3b50522848b6e0c142996ed79352c2e40a"),
+        ("antigravity", "macos", "x86_64", _) => ("darwin-x64/cli_mac_x64.tar.gz", "243220c0275aa4349300cbbe9e59da3ed0eb60c753d0acaada777aa5bfe5862a03cc883df19e2cd126ed3e537d10faf1d38681ec61cb0e4edf278fb6300ccac5"),
+        ("antigravity", "linux", "aarch64", false) => ("linux-arm/cli_linux_arm64.tar.gz", "dc0b974affde9623b159eec34d72fd48f0d220538a7fa60c68ff78615e65b732a3e02069f0c46c3c7d25493a19f9a6da6fe60dd71d35dc3eb1dc5718b747d446"),
+        ("antigravity", "linux", "x86_64", false) => ("linux-x64/cli_linux_x64.tar.gz", "b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a"),
+        ("antigravity", "linux", "aarch64", true) => ("linux-arm-musl/cli_linux_arm64_musl.tar.gz", "cb8e95157889f8b38b32eaa75b530473e602cdc800b7026ca30aae31fe3acd0ccfe7ad4f77f682350455f9507756811fe83d6835e7198eb89109cef1bf250195"),
+        ("antigravity", "linux", "x86_64", true) => ("linux-x64-musl/cli_linux_x64_musl.tar.gz", "2b61481376d21aae1bd1f940b23b10a84aa7c123e7fd6c07983b9de1899969eabdc1a19a480d4aa94a30eed02ab7f4a6eefae5922c67f486aea93fb8b5f8820a"),
         _ => return None,
     };
     Some(match id {
@@ -64,6 +73,11 @@ fn artifact(id: &str, os: &str, arch: &str, musl: bool) -> Option<Artifact> {
             url: format!("https://github.com/openai/codex/releases/download/rust-v{CODEX_VERSION}/codex-{platform}.tar.gz"),
             integrity: Integrity::Sha256(checksum),
             member: Some(format!("codex-{platform}")),
+        },
+        "antigravity" => Artifact {
+            url: format!("https://storage.googleapis.com/antigravity-public/antigravity-cli/{ANTIGRAVITY_BUILD}/{platform}"),
+            integrity: Integrity::Sha512Hex(checksum),
+            member: Some("antigravity".into()),
         },
         _ => Artifact {
             url: format!("https://registry.npmjs.org/@opencode/cli-{platform}/-/cli-{platform}-{OPENCODE_VERSION}.tgz"),
@@ -119,6 +133,7 @@ fn verified(path: &Path, expected: &Integrity) -> io::Result<bool> {
     Ok(match expected {
         Integrity::Sha256(expected) => format!("{:x}", hash::<Sha256>(path)?.finalize()) == *expected,
         Integrity::Sha512(expected) => STANDARD.encode(hash::<Sha512>(path)?.finalize()) == *expected,
+        Integrity::Sha512Hex(expected) => format!("{:x}", hash::<Sha512>(path)?.finalize()) == *expected,
     })
 }
 
@@ -188,10 +203,14 @@ mod tests {
                 assert!(opencode.url.ends_with("-2.3.2.tgz"));
                 assert_eq!(opencode.member.as_deref(), Some("package/bin/opencode"));
                 assert!(matches!(opencode.integrity, Integrity::Sha512(hash) if STANDARD.decode(hash).unwrap().len() == 64));
-                assert!(artifact("antigravity", os, arch, musl).is_none());
+                let antigravity = artifact("antigravity", os, arch, musl).unwrap();
+                assert!(antigravity.url.ends_with(".tar.gz"));
+                assert_eq!(antigravity.member.as_deref(), Some("antigravity"));
+                assert!(matches!(antigravity.integrity, Integrity::Sha512Hex(hash) if hash.len() == 128));
             }
         }
         assert!(artifact("claude", "linux", "powerpc", false).is_none());
+        assert!(artifact("antigravity", "linux", "powerpc", false).is_none());
     }
 
     #[test]
@@ -240,16 +259,46 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_fixture_archive_publishes_agy_executable() {
+        let root = tempfile::tempdir().unwrap();
+        let program = super::super::ai_program("antigravity").unwrap();
+        let artifact = artifact("antigravity", "linux", "x86_64", false).unwrap();
+        let member = artifact.member.as_deref().unwrap();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let fixture = b"#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 1.5.25\n";
+        fs::write(source.join(member), fixture).unwrap();
+        let staging = root.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let archive = staging.join("download");
+        assert!(std::process::Command::new("/usr/bin/tar")
+            .env_remove("TAR_OPTIONS")
+            .current_dir(&source)
+            .arg("-czf").arg(&archive).arg(member)
+            .status().unwrap().success());
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let destination = bin.join("agy");
+        let folders = [bin.clone()];
+
+        let plan = Plan { artifact, destination: destination.clone() };
+        stage_and_publish(&plan, program, &folders, &staging).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), fixture);
+        assert!(executable(&destination));
+    }
+
+    #[test]
     fn changed_bytes_fail_both_integrity_checks() {
         let file = tempfile::NamedTempFile::new().unwrap();
         fs::write(file.path(), b"abc").unwrap();
         let sha256 = Integrity::Sha256("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let sha512 = Integrity::Sha512("3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw==");
-        for checksum in [&sha256, &sha512] {
+        let sha512_hex = Integrity::Sha512Hex("ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f");
+        for checksum in [&sha256, &sha512, &sha512_hex] {
             assert!(verified(file.path(), checksum).unwrap());
         }
         fs::write(file.path(), b"changed").unwrap();
-        for checksum in [&sha256, &sha512] {
+        for checksum in [&sha256, &sha512, &sha512_hex] {
             assert!(!verified(file.path(), checksum).unwrap());
         }
     }

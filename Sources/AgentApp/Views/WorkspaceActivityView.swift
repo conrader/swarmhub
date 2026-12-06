@@ -451,17 +451,18 @@ struct WorkspaceActivityView: View {
                                             ForEach(row.cards) { card in cardLink(card, in: row) }
                                         }
                                         if attentionOnly, case .bot(let manager) = row.chat, store.createsHerdrBots(manager) {
-                                            let requests = row.creations.map { AttentionMark.botRequest($0, in: row.chat) }
-                                                + row.sleeps.map { AttentionMark.sleep($0, in: row.chat) }
-                                                + row.models.map { AttentionMark.model($0, in: row.chat) }
-                                            Group {
-                                                HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true, proposals: row.creations)
-                                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: row.sleeps)
-                                                HerdrModelChangeCard(manager: manager, proposals: row.models)
-                                            }.contextMenu {
-                                                if !requests.isEmpty {
-                                                    Button("Hide until it changes", systemImage: "eye.slash") { store.dismiss(requests) }
-                                                }
+                                            ForEach(row.creations) { proposal in
+                                                HerdrBotRequestCard(manager: manager, showsCreatedBots: false, inInbox: true, proposals: [proposal])
+                                                    .attentionAction(.botRequest(proposal, in: row.chat), store: store)
+                                            }
+                                            ForEach(row.sleeps) { proposal in
+                                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [proposal], showsRecords: false)
+                                                    .attentionAction(.sleep(proposal, in: row.chat), store: store)
+                                            }
+                                            HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [])
+                                            ForEach(row.models) { proposal in
+                                                HerdrModelChangeCard(manager: manager, proposals: [proposal])
+                                                    .attentionAction(.model(proposal, in: row.chat), store: store)
                                             }
                                         }
                                         ForEach(reviews) { review in
@@ -496,7 +497,7 @@ struct WorkspaceActivityView: View {
                                 }
                             }
                             ForEach(confirmed) { manager in
-                                HerdrSleepRequestCard(manager: manager, inInbox: true)
+                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [])
                             }
                             if cleared && receipts.isEmpty && !samples.isEmpty {
                                 Text("Recent decisions").font(.headline).accessibilityAddTraits(.isHeader)

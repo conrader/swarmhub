@@ -67,6 +67,17 @@ extension AppStore {
             turn.awaitingSteerCapability = (activeBackend as? HerdrBackend)?.steers == true
         }
         objectWillChange.send()
+        saveNow()
+        if turns.saveFailing {
+            assistant.isStreaming = false
+            assistant.turnState = .notSent
+            assistant.metadata[TurnKey.why] = "could not save chat"
+            if runningTurns[group.id]?.token == token { group.activeMemberID = nil }
+            if let turn = turn(token: token) { turn.botID = nil; turn.backend = nil }
+            setSteerAvailable(false, token: token)
+            objectWillChange.send()
+            return TurnOutcome(state: .notSent, why: "could not save chat", round: .stopsRest(why: "could not save chat"))
+        }
         let sessionID = turnSessionID(in: group, bot: bot)
         let isReview = trigger.metadata[Self.groupHandoffResultKey] != nil
         let configuredHandoffs = isReview ? [] : (group.workflows[bot.id]?.handoffs ?? [])

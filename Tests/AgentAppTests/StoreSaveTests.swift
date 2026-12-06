@@ -198,3 +198,88 @@ private func savedNames(_ url: URL) throws -> [String] { try StoreFile.decode(Da
     let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
     #expect(try encoder.encode(store.storeSnapshot()) == encoder.encode(store.storeFile))
 }
+
+@Test @MainActor func aForeignReplaceOrRemovalDuringStagingIsNotOverwritten() throws {
+    let store = try coalescingStore(delay: .seconds(600))
+    store.bots = [Bot(name: "Mine", backend: .herdr)]
+    store.flushNow()
+    let restored = Data("{\"version\":2,\"bots\":[],\"groups\":[]}".utf8)
+    store.storeWriter.beforeRename = { [url = store.fileURL] in try? restored.write(to: url, options: .atomic) }
+    store.bots[0].name = "Stale"
+    store.flushNow()
+    store.storeWriter.beforeRename = nil
+    #expect(store.turns.saveFailing)
+    #expect(try Data(contentsOf: store.fileURL) == restored)
+
+    // Also verify removal during staging is not silently recreated.
+    let store2 = try coalescingStore(delay: .seconds(600))
+    store2.bots = [Bot(name: "Original", backend: .herdr)]
+    store2.flushNow()
+    store2.storeWriter.beforeRename = { [url = store2.fileURL] in try? FileManager.default.removeItem(at: url) }
+    store2.bots[0].name = "Changed"
+    store2.flushNow()
+    store2.storeWriter.beforeRename = nil
+    #expect(store2.turns.saveFailing)
+    #expect(!FileManager.default.fileExists(atPath: store2.fileURL.path))
+}
+
+@Test @MainActor func aFailedDurabilityFlushThrowsWithoutReplacingTheStore() throws {
+    let store = try coalescingStore(delay: .seconds(600))
+    store.bots = [Bot(name: "Durable", backend: .herdr)]
+    store.flushNow()
+    let before = try Data(contentsOf: store.fileURL)
+    store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+    store.bots[0].name = "Unsynced"
+    store.flushNow()
+    store.storeWriter.syncFileDescriptor = nil
+    #expect(store.turns.saveFailing && store.storeWriter.lastWriteFailed)
+    #expect(try Data(contentsOf: store.fileURL) == before)
+}
+
+@Test @MainActor func groupSendCommitsDurablyBeforeDispatchAndAbortsOnSaveFailure() async throws {
+    let url = temporaryStore()
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let botA = Bot(name: "Alpha", backend: .herdr)
+    let botB = Bot(name: "Beta", backend: .herdr)
+    let backends = [botA.id: GroupBackend(name: "Alpha"), botB.id: GroupBackend(name: "Beta")]
+    let store = AppStore(storeURL: url, autoStart: false, backendFactory: { bot in backends[bot.id]! },
+                         keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    store.saveDelay = .seconds(600)
+    let group = GroupChat(name: "Team", memberIDs: [botA.id, botB.id])
+    store.bots = [botA, botB]; store.groups = [group]
+    store.flushNow()
+
+    // Even with a 600s coalescing delay, group send commits synchronously before dispatching to the backend.
+    #expect(store.send(text: "@Alpha hello", to: group))
+    let savedBeforeReply = try StoreFile.decode(Data(contentsOf: store.fileURL))
+    #expect(savedBeforeReply.groups.first?.messages.contains { $0.role == .user && $0.content == "@Alpha hello" } == true)
+    try await waitUntil { store.isIdle(group) }
+    let sentBefore = await backends[botA.id]!.turns().count
+    #expect(sentBefore == 1)
+
+    // When commit fails (fsync error), group dispatch aborts and never reaches the backend.
+    store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+    #expect(!store.send(text: "@Alpha blocked", to: group))
+    store.storeWriter.syncFileDescriptor = nil
+    #expect(await backends[botA.id]!.turns().count == sentBefore)
+    #expect(group.round == nil)
+}
+
+@Test @MainActor func groupDeletionRollsBackAndKeepsArchiveWhenSaveFails() throws {
+    let store = try coalescingStore(delay: .seconds(600))
+    let botA = Bot(name: "Alpha", backend: .herdr)
+    let botB = Bot(name: "Beta", backend: .herdr)
+    let group = GroupChat(name: "Imported", memberIDs: [botA.id, botB.id])
+    store.bots = [botA, botB]; store.groups = [group]
+    let archiveURL = store.grokHistory.fileURL(for: group.id)
+    try FileManager.default.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("{\"lines\":[]}".utf8).write(to: archiveURL)
+    store.flushNow()
+
+    store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+    store.deleteGroup(group)
+    store.storeWriter.syncFileDescriptor = nil
+    #expect(store.turns.saveFailing)
+    #expect(store.groups.contains { $0.id == group.id })
+    #expect(FileManager.default.fileExists(atPath: archiveURL.path))
+}

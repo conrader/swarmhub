@@ -198,3 +198,102 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     await switcher.turn(on: true)
     #expect(switcher.hidden && switcher.problem == BrowserBoxSwitch.olderServer && posts(host).isEmpty)
 }
+
+@Test @MainActor func dockerDiagnosticsDistinguishPermissionDeniedStoppedAndPrepFlow() async throws {
+    @Sendable func permPayload(enabled: Bool = false) -> [String: Any] { [
+        "enabled": enabled, "image": image, "install": NSNull(),
+        "isolates": "Docker is installed, but the workspace user (swarmhub) does not have permission to access the Docker socket (unix:///var/run/docker.sock).",
+        "rootless": NSNull(), "runtime": "docker",
+        "diagnosis": "permission_denied", "user": "swarmhub",
+        "socket": "/var/run/docker.sock",
+        "prep_command": "sudo usermod -aG docker swarmhub",
+    ] }
+    @Sendable func stoppedPayload() -> [String: Any] { [
+        "enabled": false, "image": image, "install": NSNull(),
+        "isolates": "Docker is installed, but the Docker daemon is not running.",
+        "rootless": NSNull(), "runtime": "docker",
+        "diagnosis": "daemon_not_running",
+        "prep_command": "sudo systemctl enable --now docker",
+    ] }
+    let permStatus = try JSONDecoder().decode(HerdrClient.BrowserBoxServer.self,
+                                              from: JSONSerialization.data(withJSONObject: permPayload()))
+    #expect(permStatus.diagnosis == .permissionDenied && permStatus.user == "swarmhub")
+    #expect(permStatus.socket == "/var/run/docker.sock")
+    #expect(permStatus.prepCommand == "sudo usermod -aG docker swarmhub" && !permStatus.canTurnOn)
+    #expect(BrowserBoxSwitch.showsDiagnostics(for: permStatus))
+
+    let enabledButDenied = try JSONDecoder().decode(HerdrClient.BrowserBoxServer.self,
+                                                    from: JSONSerialization.data(withJSONObject: permPayload(enabled: true)))
+    #expect(BrowserBoxSwitch.showsDiagnostics(for: enabledButDenied), "diagnostics stay visible if Docker breaks while enabled")
+
+    var enabledRootful = rootfulDocker()
+    enabledRootful["enabled"] = true
+    enabledRootful["diagnosis"] = "rootful_consent_required"
+    let enabledNeedsRenewal = try JSONDecoder().decode(HerdrClient.BrowserBoxServer.self,
+                                                       from: JSONSerialization.data(withJSONObject: enabledRootful))
+    #expect(BrowserBoxSwitch.showsDiagnostics(for: enabledNeedsRenewal), "diagnostics stay visible when rootful consent must be renewed")
+
+    let stoppedStatus = try JSONDecoder().decode(HerdrClient.BrowserBoxServer.self,
+                                                 from: JSONSerialization.data(withJSONObject: stoppedPayload()))
+    #expect(stoppedStatus.diagnosis == .daemonNotRunning && !stoppedStatus.canTurnOn)
+    #expect(!BrowserBoxSwitch.prepRequiresConsent(.daemonNotRunning))
+    #expect(BrowserBoxSwitch.prepRequiresConsent(.permissionDenied))
+    #expect(BrowserBoxSwitch.prepRequiresConsent(.notInstalled))
+    #expect(HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: nil, workspaceUser: "swarmhub") == nil)
+    #expect(HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: nil) == nil)
+    let permScript = HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: "swarmhub")
+    #expect(permScript != nil)
+    #expect(permScript?.contains(#"[ "$(id -un)" != "$target" ]"#) == true)
+    #expect(permScript?.contains("SWARMHUB_DOCKER_USER_MISMATCH") == true)
+    #expect(permScript?.contains("loginctl terminate-user") == false)
+    let startScript = HerdrRemoteSetup.dockerPrepScript(for: .daemonNotRunning, socketPath: "/var/run/docker.sock", workspaceUser: "swarmhub")
+    #expect(startScript?.contains("sudo -n systemctl enable --now docker\n") == true)
+    #expect(startScript?.contains(#"sudo -n DOCKER_HOST="unix://$sock" docker info"#) == true)
+
+    #expect(HerdrRemoteSetup.manualDockerPrepCommand(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: "swarmhub") == "[ ! -L /var/run/docker.sock ] && [ -S /var/run/docker.sock ] && sudo usermod -aG docker swarmhub && sudo setfacl -m u:swarmhub:rw /var/run/docker.sock")
+    #expect(HerdrRemoteSetup.manualDockerPrepCommand(for: .permissionDenied, socketPath: "/tmp/evil.sock", workspaceUser: "swarmhub") == nil)
+    #expect(HerdrRemoteSetup.manualDockerPrepCommand(for: .notInstalled, socketPath: nil, workspaceUser: "swarmhub", serverKind: .local) == nil)
+    let installScript = HerdrRemoteSetup.dockerPrepScript(for: .notInstalled, socketPath: nil, workspaceUser: "swarmhub")
+    #expect(installScript?.contains("get.docker.com") == false && installScript?.contains("if ! command -v docker") == true && installScript?.contains("apt-get install -y docker.io") == true)
+
+    let calls = LockedTrace()
+    let (c, _) = client { _ -> (Int, Any) in
+        calls.add("status")
+        // Call 1: initial load, Call 2: refreshStatus, Call 3: fresh recheck inside runPrep, Call 4: post-prep load.
+        return calls.read().count >= 4 ? (200, rootfulDocker()) : (200, permPayload())
+    }
+    let switcher = model(c)
+    var prepRuns = 0
+    switcher.prepareDocker = { status in
+        prepRuns += 1
+        #expect(status.diagnosis == .permissionDenied && status.socket == "/var/run/docker.sock")
+        return "Docker preparation completed."
+    }
+    await switcher.load()
+    #expect(switcher.status?.diagnosis == .permissionDenied)
+    await switcher.refreshStatus()
+    #expect(switcher.note == "Docker socket access is still denied for the workspace user.")
+    await switcher.requestPrep()
+    #expect(switcher.confirmingPrep == .init(diagnosis: .permissionDenied, socket: "/var/run/docker.sock", user: "swarmhub") && prepRuns == 0)
+    await switcher.confirmPrep()
+    #expect(prepRuns == 1 && switcher.confirmingPrep == nil)
+    #expect(switcher.status?.diagnosis == .rootfulConsentRequired)
+    #expect(switcher.status?.canTurnOn == true && switcher.problem == nil)
+    #expect(switcher.note?.contains("Docker preparation completed.") == true)
+
+    // When a start attempt throws (e.g. SSH login lacks socket permission) but the workspace status changed,
+    // runPrep still refreshes the live workspace status.
+    let startCalls = LockedTrace()
+    let (startClient, _) = client { _ -> (Int, Any) in
+        startCalls.add("status")
+        // Call 1: initial load, Call 2: fresh recheck before prep, Call 3: post-error load.
+        return startCalls.read().count <= 2 ? (200, stoppedPayload()) : (200, permPayload())
+    }
+    let startSwitcher = model(startClient)
+    startSwitcher.prepareDocker = { _ in throw BackendError.unavailable("Docker still did not answer.") }
+    await startSwitcher.load()
+    #expect(startSwitcher.status?.diagnosis == .daemonNotRunning)
+    await startSwitcher.requestPrep()
+    #expect(startSwitcher.status?.diagnosis == .permissionDenied)
+    #expect(startSwitcher.problem?.contains("still did not answer") == true)
+}

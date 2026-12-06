@@ -77,11 +77,11 @@ private func account(_ state: HerdrClient.RuntimeAccount.State, signIn: Bool? = 
         calls.add(path)
         switch path {
         case "/api/ais":
-            return (200, ["programs": [
+            return (200, ["verified_install": true, "programs": [
                 ["id": "claude", "name": "Claude", "installed": true, "template": "swarmhub-claude", "template_written": true, "how": "Install Claude Code."],
                 ["id": "codex", "name": "Codex", "installed": true, "template": "swarmhub-codex", "template_written": true, "how": "Install Codex."],
                 ["id": "gemini", "name": "Gemini", "installed": false, "template": "swarmhub-gemini", "template_written": false, "can_install": true, "how": "Install Gemini CLI."],
-                ["id": "antigravity", "name": "Gemini", "installed": false, "template": "swarmhub-antigravity", "template_written": false, "can_install": false, "how": "Install Antigravity CLI."]]])
+                ["id": "antigravity", "name": "Gemini", "installed": false, "template": "swarmhub-antigravity", "template_written": false, "can_install": false, "how": "Install Antigravity CLI."]]] as [String: Any])
         case "/api/runtime-account/swarmhub-claude": return (200, ["state": "signed_in", "billing": "Subscription · Max", "sign_in": true])
         case "/api/runtime-account/swarmhub-codex": return (200, ["state": "signed_out", "sign_in": true])
         default: return (404, ["error": "not found"])
@@ -411,4 +411,28 @@ func savedWizardValidatesTheExplicitProviderAndAdditionalChoices(state: HerdrAIR
     installed.preparationNeeded = false
     row.recordPreparation(.init(programs: [installed]))
     #expect(row.usable && row.preparation.isEmpty)
+}
+
+@Test func settingsAIsSignInEligibilityAndCheckInstallationFeedback() {
+    #expect(HerdrServerAIsBlock.showsDirectSignIn(for: account(.signedOut, signIn: true)))
+    #expect(!HerdrServerAIsBlock.showsDirectSignIn(for: account(.signedOut, signIn: false)))
+    #expect(!HerdrServerAIsBlock.showsDirectSignIn(for: account(.signedIn, signIn: true)))
+    #expect(HerdrServerAIsBlock.showsDirectSignIn(for: account(.unreported, signIn: true)))
+    #expect(!HerdrServerAIsBlock.showsDirectSignIn(for: nil))
+
+    let missing = program("antigravity", "Antigravity CLI", installed: false, canInstall: false)
+    let missingResult = HerdrServerAIsBlock.checkInstallationResult(for: missing, inventory: .init(programs: [missing]), serverName: "Server")
+    #expect(!missingResult.found && missingResult.message.contains("was not found on Server’s workspace PATH yet."))
+
+    let unusable = HerdrClient.ServerAIs.Program(id: "antigravity", name: "Antigravity CLI", installed: false,
+                                                 how: "The workspace found an executable that could not report a supported version.")
+    let unusableResult = HerdrServerAIsBlock.checkInstallationResult(for: missing, inventory: .init(programs: [unusable]), serverName: "Server")
+    #expect(!unusableResult.found && unusableResult.message.contains("could not report a supported version"))
+
+    let found = program("antigravity", "Antigravity CLI", installed: true, template: "swarmhub-antigravity", written: false)
+    let foundResult = HerdrServerAIsBlock.checkInstallationResult(for: missing, inventory: .init(programs: [found]), serverName: "Server")
+    #expect(foundResult.found && foundResult.message == "Antigravity CLI was detected on Server.")
+
+    let oneClick = HerdrAIRow.rows(programs: [program("antigravity", "Gemini", installed: false, canInstall: true)], offer: nil, accounts: [:], verifiedInstall: true)
+    #expect(oneClick.first?.state == .notInstalled(canInstall: true, how: "Get Gemini."))
 }
