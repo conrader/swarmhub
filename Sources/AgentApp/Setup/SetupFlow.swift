@@ -308,7 +308,8 @@ struct SetupFlow: Equatable {
         case .aiRow(let row):
             if let index = aiRows?.firstIndex(where: { $0.id == row.id }) {
                 if row.isCodex { codexPreparation.record(needed: row.preparationNeeded, steps: row.preparation) }
-                aiRows?[index] = applyingCodexPreparation(to: row)
+                let refreshed = applyingCodexPreparation(to: row)
+                aiRows?[index] = refreshed
             }
         }
     }
