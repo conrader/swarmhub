@@ -79,12 +79,17 @@ struct AttentionClearResult: Equatable {
 
 /// What one Clear All hid, so Undo can bring exactly that back.
 struct AttentionClear: Identifiable {
-    let id = UUID()
+    let id: UUID
     let marks: [AttentionMark]
     /// Each mark's dismissal before Clear All, if an older one was kept.
     let previous: [String: Date]
     let failures: [(server: HerdrServer, failure: HerdrClient.CIFailure)]
     let result: AttentionClearResult
+
+    init(id: UUID = UUID(), marks: [AttentionMark], previous: [String: Date],
+         failures: [(server: HerdrServer, failure: HerdrClient.CIFailure)], result: AttentionClearResult) {
+        self.id = id; self.marks = marks; self.previous = previous; self.failures = failures; self.result = result
+    }
 }
 
 extension AppStore {
@@ -104,7 +109,11 @@ extension AppStore {
     func dismiss(_ marks: [AttentionMark]) {
         guard !marks.isEmpty else { return }
         let date = now()
-        for mark in marks { dismissedAttention[mark.key] = date }
+        for mark in marks {
+            dismissedAttention[mark.key] = date
+            dismissedAttentionOwners[mark.key] = UUID()
+            pendingClearCIKeys.remove(mark.key)
+        }
         save()
     }
 
@@ -142,12 +151,19 @@ extension AppStore {
     /// refuses, the failure shows again with the reason (`ciReviewProblems`).
     func dismissCI(_ failure: HerdrClient.CIFailure, on server: HerdrServer) async throws {
         let mark = AttentionMark.ci(failure, on: server)
+        let owner = UUID()
         ciReviewProblems[mark.key] = nil
-        dismiss(mark)
+        dismissedAttention[mark.key] = now()
+        dismissedAttentionOwners[mark.key] = owner
+        pendingClearCIKeys.remove(mark.key)
+        save()
         do { try await markCIReviewed(failure, on: server) } catch {
-            dismissedAttention[mark.key] = nil
-            ciReviewProblems[mark.key] = error.localizedDescription
-            save()
+            if dismissedAttentionOwners[mark.key] == owner {
+                dismissedAttention[mark.key] = nil
+                dismissedAttentionOwners[mark.key] = nil
+                ciReviewProblems[mark.key] = error.localizedDescription
+                save()
+            }
             throw error
         }
     }
@@ -167,27 +183,36 @@ extension AppStore {
     /// that waits for an answer. Approvals that a server waits on stay. CI failures are marked reviewed on their
     /// server only in `finishClearing`, once Undo is no longer offered.
     func clearAttention(inboxes: [String: WorkspaceApprovalInbox], readings: [String: WorkspaceAttentionReading]) -> AttentionClear {
+        let clearID = UUID()
+        let date = now()
         var marks: [AttentionMark] = []
         var previous: [String: Date] = [:]
-        func hide(_ batch: [AttentionMark]) {
+        func hide(_ batch: [AttentionMark], pendingCI: Bool = false) {
             var fresh: [AttentionMark] = []
             for mark in batch where !marks.contains(mark) && !fresh.contains(mark) && !isDismissed(mark) {
                 previous[mark.key] = dismissedAttention[mark.key]
                 fresh.append(mark)
             }
+            guard !fresh.isEmpty else { return }
             marks += fresh
-            dismiss(fresh)
+            for mark in fresh {
+                dismissedAttention[mark.key] = date
+                dismissedAttentionOwners[mark.key] = clearID
+                if pendingCI { pendingClearCIKeys.insert(mark.key) }
+                else { pendingClearCIKeys.remove(mark.key) }
+            }
         }
         let failures = herdrServers.flatMap { server in pendingCI(on: server, readings: readings).map { (server, $0) } }
-        hide(failures.map { AttentionMark.ci($0.1, on: $0.0) })
+        hide(failures.map { AttentionMark.ci($0.1, on: $0.0) }, pendingCI: true)
         // Hiding a row's first item can show the next one it held back (a goal behind a question).
         while true {
             let before = marks.count
             hide(attentionCache.snapshot(inboxes).attention.flatMap(hideableMarks))
             if marks.count == before { break }
         }
+        if !marks.isEmpty { save() }
         let result = AttentionClearResult(cleared: marks.count, remaining: attentionBadgeCount(inboxes: inboxes, readings: readings))
-        return AttentionClear(marks: marks, previous: previous, failures: failures, result: result)
+        return AttentionClear(id: clearID, marks: marks, previous: previous, failures: failures, result: result)
     }
 
     /// Everything in the row but its approvals.
@@ -201,18 +226,42 @@ extension AppStore {
         return marks
     }
 
-    /// Brings back exactly what `clear` hid; dismissals from before it stay.
+    /// Brings back exactly what `clear` still owns; dismissals from before it or superseded after it stay.
     func undoClear(_ clear: AttentionClear) {
-        for mark in clear.marks { dismissedAttention[mark.key] = clear.previous[mark.key] }
-        save()
+        var changed = false
+        for mark in clear.marks where dismissedAttentionOwners[mark.key] == clear.id {
+            dismissedAttention[mark.key] = clear.previous[mark.key]
+            dismissedAttentionOwners[mark.key] = nil
+            pendingClearCIKeys.remove(mark.key)
+            changed = true
+        }
+        if changed { save() }
     }
 
-    /// Marks the cleared CI failures reviewed on their servers, unless Undo brought them back. Returns how many
-    /// the server refused: they show again with the reason.
+    /// Marks the cleared CI failures reviewed on their servers only while still owned by `clear` (checking ownership
+    /// before and after each suspension). Returns how many the server refused: they show again with the reason.
     func finishClearing(_ clear: AttentionClear) async -> Int {
         var unreviewed = 0
-        for (server, failure) in clear.failures where isDismissed(.ci(failure, on: server)) {
-            do { try await dismissCI(failure, on: server) } catch { unreviewed += 1 }
+        for (server, failure) in clear.failures {
+            let mark = AttentionMark.ci(failure, on: server)
+            guard dismissedAttentionOwners[mark.key] == clear.id, isDismissed(mark) else { continue }
+            ciReviewProblems[mark.key] = nil
+            do {
+                try await markCIReviewed(failure, on: server)
+                if dismissedAttentionOwners[mark.key] == clear.id {
+                    pendingClearCIKeys.remove(mark.key)
+                    save()
+                }
+            } catch {
+                unreviewed += 1
+                if dismissedAttentionOwners[mark.key] == clear.id {
+                    dismissedAttention[mark.key] = nil
+                    dismissedAttentionOwners[mark.key] = nil
+                    pendingClearCIKeys.remove(mark.key)
+                    ciReviewProblems[mark.key] = error.localizedDescription
+                    save()
+                }
+            }
         }
         return unreviewed
     }

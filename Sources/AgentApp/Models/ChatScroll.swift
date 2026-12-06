@@ -54,11 +54,17 @@ struct ChatMessageLocation: Equatable, Sendable {
     /// The earliest unread message `id` opens at, once.
     func takeUnreadOpening(_ id: UUID) -> UnreadOpening? { unreadOpenings.removeValue(forKey: id) }
 
-    /// Where `id` opens: its saved message when that is still shown, else the newest (a gone message is forgotten).
-    /// `unread`: the earliest unread message the view opened at; the chat is away from the newest unless it is the last.
+    /// True while the person recently sent into `id` from outside its composer and the viewport has not yet jumped.
+    func hasPendingSend(_ id: UUID) -> Bool { sent.contains(id) }
+
+    /// Where `id` opens: a pending send takes precedence over unread/saved positions so answering from Needs Attention
+    /// lands at the newest messages; otherwise its earliest unread, its saved message, or the newest.
     func open(_ id: UUID, shown: [UUID], unread: UUID? = nil) -> Opening {
         opening.insert(id)
-        sent.remove(id) // Sent while another chat was shown: this one opens at its newest anyway.
+        if sent.remove(id) != nil {
+            positions[id] = nil; pins[id] = nil; setAway(id, nil)
+            return .newest
+        }
         if let unread, unread != shown.last { setAway(id, away[id] ?? 0); return .message(unread) }
         guard let saved = positions[id], shown.contains(saved) else { positions[id] = nil; pins[id] = nil; setAway(id, nil); return .newest }
         setAway(id, away[id] ?? 0)

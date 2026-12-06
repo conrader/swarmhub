@@ -38,13 +38,17 @@ import SwiftUI
             // Unread replies open at the first of them; else the saved position, else the newest. Both are found by
             // walking back from the newest row: unread replies and recent positions sit near the end of long chats.
             // An unread reply that is not shown opens at the nearest earlier row.
-            let unread = model.takeUnreadOpening(id).flatMap { opening in
+            // A pending send (e.g. answering an approval from Needs Attention) takes precedence over an unread
+            // opening anchor or saved scroll position: open directly at the newest page.
+            let pendingSend = model.hasPendingSend(id)
+            let takenUnread = model.takeUnreadOpening(id)
+            let unread = pendingSend ? nil : takenUnread.flatMap { opening in
                 order.lastIndex(of: opening.id)
                     ?? (rows.count == order.count ? rows.lastIndex { $0.transcriptDate <= opening.date } : nil)
             }
             unreadOpening = unread.map { order[$0] }
-            restoringArchive = unread == nil ? model.archivePositions[id] : nil
-            let saved = unread ?? model.positions[id].flatMap { order.lastIndex(of: $0) }
+            restoringArchive = pendingSend ? nil : (unread == nil ? model.archivePositions[id] : nil)
+            let saved = pendingSend ? nil : (unread ?? model.positions[id].flatMap { order.lastIndex(of: $0) })
             destination = saved.map { .row(order[$0], .top) } ?? .latest
             placed = nil
             needsOpen = true
@@ -353,8 +357,8 @@ import SwiftUI
 
     func arrived(_ count: Int, follow: Bool = true) {
         guard let conversation, count > 0 else { return }
-        beginOpening()
         if returnIfSent() { return }
+        beginOpening()
         if model?.arrived(conversation, count: count) == true, follow { latest() }
     }
 
