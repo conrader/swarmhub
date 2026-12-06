@@ -246,44 +246,59 @@ pub(crate) fn reviews_dir(journal: &Path) -> std::path::PathBuf {
     journal.with_file_name("reviews")
 }
 
-/// Deletes review diffs in `dir` last written more than `age` ago. Returns how many it removed.
+/// Deletes review diffs and per-review folders in `dir` last written more than `age` ago. Returns how many it removed.
 pub(crate) fn sweep_reviews(dir: &Path, age: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|at| at.elapsed().is_ok_and(|elapsed| elapsed > age));
-        if name.starts_with("swarmhub-review-") && name.ends_with(".diff") && old && std::fs::remove_file(entry.path()).is_ok() {
+        let meta = entry.metadata().ok();
+        let old = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .is_some_and(|at| at.elapsed().is_ok_and(|elapsed| elapsed > age));
+        if !old {
+            continue;
+        }
+        if name.starts_with("swarmhub-review-") && name.ends_with(".diff") && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        } else if name.starts_with("review-") && meta.is_some_and(|m| m.is_dir()) && std::fs::remove_dir_all(entry.path()).is_ok() {
             removed += 1;
         }
     }
     removed
 }
 
-/// A new random name in `dir` for a review diff.
-fn private_name(dir: &Path) -> Result<std::path::PathBuf, String> {
+fn random_hex() -> Result<String, String> {
     let mut random = [0u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut source| source.read_exact(&mut random))
         .map_err(|_| "Could not get a random name for the diff file.")?;
-    let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(dir.join(format!("swarmhub-review-{name}.diff")))
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// A new random name in `dir` for a review diff.
+#[cfg(test)]
+fn private_name(dir: &Path) -> Result<std::path::PathBuf, String> {
+    Ok(dir.join(format!("swarmhub-review-{}.diff", random_hex()?)))
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let refused = || "Could not use the workspace's private folder for the diff file.";
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(refused().into()),
+        Err(_) => std::fs::DirBuilder::new().mode(0o700).create(dir).map_err(|_| refused().into()),
+    }
 }
 
 /// Writes `bytes` to the new file `path` in the private folder `dir` (made with mode 0700, never a symlink):
 /// created exclusively, never following a link, mode 0600.
 fn create_private(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let refused = || "Could not use the workspace's private folder for the diff file.";
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(refused().into()),
-        Err(_) => std::fs::DirBuilder::new().mode(0o700).create(dir).map_err(|_| refused())?,
-    }
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure_private_dir(dir)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -302,38 +317,49 @@ fn write_private(dir: &Path, bytes: &[u8]) -> Result<std::path::PathBuf, String>
     Ok(path)
 }
 
-/// A review diff the workspace has chosen a private file for. Nothing is written until `write`, which a start
-/// does only once it is admitted, and `remove` takes the file back when the launch fails.
+/// A review diff the workspace has chosen a private per-review folder and file for. Nothing is written until `write`,
+/// which a start does only once it is admitted, and `remove` takes the file and folder back when the launch fails.
 pub(crate) struct ReviewFile {
+    root: std::path::PathBuf,
     dir: std::path::PathBuf,
     path: std::path::PathBuf,
     masked: String,
 }
 
 impl ReviewFile {
-    /// Checks the base and the size, hides secret-shaped text in the diff and picks the file's name. Returns the
-    /// helper's brief too.
-    pub(crate) fn reserve(dir: &Path, base: &str, diff: &str) -> Result<(String, Self), String> {
+    /// Checks the base and the size, hides secret-shaped text in the diff and picks a dedicated private folder and file.
+    /// Returns the helper's brief too.
+    pub(crate) fn reserve(root: &Path, base: &str, diff: &str) -> Result<(String, Self), String> {
         check_diff_size(diff, base)?;
         if base.is_empty() || base.len() > 200 || base.starts_with('-') || base.chars().any(char::is_control) {
             return Err("Name a branch or commit as the base for --review.".into());
         }
-        let file = Self { dir: dir.to_owned(), path: private_name(dir)?, masked: crate::secret_mask::mask(diff) };
-        let path = file.path.to_str().ok_or("The diff path is not UTF-8.")?;
-        let brief = review_task(path, base);
+        let id = random_hex()?;
+        let dir = root.join(format!("review-{id}"));
+        let path = dir.join(format!("swarmhub-review-{id}.diff"));
+        let file = Self { root: root.to_owned(), dir, path, masked: crate::secret_mask::mask(diff) };
+        let path_str = file.path.to_str().ok_or("The diff path is not UTF-8.")?;
+        let brief = review_task(path_str, base);
         Ok((brief, file))
     }
 
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
     pub(crate) fn write(&self) -> Result<(), String> {
+        ensure_private_dir(&self.root)?;
         create_private(&self.dir, &self.path, self.masked.as_bytes())
     }
 
     pub(crate) fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
     }
 }
 
@@ -391,21 +417,26 @@ fn fingerprint(dir: &Path) -> Result<String, String> {
     for raw_path in paths {
         hash.update(raw_path);
         hash.update(b"\0");
-        let Ok(rel) = std::str::from_utf8(raw_path) else {
-            return Err("untracked file path is not UTF-8".into());
-        };
+        #[cfg(unix)]
+        let rel = std::path::Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(raw_path));
+        #[cfg(not(unix))]
+        let rel = std::path::Path::new(std::str::from_utf8(raw_path).map_err(|_| "untracked file path is not UTF-8")?);
+        let display = String::from_utf8_lossy(raw_path);
         let full = dir.join(rel);
-        let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("could not inspect untracked file {rel}: {e}"))?;
+        let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("could not inspect untracked file {display}: {e}"))?;
         if meta.file_type().is_symlink() {
             hash.update(b"L:");
-            let target = std::fs::read_link(&full).map_err(|e| format!("could not read symlink {rel}: {e}"))?;
+            let target = std::fs::read_link(&full).map_err(|e| format!("could not read symlink {display}: {e}"))?;
+            #[cfg(unix)]
+            hash.update(std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str()));
+            #[cfg(not(unix))]
             hash.update(target.to_string_lossy().as_bytes());
         } else if meta.is_file() {
             hash.update(b"F:");
-            let mut file = std::fs::File::open(&full).map_err(|e| format!("could not read untracked file {rel}: {e}"))?;
+            let mut file = std::fs::File::open(&full).map_err(|e| format!("could not read untracked file {display}: {e}"))?;
             let mut buf = [0u8; 16384];
             loop {
-                let n = file.read(&mut buf).map_err(|e| format!("could not read untracked file {rel}: {e}"))?;
+                let n = file.read(&mut buf).map_err(|e| format!("could not read untracked file {display}: {e}"))?;
                 if n == 0 { break; }
                 hash.update(&buf[..n]);
             }

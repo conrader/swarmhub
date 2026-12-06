@@ -179,7 +179,7 @@ pub struct Runtime {
     pub(crate) provider: Option<String>,
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    model_id: Option<String>,
+    pub(crate) model_id: Option<String>,
     /// The agent program's short name for people ("Claude" for Claude Code): the catalog's, or the one the
     /// workspace knows for the program.
     #[serde(default, skip_serializing_if = "Option::is_none")]

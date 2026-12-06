@@ -861,26 +861,37 @@ fn check_key(helper_key: &str) -> String {
     format!("review_check:{helper_key}")
 }
 
+fn review_marker_key(helper_key: &str) -> String {
+    format!("review_helper:{helper_key}")
+}
+
 fn valid_fingerprint(text: &str) -> bool {
     (1..=300).contains(&text.len()) && text.chars().all(|c| !c.is_control())
 }
 
 fn save_check(db: &rusqlite::Connection, helper_key: &str, fingerprint: &str, folder: &str) -> rusqlite::Result<()> {
+    db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,'1')", [review_marker_key(helper_key)])?;
     db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![check_key(helper_key), fingerprint])?;
     db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![format!("review_dir:{helper_key}"), folder])?;
     Ok(())
 }
 
 fn saved_check_strict(db: &rusqlite::Connection, helper_key: &str) -> rusqlite::Result<Option<(String, String)>> {
+    let marker: Option<String> = db
+        .query_row("SELECT value FROM bot_state WHERE key=?1", [review_marker_key(helper_key)], |row| row.get(0))
+        .optional()?;
     let check: Option<String> = db
         .query_row("SELECT value FROM bot_state WHERE key=?1", [check_key(helper_key)], |row| row.get(0))
         .optional()?;
-    let Some(check) = check else {
-        return Ok(None);
-    };
     let dir: Option<String> = db
         .query_row("SELECT value FROM bot_state WHERE key=?1", [format!("review_dir:{helper_key}")], |row| row.get(0))
         .optional()?;
+    if marker.is_none() && check.is_none() && dir.is_none() {
+        return Ok(None);
+    }
+    let Some(check) = check.filter(|c| !c.is_empty()) else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
     let Some(dir) = dir.filter(|d| !d.is_empty()) else {
         return Err(rusqlite::Error::InvalidQuery);
     };
@@ -888,16 +899,55 @@ fn saved_check_strict(db: &rusqlite::Connection, helper_key: &str) -> rusqlite::
 }
 
 /// The fingerprint and the folder kept for a review helper.
+#[cfg(test)]
 fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<(String, String)> {
-    let get = |key: String| -> Option<String> {
-        db.query_row("SELECT value FROM bot_state WHERE key=?1", [key], |row| row.get(0)).optional().ok().flatten()
-    };
-    Some((get(check_key(helper_key))?, get(format!("review_dir:{helper_key}"))?))
+    saved_check_strict(db, helper_key).ok().flatten()
 }
 
 /// Whether this launch is a review helper, whose verdict its author must read through the command.
+/// Fails closed (returns `true`) if review metadata is partially missing or unreadable.
 pub(crate) fn is_review(db: &rusqlite::Connection, helper_key: &str) -> bool {
-    saved_check(db, helper_key).is_some()
+    match saved_check_strict(db, helper_key) {
+        Ok(Some(_)) | Err(_) => true,
+        Ok(None) => false,
+    }
+}
+
+/// Resolves the author launch's actual AI provider from the real `journal` schema (`launch_template`, `launch_runtime`)
+/// and, when absent, the bot's configured template/model.
+fn author_provider(
+    db: &rusqlite::Connection,
+    key: &str,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> Result<Option<String>, String> {
+    let saved: Option<(Option<String>, Option<String>)> = db
+        .query_row("SELECT launch_template, launch_runtime FROM journal WHERE launch_key=?1", [key], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()
+        .map_err(|_| STORAGE)?;
+    let (saved_template, saved_runtime_json) = saved.unwrap_or((None, None));
+    let parsed_runtime: Option<crate::runtimes::Runtime> = saved_runtime_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str(json).ok());
+    if let Some(provider) = parsed_runtime
+        .as_ref()
+        .and_then(|rt| rt.provider.as_deref())
+        .and_then(normalize_provider)
+    {
+        return Ok(Some(provider));
+    }
+    let runtime_model = parsed_runtime.as_ref().and_then(|rt| rt.model_id.as_deref());
+    let bot = match crate::bots::of_launch(db, key) {
+        Ok(crate::bots::Who::Bot(bot)) => Some(bot),
+        _ => None,
+    };
+    let template_name = saved_template
+        .as_deref()
+        .or_else(|| bot.as_ref().map(|b| b.template.as_str()));
+    let model_id = runtime_model.or_else(|| bot.as_ref().map(|b| b.model.as_str()));
+    Ok(template_name.and_then(|t| effective_provider(t, model_id, templates, catalog)))
 }
 
 async fn start(
@@ -950,21 +1000,7 @@ async fn start(
         let db = stored(w.history.db())?;
         let out = crate::bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
         let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
-        let saved: Option<(Option<String>, Option<String>)> = db
-            .query_row("SELECT launch_template, launch_model FROM journal WHERE launch_key=?1", [&key], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()
-            .map_err(|_| STORAGE)?;
-        let (saved_template, saved_model) = saved.unwrap_or((None, None));
-        let (template_name, author_model) = match (saved_template, crate::bots::of_launch(&db, &key)) {
-            (Some(t), _) => (Some(t), saved_model),
-            (None, Ok(crate::bots::Who::Bot(bot))) => (Some(bot.template.clone()), Some(bot.model.clone())),
-            _ => (None, None),
-        };
-        let author = template_name
-            .as_deref()
-            .and_then(|t| effective_provider(t, author_model.as_deref(), &templates, &catalog));
+        let author = author_provider(&db, &key, &templates, &catalog)?;
         let mut allowed: Vec<Tier> = Vec::new();
         if let Some(ref p) = loaded_policy {
             if let Ok(easy) = p.tier(Difficulty::Easy) {
@@ -1018,7 +1054,8 @@ async fn start(
             }
             let reviews_folder = cli::reviews_dir(w.history.file());
             let (brief, file) = cli::ReviewFile::reserve(&reviews_folder, &task, &diff)?;
-            let isolated_cwd = reviews_folder
+            let isolated_cwd = file
+                .dir()
                 .to_str()
                 .ok_or("The reviews folder path is not UTF-8.")?
                 .to_owned();
@@ -1178,7 +1215,10 @@ async fn start(
             .to_str()
             .ok_or("The workspace data directory must have a UTF-8 path.")?;
         let approval_socket = crate::approvals::socket_path(&w.history);
-        let vault_session = w.vault.as_ref().and_then(|vault| vault.session(&helper_key, &terminal_name));
+        let is_review_helper = review_file.is_some();
+        let vault_session = (!is_review_helper)
+            .then(|| w.vault.as_ref().and_then(|vault| vault.session(&helper_key, &terminal_name)))
+            .flatten();
         let launched = w
             .core
             .launch(
@@ -1186,7 +1226,7 @@ async fn start(
                 core::LaunchSource::Template(template_name, message),
                 core::LaunchEnv {
                     key: &helper_key,
-                    auto_mode,
+                    auto_mode: if is_review_helper { false } else { auto_mode },
                     review_every_tool,
                     journal,
                     approval_socket: approval_socket.to_str().unwrap_or_default(),
@@ -1533,9 +1573,28 @@ mod tests {
             saved_check_strict(&db, &admitted.key).unwrap(),
             Some(("head=abc tree=def".into(), "/work/repo".into()))
         );
-        // Corrupting/removing the directory row makes strict read fail closed instead of returning an empty path.
+        // Corrupting/removing either the directory row or fingerprint row makes BOTH strict read AND is_review fail closed.
         db.execute("DELETE FROM bot_state WHERE key=?1", [format!("review_dir:{}", admitted.key)]).unwrap();
         assert!(saved_check_strict(&db, &admitted.key).is_err());
+        assert!(is_review(&db, &admitted.key));
+        db.execute("DELETE FROM bot_state WHERE key=?1", [check_key(&admitted.key)]).unwrap();
+        assert!(saved_check_strict(&db, &admitted.key).is_err());
+        assert!(is_review(&db, &admitted.key));
+    }
+
+    #[test]
+    fn author_provider_reads_real_journal_schema_including_opencode_runtime() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let key = crate::bots::testing::session(&history, "Main", "t8");
+        let db = history.db().unwrap();
+        // Store a serialized OpenCode runtime pointing to Anthropic in journal.launch_runtime.
+        db.execute(
+            "UPDATE journal SET launch_template='swarmhub-opencode', launch_runtime=?1 WHERE launch_key=?2",
+            params![r#"{"harness":"OpenCode","provider":"anthropic","model":"Claude Sonnet","model_id":"anthropic/claude-sonnet-4"}"#, &key],
+        )
+        .unwrap();
+        assert_eq!(author_provider(&db, &key, &[codex], &catalog).unwrap().as_deref(), Some("anthropic"));
     }
 
     #[test]
