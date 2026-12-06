@@ -144,14 +144,25 @@ async fn spawn_retrying(command: &mut tokio::process::Command) -> std::io::Resul
     }
 }
 
-/// Effective POSIX username of this workspace process, resolved from `geteuid()`/`getpwuid` (never from `USER`/`LOGNAME`).
+/// Effective POSIX username of this workspace process, resolved thread-safely via `geteuid()`/`getpwuid_r`
+/// (never from `USER`/`LOGNAME`).
 pub(crate) fn current_user() -> Option<String> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut text = vec![0 as libc::c_char; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: each pointer is to a live buffer of the size given, and `pw_name` is read only when `getpwuid_r` succeeds.
     let name = unsafe {
-        let pw = libc::getpwuid(libc::geteuid());
-        if pw.is_null() || (*pw).pw_name.is_null() {
+        let status = libc::getpwuid_r(
+            libc::geteuid(),
+            entry.as_mut_ptr(),
+            text.as_mut_ptr(),
+            text.len(),
+            &mut found,
+        );
+        if status != 0 || found.is_null() || (*found).pw_name.is_null() {
             return None;
         }
-        std::ffi::CStr::from_ptr((*pw).pw_name).to_str().ok()?.trim().to_owned()
+        std::ffi::CStr::from_ptr((*found).pw_name).to_str().ok()?.trim().to_owned()
     };
     (!name.is_empty()
         && name.len() <= 64
@@ -201,7 +212,7 @@ async fn output_of(program: &Path, args: &[&str], target: Option<&DockerTarget>)
 pub(crate) fn classify_docker_error(host: &str, stderr: &str, user: Option<String>) -> ProbeIssue {
     let lower = stderr.to_ascii_lowercase();
     let local_unix = host.starts_with("unix://");
-    if lower.contains("permission denied") || lower.contains("eacces") {
+    if local_unix && (lower.contains("permission denied") || lower.contains("eacces")) {
         ProbeIssue::PermissionDenied {
             host: host.to_owned(),
             user,
@@ -1137,5 +1148,17 @@ mod tests {
         })
         .await
         .expect("timed-out Docker probe child was still present");
+    }
+
+    #[test]
+    fn ssh_permission_denied_is_not_classified_as_local_socket_permission_issue() {
+        assert_eq!(
+            classify_docker_error("ssh://user@host", "Permission denied (publickey).", Some("swarmhub".into())),
+            ProbeIssue::Unavailable
+        );
+        assert!(matches!(
+            classify_docker_error("unix:///var/run/docker.sock", "permission denied while trying to connect", Some("swarmhub".into())),
+            ProbeIssue::PermissionDenied { .. }
+        ));
     }
 }
