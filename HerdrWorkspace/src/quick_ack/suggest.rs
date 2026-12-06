@@ -93,15 +93,14 @@ async fn suggest(
         return None;
     }
     let key = (resolved.bot_id.clone(), request.last_id.clone());
-    if let Some(done) = cache.get(&key) {
-        return done;
-    }
-    let mission = mission_text(request, &resolved)?;
-    let Ok(_slot) = SLOTS.try_acquire() else { return None };
-    let (system, stdin) = prompt(&resolved.bot_name, &mission, request);
-    let line = spawn(resolved, system, stdin).await.and_then(|l| tidy(&l));
-    cache.put(key, line.clone());
-    line
+    cache
+        .deduplicated(key, async move || {
+            let mission = mission_text(request, &resolved)?;
+            let Ok(_slot) = SLOTS.try_acquire() else { return None };
+            let (system, stdin) = prompt(&resolved.bot_name, &mission, request);
+            Some(spawn(resolved, system, stdin).await.and_then(|l| tidy(&l)))
+        })
+        .await
 }
 
 pub(super) async fn route(
@@ -291,5 +290,46 @@ mod tests {
         let _held = SLOTS.try_acquire_many(4).unwrap();
         let got = suggest(Some(resolved("")), &request(), &Cache::default(), async |_, _, _| Some("x".into())).await;
         assert_eq!(got, None);
+    }
+
+    #[tokio::test]
+    async fn concurrent_suggestions_for_same_last_id_share_one_model_call() {
+        let _serial = crate::quick_ack::tests::SERIAL.lock().await;
+        let cache = std::sync::Arc::new(Cache::default());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let c1 = cache.clone();
+        let n1 = calls.clone();
+        let e1 = entered.clone();
+        let r1 = release.clone();
+        let first = tokio::spawn(async move {
+            suggest(Some(resolved("")), &request(), &c1, async move |_, _, _| {
+                n1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                e1.notify_one();
+                r1.notified().await;
+                Some("Ship it now.".into())
+            })
+            .await
+        });
+
+        entered.notified().await;
+        let c2 = cache.clone();
+        let n2 = calls.clone();
+        let second = tokio::spawn(async move {
+            suggest(Some(resolved("")), &request(), &c2, async move |_, _, _| {
+                n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("Duplicate.".into())
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let (a, b) = tokio::join!(first, second);
+        assert_eq!(a.unwrap().as_deref(), Some("Ship it now."));
+        assert_eq!(b.unwrap().as_deref(), Some("Ship it now."));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -413,12 +413,49 @@ pub(crate) struct Resolved {
 }
 
 /// The sentences already given, by (bot, message): a retried request never runs the CLI twice. A failure is kept too.
+/// Concurrent requests for the same key share one in-flight model call instead of launching duplicates.
 #[derive(Default)]
-pub(crate) struct Cache(Mutex<VecDeque<((String, String), Option<String>)>>);
+pub(crate) struct Cache {
+    done: Mutex<VecDeque<((String, String), Option<String>)>>,
+    inflight: Mutex<
+        std::collections::HashMap<
+            (String, String),
+            tokio::sync::watch::Receiver<Option<Option<String>>>,
+        >,
+    >,
+}
+
+enum CacheClaim {
+    Hit(Option<String>),
+    Wait(tokio::sync::watch::Receiver<Option<Option<String>>>),
+    Lead(tokio::sync::watch::Sender<Option<Option<String>>>),
+}
+
+struct InflightGuard<'a> {
+    cache: &'a Cache,
+    key: (String, String),
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.cache.inflight_lock().remove(&self.key);
+    }
+}
 
 impl Cache {
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<((String, String), Option<String>)>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.done.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn inflight_lock(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        std::collections::HashMap<
+            (String, String),
+            tokio::sync::watch::Receiver<Option<Option<String>>>,
+        >,
+    > {
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn get(&self, key: &(String, String)) -> Option<Option<String>> {
         self.lock().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
@@ -431,6 +468,52 @@ impl Cache {
         items.push_back((key, value));
         while items.len() > CACHE_SIZE {
             items.pop_front();
+        }
+    }
+    fn claim(&self, key: &(String, String)) -> CacheClaim {
+        let done = self.lock();
+        if let Some((_, value)) = done.iter().find(|(k, _)| k == key) {
+            return CacheClaim::Hit(value.clone());
+        }
+        let mut inflight = self.inflight_lock();
+        if let Some(rx) = inflight.get(key) {
+            return CacheClaim::Wait(rx.clone());
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        inflight.insert(key.clone(), rx);
+        CacheClaim::Lead(tx)
+    }
+    pub(super) async fn deduplicated(
+        &self,
+        key: (String, String),
+        work: impl AsyncFnOnce() -> Option<Option<String>>,
+    ) -> Option<String> {
+        match self.claim(&key) {
+            CacheClaim::Hit(value) => value,
+            CacheClaim::Wait(mut rx) => {
+                if let Ok(guard) = rx.wait_for(|v| v.is_some()).await {
+                    guard.clone().flatten()
+                } else {
+                    self.get(&key).flatten()
+                }
+            }
+            CacheClaim::Lead(tx) => {
+                let _guard = InflightGuard {
+                    cache: self,
+                    key: key.clone(),
+                };
+                match work().await {
+                    Some(value) => {
+                        self.put(key, value.clone());
+                        let _ = tx.send(Some(value.clone()));
+                        value
+                    }
+                    None => {
+                        let _ = tx.send(Some(None));
+                        None
+                    }
+                }
+            }
         }
     }
     #[cfg(test)]
@@ -447,14 +530,13 @@ pub(crate) async fn answer(
 ) -> Option<String> {
     let resolved = resolved?;
     let key = (resolved.bot_id.clone(), request.message_id.clone());
-    if let Some(done) = cache.get(&key) {
-        return done;
-    }
-    let Ok(_slot) = SLOTS.try_acquire() else { return None };
-    let (system, stdin) = prompt(&resolved.bot_name, request);
-    let sentence = spawn(resolved, system, stdin).await;
-    cache.put(key, sentence.clone());
-    sentence
+    cache
+        .deduplicated(key, async move || {
+            let Ok(_slot) = SLOTS.try_acquire() else { return None };
+            let (system, stdin) = prompt(&resolved.bot_name, request);
+            Some(spawn(resolved, system, stdin).await)
+        })
+        .await
 }
 
 fn resolve(w: &Workspace, templates: &[crate::core::Template], id: &str) -> Result<Option<Resolved>, ApiError> {
@@ -874,5 +956,46 @@ mod tests {
         })
         .await;
         assert_eq!((got, calls.into_inner()), (None, 0));
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_for_same_message_share_one_model_call() {
+        let _serial = SERIAL.lock().await;
+        let cache = std::sync::Arc::new(Cache::default());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let c1 = cache.clone();
+        let n1 = calls.clone();
+        let e1 = entered.clone();
+        let r1 = release.clone();
+        let first = tokio::spawn(async move {
+            answer(Some(resolved()), &request(0, Status::Queued), &c1, async move |_, _, _| {
+                n1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                e1.notify_one();
+                r1.notified().await;
+                Some("Shared answer.".into())
+            })
+            .await
+        });
+
+        entered.notified().await;
+        let c2 = cache.clone();
+        let n2 = calls.clone();
+        let second = tokio::spawn(async move {
+            answer(Some(resolved()), &request(0, Status::Queued), &c2, async move |_, _, _| {
+                n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("Duplicate answer.".into())
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let (a, b) = tokio::join!(first, second);
+        assert_eq!(a.unwrap().as_deref(), Some("Shared answer."));
+        assert_eq!(b.unwrap().as_deref(), Some("Shared answer."));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

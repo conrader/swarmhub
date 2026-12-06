@@ -176,7 +176,7 @@ impl ModelTarget {
 #[serde(deny_unknown_fields)]
 pub struct Runtime {
     harness: String,
-    provider: Option<String>,
+    pub(crate) provider: Option<String>,
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_id: Option<String>,
@@ -200,7 +200,7 @@ fn short_name(harness: &str) -> Option<String> {
 #[serde(deny_unknown_fields)]
 pub struct ModelChoice {
     pub id: String,
-    provider: String,
+    pub(crate) provider: String,
     label: String,
 }
 

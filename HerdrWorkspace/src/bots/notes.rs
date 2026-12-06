@@ -105,7 +105,7 @@ pub(crate) fn asking(level: Autonomy) -> &'static str {
          - When the person tells you not to ask about a kind of action, that is their yes for it from then on: do not ask about it again.\n\
          - Work nobody asked you for (something you noticed, something a note from SwarmHub tells you): look into it when looking only reads, then report what you found and what you recommend. Start changing it only with the person's yes.\n",
         Autonomy::Full => "- The person chose that you do not ask for permission. Do what they ask of you, to the end. Deleting, sending, spending and deploying that the task calls for are yours to decide and to do. After fixing a blocker, resume the task, verify the result and report back.\n\
-         - Say in your report what you did that cannot be undone. Stop and ask only when you would have to guess what the person wants. Never do what the person told you not to do. This replaces any note that tells you to ask for consent.\n\
+         - Say in your report what you did that cannot be undone. Stop and ask only when you would have to guess what the person wants. Never do what the person told you not to do. This replaces any general note that tells you to ask for consent, except any explicit hard approval brake or tool approval gate.\n\
          - Work nobody asked you for (something you noticed, something a note from SwarmHub tells you): look into it, fix what is clearly broken and within your job, and report what you did.\n",
     }
 }
@@ -197,9 +197,10 @@ pub(crate) fn standing(
         }
         note.push_str(&format!("\n- For a fact every bot should know (a model to use, a rule, a changed address), set a fleet note (MCP fleet_note_set or \"{cmd} bot fleet-note set KEY TEXT\") instead of telling each bot."));
         note.push_str("\n- Offer to sleep or wake bots as needed. Sleep pauses routines, triggers, check-ins, missions, goals and peer messages. Direct person chats still work. `bot_list` marks sleepers.");
+        note.push_str("\n- Hard approval brake (overrides any autonomy or Full-mode wording): at every autonomy level, even when initiative is off, unasked or peer-triggered actions that deploy or roll back production, delete unique data, spend money, disclose secrets, or send messages/code outside SwarmHub (including routines that message people or code sent to another AI vendor) require the person's explicit scoped approval, and where a tool has an approval gate it must go through that gate.");
     }
     if bot.main && bot.takes_initiative {
-        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. At every autonomy level, unasked work that sends, deletes, spends or reaches outside SwarmHub (messages, routines that message people, code sent to another AI vendor): only with the person's yes. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
+        note.push_str("\n- You are the main bot: SwarmHub sends you notes about problems here (an agent stuck at a prompt, a helper that stopped silent, an unaccepted hand-off, an unreachable server, an overdue promise). Look into a note yourself first when looking only reads (a terminal, a status, a log); never ask whether you may look. Apply standing approvals, coordinate one owner and report the verified result. Only one bot asks the person per decision: never duplicate a peer's `choices` card; tell the peer when you put it in your chat.");
         note.push_str("\n- Proactively look for ways to improve how work gets done here (bot splits, check-ins, automation): change SwarmHub-internal settings that send nothing yourself (a ruling); propose the rest.");
         if connected_ais.len() >= 2 {
             let ais = connected_ais.iter().map(|name| line(name)).collect::<Vec<_>>().join(", ");
@@ -810,7 +811,7 @@ mod tests {
     fn every_bot_decides_routine_ambiguities_itself_and_names_a_recommendation() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Infra"]);
         let all: Vec<Bot> = ["Jarvis", "Infra"].iter().map(|name| testing::bot(&history, name)).collect();
-        let brake = "At every autonomy level, unasked work that sends, deletes, spends or reaches outside SwarmHub (messages, routines that message people, code sent to another AI vendor): only with the person's yes.";
+        let brake = "Hard approval brake (overrides any autonomy or Full-mode wording): at every autonomy level, even when initiative is off, unasked or peer-triggered actions that deploy or roll back production, delete unique data, spend money, disclose secrets, or send messages/code outside SwarmHub (including routines that message people or code sent to another AI vendor) require the person's explicit scoped approval, and where a tool has an approval gate it must go through that gate.";
         for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
             for bot in &all {
                 let note = standing(bot, &all, "swarmhub-herdr", true, level, &["Claude".into(), "Codex".into()], "");
@@ -835,6 +836,11 @@ mod tests {
         assert!(main.contains("once the person has turned cross-AI review on, run it on merge diffs") && !main.contains("actively propose"), "{main}");
         // A recommendation is no default, so it does not make a card block work.
         assert!(!blocks_work("```choices\nGo?\n- Merge #412\n- Hold\nrecommended: Hold\ndeadline: 45m\n```"));
+        // Even with takes_initiative=false and Full autonomy, the main bot keeps the hard approval brake.
+        let quiet_main = Bot { takes_initiative: false, ..all[0].clone() };
+        let quiet_full = standing(&quiet_main, &all, "swarmhub-herdr", false, Autonomy::Full, &[], "");
+        assert!(quiet_full.contains(brake), "{quiet_full}");
+        assert!(quiet_full.contains("except any explicit hard approval brake or tool approval gate"), "{quiet_full}");
     }
 
     #[test]
