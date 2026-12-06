@@ -92,6 +92,13 @@ elif args[0] == "ps":
         tags = json.loads(path.read_text())["Config"]["Labels"]
         if tags.get(key) == workspace:
             print(tags["io.swarmhub.browser.bot"])
+elif args[:2] in (["network", "ls"], ["volume", "ls"]):
+    prefix, key, workspace = values("--filter")[0].split("=", 2)
+    assert prefix == "label"
+    for path in objects.glob(args[0] + "-*.json"):
+        obj = json.loads(path.read_text())
+        if obj["Labels"].get(key) == workspace:
+            print(obj.get("Id", obj["Name"]))
 elif args[0] == "start":
     path, obj = load("container", args[-1])
     obj["State"]["Running"] = True

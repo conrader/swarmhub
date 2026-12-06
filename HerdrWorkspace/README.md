@@ -102,13 +102,37 @@ workspace data directory when running the CLI. This directory defaults to
 `~/.local/state/swarmhub-herdr`; if the service uses `SWARMHUB_DATA_DIR` or
 `XDG_STATE_HOME`, match that setting in the terminal.
 
-`enable` without a selection flag reuses the saved selection, or detects Docker
-on first use. To change it, run `enable` again with a selection flag. Status and
-startup reject a changed daemon fingerprint. Named contexts must still point to
-the saved socket. Supported contexts use a local Unix socket without TLS. TCP,
-SSH, and contexts with TLS settings are refused. Docker retains its usual registry
-authentication through the saved config directory. Credential helpers must be
-available to the service account.
+`enable` without a selection flag reuses the saved selection or detects Docker
+on first use. To change it, first disable Browser Box. The workspace permits the
+change only when it can verify the original daemon and finds no workspace
+containers, networks, profiles, or cleanup journal entries that still use it.
+Disabling preserves profiles. Restore the original daemon to use those profiles
+or finish cleanup. If a named context was retargeted, restore its original socket
+for normal use. Cleanup uses the saved socket and verifies its daemon identity.
+
+Settings → Servers → Browser Box shows the workspace data directory and the
+command for choosing a Docker context on the server. For rootful Docker, the
+confirmation identifies the Docker target and the server checks that exact daemon
+when applying the approval. Docker retains its usual registry authentication
+through the saved config directory. Credential helpers must be available to the
+service account.
+
+**Before upgrading a workspace that used TCP, SSH, or Docker TLS**, keep the prior
+server binary, original Docker environment and workspace directory available.
+Use that version against the original daemon to disable Browser Box, finish any
+pending cleanup, and back up the profiles before attempting to move them to a
+local Unix socket. If an upgrade has already happened, use the prior version
+with the same workspace data and original Docker environment for those steps.
+The new version refuses unverified legacy bindings and preserves the saved
+selection and journal. Keep the existing deployment on the prior version until
+the migration can be verified.
+
+New launchd and Linux user services pin the workspace data and config roots.
+macOS `service remove` gets those roots from the installed job and preserves the
+installed files if browser cleanup fails. Before removing a Linux unit, run
+`swarmhub-herdr service browser disable` with `SWARMHUB_DATA_DIR` set to the
+running service's data root and wait for cleanup to succeed. For existing Linux
+units, use the Browser Box status in the app to confirm that root.
 
 ### First-time questions
 

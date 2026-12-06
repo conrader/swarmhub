@@ -62,6 +62,32 @@ pub(super) fn pending(data: &Path) -> Result<Vec<String>, String> {
         .map_err(error)
 }
 
+pub(super) fn daemons(data: &Path) -> Result<Vec<String>, String> {
+    if !initialized(data)? {
+        return Ok(Vec::new());
+    }
+    let conn = db(data)?;
+    let mut list = conn.prepare("SELECT DISTINCT daemon FROM browser_box_cleanup").map_err(error)?;
+    list.query_map([], |row| row.get(0))
+        .map_err(error)?
+        .collect::<Result<_, _>>()
+        .map_err(error)
+}
+
+/// Keep the daemon binding even if a spawned Chrome CLI creates its container after
+/// the bridge or CLI exits. An existing box cleanup obligation takes precedence.
+pub(super) fn remember_binding(data: &Path, bot: &str, daemon: &str) -> Result<(), String> {
+    db(data)?.execute(
+        "INSERT INTO browser_box_cleanup(bot,daemon,pending) VALUES(?1,?2,0) ON CONFLICT(bot) DO NOTHING",
+        params![bot, daemon],
+    ).map_err(error)?;
+    if record(data, bot)?.is_some_and(|row| row.daemon == daemon && !row.deleted) {
+        Ok(())
+    } else {
+        Err("The browser cleanup journal cannot use this Docker binding for the bot.".into())
+    }
+}
+
 /// Record the compensating action before issuing the first Docker mutation.
 pub(super) fn begin(
     data: &Path,

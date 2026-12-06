@@ -4,6 +4,7 @@ Run with python3 tests/browser_docker_selection_smoke.py /path/to/candidate.
 Only the browser setup CLI runs. The fake Docker never opens a socket.
 """
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -30,7 +31,7 @@ case "$1" in
         test "$DOCKER_CONTEXT" = work && test -z "${DOCKER_HOST+x}"
         printf 'work\n%s\nfalse\n{}\n' "$(cat "$HOME/context-host")"
         ;;
-    info|image|pull)
+    info|image|pull|ps)
         test "$DOCKER_HOST" = unix:///approved.sock && test -z "${DOCKER_CONTEXT+x}"
         printf '%s\n' "$1" >> "$HOME/trace"
         if [ "$1" = info ]; then printf '%s\n[]\n' "$(cat "$HOME/daemon-id")"; fi
@@ -86,6 +87,25 @@ esac
         assert "context endpoint has changed" in refused and "retargeted.sock" not in refused
         assert (home / "trace").read_text() == trace, "retargeting must be refused before info"
         assert json.loads(saved.read_text()) == settings
+        # The saved socket remains usable for cleanup after the context was edited.
+        disabled = browser(service_env, "disable")
+        assert disabled["enabled"] is False
+        assert "context endpoint has changed" in disabled["isolates"]
+        assert (home / "trace").read_text().endswith("info\ninfo\nps\n")
+        assert json.loads(saved.read_text())["docker"] == settings["docker"]
+
+        (home / "context-host").write_text("unix:///approved.sock\n")
+        # An older TCP binding cannot be overwritten by explicitly choosing local Docker.
+        legacy = home / "legacy-state"
+        legacy.mkdir()
+        old_id = hashlib.sha256(b"default\0tcp://legacy:2376\0legacy\0false").hexdigest()
+        legacy_config = {"enabled": False, "runtime": "Docker", "rootful_ok": True, "daemon": old_id}
+        legacy_file = legacy / "browser-box.json"
+        legacy_file.write_text(json.dumps(legacy_config))
+        legacy_env = {**terminal_env, "SWARMHUB_DATA_DIR": str(legacy)}
+        refused = browser(legacy_env, "enable", "--docker-context", "work", "--allow-rootful", ok=False)
+        assert "previous workspace server" in refused["error"]
+        assert json.loads(legacy_file.read_text()) == legacy_config
         print("Docker browser selection smoke: ok")
 
 

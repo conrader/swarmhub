@@ -67,6 +67,8 @@ import Testing
                 "SETUP_LINGER_FILE": home.appendingPathComponent("linger").path,
                 "SETUP_STARTED": home.appendingPathComponent("started").path,
                 "SETUP_SYSTEMD": systemd ? "yes" : "no",
+                "SWARMHUB_DATA_DIR": home.appendingPathComponent("workspace % state").path,
+                "XDG_CONFIG_HOME": home.appendingPathComponent("workspace config").path,
                 "DOCKER_CONTEXT": "fixture-context", "DOCKER_HOST": "unix:///fixture.sock",
                 "DOCKER_CONFIG": home.appendingPathComponent("docker-config").path,
                 "DOCKER_CERT_PATH": home.appendingPathComponent("docker-certs").path
@@ -183,6 +185,8 @@ import Testing
             let unit = try String(contentsOf: remote.unit, encoding: .utf8)
             #expect(unit.contains(#"Environment="PATH=%h/.local/bin:%h/.npm-global/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin""#))
             #expect(unit.contains("ExecStart=%h/.local/bin/swarmhub-herdr service run"))
+            #expect(unit.contains("Environment=\"SWARMHUB_DATA_DIR=\(remote.home.path)/workspace %% state\""))
+            #expect(unit.contains("Environment=\"XDG_CONFIG_HOME=\(remote.home.path)/workspace config\""))
             #expect(!unit.contains("DOCKER_") && !unit.contains("fixture-context"))
             let retry = try remote.setup(occupied: true, ownPort: 8787)
             #expect(retry.status == 0, Comment(rawValue: retry.stderr))

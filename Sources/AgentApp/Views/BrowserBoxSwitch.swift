@@ -19,6 +19,12 @@ import SwiftUI
     @Published var problem: String?
     @Published private(set) var note: String?
     @Published var confirmingRootful = false
+    private var rootfulApproval: (daemon: String, target: String)?
+
+    var rootfulMessage: String {
+        guard let approval = rootfulApproval else { return Self.rootfulQuestion }
+        return Self.rootfulQuestion + "\n\nDocker target: \(approval.target) · \(approval.daemon.prefix(12))"
+    }
     /// The bot the person picked as the browser bot, waiting for their yes (`confirmBrowserBot`).
     @Published private(set) var proposedBrowserBot: String?
     /// The store's client for the server, set once a view is mounted.
@@ -42,16 +48,32 @@ import SwiftUI
         if status == nil, !hidden { await load() }
         if hidden { problem = Self.olderServer; return }
         guard let status else { return }
-        if on, status.rootful { confirmingRootful = true; return }
-        await send(on: on, allowRootful: false)
+        if on, status.rootful {
+            askRootful(status)
+            return
+        }
+        await send(on: on, approvedDaemon: nil)
+    }
+
+    private func askRootful(_ observed: HerdrClient.BrowserBoxServer) {
+        guard let daemon = observed.daemon, let target = observed.dockerTarget else {
+            problem = "This server did not report a verified Docker target. Update the server or enable Browser Box from its terminal with an explicit Docker selection."
+            return
+        }
+        rootfulApproval = (daemon, target)
+        confirmingRootful = true
     }
 
     func confirmRootful() async {
-        confirmingRootful = false
-        await send(on: true, allowRootful: true)
+        guard !busy, let approval = rootfulApproval else { return }
+        cancelRootful()
+        await send(on: true, approvedDaemon: approval.daemon)
     }
 
-    func cancelRootful() { confirmingRootful = false }
+    func cancelRootful() {
+        confirmingRootful = false
+        rootfulApproval = nil
+    }
 
     // MARK: Browser bot
 
@@ -98,18 +120,22 @@ import SwiftUI
         ([bot.name] + [bot.mission].compactMap { $0 }).contains { $0.range(of: "browser", options: .caseInsensitive) != nil }
     }
 
-    private func send(on: Bool, allowRootful: Bool) async {
+    private func send(on: Bool, approvedDaemon: String?) async {
         busy = true
         defer { busy = false }
         do {
-            status = try await client().setBrowserBox(enabled: on, allowRootful: allowRootful)
+            status = try await client().setBrowserBox(enabled: on, approvedDaemon: approvedDaemon)
             note = on ? Self.turnedOn : Self.turnedOff
         } catch BrowserBox.Failure.notOnServer {
             hidden = true
             problem = Self.olderServer
-        } catch HerdrClient.Failure.http(409, let why) where on && !allowRootful && BrowserBox.isRootfulRefusal(why) {
-            // Docker turned out to run as root after all: the same question as for a status that said so.
-            confirmingRootful = true
+        } catch HerdrClient.Failure.http(409, let why) where on && approvedDaemon == nil && BrowserBox.isRootfulRefusal(why) {
+            await load()
+            if let status, status.rootful {
+                askRootful(status)
+            } else if problem == nil {
+                problem = BrowserBox.inAppWords(why)
+            }
         } catch {
             problem = BrowserBox.inAppWords(error.localizedDescription)
         }
@@ -120,11 +146,11 @@ extension View {
     /// The question before turning the box on over rootful Docker.
     func browserBoxRootfulQuestion(_ model: BrowserBoxSwitch) -> some View {
         confirmationDialog("Turn on the Browser Box?",
-                           isPresented: Binding(get: { model.confirmingRootful }, set: { if !$0 { model.cancelRootful() } })) {
+                           isPresented: Binding(get: { model.confirmingRootful }, set: { model.confirmingRootful = $0 })) {
             Button("Turn On") { Task { await model.confirmRootful() } }
             Button("Cancel", role: .cancel) { model.cancelRootful() }
         } message: {
-            Text(BrowserBoxSwitch.rootfulQuestion)
+            Text(model.rootfulMessage)
         }
     }
 }
@@ -168,8 +194,17 @@ struct BrowserBoxServerBlock: View {
                         .disabled(model.busy || (!status.enabled && !status.canTurnOn))
                     if let advice = status.installAdvice, !status.enabled {
                         Text(advice).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    } else if let why = status.isolationProblem, status.runtime != nil {
+                    }
+                    if let why = status.isolationProblem, status.runtime != nil || status.workspaceData == nil {
                         Text(BrowserBox.inAppWords(why)).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let data = status.workspaceData, !status.enabled {
+                        DisclosureGroup("Choose a Docker context on the server") {
+                            Text("As the account running this server, set SWARMHUB_DATA_DIR to \(data) and run swarmhub-herdr service browser enable --docker-context NAME. Then refresh this status.")
+                                .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                            Button("Refresh Browser Box status") { Task { await model.load() } }
+                                .disabled(model.busy)
+                        }
                     }
                     BrowserBotPicker(server: server, model: model)
                     BrowserBoxSwitchNotes(model: model)

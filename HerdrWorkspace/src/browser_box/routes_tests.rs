@@ -333,7 +333,14 @@ async fn the_server_setting_turns_on_and_off() {
     assert_eq!(code, 409);
     assert!(refused["error"].as_str().unwrap().contains("root-equivalent access to this server."));
     assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "off");
-    let (code, on) = rig.post("/api/browser-box", json!({"enabled":true,"allow_rootful":true})).await;
+    for stale in [json!({"enabled":true,"allow_rootful":true}),
+                  json!({"enabled":true,"allow_rootful":true,"daemon":"replacement"})] {
+        assert_eq!(rig.post("/api/browser-box", stale).await.0, 409);
+        assert_eq!(rig.get("/api/browser-box").await.1["enabled"], false);
+    }
+    let (code, on) = rig.post("/api/browser-box", json!({
+        "enabled":true, "allow_rootful":true, "daemon":status["daemon"]
+    })).await;
     assert_eq!((code, on["enabled"].clone()), (200, json!(true)));
     assert_eq!(rig.get(&format!("/api/browser-boxes/{}", rig.bot)).await.1["state"], "stopped");
     let (code, off) = rig.post("/api/browser-box", json!({"enabled":false})).await;

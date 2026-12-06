@@ -1160,6 +1160,41 @@ fn job_port(job: &Path) -> Option<u16> {
         .ok()
 }
 
+/// Recover workspace roots from the installed job when removing it.
+fn removal_places(places: &Places, job_text: &str) -> Result<Places, Stop> {
+    let bad_job = || Stop::failed("Could not read the installed launch agent's workspace roots. Restore its plist before running service remove.");
+    let document = roxmltree::Document::parse_with_options(
+        job_text,
+        roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
+    ).map_err(|_| bad_job())?;
+    let dict = document.root_element().first_element_child()
+        .filter(|node| node.has_tag_name("dict")).ok_or_else(bad_job)?;
+    let vars = dict.children().find(|node| node.has_tag_name("key") && node.text() == Some("EnvironmentVariables"))
+        .and_then(|node| node.next_sibling_element())
+        .filter(|node| node.has_tag_name("dict")).ok_or_else(bad_job)?;
+    let get = |key| vars.children()
+        .find(|node| node.has_tag_name("key") && node.text() == Some(key))
+        .and_then(|node| node.next_sibling_element())
+        .filter(|node| node.has_tag_name("string"))
+        .and_then(|node| node.text())
+        .map(PathBuf::from);
+    let home = get("HOME").unwrap_or_else(|| places.home.clone());
+    let config = get("XDG_CONFIG_HOME").filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let data = get("SWARMHUB_DATA_DIR").unwrap_or_else(|| {
+        get("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state")).join("swarmhub-herdr")
+    });
+    if !home.is_absolute() || !data.is_absolute() {
+        return Err(bad_job());
+    }
+    Ok(Places {
+        token: config.join("swarmhub-herdr/token"),
+        templates: config.join("herdr-core/templates"),
+        agents: get("SWARMHUB_AGENT_CWD").unwrap_or_else(|| home.join("swarmhub-agents")),
+        exe: places.exe.clone(), home, data,
+    })
+}
+
 /// What is on this computer. Reads only.
 fn look(places: &Places, asked: &Asked, folders: &[PathBuf]) -> Value {
     let job = places.job(&asked.label);
@@ -1221,6 +1256,20 @@ async fn install(places: &Places, asked: &Asked) -> Result<Value, Stop> {
             "not_macos",
             "service install sets up a Mac. On Linux, start the server with `swarmhub-herdr service run` from whatever keeps your programs running.",
         ));
+    }
+    let job = places.job(&asked.label);
+    match fs::read_to_string(&job) {
+        Ok(text) => {
+            let previous = removal_places(places, &text)?;
+            if previous.data != places.data || previous.token != places.token {
+                return Err(Stop::failed(format!(
+                    "This launch agent uses workspace data at {} and an access key at {}. Match its SWARMHUB_DATA_DIR and XDG_CONFIG_HOME before reinstalling.",
+                    previous.data.display(), previous.token.display()
+                )));
+            }
+        }
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {}
+        Err(why) => return Err(Stop::failed(format!("Could not verify workspace roots in {}: {why}", job.display()))),
     }
     let port = asked.port.unwrap_or(DEFAULT_PORT);
     let mut did: Vec<String> = Vec::new();
@@ -1302,6 +1351,14 @@ async fn install(places: &Places, asked: &Asked) -> Result<Value, Stop> {
             settings.insert(name.to_owned(), value);
         }
     }
+    for (name, path) in [
+        ("SWARMHUB_DATA_DIR", places.data.as_path()),
+        ("XDG_CONFIG_HOME", places.token.parent().and_then(Path::parent)
+            .ok_or_else(|| Stop::failed("The workspace config directory is missing."))?),
+    ] {
+        let path = path.to_str().ok_or_else(|| Stop::failed("The workspace paths must be representable in the launch agent."))?;
+        settings.insert(name.to_owned(), path.to_owned());
+    }
     // A home folder that is not the account's own (a check's scratch home) has to be the job's too.
     if account(|entry| entry.pw_dir).is_some_and(|home| home != places.home) {
         settings.insert(
@@ -1309,7 +1366,6 @@ async fn install(places: &Places, asked: &Asked) -> Result<Value, Stop> {
             places.home.to_string_lossy().into_owned(),
         );
     }
-    let job = places.job(&asked.label);
     fs::create_dir_all(job.parent().unwrap_or(Path::new("/")))
         .and_then(|_| {
             write_private(
@@ -1425,7 +1481,13 @@ async fn remove(places: &Places, asked: &Asked) -> Result<Value, Stop> {
     let mut did: Vec<String> = Vec::new();
     let job = places.job(&asked.label);
     let was_loaded = job_state(&asked.label).is_some();
-    if was_loaded || job.exists() {
+    let installed = match fs::read_to_string(&job) {
+        Ok(text) => Some(removal_places(places, &text)?),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound && !was_loaded => None,
+        Err(why) => return Err(Stop::failed(format!("Could not read {} to identify its workspace: {why}", job.display()))),
+    };
+    let places = installed.as_ref().unwrap_or(places);
+    if was_loaded || installed.is_some() {
         let ended = end_agents(places).await;
         if ended > 0 {
             did.push(format!("Ended {ended} running bot agents."));
@@ -1436,7 +1498,8 @@ async fn remove(places: &Places, asked: &Asked) -> Result<Value, Stop> {
         did.push("Stopped the SwarmHub service.".into());
     }
     // With the bridge gone nothing would stop its browser boxes: they stop now.
-    did.extend(browser_boxes_on_remove(&places.data, &search_folders(&places.home)).await);
+    did.extend(browser_boxes_on_remove(&places.data, &search_folders(&places.home)).await
+        .map_err(|why| Stop::failed(format!("Service removal stopped before deleting the installed files. {why}")))?);
     // What the agent programs were told to trust on SwarmHub's word is taken back.
     did.extend(crate::first_time::undo(&places.data));
     if fs::remove_file(&job).is_ok() {
@@ -1473,12 +1536,9 @@ async fn remove(places: &Places, asked: &Asked) -> Result<Value, Stop> {
 }
 
 /// The line `service remove` says about browser boxes, if there were any to stop.
-async fn browser_boxes_on_remove(data: &Path, folders: &[PathBuf]) -> Option<String> {
-    match crate::browser_box::stop_all(data, folders).await {
-        Ok(0) => None,
-        Ok(count) => Some(format!("Stopped {count} browser box containers; bots keep their browser profiles.")),
-        Err(why) => Some(why),
-    }
+async fn browser_boxes_on_remove(data: &Path, folders: &[PathBuf]) -> Result<Option<String>, String> {
+    let count = crate::browser_box::stop_all(data, folders).await?;
+    Ok((count != 0).then(|| format!("Stopped {count} browser box containers; bots keep their browser profiles.")))
 }
 
 fn print(json: bool, result: Result<Value, Stop>) -> Result<(), Failed> {
@@ -1751,7 +1811,7 @@ async fn browser(
 ) -> Result<Value, Stop> {
     let mut words = args.iter().filter(|a| a.as_str() != "--json");
     let verb = words.next().map(String::as_str).unwrap_or_default();
-    use crate::browser_box::runtime::DockerTarget;
+    use crate::browser_box::{RootfulApproval, runtime::DockerTarget};
     let mut allow_rootful = false;
     let mut requested = None;
     while let Some(flag) = words.next() {
@@ -1775,7 +1835,9 @@ async fn browser(
     let data = &places.data;
     let said = match verb {
         "status" => Ok(crate::browser_box::setup_status(data, folders, image).await),
-        "enable" => crate::browser_box::enable_selected(data, folders, image, allow_rootful, requested.as_ref(), say).await,
+        "enable" => crate::browser_box::enable_selected(data, folders, image,
+            if allow_rootful { RootfulApproval::LocalCli } else { RootfulApproval::None },
+            requested.as_ref(), say).await,
         "disable" => crate::browser_box::disable(data, folders, image).await,
         _ => return Err(Stop::failed(BROWSER_USAGE)),
     };
@@ -2224,11 +2286,11 @@ mod tests {
     async fn service_remove_stops_browser_boxes_and_keeps_their_volumes() {
         let root = tempfile::tempdir().unwrap();
         let folders = fake_runtime(root.path(), "docker", "");
-        assert_eq!(browser_boxes_on_remove(&places(root.path()).data, &folders).await, None);
+        assert_eq!(browser_boxes_on_remove(&places(root.path()).data, &folders).await.unwrap(), None);
         assert_eq!(log_of(root.path()), "");
         browser_run(root.path(), &folders, PUBLISHED, &["enable", "--allow-rootful"]).await.unwrap();
         seed_browser_pair(root.path(), &folders).await;
-        let said = browser_boxes_on_remove(&places(root.path()).data, &folders).await;
+        let said = browser_boxes_on_remove(&places(root.path()).data, &folders).await.unwrap();
         assert_eq!(said.as_deref(), Some("Stopped 2 browser box containers; bots keep their browser profiles."));
         let log = log_of(root.path());
         assert_eq!(log.lines().filter(|l| l.starts_with("stop ")).count(), 2, "{log}");
@@ -2332,6 +2394,23 @@ mod tests {
             fs::read_to_string(&codex).unwrap(),
             "---\ncommand: codex --my-own-way\n---\n"
         );
+    }
+
+    #[test]
+    fn removal_recovers_workspace_roots_from_the_installed_job() {
+        let caller = places(Path::new("/caller"));
+        let settings = BTreeMap::from([
+            ("HOME".to_owned(), "/job-home".to_owned()),
+            ("XDG_CONFIG_HOME".to_owned(), "/job config & data".to_owned()),
+            ("XDG_STATE_HOME".to_owned(), "/old-state".to_owned()),
+            ("SWARMHUB_DATA_DIR".to_owned(), "/browser-workspace".to_owned()),
+        ]);
+        let job = job_text(LABEL, &caller.exe, &caller.log(), &settings);
+        let installed = removal_places(&caller, &job).unwrap();
+        assert_eq!(installed.data, Path::new("/browser-workspace"));
+        assert_eq!(installed.token, Path::new("/job config & data/swarmhub-herdr/token"));
+        assert_eq!(installed.agents, Path::new("/job-home/swarmhub-agents"));
+        assert!(removal_places(&caller, "invalid plist").is_err());
     }
 
     #[test]

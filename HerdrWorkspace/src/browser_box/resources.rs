@@ -15,6 +15,7 @@ use std::{
 
 const WORKSPACE: &str = "io.swarmhub.browser.workspace";
 const BOT: &str = "io.swarmhub.browser.bot";
+pub(in crate::browser_box) const CHROME_SESSION: &str = "io.swarmhub.browser.chrome-session";
 const ROLE: &str = "io.swarmhub.browser.role";
 const ID_FILE: &str = ".browser-box-workspace-id";
 
@@ -333,13 +334,33 @@ impl Runtime {
         Ok(bots.into_iter().collect())
     }
 
+    pub(in crate::browser_box) async fn has_workspace_resources(&self, data: &Path) -> Result<bool, String> {
+        let filter = format!("label={WORKSPACE}={}", workspace(data)?);
+        for args in [
+            &["ps", "-aq", "--filter", &filter][..],
+            &["network", "ls", "-q", "--filter", &filter],
+            &["volume", "ls", "-q", "--filter", &filter],
+        ] {
+            let args = os(args);
+            if !self.exec(args).await?.trim().is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Use the inspected immutable ID whenever Docker supplies one. Always re-inspect after
     /// mutation, including on error (e.g. concurrent auto-removal). An unavailable daemon is
     /// never mistaken for a stopped container.
-    async fn remove_owned(&self, owner: &Owner, role: &str, force: bool) -> Result<bool, String> {
+    async fn remove_owned(&self, owner: &Owner, role: &str, force: bool, session: Option<&str>) -> Result<bool, String> {
         let Some((id, object)) = self.inspect_owned(owner, role).await? else {
             return Ok(false);
         };
+        if let Some(expected) = session
+            && object["Config"]["Labels"][CHROME_SESSION].as_str() != Some(expected)
+        {
+            return Ok(false);
+        }
         let args = match role {
             "net" => {
                 check_network(&object)?;
@@ -387,7 +408,11 @@ impl Runtime {
     /// Removes the bot's Chrome-mode tool container, if any. Not part of `cleanup`: the box's own stops (idle,
     /// a new start) leave a Chrome session alone.
     pub(crate) async fn remove_chrome_tool(&self, owner: &Owner) -> Result<bool, String> {
-        self.remove_owned(owner, "chrome", true).await
+        self.remove_owned(owner, "chrome", true, None).await
+    }
+
+    pub(in crate::browser_box) async fn remove_chrome_session(&self, owner: &Owner, session: &str) -> Result<bool, String> {
+        self.remove_owned(owner, "chrome", true, Some(session)).await
     }
 
     pub(crate) async fn cleanup(
@@ -400,13 +425,13 @@ impl Runtime {
         // Stop the browser first so it can flush the profile before its door goes away.
         let mut removed = 0;
         for role in ["box", "door"] {
-            removed += usize::from(self.remove_owned(owner, role, force).await?);
+            removed += usize::from(self.remove_owned(owner, role, force, None).await?);
         }
         if remove_network {
-            self.remove_owned(owner, "net", true).await?;
+            self.remove_owned(owner, "net", true, None).await?;
         }
         if remove_volume {
-            self.remove_owned(owner, "profile", true).await?;
+            self.remove_owned(owner, "profile", true, None).await?;
         }
         Ok(removed)
     }
@@ -585,7 +610,7 @@ mod tests {
             labels[BOT] = json!("foreign");
             fs::write(&path, foreign.to_string()).unwrap();
             assert!(
-                rt.remove_owned(&owner, role, true)
+                rt.remove_owned(&owner, role, true, None)
                     .await
                     .unwrap_err()
                     .contains("owner")
