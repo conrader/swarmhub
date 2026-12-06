@@ -198,3 +198,47 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     await switcher.turn(on: true)
     #expect(switcher.hidden && switcher.problem == BrowserBoxSwitch.olderServer && posts(host).isEmpty)
 }
+
+@Test @MainActor func dockerDiagnosticsDistinguishPermissionDeniedStoppedAndPrepFlow() async throws {
+    @Sendable func permPayload() -> [String: Any] { [
+        "enabled": false, "image": image, "install": NSNull(),
+        "isolates": "Docker is installed, but the workspace user (swarmhub) does not have permission to access the Docker socket (unix:///var/run/docker.sock).",
+        "rootless": NSNull(), "runtime": "docker",
+        "diagnosis": "permission_denied", "user": "swarmhub",
+        "prep_command": "sudo usermod -aG docker swarmhub",
+    ] }
+    let stoppedPayload: [String: Any] = [
+        "enabled": false, "image": image, "install": NSNull(),
+        "isolates": "Docker is installed, but the Docker daemon is not running.",
+        "rootless": NSNull(), "runtime": "docker",
+        "diagnosis": "daemon_not_running",
+        "prep_command": "sudo systemctl enable --now docker",
+    ]
+    let permStatus = try JSONDecoder().decode(HerdrClient.BrowserBoxServer.self,
+                                              from: JSONSerialization.data(withJSONObject: permPayload()))
+    #expect(permStatus.diagnosis == .permissionDenied && permStatus.user == "swarmhub")
+    #expect(permStatus.prepCommand == "sudo usermod -aG docker swarmhub" && !permStatus.canTurnOn)
+
+    let stoppedStatus = try JSONDecoder().decode(HerdrClient.BrowserBoxServer.self,
+                                                 from: JSONSerialization.data(withJSONObject: stoppedPayload))
+    #expect(stoppedStatus.diagnosis == .daemonNotRunning && !stoppedStatus.canTurnOn)
+
+    let calls = LockedTrace()
+    let (c, _) = client { _ -> (Int, Any) in
+        calls.add("status")
+        return calls.read().count >= 3 ? (200, rootfulDocker()) : (200, permPayload())
+    }
+    let switcher = model(c)
+    switcher.prepareDocker = { diagnosis in
+        #expect(diagnosis == .permissionDenied)
+        return "Docker preparation completed."
+    }
+    await switcher.load()
+    #expect(switcher.status?.diagnosis == .permissionDenied)
+    await switcher.refreshStatus()
+    #expect(switcher.note == "Docker socket access is still denied for the workspace user.")
+    await switcher.runPrep()
+    #expect(switcher.status?.diagnosis == .rootfulConsentRequired)
+    #expect(switcher.status?.canTurnOn == true && switcher.problem == nil)
+    #expect(switcher.note?.contains("Docker preparation completed.") == true)
+}

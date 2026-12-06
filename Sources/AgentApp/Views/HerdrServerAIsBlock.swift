@@ -37,7 +37,7 @@ extension HerdrClient {
                 case "claude": return "Use Claude Code’s official installer at claude.ai/install.sh."
                 case "codex": return "Follow the Codex CLI installation instructions at developers.openai.com/codex."
                 case "opencode": return "Install OpenCode V2.3 or later from opencode.ai."
-                case "antigravity": return "Install Antigravity CLI (agy) from antigravity.google."
+                case "antigravity": return "Install Antigravity CLI (agy) with `curl -fsSL https://antigravity.google/cli/install.sh | bash`."
                 default: return how
                 }
             }
@@ -48,7 +48,7 @@ extension HerdrClient {
                     return "Configure and test your provider in OpenCode V2.3 or later on the workspace host."
                 case "claude", "codex", "antigravity":
                     let command = id == "claude" ? "claude auth login" : id == "codex" ? "codex login --device-auth" : "agy"
-                    return "If sign-in is needed, select this AI in your bot’s Model tab and use Sign In in Overview, or run \(command) as the workspace user on the host."
+                    return "If sign-in is needed, use Sign In here or run \(command) as the workspace user on the host."
                 default:
                     return "Complete provider setup and any first-run prompts on the workspace host."
                 }
@@ -91,8 +91,30 @@ struct HerdrServerAIsBlock: View {
     @Environment(\.openWindow) private var openWindow
     let server: HerdrServer
     var openConnection: (() -> Void)? = nil
+    struct CheckFeedback: Equatable, Sendable {
+        let found: Bool
+        let message: String
+    }
+
+    nonisolated static func showsDirectSignIn(for account: HerdrClient.RuntimeAccount?) -> Bool {
+        guard let account, account.signIn == true else { return false }
+        return account.state == .signedOut || account.state == .unreported
+    }
+
+    nonisolated static func checkInstallationResult(for program: HerdrClient.ServerAIs.Program, inventory: HerdrClient.ServerAIs?, serverName: String) -> CheckFeedback {
+        if let updated = inventory?.programs.first(where: { $0.id == program.id }), updated.installed {
+            return CheckFeedback(found: true, message: "\(program.name) was detected on \(serverName).")
+        }
+        if let updated = inventory?.programs.first(where: { $0.id == program.id }),
+           updated.how.localizedCaseInsensitiveContains("could not report a supported version") {
+            return CheckFeedback(found: false, message: "\(program.name) was found on \(serverName), but could not report a supported version.")
+        }
+        return CheckFeedback(found: false, message: "\(program.name) was not found on \(serverName)’s workspace PATH yet.")
+    }
+
     @State private var inventory: HerdrClient.ServerAIs?
     @State private var templates: [String: HerdrClient.Template] = [:]
+    @State private var accounts: [String: HerdrClient.RuntimeAccount] = [:]
     @State private var checkedTemplates = false
     @State private var problem: String?
     @State private var receipt: String?
@@ -105,6 +127,10 @@ struct HerdrServerAIsBlock: View {
     @State private var missingAddRoute = false
     @State private var missingInstallRoute = false
     @State private var scanning = false
+    @State private var checkingProgramID: String?
+    @State private var checkFeedback: [String: CheckFeedback] = [:]
+    @StateObject private var signIn = RuntimeSignInState()
+    @State private var signingInTemplate: String?
     @State private var visit = UUID()
 
     private var changing: Bool { store.serversChangingAIs.contains(server.id) }
@@ -125,6 +151,9 @@ struct HerdrServerAIsBlock: View {
                 }
                 if let problem {
                     StatusCard(kind: .warning, title: "AI setup on \(server.name) needs attention.", detail: problem)
+                }
+                if let signInError = signIn.errorMessage {
+                    StatusCard(kind: .warning, title: "Sign-in needs attention.", detail: signInError)
                 }
                 if let receipt { StatusCard(kind: .good, title: receipt) }
                 if olderServer {
@@ -169,18 +198,27 @@ struct HerdrServerAIsBlock: View {
                             }
                             let steps = preparationSteps(for: program)
                             AIPreparationDetails(steps: steps)
+                            if let feedback = checkFeedback[program.id] {
+                                Label(feedback.message, systemImage: feedback.found ? "checkmark.circle.fill" : "exclamationmark.circle")
+                                    .font(.callout)
+                                    .foregroundStyle(feedback.found ? AppColor.good : AppColor.caution)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
                             if program.installed {
                                 if let note = program.firstTime,
                                    !steps.contains(where: \.done) {
                                     Text(note).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                                 }
-                                Text(program.signInInstructions).font(.callout).foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
+                                accountFooter(for: program)
                             }
                         }.appleCard(padding: 12)
                     }
                 }
             }
+        }
+        .sheet(item: $signIn.sheet) { start in
+            AISignInSheet(server: server, start: start) { scan() }
         }
         .onDisappear { visit = UUID() }
         .task(id: changing) {
@@ -193,7 +231,23 @@ struct HerdrServerAIsBlock: View {
     @ViewBuilder private func action(for program: HerdrClient.ServerAIs.Program) -> some View {
         if program.installed {
             if isAvailable(program) {
-                Label("Added", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                let account = account(for: program)
+                if account?.state == .signedOut, account?.signIn == true, let templateName = program.templateName {
+                    Label("Signed out", systemImage: "key").foregroundStyle(AppColor.caution)
+                    Button(signingInTemplate == templateName ? "Starting…" : "Sign In") {
+                        startSignIn(template: templateName)
+                    }
+                    .buttonStyle(.appleProminent)
+                    .disabled(busy || signingInTemplate != nil)
+                } else {
+                    Label("Added", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                    if account?.state == .unreported, account?.signIn == true, let templateName = program.templateName {
+                        Button(signingInTemplate == templateName ? "Starting…" : "Sign In") {
+                            startSignIn(template: templateName)
+                        }
+                        .disabled(busy || signingInTemplate != nil)
+                    }
+                }
             } else if canAdd, program.templateWritten != true {
                 Button("Add \(program.name)") { change(program, install: false) }.disabled(busy)
             } else {
@@ -209,6 +263,50 @@ struct HerdrServerAIsBlock: View {
         }
     }
 
+    @ViewBuilder private func accountFooter(for program: HerdrClient.ServerAIs.Program) -> some View {
+        let account = account(for: program)
+        if let account, isAvailable(program) {
+            switch account.state {
+            case .signedIn:
+                let label = account.billing.map { "Signed in · \($0)" } ?? "Signed in"
+                Label(label, systemImage: "checkmark.circle.fill")
+                    .font(.callout).foregroundStyle(AppColor.good)
+            case .signedOut:
+                if account.signIn == true {
+                    Text("Sign in to \(program.name) above so bots can use it on \(server.name).")
+                        .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                } else {
+                    Text(program.signInInstructions).font(.callout).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            case .unreported:
+                Text(program.signInInstructions).font(.callout).foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+        } else {
+            Text(program.signInInstructions).font(.callout).foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func account(for program: HerdrClient.ServerAIs.Program) -> HerdrClient.RuntimeAccount? {
+        program.templateName.flatMap { accounts[$0] }
+    }
+
+    private func startSignIn(template: String) {
+        let ticket = visit
+        signingInTemplate = template
+        Task {
+            defer { if signingInTemplate == template { signingInTemplate = nil } }
+            await signIn.begin {
+                guard isCurrent(ticket) else { throw CancellationError() }
+                return try await store.herdrClient(for: server).startSignIn(template: template)
+            } announce: { message in
+                AccessibilityNotification.Announcement(message).post()
+            }
+        }
+    }
+
     private func canInstall(_ program: HerdrClient.ServerAIs.Program) -> Bool {
         !missingInstallRoute && inventory?.verifiedInstall == true && program.canInstall == true
     }
@@ -217,7 +315,13 @@ struct HerdrServerAIsBlock: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(installationGuide(for: program))
                 .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-            Button("Check installation") { scan() }.disabled(busy)
+            HStack(spacing: 8) {
+                Button("Check installation") { checkInstallation(for: program) }.disabled(busy)
+                if checkingProgramID == program.id && scanning {
+                    ProgressView().controlSize(.small)
+                    Text("Checking…").font(.callout).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 
@@ -251,6 +355,11 @@ struct HerdrServerAIsBlock: View {
         Task { await refresh(ticket: ticket) }
     }
 
+    private func checkInstallation(for program: HerdrClient.ServerAIs.Program) {
+        let ticket = visit
+        Task { await refresh(ticket: ticket, checkingProgram: program) }
+    }
+
     private func change(_ program: HerdrClient.ServerAIs.Program, install: Bool) {
         let ticket = visit
         Task { await refresh(ticket: ticket, program: program, install: install) }
@@ -260,15 +369,24 @@ struct HerdrServerAIsBlock: View {
         !Task.isCancelled && visit == ticket && store.theHerdrServer == server
     }
 
-    private func refresh(ticket: UUID, program: HerdrClient.ServerAIs.Program? = nil, install: Bool = false) async {
+    private func refresh(ticket: UUID, program: HerdrClient.ServerAIs.Program? = nil, install: Bool = false, checkingProgram: HerdrClient.ServerAIs.Program? = nil) async {
         guard !busy, isCurrent(ticket) else { return }
         if program != nil { store.serversChangingAIs.insert(server.id) } else { scanning = true }
+        checkingProgramID = checkingProgram?.id
         defer {
             if program != nil { store.serversChangingAIs.remove(server.id) } else { scanning = false }
+            checkingProgramID = nil
         }
         problem = nil
         receipt = nil
-        if program != nil { preparation = []; preparationID = nil }
+        if let program {
+            preparation = []
+            preparationID = nil
+            checkFeedback.removeValue(forKey: program.id)
+        }
+        if let checkingProgram {
+            checkFeedback.removeValue(forKey: checkingProgram.id)
+        }
         inventoryCurrent = false
         if program == nil {
             missingAddRoute = false
@@ -324,8 +442,32 @@ struct HerdrServerAIsBlock: View {
                 }
                 templates = workspace.templates.reduce(into: [:]) { $0[$1.name] = $1 }
                 checkedTemplates = true
+                let templatesToCheck = Set((inventory?.programs ?? []).compactMap { prog -> String? in
+                    guard isAvailable(prog) else { return nil }
+                    return prog.templateName
+                })
+                if !templatesToCheck.isEmpty {
+                    let accountClient = client
+                    let fetched = await withTaskGroup(of: (String, HerdrClient.RuntimeAccount?).self) { group in
+                        for name in templatesToCheck {
+                            group.addTask {
+                                (name, try? await accountClient.runtimeAccount(template: name))
+                            }
+                        }
+                        var result: [String: HerdrClient.RuntimeAccount] = [:]
+                        for await (name, account) in group {
+                            if let account { result[name] = account }
+                        }
+                        return result
+                    }
+                    guard isCurrent(ticket) else { return }
+                    accounts = fetched
+                }
             }
             store.serverAIRevision += 1
+            if let checkingProgram {
+                checkFeedback[checkingProgram.id] = Self.checkInstallationResult(for: checkingProgram, inventory: inventory, serverName: server.name)
+            }
             if let program, problem == nil {
                 if codexPreparationIncomplete(for: program) {
                     problem = "Codex preparation is incomplete."
@@ -341,10 +483,14 @@ struct HerdrServerAIsBlock: View {
                 olderServer = true
                 inventory = nil
                 templates = [:]
+                accounts = [:]
             } else {
                 inventoryCurrent = false
                 let detail = error.localizedDescription
                 problem = problem.map { $0 + "\n" + detail } ?? detail
+                if let checkingProgram {
+                    checkFeedback[checkingProgram.id] = CheckFeedback(found: false, message: "Could not check \(checkingProgram.name): \(detail)")
+                }
             }
         }
     }
@@ -356,6 +502,7 @@ struct HerdrServerAIsBlock: View {
         olderServer = false
         checkedTemplates = false
         templates = [:]
+        accounts = [:]
     }
 }
 

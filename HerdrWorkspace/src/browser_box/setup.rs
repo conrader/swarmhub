@@ -3,7 +3,9 @@
 //! container runtime directly.
 
 use super::{
-    PULL_NOTE, cleanup, configured_runtime, prepare_image, runtime, runtime::Kind, save, settings,
+    PULL_NOTE, cleanup, configured_runtime, prepare_image, runtime,
+    runtime::{Kind, ProbeIssue},
+    save, settings,
 };
 use serde_json::{Value, json};
 use std::{
@@ -42,22 +44,87 @@ fn rootful_refusal() -> String {
     }
 }
 
-/// `{"enabled","runtime","rootless","isolates","image","install"}`.
+fn socket_path(host: &str) -> &str {
+    let raw = host.strip_prefix("unix://").unwrap_or("/var/run/docker.sock");
+    if raw.starts_with('/')
+        && !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+    {
+        raw
+    } else {
+        "/var/run/docker.sock"
+    }
+}
+
+fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    match diagnosis {
+        "permission_denied" => {
+            let u = user.unwrap_or("<user>");
+            let sock = socket_path(host.unwrap_or("/var/run/docker.sock"));
+            Some(format!(
+                "sudo usermod -aG docker {u} && (sudo setfacl -m u:{u}:rw {sock} 2>/dev/null || systemctl --user restart swarmhub-herdr.service)"
+            ))
+        }
+        "daemon_not_running" => Some("sudo systemctl enable --now docker".into()),
+        "not_installed" => {
+            if let Some(u) = user {
+                Some(format!(
+                    "curl -fsSL https://get.docker.com | sudo sh && sudo usermod -aG docker {u}"
+                ))
+            } else {
+                Some("curl -fsSL https://get.docker.com | sudo sh".into())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `{"enabled","runtime","rootless","isolates","image","install","diagnosis","user","prep_command"}`.
 pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Value {
     let set = settings(data);
+    let user = runtime::current_user();
     let Some(found) = runtime::find(folders).await else {
+        let diagnosis = "not_installed";
+        let prep_command = prep_command_for(diagnosis, None, user.as_deref());
         return json!({
             "enabled": set.enabled, "runtime": null, "rootless": null,
             "isolates": "No container runtime is installed.", "image": image, "install": install_hint(),
+            "diagnosis": diagnosis, "user": user, "prep_command": prep_command,
         });
     };
     let isolates = match found.can_isolate().await {
         Ok(()) => json!(true),
         Err(why) => json!(why),
     };
+    let (diagnosis, host) = match found.kind {
+        Kind::Docker if !found.known => match &found.probe_issue {
+            Some(ProbeIssue::PermissionDenied { host, .. }) => ("permission_denied", Some(host.as_str())),
+            Some(ProbeIssue::DaemonNotRunning { host }) => ("daemon_not_running", Some(host.as_str())),
+            Some(ProbeIssue::Unavailable) | None => ("unavailable", None),
+        },
+        Kind::Docker => {
+            let consent_recorded = set.enabled
+                && set.rootful_ok
+                && set.daemon.as_deref().is_some()
+                && set.daemon.as_deref() == found.daemon.as_deref();
+            if found.rootless || consent_recorded {
+                ("ready", None)
+            } else {
+                ("rootful_consent_required", None)
+            }
+        }
+        Kind::Podman | Kind::AppleContainer => ("unsupported_runtime", None),
+    };
+    let prep_command = prep_command_for(diagnosis, host, user.as_deref());
     json!({
         "enabled": set.enabled, "runtime": name(found.kind), "rootless": found.known.then_some(found.rootless),
         "isolates": isolates, "image": image, "install": null,
+        "diagnosis": diagnosis, "user": user, "prep_command": prep_command,
     })
 }
 

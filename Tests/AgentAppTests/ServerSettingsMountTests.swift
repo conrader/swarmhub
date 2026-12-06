@@ -343,3 +343,62 @@ import Vision
         #expect(calls.read() == ["scan", "prepare", "scan", "scan", "scan"])
     }
 }
+
+@Test @MainActor func serverAIsShowsDirectSignInButtonWhenTemplateIsSignedOut() async throws {
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/ais":
+            return (200, ["can_add_ai": true, "verified_install": true, "programs": [
+                ["id": "antigravity", "name": "Gemini", "installed": true, "template": "swarmhub-antigravity", "template_written": true, "how": ""],
+                ["id": "claude", "name": "Claude", "installed": true, "template": "swarmhub-claude", "template_written": true, "how": ""],
+            ]] as [String: Any])
+        case "/api/workspace":
+            return (200, ["agents": [], "templates": [["name": "swarmhub-antigravity"], ["name": "swarmhub-claude"]]] as [String: Any])
+        case "/api/runtime-account/swarmhub-antigravity":
+            return (200, ["state": "signed_out", "sign_in": true] as [String: Any])
+        case "/api/runtime-account/swarmhub-claude":
+            return (200, ["state": "signed_in", "billing": "Subscription · Max", "sign_in": true] as [String: Any])
+        case "/api/runtime-account/swarmhub-antigravity/sign-in":
+            return (400, ["error": "fixture-sign-in-requested"] as [String: Any])
+        default:
+            return (404, [:] as [String: Any])
+        }
+    }
+    try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture, size: CGSize(width: 640, height: 600)) { host in
+        try await waitUntil { (try? await mountedText(host))?.contains("Sign In") == true }
+        let text = try await mountedText(host)
+        #expect(text.contains("Signed out"))
+        #expect(text.contains("Sign In"))
+        #expect(text.contains("Signed in · Subscription · Max"))
+        try clickMountedButton("Sign In", in: host)
+        try await waitUntil { fixture.paths.contains("/api/runtime-account/swarmhub-antigravity/sign-in") }
+        try await waitUntil { (try? await mountedText(host))?.contains("fixture-sign-in-requested") == true }
+    }
+}
+
+@Test @MainActor func checkInstallationShowsExplicitFeedbackWhenMissingAndWhenDetected() async throws {
+    let calls = LockedTrace()
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/ais":
+            calls.add("ais")
+            let installed = calls.read().count >= 3
+            return (200, ["can_add_ai": true, "verified_install": true, "programs": [[
+                "id": "opencode", "name": "OpenCode", "installed": installed,
+                "template": "swarmhub-opencode", "template_written": false,
+                "can_install": false, "how": "Install OpenCode.",
+            ]]] as [String: Any])
+        case "/api/workspace":
+            return (200, ["agents": [], "templates": []])
+        default:
+            return (404, [:] as [String: Any])
+        }
+    }
+    try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture, size: CGSize(width: 640, height: 500)) { host in
+        try await waitUntil { (try? await mountedText(host))?.contains("Check installation") == true }
+        try clickMountedButton("Check installation", in: host)
+        try await waitUntil { (try? await mountedText(host))?.contains("was not found on Fixture’s workspace PATH yet.") == true }
+        try clickMountedButton("Check installation", in: host)
+        try await waitUntil { (try? await mountedText(host))?.contains("OpenCode was detected on Fixture.") == true }
+    }
+}
