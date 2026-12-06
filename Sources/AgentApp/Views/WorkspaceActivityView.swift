@@ -497,7 +497,7 @@ struct WorkspaceActivityView: View {
                                 }
                             }
                             ForEach(confirmed) { manager in
-                                HerdrSleepRequestCard(manager: manager, inInbox: true)
+                                HerdrSleepRequestCard(manager: manager, inInbox: true, proposals: [])
                             }
                             if cleared && receipts.isEmpty && !samples.isEmpty {
                                 Text("Recent decisions").font(.headline).accessibilityAddTraits(.isHeader)

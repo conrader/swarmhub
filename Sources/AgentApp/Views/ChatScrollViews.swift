@@ -223,7 +223,7 @@ import SwiftUI
         let request = revision
         await Task.yield()
         guard !Task.isCancelled, request == revision, restoringArchive == nil else { return }
-        beginOpening()
+        if beginOpening() { return }
         // Placed in the layout that measured it: scrolling again would only repeat it a frame later.
         if placed != request { switch destination {
         case .latest: proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
@@ -250,10 +250,21 @@ import SwiftUI
         report()
     }
 
-    private func beginOpening() {
-        guard needsOpen, let conversation else { return }
+    private func beginOpening() -> Bool {
+        guard needsOpen, let conversation else { return false }
         needsOpen = false
-        _ = model?.open(conversation, shown: order, unread: unreadOpening)
+        if case .newest = model?.open(conversation, shown: order, unread: unreadOpening), destination != .latest {
+            let tail = page(around: order.count)
+            if range == tail {
+                destination = .latest
+                fitting = false
+                placed = 0
+                return false
+            }
+            move(to: .latest, range: tail)
+            return true
+        }
+        return false
     }
 
     func measured(_ frames: ChatVisibleRows, follow: Bool = true) {

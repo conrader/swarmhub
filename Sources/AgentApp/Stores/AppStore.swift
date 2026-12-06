@@ -14,6 +14,8 @@ import UserNotifications
     var dismissedAttentionOwners: [String: UUID] = [:]
     /// CI failure keys cleared inside an uncommitted Clear All Undo window; excluded from `store.json` until committed.
     var pendingClearCIKeys: Set<String> = []
+    /// CI failure keys whose server review request is currently in flight.
+    var inFlightCIReviewKeys: Set<String> = []
     /// Why the server refused to mark a CI failure reviewed, by `AttentionMark.key`; this launch only.
     @Published var ciReviewProblems: [String: String] = [:]
     @Published var completedWorkspaceReviews: [WorkspaceReview] = []

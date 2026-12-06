@@ -156,6 +156,8 @@ extension AppStore {
         dismissedAttention[mark.key] = now()
         dismissedAttentionOwners[mark.key] = owner
         pendingClearCIKeys.remove(mark.key)
+        inFlightCIReviewKeys.insert(mark.key)
+        defer { inFlightCIReviewKeys.remove(mark.key) }
         save()
         do { try await markCIReviewed(failure, on: server) } catch {
             if dismissedAttentionOwners[mark.key] == owner {
@@ -246,6 +248,8 @@ extension AppStore {
             let mark = AttentionMark.ci(failure, on: server)
             guard dismissedAttentionOwners[mark.key] == clear.id, isDismissed(mark) else { continue }
             ciReviewProblems[mark.key] = nil
+            inFlightCIReviewKeys.insert(mark.key)
+            defer { inFlightCIReviewKeys.remove(mark.key) }
             do {
                 try await markCIReviewed(failure, on: server)
                 if dismissedAttentionOwners[mark.key] == clear.id {
