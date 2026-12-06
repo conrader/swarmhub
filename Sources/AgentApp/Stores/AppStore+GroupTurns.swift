@@ -53,6 +53,7 @@ extension AppStore {
         let activeBackend: any AgentBackend
         do { activeBackend = try backend(for: bot) } catch { group.messages.append(ChatMessage(role: .system, content: "\(bot.name) was skipped: \(error.localizedDescription)")); return nil }
         let assistant: ChatMessage
+        let priorMetadata = row?.metadata
         if let row {
             assistant = row; row.isStreaming = true; row.turnState = .incomplete
             [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
@@ -65,7 +66,7 @@ extension AppStore {
             turn.botID = bot.id; turn.assistant = assistant; turn.backend = activeBackend
             turn.awaitingSteerCapability = (activeBackend as? HerdrBackend)?.steers == true
         }
-        objectWillChange.send(); save()
+        objectWillChange.send()
         let sessionID = turnSessionID(in: group, bot: bot)
         let isReview = trigger.metadata[Self.groupHandoffResultKey] != nil
         let configuredHandoffs = isReview ? [] : (group.workflows[bot.id]?.handoffs ?? [])
@@ -102,6 +103,13 @@ extension AppStore {
                 assistant.metadata[GroupRouting.contextThrough] = through.id.uuidString
                 context = workflow + GroupRouting.context(for: member, groupName: group.name, members: members,
                     messages: messages, current: trigger.id, userName: userName)
+            }
+            if let failure = saveBeforeSending() {
+                if let row, let priorMetadata {
+                    restoreRefusedRetry(row, metadata: priorMetadata, failure: failure, bot: bot, in: group)
+                    return nil
+                }
+                throw failure
             }
             let stream = try await activeBackend.send(.init(sessionID: sessionID, systemPrompt: bot.outboundPersona,
                 messages: [(role: "user", content: context)], images: herdr == nil ? images : [], files: files))

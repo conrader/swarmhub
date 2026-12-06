@@ -56,7 +56,10 @@ struct MessageView: View {
     }
 
     private var row: some View {
-        HStack(alignment: .top, spacing: 0) {
+        let canSendAsNext = store.canSendAsNextMessage(message)
+        let showsLiveDelivery = store.deliveryStatusLine(for: message, now: store.now()) != nil
+        let showsQueue = message.isQueuedUserMessage && !message.isSteer && !message.isCorrection
+        return HStack(alignment: .top, spacing: 0) {
             if mine { Spacer(minLength: 110) }
             VStack(alignment: mine ? .trailing : .leading, spacing: 7) {
                 if let quote = message.displayedChoiceQuote ?? repliedMessage.map(SidebarFragment.preview) {
@@ -68,8 +71,13 @@ struct MessageView: View {
                 if let automatic = ChoiceReply.automaticCaption(message) {
                     Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
                 }
-                if let caption = SteerCopy.caption(message) {
-                    Label(caption, systemImage: "arrow.turn.down.right").font(.caption2).foregroundStyle(.secondary)
+                if message.isSteer || message.isCorrection, let caption = SteerCopy.caption(message) {
+                    if message.failedSteerRecipient != nil {
+                        Label(TurnKey.notSentLabel, systemImage: "exclamationmark.circle.fill").font(.caption2).foregroundStyle(AppColor.failure)
+                    } else {
+                        Label(canSendAsNext ? SteerCopy.notDelivered : caption, systemImage: "arrow.turn.down.right")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
                 if showsHeading {
                     HStack(spacing: 6) {
@@ -92,10 +100,11 @@ struct MessageView: View {
                 if !message.attachments.isEmpty { AttachmentThumbnails(attachments: message.attachments) }
                 if let title = message.metadata["herdrExchangeTitle"] {
                     DisclosureGroup(title) { Text(message.content).textSelection(.enabled) }.font(.callout)
-                } else if message.isQueuedUserMessage {
+                } else if showsQueue {
                     HStack(alignment: .center, spacing: 6) {
                         Image(systemName: "clock").font(.caption2).foregroundStyle(.secondary)
                             .accessibilityLabel("Queued")
+                            .accessibilityHidden(showsLiveDelivery)
                         content
                     }
                     .contextMenu {
@@ -108,24 +117,11 @@ struct MessageView: View {
                         }
                     }
                 } else { content }
-                // A message waiting for its busy bot says so on its own row, with how long it has waited.
-                if store.busyWaitLine(for: message, now: store.now()) != nil {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(store.busyWaitLine(for: message, now: context.date) ?? "")
-                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-                    }
-                }
-                // Instant delivery status under a message just sent, and the bot's quick sentence under it.
-                let statusNow = store.now()
-                if store.deliveryStatusLine(for: message, now: statusNow) != nil {
+                if showsLiveDelivery {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text(store.deliveryStatusLine(for: message, now: context.date) ?? "")
                             .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     }
-                }
-                if message.role == .user, let sentence = message.metadata[QuickAckKey.sentence], !sentence.isEmpty {
-                    Text("\(store.recentBot(holding: message)?.name ?? ""): \(sentence)").font(.caption.italic()).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("chat.quickAck")
                 }
                 if message.role == .system, let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer) }
                 if let bot = reviewBot, message.role == .assistant {
@@ -153,7 +149,7 @@ struct MessageView: View {
                     Text(summary.line).font(.caption).foregroundStyle(.secondary)
                         .help("Elapsed time and tool calls reported to SwarmHub. The model label comes from this reply’s session.")
                 }
-                if store.canSendAsNextMessage(message) {
+                if canSendAsNext {
                     Button(SteerCopy.sendAsNext) { store.sendAsNextMessage(message) }
                         .controlSize(.small).help("Sends this text as a normal message once the current answer ends")
                 }
@@ -161,10 +157,10 @@ struct MessageView: View {
                     HStack(spacing: 3) { ForEach(message.reactions, id: \.self) { emoji in Button { store.toggleReaction(emoji, on: message) } label: { Text(emoji).font(.caption).padding(4).background(AppColor.card, in: Capsule()).overlay(Capsule().stroke(AppColor.separator)) }.buttonStyle(.plain).help("Remove tapback") } }
                 }
                 if TurnStateFooter.isShown(for: message) { TurnStateFooter(message: message) }
-                if !showsHeading && offersActions && !message.isQueuedUserMessage && !message.isHeldForBurst { actions }
+                if !showsHeading && offersActions && !showsQueue && !message.isHeldForBurst { actions }
             }
             if !mine { Spacer(minLength: 80) }
-        }.padding(.horizontal, 28).padding(.vertical, message.isQueuedUserMessage ? 3 : 10)
+        }.padding(.horizontal, 28).padding(.vertical, showsQueue ? 3 : 10)
     }
 
     private var showsHeading: Bool { message.role == .assistant && (author != nil || showsRemovedAuthor) }

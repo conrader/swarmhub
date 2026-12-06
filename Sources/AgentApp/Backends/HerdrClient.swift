@@ -404,9 +404,9 @@ struct HerdrClient: Sendable {
         if let workspaceID { body["workspace_id"] = workspaceID.uuidString.lowercased() }
         if !files.isEmpty {
             body["expected_core"] = expectedCore
-            return try await postFileTask("/api/agents/with-files", body, files: files)
+            return try await postFileTask("/api/agents/with-files", body, files: files, sendingTask: task != nil)
         }
-        return try await post("/api/agents", body)
+        return try await post("/api/agents", body, sendingTask: task != nil)
     }
 
     /// The models a template can start on: its named ones, and what the agent program lists when it can.
@@ -935,7 +935,8 @@ struct HerdrClient: Sendable {
     func replyWithActivity(to turn: Turn, quietLimit: Duration = .seconds(45), status: @Sendable (HerdrTurnStatus) -> Void,
                            tool: @Sendable (ToolCall, Bool) -> Void, partial: @Sendable (String) -> Void,
                            live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?) {
-        var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit, program: turn.program, starting: turn.starting)
+        var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit,
+                                        program: turn.program, starting: turn.starting, submittedText: turn.submittedText)
         follower.priorSpendRefusals = turn.priorSpendRefusals
         func emit(_ steps: [HerdrTurnFollower.Step]) {
             for step in steps {
@@ -1110,6 +1111,11 @@ struct HerdrClient: Sendable {
         if sendingTask, let problem {
             if problem.outcome == "not_sent" { return .notDelivered(problem.error) }
             if problem.outcome == "unconfirmed" { return .unconfirmedDelivery }
+            // These task routes return StoreError only before delivery. A failure to
+            // record the outcome after delivery is reported separately as uncertain.
+            if code == 500, problem.error == "The workspace could not access its saved history. Check the workspace server." {
+                return .notDelivered(problem.error)
+            }
         }
         return .http(code, problem?.error ?? "The Herdr workspace answered HTTP \(code).")
     }

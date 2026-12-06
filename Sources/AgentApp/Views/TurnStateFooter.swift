@@ -24,7 +24,13 @@ struct TurnStateFooter: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            if let text = Self.text(for: message) { Text(text) }
+            if let text = Self.text(for: message) {
+                if message.isConfirmedSendFailure {
+                    Label(text, systemImage: "exclamationmark.circle.fill").foregroundStyle(AppColor.failure)
+                } else {
+                    Text(text)
+                }
+            }
             if message.turnState == .notSent, store.canRetry(message) {
                 Button(Self.retryTitle(for: message)) { store.retry(message) }
                     .onChange(of: message.metadata[TurnKey.retry]) { _, step in
@@ -41,17 +47,17 @@ extension ChatMessage {
         !isStreaming && (stopUnconfirmed || turnState == .notSent || (turnState == .incomplete && !checkingSavedReply))
     }
 
-    /// How Needs Attention names a reply that needs the person.
+    /// How Needs Attention names a delivery or reply that needs the person.
     var turnAttentionDetail: String {
+        if failedSteerRecipient != nil { return TurnKey.notSentLabel }
         if stopUnconfirmed { return "Stop unconfirmed" }
         if turnState == .notSent && metadata[TurnKey.ambiguous] == "1" { return "Delivery unconfirmed" }
-        return turnState == .notSent ? "Message wasn’t sent" : "Reply is incomplete"
+        return turnState == .notSent ? TurnKey.notSentLabel : "Reply is incomplete"
     }
 }
 
 extension AppStore {
-    /// The sidebar badge covers undelivered messages, incomplete replies, unconfirmed stops and unanswered cards,
-    /// less what the person dismissed in Needs Attention.
+    /// Also used by the sidebar when a confirmed failure takes the badge slot.
     func needsAttention(_ bot: Bot) -> Bool {
         let chat = SidebarChat.bot(bot)
         // An agent that waits for an answer in its terminal needs the person, whatever its last reply says.
@@ -59,7 +65,17 @@ extension AppStore {
         if pendingHerdrSleepRequests(for: bot).contains(where: { !isDismissed(.sleep($0, in: chat)) }) { return true }
         // A question, draft message or Page draft that waits for an answer, anywhere in the chat.
         if attentionCache.openCards(in: chat).contains(where: { !isDismissed(.card($0, in: chat)) }) { return true }
-        guard let last = bot.messages.last(where: { $0.role == .assistant }), last.needsTurnAttention else { return false }
-        return !isDismissed(.turn(last, in: chat))
+        return attentionCache.turnAttentionRows(in: chat).contains { !isDismissed(.turn($0, in: chat)) }
+    }
+
+    func hasConfirmedSendFailure(_ bot: Bot) -> Bool {
+        func hasFailure(in chat: SidebarChat, author: UUID? = nil) -> Bool {
+            attentionCache.turnAttentionRows(in: chat).contains {
+                $0.isConfirmedSendFailure && (author == nil || ($0.failedSteerRecipient ?? $0.authorID) == author)
+                    && !isDismissed(.turn($0, in: chat))
+            }
+        }
+        if hasFailure(in: .bot(bot)) { return true }
+        return groups.contains { !$0.isHidden && $0.memberIDs.contains(bot.id) && hasFailure(in: .group($0), author: bot.id) }
     }
 }

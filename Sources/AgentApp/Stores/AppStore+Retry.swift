@@ -31,13 +31,13 @@ extension AppStore {
     }
 
     /// Retry on a `notSent` row: claims the chat's slot and sends the message it answers again, into the same row. A row
-    /// whose message may have reached the server after all (`ambiguous`) and is younger than 30 min needs a second tap.
+    /// whose message may have reached the server after all (`ambiguous`) needs a second tap.
     func retry(_ row: ChatMessage, sendAnyway: Bool = false) {
         guard canRetry(row), let conversation = conversation(containing: row.id), isIdle(conversation) else { return }
         let group = conversation as? GroupChat
         guard let bot = group.flatMap({ _ in row.authorID.flatMap { id in bots.first { $0.id == id } } }) ?? (conversation as? Bot),
               let trigger = trigger(of: row, in: conversation) else { return }
-        if row.metadata[TurnKey.ambiguous] == "1", now().timeIntervalSince(row.createdAt) < 1_800, row.metadata[TurnKey.retry] != "confirm", !sendAnyway {
+        if row.metadata[TurnKey.ambiguous] == "1", row.metadata[TurnKey.retry] != "confirm", !sendAnyway {
             row.metadata[TurnKey.retry] = "confirm"; return
         }
         if let full = turnCapacityProblem(for: [bot]) { presentError(full, reason: .capacity, bot: bot); return }
@@ -75,12 +75,24 @@ extension AppStore {
             await groupTurn(bot: bot, group: group, run: run, token: token, images: images, trigger: trigger, reusing: row, preparedFiles: files)
             return
         }
+        let priorMetadata = row.metadata
         row.turnState = .incomplete; row.isStreaming = true
         [TurnKey.why, TurnKey.ambiguous, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
+        if let failure = saveBeforeSending() {
+            restoreRefusedRetry(row, metadata: priorMetadata, failure: failure, bot: bot, in: conversation)
+            return
+        }
         let herdr = activeBackend is HerdrBackend
         let history = chatHistory(conversation, upTo: trigger, excluding: row, inlineFiles: !herdr)
         await runChatTurn(bot: bot, conversation: conversation, assistant: row, history: history, images: herdr ? [] : images, systemPrompt: bot.outboundPersona,
                           backend: activeBackend, token: token, files: files)
+    }
+
+    func restoreRefusedRetry(_ row: ChatMessage, metadata: [String: String], failure: BackendError, bot: Bot, in conversation: any Conversation) {
+        row.metadata = metadata
+        row.turnState = .notSent
+        row.isStreaming = false
+        addWarning("\(bot.name): \(failure.localizedDescription) The retry did not start.", in: conversation, after: row)
     }
 
     func releaseSlot(_ token: UUID) {

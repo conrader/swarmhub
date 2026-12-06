@@ -86,6 +86,7 @@ extension AppStore {
     /// "Send as next message" pressed. False when the bubble is not a failed steer or its chat can't send.
     @discardableResult func sendAsNextMessage(_ bubble: ChatMessage) -> Bool {
         guard canSendAsNextMessage(bubble), let conversation = conversation(containing: bubble.id) else { return false }
+        bubble.discardQuickAcknowledgement()
         bubble.metadata[SteerKey.explicitNext] = "1"
         bubble.metadata[SteerKey.steer] = "next"
         guard enqueueNextMessage(QueuedNextMessage(conversation: conversation, bubble: bubble)) else { bubble.metadata[SteerKey.steer] = "failed"; return false }
@@ -304,6 +305,7 @@ extension AppStore {
         }
         // Keep the ID, quote, recipients and attachments when a failed steer becomes a normal turn.
         // Older sentNext receipts have a separate user row and still stay out of model history.
+        row.discardQuickAcknowledgement()
         row.metadata[SteerKey.steer] = nil
         conversation.messages.removeAll { $0 === row }
         let index = conversation.messages.firstIndex { $0.metadata[TurnWaitCopy.key] == "waiting" }
