@@ -4,6 +4,7 @@ import OSLog
 /// Lines sent to a bot in a quick burst, not yet sent: they are in the chat (marked `burstHeld`) until the person
 /// pauses, then go to the bot as one message.
 struct HeldBurst {
+    var id: UUID = UUID()
     var rows: [ChatMessage]
     var deadline: Date
     var timer: Task<Void, Never>?
@@ -47,9 +48,9 @@ extension AppStore {
                 flushBurst(for: bot, settle: true)
             }
         }
-        let row = ChatMessage(role: .user, content: text, createdAt: now(), metadata: [QuickAckKey.held: "1"], replyToID: replyToID, attachments: attachments)
-        bot.messages.append(row)
         var burst = turns.bursts[bot.id] ?? HeldBurst(rows: [], deadline: .now, timer: nil)
+        let row = ChatMessage(role: .user, content: text, createdAt: now(), metadata: [QuickAckKey.held: burst.id.uuidString], replyToID: replyToID, attachments: attachments)
+        bot.messages.append(row)
         burst.rows.append(row)
         turns.bursts[bot.id] = burst
         objectWillChange.send(); save()
@@ -97,9 +98,10 @@ extension AppStore {
               claim.bubble.metadata[TurnWaitCopy.key] == "waiting", tracksPredecessor(of: claim.bubble, in: bot),
               !claim.bubble.isDraftSend, !turns.inFlightSteers.contains(claim.bubble.id), !turns.checkingPromptQueues.contains(claim.id),
               bot.messages.contains(where: { $0 === claim.bubble }) else { return nil }
-        let preview = ChatMessage(role: .user, content: mergedContent(claim.bubble, rows), metadata: claim.bubble.metadata, replyToID: claim.bubble.replyToID)
         let files = claim.bubble.attachments + rows.flatMap(\.attachments)
-        guard (try? checkHerdrDraft(preview.modelText, attachments: files, bot: bot)) != nil else { return nil }
+        let preview = ChatMessage(role: .user, content: mergedContent(claim.bubble, rows), metadata: claim.bubble.metadata, replyToID: claim.bubble.replyToID, attachments: files)
+        guard (try? validateArtifactAccess(preview, botID: bot.id)) != nil,
+              (try? checkHerdrDraft(preview.modelText, attachments: files, bot: bot)) != nil else { return nil }
         return claim
     }
 
@@ -110,28 +112,66 @@ extension AppStore {
     /// The held lines join the waiting message instead of queueing one of their own.
     private func fold(_ rows: [ChatMessage], into claim: QueuedNextMessage, bot: Bot) {
         let held = Set(rows.map(\.id))
+        let heldOrder = rows.map(\.id)
         let bubble = claim.bubble
         let before = (bubble.content, bubble.attachments)
         bubble.content = mergedContent(bubble, rows)
         bubble.attachments += rows.flatMap(\.attachments)
-        guard recordNextMessage(claim, .waiting) else {
+        guard recordNextMessage(claim, .waiting, foldedBaseText: before.0, foldedHeldIDs: heldOrder) else {
             // The ledger refused: the waiting message stays as it was and the lines go their own way.
             (bubble.content, bubble.attachments) = before
             sendHeldRows(rows, bot: bot); return
         }
+        let addedAttachments = rows.flatMap(\.attachments)
+        if !addedAttachments.isEmpty {
+            let staged = ChatMessage(role: .user, content: "", attachments: addedAttachments)
+            captureAttachments(staged, readers: [bot.id])
+            bubble.attachments = before.1 + staged.attachments
+        }
         bot.messages.removeAll { held.contains($0.id) }
-        objectWillChange.send(); save()
+        objectWillChange.send(); saveNow()
+        if turns.saveFailing {
+            (bubble.content, bubble.attachments) = before
+            recordNextMessage(claim, .waiting)
+            keepUnsent(rows, bot: bot)
+            saveNow()
+            return
+        }
+        // Clear recovery fold metadata once store.json durably holds the merged text.
+        recordNextMessage(claim, .waiting)
         didFlushBurst(bubble, rows: rows.count, bot: bot, outcome: .folded)
         acknowledgeFold(rows, into: claim, bot: bot, contextAnchor: bubble)
     }
 
-    /// Lines held when the app quit were never sent: they go out once, as one message, when it starts again.
+    /// Splits persisted held rows into their original burst batches in chronological order.
+    static func heldBatches(in messages: [ChatMessage]) -> [[ChatMessage]] {
+        var batches: [[ChatMessage]] = []
+        var lastToken: String?
+        var lastReplyTo: UUID?
+        for row in messages where row.isHeldForBurst {
+            let token = row.metadata[QuickAckKey.held] ?? "1"
+            let legacySameToken = token == "1" && lastToken == "1" && lastReplyTo == row.replyToID
+            let explicitSameToken = token != "1" && token == lastToken
+            if !batches.isEmpty && (explicitSameToken || legacySameToken) {
+                batches[batches.count - 1].append(row)
+            } else {
+                batches.append([row])
+            }
+            lastToken = token
+            lastReplyTo = row.replyToID
+        }
+        return batches
+    }
+
+    /// Lines held when the app quit were never sent: each persisted burst goes out once, in order, when it starts again.
     func flushHeldRowsFromLastRun() {
         for bot in bots {
-            let rows = bot.messages.filter(\.isHeldForBurst)
-            guard !rows.isEmpty else { continue }
+            let batches = Self.heldBatches(in: bot.messages)
+            guard !batches.isEmpty else { continue }
             turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
-            sendHeldRows(rows, bot: bot)
+            for rows in batches {
+                sendHeldRows(rows, bot: bot)
+            }
         }
     }
 
@@ -155,8 +195,7 @@ extension AppStore {
     func keepHeldRowsUnsentAfterRestore() {
         var changed = false
         for bot in bots {
-            let rows = bot.messages.filter(\.isHeldForBurst)
-            if !rows.isEmpty {
+            for rows in Self.heldBatches(in: bot.messages) {
                 convertHeldRowsToUnsent(rows, in: bot)
                 changed = true
             }
@@ -168,8 +207,7 @@ extension AppStore {
     /// can be sanitized before being published to disk.
     func convertHeldRowsToUnsent(in bots: [Bot]) {
         for bot in bots {
-            let rows = bot.messages.filter(\.isHeldForBurst)
-            if !rows.isEmpty { convertHeldRowsToUnsent(rows, in: bot) }
+            for rows in Self.heldBatches(in: bot.messages) { convertHeldRowsToUnsent(rows, in: bot) }
         }
     }
 
@@ -192,15 +230,13 @@ extension AppStore {
         let held = Set(rows.map(\.id))
         let index = bot.messages.firstIndex { $0 === first } ?? bot.messages.endIndex
         bot.messages.removeAll { held.contains($0.id) }
-        // The merged row replaces the held ones and is saved as an ordinary message before it is dispatched, so a
-        // quit in between never sends the lines again.
+        // Transition the held rows and their delivery owner together inside `dispatch` (which commits synchronously
+        // before network I/O), never saving an intermediate ownerless user bubble on disk.
         first.content = rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
         first.attachments = rows.flatMap(\.attachments)
         first.metadata[QuickAckKey.held] = nil
         if let sentence { first.metadata[QuickAckKey.sentence] = sentence; first.metadata[QuickAckKey.forwarded] = "1" }
         if rows.count > 1 { first.metadata[QuickAckKey.burstCount] = String(rows.count) }
-        bot.messages.insert(first, at: min(index, bot.messages.endIndex))
-        objectWillChange.send(); save()
         let accepted = dispatch(first, bot: bot, conversation: bot, waitWhenFull: true)
         let outcome: BurstOutcome
         if !accepted {
@@ -208,10 +244,11 @@ extension AppStore {
             if !bot.messages.contains(where: { $0 === first }) { bot.messages.insert(first, at: min(index, bot.messages.endIndex)) }
             addWarning(TurnWaitCopy.notSent, in: bot, after: first)
             outcome = .refused
+            objectWillChange.send(); saveNow()
         } else {
             outcome = dispatchedOutcome(of: first)
+            objectWillChange.send(); save()
         }
-        objectWillChange.send(); save()
         didFlushBurst(first, rows: rows.count, bot: bot, outcome: outcome, ack: ack, ackMs: ackMs)
         return first
     }

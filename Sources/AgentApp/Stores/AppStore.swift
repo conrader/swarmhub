@@ -455,9 +455,6 @@ import UserNotifications
     /// Removes the bot and its chat from this Mac, and ends its agent on its server (`AppStore+HerdrRemoval.swift`).
     func delete(_ bot: Bot) {
         guard storeRestoreOffer == nil else { return }
-        turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
-        turns.pendingFlushes.removeValue(forKey: bot.id)?.cancel()
-        forgetSuggestion(for: bot)
         let oldBots = bots, oldMembers = groups.map(\.memberIDs), oldRemoved = removedBots
         let oldEndings = pendingHerdrEndings
         let endings = herdrEndingsForRemoval(of: bot)
@@ -479,6 +476,10 @@ import UserNotifications
                 return
             }
         }
+        // Cancel held bursts/flushes only after deletion commits so a rolled-back delete never strands held rows.
+        turns.bursts.removeValue(forKey: bot.id)?.timer?.cancel()
+        turns.pendingFlushes.removeValue(forKey: bot.id)?.cancel()
+        forgetSuggestion(for: bot)
         grokHistory.remove(bot.id); forgetGrokHandoff(bot.id); forgetHerdrCarryOver(bot.id)
         discardComposerAttachments(for: bot.id)
         if !endings.isEmpty { herdrAgentRemoved(bot, endings: endings) }

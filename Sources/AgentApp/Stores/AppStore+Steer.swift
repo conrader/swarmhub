@@ -127,6 +127,7 @@ extension AppStore {
             turns.nextMessages.removeAll { $0.id == next.id }
             endWait(message, in: conversation)
             do {
+                try validateArtifactAccess(message, botID: bot.id)
                 let files = try message.attachments.map(attachmentEncoder.taskFile(for:))
                 insertInActiveTurn(message, in: conversation, after: reply, movingFrom: index)
                 message.metadata[SteerKey.steer] = "sent"
