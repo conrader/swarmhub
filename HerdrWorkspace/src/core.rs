@@ -22,9 +22,6 @@ const SIGN_IN_TEMPLATE_LABEL: &str = "swarmhub.sign-in-template";
 pub(crate) const COMPLETION_START: &str = "fixture.terminal.run";
 #[cfg(any(test, feature = "fleet-test-fixture"))]
 pub(crate) const COMPLETION_SEND: &str = "fixture.terminal.send_idle";
-// Direct messages require these advertised methods. Address-only send and put cannot fence an incarnation.
-pub(crate) const BOUND_SEND: &str = "terminal.send_bound";
-pub(crate) const BOUND_PUT: &str = "terminal.put_bound";
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 pub const MAX_FILE: usize = 8 * 1024 * 1024;
 
@@ -116,9 +113,6 @@ pub struct Terminal {
     turn: u64,
     #[serde(default, skip_serializing)]
     labels: BTreeMap<String, String>,
-    /// Opaque Core proof for this live process and Core incarnation, when bound delivery is supported.
-    #[serde(default, skip_serializing)]
-    direct_binding: Option<String>,
     #[serde(default, skip_serializing)]
     keep: bool,
 }
@@ -807,23 +801,6 @@ impl Core {
         self.send_terminal(agent, task, false).await
     }
 
-    pub(crate) async fn send_bound(&self, core: &str, agent: &Terminal, task: &str) -> Result<Delivery, Failure> {
-        crate::person_profile::validate_prompt(task)?;
-        let binding = agent.direct_binding().ok_or(Failure::Missing)?;
-        self.rpc(BOUND_SEND, json!({
-            "core":core, "terminal":agent.address, "created_ms":agent.created_ms,
-            "launch":agent.launch_key(), "binding":binding, "text":task
-        }), 135, true).await
-    }
-
-    pub(crate) async fn stage_bound(&self, core: &str, agent: &Terminal, name: &str, bytes: &[u8]) -> Result<StagedFile, Failure> {
-        let binding = agent.direct_binding().ok_or(Failure::Missing)?;
-        self.rpc(BOUND_PUT, json!({
-            "core":core, "terminal":agent.address, "created_ms":agent.created_ms,
-            "launch":agent.launch_key(), "binding":binding, "name":name, "data":STANDARD.encode(bytes)
-        }), 15, true).await
-    }
-
     /// Type into a live terminal only while it is actively working (mid-turn steer).
     pub(crate) async fn send_if_working(
         &self,
@@ -1104,10 +1081,6 @@ impl Terminal {
 
     pub fn launch_key(&self) -> Option<&str> {
         self.labels.get(LAUNCH_LABEL).map(String::as_str)
-    }
-
-    pub(crate) fn direct_binding(&self) -> Option<&str> {
-        self.direct_binding.as_deref().filter(|binding| !binding.is_empty())
     }
 
     /// The program has reported its status at least once, so text typed now reaches its composer.

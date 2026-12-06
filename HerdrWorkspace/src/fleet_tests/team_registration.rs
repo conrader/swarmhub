@@ -197,8 +197,7 @@ async fn sleeping_accepts_direct_tasks_and_skips_warm_and_queued_wakes() {
     drain(&w).await;
     assert!(core.writes().is_empty());
     let response = api.client.post(format!("{ORIGIN}/api/agents/t1/42/messages")).bearer_auth(AUTH)
-        .header("Origin", ORIGIN).header(crate::DIRECT_SEND_HEADER, crate::DIRECT_SEND_VERSION)
-        .header("Content-Type","application/json").body(json!({"text":"Direct question","expected_core":"core"}).to_string()).send().await.unwrap();
+        .header("Origin", ORIGIN).header("Content-Type","application/json").body(json!({"text":"Direct question"}).to_string()).send().await.unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK, "{}", response.text().await.unwrap());
     let writes = core.writes();
     assert_eq!(writes.len(), 1);

@@ -141,7 +141,7 @@ async fn working_helper_and_sleep_defer_until_idle() {
 }
 
 #[tokio::test]
-async fn bound_chat_send_leaves_an_unfenced_artifact_footer_alone() {
+async fn completed_artifact_footer_unblocks_chat_send() {
     use std::{ffi::CStr, fs::File, os::fd::FromRawFd};
     let mut f = Fixture::new(1, "blocked", 1);
     f.agent["status"] =
@@ -196,18 +196,17 @@ async fn bound_chat_send_leaves_an_unfenced_artifact_footer_alone() {
         .post(format!("{ORIGIN}/api/agents/t7/42/messages"))
         .bearer_auth(AUTH)
         .header("origin", ORIGIN)
-        .header(crate::DIRECT_SEND_HEADER, crate::DIRECT_SEND_VERSION)
         .header("content-type", "application/json")
-        .body(json!({"text":"Continue","expected_core":"core"}).to_string())
+        .body(json!({"text":"Continue"}).to_string())
         .send()
         .await
         .unwrap();
     assert!(
-        response.status() == reqwest::StatusCode::CONFLICT,
+        response.status().is_success(),
         "{}",
         response.text().await.unwrap()
     );
-    assert!(f.core.writes().is_empty());
+    assert_eq!(f.core.writes().len(), 1);
 }
 
 #[tokio::test]
@@ -226,9 +225,8 @@ async fn auth_and_interactive_permissions_keep_chat_blocked() {
             .post(format!("{ORIGIN}/api/agents/t7/42/messages"))
             .bearer_auth(AUTH)
             .header("origin", ORIGIN)
-            .header(crate::DIRECT_SEND_HEADER, crate::DIRECT_SEND_VERSION)
             .header("content-type", "application/json")
-            .body(json!({"text":"Continue","expected_core":"core"}).to_string())
+            .body(json!({"text":"Continue"}).to_string())
             .send()
             .await
             .unwrap();
