@@ -52,10 +52,28 @@ extension AppStore {
     }
 
     func deleteGroup(_ group: GroupChat) {
+        let previousGroups = groups
+        let previousDeleted = deletedGroupIDs
+        let previousSelected = selectedGroup
+        let previousSelectedBot = selectedBot
         if !deletedGroupIDs.contains(group.id) { deletedGroupIDs.append(group.id) }
-        discardComposerAttachments(for: group.id); grokHistory.remove(group.id); groups.removeAll { $0.id == group.id }
+        groups.removeAll { $0.id == group.id }
+        objectWillChange.send()
+        saveNow()
+        if turns.saveFailing {
+            groups = previousGroups
+            deletedGroupIDs = previousDeleted
+            selectedGroup = previousSelected
+            selectedBot = previousSelectedBot
+            objectWillChange.send()
+            return
+        }
         if selectedGroup?.id == group.id { selectVisibleChat() }
-        objectWillChange.send(); save()
+        // Only delete on-disk archives/attachments once the roster deletion actually persisted to store.json.
+        if persistenceEnabled {
+            discardComposerAttachments(for: group.id)
+            grokHistory.remove(group.id)
+        }
     }
 
     func open(_ group: GroupChat, remember: Bool = true) {
@@ -154,28 +172,40 @@ extension AppStore {
                 }
             } catch { presentError(error.localizedDescription, reason: .attachment); return false }
             // Per-recipient receipts distinguish a live steer from a new turn or capacity wait.
+            // Process every recipient so a failure for one never silently drops later recipients without a receipt.
+            var dispatchedAny = false
             for bot in recipients {
                 let row = ChatMessage(role: .user, content: text, metadata: message.metadata,
                                       replyToID: message.replyToID, attachments: attachments)
                 row.metadata[TurnWaitCopy.recipients] = bot.id.uuidString
                 if let turn = active.first(where: { $0.botID == bot.id }) {
-                    guard steer(row, bot: bot, turn: turn) else { return false }
+                    if steer(row, bot: bot, turn: turn), row.metadata[SteerKey.steer] != "failed" {
+                        dispatchedAny = true
+                    } else if !group.messages.contains(where: { $0 === row }) {
+                        row.metadata[SteerKey.steer] = "failed"
+                        group.messages.append(row)
+                        addWarning(TurnWaitCopy.notSent, in: group, after: row)
+                        save()
+                    }
                 } else {
                     captureAttachments(row, readers: [bot.id])
                     group.messages.append(row)
                     if let reason = turnCapacityProblem(for: [bot]) {
                         if !waitForTurn(row, in: group, reason: reason) {
                             markSteerFailure(row, recipient: bot.id)
-                            group.messages.append(row)
+                            if !group.messages.contains(where: { $0 === row }) { group.messages.append(row) }
                             addWarning("The capacity wait could not be saved.", in: group, after: row)
                             save()
+                        } else {
+                            dispatchedAny = true
                         }
+                    } else if startGroupMember(bot, in: group, trigger: row, images: images) {
+                        dispatchedAny = true
                     }
-                    else { startGroupMember(bot, in: group, trigger: row, images: images) }
                 }
             }
-            if usesComposerReply { draftReplyIDs[group.id] = nil }
-            return true
+            if dispatchedAny && usesComposerReply { draftReplyIDs[group.id] = nil }
+            return dispatchedAny
         }
         let recipients = targeted ?? GroupRouting.recipients(of: text, members: members)
         guard recipients.allSatisfy({ id in members.contains { $0.id == id } }) else { return false }
@@ -196,24 +226,35 @@ extension AppStore {
         }
         captureAttachments(message, readers: recipients)
         group.messages.append(message)
-        if usesComposerReply { draftReplyIDs[group.id] = nil }
         let draftWait = busy ? TurnWaitCopy.afterAnswer : nil
+        let sent: Bool
         if let reason = full ?? draftWait ?? (hasWaitingTurn(in: group) ? TurnWaitCopy.behind : nil) {
-            return waitForTurn(message, in: group, reason: reason, initialDraftSend: message.isDraftSend)
+            sent = waitForTurn(message, in: group, reason: reason, initialDraftSend: message.isDraftSend)
+        } else {
+            sent = startGroupRound(group, message: message, recipients: recipients, images: images)
         }
-        return startGroupRound(group, message: message, recipients: recipients, images: images)
+        if sent && usesComposerReply { draftReplyIDs[group.id] = nil }
+        return sent
     }
 
-    private func startGroupMember(_ bot: Bot, in group: GroupChat, trigger: ChatMessage, images: [String]) {
+    @discardableResult private func startGroupMember(_ bot: Bot, in group: GroupChat, trigger: ChatMessage, images: [String]) -> Bool {
         let run = GroupRun(groupID: group.id)
         let slot = ConversationTurn(conversation: group, botID: bot.id, assistant: nil, groupRun: run)
         runningTurns[slot.token] = slot
-        save()
+        saveNow()
+        if turns.saveFailing {
+            endTurn(slot.token)
+            trigger.metadata[SteerKey.steer] = "failed"
+            addWarning(TurnWaitCopy.notSent, in: group, after: trigger)
+            objectWillChange.send()
+            return false
+        }
         slot.task = Task {
             await groupTurn(bot: bot, group: group, run: run, token: slot.token, images: images, trigger: trigger)
             endTurn(slot.token)
             sendQueuedNextMessage()
         }
+        return true
     }
 
     private func validateGroupDraft(_ text: String, attachments: [ChatAttachment], bot: Bot, group: GroupChat) -> Bool {
@@ -242,7 +283,16 @@ extension AppStore {
         let first = recipients.first.flatMap { id in bots.first { $0.id == id } }
         let turn = beginTurn(in: group, bot: first, assistant: nil, groupRun: run)
         let token = turn.token
-        objectWillChange.send(); save()
+        objectWillChange.send()
+        saveNow()
+        if turns.saveFailing {
+            group.round = nil
+            endTurn(token)
+            message.metadata[SteerKey.steer] = "failed"
+            addWarning(TurnWaitCopy.notSent, in: group, after: message)
+            objectWillChange.send()
+            return false
+        }
         turn.task = Task { [weak self] in
             await self?.runGroupRound(group: group, run: run, token: token, recipients: recipients, images: images, trigger: message)
         }

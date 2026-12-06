@@ -52,10 +52,15 @@ final class StoreWriter: @unchecked Sendable {
     private var expected: StoreDiskStamp?
     private var lastDigest: Data?
     private var writes = 0
+    private var writeFailed = false
     /// Bumped by `adopt`: a hash started for an older adopted file must not land after a newer one.
     private var generation = 0
+    /// Tests: runs right after staging/syncing the temp file and before the post-stage conflict check and rename.
+    var beforeRename: (() -> Void)?
     /// Tests: runs right after the rename, where a stat-after-write would have taken someone else's file for ours.
     var afterRename: (() -> Void)?
+    /// Tests: overrides the durability sync syscall (`0` on success, non-zero on failure).
+    var syncFileDescriptor: ((Int32) -> Int32)?
 
     init(url: URL) { self.url = url }
 
@@ -63,8 +68,26 @@ final class StoreWriter: @unchecked Sendable {
     var digest: Data? { lock.withLock { lastDigest } }
     /// Files actually written (unchanged and refused saves are not counted).
     var writeCount: Int { lock.withLock { writes } }
+    /// Whether the most recent write attempt failed (cleared by a later successful write or `adopt`).
+    var lastWriteFailed: Bool { lock.withLock { writeFailed } }
     /// store.json still looks the way this window left it.
     var diskMatchesLastWrite: Bool { lock.withLock { (try? StoreDiskStamp.of(url)) == expected } }
+
+    /// Advisory lock coordinating cooperating writers and restores on `url`.
+    static func withFileLock<T>(for url: URL, _ body: () throws -> T) throws -> T {
+        let lockURL = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).lock")
+        let fd = open(lockURL.path, O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer {
+            flock(fd, LOCK_UN)
+            close(fd)
+        }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return try body()
+    }
 
     /// Reads a store file and its stamp from one open descriptor, so a write by someone else after the read is
     /// never taken for the file that was read. `afterRead`: tests, to write in that gap.
@@ -82,7 +105,7 @@ final class StoreWriter: @unchecked Sendable {
     /// `digest` saves hashing it again; without one it is hashed on the writer's queue, before any later write.
     func adopt(_ data: Data?, stamp: StoreDiskStamp?, digest known: Data? = nil) {
         let current = lock.withLock { () -> Int in
-            queued = nil; expected = stamp; lastDigest = known; generation += 1; return generation
+            queued = nil; expected = stamp; lastDigest = known; writeFailed = false; generation += 1; return generation
         }
         guard let data, known == nil else { return }
         queue.async { [self] in
@@ -116,9 +139,24 @@ final class StoreWriter: @unchecked Sendable {
     func resume() { queue.resume() }
 
     private func perform(_ snapshot: StoreSnapshot) throws {
-        let data = try snapshot.encoded()
-        let digest = Data(SHA256.hash(data: data))
-        var (expected, last) = lock.withLock { (self.expected, lastDigest) }
+        do {
+            let data = try snapshot.encoded()
+            let digest = Data(SHA256.hash(data: data))
+            var (expected, last) = lock.withLock { (self.expected, lastDigest) }
+            try verifyDisk(expected: &expected, last: last)
+            if expected != nil, digest == last {
+                lock.withLock { writeFailed = false }
+                return
+            }
+            let stamp = try replace(with: data, expected: &expected, last: last)
+            lock.withLock { self.expected = stamp; lastDigest = digest; writes += 1; writeFailed = false }
+        } catch {
+            lock.withLock { writeFailed = true }
+            throw error
+        }
+    }
+
+    private func verifyDisk(expected: inout StoreDiskStamp?, last: Data?) throws {
         let found = try StoreDiskStamp.of(url)
         if found != expected {
             // Rare: the file was touched. Only the same bytes as this window last wrote are not a conflict.
@@ -127,15 +165,11 @@ final class StoreWriter: @unchecked Sendable {
             expected = current.stamp
             lock.withLock { self.expected = current.stamp }
         }
-        if expected != nil, digest == last { return }
-        let stamp = try replace(with: data)
-        lock.withLock { self.expected = stamp; lastDigest = digest; writes += 1 }
     }
 
-    /// Writes a temporary file beside store.json, makes it durable, takes its stamp from the same descriptor, and
-    /// renames it over store.json: a crash leaves the old file or the new one, and a write by someone else after
-    /// the rename is never taken for ours.
-    private func replace(with data: Data) throws -> StoreDiskStamp {
+    /// Writes a temporary file beside store.json, makes it durable, takes its stamp from the same descriptor, rechecks
+    /// disk state under the sibling file lock, and publishes atomically (exclusively when the target is vacant).
+    private func replace(with data: Data, expected: inout StoreDiskStamp?, last: Data?) throws -> StoreDiskStamp {
         let temporary = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).saving-\(UUID().uuidString)")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -143,10 +177,38 @@ final class StoreWriter: @unchecked Sendable {
         defer { if !renamed { unlink(temporary.path) } }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         try handle.write(contentsOf: data)
-        // Orders the bytes before the rename on disk (much cheaper than F_FULLFSYNC); fsync where unsupported.
-        if fcntl(fd, F_BARRIERFSYNC) != 0 { fsync(fd) }
+        if let syncFileDescriptor {
+            if syncFileDescriptor(fd) != 0 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno == 0 ? EIO : errno) ?? .EIO)
+            }
+        } else {
+            // Orders the bytes before the rename on disk (much cheaper than F_FULLFSYNC); fsync where unsupported.
+            if fcntl(fd, F_BARRIERFSYNC) != 0 {
+                guard fsync(fd) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+        }
         let stamp = try StoreDiskStamp.of(descriptor: fd)
-        guard rename(temporary.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        beforeRename?()
+        try Self.withFileLock(for: url) {
+            try verifyDisk(expected: &expected, last: last)
+            if expected == nil {
+                guard renamex_np(temporary.path, url.path, UInt32(RENAME_EXCL)) == 0 else {
+                    if errno == EEXIST { throw BackendError.unavailable(Self.conflict) }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            } else {
+                guard rename(temporary.path, url.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            let dirFD = open(url.deletingLastPathComponent().path, O_RDONLY)
+            if dirFD >= 0 {
+                _ = fsync(dirFD)
+                close(dirFD)
+            }
+        }
         renamed = true
         afterRename?()
         return stamp

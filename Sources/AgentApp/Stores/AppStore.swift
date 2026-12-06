@@ -285,6 +285,8 @@ import UserNotifications
     var storeRevision: Data? { storeWriter.digest }
     /// The digest of a restored store, while Undo is still possible.
     var restoreUndoRevision: Data?
+    /// SHA-256 of the post-adoption live snapshot matching `restoreUndoRevision`, so pruning during adoption does not block Undo.
+    var restoreUndoLiveDigest: Data?
     /// Pins, sections and folds of the sidebar (`AppStore+SidebarSections.swift`).
     @Published var sidebar = SidebarOrganisation()
     var removedBots: [String: Set<String>] = [:]
@@ -363,7 +365,10 @@ import UserNotifications
                     if unreadableStoreSetAside { errorMessage = "The saved store could not be decoded. It was moved to \(backup.lastPathComponent)." }
                 }
             }
-            if herdrConfigured { SampleWorkspace.hideConfiguredSamples(in: bots) }
+            if herdrConfigured {
+                SampleWorkspace.hideConfiguredSamples(in: bots)
+                if restoreUndoRevision != nil { captureRestoreUndoLiveBaseline() }
+            }
         }
         if !demoMode, !readOnly {
             if !liveStoreIsHealthy {
@@ -559,7 +564,7 @@ import UserNotifications
     private func watchForQuitWhileSaving() {
         guard saveFlushObservers.isEmpty else { return }
         let flush: @Sendable (Notification) -> Void = { [weak self] _ in
-            MainActor.assumeIsolated { if self?.hasPendingSave == true { self?.saveNow() } }
+            MainActor.assumeIsolated { self?.flushPendingSave() }
         }
         let center = NotificationCenter.default
         saveFlushObservers = [
