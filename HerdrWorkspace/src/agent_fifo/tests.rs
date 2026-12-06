@@ -116,6 +116,83 @@ fn cap_and_per_agent_lease_apply_across_journal_connections() {
 }
 
 #[test]
+fn distinct_agents_contend_for_the_final_slot() {
+    let workspace = FakeWorkspace::new();
+    let queue = workspace.queue();
+    queue.set_cap(2).unwrap();
+    let occupied = idle("occupied");
+    let running = queue.submit_codex_direct("running", "occupied", "fixture").unwrap();
+    assert_eq!(queue.claim(std::slice::from_ref(&occupied)).unwrap().unwrap().id, running.id);
+    assert!(queue.reconcile(running.id, &occupied, Evidence::Accepted).unwrap());
+
+    let a = idle("a");
+    let b = idle("b");
+    let first = queue.submit_codex_direct("first", "a", "fixture").unwrap();
+    let second = queue.submit_codex_direct("second", "b", "fixture").unwrap();
+    let mut other = crate::history::connection(workspace.history.file()).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let (local, remote) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            barrier.wait();
+            claim_next(&mut other, std::slice::from_ref(&b)).unwrap()
+        });
+        barrier.wait();
+        let local = queue.claim(std::slice::from_ref(&a)).unwrap();
+        (local, worker.join().unwrap())
+    });
+
+    assert_ne!(local.is_some(), remote.is_some());
+    let (winner, waiting, waiting_runtime) = match local {
+        Some(winner) => {
+            assert_eq!(winner.id, first.id);
+            (winner, second, b)
+        }
+        None => {
+            let winner = remote.unwrap();
+            assert_eq!(winner.id, second.id);
+            (winner, first, a)
+        }
+    };
+    let waiting_id = waiting.id;
+    assert_eq!(queue.outstanding().unwrap().len(), 2);
+    assert_eq!(queue.status(waiting_id).unwrap(), Some(waiting));
+    assert!(queue.reconcile(winner.id, &winner.runtime, Evidence::Completed).unwrap());
+    assert_eq!(queue.claim(&[waiting_runtime]).unwrap().unwrap().id, waiting_id);
+}
+
+#[test]
+fn concurrent_address_aliases_share_one_lease_with_capacity_to_spare() {
+    let workspace = FakeWorkspace::new();
+    let queue = workspace.queue();
+    queue.set_cap(2).unwrap();
+    let a = idle("a");
+    let mut alias = idle("alias");
+    alias.address.clone_from(&a.address);
+    let first = queue.submit_codex_direct("first", "a", "fixture").unwrap();
+    let second = queue.submit_codex_direct("second", "alias", "fixture").unwrap();
+    let snapshot = [alias, a];
+    let mut other = crate::history::connection(workspace.history.file()).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let (local, remote) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            barrier.wait();
+            claim_next(&mut other, &snapshot).unwrap()
+        });
+        barrier.wait();
+        let local = queue.claim(&snapshot).unwrap();
+        (local, worker.join().unwrap())
+    });
+
+    assert_ne!(local.is_some(), remote.is_some());
+    let winner = local.or(remote).unwrap();
+    assert_eq!(winner.id, first.id);
+    assert_eq!(queue.outstanding().unwrap(), vec![(first.id, snapshot[1].clone())]);
+    assert_eq!(queue.status(second.id).unwrap(), Some(second));
+    assert!(queue.reconcile(winner.id, &winner.runtime, Evidence::Completed).unwrap());
+    assert_eq!(queue.claim(&snapshot).unwrap().unwrap().id, second.id);
+}
+
+#[test]
 fn restart_holds_ambiguous_dispatches_and_only_matching_evidence_can_release_them() {
     let workspace = FakeWorkspace::new();
     let queue = workspace.queue();
@@ -194,6 +271,22 @@ fn rollback_keeps_the_previous_schema_version_and_existing_history() {
     assert!(workspace.history.start_launch("core", "next-agent", "next task", None, "codex", "")
         .unwrap().unwrap().0 > launch_id);
     assert_eq!(queue.status(job.id).unwrap(), Some(job));
+}
+
+#[test]
+fn history_refuses_synthetic_version_116_without_changing_the_database_file() {
+    let FakeWorkspace { scratch, history } = FakeWorkspace::new();
+    let file = history.file().to_path_buf();
+    {
+        let db = history.db().unwrap();
+        db.execute_batch("PRAGMA user_version=116;").unwrap();
+    }
+    drop(history);
+
+    let before = std::fs::read(&file).unwrap();
+    let error = History::open_at(&scratch.path().join("journal")).err().unwrap();
+    assert_eq!(error.to_string(), "This workspace database was created by a newer version.");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
 }
 
 #[test]
