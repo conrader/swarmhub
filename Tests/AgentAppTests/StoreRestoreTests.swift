@@ -415,3 +415,46 @@ private func setup() throws -> (url: URL, defaults: UserDefaults) {
     #expect(stale.turns.saveFailing)
     #expect(try Data(contentsOf: url) == newer)
 }
+
+@Test @MainActor func restoredBackupConvertsHeldBurstRowsBeforePublishingAndKeepsUndoValid() throws {
+    let (url, defaults) = try setup()
+    let bot = Bot(name: "BurstBot", backend: .herdr)
+    let held = ChatMessage(role: .user, content: "do not replay", metadata: [QuickAckKey.held: "1"])
+    bot.messages = [held]
+    let backup = url.appendingPathExtension("bak-held")
+    let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+    try encoder.encode(StoreFile(bots: [bot], groups: [])).write(to: backup)
+
+    let store = launch(url, defaults)
+    store.saveDelay = .seconds(600)
+    #expect(store.restoreSetAsideStore())
+    // Published file on disk already has held rows converted to failed/unsent with zero burstHeld rows.
+    let published = try StoreFile.decode(Data(contentsOf: url))
+    let rows = published.bots.first?.messages ?? []
+    #expect(!rows.contains { $0.isHeldForBurst })
+    #expect(rows.contains { $0.role == .user && $0.content == "do not replay" && $0.metadata[SteerKey.steer] == "failed" })
+    // Immediate Undo works without a second save invalidating the digest.
+    #expect(store.restoreUndoRevision != nil && !store.hasPendingSave)
+    store.undoStoreRestore()
+    #expect(store.bots.isEmpty && !FileManager.default.fileExists(atPath: url.path))
+}
+
+@Test @MainActor func restoreUndoRefusesToDiscardNewerInMemoryEditsAfterFailedFlush() throws {
+    let (url, defaults) = try setup()
+    _ = try writeStore(["KeepMe"], as: "store.json.bak-undo", beside: url)
+    let store = launch(url, defaults)
+    store.saveDelay = .seconds(600)
+    #expect(store.restoreSetAsideStore())
+    #expect(store.restoreUndoRevision != nil)
+
+    // Make an edit while coalescing and force the flush to fail.
+    store.bots[0].name = "EditedAfterRestore"
+    store.save()
+    store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+    store.undoStoreRestore()
+    store.storeWriter.syncFileDescriptor = nil
+
+    #expect(store.bots.first?.name == "EditedAfterRestore")
+    #expect(FileManager.default.fileExists(atPath: url.path))
+    #expect(store.storeRestoreNote?.contains("kept") == true)
+}

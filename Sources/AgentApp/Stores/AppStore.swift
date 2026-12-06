@@ -544,7 +544,7 @@ import UserNotifications
     private func watchForQuitWhileSaving() {
         guard saveFlushObservers.isEmpty else { return }
         let flush: @Sendable (Notification) -> Void = { [weak self] _ in
-            MainActor.assumeIsolated { if self?.hasPendingSave == true { self?.saveNow() } }
+            MainActor.assumeIsolated { self?.flushPendingSave() }
         }
         let center = NotificationCenter.default
         saveFlushObservers = [

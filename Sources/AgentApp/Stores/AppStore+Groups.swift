@@ -52,10 +52,23 @@ extension AppStore {
     }
 
     func deleteGroup(_ group: GroupChat) {
+        let previousGroups = groups
+        let previousDeleted = deletedGroupIDs
+        let previousSelected = selectedGroup
         if !deletedGroupIDs.contains(group.id) { deletedGroupIDs.append(group.id) }
-        discardComposerAttachments(for: group.id); grokHistory.remove(group.id); groups.removeAll { $0.id == group.id }
+        groups.removeAll { $0.id == group.id }
         if selectedGroup?.id == group.id { selectVisibleChat() }
-        objectWillChange.send(); save()
+        objectWillChange.send()
+        saveNow()
+        if turns.saveFailing {
+            groups = previousGroups
+            deletedGroupIDs = previousDeleted
+            selectedGroup = previousSelected
+            objectWillChange.send()
+            return
+        }
+        discardComposerAttachments(for: group.id)
+        grokHistory.remove(group.id)
     }
 
     func open(_ group: GroupChat, remember: Bool = true) {
@@ -208,7 +221,14 @@ extension AppStore {
         let run = GroupRun(groupID: group.id)
         let slot = ConversationTurn(conversation: group, botID: bot.id, assistant: nil, groupRun: run)
         runningTurns[slot.token] = slot
-        save()
+        saveNow()
+        if turns.saveFailing {
+            endTurn(slot.token)
+            trigger.metadata[SteerKey.steer] = "failed"
+            addWarning(TurnWaitCopy.notSent, in: group, after: trigger)
+            objectWillChange.send()
+            return
+        }
         slot.task = Task {
             await groupTurn(bot: bot, group: group, run: run, token: slot.token, images: images, trigger: trigger)
             endTurn(slot.token)
@@ -242,7 +262,16 @@ extension AppStore {
         let first = recipients.first.flatMap { id in bots.first { $0.id == id } }
         let turn = beginTurn(in: group, bot: first, assistant: nil, groupRun: run)
         let token = turn.token
-        objectWillChange.send(); save()
+        objectWillChange.send()
+        saveNow()
+        if turns.saveFailing {
+            group.round = nil
+            endTurn(token)
+            message.metadata[SteerKey.steer] = "failed"
+            addWarning(TurnWaitCopy.notSent, in: group, after: message)
+            objectWillChange.send()
+            return false
+        }
         turn.task = Task { [weak self] in
             await self?.runGroupRound(group: group, run: run, token: token, recipients: recipients, images: images, trigger: message)
         }

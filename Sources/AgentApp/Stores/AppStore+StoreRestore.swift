@@ -21,14 +21,19 @@ extension AppStore {
             for bot in file.bots where bot.goal?.state.active == true {
                 bot.goal?.wait("This goal came from a backup. Review the workspace before resuming.")
             }
+            // Convert any held burst rows before publishing so a crash right after rename never replays them
+            // and the Undo digest matches the published bytes.
+            convertHeldRowsToUnsent(in: file.bots)
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             let restored = try encoder.encode(file)
             try restored.write(to: staged, options: .withoutOverwriting)
             let stamp = try StoreDiskStamp.of(staged)   // our private file, before it becomes store.json
-            // Publish only to a vacant path, including when another writer saved during review.
-            guard renamex_np(staged.path, fileURL.path, UInt32(RENAME_EXCL)) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            // Publish only to a vacant path under the shared store lock, including when another writer saved during review.
+            try StoreWriter.withFileLock(for: fileURL) {
+                guard renamex_np(staged.path, fileURL.path, UInt32(RENAME_EXCL)) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
             }
             let digest = Data(SHA256.hash(data: restored))
             storeWriter.adopt(restored, stamp: stamp, digest: digest)
@@ -42,7 +47,6 @@ extension AppStore {
             restoreLedger()
             turns.bursts.values.forEach { $0.timer?.cancel() }; turns.bursts = [:]
             turns.pendingFlushes.values.forEach { $0.cancel() }; turns.pendingFlushes = [:]
-            keepHeldRowsUnsentAfterRestore()
             return true
         } catch {
             let reviewed: Date? = defaults.object(forKey: StoreRestore.decisionKey(for: fileURL)) as? Date
@@ -72,11 +76,17 @@ extension AppStore {
         guard let restored = restoreUndoRevision else { return }
         flushPendingSave()
         do {
-            guard storeWriter.diskMatchesLastWrite, storeRevision == restored, runningTurns.isEmpty else {
+            let liveDigest = Data(SHA256.hash(data: try storeSnapshot().encoded()))
+            guard !turns.saveFailing, !storeWriter.lastWriteFailed,
+                  storeWriter.diskMatchesLastWrite, storeRevision == restored, liveDigest == restored,
+                  runningTurns.isEmpty else {
                 throw CocoaError(.fileWriteUnknown)
             }
-            // Move the adopted copy aside so Undo is recoverable as well.
-            try FileManager.default.moveItem(at: fileURL, to: fileURL.appendingPathExtension("before-restore-\(UUID().uuidString)"))
+            // Move the adopted copy aside under the shared lock so Undo is recoverable as well.
+            try StoreWriter.withFileLock(for: fileURL) {
+                guard storeWriter.diskMatchesLastWrite else { throw CocoaError(.fileWriteUnknown) }
+                try FileManager.default.moveItem(at: fileURL, to: fileURL.appendingPathExtension("before-restore-\(UUID().uuidString)"))
+            }
             storeWriter.adopt(nil, stamp: nil)
             restoreUndoRevision = nil
             defaults.removeObject(forKey: restoreUndoKey)
