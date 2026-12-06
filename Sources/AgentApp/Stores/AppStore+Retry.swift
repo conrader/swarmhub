@@ -13,6 +13,8 @@ extension AppStore {
     /// `canRetry` for a row already known to be in `conversation`, without searching every chat for it.
     func canRetry(_ row: ChatMessage, in conversation: any Conversation) -> Bool {
         guard row.metadata[GoalKey.attempt] == nil, row.role == .assistant, row.turnState == .notSent else { return false }
+        if let user = trigger(of: row, in: conversation),
+           !DraftCard.permitsLegacyDelivery(user, in: conversation) { return false }
         if let group = conversation as? GroupChat {
             guard let id = row.authorID, group.memberIDs.contains(id), let bot = bots.first(where: { $0.id == id }), (try? backend(for: bot)) != nil else { return false }
             return group.messages.last { $0.role == .assistant && $0.authorID == id } === row

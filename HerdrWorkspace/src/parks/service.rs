@@ -542,7 +542,7 @@ impl Service {
             .transpose()?.flatten();
         let classification = classify(&detail.manifest, self.reviewed(&detail.manifest, review.as_ref()));
         let pin = detail.park.pin(&detail.manifest);
-        let outbound = crate::outbound::preview(db, &pin.id)?;
+        let outbound = crate::outbound::preview(db, &pin.id, self.outbound_executor())?;
         Ok(json!({ "detail": detail, "pin": pin, "classification": classification, "review": review, "outbound": outbound }))
     }
 
