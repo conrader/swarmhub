@@ -26,6 +26,10 @@ struct NextMessageRecord: Codable, Equatable, Sendable {
     var predecessor: QueuePredecessor?
     /// Reapply the local give-back if the app quit between the journal commit and the chat save.
     var returnWarning: String?
+    /// Recoverable fold metadata: if the app quits after updating the ledger for a fold and before saving store.json,
+    /// recovery verifies the original text and held row IDs and completes the fold instead of splitting them.
+    var foldedBaseText: String? = nil
+    var foldedHeldIDs: [UUID]? = nil
 }
 
 /// P38 E (Codex's queued turns that survive a restart, on main's design): what waited as the next message resumes in
@@ -36,10 +40,13 @@ extension AppStore {
 
     /// Writes one entry's state; false (and the reason shown) when the ledger refused it. A window that does not save keeps
     /// the queue in memory only.
-    @discardableResult func recordNextMessage(_ next: QueuedNextMessage, _ state: NextMessageRecord.State) -> Bool {
+    @discardableResult func recordNextMessage(_ next: QueuedNextMessage, _ state: NextMessageRecord.State,
+                                              foldedBaseText: String? = nil, foldedHeldIDs: [UUID]? = nil) -> Bool {
         guard persistenceEnabled else { return true }
         do {
-            try journal().put(NextMessageRecord(id: next.id, anchorID: next.anchorID, kind: next.kind, text: next.bubble.content, state: state, predecessor: next.predecessor),
+            try journal().put(NextMessageRecord(id: next.id, anchorID: next.anchorID, kind: next.kind,
+                                                text: next.bubble.content, state: state, predecessor: next.predecessor,
+                                                foldedBaseText: foldedBaseText, foldedHeldIDs: foldedHeldIDs),
                               kind: Self.nextMessageKind, id: next.id.uuidString)
             return true
         } catch { errorMessage = "Could not save the message queue: \(error.localizedDescription)"; return false }
@@ -127,6 +134,24 @@ extension AppStore {
                 case .reviewNotes:
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                 case .turn:
+                    if anchor.metadata[TurnWaitCopy.key] == "waiting", anchor.content != record.text,
+                       let baseText = record.foldedBaseText, let heldIDs = record.foldedHeldIDs, !heldIDs.isEmpty,
+                       anchor.content == baseText {
+                        let heldRows = heldIDs.compactMap { id in conversation.messages.first { $0.id == id && $0.isHeldForBurst } }
+                        let merged = ([anchor.content] + heldRows.map(\.content)).filter { !$0.isEmpty }.joined(separator: "\n")
+                        if heldRows.count == heldIDs.count, merged == record.text {
+                            let heldSet = Set(heldIDs)
+                            anchor.content = merged
+                            anchor.attachments += heldRows.flatMap(\.attachments)
+                            if let bot = conversation as? Bot { captureAttachments(anchor, readers: [bot.id]) }
+                            conversation.messages.removeAll { heldSet.contains($0.id) }
+                            saveNow()
+                            if !turns.saveFailing {
+                                var cleaned = record; cleaned.foldedBaseText = nil; cleaned.foldedHeldIDs = nil
+                                try? journal().put(cleaned, kind: Self.nextMessageKind, id: record.id.uuidString)
+                            }
+                        }
+                    }
                     guard anchor.metadata[TurnWaitCopy.key] == "waiting", anchor.content == record.text else {
                         if anchor.metadata[TurnWaitCopy.key] == "waiting" {
                             giveBackBubble(QueuedNextMessage(id: record.id, conversation: conversation, bubble: anchor, kind: .turn),

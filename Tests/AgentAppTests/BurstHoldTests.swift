@@ -374,3 +374,90 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(out.contains("bursts: 5") && out.contains("deliveries: 3") && out.contains("rows per delivery: 3.00"))
     #expect(out.contains("ack: forwarded=2 late=1 failed=1 none=0 skipped=1") && out.contains("median ack_ms (forwarded): 1200.0"))
 }
+
+@Test @MainActor func failedSaveOnBurstDispatchDoesNotSendToBackendOrLeaveOwnerlessRow() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
+    #expect(store.send(text: "must not reach server on save failure"))
+    #expect(bot.messages.contains { $0.isHeldForBurst })
+    // Force synchronous store writes to fail before flushing the held burst.
+    store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+    store.flushBurst(for: bot)
+    store.storeWriter.syncFileDescriptor = nil
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(turnPosts(bridge).isEmpty, "network delivery must not start when commit fails")
+    let failed = try #require(bot.messages.first { $0.role == .user && $0.content == "must not reach server on save failure" })
+    #expect(failed.metadata[SteerKey.steer] == "failed")
+}
+
+@Test @MainActor func separatePersistedBurstsRecoverInOrderPreservingReplyContext() throws {
+    let bridge = HandoffBridge()
+    let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
+    let targetA = ChatMessage(role: .assistant, content: "Question A")
+    let targetB = ChatMessage(role: .assistant, content: "Question B")
+    let burstA = UUID().uuidString, burstB = UUID().uuidString
+    let rowA1 = ChatMessage(role: .user, content: "A1", metadata: [QuickAckKey.held: burstA], replyToID: targetA.id)
+    let rowA2 = ChatMessage(role: .user, content: "A2", metadata: [QuickAckKey.held: burstA], replyToID: targetA.id)
+    let rowB1 = ChatMessage(role: .user, content: "B1", metadata: [QuickAckKey.held: burstB], replyToID: targetB.id)
+    bot.messages = [targetA, targetB, rowA1, rowA2, rowB1]
+    let batches = AppStore.heldBatches(in: bot.messages)
+    #expect(batches.count == 2)
+    #expect(batches[0].map(\.content) == ["A1", "A2"] && batches[0][0].replyToID == targetA.id)
+    #expect(batches[1].map(\.content) == ["B1"] && batches[1][0].replyToID == targetB.id)
+}
+
+@Test @MainActor func failedBotDeleteRollBackPreservesHeldBurstAndTimer() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
+    #expect(store.send(text: "keep me alive"))
+    #expect(store.turns.bursts[bot.id] != nil)
+    store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+    store.delete(bot)
+    store.storeWriter.syncFileDescriptor = nil
+    #expect(store.bots.contains { $0 === bot })
+    #expect(store.turns.bursts[bot.id] != nil, "rolled-back delete must keep the held burst and its timer")
+    store.turns.bursts[bot.id]?.timer?.cancel()
+}
+
+@Test @MainActor func interruptedFoldRecoversAtomicallyFromLedgerMetadataOnReopen() throws {
+    let url = temporaryStore(), defaults = isolatedDefaults()
+    let store = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+    let bot = Bot(name: "FoldBot", backend: .herdr)
+    let waiting = ChatMessage(role: .user, content: "First part", metadata: [TurnWaitCopy.key: "waiting"])
+    let held = ChatMessage(role: .user, content: "Second part", metadata: [QuickAckKey.held: UUID().uuidString])
+    bot.messages = [waiting, held]
+    store.bots = [bot]
+    store.saveNow()
+
+    // Simulate a crash after updating the ledger with folded text, before store.json removed the held row.
+    let claimID = UUID()
+    try store.journal().put(
+        NextMessageRecord(id: claimID, anchorID: waiting.id, kind: .turn, text: "First part\nSecond part",
+                          state: .waiting, predecessor: .conversation,
+                          foldedBaseText: "First part", foldedHeldIDs: [held.id]),
+        kind: AppStore.nextMessageKind, id: claimID.uuidString
+    )
+
+    let reopened = AppStore(storeURL: url, autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+    reopened.restoreNextMessages()
+    let restoredBot = try #require(reopened.bots.first { $0.id == bot.id })
+    #expect(!restoredBot.messages.contains { $0.isHeldForBurst }, "held row must be folded into its predecessor, not left behind")
+    let restoredWaiting = try #require(restoredBot.messages.first { $0.id == waiting.id })
+    #expect(restoredWaiting.content == "First part\nSecond part")
+    #expect(reopened.turns.nextMessages.contains { $0.id == claimID && $0.bubble.id == waiting.id })
+}
+
+@Test @MainActor func replacementQuickAckClearsForwardedFlagWhenSentenceNoLongerFits() throws {
+    let bridge = HandoffBridge()
+    let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
+    // Create a waiting message near HerdrClient.messageBytes so a short ack fits and a longer ack does not.
+    let bigBody = String(repeating: "a", count: HerdrClient.messageBytes - 80)
+    let row = ChatMessage(role: .user, content: bigBody, metadata: [TurnWaitCopy.key: "waiting", QuickAckKey.forwarded: "1", QuickAckKey.sentence: "Ok."])
+    bot.messages = [row]
+    let longSentence = String(repeating: "x", count: 160)
+    store.showAcknowledgement(longSentence, on: row, bot: bot)
+    #expect(row.metadata[QuickAckKey.sentence] == longSentence)
+    #expect(row.metadata[QuickAckKey.forwarded] == nil, "stale forwarded=1 must be cleared when replacement sentence does not fit")
+}

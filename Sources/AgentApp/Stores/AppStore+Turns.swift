@@ -35,6 +35,8 @@ import Foundation
     var bursts: [UUID: HeldBurst] = [:]
     /// Flushed bursts waiting for their acknowledgement sentence, by bot.
     var pendingFlushes: [UUID: PendingFlush] = [:]
+    /// Monotonic revision per queued user row for overlapping `acknowledgeFold` tasks (`AppStore+QuickAck.swift`).
+    var quickAckRevisions: [UUID: Int] = [:]
 }
 
 /// One stream consumer and one `finishTurn` for both send paths (a bot's chat and a group).

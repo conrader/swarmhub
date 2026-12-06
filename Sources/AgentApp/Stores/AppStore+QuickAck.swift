@@ -125,7 +125,9 @@ extension AppStore {
         // What the bot was already sent stays as it was told.
         guard waiting || row.metadata[QuickAckKey.forwarded] != "1" else { return }
         row.metadata[QuickAckKey.sentence] = sentence
-        if waiting, sentenceFits(sentence, rows: [row], bot: bot) { row.metadata[QuickAckKey.forwarded] = "1" }
+        if waiting {
+            row.metadata[QuickAckKey.forwarded] = sentenceFits(sentence, rows: [row], bot: bot) ? "1" : nil
+        }
         objectWillChange.send(); save()
     }
 
@@ -133,13 +135,18 @@ extension AppStore {
     /// Without a new sentence the old one (about the first part only) is no longer forwarded.
     func acknowledgeFold(_ rows: [ChatMessage], into claim: QueuedNextMessage, bot: Bot, contextAnchor: ChatMessage) {
         let bubble = claim.bubble
+        let revision = (turns.quickAckRevisions[bubble.id] ?? 0) + 1
+        turns.quickAckRevisions[bubble.id] = revision
+        let expectedContent = bubble.content
         let preview = ChatMessage(id: rows[0].id, role: .user, content: bubble.content, metadata: bubble.metadata,
                                   replyToID: bubble.replyToID, attachments: bubble.attachments)
         let ask = requestAcknowledgement(for: preview, bot: bot, status: .queued, replacing: true, contextAnchor: contextAnchor)
         if ask == nil { dropStaleForward(on: bubble) }
         guard let ask else { return }
         Task { [weak self] in
-            if let sentence = await ask.value { self?.showAcknowledgement(sentence, on: bubble, bot: bot) } else { self?.dropStaleForward(on: bubble) }
+            let sentence = await ask.value
+            guard let self, self.turns.quickAckRevisions[bubble.id] == revision, bubble.content == expectedContent else { return }
+            if let sentence { self.showAcknowledgement(sentence, on: bubble, bot: bot) } else { self.dropStaleForward(on: bubble) }
         }
     }
 
