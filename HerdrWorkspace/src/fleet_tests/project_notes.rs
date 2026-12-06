@@ -77,6 +77,37 @@ async fn project_notes_spool_to_operator_library_and_back() {
         decide(&draft).send().await.unwrap().status(),
         StatusCode::OK
     );
+    // Drop the approval response body and recover from the immutable revision.
+    let receipt = json!({"proposal":id,"state":"approved","note":id,"revision":1});
+    assert_eq!(api.status(&draft).await, receipt);
+    let response = decide(&draft).send().await.unwrap().text().await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), receipt);
+    assert_eq!(api.status("/api/projects/1/note-proposals").await, json!([]));
+    assert_eq!(
+        api.status("/api/projects/1/note-proposals?reviewed=true").await[0]["proposal"],
+        id
+    );
+    assert_eq!(
+        api.client.get(format!("{ORIGIN}{draft}")).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        api.client.get(format!("{ORIGIN}{other}")).bearer_auth(AUTH).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let another = command(
+        "note_propose",
+        json!({"project":1,"key":"decline","title":"Private","body":"Synthetic private payload","source":"Fixture"}),
+    );
+    let raw = helpers::fixture::ask(&spool, &key, another).await.unwrap();
+    let declined = serde_json::from_str::<Value>(&raw).unwrap()["proposal"].as_i64().unwrap();
+    let declined_path = format!("/api/projects/1/note-proposals/{declined}");
+    let decline = api.client.post(format!("{ORIGIN}{declined_path}"))
+        .header("Origin", ORIGIN).bearer_auth(AUTH)
+        .header("Content-Type", "application/json").body(r#"{"approve":false}"#);
+    assert_eq!(decline.send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(api.status(&declined_path).await, json!({"proposal":declined,"state":"declined"}));
+    assert_eq!(decide(&declined_path).send().await.unwrap().status(), StatusCode::CONFLICT);
     let item = &api.status("/api/projects/1/notes?q=Bicycle").await[0];
     assert_eq!(item["note"], id);
     assert_eq!(item["revision"], 1);

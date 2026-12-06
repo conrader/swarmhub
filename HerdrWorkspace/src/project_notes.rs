@@ -213,13 +213,13 @@ pub(crate) fn bot_command(
             let provenance = provenance.or(original).map(|p| json!(p).to_string());
             // Resolve retries before checking the head. A commit followed by a lost receipt can
             // be retried even after the operator has published this proposal.
-            let prior = db.query_row("SELECT id,state,note IS ?4 AND base IS ?5 AND title=?6 AND body=?7 AND source=?8 AND provenance IS ?9
+            let prior = db.query_row("SELECT id,note IS ?4 AND base IS ?5 AND title=?6 AND body=?7 AND source=?8 AND provenance IS ?9
                 FROM note_proposals WHERE project=?1 AND author=?2 AND request_key=?3",
                 params![project,bot.id,request,note,base,title,body,source,provenance],
-                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?))).optional()?;
-            if let Some((id, state, same)) = prior {
+                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?))).optional()?;
+            if let Some((id, same)) = prior {
                 if same {
-                    Ok(json!({"proposal":id,"state":state}))
+                    proposal_receipt(db, project, id)?.ok_or(MISSING)
                 } else {
                     Err("That proposal key already identifies different content.")
                 }
@@ -266,6 +266,24 @@ fn get(
         }))).optional()
 }
 
+fn proposal_receipt(db: &Connection, project: i64, id: i64) -> rusqlite::Result<Option<Value>> {
+    db.query_row(
+        "SELECT p.state,r.note,r.revision
+         FROM note_proposals p LEFT JOIN note_revisions r ON r.project=p.project AND r.proposal=p.id
+         WHERE p.project=?1 AND p.id=?2",
+        params![project, id],
+        |r| {
+            let state: String = r.get(0)?;
+            Ok(if state == "approved" {
+                json!({"proposal":id,"state":state,"note":r.get::<_,i64>(1)?,"revision":r.get::<_,i64>(2)?})
+            } else {
+                json!({"proposal":id,"state":state})
+            })
+        },
+    )
+    .optional()
+}
+
 fn review(
     db: &Connection,
     project: i64,
@@ -292,13 +310,8 @@ fn review(
         return Ok(Err(MISSING));
     };
     let next = if approve { "approved" } else { "declined" };
-    let receipt = if approve {
-        json!({"proposal":id,"state":next,"note":target.unwrap_or(id),"revision":base.unwrap_or(0)+1})
-    } else {
-        json!({"proposal":id,"state":next})
-    };
     if state == next {
-        return Ok(Ok(receipt));
+        return Ok(proposal_receipt(db, project, id)?.ok_or(MISSING));
     }
     if state != "pending" {
         return Ok(Err("This proposal was already reviewed."));
@@ -339,7 +352,7 @@ fn review(
         "UPDATE note_proposals SET state=?3 WHERE project=?1 AND id=?2",
         params![project, id, next],
     )?;
-    Ok(Ok(receipt))
+    Ok(proposal_receipt(db, project, id)?.ok_or(MISSING))
 }
 
 #[cfg(test)]

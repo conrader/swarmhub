@@ -31,6 +31,11 @@ private final class ScriptedProjects: @unchecked Sendable {
     var sent: [String] { lock.withLock { messages } }
     func run(tasks: [String]) { lock.withLock { live = true; self.tasks = tasks } }
     func refuseGrant(_ refuses: Bool) { lock.withLock { refusesGrant = refuses } }
+    func seedGrantCatalog() {
+        lock.withLock {
+            projects = [(1, "shop", "box", "/shop", ""), (2, "docs", "box", "/docs", "")]
+        }
+    }
 
     private func row(_ machine: (name: String, target: String)) -> [String: Any] {
         ["name": machine.name, "target": machine.target, "host": "host-of-\(machine.name)", "version": "hc 9.9", "state": "connected", "reachable": true, "since_ms": NSNull(), "why": NSNull(),
@@ -230,9 +235,11 @@ private func projectsRequestBody(_ request: URLRequest) -> [String: Any] {
 
 @Test func aNewAgentStartsWithItsProjectsAndARunningOneIsGivenTheNewList() async throws {
     let server = ScriptedProjects()
+    server.seedGrantCatalog()
     let (host, session) = MockHTTPProtocol.serve { server.answer($0) }
     let client = HerdrClient(baseURL: URL(string: "http://\(host)")!, token: "t", session: session)
-    let shop = HerdrBotProject(id: 1, name: "shop", machine: "box"), docs = HerdrBotProject(id: 2, name: "docs", machine: "box")
+    let shop = HerdrBotProject(id: 1, name: "shop", machine: "box", createdMs: 1)
+    let docs = HerdrBotProject(id: 2, name: "docs", machine: "box", createdMs: 1)
     let heard = LockedTrace()
     // A new agent: the launch names the projects, and the app adds no note of its own (the workspace tells it).
     let turn = try await client.deliver("hi", name: "ada-abc123", template: nil, projects: [shop], resync: true, synced: { heard.add("synced") })
@@ -269,7 +276,8 @@ private func projectsRequestBody(_ request: URLRequest) -> [String: Any] {
     let ada = Bot(name: "Ada", backend: .herdr); store.bots = [ada]
     let plain = try store.herdrBackend(for: ada)
     #expect(store.herdrProjects(for: ada).isEmpty && !store.herdrProjectsChanged(ada) && plain.projects.isEmpty && !plain.projectsChanged, "no project unless the person chose one")
-    let shop = HerdrBotProject(id: 1, name: "shop", machine: "box"), docs = HerdrBotProject(id: 2, name: "docs", machine: "box")
+    let shop = HerdrBotProject(id: 1, name: "shop", machine: "box", createdMs: 1)
+    let docs = HerdrBotProject(id: 2, name: "docs", machine: "box", createdMs: 1)
     store.setHerdrProjects([shop, docs], for: ada)
     let backend = try store.herdrBackend(for: ada)
     #expect(store.herdrProjects(for: ada) == [shop, docs] && backend.projects == [shop, docs] && backend.projectsChanged, "its next message gives the list to a running agent")
@@ -277,13 +285,24 @@ private func projectsRequestBody(_ request: URLRequest) -> [String: Any] {
     defaults.removeObject(forKey: AppStore.herdrProjectsChangedKey(ada.id))
     store.setHerdrProjects([shop, docs], for: ada); #expect(!store.herdrProjectsChanged(ada), "the same list again changes nothing")
     // The server's list was read: a renamed project takes its new name, a removed one leaves the bot's list.
-    store.reconcileHerdrProjects(on: store.herdrServers[0], with: [HerdrProject(id: 1, name: "store", machine: "box", folder: "/srv/shop")])
-    #expect(store.herdrProjects(for: ada) == [HerdrBotProject(id: 1, name: "store", machine: "box")] && store.herdrProjectsChanged(ada))
+    let renamed = HerdrProject(id: 1, name: "store", machine: "box", folder: "/srv/shop", createdMs: 1)
+    store.reconcileHerdrProjects(on: store.herdrServers[0], with: [renamed])
+    #expect(store.herdrProjects(for: ada) == [HerdrBotProject(renamed)] && store.herdrProjectsChanged(ada))
     #expect(store.herdrProjectsModel(for: box) === store.herdrProjectsModel(for: box) && store.herdrProjectsModel(for: box) !== store.herdrProjectsModel(for: store.herdrServers[0]), "one per Herdr server")
     // Projects belong to a Herdr server: a bot whose server is removed does not take them along.
     store.setHerdrServer("box1", for: ada); store.setHerdrProjects([shop], for: ada)
     store.removeHerdrServer(box)
     #expect(store.herdrProjects(for: ada).isEmpty && store.herdrServer(for: ada).id == store.herdrServers[0].id)
+}
+
+@Test func aSavedMacGrantDoesNotIdentifyAReusedProjectID() throws {
+    let cached = Data(#"{"id":1,"name":"shop","machine":"box"}"#.utf8)
+    let legacy = try JSONDecoder().decode(HerdrBotProject.self, from: cached)
+    let original = HerdrProject(id: 1, name: "shop", machine: "box", folder: "/shop", createdMs: 1)
+    let replacement = HerdrProject(id: 1, name: "shop", machine: "box", folder: "/shop", createdMs: 2)
+    #expect(!legacy.matches(replacement))
+    #expect(!HerdrBotProject(original).matches(replacement))
+    #expect(HerdrBotProject(original).matches(original))
 }
 
 private let stepServer = HerdrServer(id: "box1", name: "Box", kind: .ssh, address: HerdrServer.loopback(port: 8787), sshHost: "box.example.com", sshUser: "deploy")

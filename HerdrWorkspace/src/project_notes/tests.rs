@@ -238,6 +238,43 @@ fn local_vectors_citations_and_restore() {
 }
 
 #[test]
+fn foreign_notes_leave_lexical_candidates_and_fused_ranks_identical() {
+    let p = Notes::new();
+    let db = p.history.db().unwrap();
+    let seed = |project, index, title, body| {
+        let id = db.query_row(
+            "INSERT INTO note_proposals(project,author,author_name,launch,request_key,title,body,source,proposed_ms,state)
+             VALUES(?1,'writer-id','Writer',1,?2,?3,?4,'synthetic',1,'approved') RETURNING id",
+            params![project, format!("fixture-{index}"), title, body],
+            |r| r.get::<_, i64>(0),
+        ).unwrap();
+        db.execute(
+            "INSERT INTO note_revisions(proposal,project,note,revision,title,body,source,author,author_name,proposed_ms,approved_by,approved_ms)
+             SELECT id,project,id,1,title,body,source,author,author_name,proposed_ms,'operator',2
+             FROM note_proposals WHERE id=?1", [id],
+        ).unwrap();
+    };
+    for i in 0..45 {
+        seed(1, i, if i % 2 == 0 { "gear" } else { "valve" }, "spare part");
+    }
+    let model = retrieval::Model::from_bytes(br#"{"gear":[1,0],"valve":[0,1]}"#).unwrap();
+    let snapshot = || {
+        let lexical = retrieval::lexical(&db, 1, "gear valve").unwrap();
+        let fused = json!(retrieval::search(&db, 1, "gear valve", Some(&model)).unwrap());
+        assert_eq!(lexical.len(), 40);
+        assert_eq!(fused.as_array().unwrap().len(), 20);
+        (lexical, fused)
+    };
+    let before = snapshot();
+    for i in 0..46 {
+        seed(2, i, "gear gear gear", "gear gear gear gear gear");
+    }
+    assert_eq!(snapshot(), before);
+    db.execute("DELETE FROM projects WHERE id=2", []).unwrap();
+    assert_eq!(snapshot(), before);
+}
+
+#[test]
 fn export_provenance_survives_edits_and_is_joinable_from_hits() {
     let p = Notes::new();
     let digest = "b".repeat(64);

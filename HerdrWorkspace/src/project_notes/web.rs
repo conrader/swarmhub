@@ -111,13 +111,25 @@ async fn read(
     })
 }
 
+#[derive(Default, Deserialize)]
+struct ProposalList {
+    #[serde(default)]
+    reviewed: bool,
+}
+
 async fn drafts(
     State(w): State<Workspace>,
     Path(project): Path<i64>,
+    Query(input): Query<ProposalList>,
 ) -> Result<Json<Value>, ApiError> {
     in_project(&w, project, false, |db| {
-        let items = db.prepare("SELECT id,title,author_name FROM note_proposals WHERE project=?1 AND state='pending' ORDER BY id LIMIT 40").map_err(StoreError::from)?
-            .query_map([project], |r|Ok(json!({"proposal":r.get::<_,i64>(0)?,"title":r.get::<_,String>(1)?,"author_name":r.get::<_,String>(2)?}))).map_err(StoreError::from)?
+        let statement = if input.reviewed {
+            "SELECT id,title,author_name,state FROM note_proposals WHERE project=?1 AND state<>'pending' ORDER BY id DESC LIMIT 40"
+        } else {
+            "SELECT id,title,author_name,state FROM note_proposals WHERE project=?1 AND state='pending' ORDER BY id LIMIT 40"
+        };
+        let items = db.prepare(statement).map_err(StoreError::from)?
+            .query_map([project], |r|Ok(json!({"proposal":r.get::<_,i64>(0)?,"title":r.get::<_,String>(1)?,"author_name":r.get::<_,String>(2)?,"state":r.get::<_,String>(3)?}))).map_err(StoreError::from)?
             .collect::<Result<Vec<_>,_>>().map_err(StoreError::from)?;
         Ok(json!(items))
     })
@@ -128,9 +140,15 @@ async fn draft(
     Path((project, id)): Path<(i64, i64)>,
 ) -> Result<Json<Value>, ApiError> {
     in_project(&w, project, false, |db| {
+        let receipt = proposal_receipt(db, project, id)
+            .map_err(StoreError::from)?
+            .ok_or(ApiError::NotFound)?;
+        if receipt["state"] != "pending" {
+            return Ok(receipt);
+        }
         db.query_row("SELECT title,body,source,author_name,note,base,provenance FROM note_proposals
         WHERE project=?1 AND id=?2 AND state='pending'",params![project,id], |r|Ok(json!({
-            "project":project,"proposal":id,"title":r.get::<_,String>(0)?,"body":r.get::<_,String>(1)?,
+            "project":project,"proposal":id,"state":"pending","title":r.get::<_,String>(0)?,"body":r.get::<_,String>(1)?,
             "source":r.get::<_,String>(2)?,"author_name":r.get::<_,String>(3)?,
             "note":r.get::<_,Option<i64>>(4)?,"base":r.get::<_,Option<i64>>(5)?,"provenance":provenance_at(r,6)?
         }))).optional().map_err(StoreError::from)?.ok_or(ApiError::NotFound)

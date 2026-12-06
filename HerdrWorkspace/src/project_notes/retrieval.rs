@@ -174,7 +174,7 @@ struct Ranking {
     reciprocal_rank_score: f64,
 }
 
-fn lexical(db: &Connection, project: i64, term: &str) -> rusqlite::Result<Vec<i64>> {
+pub(super) fn lexical(db: &Connection, project: i64, term: &str) -> rusqlite::Result<Vec<i64>> {
     if term.is_empty() {
         return db.prepare("SELECT proposal FROM current_project_notes WHERE project=?1 ORDER BY proposal DESC LIMIT 40")?
             .query_map([project], |r|r.get(0))?.collect();
@@ -194,8 +194,14 @@ fn lexical(db: &Connection, project: i64, term: &str) -> rusqlite::Result<Vec<i6
             .collect::<Vec<_>>()
             .join(" OR ");
         let query = format!("scope:p{project} AND {{title body}}:({terms})");
+        // FTS supplies matches and highlights. Each highlighted span adds two characters.
+        // Fixed weights keep the ordering and cutoff independent of corpus statistics.
         return db.prepare("SELECT r.proposal FROM note_fts JOIN current_project_notes r ON r.proposal=note_fts.rowid
-            WHERE note_fts MATCH ?1 AND r.project=?2 ORDER BY bm25(note_fts,0,4,1),r.note LIMIT 40")?
+            WHERE note_fts MATCH ?1 AND r.project=?2
+            ORDER BY 4*(length(highlight(note_fts,1,'+','+'))-length(note_fts.title))
+                       + length(highlight(note_fts,2,'+','+'))-length(note_fts.body) DESC,
+                     r.note ASC
+            LIMIT 40")?
             .query_map(params![query,project], |r|r.get(0))?.collect();
     }
     // Literal bound parameters only, even when a query contains SQL or FTS punctuation.

@@ -8,37 +8,43 @@ private struct NoteProject: Decodable, Identifiable {
 private struct NoteRow: Decodable, Identifiable {
     let note, revision, proposal: Int?
     let title: String
-    let snippet, author_name: String?
+    let snippet, authorName, state: String?
     var id: String { proposal.map { "proposal-\($0)" } ?? "note-\(note ?? 0)" }
     var caption: String {
         if let note, let revision { return "Note #\(note) · Revision \(revision)" }
-        return author_name ?? ""
+        return [proposal.map { "Proposal #\($0)" }, authorName, state?.capitalized].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
 private struct NoteProvenance: Decodable {
-    let system, record_id: String
-    let source_project, revision: String?
-    let created_ms, updated_ms: Int64?
-    let links, attachment_sha256: [String]
+    let system, recordId: String
+    let sourceProject, revision: String?
+    let createdMs, updatedMs: Int64?
+    let links, attachmentSha256: [String]
 
     var details: String {
-        var lines = ["Source system: " + system, "Record ID: " + record_id]
-        if let source_project { lines.append("Source project: " + source_project) }
+        var lines = ["Source system: " + system, "Record ID: " + recordId]
+        if let sourceProject { lines.append("Source project: " + sourceProject) }
         if let revision { lines.append("Source revision: " + revision) }
-        if let created_ms { lines.append("Created (Unix ms): \(created_ms)") }
-        if let updated_ms { lines.append("Updated (Unix ms): \(updated_ms)") }
+        if let createdMs { lines.append("Created (Unix ms): \(createdMs)") }
+        if let updatedMs { lines.append("Updated (Unix ms): \(updatedMs)") }
         lines += links.map { "Link: " + $0 }
-        lines += attachment_sha256.map { "Attachment SHA-256: " + $0 }
+        lines += attachmentSha256.map { "Attachment SHA-256: " + $0 }
         return lines.joined(separator: "\n")
     }
 }
 
 private struct NoteContent: Decodable {
     let provenance: NoteProvenance?
-    let title, body, source, author_name: String
-    let approved_by: String?
-    let note, base, revision: Int?
+    let body, source, authorName, approvedBy, state: String?
+    let note, base, revision, proposal: Int?
+
+    var reviewSummary: String? {
+        guard let proposal, let state, state != "pending" else { return nil }
+        let label = "Proposal #\(proposal) · \(state.capitalized)"
+        guard let note, let revision else { return label }
+        return "\(label) · Note #\(note) · Revision \(revision)"
+    }
 }
 
 struct ProjectNoteLibrary: View {
@@ -88,10 +94,14 @@ struct ProjectNoteLibrary: View {
 }
 
 private struct ProjectNoteList: View {
+    private enum Section: Hashable {
+        case notes, pending, reviewed
+    }
+
     @EnvironmentObject private var store: AppStore
     let server: HerdrServer
     let project: Int
-    @State private var pending = false
+    @State private var section = Section.notes
     @State private var query = ""
     @State private var retry = 0
     @State private var rows: [NoteRow]?
@@ -101,19 +111,32 @@ private struct ProjectNoteList: View {
 
     private var path: String { "/api/projects/\(project)" }
     private var searchPath: String {
-        if pending { return path + "/note-proposals" }
+        switch section {
+        case .pending: return path + "/note-proposals"
+        case .reviewed: return path + "/note-proposals?reviewed=true"
+        case .notes: break
+        }
         var components = URLComponents()
         components.queryItems = [URLQueryItem(name: "q", value: query)]
         return path + "/notes?" + (components.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
     }
 
+    private var emptyMessage: String {
+        switch section {
+        case .notes: "No matching notes."
+        case .pending: "No proposals to review."
+        case .reviewed: "No reviewed proposals."
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Picker("View", selection: $pending) {
-                Text("Approved notes").tag(false)
-                Text("Review proposals").tag(true)
+            Picker("View", selection: $section) {
+                Text("Approved notes").tag(Section.notes)
+                Text("Review proposals").tag(Section.pending)
+                Text("Reviewed proposals").tag(Section.reviewed)
             }.pickerStyle(.segmented)
-            if !pending {
+            if section == .notes {
                 TextField("Search approved notes or enter a note ID", text: $query)
                     .focused($searchFocused).accessibilityLabel("Search approved notes")
                     .onCommand(Selector(("performTextFinderAction:"))) { searchFocused = true }
@@ -123,7 +146,7 @@ private struct ProjectNoteList: View {
                 Button("Retry") { retry += 1 }
             } else if let rows {
                 if rows.isEmpty {
-                    Text(pending ? "No proposals to review." : "No matching notes.").foregroundStyle(.secondary)
+                    Text(emptyMessage).foregroundStyle(.secondary)
                 } else {
                     List(rows) { row in
                         Button { selected = row } label: {
@@ -141,7 +164,7 @@ private struct ProjectNoteList: View {
             problem = nil
             rows = nil
             do {
-                if !pending && !query.isEmpty { try await Task.sleep(for: .milliseconds(200)) }
+                if section == .notes && !query.isEmpty { try await Task.sleep(for: .milliseconds(200)) }
                 let loaded: [NoteRow] = try await store.herdrClient(for: server).get(searchPath)
                 try Task.checkCancellation()
                 rows = loaded
@@ -162,6 +185,7 @@ private struct ProjectNoteReader: View {
     let reviewed: () -> Void
     @State private var content: NoteContent?
     @State private var error: String?
+    @State private var decisionProblem: String?
     @State private var deciding = false
     @State private var retry = 0
 
@@ -181,15 +205,17 @@ private struct ProjectNoteReader: View {
             if let error {
                 Text(error).textSelection(.enabled)
                 Button("Reload") { retry += 1 }
-            } else if let content {
-                Text(content.author_name + " · " + (content.approved_by.map { "Approved by " + $0 } ?? "Private proposal"))
+            } else if let summary = content?.reviewSummary {
+                Text(summary).textSelection(.enabled)
+            } else if let content, let author = content.authorName, let body = content.body, let source = content.source {
+                Text(author + " · " + (content.approvedBy.map { "Approved by " + $0 } ?? "Private proposal"))
                 if let note = content.note, let revision = content.revision ?? content.base {
                     Text("Note #\(note) · Revision \(revision)").font(.caption)
                 }
                 ScrollView {
-                    Text(verbatim: content.body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(verbatim: body).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("Source: \(content.source)").textSelection(.enabled)
+                Text("Source: \(source)").textSelection(.enabled)
                 if let provenance = content.provenance {
                     DisclosureGroup("Source record details") {
                         ScrollView { Text(verbatim: provenance.details).textSelection(.enabled) }
@@ -197,6 +223,7 @@ private struct ProjectNoteReader: View {
                     }
                 }
                 if row.proposal != nil {
+                    if let decisionProblem { Text(decisionProblem).textSelection(.enabled) }
                     HStack {
                         Button("Approve for project") { decide(true) }
                         Button("Decline proposal") { decide(false) }
@@ -212,21 +239,25 @@ private struct ProjectNoteReader: View {
                 let loaded: NoteContent = try await store.herdrClient(for: server).get(path)
                 try Task.checkCancellation()
                 content = loaded
+                if loaded.reviewSummary != nil { reviewed() }
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
 
     private func decide(_ approve: Bool) {
-        struct Receipt: Decodable { let state: String }
         guard !deciding else { return }
         deciding = true
+        decisionProblem = nil
         Task {
             defer { deciding = false }
             do {
-                let _: Receipt = try await store.herdrClient(for: server).post(path, ["approve": approve])
+                let receipt: NoteContent = try await store.herdrClient(for: server).post(path, ["approve": approve])
+                content = receipt
                 reviewed()
-                dismiss()
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                decisionProblem = error.localizedDescription
+                retry += 1
+            }
         }
     }
 }
