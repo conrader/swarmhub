@@ -5,6 +5,7 @@ mod activity;
 mod ai_quota;
 mod ai_sign_in;
 mod agent;
+mod agent_fifo;
 mod alerts;
 mod app_layout;
 mod appearance;
