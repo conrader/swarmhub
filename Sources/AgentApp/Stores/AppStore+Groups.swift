@@ -172,40 +172,40 @@ extension AppStore {
                 }
             } catch { presentError(error.localizedDescription, reason: .attachment); return false }
             // Per-recipient receipts distinguish a live steer from a new turn or capacity wait.
+            // Process every recipient so a failure for one never silently drops later recipients without a receipt.
             var dispatchedAny = false
             for bot in recipients {
                 let row = ChatMessage(role: .user, content: text, metadata: message.metadata,
                                       replyToID: message.replyToID, attachments: attachments)
                 row.metadata[TurnWaitCopy.recipients] = bot.id.uuidString
                 if let turn = active.first(where: { $0.botID == bot.id }) {
-                    guard steer(row, bot: bot, turn: turn) else {
-                        if dispatchedAny && usesComposerReply { draftReplyIDs[group.id] = nil }
-                        return dispatchedAny
+                    if steer(row, bot: bot, turn: turn) {
+                        dispatchedAny = true
+                    } else if !group.messages.contains(where: { $0 === row }) {
+                        row.metadata[SteerKey.steer] = "failed"
+                        group.messages.append(row)
+                        addWarning(TurnWaitCopy.notSent, in: group, after: row)
+                        save()
                     }
-                    dispatchedAny = true
                 } else {
                     captureAttachments(row, readers: [bot.id])
                     group.messages.append(row)
                     if let reason = turnCapacityProblem(for: [bot]) {
                         if !waitForTurn(row, in: group, reason: reason) {
                             row.metadata[SteerKey.steer] = "failed"
-                            group.messages.append(row)
+                            if !group.messages.contains(where: { $0 === row }) { group.messages.append(row) }
                             addWarning("The capacity wait could not be saved.", in: group, after: row)
                             save()
                         } else {
                             dispatchedAny = true
                         }
-                    } else {
-                        guard startGroupMember(bot, in: group, trigger: row, images: images) else {
-                            if dispatchedAny && usesComposerReply { draftReplyIDs[group.id] = nil }
-                            return dispatchedAny
-                        }
+                    } else if startGroupMember(bot, in: group, trigger: row, images: images) {
                         dispatchedAny = true
                     }
                 }
             }
-            if usesComposerReply { draftReplyIDs[group.id] = nil }
-            return true
+            if dispatchedAny && usesComposerReply { draftReplyIDs[group.id] = nil }
+            return dispatchedAny
         }
         let recipients = targeted ?? GroupRouting.recipients(of: text, members: members)
         guard recipients.allSatisfy({ id in members.contains { $0.id == id } }) else { return false }

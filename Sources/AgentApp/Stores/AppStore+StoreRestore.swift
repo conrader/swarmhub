@@ -43,10 +43,11 @@ extension AppStore {
             selectVisibleChat()
             storeRestoreNote = StoreRestoreCopy.restored(offer.entries.count)
             errorMessage = nil
-            // Record the adopted baseline BEFORE restoreLedger() so if ledger recovery rewrites store.json
-            // (preserveRestoreUndo), it updates both restoreUndoRevision and restoreUndoLiveDigest to the reconciled copy.
-            rememberRestoreUndo(digest)
             restoreLedger()
+            storeWriter.drain()
+            // Record the Undo baseline after ledger recovery (covering both restoreNextMessages and reconcileOrphanedSteers)
+            // so immediate Undo and post-relaunch Undo match the actual settled store.json.
+            if !turns.saveFailing, let current = storeRevision { rememberRestoreUndo(current) }
             turns.bursts.values.forEach { $0.timer?.cancel() }; turns.bursts = [:]
             turns.pendingFlushes.values.forEach { $0.cancel() }; turns.pendingFlushes = [:]
             return true
