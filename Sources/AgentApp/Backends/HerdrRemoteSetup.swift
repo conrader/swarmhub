@@ -63,20 +63,24 @@ extension AppStore {
     }
 
     /// Runs a guided non-interactive Docker prep step over SSH for a fresh Linux server.
-    func prepareBrowserBoxDocker(on server: HerdrServer, diagnosis: HerdrClient.BrowserBoxServer.Diagnosis) async throws -> String {
+    func prepareBrowserBoxDocker(on server: HerdrServer, status: HerdrClient.BrowserBoxServer) async throws -> String {
         guard server.kind == .ssh else {
             throw BackendError.unavailable("Automatic Docker preparation is available for SSH servers.")
         }
-        guard let script = HerdrRemoteSetup.dockerPrepScript(for: diagnosis) else {
-            throw BackendError.unavailable("No automatic preparation step is needed for this Docker state.")
+        guard let script = HerdrRemoteSetup.dockerPrepScript(for: status.diagnosis, socketPath: status.socket) else {
+            throw BackendError.unavailable("Automatic preparation is unavailable for this Docker endpoint. Follow the guidance below on \(server.name), then click Check again.")
         }
         let password = herdrTunnels.password(for: server)
         let output = try await HerdrTunnel.run(script, on: server, password: password, timeout: .seconds(300))
-        if output.split(whereSeparator: \.isNewline).contains("SWARMHUB_DOCKER_NEEDS_SUDO") {
+        let lines = Set(output.split(whereSeparator: \.isNewline).map(String.init))
+        if lines.contains("SWARMHUB_DOCKER_NEEDS_SUDO") {
             throw BackendError.unavailable("Passwordless sudo is not enabled on \(server.name). Copy and run the command below on \(server.name), then click Check again.")
         }
-        if output.split(whereSeparator: \.isNewline).contains("SWARMHUB_DOCKER_UNSUPPORTED_OS") {
+        if lines.contains("SWARMHUB_DOCKER_UNSUPPORTED_OS") {
             throw BackendError.unavailable("Automatic Docker setup is only available on Linux hosts. Install OrbStack or Docker Desktop on \(server.name), then click Check again.")
+        }
+        if lines.contains("SWARMHUB_DOCKER_NEEDS_RESTART") {
+            throw BackendError.unavailable("Added the workspace user to the docker group on \(server.name), but `setfacl` is unavailable so the running workspace service still has its previous groups. Restart the workspace user session on \(server.name), then click Check again.")
         }
         return "Docker preparation completed on \(server.name)."
     }
@@ -225,44 +229,62 @@ enum HerdrRemoteSetup {
         """#
     }
 
-    static func dockerPrepScript(for diagnosis: HerdrClient.BrowserBoxServer.Diagnosis) -> String? {
+    static func isSafeUnixSocketPath(_ path: String) -> Bool {
+        path.hasPrefix("/") && !path.contains("..") && path.range(of: #"\A/[A-Za-z0-9._/-]+\z"#, options: .regularExpression) != nil
+    }
+
+    static func dockerPrepScript(for diagnosis: HerdrClient.BrowserBoxServer.Diagnosis, socketPath: String? = nil) -> String? {
         switch diagnosis {
         case .permissionDenied:
+            guard let sock = socketPath, isSafeUnixSocketPath(sock) else { return nil }
             return #"""
             set -eu
             if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
-            if docker info >/dev/null 2>&1; then exit 0; fi
+            sock='\#(sock)'
+            if DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
             user="${USER:-$(id -un)}"
             sudo -n usermod -aG docker "$user"
-            if command -v setfacl >/dev/null 2>&1 && [ -S /var/run/docker.sock ]; then
-                sudo -n setfacl -m "u:${user}:rw" /var/run/docker.sock
+            if command -v setfacl >/dev/null 2>&1 && [ -S "$sock" ]; then
+                sudo -n setfacl -m "u:${user}:rw" "$sock"
+            fi
+            if ! DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then
+                printf 'SWARMHUB_DOCKER_NEEDS_RESTART\n'
             fi
             """#
         case .daemonNotRunning:
+            let sock = socketPath.flatMap { isSafeUnixSocketPath($0) ? $0 : nil } ?? "/var/run/docker.sock"
             return #"""
             set -eu
             if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
-            if docker info >/dev/null 2>&1; then exit 0; fi
-            if systemctl --user start docker 2>/dev/null && docker info >/dev/null 2>&1; then exit 0; fi
+            sock='\#(sock)'
+            if DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then exit 0; fi
+            if systemctl --user start docker >/dev/null 2>&1 && DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
-            sudo -n systemctl enable --now docker
+            sudo -n systemctl enable --now docker >/dev/null 2>&1
             """#
         case .notInstalled:
             return #"""
             set -eu
             if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
-            if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then exit 0; fi
+            if command -v docker >/dev/null 2>&1 && DOCKER_HOST="unix:///var/run/docker.sock" docker info >/dev/null 2>&1; then exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
             installer=$(mktemp)
-            trap 'rm -f "$installer"' EXIT
+            log=$(mktemp)
+            trap 'rm -f "$installer" "$log"' EXIT
             curl -fsSL https://get.docker.com -o "$installer"
-            sudo -n sh "$installer"
-            sudo -n systemctl enable --now docker
+            if ! sudo -n sh "$installer" >"$log" 2>&1; then
+                tail -n 30 "$log" >&2
+                exit 1
+            fi
+            sudo -n systemctl enable --now docker >/dev/null 2>&1
             user="${USER:-$(id -un)}"
             sudo -n usermod -aG docker "$user"
             if command -v setfacl >/dev/null 2>&1 && [ -S /var/run/docker.sock ]; then
                 sudo -n setfacl -m "u:${user}:rw" /var/run/docker.sock
+            fi
+            if ! DOCKER_HOST="unix:///var/run/docker.sock" docker info >/dev/null 2>&1; then
+                printf 'SWARMHUB_DOCKER_NEEDS_RESTART\n'
             fi
             """#
         default:

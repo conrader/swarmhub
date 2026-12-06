@@ -22,12 +22,14 @@ import SwiftUI
     @Published var problem: String?
     @Published private(set) var note: String?
     @Published var confirmingRootful = false
+    /// Prep actions that grant root-equivalent Docker socket/group access ask for explicit confirmation first.
+    @Published var confirmingPrep: HerdrClient.BrowserBoxServer.Diagnosis?
     /// The bot the person picked as the browser bot, waiting for their yes (`confirmBrowserBot`).
     @Published private(set) var proposedBrowserBot: String?
     /// The store's client for the server, set once a view is mounted.
     var client: @MainActor () throws -> HerdrClient = { throw HerdrClient.Failure.invalidURL }
     /// Optional one-click Docker preparation handler (configured for SSH servers).
-    var prepareDocker: (@MainActor (HerdrClient.BrowserBoxServer.Diagnosis) async throws -> String)?
+    var prepareDocker: (@MainActor (HerdrClient.BrowserBoxServer) async throws -> String)?
 
     func load() async {
         do {
@@ -58,6 +60,31 @@ import SwiftUI
         }
     }
 
+    /// Requests Docker preparation: root-equivalent permission/install changes ask for confirmation first.
+    func requestPrep() async {
+        guard !busy && !checking && !prepping, let status, prepareDocker != nil else { return }
+        if Self.prepRequiresConsent(status.diagnosis) {
+            confirmingPrep = status.diagnosis
+            return
+        }
+        await runPrep()
+    }
+
+    func confirmPrep() async {
+        confirmingPrep = nil
+        await runPrep()
+    }
+
+    func cancelPrep() { confirmingPrep = nil }
+
+    nonisolated static func prepRequiresConsent(_ diagnosis: HerdrClient.BrowserBoxServer.Diagnosis) -> Bool {
+        diagnosis == .permissionDenied || diagnosis == .notInstalled
+    }
+
+    nonisolated static func showsDiagnostics(for status: HerdrClient.BrowserBoxServer) -> Bool {
+        !status.canTurnOn || (!status.enabled && status.diagnosis == .rootfulConsentRequired)
+    }
+
     func runPrep() async {
         guard !busy && !checking && !prepping, let status, let prepareDocker else { return }
         prepping = true
@@ -65,7 +92,7 @@ import SwiftUI
         note = nil
         defer { prepping = false }
         do {
-            let summary = try await prepareDocker(status.diagnosis)
+            let summary = try await prepareDocker(status)
             await load()
             if problem == nil, let updated = self.status {
                 if updated.canTurnOn {
@@ -231,7 +258,7 @@ struct BrowserBoxServerBlock: View {
                     SettingSwitch(title: "Browser Box", detail: detail(status),
                                   isOn: Binding(get: { status.enabled }, set: { on in Task { await model.turn(on: on) } }))
                         .disabled(model.busy || model.checking || model.prepping || (!status.enabled && !status.canTurnOn))
-                    if !status.enabled {
+                    if BrowserBoxSwitch.showsDiagnostics(for: status) {
                         diagnosticSection(status)
                     }
                     BrowserBotPicker(server: server, model: model)
@@ -247,6 +274,13 @@ struct BrowserBoxServerBlock: View {
             }
         }
         .browserBoxRootfulQuestion(model)
+        .confirmationDialog(prepConfirmTitle(model.confirmingPrep),
+                            isPresented: Binding(get: { model.confirmingPrep != nil }, set: { if !$0 { model.cancelPrep() } })) {
+            Button(prepButtonTitle(model.confirmingPrep ?? .permissionDenied) ?? "Continue") { Task { await model.confirmPrep() } }
+            Button("Cancel", role: .cancel) { model.cancelPrep() }
+        } message: {
+            Text("Granting the workspace user access to Docker’s daemon socket or adding it to the docker group gives that account root-equivalent access on \(server.name). Continue?")
+        }
         .task(id: server.id) {
             guard store.launchWorkEnabled else { return }
             configureModel()
@@ -259,11 +293,18 @@ struct BrowserBoxServerBlock: View {
         let server = self.server
         model.client = { try store.herdrClient(for: server) }
         if server.kind == .ssh {
-            model.prepareDocker = { diagnosis in
-                try await store.prepareBrowserBoxDocker(on: server, diagnosis: diagnosis)
+            model.prepareDocker = { status in
+                try await store.prepareBrowserBoxDocker(on: server, status: status)
             }
         } else {
             model.prepareDocker = nil
+        }
+    }
+
+    private func prepConfirmTitle(_ diagnosis: HerdrClient.BrowserBoxServer.Diagnosis?) -> String {
+        switch diagnosis {
+        case .notInstalled: "Install Docker and grant workspace access?"
+        default: "Grant Docker socket access?"
         }
     }
 
@@ -300,8 +341,9 @@ struct BrowserBoxServerBlock: View {
                         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 HStack(spacing: 8) {
-                    if let prepTitle = prepButtonTitle(status.diagnosis), model.prepareDocker != nil {
-                        Button(model.prepping ? "Preparing…" : prepTitle) { Task { await model.runPrep() } }
+                    if let prepTitle = prepButtonTitle(status.diagnosis), model.prepareDocker != nil,
+                       status.diagnosis != .permissionDenied || status.socket != nil {
+                        Button(model.prepping ? "Preparing…" : prepTitle) { Task { await model.requestPrep() } }
                             .buttonStyle(.appleProminent)
                             .controlSize(.small)
                             .disabled(model.busy || model.checking || model.prepping)

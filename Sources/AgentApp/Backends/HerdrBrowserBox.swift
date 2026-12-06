@@ -315,6 +315,8 @@ extension HerdrClient {
         let diagnosis: Diagnosis
         /// Workspace OS user reported by the server, when available.
         let user: String?
+        /// Validated local Unix socket path probed by the server, when applicable.
+        let socket: String?
         /// Host remediation command reported by the server, when applicable.
         let prepCommand: String?
         /// The id of the one bot that has the browser (nil: no main bot).
@@ -322,7 +324,7 @@ extension HerdrClient {
         /// Who has the browser; an older server, without `bot`, gives every bot a box.
         let holder: BrowserBoxHolder
 
-        private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install, diagnosis, user, prepCommand = "prep_command", bot }
+        private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install, diagnosis, user, socket, prepCommand = "prep_command", bot }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: Keys.self)
@@ -332,6 +334,7 @@ extension HerdrClient {
             image = try c.decodeIfPresent(String.self, forKey: .image)
             install = try c.decodeIfPresent(String.self, forKey: .install)
             user = try c.decodeIfPresent(String.self, forKey: .user)
+            socket = try c.decodeIfPresent(String.self, forKey: .socket)
             prepCommand = try c.decodeIfPresent(String.self, forKey: .prepCommand)
             bot = try c.decodeIfPresent(String.self, forKey: .bot)
             holder = c.contains(.bot) ? .bot(bot) : .everyBot

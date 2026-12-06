@@ -44,18 +44,15 @@ fn rootful_refusal() -> String {
     }
 }
 
-fn socket_path(host: &str) -> &str {
-    let raw = host.strip_prefix("unix://").unwrap_or("/var/run/docker.sock");
-    if raw.starts_with('/')
+fn unix_socket_path(host: &str) -> Option<&str> {
+    let raw = host.strip_prefix("unix://")?;
+    (raw.starts_with('/')
         && !raw.is_empty()
+        && !raw.contains("..")
         && raw
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
-    {
-        raw
-    } else {
-        "/var/run/docker.sock"
-    }
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')))
+    .then_some(raw)
 }
 
 fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> Option<String> {
@@ -65,9 +62,9 @@ fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> 
     match diagnosis {
         "permission_denied" => {
             let u = user.unwrap_or("<user>");
-            let sock = socket_path(host.unwrap_or("/var/run/docker.sock"));
+            let sock = host.and_then(unix_socket_path)?;
             Some(format!(
-                "sudo usermod -aG docker {u} && (sudo setfacl -m u:{u}:rw {sock} 2>/dev/null || systemctl --user restart swarmhub-herdr.service)"
+                "sudo usermod -aG docker {u} && (sudo setfacl -m u:{u}:rw {sock} 2>/dev/null || loginctl terminate-user {u})"
             ))
         }
         "daemon_not_running" => Some("sudo systemctl enable --now docker".into()),
@@ -84,7 +81,7 @@ fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> 
     }
 }
 
-/// `{"enabled","runtime","rootless","isolates","image","install","diagnosis","user","prep_command"}`.
+/// `{"enabled","runtime","rootless","isolates","image","install","diagnosis","user","socket","prep_command"}`.
 pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Value {
     let set = settings(data);
     let user = runtime::current_user();
@@ -94,7 +91,7 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
         return json!({
             "enabled": set.enabled, "runtime": null, "rootless": null,
             "isolates": "No container runtime is installed.", "image": image, "install": install_hint(),
-            "diagnosis": diagnosis, "user": user, "prep_command": prep_command,
+            "diagnosis": diagnosis, "user": user, "socket": null, "prep_command": prep_command,
         });
     };
     let isolates = match found.can_isolate().await {
@@ -120,11 +117,12 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
         }
         Kind::Podman | Kind::AppleContainer => ("unsupported_runtime", None),
     };
+    let socket = host.and_then(unix_socket_path);
     let prep_command = prep_command_for(diagnosis, host, user.as_deref());
     json!({
         "enabled": set.enabled, "runtime": name(found.kind), "rootless": found.known.then_some(found.rootless),
         "isolates": isolates, "image": image, "install": null,
-        "diagnosis": diagnosis, "user": user, "prep_command": prep_command,
+        "diagnosis": diagnosis, "user": user, "socket": socket, "prep_command": prep_command,
     })
 }
 
