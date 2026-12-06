@@ -9,10 +9,10 @@ import Vision
     let server: HerdrServer
     let host: String
 
-    init(readOnly: Bool = false, _ handler: @escaping MockHTTPProtocol.Handler) {
+    init(readOnly: Bool = false, kind: HerdrServer.Kind = .address, _ handler: @escaping MockHTTPProtocol.Handler) {
         let mock = MockHTTPProtocol.serve(handler)
         host = mock.host
-        server = HerdrServer(id: UUID().uuidString, name: "Fixture", kind: .address, address: "http://" + host)
+        server = HerdrServer(id: UUID().uuidString, name: "Fixture", kind: kind, address: "http://" + host)
         store = AppStore(storeURL: temporaryStore(), autoStart: false, readOnly: readOnly, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
         store.defaults.set(HerdrServerList.json([server]), forKey: HerdrServer.listKey)
         store.setHerdrToken(UUID().uuidString, for: server)
@@ -152,7 +152,7 @@ import Vision
             "can_add_ai": true,
             "programs": [
                 ["id": "fixture", "name": "Fixture program", "installed": true, "template_written": false, "how": ""],
-                ["id": "missing", "name": "Missing program", "installed": false, "can_install": false, "how": "Install this program on Fixture."],
+                ["id": "missing", "name": "Missing program", "installed": false, "can_install": true, "how": "Install this program on Fixture."],
             ],
         ] as [String: Any])
         default: (404, [:] as [String: String])
@@ -170,5 +170,172 @@ import Vision
         #expect(text.contains("All bots on Fixture"))
         #expect(text.contains("AIs on Fixture") && text.contains("Fixture program") && text.contains("Scan again"))
         #expect(text.contains("Not installed") && text.contains("Install this program on Fixture."))
+        #expect(text.contains("Check installation"))
+    }
+}
+
+
+@Test @MainActor func codexPreparationCanBeRetriedFromInventoryWithoutATemplateLoaded() async throws {
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/ais":
+            return (200, ["can_add_ai": true, "programs": [[
+                "id": "codex", "name": "Codex", "installed": true,
+                "template_written": true, "preparation_needed": true, "how": "",
+            ]]] as [String: Any])
+        case "/api/workspace":
+            return (200, ["agents": [], "templates": []])
+        default:
+            return (404, [:])
+        }
+    }
+    try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture) { host in
+        try await waitUntil { fixture.paths.contains("/api/workspace") }
+        let text = try await mountedText(host)
+        #expect(text.contains("Retry preparation"))
+        #expect(text.contains("codex login --device-auth"))
+        #expect(MockHTTPProtocol.recorded(fixture.host).allSatisfy { $0.httpMethod == "GET" })
+    }
+}
+
+@Test @MainActor func legacyAIWorkspaceRequiresAnUpdate() async throws {
+    let fixture = ServerFixture(kind: .local) { _ in (404, [:]) }
+    try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture) { host in
+        try await waitUntil { (try? await mountedText(host))?.contains("Software Update") == true }
+        #expect(fixture.paths == ["/api/ais"])
+        #expect(MockHTTPProtocol.recorded(fixture.host).allSatisfy { $0.httpMethod == "GET" })
+    }
+}
+
+@Test @MainActor func installUsesTheSelectedWorkspaceAndWaitsForAnExplicitClick() async throws {
+    let pending = ["id": "claude", "name": "Claude", "installed": false,
+                   "can_install": true, "template": "swarmhub-claude", "how": "Use the official installer."] as [String: Any]
+    var installed = pending
+    installed["installed"] = true
+    installed["template_written"] = true
+    let completed = installed
+    let fixture = ServerFixture { request in
+        switch request.url?.path {
+        case "/api/ais": (200, ["can_add_ai": true, "verified_install": true, "programs": [pending]] as [String: Any])
+        case "/api/ais/claude/install": (200, ["can_add_ai": true, "verified_install": true, "programs": [completed]] as [String: Any])
+        case "/api/workspace": (200, ["agents": [], "templates": [["name": "swarmhub-claude"]]] as [String: Any])
+        default: (404, [:] as [String: Any])
+        }
+    }
+    try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture) { host in
+        try await waitUntil { (try? await mountedText(host))?.contains("Install Claude") == true }
+        #expect(fixture.paths == ["/api/ais"])
+        try clickMountedButton("Install Claude", in: host)
+        try await waitUntil { fixture.paths.contains("/api/workspace") }
+        let writes = MockHTTPProtocol.recorded(fixture.host).filter { $0.httpMethod == "POST" }
+        #expect(writes.map { $0.url?.path } == ["/api/ais/claude/install"])
+        #expect(writes.first?.value(forHTTPHeaderField: "Authorization") == "Bearer \(fixture.store.herdrToken(for: fixture.server))")
+    }
+}
+
+@Test(arguments: [false, true])
+@MainActor func codexSettingsWithholdsSuccessUntilPreparationCompletes(inventoryReportsIncomplete: Bool) async throws {
+    let calls = LockedTrace()
+    let fixture = ServerFixture { request in
+        let attempt: Int
+        switch request.url?.path {
+        case "/api/ais": attempt = 0
+        case "/api/ais/codex":
+            calls.add("prepare")
+            attempt = calls.read().count
+        case "/api/workspace":
+            return (200, ["agents": [], "templates": [["name": "swarmhub-codex"]]] as [String: Any])
+        default:
+            return (404, [:])
+        }
+        let program: [String: Any] = [
+            "id": "codex", "name": "Codex", "installed": true, "template_written": true,
+            "preparation_needed": attempt == 0 || (attempt == 1 && inventoryReportsIncomplete), "how": "",
+        ]
+        let preparation: [[String: Any]] = switch attempt {
+        case 0: []
+        case 1 where inventoryReportsIncomplete: []
+        case 1: [
+            ["id": "trust", "done": true, "what": "Workspace trust recorded."],
+            ["id": "codex", "done": false, "why": "Codex probe failed."],
+        ]
+        default: [["id": "codex", "done": true, "what": "Codex probe completed."]]
+        }
+        return (200, ["can_add_ai": true, "programs": [program], "preparation": preparation] as [String: Any])
+    }
+    try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture) { host in
+        try await waitUntil { (try? await mountedText(host))?.contains("Retry preparation") == true }
+        let initial = try await mountedText(host)
+        #expect(!initial.contains("Added"))
+        try clickMountedButton("Retry preparation", in: host)
+
+        try await waitUntil { (try? await mountedText(host))?.contains("Codex preparation is incomplete") == true }
+        let incomplete = try await mountedText(host)
+        #expect(incomplete.contains("Template written") && incomplete.contains("Retry preparation"))
+        #expect(!incomplete.contains("Added") && !incomplete.contains("available to bots"))
+        if !inventoryReportsIncomplete {
+            #expect(incomplete.contains("Workspace trust recorded") && incomplete.contains("Codex probe failed"))
+        }
+
+        try clickMountedButton("Retry preparation", in: host)
+        try await waitUntil { (try? await mountedText(host))?.contains("Codex is available to bots") == true }
+        #expect(calls.read() == ["prepare", "prepare"])
+    }
+}
+
+@Test @MainActor func codexSettingsScanClearsSupersededPreparationFailure() async throws {
+    let calls = LockedTrace()
+    let fixture = ServerFixture { request in
+        var preparation: [[String: Any]] = []
+        let needed: Bool?
+        switch request.url?.path {
+        case "/api/ais/codex":
+            calls.add("prepare")
+            needed = false
+            preparation = [
+                ["id": "trust", "done": true, "what": "Workspace trust recorded."],
+                ["id": "probe", "done": false, "why": "Codex probe failed."],
+            ]
+        case "/api/ais":
+            calls.add("scan")
+            switch calls.read().filter({ $0 == "scan" }).count {
+            case 1: needed = true
+            case 2: return (200, ["can_add_ai": true, "programs": []])
+            case 3: needed = nil
+            default: needed = false
+            }
+        case "/api/workspace":
+            return (200, ["agents": [], "templates": [["name": "swarmhub-codex"]]] as [String: Any])
+        default: return (404, [:])
+        }
+        var program: [String: Any] = [
+            "id": "codex", "name": "Codex", "installed": true, "template_written": true, "how": "",
+        ]
+        if let needed { program["preparation_needed"] = needed }
+        return (200, ["can_add_ai": true, "programs": [program], "preparation": preparation] as [String: Any])
+    }
+    try await withMountedBlock(HerdrServerAIsBlock(server: fixture.server), fixture: fixture) { host in
+        try await waitUntil { (try? await mountedText(host))?.contains("Retry preparation") == true }
+        try clickMountedButton("Retry preparation", in: host)
+        try await waitUntil {
+            let text = try? await mountedText(host)
+            return text?.contains("Retry scan") == true && text?.contains("Preparing AI") == false
+        }
+        try clickMountedButton("Retry scan", in: host)
+        try await waitUntil { (try? await mountedText(host))?.contains("reported no supported AI programs") == true }
+        try clickMountedButton("Scan again", in: host)
+        try await waitUntil {
+            let text = try? await mountedText(host)
+            return text?.contains("Scan again") == true && text?.contains("Retry preparation") == true
+                && text?.contains("Scanning") == false
+        }
+        let incomplete = try await mountedText(host)
+        #expect(incomplete.contains("Codex probe failed.") && incomplete.contains("Workspace trust recorded."))
+        try clickMountedButton("Scan again", in: host)
+        try await waitUntil { (try? await mountedText(host))?.contains("Added") == true }
+        let ready = try await mountedText(host)
+        #expect(ready.contains("Workspace trust recorded."))
+        #expect(!ready.contains("Codex probe failed.") && !ready.contains("Retry preparation"))
+        #expect(calls.read() == ["scan", "prepare", "scan", "scan", "scan"])
     }
 }

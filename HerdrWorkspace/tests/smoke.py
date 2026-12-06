@@ -1395,7 +1395,7 @@ def smoke(hc, bridge, chrome=None):
             assert result.returncode == 0, result.stderr
             return result.stdout
 
-        def start_bridge(port="0", agents=None):
+        def start_bridge(port="0", agents=None, codex_override=None):
             if agents is None and selected_focus == "opencode-image":
                 agents = root / "agents"
                 agents.mkdir(mode=0o700, exist_ok=True)
@@ -1405,6 +1405,8 @@ def smoke(hc, bridge, chrome=None):
                 "HC_SOCKET": str(socket), "SWARMHUB_ACCESS_TOKEN": token, "SWARMHUB_PORT": port,
                 "SWARMHUB_DATA_DIR": str(root / "workspace"),
                 **({"SWARMHUB_CLAUDE_BIN": str(claude)} if selected_focus == "command-reviewer" else {}),
+                **({"HOME": temp, "PATH": "/usr/bin:/bin"} if selected_focus == "runtimes" else {}),
+                **({"SWARMHUB_CODEX_BIN": str(codex_override)} if codex_override else {}),
                 **(dav[0] if dav else {}),
                 **(github[0] if github else {}),
                 **({"SWARMHUB_VAULT_KEY_FILE":str(vault_key)} if vault_key else {}),
@@ -5370,6 +5372,24 @@ reply(second, {"data":[{"id":"other-alias","model":"provider/gpt-exact","hidden"
                "nextCursor":None})
 """)
                     codex_model_fixture.chmod(0o700)
+                    user_bin = root / ".local/bin"
+                    user_bin.mkdir(parents=True, exist_ok=True)
+                    direct_codex = user_bin / "codex"
+                    for file, model in ((direct_codex, "gpt-user-bin"), (root / "override-codex", "gpt-workspace-override")):
+                        fixture_text = codex_model_fixture.read_text().replace("gpt-fixture-listed", model)
+                        fixture_text = fixture_text.replace(
+                            'if sys.argv[1:2] != ["app-server"]:',
+                            'if sys.argv[1:2] == ["--version"]:\n    print("codex-cli 0.174.0")\n    sys.exit(0)\n'
+                            + 'assert os.environ["PATH"] == os.environ["SWARMHUB_AGENT_PATH"]\n'
+                            + f'assert {str(user_bin)!r} in os.environ["PATH"].split(os.pathsep)\n'
+                            + 'if sys.argv[1:2] != ["app-server"]:'
+                        )
+                        file.write_text(fixture_text)
+                        file.chmod(0o700)
+                    (templates / "swarmhub-codex.md").write_text(
+                        f"---\ndescription: Stock Codex app-server fixture\n"
+                        f"command: {shlex.quote(bridge)} run-codex --workspace-approvals\n---\n"
+                    )
                     (templates / "codex-discovery.md").write_text(
                         f"---\ndescription: Codex app-server fixture\n"
                         f"command: SWARMHUB_CODEX_BIN={shlex.quote(str(codex_model_fixture))} "
@@ -5387,6 +5407,7 @@ reply(second, {"data":[{"id":"other-alias","model":"provider/gpt-exact","hidden"
                         "fixture": local,
                         "codex-choice": {"harness": "Codex", "models": [codex_selection]},
                         "codex-discovery": {"harness": "Codex", "discover_models": True},
+                        "swarmhub-codex": {"harness": "Codex", "discover_models": True},
                         "claude-choice": {"harness": "Claude Code", "models": [claude_selection]},
                         "custom-choice": {"harness": "Custom runner", "model_transport": "environment", "models": [custom_selection]},
                         "custom-manual": {"harness": "Custom runner", "model_transport": "environment"},
@@ -5401,6 +5422,13 @@ reply(second, {"data":[{"id":"other-alias","model":"provider/gpt-exact","hidden"
                         "models": [{"id": "gpt-fixture-listed"}, {"id": "provider/gpt-exact"}],
                         "truncated": False,
                     }
+                    def check_stock_codex(expected_path, expected_model):
+                        inventoried = next(row for row in request("/api/ais")["programs"] if row["id"] == "codex")
+                        assert inventoried["installed"] and inventoried["path"] == str(expected_path), inventoried
+                        found = request("/api/runtime-models/swarmhub-codex", {})
+                        assert found["models"][0]["id"] == expected_model, found
+
+                    check_stock_codex(direct_codex, "gpt-user-bin")
                     state = request("/api/workspace")
                     options = {choice["name"]: choice for choice in state["templates"]}
                     assert options["approval-fixture"]["runtime"] == {**known, "display_name": "Claude"}
@@ -5464,9 +5492,13 @@ reply(second, {"data":[{"id":"other-alias","model":"provider/gpt-exact","hidden"
                     if chrome:
                         subprocess.run(["node", str(Path(__file__).with_name("browser.mjs")), chrome, base, token, temp],
                                        check=True, timeout=75)
+                    port = base.rsplit(":", 1)[1]
+                    stop(process)
+                    process = None
+                    process, base = start_bridge(port, codex_override=root / "override-codex")
+                    check_stock_codex(root / "override-codex", "gpt-workspace-override")
                     cli("server", "stop")
                     core_running = False
-                    port = base.rsplit(":", 1)[1]
                     stop(process)
                     process = None
                     process, base = start_bridge(port)

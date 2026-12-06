@@ -291,7 +291,7 @@ pub(crate) fn run_program(
 
 /// `run_program` started in `folder`. With `largest_file`, the program and what it starts cannot write a file
 /// longer than that many bytes: the system ends them when they try (a download that must stay small).
-fn run_in(
+pub(crate) fn run_in(
     program: &Path,
     arguments: &[String],
     env: &[(&str, &str)],

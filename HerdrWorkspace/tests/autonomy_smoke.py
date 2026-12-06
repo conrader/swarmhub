@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import secrets
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -136,14 +135,17 @@ def smoke(hc, bridge):
         cli("server", "start")
         process = None
         try:
-            # For the install check npm puts programs into the scratch folder, and the server looks there first.
-            npm = shutil.which("npm") if os.environ.get("SWARMHUB_TEST_NPM") == "1" else None
-            search = ":".join([str(root / "npm/bin"), *([str(Path(npm).parent)] if npm else []), "/usr/bin", "/bin"])
+            tools = root / "ai-tools"
+            tools.mkdir()
+            codex = tools / "codex"
+            codex.write_text('#!/bin/sh\n[ "$1" = --version ] || exit 1\necho "codex-cli 1.2.3"\n')
+            codex.chmod(0o755)
+            search = f"{tools}:/usr/bin:/bin"
             process = subprocess.Popen([bridge], env={
-                **({"NPM_CONFIG_PREFIX": str(root / "npm"), "SWARMHUB_SERVICE_PATH": search} if npm else {}),
+                "SWARMHUB_SERVICE_PATH": search,
                 # The same config folder as Core, as on a real server: a template the workspace writes is Core's.
                 "XDG_CONFIG_HOME": str(root / "config"),
-                "HOME": temp, "PATH": search if npm else "/usr/bin:/bin", "HC_SOCKET": str(socket),
+                "HOME": temp, "PATH": search, "HC_SOCKET": str(socket),
                 "SWARMHUB_ACCESS_TOKEN": token, "SWARMHUB_PORT": "0",
                 "SWARMHUB_DATA_DIR": str(root / "workspace"), "SWARMHUB_AGENT_CWD": str(root),
             }, stdout=subprocess.PIPE, text=True)
@@ -292,22 +294,22 @@ def smoke(hc, bridge):
             assert agent_of(other)["state"] == "live", "a session started in Auto stays"
 
             # The AI programs of this server, for an app on another machine.
-            programs = {program["id"]: program for program in request("/api/ais")["programs"]}
-            assert set(programs) == {"claude", "codex", "opencode", "gemini", "antigravity"}, programs
-            assert all(isinstance(program["installed"], bool) and "can_install" in program for program in programs.values())
+            inventory = request("/api/ais")
+            assert inventory["verified_install"] and inventory["can_add_ai"]
+            programs = {program["id"]: program for program in inventory["programs"]}
+            assert set(programs) == {"claude", "codex", "opencode", "antigravity"}, programs
+            assert all(isinstance(program["installed"], bool) and program["can_install"] is False
+                       for program in programs.values())
             request("/api/ais/not-an-ai", {}, status=409)
-            # With SWARMHUB_TEST_NPM=1 the server installs one AI it does not have with npm, into the scratch
-            # folder, and registers it: afterwards a bot can run on it.
-            if npm:
-                wanted = next((program for program in programs.values() if program["can_install"]), None)
-                assert wanted, ("npm is here, yet nothing can be installed", programs)
-                assert not wanted["installed"] and not wanted["template_written"]
-                # npm can take minutes on a small server.
-                installed = request(f"/api/ais/{wanted['id']}/install", {}, timeout=630)
-                after = next(program for program in installed["programs"] if program["id"] == wanted["id"])
-                assert after["installed"] and after["template_written"] and after["path"].startswith(str(root / "npm/bin")), after
-                assert any(template["name"] == wanted["template"] for template in request("/api/workspace")["templates"])
-                print("npm installed and registered", wanted["id"], "at", after["path"])
+            assert request("/api/ais/antigravity/install", {}, status=409)["kind"] == "manual_install"
+            assert programs["codex"]["installed"] and programs["codex"]["preparation_needed"]
+            # A client using the older Install route can still register an already-installed program.
+            added = request("/api/ais/codex/install", {})
+            assert any(step["id"] == "codex" and not step["done"] for step in added["preparation"])
+            retried = request("/api/ais/codex", {})
+            assert any(step["id"] == "codex" and not step["done"] for step in retried["preparation"])
+            refreshed = next(program for program in request("/api/ais")["programs"] if program["id"] == "codex")
+            assert refreshed["template_written"] and refreshed["preparation_needed"], refreshed
 
             # With SWARMHUB_TEST_NTFY=1 one test line goes to a fresh random topic on ntfy.sh and is read back,
             # to see that the address format the settings suggest works. Nothing else is sent there.

@@ -352,6 +352,7 @@ impl Core {
     pub(crate) async fn runtime_models(
         &self,
         agent: crate::runtimes::ModelAgent,
+        template: &str,
         helper: &str,
         env: &BTreeMap<&str, &str>,
     ) -> Result<ModelProbeOutput, Failure> {
@@ -365,11 +366,12 @@ impl Core {
                 ));
             }
         };
-        self.runtime_probe(helper, command, env).await
+        self.runtime_probe(template, helper, command, env).await
     }
 
     pub(crate) async fn runtime_probe(
         &self,
+        template: &str,
         helper: &str,
         command: &str,
         env: &BTreeMap<&str, &str>,
@@ -378,8 +380,12 @@ impl Core {
             .iter()
             .map(|(name, value)| (*name, (*value).to_owned()))
             .collect();
-        // The agent program is found through the person's PATH, as when an agent is started (`launch`).
-        if let Some(path) = agent_path() {
+        // Literal template assignments take precedence, as they do in a terminal launch.
+        if let Some((path, override_name, executable)) = crate::service::stock_ai_environment(template) {
+            env.entry("PATH").or_insert_with(|| path.clone());
+            env.entry(crate::service::AGENT_PATH_ENV).or_insert(path);
+            env.entry(override_name).or_insert(executable);
+        } else if let Some(path) = agent_path() {
             env.entry("PATH").or_insert(path);
         }
         self.rpc(
@@ -594,7 +600,11 @@ impl Core {
             "labels":{(LABEL):SIGN_IN_VALUE,(SIGN_IN_LABEL):program,(SIGN_IN_TEMPLATE_LABEL):template},"size":{"cols":200,"rows":40},
             "env":{(crate::vault::KEY_FILE):""}
         });
-        if let Some(path) = agent_path() {
+        if let Some((path, override_name, executable)) = crate::service::stock_ai_environment(&template) {
+            params["env"]["PATH"] = path.clone().into();
+            params["env"][crate::service::AGENT_PATH_ENV] = path.into();
+            params["env"][override_name] = executable.into();
+        } else if let Some(path) = agent_path() {
             params["env"]["PATH"] = path.into();
         }
         if let Some(cwd) = agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))? {
@@ -685,7 +695,11 @@ impl Core {
         }
         // Started by `service run`, the server knows the PATH the person's own shell has. Core may have been
         // started with a shorter one (by launchd, at login), and an agent program is found through it.
-        if let Some(path) = agent_path() {
+        if let Some((path, override_name, executable)) = crate::service::stock_ai_environment(&template) {
+            params["env"]["PATH"] = path.clone().into();
+            params["env"][crate::service::AGENT_PATH_ENV] = path.into();
+            params["env"][override_name] = executable.into();
+        } else if let Some(path) = agent_path() {
             params["env"]["PATH"] = path.into();
         }
         if let Some(helper) = &env.helper {

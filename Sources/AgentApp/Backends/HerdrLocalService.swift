@@ -112,9 +112,6 @@ struct HerdrLocalService: Sendable {
     }
 
     func status(port: Int? = nil) async throws -> HerdrLocalReport { try Self.answer(try await run("status", port: port, limit: 60)) }
-    func addAI(_ program: String, port: Int?) async throws -> HerdrLocalReport {
-        try Self.answer(try await run("add-ai", port: port, limit: 60, extra: [program]))
-    }
     /// Sets this Mac up: Herdr Core when it is missing, the access key, the starter templates, and the job that starts
     /// the service now and at every login. Returns once the service answers.
     /// `answerFirstTime`: the person agreed that the questions an AI asks the first time are answered for them, for
@@ -143,7 +140,7 @@ struct HerdrLocalService: Sendable {
 
     func arguments(_ verb: String, port: Int?, extra: [String] = []) -> [String] {
         let options = (port.map { ["--port", String($0)] } ?? []) + (label.map { ["--label", $0] } ?? [])
-        return ["service", verb] + (verb == "add-ai" ? extra + options : options + extra) + ["--json"]
+        return ["service", verb] + options + extra + ["--json"]
     }
 
     /// Runs one `service` command and returns what it printed. It is ended when it takes longer than `limit` seconds.

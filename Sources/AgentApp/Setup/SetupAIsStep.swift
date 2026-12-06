@@ -11,6 +11,7 @@ struct SetupAIsStep: View {
     let add: (HerdrAIRow) -> Void
     let signIn: (HerdrAIRow) -> Void
     let again: () -> Void
+    var unavailableMutations: Set<HerdrAIRow.Mutation> = []
 
     var body: some View {
         VStack(spacing: 22) {
@@ -18,9 +19,18 @@ struct SetupAIsStep: View {
                 SymbolTile(symbol: "sparkles", colour: AppColor.plum, size: 60)
             }
             VStack(alignment: .leading, spacing: 8) {
-                if let rows = flow.aiRows {
+                if let rows = flow.aiRows?.map({ $0.blocking(unavailableMutations) }) {
                     if rows.isEmpty { StatusCard(kind: .warning, title: WizardCopy.noAIsTitle, detail: WizardCopy.noAIsDetail) }
-                    ForEach(rows) { row in SetupAIRowView(row: row, install: install, add: add, signIn: signIn) }
+                    if rows.isEmpty || !unavailableMutations.isEmpty || rows.contains(where: \.needsWorkspaceUpdate) {
+                        if !rows.isEmpty {
+                            StatusCard(kind: .info, title: "Some AI setup actions require a workspace update.", detail: WizardCopy.noAIsDetail)
+                        }
+                        SettingsPaneButton(title: "Software Update…", pane: .updates)
+                    }
+                    ForEach(rows) { row in
+                        SetupAIRowView(row: row, install: install, add: add, signIn: signIn)
+                            .disabled(flow.aiOfferNeedsRefresh || flow.aiMutationWorking)
+                    }
                     HStack {
                         Text(flow.aisReady ? WizardCopy.aiReadyNote : WizardCopy.aiNeedOne).font(.callout).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -48,19 +58,34 @@ struct SetupAIRowView: View {
             mark.frame(width: 22)
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.name).font(.body.weight(.semibold))
-                Text(WizardCopy.aiState(row.state)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                Text(status).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                AIPreparationDetails(steps: row.preparation)
             }
             Spacer(minLength: 8)
+            if row.canAdd && row.needsPreparationRetry && row.state != .notAdded && row.state != .working {
+                Button("Retry preparation") { add(row) }
+            }
             action
         }
         .padding(.horizontal, 14).padding(.vertical, 10).appleCard(padding: 0)
-        .accessibilityElement(children: .contain).accessibilityLabel(row.name + ": " + WizardCopy.aiState(row.state))
+        .accessibilityElement(children: .contain).accessibilityLabel(row.name + ": " + status)
+    }
+
+    private var status: String {
+        switch row.state {
+        case .working, .checking, .notInstalled: return WizardCopy.aiState(row.state)
+        default:
+            if row.needsPreparationRetry { return "Codex preparation is incomplete." }
+            if row.preparationUnverified { return "Could not verify Codex preparation. Check again." }
+            return WizardCopy.aiState(row.state)
+        }
     }
 
     @ViewBuilder private var mark: some View {
         switch row.state {
         case .checking, .working: ProgressView().controlSize(.small)
+        case _ where row.needsPreparationRetry || row.preparationUnverified: symbol("exclamationmark.triangle.fill", AppColor.caution)
         case .signedIn: symbol("checkmark.circle.fill", AppColor.good)
         case .unknown: symbol("questionmark.circle", .secondary)
         case .signedOut: symbol("key", AppColor.caution)
@@ -77,8 +102,9 @@ struct SetupAIRowView: View {
         switch row.state {
         case .notInstalled(canInstall: true, _):
             Button(WizardCopy.aiInstall) { install(row) }.accessibilityLabel(WizardCopy.aiInstall + " " + row.name)
-        case .notAdded:
-            Button(WizardCopy.aiAdd) { add(row) }.accessibilityLabel(WizardCopy.aiAdd + " " + row.name)
+        case .notAdded where row.canAdd:
+            let title = row.needsPreparationRetry ? "Retry preparation" : WizardCopy.aiAdd
+            Button(title) { add(row) }.accessibilityLabel(title + " " + row.name)
         case .signedOut(canSignIn: true):
             Button(WizardCopy.aiSignIn) { signIn(row) }.buttonStyle(.appleProminent).accessibilityLabel(WizardCopy.aiSignIn + " " + row.name)
         case .unknown(canSignIn: true):

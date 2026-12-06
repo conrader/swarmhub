@@ -291,6 +291,8 @@ struct HerdrClient: Sendable {
     /// Runs before every request. A server reached over SSH opens its port forward here when it is not up
     /// (`HerdrTunnels.ensure`) and returns its current loopback port.
     var prepare: (@Sendable () async throws -> Int)? = nil
+    /// Optional selection check for mutations initiated from a workspace-specific view.
+    var beforeMutation: (@MainActor @Sendable () throws -> Void)? = nil
     /// How a turn is followed: on the bridge's event stream (`HerdrEvents.swift`), with the polling routes as the
     /// fallback when the stream cannot be opened or keeps breaking; or by polling alone.
     enum Following: Sendable { case stream, polling }
@@ -1083,6 +1085,7 @@ struct HerdrClient: Sendable {
     func raw(_ request: URLRequest) async throws -> (data: Data, status: Int) {
         let preparedRequest = try await prepared(request)
         try Task.checkCancellation()
+        if preparedRequest.httpMethod == "POST", let beforeMutation { try await beforeMutation() }
         let (data, response) = try await session.data(for: preparedRequest)
         return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }

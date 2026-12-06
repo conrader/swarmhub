@@ -222,7 +222,7 @@ async fn selected_runtime(
     lookup(w, Some(name)).await
 }
 
-type Cache = HashMap<(String, [u8; 32]), (Instant, Arc<OnceCell<Account>>)>;
+type Cache = HashMap<(String, String, [u8; 32]), (Instant, Arc<OnceCell<Account>>)>;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
 
 async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Reply>, ApiError> {
@@ -256,7 +256,7 @@ async fn lookup(w: Workspace, name: Option<String>) -> Result<Json<Reply>, ApiEr
         .get_or_init(|| async {
             let Some(out) = w
                 .core
-                .runtime_probe(probe.helper, command, &probe.env)
+                .runtime_probe(&template.name, probe.helper, command, &probe.env)
                 .await
                 .ok()
             else {
@@ -296,7 +296,7 @@ fn cell(core: &str, template: &Template) -> Arc<OnceCell<Account>> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, (expires, _)| *expires > now);
     cache
-        .entry((core.into(), Sha256::digest(&template.command).into()))
+        .entry((core.into(), template.name.clone(), Sha256::digest(&template.command).into()))
         .or_insert_with(|| (now + Duration::from_secs(30), Arc::default()))
         .1
         .clone()

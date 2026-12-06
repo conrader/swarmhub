@@ -325,13 +325,16 @@ private func passAIs(_ flow: inout SetupFlow) {
     let offer = HerdrOffer(programs: [stepOne, stepTwo], projectServers: true)
     var main = HerdrMainBotDraft(); main.begin(offer: offer, bots: []); main.name = "Ada"
     let shop = HerdrBotProject(id: 1, name: "shop", machine: "box"), docs = HerdrBotProject(id: 2, name: "docs", machine: "box")
-    let ada = try store.commitSetupWizard(server: stepServer, key: "k", main: main, more: [stepTwo], offer: offer, projects: [shop])
+    let aiRows = offer.programs.map {
+        HerdrAIRow(id: $0.template, name: $0.name, template: $0.template, state: .signedIn)
+    }
+    let ada = try store.commitSetupWizard(server: stepServer, key: "k", main: main, more: [stepTwo], offer: offer, aiRows: aiRows, projects: [shop])
     let started = try store.herdrBackend(for: ada)
     #expect(store.herdrProjects(for: ada) == [shop] && store.herdrProjects(for: store.bots[1]).isEmpty && started.projects == [shop], "the main bot's first agent starts with them; no other bot gets any")
     // A main bot that stays keeps what it has and gains what was chosen.
     var again = HerdrMainBotDraft(); again.begin(offer: offer, bots: store.setupHerdrBots(on: stepServer))
     #expect(again.keep == ada.id)
-    #expect(try store.commitSetupWizard(server: stepServer, key: nil, main: again, more: [], offer: offer, projects: [shop, docs]) === ada && store.herdrProjects(for: ada) == [shop, docs])
+    #expect(try store.commitSetupWizard(server: stepServer, key: nil, main: again, more: [], offer: offer, aiRows: aiRows, projects: [shop, docs]) === ada && store.herdrProjects(for: ada) == [shop, docs])
     #expect(try store.commitSetupWizard(server: stepServer, key: nil, main: again, more: [], offer: offer) === ada && store.herdrProjects(for: ada) == [shop, docs], "skipping the step takes nothing away")
 }
 

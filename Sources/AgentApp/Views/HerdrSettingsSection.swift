@@ -66,13 +66,7 @@ struct HerdrSettingsSection: View {
                             PhonePairingBlock(server: current)
                         }.id(current.id)
                     case .ais:
-                        Group {
-                            if current.kind == .local && (!store.herdrConfigured || store.localService.isPlaced) {
-                                SettingsAIsPane(server: current)
-                            } else {
-                                HerdrServerAIsBlock(server: current, openConnection: { part = .connection })
-                            }
-                        }.id(current)
+                        HerdrServerAIsBlock(server: current, openConnection: { part = .connection }).id(current)
                     case .helpers:
                         VStack(alignment: .leading, spacing: 22) {
                             HerdrHelperPolicySection(server: current, named: false)

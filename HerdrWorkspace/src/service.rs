@@ -51,7 +51,7 @@ const PATH_ENV: &str = "SWARMHUB_SERVICE_PATH";
 pub(crate) const AGENT_PATH_ENV: &str = "SWARMHUB_AGENT_PATH";
 const DEFAULT_PORT: u16 = 8787;
 /// Settings the job keeps from the command that installed it, so a server set up with them starts with them.
-const CARRIED: [&str; 9] = [
+const CARRIED: [&str; 13] = [
     PATH_ENV,
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
@@ -61,6 +61,10 @@ const CARRIED: [&str; 9] = [
     "HC_SESSION",
     "HC_SOCKET",
     "HERDR_RELEASES_URL",
+    "SWARMHUB_CLAUDE_BIN",
+    "SWARMHUB_CODEX_BIN",
+    "SWARMHUB_OPENCODE_BIN",
+    "SWARMHUB_ANTIGRAVITY_BIN",
 ];
 /// Herdr's own releases, and the signature every macOS build of Herdr Core from there carries.
 const CORE_RELEASES: &str = "https://releases.herdr.dev";
@@ -111,7 +115,7 @@ struct Program {
     first_time: &'static str,
 }
 
-const PROGRAMS: [Program; 5] = [
+static PROGRAMS: [Program; 5] = [
     Program {
         id: "claude",
         name: "Claude",
@@ -120,8 +124,8 @@ const PROGRAMS: [Program; 5] = [
         template: "swarmhub-claude",
         wrapper: "run-claude --workspace-approvals --workspace-preview",
         description: "Claude Code with replies saved to SwarmHub",
-        how: "Install curl and bash on this computer, then choose Install in SwarmHub.",
-        first_time: "SwarmHub prepares Claude Code’s folder trust for each private workspace it creates, and answers Claude Code’s one-time notices about its own settings with “keep the current setting”, so a bot or helper does not wait at them.",
+        how: "Install Claude Code as the workspace user using its official installer at claude.ai/install.sh, then scan again in SwarmHub.",
+        first_time: "Claude Code may ask about folder trust or one-time settings in its terminal. Review any prompts it shows.",
     },
     Program {
         id: "codex",
@@ -131,7 +135,7 @@ const PROGRAMS: [Program; 5] = [
         template: "swarmhub-codex",
         wrapper: "run-codex --workspace-approvals",
         description: "Codex with replies saved to SwarmHub",
-        how: "Install Codex on this computer from developers.openai.com/codex, then sign in from SwarmHub.",
+        how: "Install Codex as the workspace user from developers.openai.com/codex, then check again in SwarmHub.",
         first_time: "The first time, Codex asks you to review three small commands that SwarmHub adds so the app can show Codex’s steps and save its replies. They only report what Codex does. “Trust all and continue” lets Codex run them.",
     },
     Program {
@@ -165,8 +169,8 @@ const PROGRAMS: [Program; 5] = [
         template: "swarmhub-antigravity",
         wrapper: "run-antigravity",
         description: "Gemini through Google Antigravity CLI",
-        how: "Install Antigravity CLI on this computer from antigravity.google, then sign in from SwarmHub.",
-        first_time: "Sign in to Antigravity CLI from Your AIs in setup before starting a chat. Permissions appear in its terminal.",
+        how: "Install Antigravity CLI (agy) as the workspace user from antigravity.google, then check again in SwarmHub.",
+        first_time: "Antigravity CLI shows its permission prompts in the terminal.",
     },
 ];
 
@@ -475,7 +479,27 @@ fn search_folders(home: &Path) -> Vec<PathBuf> {
     merged_path(shell_path().as_deref(), &usual_folders(home))
 }
 
-/// A program added after the service started may live in a newly installed shell PATH entry.
+/// Use the PATH Core hands to wrappers, or the server's inherited PATH for a directly run server.
+fn launch_folders(home: &Path) -> Vec<PathBuf> {
+    let path = setting(AGENT_PATH_ENV).or_else(|| setting("PATH"))
+        .and_then(|path| path.into_string().ok());
+    if let Some(path) = path {
+        let own_bin: Vec<_> = setting(PATH_ENV).is_none().then(|| home.join(".local/bin")).into_iter().collect();
+        merged_path(Some(&path), &own_bin)
+    } else {
+        search_folders(home)
+    }
+}
+
+pub(crate) fn stock_ai_environment(template: &str) -> Option<(String, &'static str, String)> {
+    let program = PROGRAMS.iter().find(|program| program.template == template && !retired(program))?;
+    let home = setting("HOME").map(PathBuf::from)?;
+    let name = override_name(program);
+    let path = joined(&launch_folders(&home));
+    let executable = setting(name).and_then(|path| path.into_string().ok());
+    Some((path, name, executable.unwrap_or_default()))
+}
+
 pub(crate) fn agent_command(name: &str, setting_name: &str) -> std::process::Command {
     let mut command = found_agent_command(name, setting_name);
     crate::no_token(&mut command);
@@ -483,22 +507,20 @@ pub(crate) fn agent_command(name: &str, setting_name: &str) -> std::process::Com
 }
 
 fn found_agent_command(name: &str, setting_name: &str) -> std::process::Command {
-    if let Some(exe) = setting(setting_name) { return std::process::Command::new(exe); }
-    let mut command = std::process::Command::new(name);
-    if let Some(path) = env::var_os("PATH") {
-        let folders: Vec<_> = env::split_paths(&path).collect();
-        if let Some(exe) = find(name, &folders) {
-            return std::process::Command::new(exe.file_name().unwrap_or(name.as_ref()));
-        }
-        if setting("SWARMHUB_LAUNCH_KEY").is_some() && let Some(home) = setting("HOME") {
-            let folders = search_folders(Path::new(&home));
-            if let Some(exe) = find(name, &folders) {
-                command = std::process::Command::new(exe.file_name().unwrap_or(name.as_ref()));
-                command.env("PATH", joined(&folders));
-            }
+    let override_path = setting(setting_name).map(PathBuf::from);
+    let folders: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+    if let Some(exe) = resolve_ai(name, override_path.as_deref(), &folders) {
+        return std::process::Command::new(exe);
+    }
+    if setting(AGENT_PATH_ENV).is_none() && setting("SWARMHUB_LAUNCH_KEY").is_some() && let Some(home) = setting("HOME") {
+        let folders = search_folders(Path::new(&home));
+        if let Some(exe) = resolve_ai(name, override_path.as_deref(), &folders) {
+            let mut command = std::process::Command::new(exe);
+            command.env("PATH", joined(&folders));
+            return command;
         }
     }
-    command
+    std::process::Command::new(override_path.unwrap_or_else(|| PathBuf::from(name)))
 }
 
 fn joined(folders: &[PathBuf]) -> String {
@@ -896,15 +918,92 @@ fn write_templates(places: &Places, found: &[(&Program, PathBuf)]) -> Result<Vec
     Ok(written)
 }
 
-/// Register one installed program without reinstalling the service or touching any running terminal.
-fn add_ai(places: &Places, id: &str, folders: &[PathBuf]) -> Result<(), Stop> {
+fn ai_program(id: &str) -> Result<&'static Program, Stop> {
     let program = PROGRAMS.iter().find(|p| p.id == id)
         .ok_or_else(|| Stop::failed("Choose a supported AI program."))?;
     if retired(program) {
         return Err(Stop::new("retired", crate::runtimes::GEMINI_RETIRED));
     }
-    find(program.bin, folders).ok_or_else(|| Stop::new("not_installed", program.how))?;
-    private_folder(&places.data).map_err(|e| Stop::failed(e.to_string()))?;
+    Ok(program)
+}
+
+fn lock_ai(places: &Places, program: &Program) -> Result<fs::File, Stop> {
+    private_folder(&places.data).map_err(|error| Stop::failed(error.to_string()))?;
+    let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+        .open(places.data.join(format!("install-ai-{}.lock", program.id)))
+        .map_err(|error| Stop::failed(error.to_string()))?;
+    lock.try_lock().map_err(|_| Stop::new("install_busy",
+        "Another setup attempt may still be running. Scan again before retrying."))?;
+    Ok(lock)
+}
+
+fn supported_ai_version(output: &str, id: &str) -> bool {
+    output.split_whitespace().any(|word| {
+        let version = word.trim_start_matches('v');
+        let core = if id == "opencode" {
+            version.split('+').next().unwrap_or(version)
+        } else {
+            version.split(['-', '+']).next().unwrap_or(version)
+        };
+        let mut parts = core.split('.').map(str::parse::<u64>);
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(Ok(major)), Some(Ok(minor)), Some(Ok(_)), None) =>
+                id != "opencode" || (major, minor) >= (2, 3),
+            _ => false,
+        }
+    })
+}
+
+fn override_name(program: &Program) -> &'static str {
+    match program.id {
+        "claude" => "SWARMHUB_CLAUDE_BIN",
+        "codex" => "SWARMHUB_CODEX_BIN",
+        "opencode" => "SWARMHUB_OPENCODE_BIN",
+        "antigravity" => "SWARMHUB_ANTIGRAVITY_BIN",
+        _ => "SWARMHUB_GEMINI_BIN",
+    }
+}
+
+fn resolve_ai(name: &str, override_path: Option<&Path>, folders: &[PathBuf]) -> Option<PathBuf> {
+    match override_path {
+        None => find(name, folders),
+        Some(path) if path.is_absolute() => executable(path).then(|| path.to_owned()),
+        Some(path) if path.components().count() == 1 => folders.iter()
+            .map(|folder| folder.join(path)).find(|path| executable(path)),
+        Some(_) => None,
+    }
+}
+
+fn ai_path(places: &Places, program: &Program, folders: &[PathBuf]) -> Option<PathBuf> {
+    let override_path = setting(override_name(program)).map(PathBuf::from);
+    if override_path.is_none() && program.id == "antigravity" {
+        let native = places.home.join(".local/bin/agy");
+        if executable(&native) {
+            return Some(native);
+        }
+    }
+    resolve_ai(program.bin, override_path.as_deref(), folders)
+}
+
+fn valid_ai(program: &Program, executable: &Path, folders: &[PathBuf]) -> bool {
+    let path = joined(folders);
+    run_program(executable, &words(&["--version"]), &[("PATH", &path), ("AGY_RAW", "1")], Duration::from_secs(3))
+        .is_ok_and(|ran| ran.ok && (supported_ai_version(&ran.out, program.id) || supported_ai_version(&ran.err, program.id)))
+}
+
+fn add_ai(places: &Places, id: &str, folders: &[PathBuf]) -> Result<Vec<Value>, Stop> {
+    let program = ai_program(id)?;
+    let _operation = lock_ai(places, program)?;
+    register_ai(places, program, folders)
+}
+
+/// Register one usable program without reinstalling the service or touching any running terminal.
+fn register_ai(places: &Places, program: &Program, folders: &[PathBuf]) -> Result<Vec<Value>, Stop> {
+    let id = program.id;
+    let executable = ai_path(places, program, folders).ok_or_else(|| Stop::new("not_installed", program.how))?;
+    if !valid_ai(program, &executable, folders) {
+        return Err(Stop::new("unusable_ai", format!("{} could not report a supported version. {}", program.full, program.how)));
+    }
     let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
         .open(places.data.join("add-ai.lock")).map_err(|e| Stop::failed(e.to_string()))?;
     lock.lock().map_err(|e| Stop::failed(e.to_string()))?;
@@ -919,10 +1018,23 @@ fn add_ai(places: &Places, id: &str, folders: &[PathBuf]) -> Result<(), Stop> {
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && dest.is_file() => {}
         Err(e) => return Err(Stop::failed(format!("Could not add {}: {e}", program.full))),
     }
-    if id == "codex" {
-        let _ = first_time(places, folders);
-    }
-    Ok(())
+    drop(lock);
+    let preparation = match id {
+        "codex" if !codex_prepared(places, folders) => {
+            match fs::create_dir_all(&places.agents) {
+                Ok(()) => crate::first_time::prepare_codex(&places.data, &places.exe, || codex_probe(places, folders)),
+                Err(error) => Some(json!({
+                    "id": id, "done": false,
+                    "why": format!("SwarmHub could not open the bots’ folder for Codex preparation ({error})."),
+                })),
+            }
+        }
+        "claude" if crate::first_time::claude_notices_agreed(&places.data) => Some(json!({
+            "id": id, "done": true, "what": crate::first_time::claude_notices_sentence(),
+        })),
+        _ => None,
+    };
+    Ok(preparation.into_iter().collect())
 }
 
 /// Whether a template file is one `install` wrote and nobody changed since: only those are removed.
@@ -1164,27 +1276,6 @@ fn look(places: &Places, asked: &Asked, folders: &[PathBuf]) -> Value {
         .unwrap_or(DEFAULT_PORT);
     let hc = hc(folders);
     let socket = core_socket_here(&places.home);
-    let programs: Vec<Value> = PROGRAMS
-        .iter()
-        .filter(|program| !retired(program))
-        .map(|program| {
-            let path = find(program.bin, folders);
-            // The local inventory lists both executables, even before either has a template.
-            let name = if PROGRAMS.iter().any(|p| p.id != program.id && !retired(p) && p.name == program.name) {
-                program.full
-            } else {
-                program.name
-            };
-            json!({
-                "id": program.id, "name": name, "full_name": program.full,
-                "installed": path.is_some(), "path": path,
-                "template": program.template,
-                "template_written": places.templates.join(format!("{}.md", program.template)).is_file(),
-                "how": program.how,
-                "first_time": program.first_time.replace("{folder}", &places.agents.to_string_lossy()),
-            })
-        })
-        .collect();
     json!({
         "version": update::VERSION,
         "target": update::target(),
@@ -1196,7 +1287,7 @@ fn look(places: &Places, asked: &Asked, folders: &[PathBuf]) -> Value {
                     "answers": answers(port), "label": asked.label, "job": job, "log": places.log()},
         "core": {"installed": hc.is_some(), "path": hc, "version": hc.as_deref().and_then(core_version),
                  "running": core_listens(&socket), "socket": socket},
-        "programs": programs,
+        "programs": ai_programs(places, folders),
         "access_key": fs::read_to_string(&places.token).is_ok_and(|token| valid_token(token.trim())),
         "access_key_file": places.token,
         "agents_folder": places.agents,
@@ -1265,7 +1356,7 @@ async fn install(places: &Places, asked: &Asked) -> Result<Value, Stop> {
     let found: Vec<(&Program, PathBuf)> = PROGRAMS
         .iter()
         .filter(|program| !retired(program))
-        .filter_map(|program| Some((program, find(program.bin, &folders)?)))
+        .filter_map(|program| ai_path(places, program, &folders).filter(|path| valid_ai(program, path, &folders)).map(|path| (program, path)))
         .collect();
     for template in write_templates(places, &found)? {
         did.push(format!("Wrote the starter template {template}."));
@@ -1502,24 +1593,34 @@ fn print(json: bool, result: Result<Value, Stop>) -> Result<(), Failed> {
     }
 }
 
+fn codex_probe(places: &Places, folders: &[PathBuf]) -> Option<std::process::Command> {
+    let mut command = std::process::Command::new(ai_path(places, ai_program("codex").ok()?, folders)?);
+    crate::no_token(&mut command)
+        .env("PATH", joined(folders))
+        .current_dir(&places.agents);
+    Some(command)
+}
+
+fn codex_prepared(places: &Places, folders: &[PathBuf]) -> bool {
+    if !crate::first_time::codex_hooks_agreed(&places.data) {
+        return false;
+    }
+    let Some(command) = codex_probe(places, folders) else { return false };
+    let Some(exe) = places.exe.to_str() else { return false };
+    crate::first_time::codex_hook_caches_ready(&places.data, exe, &command)
+}
+
 /// Answers the agent programs' first-time questions ahead (`first_time`), for the programs found in `folders`.
 fn first_time(places: &Places, folders: &[PathBuf]) -> Value {
     let _ = fs::create_dir_all(&places.agents);
     let _ = private_folder(&places.data);
-    let codex = find("codex", folders).map(|codex| {
-        let mut command = std::process::Command::new(codex);
-        crate::no_token(&mut command)
-            .env("PATH", joined(folders))
-            .current_dir(&places.agents);
-        command
-    });
     let mut answers = crate::first_time::prepare(
         &places.home,
         &places.data,
         &places.agents,
         &places.exe,
         false,
-        codex,
+        || codex_probe(places, folders),
     );
     if find("claude", folders).is_some()
         && let Some(items) = answers.as_array_mut()
@@ -1541,93 +1642,85 @@ fn did_lines(said: &Value) -> Vec<String> {
     said.as_array()
         .into_iter()
         .flatten()
-        .filter_map(|answer| answer["what"].as_str().or(answer["why"].as_str()))
+        .flat_map(|answer| [answer["what"].as_str(), answer["why"].as_str()].into_iter().flatten())
         .map(str::to_owned)
         .collect()
 }
 
+#[path = "service/ai_installer.rs"]
+mod ai_installer;
+
 // MARK: The AI programs, for an app on another machine
 
-/// How the server installs a program by itself: with npm, or with the maker's own installer script.
-#[derive(Debug, PartialEq)]
-enum Installer {
-    Npm(&'static str),
-    /// Anthropic's native installer for Claude Code (`curl -fsSL https://claude.ai/install.sh | bash`), which puts
-    /// `claude` in `~/.local/bin`, one of the folders the service searches and gives its agents (`usual_folders`).
-    Script(&'static str),
-}
-
-/// What installs each program. The others have an installer of their own, named in `how`.
-fn installer(id: &str) -> Option<Installer> {
-    match id {
-        "claude" => Some(Installer::Script("https://claude.ai/install.sh")),
-        "codex" => Some(Installer::Npm("@openai/codex")),
-        "opencode" => Some(Installer::Npm("@opencode/cli")),
-        "gemini" => Some(Installer::Npm("@google/gemini-cli")),
-        _ => None,
-    }
-}
-
-/// Whether what `installer` needs is on this server: npm, or curl and bash for a script.
-fn can_run(installer: &Installer, folders: &[PathBuf]) -> bool {
-    match installer {
-        Installer::Npm(_) => find("npm", folders).is_some(),
-        Installer::Script(_) => find("curl", folders).is_some() && find("bash", folders).is_some(),
-    }
-}
-
-/// The last line a failed installer wrote, short.
-fn last_line(err: &str, otherwise: &str) -> String {
-    err.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or(otherwise).chars().take(300).collect()
-}
-
-/// Runs `installer` as the service's own user, with fixed arguments only. A script is downloaded to a private file
-/// first (https only) and run from there with bash, as its maker's one-line install does.
-fn run_installer(installer: &Installer, name: &str, folders: &[PathBuf], scratch: &Path) -> Result<(), Stop> {
-    match installer {
-        Installer::Npm(package) => {
-            let npm = find("npm", folders).ok_or_else(|| Stop::failed("npm is not on this server."))?;
-            let ran = run_program(&npm, &["install".into(), "-g".into(), (*package).into()], &[], Duration::from_secs(600))
-                .map_err(|_| Stop::failed(format!("npm could not install {package} within ten minutes.")))?;
-            if !ran.ok {
-                return Err(Stop::failed(format!("npm could not install {package}: {}", last_line(&ran.err, "npm failed."))));
-            }
-        }
-        Installer::Script(url) => {
-            let (Some(curl), Some(bash)) = (find("curl", folders), find("bash", folders)) else {
-                return Err(Stop::failed("curl and bash are needed on this server to install it."));
+/// The same inventory for CLI and HTTP, without checking the service job or access key.
+fn ai_programs(places: &Places, folders: &[PathBuf]) -> Vec<Value> {
+    PROGRAMS
+        .iter()
+        .filter(|program| !retired(program))
+        .map(|program| {
+            let candidate = ai_path(places, program, folders);
+            let path = candidate.as_deref().filter(|path| valid_ai(program, path, folders));
+            // The local inventory lists both executables, even before either has a template.
+            let name = if PROGRAMS.iter().any(|p| p.id != program.id && !retired(p) && p.name == program.name) {
+                program.full
+            } else {
+                program.name
             };
-            private_folder(scratch).map_err(|e| Stop::failed(e.to_string()))?;
-            let script = tempfile::Builder::new().prefix("install-").suffix(".sh").tempfile_in(scratch)
-                .map_err(|e| Stop::failed(e.to_string()))?;
-            let file = script.path().to_string_lossy().into_owned();
-            let fetched = run_program(&curl, &["-fsSL".into(), "--proto".into(), "=https".into(), "--max-time".into(), "120".into(),
-                                               "-o".into(), file.clone(), (*url).into()], &[], Duration::from_secs(150))
-                .map_err(|_| Stop::failed(format!("{name}'s installer could not be downloaded in time.")))?;
-            if !fetched.ok {
-                return Err(Stop::failed(format!("{name}'s installer could not be downloaded: {}", last_line(&fetched.err, "curl failed."))));
-            }
-            let ran = run_program(&bash, &[file], &[], Duration::from_secs(600))
-                .map_err(|_| Stop::failed(format!("{name} could not be installed within ten minutes.")))?;
-            if !ran.ok {
-                return Err(Stop::failed(format!("{name} could not be installed: {}", last_line(&ran.err, "The installer failed."))));
-            }
-        }
-    }
-    Ok(())
+            json!({
+                "id": program.id, "name": name, "full_name": program.full,
+                "installed": path.is_some(), "path": path,
+                "template": program.template,
+                "template_written": places.templates.join(format!("{}.md", program.template)).is_file(),
+                "preparation_needed": (program.id == "codex" && path.is_some())
+                    .then(|| !codex_prepared(places, folders)),
+                "can_install": path.is_none() && ai_installer::plan(places, program, folders, candidate.as_deref()).is_some(),
+                "how": if candidate.is_some() && path.is_none() {
+                    format!("The workspace found an executable that could not report a supported version. {}", program.how)
+                } else { program.how.to_owned() },
+                "first_time": program.first_time.replace("{folder}", &places.agents.to_string_lossy()),
+            })
+        })
+        .collect()
 }
 
 /// The server's AI programs as `service status` lists them, with whether this server can install each.
 fn ai_inventory() -> Result<Value, Stop> {
     let places = Places::from_env()?;
-    let folders = search_folders(&places.home);
-    let mut report = look(&places, &asked(std::iter::empty())?, &folders);
-    let mut programs = report["programs"].take();
-    for program in programs.as_array_mut().into_iter().flatten() {
-        let installable = program["id"].as_str().and_then(installer).is_some_and(|installer| can_run(&installer, &folders));
-        program["can_install"] = json!(installable && program["installed"] == false);
+    let folders = launch_folders(&places.home);
+    Ok(ai_inventory_at(&places, &folders))
+}
+
+fn ai_inventory_at(places: &Places, folders: &[PathBuf]) -> Value {
+    let programs = ai_programs(places, folders);
+    json!({"programs": programs, "can_add_ai": true, "verified_install": true})
+}
+
+fn add_ai_with_receipt(places: &Places, id: &str) -> Result<Value, Stop> {
+    let folders = launch_folders(&places.home);
+    let preparation = add_ai(places, id, &folders)?;
+    let mut inventory = ai_inventory_at(places, &folders);
+    inventory["preparation"] = json!(preparation);
+    Ok(inventory)
+}
+
+fn install_ai(places: &Places, id: &str) -> Result<Value, Stop> {
+    let program = ai_program(id)?;
+    let _operation = lock_ai(places, program)?;
+    let folders = launch_folders(&places.home);
+    install_ai_at(places, program, &folders)
+}
+
+fn install_ai_at(places: &Places, program: &Program, folders: &[PathBuf]) -> Result<Value, Stop> {
+    let candidate = ai_path(places, program, folders);
+    if !candidate.as_deref().is_some_and(|path| valid_ai(program, path, folders)) {
+        let plan = ai_installer::plan(places, program, folders, candidate.as_deref())
+            .ok_or_else(|| Stop::new("manual_install", program.how))?;
+        ai_installer::install(plan, program, folders)?;
     }
-    Ok(json!({"programs": programs, "can_add_ai": true}))
+    let preparation = register_ai(places, program, folders)?;
+    let mut inventory = ai_inventory_at(places, folders);
+    inventory["preparation"] = json!(preparation);
+    Ok(inventory)
 }
 
 fn ai_answer(result: Result<Value, Stop>) -> axum::response::Response {
@@ -1643,8 +1736,7 @@ fn ai_answer(result: Result<Value, Stop>) -> axum::response::Response {
 }
 
 /// `GET /api/ais`: what `service status` says about the AI programs here. `POST /api/ais/{id}` registers one
-/// that is installed (`service add-ai`). `POST /api/ais/{id}/install` installs one (`installer`), then registers
-/// it. Signing in is `ai_sign_in.rs`: the server runs the program's own login, and the app shows it.
+/// that is installed (`service add-ai`). `POST /api/ais/{id}/install` installs a verified artifact when supported and registers the program. Signing in is `ai_sign_in.rs`: the server runs the program's own login, and the app shows it.
 pub(crate) fn routes() -> axum::Router<crate::Workspace> {
     use axum::routing::{get, post};
     axum::Router::new()
@@ -1652,27 +1744,13 @@ pub(crate) fn routes() -> axum::Router<crate::Workspace> {
         .route("/api/ais/{id}", post(|axum::extract::Path(id): axum::extract::Path<String>| async move {
             ai_answer(tokio::task::spawn_blocking(move || {
                 let places = Places::from_env()?;
-                add_ai(&places, &id, &search_folders(&places.home))?;
-                ai_inventory()
+                add_ai_with_receipt(&places, &id)
             }).await.unwrap_or_else(|_| Err(Stop::failed("The server could not add it."))))
         }))
         .route("/api/ais/{id}/install", post(|axum::extract::Path(id): axum::extract::Path<String>| async move {
             ai_answer(tokio::task::spawn_blocking(move || {
                 let places = Places::from_env()?;
-                let folders = search_folders(&places.home);
-                let program = PROGRAMS.iter().find(|program| program.id == id)
-                    .ok_or_else(|| Stop::failed("Choose a supported AI program."))?;
-                if retired(program) {
-                    return Err(Stop::new("retired", crate::runtimes::GEMINI_RETIRED));
-                }
-                if find(program.bin, &folders).is_none() {
-                    let Some(installer) = installer(&id).filter(|installer| can_run(installer, &folders)) else {
-                        return Err(Stop::new("manual_install", program.how));
-                    };
-                    run_installer(&installer, program.full, &folders, &places.data.join("installers"))?;
-                }
-                add_ai(&places, &id, &search_folders(&places.home))?;
-                ai_inventory()
+                install_ai(&places, &id)
             }).await.unwrap_or_else(|_| Err(Stop::failed("The server could not install it."))))
         }))
 }
@@ -1699,7 +1777,11 @@ pub(crate) async fn cli() -> Result<(), Failed> {
         Some("add-ai") => {
             let folders = search_folders(&places.home);
             let id = program.as_deref().and_then(|id| id.to_str()).unwrap_or("");
-            add_ai(&places, id, &folders).map(|()| look(&places, &asked, &folders))
+            add_ai(&places, id, &folders).map(|preparation| {
+                let mut report = look(&places, &asked, &folders);
+                report["first_time"] = json!(preparation);
+                report
+            })
         }
         Some("install") => install(&places, &asked).await,
         Some("remove") => remove(&places, &asked).await,
@@ -2177,35 +2259,70 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_installs_with_its_native_installer_and_the_rest_with_npm() {
-        assert_eq!(installer("claude"), Some(Installer::Script("https://claude.ai/install.sh")));
-        assert_eq!(installer("codex"), Some(Installer::Npm("@openai/codex")));
-        assert_eq!(installer("antigravity"), None);
+    fn install_route_guides_manually_and_serializes_with_add() {
         let scratch = tempfile::tempdir().unwrap();
-        let bin = scratch.path().join("tools");
-        fs::create_dir_all(&bin).unwrap();
-        let folders = [bin.clone()];
-        let tool = |name: &str, body: &str| {
-            let file = bin.join(name);
-            fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        let script = installer("claude").unwrap();
-        assert!(!can_run(&script, &folders), "no curl or bash: the server cannot install it");
-        // Nothing is downloaded: this curl writes an installer that puts a `claude` in the tools folder, and this
-        // bash runs it with sh. The URL and the file are fixed arguments, never a shell line.
-        let claude = bin.join("claude");
-        tool("curl", &format!(
-            "[ \"$1 $2 $3 $4 $5\" = '-fsSL --proto =https --max-time 120' ] || exit 7\n[ \"$8\" = https://claude.ai/install.sh ] || exit 8\nprintf '#!/bin/sh\\ntouch {0}; chmod 755 {0}\\n' > \"$7\"",
-            claude.display()));
-        tool("bash", "exec /bin/sh \"$@\"");
-        assert!(can_run(&script, &folders));
-        run_installer(&script, "Claude Code", &folders, &scratch.path().join("installers")).unwrap();
-        assert!(find("claude", &folders).is_some(), "the installed program is found where registering looks");
-        assert!(fs::read_dir(scratch.path().join("installers")).unwrap().next().is_none(), "the downloaded installer is removed");
-        tool("bash", "echo 'Unsupported platform' >&2; exit 1");
-        let failed = run_installer(&script, "Claude Code", &folders, &scratch.path().join("installers")).unwrap_err();
-        assert_eq!(failed.message, "Claude Code could not be installed: Unsupported platform");
+        let places = places(scratch.path());
+        let program = ai_program("codex").unwrap();
+        let operation = lock_ai(&places, program).unwrap();
+        assert_eq!(add_ai(&places, "codex", &[]).unwrap_err().kind, "install_busy");
+        assert_eq!(install_ai(&places, "codex").unwrap_err().kind, "install_busy");
+        drop(operation);
+        assert_eq!(install_ai_at(&places, program, &[]).unwrap_err().kind, "manual_install");
+        assert!(!places.templates.exists());
+    }
+
+    #[test]
+    fn registration_requires_a_working_supported_executable() {
+        let scratch = tempfile::tempdir().unwrap();
+        let places = places(scratch.path());
+        let folders = [scratch.path().to_owned()];
+        let executable = scratch.path().join("opencode2");
+        fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(add_ai(&places, "opencode", &folders).unwrap_err().kind, "unusable_ai");
+        fs::write(&executable, "#!/bin/sh\necho 1.4.0\n").unwrap();
+        assert_eq!(add_ai(&places, "opencode", &folders).unwrap_err().kind, "unusable_ai");
+        assert!(!places.templates.exists());
+        assert!(!places.data.join("runtime-catalog.json").exists());
+        fs::write(&executable, "#!/bin/sh\necho opencode 2.3.0\n").unwrap();
+        add_ai(&places, "opencode", &folders).unwrap();
+        assert!(places.templates.join("swarmhub-opencode.md").is_file());
+    }
+
+    #[test]
+    fn codex_preparation_state_survives_inventory_refresh() {
+        let scratch = tempfile::tempdir().unwrap();
+        let places = places(scratch.path());
+        let folders = [scratch.path().to_owned()];
+        let executable = scratch.path().join("codex");
+        fs::write(&executable, "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho codex-cli 1.2.3\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let pending = || ai_programs(&places, &folders).into_iter()
+            .find(|program| program["id"] == "codex").unwrap()["preparation_needed"].clone();
+        assert_eq!(pending(), true);
+        private_folder(&places.data).unwrap();
+        crate::first_time::agree_codex_hooks(&places.data, true).unwrap();
+        // An older agreement by itself does not prove that the current executable can prepare its hooks.
+        assert_eq!(pending(), true);
+        let receipt = add_ai(&places, "codex", &folders).unwrap();
+        assert_eq!(receipt[0]["done"], false);
+        assert_eq!(pending(), true);
+        fs::remove_file(executable).unwrap();
+        assert_eq!(pending(), Value::Null);
+    }
+
+    #[test]
+    fn old_install_route_registers_an_existing_guided_provider() {
+        let scratch = tempfile::tempdir().unwrap();
+        let places = places(scratch.path());
+        let folders = [scratch.path().to_owned()];
+        let program = ai_program("antigravity").unwrap();
+        assert_eq!(install_ai_at(&places, program, &folders).unwrap_err().kind, "manual_install");
+        let binary = scratch.path().join("agy");
+        fs::write(&binary, "#!/bin/sh\necho 1.2.3\n").unwrap();
+        fs::set_permissions(binary, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(install_ai_at(&places, program, &folders).unwrap()["verified_install"], true);
+        assert!(places.templates.join("swarmhub-antigravity.md").is_file());
     }
 
     #[test]
@@ -2216,7 +2333,7 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         for tool in ["agy", "codex"] {
             let file = bin.join(tool);
-            fs::write(&file, "#!/bin/sh\nexit 99").unwrap();
+            fs::write(&file, "#!/bin/sh\necho 1.2.3\n").unwrap();
             fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let folders = [bin];
