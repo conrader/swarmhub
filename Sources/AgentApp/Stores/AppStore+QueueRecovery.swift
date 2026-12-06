@@ -134,16 +134,22 @@ extension AppStore {
                 case .reviewNotes:
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                 case .turn:
-                    if anchor.metadata[TurnWaitCopy.key] == "waiting", anchor.content != record.text,
+                    if anchor.metadata[TurnWaitCopy.key] == "waiting",
                        let baseText = record.foldedBaseText, let heldIDs = record.foldedHeldIDs, !heldIDs.isEmpty,
                        anchor.content == baseText {
                         let heldRows = heldIDs.compactMap { id in conversation.messages.first { $0.id == id && $0.isHeldForBurst } }
                         let merged = ([anchor.content] + heldRows.map(\.content)).filter { !$0.isEmpty }.joined(separator: "\n")
-                        if heldRows.count == heldIDs.count, merged == record.text {
+                        let exactHeldMatch = heldRows.count == heldIDs.count && merged == record.text
+                        let unsavedHeldTextOnly = heldRows.isEmpty && record.text != baseText
+                        if exactHeldMatch || unsavedHeldTextOnly {
                             let heldSet = Set(heldIDs)
-                            anchor.content = merged
-                            anchor.attachments += heldRows.flatMap(\.attachments)
-                            if let bot = conversation as? Bot { captureAttachments(anchor, readers: [bot.id]) }
+                            anchor.content = record.text
+                            let addedAttachments = heldRows.flatMap(\.attachments)
+                            if !addedAttachments.isEmpty {
+                                let staged = ChatMessage(role: .user, content: "", attachments: addedAttachments)
+                                if let bot = conversation as? Bot { captureAttachments(staged, readers: [bot.id]) }
+                                anchor.attachments += staged.attachments
+                            }
                             conversation.messages.removeAll { heldSet.contains($0.id) }
                             saveNow()
                             if !turns.saveFailing {

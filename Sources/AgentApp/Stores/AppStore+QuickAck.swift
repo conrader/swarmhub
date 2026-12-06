@@ -86,7 +86,15 @@ extension AppStore {
         }
         guard status != .queued else {
             let first = sendHeldRows(rows, bot: bot, ack: .late)
-            Task { [weak self] in if let sentence = await ask.value { self?.showAcknowledgement(sentence, on: first, bot: bot) } }
+            let revision = (turns.quickAckRevisions[first.id] ?? 0) + 1
+            turns.quickAckRevisions[first.id] = revision
+            let expectedContent = first.content
+            Task { [weak self] in
+                guard let sentence = await ask.value, let self,
+                      self.turns.quickAckRevisions[first.id] == revision,
+                      first.content == expectedContent else { return }
+                self.showAcknowledgement(sentence, on: first, bot: bot)
+            }
             return
         }
         let id = bot.id

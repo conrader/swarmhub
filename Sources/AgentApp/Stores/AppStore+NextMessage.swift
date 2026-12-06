@@ -163,6 +163,12 @@ extension AppStore {
                 guard !turns.saveFailing, recordNextMessage(next, .removed) else { continue }
                 held.insert(key); continue
             }
+            if turns.saveFailing {
+                // Disk commit failed before delivery began: restore the waiting ledger entry rather than retiring it.
+                turns.nextMessages.insert(next, at: min(index, turns.nextMessages.count))
+                recordNextMessage(next, .waiting)
+                break
+            }
             recordNextMessage(next, .removed)
             if next.kind == .turn { giveBackBubble(next) } else { next.bubble.metadata[SteerKey.steer] = "failed" }
             objectWillChange.send(); save()

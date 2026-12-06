@@ -122,13 +122,19 @@ extension AppStore {
             (bubble.content, bubble.attachments) = before
             sendHeldRows(rows, bot: bot); return
         }
-        captureAttachments(bubble, readers: [bot.id])
+        let addedAttachments = rows.flatMap(\.attachments)
+        if !addedAttachments.isEmpty {
+            let staged = ChatMessage(role: .user, content: "", attachments: addedAttachments)
+            captureAttachments(staged, readers: [bot.id])
+            bubble.attachments = before.1 + staged.attachments
+        }
         bot.messages.removeAll { held.contains($0.id) }
         objectWillChange.send(); saveNow()
         if turns.saveFailing {
             (bubble.content, bubble.attachments) = before
             recordNextMessage(claim, .waiting)
             keepUnsent(rows, bot: bot)
+            saveNow()
             return
         }
         // Clear recovery fold metadata once store.json durably holds the merged text.

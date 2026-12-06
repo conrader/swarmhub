@@ -80,6 +80,13 @@ extension AppStore {
         insertInActiveTurn(message, in: conversation, after: turn.assistant)
         noteFirstSteer()
         message.metadata[SteerKey.steer] = "sent"
+        objectWillChange.send(); saveNow()
+        if turns.saveFailing {
+            conversation.messages.removeAll { $0 === message }
+            message.metadata[SteerKey.steer] = nil
+            objectWillChange.send()
+            return false
+        }
         deliverSteer(message.modelText.trimmingCharacters(in: .whitespacesAndNewlines), into: conversation,
                      sessionID: turnSessionID(in: conversation, bot: bot), backend: backend, bubble: message, files: files, slot: turn)
         return true
