@@ -30,7 +30,7 @@ use tokio::{
     net::{UnixListener, UnixStream, unix},
     sync::{Semaphore, mpsc},
     task::JoinHandle,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
 /// The longest JSON-RPC line either way (screenshots travel inline).
@@ -166,6 +166,9 @@ fn private_dir(dir: &Path) -> io::Result<fs::Metadata> {
 
 /// The MCP server agents start for the browser: pipes stdin and stdout through `browser.sock`.
 /// Prints nothing of its own on stdout; a refusal goes to stderr and the exit code is 1.
+/// Async deadlines bound socket waits. Filesystem discovery, peer credential syscalls, direct
+/// stdin reads and synchronous stdout writes/flushes cannot be preempted by a Tokio timer.
+/// A stalled filesystem or a blocked stdio consumer can therefore exceed the wall-clock budget.
 pub(crate) async fn client() -> Result<(), Box<dyn Error>> {
     let (journal, key) = crate::agent::session()?;
     let input = ClientInput::new()?;
@@ -215,10 +218,14 @@ impl AsyncRead for ClientInput {
     }
 }
 
-/// Each discovery or reconnect gets one budget, shared by its backoff and relay handshake.
+/// Discovery and consecutive reconnects share a budget until queued writes make progress.
 const RETRY_FIRST: Duration = Duration::from_millis(500);
 const RETRY_MOST: Duration = Duration::from_secs(5);
 const RETRY_FOR: Duration = Duration::from_secs(120);
+// A fixed window leaves time for an in-flight call after stdin closes.
+const REPLY_DRAIN: Duration = Duration::from_secs(30);
+const DRAIN_EXPIRED: &str = "The browser relay timed out draining replies after stdin closed.";
+const UNSENT: &str = "The browser relay timed out sending queued input.";
 const RESTARTED: &str = "The bridge restarted during this call; try again.";
 
 #[derive(Default)]
@@ -229,14 +236,15 @@ struct ClientState {
     initialized: Option<Value>,
     pending: HashMap<String, (Value, String)>,
     input_done: bool,
+    incomplete_write: bool,
 }
 
 impl ClientState {
-    fn receive(&mut self, read: io::Result<usize>) {
-        if read.is_ok() && !self.input_line.is_empty() {
+    fn receive(&mut self, read: usize) {
+        if !self.input_line.is_empty() {
             self.waiting.push_back(std::mem::take(&mut self.input_line));
         }
-        if !matches!(read, Ok(n) if n > 0) {
+        if read == 0 {
             self.input_done = true;
         }
     }
@@ -244,13 +252,18 @@ impl ClientState {
     fn sending(&mut self, line: &[u8]) {
         let message: Value = serde_json::from_slice(line).unwrap_or(Value::Null);
         if let Some(method) = message.get("method").and_then(Value::as_str) {
-            match method {
-                "initialize" => self.initialize = Some(message.clone()),
-                "notifications/initialized" => self.initialized = Some(message.clone()),
-                _ => {}
-            }
             if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
                 self.pending.insert(id.to_string(), (id.clone(), method.to_string()));
+            }
+        }
+    }
+
+    fn sent(&mut self, line: &[u8]) {
+        if let Ok(message) = serde_json::from_slice::<Value>(line) {
+            match message["method"].as_str() {
+                Some("initialize") => self.initialize = Some(message),
+                Some("notifications/initialized") => self.initialized = Some(message),
+                _ => {}
             }
         }
     }
@@ -357,9 +370,8 @@ async fn connect_with_retry(
     state: &mut ClientState,
     opening: &[u8],
     mut pause: Duration,
-    budget: Duration,
+    deadline: Instant,
 ) -> Result<Option<ClientBridge>, String> {
-    let deadline = Instant::now() + budget;
     let retry = async {
         let mut why = NO_WORKSPACE.to_string();
         loop {
@@ -400,7 +412,7 @@ async fn connect_with_retry(
             return Ok(None);
         }
         tokio::select! {
-            read = input.read_until(b'\n', &mut state.input_line), if !state.input_done => state.receive(read),
+            read = input.read_until(b'\n', &mut state.input_line), if !state.input_done => state.receive(read.map_err(|why| why.to_string())?),
             result = &mut retry => return result,
         }
     }
@@ -414,29 +426,38 @@ async fn relay_client(
     output: &mut impl io::Write,
     state: &mut ClientState,
     mut replay_id: Option<Value>,
-) -> bool {
+    recovery: &mut Option<Instant>,
+) -> Result<(), String> {
     let (read, mut write) = tokio::io::split(bridge);
     let mut reader = BufReader::new(read);
     let mut reply = Vec::new();
     let mut sending = Vec::new();
     let mut offset = 0;
-    let mut half_closed = false;
+    let mut drain = None;
     loop {
         if offset == sending.len() && let Some(next) = state.waiting.pop_front() {
             sending = next;
             offset = 0;
         }
-        if offset == sending.len() && state.input_done && !half_closed {
-            let _ = write.shutdown().await;
-            half_closed = true;
+        if offset == sending.len() && state.input_done && drain.is_none() {
+            let deadline = Instant::now() + REPLY_DRAIN;
+            timeout_at(deadline, write.shutdown()).await.map_err(|_| DRAIN_EXPIRED.to_string())?
+                .map_err(|why| why.to_string())?;
+            drain = Some(deadline);
         }
+        let write_deadline = (*recovery).filter(|_| offset < sending.len());
         tokio::select! {
+            biased;
+            () = until(drain) => return Err(DRAIN_EXPIRED.into()),
+            () = until(write_deadline) => return Err(UNSENT.into()),
             received = reader.read_until(b'\n', &mut reply) => {
-                if received.is_err() || reply.is_empty() {
+                if received.is_err() || reply.last() != Some(&b'\n') {
                     if offset == 0 && !sending.is_empty() {
                         state.waiting.push_front(sending);
+                    } else if offset < sending.len() {
+                        state.incomplete_write = true;
                     }
-                    return true;
+                    return Ok(());
                 }
                 let message: Value = serde_json::from_slice(&reply).unwrap_or(Value::Null);
                 if message.get("method").is_none() && let Some(id) = message.get("id") {
@@ -447,9 +468,7 @@ async fn relay_client(
                     }
                     state.pending.remove(&id.to_string());
                 }
-                if output.write_all(&reply).and_then(|()| output.flush()).is_err() {
-                    return false;
-                }
+                output.write_all(&reply).and_then(|()| output.flush()).map_err(|why| why.to_string())?;
                 reply.clear();
             }
             written = write.write(&sending[offset..]), if offset < sending.len() => {
@@ -457,12 +476,24 @@ async fn relay_client(
                     state.sending(&sending);
                 }
                 match written {
-                    Ok(n) if n > 0 => offset += n,
-                    _ => return true,
+                    Ok(n) if n > 0 => {
+                        offset += n;
+                        if offset == sending.len() {
+                            state.sent(&sending);
+                            if state.waiting.is_empty() {
+                                *recovery = None;
+                            }
+                        }
+                    }
+                    // A completed write attempt is ambiguous on failure. Never put it back.
+                    _ => {
+                        state.incomplete_write = true;
+                        return Ok(());
+                    }
                 }
             }
             read = input.read_until(b'\n', &mut state.input_line), if offset == sending.len() && !state.input_done => {
-                state.receive(read);
+                state.receive(read.map_err(|why| why.to_string())?);
             }
         }
     }
@@ -484,6 +515,7 @@ async fn run_client_at(
     let mut state = ClientState::default();
     let mut replays = 0;
     let mut pause = Duration::ZERO;
+    let mut recovery = None;
     loop {
         let mut replay_id = None;
         let mut opening = Vec::new();
@@ -497,19 +529,33 @@ async fn run_client_at(
         if let Some(initialized) = &state.initialized {
             opening.extend(line_of(initialized));
         }
-        let Some(bridge) = connect_with_retry(&resolve, key, &mut input, &mut state, &opening, pause, budget).await? else {
-            return Ok(());
+        let deadline = recovery.unwrap_or_else(|| Instant::now() + budget);
+        let Some(bridge) = connect_with_retry(&resolve, key, &mut input, &mut state, &opening, pause, deadline).await? else {
+            break;
         };
-        if !relay_client(bridge, &mut input, &mut output, &mut state, replay_id).await || state.input_done {
-            return Ok(());
+        if !state.waiting.is_empty() {
+            recovery = Some(deadline);
         }
+        let connected = Instant::now();
+        relay_client(bridge, &mut input, &mut output, &mut state, replay_id, &mut recovery).await?;
         for (_, (id, method)) in state.pending.drain() {
-            if output.write_all(&line_of(&failed(&id, &method, RESTARTED))).and_then(|()| output.flush()).is_err() {
-                return Ok(());
-            }
+            output.write_all(&line_of(&failed(&id, &method, RESTARTED)))
+                .and_then(|()| output.flush()).map_err(|why| why.to_string())?;
+        }
+        if state.input_done && state.waiting.is_empty() {
+            break;
+        }
+        // A connection that simply closes after hello cannot renew the retry budget.
+        // An established idle connection can recover again after a later disconnect.
+        if recovery.is_none() || (state.waiting.is_empty() && connected.elapsed() >= budget) {
+            recovery = Some(Instant::now() + budget);
         }
         pause = RETRY_FIRST;
     }
+    if state.incomplete_write {
+        return Err("The browser relay disconnected during an input write.".into());
+    }
+    Ok(())
 }
 
 // MARK: The bridge's side
@@ -757,25 +803,42 @@ async fn serve(stream: UnixStream, lookup: Lookup, boxes: Arc<Boxes>, data: Path
         pending: HashMap::new(),
     };
     let mut take_overs = crate::desktop::take_overs();
+    let mut drain = None;
     loop {
+        if drain.is_some() && relay.pending.is_empty() {
+            return;
+        }
         let idle = relay.idle_at();
         tokio::select! {
             biased;
+            () = until(drain) => return,
             line = box_lines.recv() => {
                 let Some(line) = line else { return };
-                if !relay.from_box(line).await {
+                let forward = relay.from_box(line);
+                let sent = match drain {
+                    Some(deadline) => timeout_at(deadline, forward).await.unwrap_or(false),
+                    None => forward.await,
+                };
+                if !sent {
                     return;
                 }
             }
-            Ok(()) = take_overs.changed() => {
+            Ok(()) = take_overs.changed(), if drain.is_none() => {
                 if !relay.let_go_while_taken().await {
                     return;
                 }
             }
             () = until(idle) => relay.drop_if_idle(),
-            line = client_lines.recv() => {
-                // The agent closed, or sent a line over 4 MiB: the session ends.
-                let Some((_, Line::Data(line))) = line else { return };
+            line = client_lines.recv(), if drain.is_none() => {
+                let line = match line {
+                    Some((_, Line::Data(line))) => line,
+                    Some((_, Line::Closed)) => {
+                        // EOF ends requests. The peer can still read outstanding replies.
+                        drain = Some(Instant::now() + REPLY_DRAIN);
+                        continue;
+                    }
+                    _ => return,
+                };
                 relay.drop_if_idle();
                 // A box that closed meanwhile is noticed before the message goes out.
                 while let Ok(line) = box_lines.try_recv() {
