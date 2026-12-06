@@ -233,10 +233,7 @@ async fn docker_probe(program: &Path) -> Result<(DockerTarget, bool, String), Pr
         None,
     )
     .await
-    .map_err(|err| match err {
-        ProbeOutputErr::Failed(stderr) => classify_docker_error("unix:///var/run/docker.sock", &stderr, current_user()),
-        ProbeOutputErr::Other => ProbeIssue::Unavailable,
-    })?;
+    .map_err(|_| ProbeIssue::Unavailable)?;
     let (context, host) = selection.trim().split_once('\n').ok_or(ProbeIssue::Unavailable)?;
     if context.is_empty() || host.is_empty() || host.contains('\n') {
         return Err(ProbeIssue::Unavailable);

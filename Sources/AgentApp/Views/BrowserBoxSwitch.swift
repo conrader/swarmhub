@@ -21,9 +21,15 @@ import SwiftUI
     @Published private(set) var prepping = false
     @Published var problem: String?
     @Published private(set) var note: String?
+    struct PendingPrep: Equatable, Sendable {
+        let diagnosis: HerdrClient.BrowserBoxServer.Diagnosis
+        let socket: String?
+        let user: String?
+    }
+
     @Published var confirmingRootful = false
-    /// Prep actions that grant root-equivalent Docker socket/group access ask for explicit confirmation first.
-    @Published var confirmingPrep: HerdrClient.BrowserBoxServer.Diagnosis?
+    /// Prep actions that grant root-equivalent Docker socket/group access ask for explicit confirmation bound to the diagnosed target.
+    @Published var confirmingPrep: PendingPrep?
     /// The bot the person picked as the browser bot, waiting for their yes (`confirmBrowserBot`).
     @Published private(set) var proposedBrowserBot: String?
     /// The store's client for the server, set once a view is mounted.
@@ -64,15 +70,16 @@ import SwiftUI
     func requestPrep() async {
         guard !busy && !checking && !prepping, let status, prepareDocker != nil else { return }
         if Self.prepRequiresConsent(status.diagnosis) {
-            confirmingPrep = status.diagnosis
+            confirmingPrep = PendingPrep(diagnosis: status.diagnosis, socket: status.socket, user: status.user)
             return
         }
-        await runPrep()
+        await runPrep(expected: nil)
     }
 
     func confirmPrep() async {
+        guard let confirmed = confirmingPrep else { return }
         confirmingPrep = nil
-        await runPrep()
+        await runPrep(expected: confirmed)
     }
 
     func cancelPrep() { confirmingPrep = nil }
@@ -85,8 +92,13 @@ import SwiftUI
         !status.canTurnOn || (!status.enabled && status.diagnosis == .rootfulConsentRequired)
     }
 
-    func runPrep() async {
+    func runPrep(expected: PendingPrep? = nil) async {
         guard !busy && !checking && !prepping, let status, let prepareDocker else { return }
+        if let expected,
+           status.diagnosis != expected.diagnosis || status.socket != expected.socket || status.user != expected.user {
+            problem = "Docker status changed before preparation started. Review the updated status and try again."
+            return
+        }
         prepping = true
         problem = nil
         note = nil
@@ -274,12 +286,13 @@ struct BrowserBoxServerBlock: View {
             }
         }
         .browserBoxRootfulQuestion(model)
-        .confirmationDialog(prepConfirmTitle(model.confirmingPrep),
+        .confirmationDialog(prepConfirmTitle(model.confirmingPrep?.diagnosis),
                             isPresented: Binding(get: { model.confirmingPrep != nil }, set: { if !$0 { model.cancelPrep() } })) {
-            Button(prepButtonTitle(model.confirmingPrep ?? .permissionDenied) ?? "Continue") { Task { await model.confirmPrep() } }
+            Button(prepButtonTitle(model.confirmingPrep?.diagnosis ?? .permissionDenied) ?? "Continue") { Task { await model.confirmPrep() } }
             Button("Cancel", role: .cancel) { model.cancelPrep() }
         } message: {
-            Text("Granting the workspace user access to Docker’s daemon socket or adding it to the docker group gives that account root-equivalent access on \(server.name). Continue?")
+            let account = model.confirmingPrep?.user ?? "the workspace user"
+            Text("Granting \(account) access to Docker’s daemon socket or adding it to the docker group gives that account root-equivalent access on \(server.name). Continue?")
         }
         .task(id: server.id) {
             guard store.launchWorkEnabled else { return }
@@ -342,7 +355,7 @@ struct BrowserBoxServerBlock: View {
                 }
                 HStack(spacing: 8) {
                     if let prepTitle = prepButtonTitle(status.diagnosis), model.prepareDocker != nil,
-                       HerdrRemoteSetup.dockerPrepScript(for: status.diagnosis, socketPath: status.socket) != nil {
+                       HerdrRemoteSetup.dockerPrepScript(for: status.diagnosis, socketPath: status.socket, workspaceUser: status.user) != nil {
                         Button(model.prepping ? "Preparing…" : prepTitle) { Task { await model.requestPrep() } }
                             .buttonStyle(.appleProminent)
                             .controlSize(.small)

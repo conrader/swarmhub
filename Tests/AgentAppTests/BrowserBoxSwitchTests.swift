@@ -232,8 +232,9 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     #expect(!BrowserBoxSwitch.prepRequiresConsent(.daemonNotRunning))
     #expect(BrowserBoxSwitch.prepRequiresConsent(.permissionDenied))
     #expect(BrowserBoxSwitch.prepRequiresConsent(.notInstalled))
-    #expect(HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: nil) == nil)
-    #expect(HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: "/var/run/docker.sock") != nil)
+    #expect(HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: nil, workspaceUser: "swarmhub") == nil)
+    #expect(HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: nil) == nil)
+    #expect(HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: "swarmhub") != nil)
 
     let calls = LockedTrace()
     let (c, _) = client { _ -> (Int, Any) in
@@ -252,7 +253,7 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     await switcher.refreshStatus()
     #expect(switcher.note == "Docker socket access is still denied for the workspace user.")
     await switcher.requestPrep()
-    #expect(switcher.confirmingPrep == .permissionDenied && prepRuns == 0)
+    #expect(switcher.confirmingPrep == .init(diagnosis: .permissionDenied, socket: "/var/run/docker.sock", user: "swarmhub") && prepRuns == 0)
     await switcher.confirmPrep()
     #expect(prepRuns == 1 && switcher.confirmingPrep == nil)
     #expect(switcher.status?.diagnosis == .rootfulConsentRequired)

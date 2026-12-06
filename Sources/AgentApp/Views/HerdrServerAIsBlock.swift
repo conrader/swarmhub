@@ -129,9 +129,17 @@ struct HerdrServerAIsBlock: View {
     @State private var scanning = false
     @State private var checkingProgramID: String?
     @State private var checkFeedback: [String: CheckFeedback] = [:]
+    private struct SignInRequest: Equatable {
+        let id = UUID()
+        let template: String
+        let ticket: UUID
+    }
+
     @StateObject private var signIn = RuntimeSignInState()
-    @State private var signingInTemplate: String?
+    @State private var signInRequest: SignInRequest?
     @State private var visit = UUID()
+
+    private var signingInTemplate: String? { signInRequest?.template }
 
     private var changing: Bool { store.serversChangingAIs.contains(server.id) }
     private var busy: Bool { scanning || changing }
@@ -220,7 +228,23 @@ struct HerdrServerAIsBlock: View {
         .sheet(item: $signIn.sheet) { start in
             AISignInSheet(server: server, start: start) { scan() }
         }
-        .onDisappear { visit = UUID() }
+        .task(id: signInRequest) {
+            guard let request = signInRequest else { return }
+            defer { if signInRequest == request { signInRequest = nil } }
+            await signIn.begin {
+                guard isCurrent(request.ticket) else { throw CancellationError() }
+                var client = try store.herdrClient(for: server)
+                client.beforeMutation = {
+                    guard isCurrent(request.ticket) else { throw CancellationError() }
+                }
+                let result = try await client.startSignIn(template: request.template)
+                guard isCurrent(request.ticket) else { throw CancellationError() }
+                return result
+            } announce: { message in
+                AccessibilityNotification.Announcement(message).post()
+            }
+        }
+        .onDisappear { visit = UUID(); signInRequest = nil }
         .task(id: changing) {
             if store.launchWorkEnabled, !changing, !inventoryCurrent, problem == nil, !olderServer {
                 await refresh(ticket: visit)
@@ -294,17 +318,8 @@ struct HerdrServerAIsBlock: View {
     }
 
     private func startSignIn(template: String) {
-        let ticket = visit
-        signingInTemplate = template
-        Task {
-            defer { if signingInTemplate == template { signingInTemplate = nil } }
-            await signIn.begin {
-                guard isCurrent(ticket) else { throw CancellationError() }
-                return try await store.herdrClient(for: server).startSignIn(template: template)
-            } announce: { message in
-                AccessibilityNotification.Announcement(message).post()
-            }
-        }
+        guard signInRequest == nil else { return }
+        signInRequest = SignInRequest(template: template, ticket: visit)
     }
 
     private func canInstall(_ program: HerdrClient.ServerAIs.Program) -> Bool {
@@ -386,6 +401,8 @@ struct HerdrServerAIsBlock: View {
         }
         if let checkingProgram {
             checkFeedback.removeValue(forKey: checkingProgram.id)
+        } else if program == nil {
+            checkFeedback = [:]
         }
         inventoryCurrent = false
         if program == nil {
