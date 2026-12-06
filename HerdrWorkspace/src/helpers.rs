@@ -939,13 +939,16 @@ fn author_provider(
         return Ok(Some(provider));
     }
     let runtime_model = parsed_runtime.as_ref().and_then(|rt| rt.model_id.as_deref());
+    // When the journal recorded a launch template, establish the provider solely from that saved launch
+    // (never falling back to the bot's mutable current model, which may have changed since launch).
+    if let Some(template_name) = saved_template.as_deref() {
+        return Ok(effective_provider(template_name, runtime_model, templates, catalog));
+    }
     let bot = match crate::bots::of_launch(db, key) {
         Ok(crate::bots::Who::Bot(bot)) => Some(bot),
         _ => None,
     };
-    let template_name = saved_template
-        .as_deref()
-        .or_else(|| bot.as_ref().map(|b| b.template.as_str()));
+    let template_name = bot.as_ref().map(|b| b.template.as_str());
     let model_id = runtime_model.or_else(|| bot.as_ref().map(|b| b.model.as_str()));
     Ok(template_name.and_then(|t| effective_provider(t, model_id, templates, catalog)))
 }

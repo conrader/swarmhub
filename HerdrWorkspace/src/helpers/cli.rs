@@ -447,6 +447,19 @@ fn fingerprint(dir: &Path) -> Result<String, String> {
         hash.update(b"\0");
     }
     let tree: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("v2 head={head} ref={branch} tree={tree}"))
+}
+
+/// Legacy v1 fingerprint format, kept only so reviews started before an upgrade verify cleanly.
+fn fingerprint_v1(dir: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let head = String::from_utf8_lossy(&git_output(dir, &["rev-parse", "HEAD"])?).trim().to_owned();
+    let branch = git_output(dir, &["symbolic-ref", "-q", "HEAD"]).map(|out| String::from_utf8_lossy(&out).trim().to_owned()).unwrap_or_default();
+    let mut hash = Sha256::new();
+    hash.update(git_output(dir, &["status", "--porcelain=v1", "-uall"])?);
+    hash.update(b"\0");
+    hash.update(git_output(dir, &["diff", "HEAD"])?);
+    let tree: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(format!("head={head} ref={branch} tree={tree}"))
 }
 
@@ -455,7 +468,12 @@ fn fingerprint(dir: &Path) -> Result<String, String> {
 fn verified(reply: Reply, fallback: &Path) -> Result<String, String> {
     let Some(before) = reply.check.as_deref() else { return Ok(reply.text) };
     let dir = reply.check_dir.as_deref().map_or_else(|| fallback.to_owned(), std::path::PathBuf::from);
-    match fingerprint(&dir) {
+    let current = if before.starts_with("v2 ") {
+        fingerprint(&dir)
+    } else {
+        fingerprint_v1(&dir)
+    };
+    match current {
         Ok(now) if now == before => Ok(reply.text),
         Ok(_) => Err("FAIL: the reviewer changed your checkout; inspect before merging".to_owned()),
         Err(reason) => Err(format!(
