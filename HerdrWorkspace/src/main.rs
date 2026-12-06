@@ -1951,7 +1951,6 @@ async fn send_message(
     }
     let agent = w.core.agent(&id, created).await?;
     agent.require_live()?;
-    bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let quote = if let Some(target) = body.reply_to {
         if target.core != hello.core.id {
             return Err(ApiError::NotFound);
@@ -1970,6 +1969,7 @@ async fn send_message(
     } else {
         None
     };
+    bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let task = runtime_task(&body.text, body.turn_reference.as_deref())?;
     let text = stage_message(&w, &agent, &hello.core.id, &task, &files).await?;
     const INTRO: &str = "The user is replying to this excerpt from your earlier message (a JSON string for context):";
