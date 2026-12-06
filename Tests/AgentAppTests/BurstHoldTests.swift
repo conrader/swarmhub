@@ -381,10 +381,9 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
     #expect(store.send(text: "must not reach server on save failure"))
     #expect(bot.messages.contains { $0.isHeldForBurst })
-    // Force synchronous store writes to fail before flushing the held burst.
-    store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+    // Force synchronous store writes to fail (foreign write conflict) before flushing the held burst.
+    try Data("{\"version\":2,\"bots\":[],\"groups\":[]}".utf8).write(to: store.fileURL, options: .atomic)
     store.flushBurst(for: bot)
-    store.storeWriter.syncFileDescriptor = nil
     try await Task.sleep(for: .milliseconds(100))
     #expect(turnPosts(bridge).isEmpty, "network delivery must not start when commit fails")
     let failed = try #require(bot.messages.first { $0.role == .user && $0.content == "must not reach server on save failure" })
@@ -413,9 +412,8 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     let (store, bot) = try burstStore(bridge, quiet: .seconds(60))
     #expect(store.send(text: "keep me alive"))
     #expect(store.turns.bursts[bot.id] != nil)
-    store.storeWriter.syncFileDescriptor = { _ in errno = EIO; return -1 }
+    try Data("{\"version\":2,\"bots\":[],\"groups\":[]}".utf8).write(to: store.fileURL, options: .atomic)
     store.delete(bot)
-    store.storeWriter.syncFileDescriptor = nil
     #expect(store.bots.contains { $0 === bot })
     #expect(store.turns.bursts[bot.id] != nil, "rolled-back delete must keep the held burst and its timer")
     store.turns.bursts[bot.id]?.timer?.cancel()
