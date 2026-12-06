@@ -215,7 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return codex_agent::stream::run().await;
         }
         if command != "service" {
-            return agent::run(&command);
+            return agent::run(&command).await;
         }
         // `service run` readies this process and then serves like a server started by hand.
         if std::env::args_os().nth(2).is_none_or(|verb| verb != "run") {

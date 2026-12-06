@@ -37,7 +37,7 @@ struct ClaudeEvent {
     session_id: Option<String>,
 }
 
-pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     match command.to_str() {
         Some("run-claude") => launch_claude(),
         Some("run-codex") => crate::codex_agent::launch(),
@@ -55,7 +55,7 @@ pub fn run(command: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         Some("opencode-models") => crate::opencode_agent::models(),
         Some("codex-models") => crate::codex_agent::models(),
         Some("run-desktop") => crate::desktop::run(),
-        Some("mcp-browser") => crate::browser_box::relay::client(),
+        Some("mcp-browser") => crate::browser_box::relay::client().await,
         Some("github-read") => crate::github_project::access::cli(),
         Some("opencode-spend") => crate::opencode_agent::spend::record(),
         Some("capture-opencode-child") => crate::opencode_agent::capture_child(),

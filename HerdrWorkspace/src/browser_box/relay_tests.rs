@@ -372,18 +372,6 @@ async fn rig(bot: &'static str) -> Rig {
     rig_with(Arc::new(move |_| Ok(bot.to_string())), "").await
 }
 
-/// Stdin that gives its bytes, then stays open a moment before its end, as an agent's would.
-struct SlowEnd(std::io::Cursor<Vec<u8>>);
-impl std::io::Read for SlowEnd {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = std::io::Read::read(&mut self.0, buf)?;
-        if n == 0 {
-            std::thread::sleep(Duration::from_secs(3));
-        }
-        Ok(n)
-    }
-}
-
 #[test]
 fn the_socket_sits_in_a_dedicated_directory() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
@@ -414,7 +402,7 @@ async fn the_relay_serves_a_journal_that_previously_fit_the_socket_limit() {
     assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o7777, 0o600);
     assert!(Endpoint::bind(&journal).is_err());
     let path = socket.clone();
-    let client = tokio::task::spawn_blocking(move || open_bridge(&path, "fixture-key").is_ok());
+    let client = tokio::spawn(async move { open_bridge(&path, "fixture-key", Instant::now() + WAIT).await.is_ok() });
     let (mut connection, _) = tokio::time::timeout(WAIT, listener.accept()).await.unwrap().unwrap();
     assert_eq!(connection.peer_cred().unwrap().uid(), service_uid());
     let mut hello = String::new();
@@ -473,7 +461,8 @@ async fn the_client_rediscovers_an_endpoint_during_initial_startup() {
     let journal = dir.join("journal.sqlite");
     let client_journal = journal.clone();
     let (resolved, first_attempt) = tokio::sync::oneshot::channel();
-    let client = tokio::task::spawn_blocking(move || {
+    let (_agent, input) = tokio::io::duplex(64);
+    let client = tokio::spawn(async move {
         let resolved = std::cell::Cell::new(Some(resolved));
         run_client_at(|| {
             let socket = socket_path(&client_journal);
@@ -481,7 +470,7 @@ async fn the_client_rediscovers_an_endpoint_during_initial_startup() {
                 let _ = resolved.send(socket.as_ref().is_err_and(|why| why.kind() == io::ErrorKind::NotFound));
             }
             socket
-        }, "fixture-key", io::empty(), io::sink())
+        }, "fixture-key", input, io::sink(), RETRY_FOR).await
     });
     assert!(tokio::time::timeout(WAIT, first_attempt).await.unwrap().unwrap());
     let (listener, _endpoint) = Endpoint::bind(&journal).unwrap();
@@ -493,14 +482,94 @@ async fn the_client_rediscovers_an_endpoint_during_initial_startup() {
     assert_eq!(client.await.unwrap(), Err("fixture refusal".into()));
 }
 
-#[test]
-fn the_client_sends_no_launch_key_to_a_peer_with_the_wrong_uid() {
-    let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    peer.set_read_timeout(Some(WAIT)).unwrap();
+#[tokio::test]
+async fn the_client_sends_no_launch_key_to_a_peer_with_the_wrong_uid() {
+    let (stream, mut peer) = UnixStream::pair().unwrap();
     let uid = service_uid();
     assert_eq!(server_uid(&stream).unwrap(), uid);
-    assert!(matches!(bridge_hello(stream, uid ^ 1, "fixture-key"), Err(Opened::Refused(_))));
-    assert_eq!(io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
+    assert!(matches!(bridge_hello(stream, uid ^ 1, "fixture-key", Instant::now() + WAIT).await, Err(Opened::Refused(_))));
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_client_stops_initial_discovery_when_stdin_closes() {
+    let attempts = std::cell::Cell::new(0);
+    let (agent, input) = tokio::io::duplex(64);
+    let client = run_client_at(|| {
+        attempts.set(attempts.get() + 1);
+        Err(io::ErrorKind::NotFound.into())
+    }, "fixture-key", input, io::sink(), Duration::from_secs(2));
+    tokio::pin!(client);
+    assert!(timeout(Duration::from_millis(100), &mut client).await.is_err());
+    assert_eq!(attempts.get(), 1);
+    drop(agent);
+    assert_eq!(timeout(Duration::from_millis(20), &mut client).await.unwrap(), Ok(()));
+    assert_eq!(attempts.get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_client_does_not_attempt_discovery_at_the_deadline() {
+    let attempts = std::cell::Cell::new(0);
+    let (_agent, input) = tokio::io::duplex(64);
+    let budget = RETRY_FIRST;
+    let start = Instant::now();
+    let result = run_client_at(|| {
+        attempts.set(attempts.get() + 1);
+        Err(io::ErrorKind::NotFound.into())
+    }, "fixture-key", input, io::sink(), budget).await;
+    assert_eq!(result, Err(NO_WORKSPACE.into()));
+    assert_eq!(attempts.get(), 1);
+    assert!(start.elapsed() >= budget);
+}
+
+#[tokio::test]
+async fn a_stalled_hello_obeys_the_deadline_and_closes_the_socket() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("relay/browser.sock");
+    let listener = bind_private(&socket).unwrap();
+    let (_agent, input) = tokio::io::duplex(64);
+    let budget = Duration::from_millis(200);
+    let start = Instant::now();
+    let client = run_client_at(|| Ok(socket.clone()), "fixture-key", input, io::sink(), budget);
+    let bridge = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut hello = String::new();
+        stream.read_line(&mut hello).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["launch"], "fixture-key");
+        // Even a partial reply must not acquire another read budget.
+        stream.write_all(b"{").await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Err(NO_ANSWER.into()));
+    assert!(start.elapsed() >= budget);
+}
+
+#[tokio::test]
+async fn stdin_eof_cancels_a_stalled_reconnect_handshake() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("relay/browser.sock");
+    let listener = bind_private(&socket).unwrap();
+    let (agent, input) = tokio::io::duplex(64);
+    let client = run_client_at(|| Ok(socket.clone()), "fixture-key", input, io::sink(), Duration::from_secs(5));
+    let bridge = async {
+        let (first, _) = listener.accept().await.unwrap();
+        let mut first = BufReader::new(first);
+        let mut hello = Vec::new();
+        first.read_until(b'\n', &mut hello).await.unwrap();
+        first.write_all(b"{\"ok\":true}\n").await.unwrap();
+        drop(first);
+        let (next, _) = listener.accept().await.unwrap();
+        let mut next = BufReader::new(next);
+        hello.clear();
+        next.read_until(b'\n', &mut hello).await.unwrap();
+        assert!(!hello.is_empty());
+        drop(agent);
+        assert_eq!(next.read(&mut [0]).await.unwrap(), 0);
+    };
+    let (result, ()) = timeout(Duration::from_secs(2), async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Ok(()));
 }
 
 #[tokio::test]
@@ -728,13 +797,8 @@ async fn the_client_swallows_ok_and_prints_only_relayed_lines() {
     let r = rig("relay-client").await;
     let socket = r.socket.clone();
     let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n".to_vec();
-    let output = tokio::task::spawn_blocking(move || {
-        let mut output = Vec::new();
-        run_client(&socket, "00112233445566778899aabbccddeeff", SlowEnd(std::io::Cursor::new(input)), &mut output).map(|()| output)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    let mut output = Vec::new();
+    run_client(&socket, "00112233445566778899aabbccddeeff", input.as_slice(), &mut output).await.unwrap();
     let text = String::from_utf8(output).unwrap();
     let reply: Value = serde_json::from_str(text.trim_end()).unwrap();
     assert_eq!(reply["id"], 1);
@@ -742,15 +806,11 @@ async fn the_client_swallows_ok_and_prints_only_relayed_lines() {
 
     let r = rig_with(Arc::new(|_| bot_of(Some(crate::bots::Who::Helper))), "").await;
     let socket = r.socket.clone();
-    let refused = tokio::task::spawn_blocking(move || {
-        let mut output = Vec::new();
-        let result = run_client(&socket, "00112233445566778899aabbccddeeff", std::io::empty(), &mut output);
-        (result, output)
-    })
-    .await
-    .unwrap();
-    assert_eq!(refused.0, Err("Helpers have no browser yet.".to_string()));
-    assert!(refused.1.is_empty());
+    let (_agent, input) = tokio::io::duplex(64);
+    let mut output = Vec::new();
+    let refused = run_client(&socket, "00112233445566778899aabbccddeeff", input, &mut output).await;
+    assert_eq!(refused, Err("Helpers have no browser yet.".to_string()));
+    assert!(output.is_empty());
 }
 
 #[tokio::test]
@@ -981,25 +1041,11 @@ impl FakeBridge {
     }
 }
 
-/// The agent's stdin as a channel: it ends when the sender is dropped. A socket pair would end only
-/// when every copy of its write end is closed, and a program another test starts at that moment can
-/// briefly inherit one (macOS sets close-on-exec after creating the pair), which kept the client's
-/// input open for a long time and made `the_client_survives_a_bridge_restart` flaky.
-struct ChannelInput(std::sync::mpsc::Receiver<Vec<u8>>, std::io::Cursor<Vec<u8>>);
-
-impl std::io::Read for ChannelInput {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            let n = std::io::Read::read(&mut self.1, out)?;
-            if n > 0 {
-                return Ok(n);
-            }
-            match self.0.recv() {
-                Ok(bytes) => self.1 = std::io::Cursor::new(bytes),
-                Err(_) => return Ok(0),
-            }
-        }
-    }
+fn run_client_sync(socket: &Path, input: std::os::unix::net::UnixStream, output: impl io::Write) -> Result<(), String> {
+    input.set_nonblocking(true).unwrap();
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        run_client(socket, "00112233445566778899aabbccddeeff", UnixStream::from_std(input).unwrap(), output).await
+    })
 }
 
 #[test]
@@ -1009,21 +1055,18 @@ fn the_client_survives_a_bridge_restart() {
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
-    let (agent_in, input) = std::sync::mpsc::channel::<Vec<u8>>();
-    let client_in = ChannelInput(input, std::io::Cursor::new(Vec::new()));
+    let (mut agent_in, client_in) = std::os::unix::net::UnixStream::pair().unwrap();
     let (client_out, agent_out) = std::os::unix::net::UnixStream::pair().unwrap();
     agent_out.set_read_timeout(Some(WAIT)).unwrap();
     let mut agent_out = std::io::BufReader::new(agent_out);
-    let to_client = move |message: Value| {
-        agent_in.send([serde_json::to_vec(&message).unwrap(), b"\n".to_vec()].concat()).unwrap();
-    };
+    let mut to_client = |message: Value| agent_in.write_all(&line_of(&message)).unwrap();
     let mut from_client = || {
         let mut line = String::new();
         std::io::BufRead::read_line(&mut agent_out, &mut line).unwrap();
         serde_json::from_str::<Value>(&line).unwrap_or_else(|_| panic!("not JSON: {line:?}"))
     };
     let path = socket.clone();
-    let client = std::thread::spawn(move || run_client(&path, "00112233445566778899aabbccddeeff", client_in, client_out));
+    let client = std::thread::spawn(move || run_client_sync(&path, client_in, client_out));
 
     let mut bridge = FakeBridge::accept(&first);
     to_client(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
@@ -1063,7 +1106,7 @@ fn the_client_survives_a_bridge_restart() {
     assert_eq!(from_client()["id"], 4);
 
     // The agent closes: the session ends normally.
-    drop(to_client);
+    agent_in.shutdown(std::net::Shutdown::Write).unwrap();
     assert!(bridge.recv_end());
     drop(bridge);
     assert_eq!(client.join().unwrap(), Ok(()));
@@ -1078,7 +1121,7 @@ fn the_client_gives_up_when_the_restarted_bridge_refuses_it() {
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let (_agent_in, client_in) = std::os::unix::net::UnixStream::pair().unwrap();
     let path = socket.clone();
-    let client = std::thread::spawn(move || run_client(&path, "00112233445566778899aabbccddeeff", client_in, std::io::sink()));
+    let client = std::thread::spawn(move || run_client_sync(&path, client_in, std::io::sink()));
     drop(FakeBridge::accept(&first));
     drop(first);
     fs::remove_file(&socket).unwrap();
