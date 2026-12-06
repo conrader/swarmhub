@@ -18,7 +18,7 @@ struct TranscriptText {
         let media: [ReplyMediaLink]
 
         init(_ text: String, prose: [Prose]) {
-            bare = ChatCardParser.bareURLs(in: text)
+            bare = ChatCardParser.proseBareURLs(in: text)
             all = ChatCardParser.links(in: text)
             media = ReplyMediaLink.links(in: prose)
         }

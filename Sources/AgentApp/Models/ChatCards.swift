@@ -401,8 +401,17 @@ enum ChatCardParser {
     /// Every link in a message's prose (Markdown links first, then bare URLs), excluding images and code.
     static func links(in text: String) -> [String] {
         var seen: Set<String> = []; var result: [String] = []
-        for case .markdown(let prose) in parse(text) {
+        for case .markdown(let prose) in parse(text, includingTildeFences: true) {
             for url in markdownLinks(in: prose) + bareURLs(in: prose) where seen.insert(url).inserted { result.append(url) }
+        }
+        return result
+    }
+
+    /// Bare URLs in prose only, excluding fenced code blocks (backtick and tilde) and inline code.
+    static func proseBareURLs(in text: String) -> [String] {
+        var seen: Set<String> = []; var result: [String] = []
+        for case .markdown(let prose) in parse(text, includingTildeFences: true) {
+            for url in bareURLs(in: prose) where seen.insert(url).inserted { result.append(url) }
         }
         return result
     }

@@ -5,6 +5,7 @@ import SwiftUI
 /// as one folded line each (P51).
 struct MarkdownContent: View {
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var updates = SoftwareUpdateModel.shared
     @ObservedObject var message: ChatMessage
     /// Where the cards answer; nil (renders) shows them without actions.
     var actionTarget: ConversationActionTarget? = nil
@@ -36,7 +37,7 @@ struct MarkdownContent: View {
                     let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
                     let closed = index >= 0 ? actionTarget.flatMap { store.choiceClosure(message, target: $0, key: key) } : nil
                     ChoicesCard(prompt: prompt, promptRun: rendered.run, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: status?.picked ?? message.metadata[key],
-                                enabled: index >= 0 && status?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget)), fallback: fallback.map { ChoicesCard.Fallback(choice: $0, posted: ChoiceFallback.posted(message), applied: store.serverAnswersChoiceDefaults(actionTarget)) },
+                                enabled: index >= 0 && status?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget, updates: updates)), fallback: fallback.map { ChoicesCard.Fallback(choice: $0, posted: ChoiceFallback.posted(message), applied: store.serverAnswersChoiceDefaults(actionTarget, updates: updates)) },
                                 closed: closed, askAgain: actionTarget.flatMap { target -> (() -> Void)? in store.askedChoiceAgain(message, target: target, key: key) ? nil : { store.askChoiceAgain(target: target, source: message, key: key, question: ChoiceLifecycle.questions(in: message.content)[key] ?? prompt) } }) { answer in
                         guard let actionTarget else { return }
                         store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
@@ -612,6 +613,7 @@ struct DraftCardSendControl: Equatable {
 
 struct DraftCardView: View {
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var updates = SoftwareUpdateModel.shared
     @ObservedObject var message: ChatMessage
     let target: ConversationActionTarget?
     let index: Int
