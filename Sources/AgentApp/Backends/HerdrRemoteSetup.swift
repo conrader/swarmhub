@@ -318,13 +318,23 @@ enum HerdrRemoteSetup {
             if [ "$(id -un)" != "$target" ]; then printf 'SWARMHUB_DOCKER_USER_MISMATCH\n'; exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
             if ! command -v docker >/dev/null 2>&1; then
+                log=$(mktemp)
+                trap 'rm -f "$log"' EXIT
                 if command -v apt-get >/dev/null 2>&1; then
-                    sudo -n apt-get update
-                    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io
+                    if ! (sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io) >"$log" 2>&1; then
+                        tail -n 20 "$log" >&2
+                        exit 1
+                    fi
                 elif command -v dnf >/dev/null 2>&1; then
-                    sudo -n dnf install -y docker
+                    if ! sudo -n dnf install -y docker >"$log" 2>&1; then
+                        tail -n 20 "$log" >&2
+                        exit 1
+                    fi
                 elif command -v yum >/dev/null 2>&1; then
-                    sudo -n yum install -y docker
+                    if ! sudo -n yum install -y docker >"$log" 2>&1; then
+                        tail -n 20 "$log" >&2
+                        exit 1
+                    fi
                 else
                     printf 'SWARMHUB_DOCKER_MANUAL_INSTALL\n'
                     exit 0

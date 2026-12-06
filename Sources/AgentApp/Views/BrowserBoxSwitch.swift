@@ -76,8 +76,8 @@ import SwiftUI
         await runPrep(expected: nil)
     }
 
-    func confirmPrep() async {
-        guard let confirmed = confirmingPrep else { return }
+    func confirmPrep(_ approved: PendingPrep? = nil) async {
+        guard let confirmed = approved ?? confirmingPrep else { return }
         confirmingPrep = nil
         await runPrep(expected: confirmed)
     }
@@ -119,7 +119,8 @@ import SwiftUI
                         ? "\(summary) Docker is reachable (runs as root). Turn on Browser Box above to confirm and enable it."
                         : "\(summary) You can turn on Browser Box above."
                 } else if updated.diagnosis == .permissionDenied {
-                    problem = "Docker socket access is still denied for the running workspace process. Restart the workspace service on the server so the new docker group takes effect, then click Check again."
+                    let who = updated.user ?? "the workspace user"
+                    problem = "Docker socket access is still denied for the running workspace process. Restart the user session on the server (for example, loginctl terminate-user \(who) or reboot) so the new docker group takes effect, then click Check again."
                 } else {
                     problem = Self.recheckSummary(for: updated)
                 }
@@ -306,7 +307,10 @@ struct BrowserBoxServerBlock: View {
         .browserBoxRootfulQuestion(model)
         .confirmationDialog(prepConfirmTitle(model.confirmingPrep?.diagnosis),
                             isPresented: Binding(get: { model.confirmingPrep != nil }, set: { if !$0 { model.cancelPrep() } })) {
-            Button(prepButtonTitle(model.confirmingPrep?.diagnosis ?? .permissionDenied) ?? "Continue") { Task { await model.confirmPrep() } }
+            Button(prepButtonTitle(model.confirmingPrep?.diagnosis ?? .permissionDenied) ?? "Continue") {
+                let approved = model.confirmingPrep
+                Task { await model.confirmPrep(approved) }
+            }
             Button("Cancel", role: .cancel) { model.cancelPrep() }
         } message: {
             let account = model.confirmingPrep?.user ?? "the workspace user"

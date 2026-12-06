@@ -225,7 +225,7 @@ struct HerdrServerAIsBlock: View {
                 }
             }
         }
-        .sheet(item: $signIn.sheet) { start in
+        .sheet(item: $signIn.sheet, onDismiss: { scan() }) { start in
             AISignInSheet(server: server, start: start) { scan() }
         }
         .task(id: signInRequest) {
@@ -445,6 +445,9 @@ struct HerdrServerAIsBlock: View {
                 let answer = try await client.serverAIs()
                 guard isCurrent(ticket) else { return }
                 takeInventory(answer)
+                for program in answer.programs where program.installed && program.id != checkingProgram?.id {
+                    checkFeedback.removeValue(forKey: program.id)
+                }
                 if let checkingProgram {
                     checkFeedback[checkingProgram.id] = Self.checkInstallationResult(for: checkingProgram, inventory: answer, serverName: server.name)
                 }
