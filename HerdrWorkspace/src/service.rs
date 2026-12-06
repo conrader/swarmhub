@@ -2317,6 +2317,7 @@ mod tests {
         let places = places(scratch.path());
         let folders = [scratch.path().to_owned()];
         let program = ai_program("antigravity").unwrap();
+        let _operation = lock_ai(&places, program).unwrap();
         assert_eq!(install_ai_at(&places, program, &folders).unwrap_err().kind, "manual_install");
         let binary = scratch.path().join("agy");
         fs::write(&binary, "#!/bin/sh\necho 1.2.3\n").unwrap();
