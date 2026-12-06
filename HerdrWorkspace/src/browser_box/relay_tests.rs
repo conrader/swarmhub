@@ -254,6 +254,7 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     let port = door.local_addr().unwrap().port();
     let bin = fake_cli(dir.path(), port, before);
     crate::browser_box::lifecycle_tests::fake_cleanup_db(&dir.path().join("data"));
+    crate::browser_box::runtime::initialize_workspace(&dir.path().join("data")).unwrap();
     save(&dir.path().join("data"), &Settings { enabled: true, rootful_ok: true, daemon: crate::browser_box::runtime::fixture_daemon(), ..Settings::default() }).unwrap();
     let seen = Arc::new(StdMutex::new(Vec::new()));
     let asked = Arc::new(StdMutex::new(Vec::new()));
@@ -402,20 +403,16 @@ async fn the_relay_serves_a_journal_that_previously_fit_the_socket_limit() {
     fs::create_dir(&long).unwrap();
     let alias = dir.join("alias");
     std::os::unix::fs::symlink(&long, &alias).unwrap();
-    let socket = socket_path(&long.join("journal.sqlite")).unwrap();
+    let journal = long.join("journal.sqlite");
+    assert_eq!(socket_path(&journal).unwrap_err().kind(), io::ErrorKind::NotFound);
+    let (listener, endpoint) = Endpoint::bind(&journal).unwrap();
+    let socket = socket_path(&journal).unwrap();
     assert_eq!(socket_path(&alias.join("journal.sqlite")).unwrap(), socket);
-    assert_eq!(socket.parent().unwrap().parent().unwrap(), Path::new("/tmp").canonicalize().unwrap());
-
-    // A symlink at the short path must be rejected on both sides.
     let short_dir = socket.parent().unwrap();
-    std::os::unix::fs::symlink(&long, short_dir).unwrap();
-    assert!(matches!(open_bridge(&socket, "secret"), Err(Opened::Unreachable(_))));
-    assert!(bind_private(&socket).is_err());
-    fs::remove_file(short_dir).unwrap();
-
-    let listener = bind_private(&socket).unwrap();
+    assert_eq!(short_dir.parent().unwrap(), trusted_tmp().unwrap());
     assert_eq!(fs::metadata(short_dir).unwrap().mode() & 0o7777, 0o700);
     assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o7777, 0o600);
+    assert!(Endpoint::bind(&journal).is_err());
     let path = socket.clone();
     let client = tokio::task::spawn_blocking(move || open_bridge(&path, "fixture-key").is_ok());
     let (mut connection, _) = tokio::time::timeout(WAIT, listener.accept()).await.unwrap().unwrap();
@@ -425,9 +422,32 @@ async fn the_relay_serves_a_journal_that_previously_fit_the_socket_limit() {
     assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["launch"], "fixture-key");
     connection.write_all(b"{\"ok\":true}\n").await.unwrap();
     assert!(client.await.unwrap());
-    drop(listener);
-    fs::remove_file(&socket).unwrap();
-    fs::remove_dir(short_dir).unwrap();
+    drop((listener, endpoint));
+    assert!(!short_dir.exists());
+    assert!(!long.join(DISCOVERY).is_symlink());
+
+    // A restart publishes a fresh endpoint. A file in its private directory
+    // survives teardown and lets the next listener recover the stale endpoint.
+    let (listener, endpoint) = Endpoint::bind(&journal).unwrap();
+    let next = socket_path(&journal).unwrap();
+    assert_ne!(next, socket);
+    let unrelated = next.with_file_name("keep");
+    fs::write(&unrelated, b"preserve").unwrap();
+    drop((listener, endpoint));
+    assert_eq!(fs::read(&unrelated).unwrap(), b"preserve");
+    assert!(!next.exists());
+    drop(bind_private(&next).unwrap()); // Crash left a stale socket.
+    let (listener, endpoint) = Endpoint::bind(&journal).unwrap();
+    assert_eq!(socket_path(&journal).unwrap(), next);
+    fs::remove_file(unrelated).unwrap();
+    drop((listener, endpoint));
+    assert!(!next.parent().unwrap().exists());
+
+    // Discovery treats a symlink outside the trusted short-path layout as invalid.
+    std::os::unix::fs::symlink(&long, long.join(DISCOVERY)).unwrap();
+    assert!(socket_path(&journal).is_err());
+    assert!(Endpoint::bind(&journal).is_err());
+    assert_eq!(fs::read_link(long.join(DISCOVERY)).unwrap(), long);
 }
 
 #[tokio::test]

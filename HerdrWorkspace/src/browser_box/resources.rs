@@ -48,32 +48,35 @@ fn read_workspace_id(path: &Path) -> io::Result<String> {
     String::from_utf8(bytes).map_err(io::Error::other)
 }
 
-fn workspace(data: &Path) -> Result<String, String> {
-    let path = data.join(ID_FILE);
-    let error = |why: io::Error| {
-        format!(
-            "Could not use browser workspace ID {}: {why}",
-            path.display()
-        )
-    };
-    match read_workspace_id(&path) {
-        Ok(id) => return Ok(id),
-        Err(why) if why.kind() == io::ErrorKind::NotFound => {}
-        Err(why) => return Err(error(why)),
-    }
+fn marker_error(path: &Path, why: io::Error) -> String {
+    format!("Could not use browser workspace ID {}: {why}", path.display())
+}
 
-    // Existing journal rows refer to Docker objects under the original ID. A new
-    // identity here could make their cleanup appear to succeed simply by finding nothing.
+/// Only ENOENT is absence. A dangling symlink or an unreadable or malformed
+/// marker is evidence that ownership cannot be established.
+pub(in crate::browser_box) fn workspace_marker(data: &Path) -> Result<Option<String>, String> {
+    let path = data.join(ID_FILE);
+    match read_workspace_id(&path) {
+        Ok(id) => Ok(Some(id)),
+        Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(why) => Err(marker_error(&path, why)),
+    }
+}
+
+fn existing_workspace(data: &Path) -> Result<String, String> {
+    workspace_marker(data)?.ok_or_else(|| {
+        format!("The original browser workspace ID is missing. Restore the original {ID_FILE} from backup before continuing.")
+    })
+}
+
+pub(in crate::browser_box) fn initialize_workspace(data: &Path) -> Result<String, String> {
+    let path = data.join(ID_FILE);
+    let error = |why| marker_error(&path, why);
+    if let Some(id) = workspace_marker(data)? {
+        return Ok(id);
+    }
     if !super::super::cleanup::daemons(data)?.is_empty() {
-        // Another initializer might have published the marker and begun a launch
-        // since our first read. Use its ID when present.
-        return read_workspace_id(&path).map_err(|why| {
-            if why.kind() == io::ErrorKind::NotFound {
-                format!("The browser cleanup journal contains existing resources. Restore the original {ID_FILE} from backup before continuing.")
-            } else {
-                error(why)
-            }
-        });
+        return existing_workspace(data);
     }
 
     let mut bytes = [0u8; 32];
@@ -105,10 +108,19 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
+    #[cfg(test)]
     pub(crate) fn new(data: &Path, bot: &str) -> Result<Self, String> {
         valid_bot(bot)?;
         Ok(Self {
-            workspace: workspace(data)?,
+            workspace: initialize_workspace(data)?,
+            bot: bot.to_owned(),
+        })
+    }
+
+    pub(in crate::browser_box) fn existing(data: &Path, bot: &str) -> Result<Self, String> {
+        valid_bot(bot)?;
+        Ok(Self {
+            workspace: existing_workspace(data)?,
             bot: bot.to_owned(),
         })
     }
@@ -314,7 +326,7 @@ impl Runtime {
     }
 
     async fn owned_container_bots(&self, data: &Path, role: Option<&str>) -> Result<Vec<String>, String> {
-        let filter = format!("label={WORKSPACE}={}", workspace(data)?);
+        let filter = format!("label={WORKSPACE}={}", existing_workspace(data)?);
         let format = format!("{{{{.Label \"{BOT}\"}}}}");
         let mut args = os(&["ps", "-a", "--filter", &filter, "--format", &format]);
         if let Some(role) = role {
@@ -330,7 +342,7 @@ impl Runtime {
     }
 
     pub(in crate::browser_box) async fn has_workspace_resources(&self, data: &Path) -> Result<bool, String> {
-        let filter = format!("label={WORKSPACE}={}", workspace(data)?);
+        let filter = format!("label={WORKSPACE}={}", existing_workspace(data)?);
         for args in [
             &["ps", "-aq", "--filter", &filter][..],
             &["network", "ls", "-q", "--filter", &filter],
@@ -454,7 +466,7 @@ mod tests {
                 .map(|_| {
                     scope.spawn(|| {
                         gate.wait();
-                        workspace(data).unwrap()
+                        initialize_workspace(data).unwrap()
                     })
                 })
                 .collect();
@@ -503,7 +515,7 @@ mod tests {
         let data = dir.path();
         let db = rusqlite::Connection::open(data.join("workspace.sqlite3")).unwrap();
         // A pre-feature workspace database has no cleanup table.
-        let id = workspace(data).unwrap();
+        let id = initialize_workspace(data).unwrap();
         db.execute_batch(include_str!("../migrate-browser-box-cleanup.sql"))
             .unwrap();
         db.execute(
@@ -514,13 +526,13 @@ mod tests {
         let file = data.join(ID_FILE);
         fs::remove_file(&file).unwrap();
         assert!(
-            workspace(data)
+            initialize_workspace(data)
                 .unwrap_err()
                 .contains("Restore the original")
         );
         assert!(!file.exists());
         fs::write(file, &id).unwrap();
-        assert_eq!(workspace(data).unwrap(), id);
+        assert_eq!(initialize_workspace(data).unwrap(), id);
     }
 
     #[test]
@@ -535,21 +547,21 @@ mod tests {
             vec![0xff; 64],
         ] {
             fs::write(&file, &bad).unwrap();
-            assert!(workspace(dir.path()).is_err());
+            assert!(initialize_workspace(dir.path()).is_err());
             assert_eq!(fs::read(&file).unwrap(), bad);
         }
         fs::write(&file, "a".repeat(64)).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(workspace(dir.path()).is_err());
+        assert!(initialize_workspace(dir.path()).is_err());
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), "a".repeat(64));
         fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink(dir.path().join("missing"), &file).unwrap();
-        assert!(workspace(dir.path()).is_err());
+        assert!(initialize_workspace(dir.path()).is_err());
         assert!(file.is_symlink());
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
-        assert!(workspace(dir.path()).is_err());
+        assert!(initialize_workspace(dir.path()).is_err());
         assert!(file.is_dir());
     }
 

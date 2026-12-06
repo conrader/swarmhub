@@ -34,6 +34,10 @@ pub(super) fn needs_legacy_recovery(set: &super::Settings) -> bool {
     set.docker.is_none() && (set.runtime.is_some() || set.enabled || set.daemon.is_some())
 }
 
+pub(super) fn has_binding(set: &super::Settings) -> bool {
+    set.enabled || set.runtime.is_some() || set.daemon.is_some() || set.docker.is_some()
+}
+
 const SELECTION_IN_USE: &str = "The existing Docker selection is needed by this workspace's browser resources or cleanup journal. Keep the original daemon connected to stop boxes and access their profiles.";
 
 #[derive(Clone, Copy)]
@@ -185,18 +189,18 @@ pub(crate) async fn enable_selected(
     {
         return Err(SELECTION_IN_USE.into());
     }
-    if inherited_daemon.is_none() && (set.runtime.is_some() || set.enabled || set.docker.is_some()
-        || data.join(".browser-box-workspace-id").try_exists().map_err(|why| why.to_string())?)
-    {
+    let marker = runtime::workspace_marker(data)?;
+    if inherited_daemon.is_none() && (has_binding(&set) || marker.is_some()) {
         return Err(LEGACY_MIGRATION.into());
+    }
+    if inherited_daemon.is_some() && marker.is_none() {
+        return Err(format!("{SELECTION_IN_USE} {LEGACY_MIGRATION} Restore the original workspace ID from backup."));
     }
     if changes_binding && inherited_daemon.is_some() {
         if set.enabled {
             return Err(SELECTION_IN_USE.into());
         }
-        if inherited_daemon != found.daemon.as_deref()
-            && data.join(runtime::ID_FILE).try_exists().map_err(|why| why.to_string())?
-        {
+        if inherited_daemon != found.daemon.as_deref() {
             // An empty listing cannot rule out a pre-journal Chrome create
             // that the original daemon has yet to materialize.
             return Err("Keep the original Docker daemon selected. This workspace may have delayed Chrome tools from before cleanup was journaled.".into());
@@ -218,6 +222,9 @@ pub(crate) async fn enable_selected(
     prepare_image(&found, image, true, PULL_NOTE, Some(say)).await?;
     say("The image is ready.");
     found.verify_binding().await?;
+    if marker.is_none() {
+        runtime::initialize_workspace(data)?;
+    }
     update_settings(data, |latest| {
         latest.enabled = true;
         latest.runtime = Some(found.kind);
@@ -266,12 +273,16 @@ async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, Stri
         cleanup::recover_active(data)?;
         bots.extend(cleanup::pending(data)?);
     }
-    if !set.enabled && set.runtime.is_none() && set.daemon.is_none() && set.docker.is_none() {
-        return if daemons.is_empty() && !data.join(".browser-box-workspace-id").try_exists().map_err(|why| why.to_string())? {
+    let marker = runtime::workspace_marker(data)?;
+    if !has_binding(&set) {
+        return if daemons.is_empty() && marker.is_none() {
             Ok(0)
         } else {
             Err(LEGACY_MIGRATION.into())
         };
+    }
+    if marker.is_none() {
+        return Err(format!("{LEGACY_MIGRATION} Restore the original workspace ID from backup."));
     }
     let runtime = cleanup_runtime(folders, &set).await?;
     let daemon = runtime.daemon.as_deref().ok_or(runtime::DAEMON_HINT)?;
@@ -282,7 +293,7 @@ async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, Stri
     let mut count = 0;
     let mut errors = Vec::new();
     for bot in bots {
-        let owner = match runtime::Owner::new(data, &bot) {
+        let owner = match runtime::Owner::existing(data, &bot) {
             Ok(owner) => owner,
             Err(why) => {
                 errors.push(format!("{bot}: {why}"));

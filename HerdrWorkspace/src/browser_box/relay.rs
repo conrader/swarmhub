@@ -8,19 +8,19 @@ use super::{
 use crate::{Workspace, bots::Who};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     error::Error,
     fs,
+    future::Future,
     io::{self, BufRead as _, Read as _, Write as _},
     os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::SocketAddr,
     },
     path::{Path, PathBuf},
     sync::Arc,
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio::{
@@ -94,30 +94,57 @@ const KNOWN_TOOLS: &str = include_str!("tools.json");
 /// Who a launch key belongs to: the bot's id, or the refusal to send.
 pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
 
-fn socket_path(journal: &Path) -> io::Result<PathBuf> {
-    let dir = journal.parent().ok_or_else(|| io::Error::other("Journal has no parent directory"))?;
-    let dir = dir.canonicalize()?;
-    let uid = service_uid();
+const DISCOVERY: &str = "browser-relay-endpoint";
+const SHORT_PREFIX: &str = "swarmhub-relay-";
+const SHORT_RANDOM_LEN: usize = 16;
+
+fn journal_dir(journal: &Path) -> io::Result<PathBuf> {
+    let dir = journal.parent().ok_or_else(|| io::Error::other("Journal has no parent directory"))?.canonicalize()?;
     let metadata = fs::metadata(&dir)?;
-    if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+    if !metadata.is_dir() || metadata.uid() != service_uid() || metadata.mode() & 0o022 != 0 {
         return Err(io::Error::other("Browser relay requires a service-owned journal directory without group or other write access"));
     }
-    let local = dir.join("browser-relay/browser.sock");
-    if SocketAddr::from_pathname(&local).is_ok() {
-        return Ok(local);
-    }
+    Ok(dir)
+}
 
-    // Use the canonical journal directory so the bridge and clients agree even
-    // when they reach it through different symlinks. Ignore TMPDIR overrides.
+fn local_socket(dir: &Path) -> Option<PathBuf> {
+    let path = dir.join("browser-relay/browser.sock");
+    SocketAddr::from_pathname(&path).ok().map(|_| path)
+}
+
+fn trusted_tmp() -> io::Result<PathBuf> {
     let tmp = Path::new("/tmp").canonicalize()?;
     let metadata = fs::metadata(&tmp)?;
     if !metadata.is_dir() || metadata.uid() != 0 || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0) {
         return Err(io::Error::other("Browser relay requires a trusted system temporary directory"));
     }
-    let digest = Sha256::digest(dir.as_os_str().as_bytes());
-    let short = tmp.join(format!("sbr-{uid}-{digest:x}")).join("s");
-    SocketAddr::from_pathname(&short)?;
-    Ok(short)
+    Ok(tmp)
+}
+
+fn short_dir(pointer: &Path, tmp: &Path) -> io::Result<PathBuf> {
+    let metadata = fs::symlink_metadata(pointer)?;
+    if !metadata.is_symlink() || metadata.uid() != service_uid() {
+        return Err(io::Error::other("Invalid browser relay discovery entry"));
+    }
+    // Read the entry as data. Only an immediate child of the trusted temp directory is eligible.
+    let dir = fs::read_link(pointer)?;
+    if dir.parent() != Some(tmp) || !dir.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(SHORT_PREFIX))
+        .is_some_and(|suffix| suffix.len() == SHORT_RANDOM_LEN && suffix.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(io::Error::other("Invalid browser relay endpoint"));
+    }
+    Ok(dir)
+}
+
+fn socket_path(journal: &Path) -> io::Result<PathBuf> {
+    let dir = journal_dir(journal)?;
+    if let Some(socket) = local_socket(&dir) {
+        return Ok(socket);
+    }
+    let socket = short_dir(&dir.join(DISCOVERY), &trusted_tmp()?)?.join("s");
+    SocketAddr::from_pathname(&socket)?;
+    Ok(socket)
 }
 
 fn service_uid() -> u32 {
@@ -139,7 +166,7 @@ fn private_dir(dir: &Path) -> io::Result<fs::Metadata> {
 /// Prints nothing of its own on stdout; a refusal goes to stderr and the exit code is 1.
 pub(crate) fn client() -> Result<(), Box<dyn Error>> {
     let (journal, key) = crate::agent::session()?;
-    if let Err(why) = run_client(&socket_path(&journal)?, &key, io::stdin(), io::stdout()) {
+    if let Err(why) = run_client_at(|| socket_path(&journal), &key, io::stdin(), io::stdout()) {
         eprintln!("{why}");
         std::process::exit(1);
     }
@@ -208,8 +235,17 @@ fn line_of(message: &Value) -> Vec<u8> {
 /// Pipes the agent's lines to the bridge and the bridge's lines back. When the bridge goes away
 /// (a restart), the requests it owed are answered with an error and the client connects again,
 /// replaying the session's `initialize` (its answer is not passed on) and `initialized`.
-fn run_client(socket: &Path, key: &str, input: impl io::Read + Send + 'static, mut output: impl io::Write) -> Result<(), String> {
-    let (stream, mut reader) = open_bridge(socket, key).map_err(|(Opened::Refused(why) | Opened::Unreachable(why))| why)?;
+#[cfg(test)]
+fn run_client(socket: &Path, key: &str, input: impl io::Read + Send + 'static, output: impl io::Write) -> Result<(), String> {
+    run_client_at(|| Ok(socket.to_path_buf()), key, input, output)
+}
+
+fn run_client_at(resolve: impl Fn() -> io::Result<PathBuf>, key: &str, input: impl io::Read + Send + 'static, mut output: impl io::Write) -> Result<(), String> {
+    let open = || {
+        let socket = resolve().map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+        open_bridge(&socket, key)
+    };
+    let (stream, mut reader) = open().map_err(|(Opened::Refused(why) | Opened::Unreachable(why))| why)?;
     let state = Arc::new(std::sync::Mutex::new(ClientState { upstream: Some(stream), ..ClientState::default() }));
     let feeding = state.clone();
     std::thread::spawn(move || feed(input, &feeding));
@@ -249,7 +285,7 @@ fn run_client(socket: &Path, key: &str, input: impl io::Read + Send + 'static, m
                 return Ok(());
             }
         }
-        let (stream, next) = reconnect(socket, key)?;
+        let (stream, next) = reconnect(&open)?;
         reader = next;
         let mut s = state.lock().unwrap();
         let mut stream = stream;
@@ -279,12 +315,12 @@ fn run_client(socket: &Path, key: &str, input: impl io::Read + Send + 'static, m
 }
 
 /// Tries to reach the bridge again, with growing pauses, for up to `RETRY_FOR`.
-fn reconnect(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), String> {
+fn reconnect<T>(open: impl Fn() -> Result<T, Opened>) -> Result<T, String> {
     let deadline = std::time::Instant::now() + RETRY_FOR;
     let mut pause = RETRY_FIRST;
     loop {
         std::thread::sleep(pause);
-        match open_bridge(socket, key) {
+        match open() {
             Ok(opened) => return Ok(opened),
             Err(Opened::Refused(why)) => return Err(why),
             Err(Opened::Unreachable(why)) if std::time::Instant::now() >= deadline => return Err(why),
@@ -356,33 +392,149 @@ fn bind_private(path: &Path) -> io::Result<UnixListener> {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() && meta.uid() == service_uid() => fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == service_uid() => {
+            let mut probe = std::pin::pin!(UnixStream::connect(path));
+            match probe.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(path)?;
+                }
+                _ => return Err(io::Error::new(io::ErrorKind::AddrInUse, "Browser relay socket may still be active")),
+            }
+        }
         Ok(_) => return Err(io::Error::other("Browser relay path is not a service-owned socket")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     Ok(listener)
+}
+
+/// Serialize publication, stale-socket reuse and teardown across bridge processes.
+struct Endpoint {
+    _lock: fs::File,
+    socket: PathBuf,
+    socket_id: (u64, u64),
+    dir_id: (u64, u64),
+    short: Option<(PathBuf, PathBuf)>,
+}
+
+impl Endpoint {
+    fn bind(journal: &Path) -> io::Result<(UnixListener, Self)> {
+        let dir = journal_dir(journal)?;
+        let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join("browser-relay.lock"))?;
+        let meta = lock.metadata()?;
+        if !meta.is_file() || meta.uid() != service_uid() || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other("Invalid browser relay lock"));
+        }
+        lock.try_lock().map_err(io::Error::other)?;
+        if meta.mode() & 0o7777 != 0o600 {
+            lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+
+        let mut temporary = None;
+        let (socket, short) = if let Some(socket) = local_socket(&dir) {
+            (socket, None)
+        } else {
+            let tmp = trusted_tmp()?;
+            let pointer = dir.join(DISCOVERY);
+            let existing = match short_dir(&pointer, &tmp) {
+                Ok(path) => match private_dir(&path) {
+                    Ok(_) => Some(path),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        fs::remove_file(&pointer)?;
+                        None
+                    }
+                    Err(error) => return Err(error),
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let path = match existing {
+                Some(path) => path,
+                None => {
+                    let created = tempfile::Builder::new()
+                        .prefix(SHORT_PREFIX)
+                        .rand_bytes(SHORT_RANDOM_LEN)
+                        .permissions(fs::Permissions::from_mode(0o700))
+                        .tempdir_in(&tmp)?;
+                    let path = created.path().to_path_buf();
+                    temporary = Some(created);
+                    path
+                }
+            };
+            (path.join("s"), Some((pointer, path)))
+        };
+        let listener = bind_private(&socket)?;
+        let meta = fs::symlink_metadata(&socket)?;
+        let dir_meta = private_dir(socket.parent().unwrap())?;
+        let endpoint = Self {
+            _lock: lock,
+            socket,
+            socket_id: (meta.dev(), meta.ino()),
+            dir_id: (dir_meta.dev(), dir_meta.ino()),
+            short,
+        };
+        if let Some(temporary) = temporary {
+            let (pointer, path) = endpoint.short.as_ref().unwrap();
+            std::os::unix::fs::symlink(path, pointer)?;
+            let _ = temporary.keep();
+        }
+        Ok((listener, endpoint))
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if !private_dir(self.socket.parent().unwrap())
+            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.dir_id)
+        {
+            return;
+        }
+        if fs::symlink_metadata(&self.socket).is_ok_and(|meta| {
+            meta.file_type().is_socket() && meta.uid() == service_uid()
+                && (meta.dev(), meta.ino()) == self.socket_id
+        }) {
+            let _ = fs::remove_file(&self.socket);
+        }
+        if let Some((pointer, dir)) = &self.short
+            && fs::remove_dir(dir).is_ok()
+            && fs::read_link(pointer).is_ok_and(|path| path == *dir)
+        {
+            let _ = fs::remove_file(pointer);
+        }
+    }
 }
 
 /// Opens the owner-only relay for the agents' `mcp-browser`.
 pub(crate) fn listen(w: Workspace) -> io::Result<()> {
-    let listener = bind_private(&socket_path(w.history.file())?)?;
+    let (listener, endpoint) = Endpoint::bind(w.history.file())?;
     let data = super::data(&w).to_path_buf();
     let boxes = w.browser_boxes.clone();
     let lookup: Lookup = Arc::new(move |key| {
         let who = w.history.db().ok().and_then(|db| crate::bots::of_launch(&db, key).ok());
         bot_of(who)
     });
-    serve_on(listener, lookup, boxes, data);
+    serve_owned(listener, lookup, boxes, data, Some(endpoint));
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn serve_on(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
+    serve_owned(listener, lookup, boxes, data, None);
+}
+
+fn serve_owned(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf, endpoint: Option<Endpoint>) {
     let uid = service_uid();
     let slots = Arc::new(Semaphore::new(SESSIONS));
     tokio::spawn(async move {
+        let _endpoint = endpoint;
+        let listener = listener;
         while let Ok((stream, _)) = listener.accept().await {
             if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
                 continue;

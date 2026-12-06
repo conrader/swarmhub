@@ -155,7 +155,7 @@ async fn inspect_and_clean_chrome(data: &Path, owner: &runtime::Owner, runtime: 
 }
 
 pub(super) async fn reconcile_chrome(data: &Path, runtime: &Runtime, job: &ChromeJob) -> Result<Option<bool>, String> {
-    let owner = runtime::Owner::new(data, &job.bot)?;
+    let owner = runtime::Owner::existing(data, &job.bot)?;
     inspect_and_clean_chrome(data, &owner, runtime, job).await
 }
 
@@ -278,7 +278,6 @@ pub(super) async fn reconcile(
     runtime: &Runtime,
     force: bool,
 ) -> Result<Option<usize>, String> {
-    let owner = runtime::Owner::new(data, bot)?;
     let Some(row) = record(data, bot)? else {
         return Ok(None);
     };
@@ -287,6 +286,7 @@ pub(super) async fn reconcile(
             "Reconnect the original Docker daemon to finish this bot's pending cleanup.".into(),
         );
     }
+    let owner = runtime::Owner::existing(data, bot)?;
     let count = runtime
         .cleanup(&owner, force || row.network, row.network, row.profile)
         .await?;
