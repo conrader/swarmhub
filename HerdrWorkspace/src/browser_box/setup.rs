@@ -194,6 +194,13 @@ pub(crate) async fn enable_selected(
         if set.enabled {
             return Err(SELECTION_IN_USE.into());
         }
+        if inherited_daemon != found.daemon.as_deref()
+            && data.join(runtime::ID_FILE).try_exists().map_err(|why| why.to_string())?
+        {
+            // An empty listing cannot rule out a pre-journal Chrome create
+            // that the original daemon has yet to materialize.
+            return Err("Keep the original Docker daemon selected. This workspace may have delayed Chrome tools from before cleanup was journaled.".into());
+        }
         let original = cleanup_runtime(folders, &set).await
             .map_err(|why| format!("{SELECTION_IN_USE} {why}"))?;
         if original.has_workspace_resources(data).await? {

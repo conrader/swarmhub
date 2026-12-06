@@ -86,11 +86,11 @@ if name:
         save(path, obj)
     print(name if kind == "volume" else identifier)
 elif args[0] == "ps":
-    prefix, key, workspace = values("--filter")[0].split("=", 2)
-    assert prefix == "label"
+    filters = [item.split("=", 2) for item in values("--filter")]
+    assert all(prefix == "label" for prefix, _, _ in filters)
     for path in objects.glob("container-*.json"):
         tags = json.loads(path.read_text())["Config"]["Labels"]
-        if tags.get(key) == workspace:
+        if all(tags.get(key) == value for _, key, value in filters):
             print(tags["io.swarmhub.browser.bot"])
 elif args[:2] in (["network", "ls"], ["volume", "ls"]):
     prefix, key, workspace = values("--filter")[0].split("=", 2)

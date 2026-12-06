@@ -17,7 +17,7 @@ const WORKSPACE: &str = "io.swarmhub.browser.workspace";
 const BOT: &str = "io.swarmhub.browser.bot";
 pub(in crate::browser_box) const CHROME_SESSION: &str = "io.swarmhub.browser.chrome-session";
 const ROLE: &str = "io.swarmhub.browser.role";
-const ID_FILE: &str = ".browser-box-workspace-id";
+pub(in crate::browser_box) const ID_FILE: &str = ".browser-box-workspace-id";
 
 fn read_workspace_id(path: &Path) -> io::Result<String> {
     let file = OpenOptions::new()
@@ -306,11 +306,21 @@ impl Runtime {
     }
 
     pub(crate) async fn owned_bots(&self, data: &Path) -> Result<Vec<String>, String> {
+        self.owned_container_bots(data, None).await
+    }
+
+    pub(in crate::browser_box) async fn owned_chrome_bots(&self, data: &Path) -> Result<Vec<String>, String> {
+        self.owned_container_bots(data, Some("chrome")).await
+    }
+
+    async fn owned_container_bots(&self, data: &Path, role: Option<&str>) -> Result<Vec<String>, String> {
         let filter = format!("label={WORKSPACE}={}", workspace(data)?);
         let format = format!("{{{{.Label \"{BOT}\"}}}}");
-        let listed = self
-            .exec(os(&["ps", "-a", "--filter", &filter, "--format", &format]))
-            .await?;
+        let mut args = os(&["ps", "-a", "--filter", &filter, "--format", &format]);
+        if let Some(role) = role {
+            args.extend(os(&["--filter", &format!("label={ROLE}={role}")]));
+        }
+        let listed = self.exec(args).await?;
         let mut bots = BTreeSet::new();
         for bot in listed.lines().filter(|s| !s.is_empty()) {
             valid_bot(bot)?;

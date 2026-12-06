@@ -1080,6 +1080,41 @@ impl Boxes {
         }
     }
 
+    /// Legacy Chrome creates were never journaled. Even a successful empty
+    /// listing can precede a delayed create, so keep looking on the saved daemon.
+    async fn retry_legacy_chrome(&self, data: &Path) -> Result<(), String> {
+        if !data.join(runtime::ID_FILE).try_exists().map_err(|why| why.to_string())? {
+            return Ok(());
+        }
+        let (runtime, bots) = {
+            let _setup = setup::lifecycle_guard(data, false).await?;
+            let runtime = self.runtime_for_cleanup(data).await?.ok_or(setup::LEGACY_MIGRATION)?;
+            let bots = runtime.owned_chrome_bots(data).await?;
+            (runtime, bots)
+        };
+        for bot in bots {
+            let lock = self.start_lock(&bot);
+            let _guard = lock.lock().await;
+            let result = async {
+                let _setup = setup::lifecycle_guard(data, false).await?;
+                let set = read_settings(data).map_err(|why| why.to_string())?;
+                if set.daemon != runtime.daemon
+                    || cleanup::record(data, &bot)?.is_some_and(|row| Some(row.daemon.as_str()) != runtime.daemon.as_deref())
+                {
+                    return Err("The browser Docker binding changed during recovery.".to_string());
+                }
+                let owner = runtime::Owner::new(data, &bot)?;
+                // Removal re-inspects the exact owner and only accepts a tool
+                // without a session label. Current tools have journaled sessions.
+                runtime.remove_chrome_tool(&owner).await
+            }.await;
+            if let Err(why) = result {
+                eprintln!("Legacy Chrome tool cleanup for {bot} is pending: {why}");
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn adopt_or_stop(&self, data: &Path) {
         if let Err(e) = cleanup::recover_active(data) {
             eprintln!("Browser box recovery: {e}");
@@ -1149,6 +1184,9 @@ impl Boxes {
         // Turned off elsewhere: every record goes, whatever its viewers (the containers were stopped).
         self.retry_pending(data).await;
         self.retry_chrome(data, None).await;
+        if let Err(why) = self.retry_legacy_chrome(data).await {
+            eprintln!("Legacy Chrome tool cleanup is pending: {why}");
+        }
         let off = !enabled(data);
         let quiet = |r: &Running| off || (r.viewers == 0 && Instant::now().duration_since(r.last_use) > IDLE);
         // A bot that lost the browser (given to another bot, or the main role moved) has its box stopped too.
@@ -1829,6 +1867,60 @@ exec python3 -S '{fixture}' "$@"
         restarted.sweep(&data).await;
         assert!(!f.present("container", &name));
         assert!(cleanup::chrome_jobs(&data).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_chrome_cleanup_recovers_after_outage_and_empty_discovery() {
+        let f = fake(true, r#"if [ -f "$(dirname "$0")/offline" ]; then
+            echo 'Cannot connect to the Docker daemon' >&2; exit 1
+        fi"#).await;
+        let data = f.data();
+        let owner = f.owner("ana");
+        let runtime = f.boxes.runtime().await.unwrap();
+        let foreign_data = f.dir.path().join("foreign");
+        fs::create_dir(&foreign_data).unwrap();
+        let foreign = runtime::Owner::new(&foreign_data, "ana").unwrap();
+        runtime.exec(runtime.run_chrome_tool(&foreign, "fixture", &foreign_data)).await.unwrap();
+
+        let offline = f.dir.path().join("bin/offline");
+        fs::write(&offline, "").unwrap();
+        let restarted = Boxes::with_folders(f.boxes.folders());
+        restarted.adopt_or_stop(&data).await;
+        restarted.sweep(&data).await;
+        fs::remove_file(offline).unwrap();
+        restarted.sweep(&data).await;
+        assert!(!f.present("container", &owner.chrome_name()));
+        assert!(cleanup::chrome_jobs(&data).unwrap().is_empty());
+
+        // The pre-upgrade create only becomes visible after the first healthy sweep.
+        runtime.exec(runtime.run_chrome_tool(&owner, "fixture", &data.join("browser-chrome"))).await.unwrap();
+        fs::write(&offline, "").unwrap();
+        restarted.sweep(&data).await;
+        assert!(f.present("container", &owner.chrome_name()));
+        fs::remove_file(offline).unwrap();
+        restarted.sweep(&data).await;
+        assert!(!f.present("container", &owner.chrome_name()));
+        assert!(f.present("container", &foreign.chrome_name()));
+    }
+
+    #[tokio::test]
+    async fn daemon_replacement_preserves_discovery_for_an_empty_legacy_workspace() {
+        let f = fake(true, r#"if [ "$1" = info ] && [ "$DOCKER_HOST" = unix:///replacement.sock ]; then
+            printf 'replacement\n[]\n'; exit 0
+        fi"#).await;
+        let data = f.data();
+        let _owner = f.owner("ana");
+        let folders = f.boxes.folders();
+        setup::disable(&data, &folders, f.boxes.image()).await.unwrap();
+        let original = settings(&data);
+        assert!(cleanup::daemons(&data).unwrap().is_empty());
+        let target = runtime::DockerTarget::Host("unix:///replacement.sock".into());
+        let why = setup::enable_selected(
+            &data, &folders, f.boxes.image(), setup::RootfulApproval::LocalCli,
+            Some(&target), &mut |_| {},
+        ).await.unwrap_err();
+        assert!(why.contains("delayed Chrome tools"), "{why}");
+        assert_eq!(settings(&data), original);
     }
 
     #[tokio::test]

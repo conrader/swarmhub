@@ -302,9 +302,9 @@ async fn rig_with(lookup: Lookup, before: &str) -> Rig {
     }
     // The first run of a freshly written script can be slow on a busy Mac; find it up front.
     assert!(boxes.runtime().await.is_some());
-    let socket = dir.path().join("browser.sock");
+    let socket = socket_path(&dir.path().join("journal.sqlite")).unwrap();
     serve_on(
-        UnixListener::bind(&socket).unwrap(),
+        bind_private(&socket).unwrap(),
         lookup,
         boxes.clone(),
         dir.path().join("data"),
@@ -385,7 +385,49 @@ impl std::io::Read for SlowEnd {
 
 #[test]
 fn the_socket_sits_in_a_dedicated_directory() {
-    assert_eq!(socket_path(Path::new("/d/journal.sqlite")), PathBuf::from("/d/browser-relay/browser.sock"));
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    assert_eq!(socket_path(&dir.join("journal.sqlite")).unwrap(), dir.join("browser-relay/browser.sock"));
+}
+
+#[tokio::test]
+async fn the_relay_serves_a_journal_that_previously_fit_the_socket_limit() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    let long = (1..=100)
+        .map(|len| dir.join("x".repeat(len)))
+        .find(|path| SocketAddr::from_pathname(path.join("browser.sock")).is_ok()
+            && SocketAddr::from_pathname(path.join("browser-relay/browser.sock")).is_err())
+        .expect("a path where only the old socket layout fits");
+    fs::create_dir(&long).unwrap();
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&long, &alias).unwrap();
+    let socket = socket_path(&long.join("journal.sqlite")).unwrap();
+    assert_eq!(socket_path(&alias.join("journal.sqlite")).unwrap(), socket);
+    assert_eq!(socket.parent().unwrap().parent().unwrap(), Path::new("/tmp").canonicalize().unwrap());
+
+    // A symlink at the short path must be rejected on both sides.
+    let short_dir = socket.parent().unwrap();
+    std::os::unix::fs::symlink(&long, short_dir).unwrap();
+    assert!(matches!(open_bridge(&socket, "secret"), Err(Opened::Unreachable(_))));
+    assert!(bind_private(&socket).is_err());
+    fs::remove_file(short_dir).unwrap();
+
+    let listener = bind_private(&socket).unwrap();
+    assert_eq!(fs::metadata(short_dir).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o7777, 0o600);
+    let path = socket.clone();
+    let client = tokio::task::spawn_blocking(move || open_bridge(&path, "fixture-key").is_ok());
+    let (mut connection, _) = tokio::time::timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    assert_eq!(connection.peer_cred().unwrap().uid(), service_uid());
+    let mut hello = String::new();
+    tokio::time::timeout(WAIT, BufReader::new(&mut connection).read_line(&mut hello)).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["launch"], "fixture-key");
+    connection.write_all(b"{\"ok\":true}\n").await.unwrap();
+    assert!(client.await.unwrap());
+    drop(listener);
+    fs::remove_file(&socket).unwrap();
+    fs::remove_dir(short_dir).unwrap();
 }
 
 #[tokio::test]
@@ -404,7 +446,7 @@ async fn the_relay_binds_inside_an_owner_only_directory() {
     }
     let root = tempfile::tempdir().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = socket_path(&root.path().join("journal.sqlite"));
+    let socket = socket_path(&root.path().join("journal.sqlite")).unwrap();
     let dir = socket.parent().unwrap();
     let listener = bind_private(&socket).unwrap();
     let metadata = fs::symlink_metadata(dir).unwrap();
@@ -421,7 +463,7 @@ async fn the_relay_binds_inside_an_owner_only_directory() {
 #[tokio::test]
 async fn the_relay_refuses_public_and_symlink_directories() {
     let root = tempfile::tempdir().unwrap();
-    let socket = socket_path(&root.path().join("journal.sqlite"));
+    let socket = socket_path(&root.path().join("journal.sqlite")).unwrap();
     let dir = socket.parent().unwrap();
     fs::create_dir(dir).unwrap();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -891,7 +933,9 @@ impl std::io::Read for ChannelInput {
 fn the_client_survives_a_bridge_restart() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let (agent_in, input) = std::sync::mpsc::channel::<Vec<u8>>();
     let client_in = ChannelInput(input, std::io::Cursor::new(Vec::new()));
     let (client_out, agent_out) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -927,6 +971,7 @@ fn the_client_survives_a_bridge_restart() {
     to_client(call(3, "browser_navigate", "again"));
     std::thread::sleep(Duration::from_millis(300));
     let second = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let mut bridge = FakeBridge::accept(&second);
     let replayed = bridge.recv();
     assert_eq!(replayed["method"], "initialize");
@@ -955,7 +1000,9 @@ fn the_client_survives_a_bridge_restart() {
 fn the_client_gives_up_when_the_restarted_bridge_refuses_it() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("browser.sock");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let first = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let (_agent_in, client_in) = std::os::unix::net::UnixStream::pair().unwrap();
     let path = socket.clone();
     let client = std::thread::spawn(move || run_client(&path, "00112233445566778899aabbccddeeff", client_in, std::io::sink()));
@@ -963,6 +1010,7 @@ fn the_client_gives_up_when_the_restarted_bridge_refuses_it() {
     drop(first);
     fs::remove_file(&socket).unwrap();
     let second = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     let (stream, _) = second.accept().unwrap();
     let mut hello = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(stream.try_clone().unwrap()), &mut hello).unwrap();

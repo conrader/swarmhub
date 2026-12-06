@@ -8,12 +8,17 @@ use super::{
 use crate::{Workspace, bots::Who};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     error::Error,
     fs,
     io::{self, BufRead as _, Read as _, Write as _},
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        net::SocketAddr,
+    },
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -89,8 +94,43 @@ const KNOWN_TOOLS: &str = include_str!("tools.json");
 /// Who a launch key belongs to: the bot's id, or the refusal to send.
 pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
 
-pub(crate) fn socket_path(journal: &Path) -> PathBuf {
-    journal.with_file_name("browser-relay").join("browser.sock")
+fn socket_path(journal: &Path) -> io::Result<PathBuf> {
+    let dir = journal.parent().ok_or_else(|| io::Error::other("Journal has no parent directory"))?;
+    let dir = dir.canonicalize()?;
+    let uid = service_uid();
+    let metadata = fs::metadata(&dir)?;
+    if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::other("Browser relay requires a service-owned journal directory without group or other write access"));
+    }
+    let local = dir.join("browser-relay/browser.sock");
+    if SocketAddr::from_pathname(&local).is_ok() {
+        return Ok(local);
+    }
+
+    // Use the canonical journal directory so the bridge and clients agree even
+    // when they reach it through different symlinks. Ignore TMPDIR overrides.
+    let tmp = Path::new("/tmp").canonicalize()?;
+    let metadata = fs::metadata(&tmp)?;
+    if !metadata.is_dir() || metadata.uid() != 0 || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0) {
+        return Err(io::Error::other("Browser relay requires a trusted system temporary directory"));
+    }
+    let digest = Sha256::digest(dir.as_os_str().as_bytes());
+    let short = tmp.join(format!("sbr-{uid}-{digest:x}")).join("s");
+    SocketAddr::from_pathname(&short)?;
+    Ok(short)
+}
+
+fn service_uid() -> u32 {
+    // SAFETY: geteuid returns the service account's effective UID.
+    unsafe { libc::geteuid() }
+}
+
+fn private_dir(dir: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() || metadata.uid() != service_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other("Browser relay directory must be owned by the service account with no group or other access"));
+    }
+    Ok(metadata)
 }
 
 // MARK: The agent's side (`swarmhub-herdr mcp-browser`)
@@ -99,7 +139,7 @@ pub(crate) fn socket_path(journal: &Path) -> PathBuf {
 /// Prints nothing of its own on stdout; a refusal goes to stderr and the exit code is 1.
 pub(crate) fn client() -> Result<(), Box<dyn Error>> {
     let (journal, key) = crate::agent::session()?;
-    if let Err(why) = run_client(&socket_path(&journal), &key, io::stdin(), io::stdout()) {
+    if let Err(why) = run_client(&socket_path(&journal)?, &key, io::stdin(), io::stdout()) {
         eprintln!("{why}");
         std::process::exit(1);
     }
@@ -133,6 +173,13 @@ enum Opened {
 
 /// Connects to `browser.sock` and passes the hello; the reader is positioned after the `ok` line.
 fn open_bridge(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), Opened> {
+    let dir = socket.parent().expect("relay socket has a directory");
+    private_dir(dir).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+    if !fs::symlink_metadata(socket).is_ok_and(|meta| {
+        meta.file_type().is_socket() && meta.uid() == service_uid() && meta.mode() & 0o077 == 0
+    }) {
+        return Err(Opened::Unreachable(NO_WORKSPACE.into()));
+    }
     let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
     let mut hello = serde_json::to_vec(&json!({ "launch": key })).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
     hello.push(b'\n');
@@ -297,13 +344,6 @@ fn bot_of(who: Option<Who>) -> Result<String, &'static str> {
 
 fn bind_private(path: &Path) -> io::Result<UnixListener> {
     let dir = path.parent().expect("relay socket has a directory");
-    // Reject a journal directory where another account could replace the relay pathname.
-    // SAFETY: geteuid returns the service account's effective UID.
-    let uid = unsafe { libc::geteuid() };
-    let parent = fs::metadata(dir.parent().expect("relay directory has a parent"))?;
-    if parent.uid() != uid || parent.mode() & 0o022 != 0 {
-        return Err(io::Error::other("Browser relay requires a service-owned journal directory without group or other write access"));
-    }
     // A restrictive umask can subtract owner bits. The initial mode already
     // excludes every group and other bit before the directory is published.
     match fs::DirBuilder::new().mode(0o700).create(dir) {
@@ -311,15 +351,12 @@ fn bind_private(path: &Path) -> io::Result<UnixListener> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    let metadata = fs::symlink_metadata(dir)?;
-    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
-        return Err(io::Error::other("Browser relay directory must be owned by the service account with no group or other access"));
-    }
+    let metadata = private_dir(dir)?;
     if metadata.mode() & 0o7777 != 0o700 {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid => fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == service_uid() => fs::remove_file(path)?,
         Ok(_) => return Err(io::Error::other("Browser relay path is not a service-owned socket")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -331,7 +368,7 @@ fn bind_private(path: &Path) -> io::Result<UnixListener> {
 
 /// Opens the owner-only relay for the agents' `mcp-browser`.
 pub(crate) fn listen(w: Workspace) -> io::Result<()> {
-    let listener = bind_private(&socket_path(w.history.file()))?;
+    let listener = bind_private(&socket_path(w.history.file())?)?;
     let data = super::data(&w).to_path_buf();
     let boxes = w.browser_boxes.clone();
     let lookup: Lookup = Arc::new(move |key| {
@@ -343,8 +380,7 @@ pub(crate) fn listen(w: Workspace) -> io::Result<()> {
 }
 
 pub(super) fn serve_on(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
-    // SAFETY: geteuid returns the service account's effective UID.
-    let uid = unsafe { libc::geteuid() };
+    let uid = service_uid();
     let slots = Arc::new(Semaphore::new(SESSIONS));
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
