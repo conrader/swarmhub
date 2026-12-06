@@ -291,6 +291,16 @@ extension HerdrClient {
     /// `GET /api/browser-box`: whether the Browser Box is on for this server and what it would run on
     /// (`HerdrWorkspace/src/browser_box/setup.rs`, the same as `service browser status`).
     struct BrowserBoxServer: Decodable, Equatable, Sendable {
+        enum Diagnosis: String, Decodable, Equatable, Sendable {
+            case ready
+            case rootfulConsentRequired = "rootful_consent_required"
+            case permissionDenied = "permission_denied"
+            case daemonNotRunning = "daemon_not_running"
+            case notInstalled = "not_installed"
+            case unsupportedRuntime = "unsupported_runtime"
+            case unavailable
+        }
+
         let enabled: Bool
         /// `docker`, `podman` or `apple-container`; nil when no container runtime was found.
         let runtime: String?
@@ -301,12 +311,20 @@ extension HerdrClient {
         let image: String?
         /// What to install when no runtime was found, in the server's command-line words.
         let install: String?
+        /// Structured diagnostic category (`permission_denied`, `daemon_not_running`, `not_installed`, `rootful_consent_required`, `ready`, etc.).
+        let diagnosis: Diagnosis
+        /// Workspace OS user reported by the server, when available.
+        let user: String?
+        /// Validated local Unix socket path probed by the server, when applicable.
+        let socket: String?
+        /// Host remediation command reported by the server, when applicable.
+        let prepCommand: String?
         /// The id of the one bot that has the browser (nil: no main bot).
         let bot: String?
         /// Who has the browser; an older server, without `bot`, gives every bot a box.
         let holder: BrowserBoxHolder
 
-        private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install, bot }
+        private enum Keys: String, CodingKey { case enabled, runtime, rootless, isolates, image, install, diagnosis, user, socket, prepCommand = "prep_command", bot }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: Keys.self)
@@ -315,6 +333,9 @@ extension HerdrClient {
             rootless = try c.decodeIfPresent(Bool.self, forKey: .rootless)
             image = try c.decodeIfPresent(String.self, forKey: .image)
             install = try c.decodeIfPresent(String.self, forKey: .install)
+            user = try c.decodeIfPresent(String.self, forKey: .user)
+            socket = try c.decodeIfPresent(String.self, forKey: .socket)
+            prepCommand = try c.decodeIfPresent(String.self, forKey: .prepCommand)
             bot = try c.decodeIfPresent(String.self, forKey: .bot)
             holder = c.contains(.bot) ? .bot(bot) : .everyBot
             // `isolates` is `true`, or the sentence saying why the box can't be kept apart.
@@ -324,6 +345,23 @@ extension HerdrClient {
                 isolationProblem = why
             } else {
                 isolationProblem = runtime == nil ? "No container runtime is installed." : "This server can’t keep the box isolated."
+            }
+            if let explicit = try? c.decodeIfPresent(Diagnosis.self, forKey: .diagnosis) {
+                diagnosis = explicit
+            } else if runtime == nil {
+                diagnosis = .notInstalled
+            } else if isolationProblem == nil {
+                diagnosis = rootless == false && !enabled ? .rootfulConsentRequired : .ready
+            } else if runtime == "podman" || runtime == "apple-container" {
+                diagnosis = .unsupportedRuntime
+            } else if let problem = isolationProblem?.lowercased(),
+                      problem.contains("permission denied") || problem.contains("permission") {
+                diagnosis = .permissionDenied
+            } else if let problem = isolationProblem?.lowercased(),
+                      problem.contains("not running") || problem.contains("start docker") {
+                diagnosis = .daemonNotRunning
+            } else {
+                diagnosis = .unavailable
             }
         }
 

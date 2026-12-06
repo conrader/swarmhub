@@ -61,6 +61,38 @@ extension AppStore {
                                                password: password, timeout: .seconds(180))
         return HerdrRemoteSetup.lingerWarning(in: output, for: server)
     }
+
+    /// Runs a guided non-interactive Docker prep step over SSH for a fresh Linux server.
+    func prepareBrowserBoxDocker(on server: HerdrServer, status: HerdrClient.BrowserBoxServer) async throws -> String {
+        guard server.kind == .ssh else {
+            throw BackendError.unavailable("Automatic Docker preparation is available for SSH servers.")
+        }
+        guard let script = HerdrRemoteSetup.dockerPrepScript(for: status.diagnosis, socketPath: status.socket, workspaceUser: status.user) else {
+            throw BackendError.unavailable("Automatic preparation is unavailable for this Docker endpoint or workspace user. Follow the guidance below on \(server.name), then click Check again.")
+        }
+        let password = herdrTunnels.password(for: server)
+        let output = try await HerdrTunnel.run(script, on: server, password: password, timeout: .seconds(300))
+        let lines = Set(output.split(whereSeparator: \.isNewline).map(String.init))
+        if lines.contains("SWARMHUB_DOCKER_NEEDS_SUDO") {
+            throw BackendError.unavailable("Passwordless sudo is not enabled on \(server.name). Copy and run the command below on \(server.name), then click Check again.")
+        }
+        if lines.contains("SWARMHUB_DOCKER_UNSUPPORTED_OS") {
+            throw BackendError.unavailable("Automatic Docker setup is only available on Linux hosts. Install OrbStack or Docker Desktop on \(server.name), then click Check again.")
+        }
+        if lines.contains("SWARMHUB_DOCKER_USER_MISSING") || lines.contains("SWARMHUB_DOCKER_USER_MISMATCH") {
+            throw BackendError.unavailable("The workspace service owner could not be verified on \(server.name). Copy and run the command below on \(server.name), then click Check again.")
+        }
+        if lines.contains("SWARMHUB_DOCKER_NEEDS_RESTART") {
+            throw BackendError.unavailable("Added the workspace user to the docker group on \(server.name), but immediate socket ACL access could not be applied. Restart the workspace user session on \(server.name), then click Check again.")
+        }
+        if lines.contains("SWARMHUB_DOCKER_MANUAL_INSTALL") {
+            throw BackendError.unavailable("Automatic Docker installation requires apt-get, dnf, or yum on \(server.name). Install Docker using the server’s package manager, then click Check again.")
+        }
+        if lines.contains("SWARMHUB_DOCKER_STILL_UNAVAILABLE") {
+            throw BackendError.unavailable("Updated Docker access on \(server.name), but Docker still did not answer. Check the Docker daemon on \(server.name), then click Check again.")
+        }
+        return "Docker preparation completed on \(server.name)."
+    }
 }
 
 enum HerdrRemoteSetup {
@@ -204,5 +236,120 @@ enum HerdrRemoteSetup {
         echo "SwarmHub did not start. Check the user service logs on the server and retry." >&2
         exit 1
         """#
+    }
+
+    static func standardDockerSocketPath(_ path: String?) -> String? {
+        switch path {
+        case "/var/run/docker.sock": "/var/run/docker.sock"
+        case "/run/docker.sock": "/run/docker.sock"
+        default: nil
+        }
+    }
+
+    static func isSafeWorkspaceUser(_ user: String?) -> String? {
+        guard let user, !user.isEmpty, user.count <= 64,
+              user.range(of: #"\A[A-Za-z0-9._-]+\z"#, options: .regularExpression) != nil else { return nil }
+        return user
+    }
+
+    /// Locally generated, shell-safe command shown and copied in Settings → Servers for Linux SSH hosts
+    /// (never copied verbatim from server text, and omitted for local macOS workspaces).
+    static func manualDockerPrepCommand(for diagnosis: HerdrClient.BrowserBoxServer.Diagnosis, socketPath: String? = nil, workspaceUser: String? = nil, serverKind: HerdrServer.Kind = .ssh) -> String? {
+        guard serverKind == .ssh else { return nil }
+        switch diagnosis {
+        case .permissionDenied:
+            guard let sock = standardDockerSocketPath(socketPath),
+                  let user = isSafeWorkspaceUser(workspaceUser) else { return nil }
+            return "[ ! -L \(sock) ] && [ -S \(sock) ] && sudo usermod -aG docker \(user) && sudo setfacl -m u:\(user):rw \(sock)"
+        case .daemonNotRunning:
+            guard standardDockerSocketPath(socketPath) != nil else { return nil }
+            return "sudo systemctl enable --now docker"
+        case .notInstalled:
+            if let user = isSafeWorkspaceUser(workspaceUser) {
+                return "sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker && sudo usermod -aG docker \(user)"
+            }
+            return "sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker"
+        default:
+            return nil
+        }
+    }
+
+    static func dockerPrepScript(for diagnosis: HerdrClient.BrowserBoxServer.Diagnosis, socketPath: String? = nil, workspaceUser: String? = nil) -> String? {
+        switch diagnosis {
+        case .permissionDenied:
+            guard let sock = standardDockerSocketPath(socketPath),
+                  let user = isSafeWorkspaceUser(workspaceUser) else { return nil }
+            return #"""
+            set -eu
+            if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
+            sock='\#(sock)'
+            target='\#(user)'
+            if [ "$(id -un)" != "$target" ]; then printf 'SWARMHUB_DOCKER_USER_MISMATCH\n'; exit 0; fi
+            if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
+            if [ -L "$sock" ] || [ ! -S "$sock" ]; then printf 'SWARMHUB_DOCKER_STILL_UNAVAILABLE\n'; exit 0; fi
+            sudo -n usermod -aG docker "$target"
+            acl_applied=no
+            if command -v setfacl >/dev/null 2>&1; then
+                if sudo -n setfacl -m "u:${target}:rw" "$sock" 2>/dev/null; then acl_applied=yes; fi
+            fi
+            if [ "$acl_applied" = no ]; then printf 'SWARMHUB_DOCKER_NEEDS_RESTART\n'; fi
+            """#
+        case .daemonNotRunning:
+            guard let sock = standardDockerSocketPath(socketPath) else { return nil }
+            return #"""
+            set -eu
+            if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
+            sock='\#(sock)'
+            if systemctl --user start docker >/dev/null 2>&1 && systemctl --user is-active --quiet docker 2>/dev/null; then
+                if DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then exit 0; fi
+            fi
+            if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
+            sudo -n systemctl enable --now docker
+            if [ -L "$sock" ] || [ ! -S "$sock" ] || ! sudo -n DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then
+                printf 'SWARMHUB_DOCKER_STILL_UNAVAILABLE\n'
+            fi
+            """#
+        case .notInstalled:
+            guard let user = isSafeWorkspaceUser(workspaceUser) else { return nil }
+            return #"""
+            set -eu
+            if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
+            target='\#(user)'
+            if [ "$(id -un)" != "$target" ]; then printf 'SWARMHUB_DOCKER_USER_MISMATCH\n'; exit 0; fi
+            if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
+            if ! command -v docker >/dev/null 2>&1; then
+                log=$(mktemp)
+                trap 'rm -f "$log"' EXIT
+                if command -v apt-get >/dev/null 2>&1; then
+                    if ! (sudo -n apt-get update && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io) >"$log" 2>&1; then
+                        tail -n 20 "$log" >&2
+                        exit 1
+                    fi
+                elif command -v dnf >/dev/null 2>&1; then
+                    if ! sudo -n dnf install -y docker >"$log" 2>&1; then
+                        tail -n 20 "$log" >&2
+                        exit 1
+                    fi
+                elif command -v yum >/dev/null 2>&1; then
+                    if ! sudo -n yum install -y docker >"$log" 2>&1; then
+                        tail -n 20 "$log" >&2
+                        exit 1
+                    fi
+                else
+                    printf 'SWARMHUB_DOCKER_MANUAL_INSTALL\n'
+                    exit 0
+                fi
+            fi
+            sudo -n systemctl enable --now docker
+            sudo -n usermod -aG docker "$target"
+            acl_applied=no
+            if command -v setfacl >/dev/null 2>&1 && [ ! -L /var/run/docker.sock ] && [ -S /var/run/docker.sock ]; then
+                if sudo -n setfacl -m "u:${target}:rw" /var/run/docker.sock 2>/dev/null; then acl_applied=yes; fi
+            fi
+            if [ "$acl_applied" = no ]; then printf 'SWARMHUB_DOCKER_NEEDS_RESTART\n'; fi
+            """#
+        default:
+            return nil
+        }
     }
 }
