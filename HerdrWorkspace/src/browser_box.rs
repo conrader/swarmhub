@@ -1493,9 +1493,12 @@ pub(crate) fn start_serving(w: Workspace) {
     let _ = w.browser_boxes.mode_of.set(mode_of(w.history.clone()));
     // Taken before the socket opens: no start can run until the leftovers are gone.
     let cleanup = w.browser_boxes.cleanup_at_start(data(&w).to_path_buf());
-    if let Err(error) = relay::listen(w.clone()) {
-        eprintln!("SwarmHub agents have no browser tool: {error}");
-    }
+    let relay_workspace = w.clone();
+    tokio::spawn(async move {
+        if let Err(error) = relay::listen(relay_workspace).await {
+            eprintln!("SwarmHub agents have no browser tool: {error}");
+        }
+    });
     if let Err(error) = chrome::endpoint::listen(data(&w), w.browser_boxes.chrome.clone()) {
         eprintln!("Konrad's Chrome cannot be a bot's browser: {error}");
     }
@@ -2693,6 +2696,50 @@ exec python3 -S '{fixture}' "$@"
                 Some(&target), &mut |_| {}).await.unwrap_err();
             assert_eq!(settings(&data), original);
         }
+    }
+
+    #[tokio::test]
+    async fn first_enable_recovers_its_interrupted_workspace_id() {
+        for marker_published in [false, true] {
+            let f = fake(false, "").await;
+            let data = f.data();
+            runtime::prepare_first_enable(&data).unwrap();
+            let id = runtime::workspace_marker(&data).unwrap().unwrap();
+            assert!(!setup::has_binding(&settings(&data)));
+            if !marker_published {
+                fs::remove_file(data.join(runtime::ID_FILE)).unwrap();
+            }
+            setup::enable(&data, &f.boxes.folders(), f.boxes.image(), true, &mut |_| {})
+                .await.unwrap();
+            assert!(settings(&data).enabled);
+            assert_eq!(runtime::workspace_marker(&data).unwrap(), Some(id));
+            assert_eq!(runtime::first_enable_intent(&data).unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn first_enable_refuses_legacy_ownership_even_with_an_intent() {
+        let f = fake(false, "").await;
+        let data = f.data();
+        let marker = data.join(runtime::ID_FILE);
+        let id = runtime::initialize_workspace(&data).unwrap();
+        let intent = data.join(runtime::FIRST_ENABLE);
+        let enable = || async {
+            setup::enable(&data, &f.boxes.folders(), f.boxes.image(), true, &mut |_| {}).await
+        };
+        assert_eq!(enable().await.unwrap_err(), setup::LEGACY_MIGRATION);
+
+        let other = if id.starts_with('f') { "0" } else { "f" };
+        fs::write(&intent, other.repeat(64)).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&intent, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(enable().await.unwrap_err(), setup::LEGACY_MIGRATION);
+
+        fs::write(&intent, &id).unwrap();
+        save(&data, &Settings { runtime: Some(Kind::Docker), ..Settings::default() }).unwrap();
+        assert_eq!(enable().await.unwrap_err(), setup::LEGACY_MIGRATION);
+        assert_eq!(fs::read_to_string(marker).unwrap(), id);
+        assert!(!settings(&data).enabled);
     }
 
     #[tokio::test]

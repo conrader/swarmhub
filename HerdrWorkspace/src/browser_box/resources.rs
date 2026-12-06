@@ -8,7 +8,7 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     time::Duration,
 };
@@ -18,13 +18,18 @@ const BOT: &str = "io.swarmhub.browser.bot";
 pub(in crate::browser_box) const CHROME_SESSION: &str = "io.swarmhub.browser.chrome-session";
 const ROLE: &str = "io.swarmhub.browser.role";
 pub(in crate::browser_box) const ID_FILE: &str = ".browser-box-workspace-id";
+pub(in crate::browser_box) const FIRST_ENABLE: &str = ".browser-box-first-enable";
 
-fn read_workspace_id(path: &Path) -> io::Result<String> {
+fn read_workspace_id(path: &Path, private: bool) -> io::Result<String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
+    // SAFETY: geteuid has no memory preconditions.
+    if private && (metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0) {
+        return Err(io::Error::other("expected an owner-only first-enable intent"));
+    }
     if metadata.permissions().mode() & 0o444 == 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -55,11 +60,18 @@ fn marker_error(path: &Path, why: io::Error) -> String {
 /// Only ENOENT is absence. A dangling symlink or an unreadable or malformed
 /// marker is evidence that ownership cannot be established.
 pub(in crate::browser_box) fn workspace_marker(data: &Path) -> Result<Option<String>, String> {
-    let path = data.join(ID_FILE);
-    match read_workspace_id(&path) {
+    read_marker(&data.join(ID_FILE), false)
+}
+
+pub(in crate::browser_box) fn first_enable_intent(data: &Path) -> Result<Option<String>, String> {
+    read_marker(&data.join(FIRST_ENABLE), true)
+}
+
+fn read_marker(path: &Path, private: bool) -> Result<Option<String>, String> {
+    match read_workspace_id(path, private) {
         Ok(id) => Ok(Some(id)),
         Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(why) => Err(marker_error(&path, why)),
+        Err(why) => Err(marker_error(path, why)),
     }
 }
 
@@ -69,16 +81,45 @@ fn existing_workspace(data: &Path) -> Result<String, String> {
     })
 }
 
+#[cfg(test)]
 pub(in crate::browser_box) fn initialize_workspace(data: &Path) -> Result<String, String> {
-    let path = data.join(ID_FILE);
-    let error = |why| marker_error(&path, why);
     if let Some(id) = workspace_marker(data)? {
         return Ok(id);
     }
     if !super::super::cleanup::daemons(data)?.is_empty() {
         return existing_workspace(data);
     }
+    publish_id(&data.join(ID_FILE))
+}
 
+/// Called under the exclusive lifecycle guard after checking settings and the cleanup journal.
+pub(in crate::browser_box) fn prepare_first_enable(data: &Path) -> Result<(), String> {
+    let intent = data.join(FIRST_ENABLE);
+    let marker = data.join(ID_FILE);
+    let id = match first_enable_intent(data)? {
+        Some(id) => id,
+        None if workspace_marker(data)?.is_none() => publish_id(&intent)?,
+        None => return Err(super::super::setup::LEGACY_MIGRATION.into()),
+    };
+    // Persist the intent before publishing the marker, and the marker before enabling.
+    let sync = |path: &Path| File::open(data).and_then(|dir| dir.sync_all())
+        .map_err(|why| marker_error(path, why));
+    sync(&intent)?;
+    match std::fs::hard_link(&intent, &marker) {
+        Ok(()) => {}
+        Err(why) if why.kind() == io::ErrorKind::AlreadyExists => {
+            if workspace_marker(data)?.as_deref() != Some(id.as_str()) {
+                return Err(super::super::setup::LEGACY_MIGRATION.into());
+            }
+        }
+        Err(why) => return Err(marker_error(&marker, why)),
+    }
+    sync(&marker)
+}
+
+fn publish_id(path: &Path) -> Result<String, String> {
+    let error = |why| marker_error(path, why);
+    let data = path.parent().expect("workspace ID has a directory");
     let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -88,7 +129,7 @@ pub(in crate::browser_box) fn initialize_workspace(data: &Path) -> Result<String
     draft.write_all(id.as_bytes()).map_err(error)?;
     draft.as_file().sync_all().map_err(error)?;
     // Publish a complete, private file in one operation. All racing processes read the winner.
-    match draft.persist_noclobber(&path) {
+    match draft.persist_noclobber(path) {
         Ok(_) => {
             File::open(data)
                 .and_then(|dir| dir.sync_all())
@@ -96,7 +137,7 @@ pub(in crate::browser_box) fn initialize_workspace(data: &Path) -> Result<String
             Ok(id)
         }
         Err(why) if why.error.kind() == io::ErrorKind::AlreadyExists => {
-            read_workspace_id(&path).map_err(error)
+            read_workspace_id(path, path.ends_with(FIRST_ENABLE)).map_err(error)
         }
         Err(why) => Err(error(why.error)),
     }

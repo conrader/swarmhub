@@ -1,8 +1,8 @@
 //! Container runtime adapters. The argv builders are pure; `exec` runs one of them.
 use super::{Secrets, docker_transport::Transport};
-pub(super) use resources::{CHROME_SESSION, initialize_workspace, workspace_marker};
+pub(super) use resources::{CHROME_SESSION, FIRST_ENABLE, first_enable_intent, prepare_first_enable, workspace_marker};
 #[cfg(test)]
-pub(super) use resources::ID_FILE;
+pub(super) use resources::{ID_FILE, initialize_workspace};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},

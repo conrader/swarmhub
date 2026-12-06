@@ -14,6 +14,7 @@ use std::{
     fs,
     future::Future,
     io::{self, BufRead as _, Read as _, Write as _},
+    os::fd::AsRawFd,
     os::unix::{
         fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::SocketAddr,
@@ -198,6 +199,35 @@ enum Opened {
     Unreachable(String),
 }
 
+#[cfg(target_os = "linux")]
+fn server_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
+    let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of_val(&credentials) as libc::socklen_t;
+    // SAFETY: the connected socket is borrowed and both output buffers are valid.
+    let result = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut credentials).cast(), &mut len)
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of_val(&credentials) {
+        return Err(io::Error::other("Incomplete browser relay peer credentials"));
+    }
+    Ok(credentials.uid)
+}
+
+#[cfg(target_os = "macos")]
+fn server_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: the connected socket is borrowed and both output pointers are valid.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } == 0 {
+        Ok(uid)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Connects to `browser.sock` and passes the hello; the reader is positioned after the `ok` line.
 fn open_bridge(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), Opened> {
     let dir = socket.parent().expect("relay socket has a directory");
@@ -208,6 +238,13 @@ fn open_bridge(socket: &Path, key: &str) -> Result<(std::os::unix::net::UnixStre
         return Err(Opened::Unreachable(NO_WORKSPACE.into()));
     }
     let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
+    bridge_hello(stream, service_uid(), key)
+}
+
+fn bridge_hello(stream: std::os::unix::net::UnixStream, expected_uid: u32, key: &str) -> Result<(std::os::unix::net::UnixStream, io::BufReader<std::os::unix::net::UnixStream>), Opened> {
+    if !server_uid(&stream).is_ok_and(|uid| uid == expected_uid) {
+        return Err(Opened::Refused("Could not verify the browser relay's service account.".into()));
+    }
     let mut hello = serde_json::to_vec(&json!({ "launch": key })).map_err(|_| Opened::Unreachable(NO_ANSWER.into()))?;
     hello.push(b'\n');
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -245,7 +282,7 @@ fn run_client_at(resolve: impl Fn() -> io::Result<PathBuf>, key: &str, input: im
         let socket = resolve().map_err(|_| Opened::Unreachable(NO_WORKSPACE.into()))?;
         open_bridge(&socket, key)
     };
-    let (stream, mut reader) = open().map_err(|(Opened::Refused(why) | Opened::Unreachable(why))| why)?;
+    let (stream, mut reader) = connect_with_retry(&open, Duration::ZERO)?;
     let state = Arc::new(std::sync::Mutex::new(ClientState { upstream: Some(stream), ..ClientState::default() }));
     let feeding = state.clone();
     std::thread::spawn(move || feed(input, &feeding));
@@ -285,7 +322,7 @@ fn run_client_at(resolve: impl Fn() -> io::Result<PathBuf>, key: &str, input: im
                 return Ok(());
             }
         }
-        let (stream, next) = reconnect(&open)?;
+        let (stream, next) = connect_with_retry(&open, RETRY_FIRST)?;
         reader = next;
         let mut s = state.lock().unwrap();
         let mut stream = stream;
@@ -314,17 +351,20 @@ fn run_client_at(resolve: impl Fn() -> io::Result<PathBuf>, key: &str, input: im
     }
 }
 
-/// Tries to reach the bridge again, with growing pauses, for up to `RETRY_FOR`.
-fn reconnect<T>(open: impl Fn() -> Result<T, Opened>) -> Result<T, String> {
+/// Tries to reach the bridge, with growing pauses, for up to `RETRY_FOR`.
+fn connect_with_retry<T>(open: impl Fn() -> Result<T, Opened>, mut pause: Duration) -> Result<T, String> {
     let deadline = std::time::Instant::now() + RETRY_FOR;
-    let mut pause = RETRY_FIRST;
     loop {
-        std::thread::sleep(pause);
+        std::thread::sleep(pause.min(deadline.saturating_duration_since(std::time::Instant::now())));
         match open() {
             Ok(opened) => return Ok(opened),
             Err(Opened::Refused(why)) => return Err(why),
-            Err(Opened::Unreachable(why)) if std::time::Instant::now() >= deadline => return Err(why),
-            Err(Opened::Unreachable(_)) => pause = (pause * 2).min(RETRY_MOST),
+            Err(Opened::Unreachable(why)) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(why);
+                }
+                pause = (pause * 2).clamp(RETRY_FIRST, RETRY_MOST);
+            }
         }
     }
 }
@@ -423,6 +463,20 @@ struct Endpoint {
 }
 
 impl Endpoint {
+    async fn acquire(journal: &Path) -> io::Result<(UnixListener, Self)> {
+        let deadline = Instant::now() + RETRY_FOR;
+        let mut pause = RETRY_FIRST;
+        loop {
+            match Self::bind(journal) {
+                Err(why) if why.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    tokio::time::sleep_until((Instant::now() + pause).min(deadline)).await;
+                    pause = (pause * 2).min(RETRY_MOST);
+                }
+                result => return result,
+            }
+        }
+    }
+
     fn bind(journal: &Path) -> io::Result<(UnixListener, Self)> {
         let dir = journal_dir(journal)?;
         let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600)
@@ -432,7 +486,10 @@ impl Endpoint {
         if !meta.is_file() || meta.uid() != service_uid() || meta.mode() & 0o077 != 0 {
             return Err(io::Error::other("Invalid browser relay lock"));
         }
-        lock.try_lock().map_err(io::Error::other)?;
+        lock.try_lock().map_err(|why| match why {
+            fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "Another bridge owns the browser relay"),
+            fs::TryLockError::Error(why) => why,
+        })?;
         if meta.mode() & 0o7777 != 0o600 {
             lock.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
@@ -512,8 +569,8 @@ impl Drop for Endpoint {
 }
 
 /// Opens the owner-only relay for the agents' `mcp-browser`.
-pub(crate) fn listen(w: Workspace) -> io::Result<()> {
-    let (listener, endpoint) = Endpoint::bind(w.history.file())?;
+pub(crate) async fn listen(w: Workspace) -> io::Result<()> {
+    let (listener, endpoint) = Endpoint::acquire(w.history.file()).await?;
     let data = super::data(&w).to_path_buf();
     let boxes = w.browser_boxes.clone();
     let lookup: Lookup = Arc::new(move |key| {

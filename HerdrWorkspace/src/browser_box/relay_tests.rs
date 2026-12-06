@@ -450,6 +450,59 @@ async fn the_relay_serves_a_journal_that_previously_fit_the_socket_limit() {
     assert_eq!(fs::read_link(long.join(DISCOVERY)).unwrap(), long);
 }
 
+#[tokio::test(start_paused = true)]
+async fn overlapping_relay_start_acquires_the_endpoint_after_teardown() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let journal = dir.path().join("journal.sqlite");
+    let (active_listener, active_endpoint) = Endpoint::bind(&journal).unwrap();
+    let socket = socket_path(&journal).unwrap();
+    let mut next = std::pin::pin!(Endpoint::acquire(&journal));
+    assert!(next.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    assert_eq!(fs::symlink_metadata(&socket).unwrap().ino(), active_endpoint.socket_id.1);
+    drop((active_listener, active_endpoint));
+    let (_listener, endpoint) = tokio::time::timeout(WAIT, next).await.unwrap().unwrap();
+    assert_eq!(socket, endpoint.socket);
+    assert!(socket.exists());
+}
+
+#[tokio::test]
+async fn the_client_rediscovers_an_endpoint_during_initial_startup() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = root.path().join("x".repeat(100));
+    fs::create_dir(&dir).unwrap();
+    let journal = dir.join("journal.sqlite");
+    let client_journal = journal.clone();
+    let (resolved, first_attempt) = tokio::sync::oneshot::channel();
+    let client = tokio::task::spawn_blocking(move || {
+        let resolved = std::cell::Cell::new(Some(resolved));
+        run_client_at(|| {
+            let socket = socket_path(&client_journal);
+            if let Some(resolved) = resolved.take() {
+                let _ = resolved.send(socket.as_ref().is_err_and(|why| why.kind() == io::ErrorKind::NotFound));
+            }
+            socket
+        }, "fixture-key", io::empty(), io::sink())
+    });
+    assert!(tokio::time::timeout(WAIT, first_attempt).await.unwrap().unwrap());
+    let (listener, _endpoint) = Endpoint::bind(&journal).unwrap();
+    let (mut stream, _) = tokio::time::timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let mut hello = String::new();
+    tokio::time::timeout(WAIT, BufReader::new(&mut stream).read_line(&mut hello)).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["launch"], "fixture-key");
+    stream.write_all(b"{\"refused\":\"fixture refusal\"}\n").await.unwrap();
+    assert_eq!(client.await.unwrap(), Err("fixture refusal".into()));
+}
+
+#[test]
+fn the_client_sends_no_launch_key_to_a_peer_with_the_wrong_uid() {
+    let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(WAIT)).unwrap();
+    let uid = service_uid();
+    assert_eq!(server_uid(&stream).unwrap(), uid);
+    assert!(matches!(bridge_hello(stream, uid ^ 1, "fixture-key"), Err(Opened::Refused(_))));
+    assert_eq!(io::Read::read(&mut peer, &mut [0]).unwrap(), 0);
+}
+
 #[tokio::test]
 async fn the_relay_binds_inside_an_owner_only_directory() {
     const CHILD: &str = "SWARMHUB_RELAY_TEST_WITH_UMASK";

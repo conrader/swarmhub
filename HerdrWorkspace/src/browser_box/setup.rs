@@ -190,7 +190,9 @@ pub(crate) async fn enable_selected(
         return Err(SELECTION_IN_USE.into());
     }
     let marker = runtime::workspace_marker(data)?;
-    if inherited_daemon.is_none() && (has_binding(&set) || marker.is_some()) {
+    let intent = runtime::first_enable_intent(data)?;
+    let first_enable = inherited_daemon.is_none();
+    if first_enable && (has_binding(&set) || marker.is_some() && marker != intent) {
         return Err(LEGACY_MIGRATION.into());
     }
     if inherited_daemon.is_some() && marker.is_none() {
@@ -222,8 +224,8 @@ pub(crate) async fn enable_selected(
     prepare_image(&found, image, true, PULL_NOTE, Some(say)).await?;
     say("The image is ready.");
     found.verify_binding().await?;
-    if marker.is_none() {
-        runtime::initialize_workspace(data)?;
+    if first_enable {
+        runtime::prepare_first_enable(data)?;
     }
     update_settings(data, |latest| {
         latest.enabled = true;
@@ -233,6 +235,15 @@ pub(crate) async fn enable_selected(
         latest.docker = found.selection;
         Ok(())
     }).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
+    if first_enable || intent.is_some() && intent == marker {
+        // Keep the intent until the settings rename is durable, then retire it.
+        (|| -> std::io::Result<()> {
+            let dir = fs::File::open(data)?;
+            dir.sync_all()?;
+            fs::remove_file(data.join(runtime::FIRST_ENABLE))?;
+            dir.sync_all()
+        })().map_err(|e| format!("SwarmHub could not finish saving the setting: {e}"))?;
+    }
     say("The browser box is on.");
     Ok(status(data, folders, image).await)
 }
