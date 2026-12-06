@@ -63,6 +63,8 @@ struct Suggestion {
     can_stage: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     staged: Option<Version>,
+    comms: bool,
+    verified_from: Option<String>,
 }
 
 pub fn routes() -> Router<Workspace> {
@@ -120,6 +122,8 @@ fn suggestion(db: &Connection, at: &Location) -> Result<Suggestion, ApiError> {
                 draft,
                 can_stage: false,
                 staged: None,
+                comms: false,
+                verified_from: None,
             })
         },
     )
@@ -137,6 +141,13 @@ async fn read(
     let mut result = suggestion(&tx, &at).map_err(park_error)?;
     result.can_stage = w.fleet_authority().configured().is_ok();
     result.staged = outbound::latest_legacy(&tx, at.message)?;
+    if let Some(executor) = w.parks.outbound_executor().filter(|executor| executor.is_comms()) {
+        result.comms = true;
+        result.verified_from = match &result.staged {
+            Some(version) => executor.comms_from(version),
+            None => executor.resolve_sender(None),
+        };
+    }
     Ok(Json(result))
 }
 
@@ -164,6 +175,9 @@ async fn stage(
     let current = suggestion(&tx, &at).map_err(park_error)?;
     if current.state == "dismissed" || current.revision != input.revision {
         return Err(parks::Error::Conflict);
+    }
+    if let Some(executor) = w.parks.outbound_executor() {
+        executor.validate_stage(&input.email)?;
     }
     let (launch, owner_entry): (String, i64) = tx.query_row(
         "SELECT d.launch,j.id FROM email_drafts d JOIN journal j ON j.launch_key=d.launch

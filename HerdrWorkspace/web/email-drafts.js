@@ -8,7 +8,7 @@
     <div class="details-header"><h2 id="email-draft-heading">Review email draft</h2><button type="button" id="email-draft-close" class="icon" aria-label="Close email draft">×</button></div>
     <p id="email-draft-status" role="status" hidden></p>
     <form id="email-draft-form" hidden>
-      <label id="email-draft-sender-label" for="email-draft-sender" hidden>Sending email address</label>
+      <label id="email-draft-sender-label" for="email-draft-sender" hidden>From</label>
       <input id="email-draft-sender" hidden inputmode="email" maxlength="254" autocomplete="off">
       <label for="email-draft-to">To</label>
       <input id="email-draft-to" inputmode="email" maxlength="1024" autocomplete="off" aria-describedby="email-draft-addresses">
@@ -52,14 +52,18 @@
   const fields = [to, subject, body, ...stageFields];
   const stageButton = $("email-draft-stage");
 
-  function showStageControls(enabled) {
+  function showStageControls(enabled, comms = false) {
     for (const name of ["sender", "cc", "bcc", "reply", "thread"]) {
-      $("email-draft-" + name).hidden = $("email-draft-" + name + "-label").hidden = !enabled;
+      $("email-draft-" + name).hidden = $("email-draft-" + name + "-label").hidden =
+        !enabled || (comms && name !== "sender");
     }
     stageButton.hidden = $("email-draft-stage-help").hidden = !enabled;
     $("email-draft-download-help").hidden = enabled;
     $("email-draft-addresses").textContent = enabled ? "Separate email addresses with commas."
       : "Separate email addresses with commas, or leave this blank.";
+    $("email-draft-stage-help").textContent = comms
+      ? "Stage your edits to verify From and review the exact message for signed approval."
+      : "Stage a revision for signed approval or download a draft for manual delivery. Sending is disabled.";
     to.maxLength = enabled ? 2540 : 1024;
   }
 
@@ -70,11 +74,15 @@
       thread_id: thread.value.trim() || null, body: body.value};
   }
 
+  function sameEmail(visible, staged) {
+    return Object.keys(visible).every((key) => JSON.stringify(visible[key]) === JSON.stringify(staged[key]));
+  }
+
   function receiptLabel(receipt) {
     switch (receipt?.status) {
       case "accepted": return `Provider accepted · Receipt ${receipt.provider_id}`;
       case "submitting": return "Provider submission pending";
-      case "reconciliation": return "Delivery uncertain · Awaiting Sent-folder confirmation";
+      case "reconciliation": return "Delivery uncertain · Reconciliation required";
       case "not_submitted": return "Provider submission did not occur";
       default: return "";
     }
@@ -167,7 +175,8 @@
         return;
       }
       current = {path, revision: result.revision, staged: result.staged, canStage: result.can_stage === true, visible};
-      showStageControls(current.canStage);
+      showStageControls(current.canStage, result.comms);
+      sender.value = result.verified_from ?? "";
       $("email-draft-heading").textContent = result.state === "reviewed" ? "Email draft" : "Review email draft";
       to.value = result.draft.to;
       subject.value = result.draft.subject;
@@ -206,7 +215,12 @@
   });
 
   $("email-draft-preview").addEventListener("click", () => {
-    if (!saving && current?.visible() && current.staged) openPreview(current.staged.park.id);
+    if (saving || !current?.visible() || !current.staged) return;
+    if (!sameEmail(emailFields(), current.staged.payload)) {
+      show("email-draft-error", "Stage your edits before opening approval.");
+      return;
+    }
+    openPreview(current.staged.park.id);
   });
 
   stageButton.addEventListener("click", async () => {

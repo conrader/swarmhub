@@ -593,7 +593,7 @@ struct DraftCardSendControl: Equatable {
 
     let status: String?
 
-    @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int) -> Self {
+    @MainActor static func resolve(store: AppStore, message: ChatMessage, target: ConversationActionTarget?, index: Int, email: Bool = false) -> Self {
         let key = "draftSent.\(index)"
         let destination = target.flatMap(store.actionConversation)
         if let sent = message.metadata[key] {
@@ -606,7 +606,8 @@ struct DraftCardSendControl: Equatable {
             return Self(canEdit: false, canSend: false, buttonTitle: title, status: simulation ?? "\(title) \(detail)")
         }
         let enabled = destination.map { store.canSendDraft(message, at: index, bot: $0.0, in: $0.1) } ?? false
-        return Self(canEdit: enabled, canSend: enabled, buttonTitle: "Send", status: nil)
+        return Self(canEdit: enabled, canSend: enabled && !email, buttonTitle: "Send",
+                    status: email ? "Signed workspace approval required" : nil)
     }
 }
 
@@ -643,8 +644,9 @@ struct DraftCardView: View {
     }
 
     var body: some View {
-        let sendControl = DraftCardSendControl.resolve(store: store, message: message, target: target, index: index)
         let current = self.current
+        let sendControl = DraftCardSendControl.resolve(store: store, message: message, target: target, index: index,
+                                                       email: draft.isEmail || current.isEmail)
         let channelDetail = channelDetail(current)
         let editing = isEditing && sendControl.canEdit
         VStack(alignment: .leading, spacing: 0) {
@@ -659,9 +661,12 @@ struct DraftCardView: View {
                     Button(isEditing ? "Done editing" : "Edit") { isEditing.toggle() }
                 }
             }.padding(12)
-            if editing || current.to != nil || current.subject != nil || channelDetail != nil {
+            if editing || current.isEmail || current.to != nil || current.subject != nil || channelDetail != nil {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
+                    if current.isEmail {
+                        LabeledContent("From") { Text(current.from.map { "Requested: \($0)" } ?? "Awaiting verification") }
+                    }
                     if let channelDetail { LabeledContent("Channel") { Text(channelDetail) } }
                     if editing {
                         LabeledContent("To") { TextField("To", text: field(\.to)).labelsHidden() }

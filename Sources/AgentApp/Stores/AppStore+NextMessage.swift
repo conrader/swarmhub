@@ -128,6 +128,13 @@ extension AppStore {
                     continue
                 }
             }
+            if !DraftCard.permitsLegacyDelivery(next.bubble, in: next.conversation) {
+                giveBackBubble(next, warning: "Email draft held. Review it in the workspace for signed approval.")
+                saveNow()
+                guard !turns.saveFailing, recordNextMessage(next, .removed) else { return }
+                turns.nextMessages.remove(at: index)
+                continue
+            }
             switch resolvePredecessor(for: next) {
             case .ready: break
             case .waiting:
