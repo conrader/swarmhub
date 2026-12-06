@@ -2416,7 +2416,7 @@ exec python3 -S '{fixture}' "$@"
         let original = fs::read(&cli).unwrap();
         fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
         let why = setup::disable(&data, &folders, f.boxes.image()).await.unwrap_err();
-        assert_eq!(why, runtime::DAEMON_HINT);
+        assert!(why.starts_with("Docker context inspection exited unsuccessfully."), "{why}");
         assert!(cleanup::record(&data, "ana").unwrap().unwrap().pending);
         fs::write(&cli, original).unwrap();
         assert_eq!(setup::stop_all(&data, &folders).await.unwrap(), 2);
@@ -2515,7 +2515,7 @@ exec python3 -S '{fixture}' "$@"
         )
         .unwrap();
         let why = fake.boxes.ensure(&data, "ab").await.err().unwrap();
-        assert_eq!(why, runtime::DAEMON_HINT);
+        assert!(why.starts_with("Docker daemon info probe exited unsuccessfully."), "{why}");
         // The daemon answers now: the same Boxes starts a box without a restart.
         fs::write(fake.dir.path().join("bin/FLAG"), "").unwrap();
         assert!(fake.boxes.ensure(&data, "ab").await.is_ok());

@@ -2,7 +2,7 @@
 use super::Secrets;
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -23,11 +23,12 @@ pub(crate) struct Runtime {
     pub kind: Kind,
     pub program: PathBuf,
     pub rootless: bool,
-    /// False when the probe got no answer (a daemon that is down): `rootless` is then false only to be safe.
+    /// Whether discovery established the security mode.
     pub known: bool,
     /// Fingerprint of the endpoint, daemon ID and security mode observed together.
     pub daemon: Option<String>,
     target: Option<DockerTarget>,
+    docker_probe_error: Option<DockerProbeError>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,7 +44,7 @@ impl DockerTarget {
                 command.env_remove("DOCKER_CONTEXT").env("DOCKER_HOST", host);
             }
             Self::Context(context) => {
-                command.env("DOCKER_CONTEXT", context);
+                command.env_remove("DOCKER_HOST").env("DOCKER_CONTEXT", context);
             }
         }
     }
@@ -132,9 +133,61 @@ async fn spawn_retrying(command: &mut tokio::process::Command) -> std::io::Resul
     }
 }
 
-/// Runs a short read-only query; None on any failure or if it takes over 10 s (a half-started
-/// Docker Desktop answers nothing). The child is killed when the timeout drops it.
-async fn output_of(program: &Path, args: &[&str], target: Option<&DockerTarget>) -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeError {
+    Spawn,
+    Wait,
+    TimedOut,
+    UnsuccessfulExit,
+    MalformedOutput,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockerProbeError {
+    Context(ProbeError),
+    Info(ProbeError),
+}
+
+impl DockerProbeError {
+    fn message(self) -> String {
+        let (operation, error, guidance) = match self {
+            Self::Context(error) => (
+                "Docker context inspection",
+                error,
+                "Check the selected Docker context and environment overrides, then try again.",
+            ),
+            Self::Info(error) => (
+                "Docker daemon info probe",
+                error,
+                "Check that Docker is running and that the selected context's daemon socket is accessible.",
+            ),
+        };
+        let reason = match error {
+            ProbeError::Spawn => {
+                return format!("{operation} could not start. Check that the Docker CLI is executable.");
+            }
+            ProbeError::Wait => {
+                return format!("{operation} could not collect the command result. Check the Docker CLI installation.");
+            }
+            ProbeError::TimedOut => "timed out",
+            ProbeError::UnsuccessfulExit => "exited unsuccessfully",
+            ProbeError::MalformedOutput => {
+                return match self {
+                    Self::Context(_) => format!("{operation} returned invalid context or endpoint data. {guidance}"),
+                    Self::Info(_) => "Docker daemon info probe returned invalid daemon identity or security options. Check that the Docker CLI and daemon report both fields.".into(),
+                };
+            }
+        };
+        format!("{operation} {reason}. {guidance}")
+    }
+}
+
+/// Runs a short read-only query. The child is killed when the timeout drops it.
+async fn output_of(
+    program: &Path,
+    args: &[&str],
+    target: Option<&DockerTarget>,
+) -> Result<Vec<u8>, ProbeError> {
     let mut command = tokio::process::Command::new(program);
     command.env_remove(crate::TOKEN_ENV);
     if let Some(target) = target {
@@ -144,21 +197,33 @@ async fn output_of(program: &Path, args: &[&str], target: Option<&DockerTarget>)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
-    let child = spawn_retrying(command).await.ok()?;
+    let child = spawn_retrying(command).await.map_err(|_| ProbeError::Spawn)?;
     let out = tokio::time::timeout(Duration::from_secs(PROBE_SECONDS), child.wait_with_output())
         .await
-        .ok()?
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .map_err(|_| ProbeError::TimedOut)?
+        .map_err(|_| ProbeError::Wait)?;
+    if !out.status.success() {
+        return Err(ProbeError::UnsuccessfulExit);
+    }
+    Ok(out.stdout)
 }
 
 /// Capture Docker's effective endpoint (including context and DOCKER_HOST overrides), then
 /// probe and run with that selection even if the user's current context changes during startup.
-async fn docker_probe(program: &Path) -> Option<(DockerTarget, bool, String)> {
+async fn docker_probe(
+    program: &Path,
+    explicit_context: Option<&OsStr>,
+) -> Result<(DockerTarget, bool, String), DockerProbeError> {
+    let bad_context = DockerProbeError::Context(ProbeError::MalformedOutput);
+    // Honor an explicit context across CLI versions that give DOCKER_HOST priority.
+    let explicit = explicit_context
+        .filter(|context| !context.is_empty())
+        .map(|context| {
+            context.to_str().map(|name| DockerTarget::Context(name.into())).ok_or(bad_context)
+        })
+        .transpose()?;
     let selection = output_of(
         program,
         &[
@@ -167,12 +232,19 @@ async fn docker_probe(program: &Path) -> Option<(DockerTarget, bool, String)> {
             "--format",
             "{{.Name}}{{println}}{{.Endpoints.docker.Host}}",
         ],
-        None,
+        explicit.as_ref(),
     )
-    .await?;
-    let (context, host) = selection.trim().split_once('\n')?;
+    .await
+    .map_err(DockerProbeError::Context)?;
+    let selection = std::str::from_utf8(&selection).map_err(|_| bad_context)?;
+    let (context, host) = selection.trim().split_once('\n').ok_or(bad_context)?;
     if context.is_empty() || host.is_empty() || host.contains('\n') {
-        return None;
+        return Err(bad_context);
+    }
+    if let Some(DockerTarget::Context(expected)) = explicit
+        && context != expected.as_str()
+    {
+        return Err(bad_context);
     }
     // Named contexts can carry their own TLS credentials. Keep that context for its commands.
     let target = if context == "default" {
@@ -185,17 +257,20 @@ async fn docker_probe(program: &Path) -> Option<(DockerTarget, bool, String)> {
         &["info", "--format", "{{.ID}}{{println}}{{json .SecurityOptions}}"],
         Some(&target),
     )
-    .await?;
-    let (id, options) = info.trim().split_once('\n')?;
+    .await
+    .map_err(DockerProbeError::Info)?;
+    let bad_info = DockerProbeError::Info(ProbeError::MalformedOutput);
+    let info = std::str::from_utf8(&info).map_err(|_| bad_info)?;
+    let (id, options) = info.trim().split_once('\n').ok_or(bad_info)?;
     if id.is_empty() {
-        return None;
+        return Err(bad_info);
     }
-    let options: Vec<String> = serde_json::from_str(options).ok()?;
+    let options: Vec<String> = serde_json::from_str(options).map_err(|_| bad_info)?;
     let rootless = options
         .iter()
         .any(|option| option.split(',').any(|entry| entry == "name=rootless"));
     let fingerprint = daemon_fingerprint(context, host, id, rootless);
-    Some((target, rootless, fingerprint))
+    Ok((target, rootless, fingerprint))
 }
 
 fn daemon_fingerprint(context: &str, host: &str, id: &str, rootless: bool) -> String {
@@ -238,18 +313,23 @@ pub(crate) async fn find_kind(folders: &[PathBuf], only: Option<Kind>) -> Option
             rootless: false,
             daemon: None,
             target: None,
+            docker_probe_error: None,
         };
         match kind {
             Kind::Docker => {
-                if let Some((target, rootless, daemon)) = docker_probe(&runtime.program).await {
-                    runtime.known = true;
-                    runtime.rootless = rootless;
-                    runtime.daemon = Some(daemon);
-                    runtime.target = Some(target);
+                let explicit_context = std::env::var_os("DOCKER_CONTEXT");
+                match docker_probe(&runtime.program, explicit_context.as_deref()).await {
+                    Ok((target, rootless, daemon)) => {
+                        runtime.known = true;
+                        runtime.rootless = rootless;
+                        runtime.daemon = Some(daemon);
+                        runtime.target = Some(target);
+                    }
+                    Err(error) => runtime.docker_probe_error = Some(error),
                 }
             }
             Kind::Podman => {
-                if let Some(rootless) = output_of(
+                if let Ok(rootless) = output_of(
                     &runtime.program,
                     &["info", "--format", "{{.Host.Security.Rootless}}"],
                     None,
@@ -257,7 +337,7 @@ pub(crate) async fn find_kind(folders: &[PathBuf], only: Option<Kind>) -> Option
                 .await
                 {
                     runtime.known = true;
-                    runtime.rootless = rootless.trim() == "true";
+                    runtime.rootless = String::from_utf8_lossy(&rootless).trim() == "true";
                 }
             }
             Kind::AppleContainer => {
@@ -274,7 +354,9 @@ impl Runtime {
     /// Whether a box can be kept off the local network. Refuses when unsure.
     pub(crate) async fn can_isolate(&self) -> Result<(), String> {
         match self.kind {
-            Kind::Docker if !self.known => Err(DAEMON_HINT.into()),
+            Kind::Docker if !self.known => Err(self
+                .docker_probe_error
+                .map_or_else(|| DAEMON_HINT.into(), DockerProbeError::message)),
             Kind::Docker => Ok(()),
             // Ruling R16: under netavark the host keeps an address on the internal network, which the
             // box could likely reach; refused until that is checked like Docker's was.
@@ -289,7 +371,7 @@ impl Runtime {
     #[allow(dead_code)]
     pub(crate) async fn podman_network_ready(&self) -> Result<(), String> {
         let backend = output_of(&self.program, &["info", "--format", "{{.Host.NetworkBackend}}"], None).await;
-        if backend.is_some_and(|b| b.trim() == "netavark") {
+        if backend.is_ok_and(|b| String::from_utf8_lossy(&b).trim() == "netavark") {
             Ok(())
         } else {
             Err("Podman needs its netavark network backend to keep a box off the local network. Update Podman or use Docker.".into())
@@ -597,6 +679,7 @@ mod tests {
             known: true,
             daemon: None,
             target: None,
+            docker_probe_error: None,
         }
     }
 
@@ -830,6 +913,7 @@ mod tests {
             known: true,
             daemon: None,
             target: None,
+            docker_probe_error: None,
         };
         let s = secrets();
         let out = r.exec_with_env(os(&["run"]), Runtime::door_env(&s)).await.unwrap();
@@ -875,6 +959,7 @@ mod tests {
             known: true,
             daemon: None,
             target: None,
+            docker_probe_error: None,
         };
         assert_eq!(
             r.exec(os(&["ps"])).await.unwrap_err(),
@@ -893,6 +978,7 @@ mod tests {
             known: true,
             daemon: None,
             target: None,
+            docker_probe_error: None,
         };
         assert_eq!(r.exec(os(&["ps"])).await.unwrap().trim(), "hello");
         let bad = script(dir.path(), "bad", "exit 3");
@@ -903,6 +989,7 @@ mod tests {
             known: true,
             daemon: None,
             target: None,
+            docker_probe_error: None,
         };
         assert!(r.exec(os(&["ps"])).await.unwrap_err().contains("failed"));
     }
@@ -926,6 +1013,77 @@ mod tests {
         let found = find(&folders).await.unwrap();
         assert_eq!(found.kind, Kind::Docker);
         assert!(found.rootless);
+    }
+
+    #[tokio::test]
+    async fn docker_probe_refusals_identify_the_stage_without_echoing_output() {
+        let cases = [
+            ("printf 'stdout-marker'; echo stderr-marker >&2; exit 1", "",
+                DockerProbeError::Context(ProbeError::UnsuccessfulExit),
+                "Docker context inspection exited unsuccessfully."),
+            ("echo stdout-marker", "",
+                DockerProbeError::Context(ProbeError::MalformedOutput),
+                "Docker context inspection returned invalid context or endpoint data."),
+            ("printf 'default\\nunix:///fixture.sock\\n'", "echo stderr-marker >&2; exit 1",
+                DockerProbeError::Info(ProbeError::UnsuccessfulExit),
+                "Docker daemon info probe exited unsuccessfully."),
+            ("printf 'default\\nssh://user:credential-marker@fixture\\n'", "printf 'daemon-marker\\nstdout-marker\\n'",
+                DockerProbeError::Info(ProbeError::MalformedOutput),
+                "Docker daemon info probe returned invalid daemon identity or security options."),
+            ("printf 'default\\nunix:///fixture.sock\\n'", "printf 'daemon-marker\\nnull\\n'",
+                DockerProbeError::Info(ProbeError::MalformedOutput),
+                "Docker daemon info probe returned invalid daemon identity or security options."),
+        ];
+        for (context, info, error, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let body = format!("case \"$1\" in context) {context} ;; info) {info} ;; *) exit 99 ;; esac");
+            script(dir.path(), "docker", &body);
+            let found = find(&[dir.path().to_path_buf()]).await.unwrap();
+            assert_eq!(found.docker_probe_error, Some(error));
+            assert!(!found.known && !found.rootless);
+            assert!(found.daemon.is_none() && found.target.is_none());
+            let why = found.can_isolate().await.unwrap_err();
+            assert!(why.starts_with(expected), "{why}");
+            assert!(!why.contains("-marker"), "{why}");
+        }
+    }
+
+    #[tokio::test]
+    async fn docker_probe_distinguishes_cli_spawn_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(dir.path(), "docker", "exit 0");
+        std::fs::write(&program, "#!/nonexistent-interpreter-marker\n").unwrap();
+        let found = find(&[dir.path().to_path_buf()]).await.unwrap();
+        assert_eq!(found.docker_probe_error, Some(DockerProbeError::Context(ProbeError::Spawn)));
+        let why = found.can_isolate().await.unwrap_err();
+        assert!(why.starts_with("Docker context inspection could not start."));
+        assert!(!why.contains("-marker"));
+    }
+
+    #[tokio::test]
+    async fn explicit_context_is_used_for_inspection_and_bound_to_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(
+            dir.path(),
+            "docker",
+            r#"test "${DOCKER_CONTEXT:-}" = named && test -z "${DOCKER_HOST+x}" || exit 1
+case "$1" in
+    context) printf 'named\nunix:///named.sock\n' ;;
+    info) printf 'fixture\n["name=rootless"]\n' ;;
+    *) exit 99 ;;
+esac"#,
+        );
+        let (target, rootless, daemon) = docker_probe(&program, Some(OsStr::new("named"))).await.unwrap();
+        assert!(matches!(target, DockerTarget::Context(name) if name == "named"));
+        assert!(rootless);
+        assert_eq!(daemon, daemon_fingerprint("named", "unix:///named.sock", "fixture", true));
+
+        let mut command = tokio::process::Command::new(&program);
+        command.env("DOCKER_HOST", "unix:///competing.sock");
+        DockerTarget::Context("named".into()).select(&mut command);
+        let env: Vec<_> = command.as_std().get_envs().collect();
+        assert!(env.contains(&(OsStr::new("DOCKER_HOST"), None)));
+        assert!(env.contains(&(OsStr::new("DOCKER_CONTEXT"), Some(OsStr::new("named")))));
     }
 
     #[tokio::test]
@@ -957,6 +1115,7 @@ mod tests {
                 known: true,
                 daemon: None,
                 target: None,
+                docker_probe_error: None,
             };
             assert_eq!(r.can_isolate().await.unwrap_err(), NO_ISOLATION, "{help}");
         }
@@ -976,6 +1135,7 @@ mod tests {
                 known: true,
                 daemon: None,
                 target: None,
+                docker_probe_error: None,
             };
             assert_eq!(
                 r.can_isolate().await.unwrap_err(),
@@ -997,6 +1157,7 @@ mod tests {
                 known: true,
                 daemon: None,
                 target: None,
+                docker_probe_error: None,
             };
             assert_eq!(r.podman_network_ready().await.is_ok(), ok, "{backend}");
         }
@@ -1013,6 +1174,8 @@ mod tests {
         let found = find(&[dir.path().to_path_buf()]).await.unwrap();
         assert_eq!(found.kind, Kind::Docker);
         assert!(!found.known);
+        assert_eq!(found.docker_probe_error, Some(DockerProbeError::Info(ProbeError::TimedOut)));
+        assert!(found.can_isolate().await.unwrap_err().starts_with("Docker daemon info probe timed out."));
         let pid: libc::pid_t = std::fs::read_to_string(dir.path().join("pid"))
             .unwrap()
             .trim()

@@ -391,6 +391,10 @@ fn usual_folders(home: &Path) -> Vec<PathBuf> {
         .iter()
         .map(PathBuf::from),
     );
+    if cfg!(target_os = "macos") {
+        // Docker Desktop's per-user CLI installation works without privileged symlinks.
+        folders.push(home.join(".docker/bin"));
+    }
     folders
 }
 
@@ -472,7 +476,14 @@ fn search_folders(home: &Path) -> Vec<PathBuf> {
     if let Some(chosen) = setting(PATH_ENV).and_then(|path| path.into_string().ok()) {
         return merged_path(Some(&chosen), &[]);
     }
-    merged_path(shell_path().as_deref(), &usual_folders(home))
+    let shell = shell_path();
+    let inherited = setting("PATH").and_then(|path| path.into_string().ok());
+    default_service_folders(home, shell.as_deref(), inherited.as_deref())
+}
+
+fn default_service_folders(home: &Path, shell: Option<&str>, inherited: Option<&str>) -> Vec<PathBuf> {
+    let fallback = merged_path(inherited, &usual_folders(home));
+    merged_path(shell, &fallback)
 }
 
 /// A program added after the service started may live in a newly installed shell PATH entry.
@@ -2058,6 +2069,37 @@ mod tests {
     }
 
     const PUBLISHED: &str = "registry.example/swarmhub-browser@sha256:abc";
+
+    #[tokio::test]
+    async fn browser_setup_finds_docker_from_the_service_path_without_a_login_shell() {
+        let root = tempfile::tempdir().unwrap();
+        let folders = fake_runtime(root.path(), "docker", "");
+        let inherited_path = joined(&folders);
+        let service_folders = default_service_folders(root.path(), None, Some(&inherited_path));
+        assert_eq!(service_folders.first(), folders.first());
+        let enabled = browser_run(root.path(), &service_folders, PUBLISHED, &["enable", "--allow-rootful"])
+            .await
+            .unwrap();
+        assert_eq!(enabled["runtime"], "docker");
+        assert_eq!(enabled["enabled"], true);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn browser_setup_finds_docker_desktops_per_user_cli_from_a_minimal_service_path() {
+        let root = tempfile::tempdir().unwrap();
+        let cli = fake_runtime(root.path(), "docker", "")[0].join("docker");
+        let desktop = root.path().join(".docker/bin");
+        fs::create_dir_all(&desktop).unwrap();
+        // Keep this vendor fixture first among the candidates without relying on what the test host installed.
+        fs::rename(cli, desktop.join("docker")).unwrap();
+        let mut folders = default_service_folders(root.path(), None, Some("/usr/bin:/bin"));
+        assert!(folders.contains(&desktop));
+        folders.retain(|folder| folder.starts_with(root.path()));
+        let status = browser_run(root.path(), &folders, PUBLISHED, &["status"]).await.unwrap();
+        assert_eq!(status["runtime"], "docker");
+        assert_eq!(status["isolates"], true);
+    }
 
     #[tokio::test]
     async fn browser_status_names_what_to_install_when_no_runtime() {
