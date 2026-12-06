@@ -140,6 +140,16 @@ struct HerdrClient: Sendable {
         var workspaceRoot: String? = nil
         var endIfIdle: Bool? = nil
         var relaunchPreservesHandoffs: Bool? = nil
+        /// Whether this workspace bridge honours `relaunch: true` without ending accepted hand-offs.
+        /// Accepts explicit capability advertisement or bridge version 0.2.64+ (which shipped the behaviour before the flag).
+        var supportsRelaunchPreservingHandoffs: Bool {
+            if let explicit = relaunchPreservesHandoffs { return explicit }
+            guard let version = bridge?.version else { return false }
+            let core = version.split(separator: "-", maxSplits: 1).first.map(String.init) ?? version
+            let parts = core.split(separator: ".").compactMap { Int($0) }
+            guard parts.count >= 3 else { return false }
+            return (parts[0], parts[1], parts[2]) >= (0, 2, 64)
+        }
         var helperResults: Bool? = nil
         var helperParentsQuery: Bool? = nil
         var helperSessionParents: [AgentRef]? = nil
