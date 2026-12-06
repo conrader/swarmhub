@@ -1915,6 +1915,9 @@ def smoke(hc, bridge, chrome=None):
                     return
                 assert b"SwarmHub" in request("/", authorized=False)
                 request("/api/workspace", status=401, authorized=False)
+                request("/api/server-load", status=401, authorized=False)
+                load = request("/api/server-load")["one_minute_load_average"]
+                assert load is None or (type(load) in (float, int) and 0 <= load < float("inf"))
                 request("/api/attention", status=401, authorized=False)
                 request("/api/workspace", status=403, host="external.test")
                 request("/api/agents", {}, status=403, origin="http://external.test")
