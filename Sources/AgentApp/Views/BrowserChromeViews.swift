@@ -175,11 +175,11 @@ struct BrowserChromeSection: View {
     var body: some View {
         if let status = model.status {
             VStack(alignment: .leading, spacing: 8) {
-                Picker("Browser", selection: Binding(get: { status.mode }, set: { mode in Task { await model.setMode(mode) } })) {
-                    Text("Browser Box").tag(BrowserMode.box)
-                    Text("Chrome on this Mac").tag(BrowserMode.chrome)
-                }
-                .pickerStyle(.segmented)
+                SegmentedChoice(
+                    title: "Browser",
+                    options: [(.box, "Browser Box"), (.chrome, "Chrome on this Mac")],
+                    selection: Binding(get: { status.mode }, set: { mode in Task { await model.setMode(mode) } })
+                )
                 .disabled(model.busy)
                 .accessibilityIdentifier("browserChrome.mode")
 
@@ -211,36 +211,39 @@ struct BrowserChromeSection: View {
 
     @ViewBuilder private func buttons(_ status: BrowserChromeStatus) -> some View {
         Button("Install in Chrome…") { model.installInChrome() }
+            .buttonStyle(.appleSecondary)
             .help("Copies the SwarmHub extension to your Mac and shows it in Finder.")
-        Button("Connect Chrome…") { Task { await model.pair() } }.disabled(model.busy)
+        Button("Connect Chrome…") { Task { await model.pair() } }
+            .buttonStyle(.appleProminent)
+            .disabled(model.busy)
         if status.paired != nil {
-            Button("Unpair") { Task { await model.unpair() } }.disabled(model.busy)
+            Button("Unpair") { Task { await model.unpair() } }
+                .buttonStyle(.appleDestructive)
+                .disabled(model.busy)
                 .help("Chrome stops working for the bot until you pair it again.")
         }
     }
 
     private func pairingCard(_ request: BrowserChromeStatus.PairingRequest) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Text(request.question).font(.callout.weight(.semibold))
                 .accessibilityIdentifier("browserChrome.pairingQuestion")
             Text("Allow only if you just confirmed this connection in Chrome.").font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 8) {
-                Button("Allow") { Task { await model.answer(request, allow: true) } }
-                Button("Deny", role: .destructive) { Task { await model.answer(request, allow: false) } }
+                Button("Allow") { Task { await model.answer(request, allow: true) } }.buttonStyle(.appleProminent)
+                Button("Deny", role: .destructive) { Task { await model.answer(request, allow: false) } }.buttonStyle(.appleDestructive)
             }.controlSize(.small).disabled(model.busy)
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor.opacity(0.5)))
+        .appleCard(padding: 12, selected: true)
     }
 
     private func codeBox(_ code: BrowserChromeModel.ShownCode) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             if code.scoped, case .address = code.address {
                 LabeledContent("Browser holder", value: code.botName)
-                TextField("Mac label", text: $model.macLabel)
+                TextField("Mac label", text: $model.macLabel).textFieldStyle(.roundedBorder)
                 Button("Copy Pairing Invitation") { model.copyInvitation(code) }
+                    .buttonStyle(.appleProminent).controlSize(.small)
                 Text("Open the SwarmHub extension in Chrome, paste the invitation into Code, then confirm the connection.")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("For manual pairing, enter the server and code below in Chrome.")
@@ -263,15 +266,14 @@ struct BrowserChromeSection: View {
                 Text("Works once, until").font(.caption).foregroundStyle(.secondary)
                 Text(code.expires, style: .time).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Hide") { model.hideCode() }.buttonStyle(.link).font(.caption)
+                Button("Hide") { model.hideCode() }.buttonStyle(.appleGhost).controlSize(.small)
             }
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 6).fill(AppColor.separator.opacity(0.2)))
+        .appleCard(padding: 12)
     }
 
     private func installBox(_ folder: URL) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(folder.path).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             ViewThatFits(in: .horizontal) {
@@ -284,12 +286,11 @@ struct BrowserChromeSection: View {
                 }
             }
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 6).fill(AppColor.separator.opacity(0.2)))
+        .appleCard(padding: 12)
     }
 
     @ViewBuilder private var folderButtons: some View {
-        Button("Show in Finder", action: model.revealExtensionFolder)
-        Button("Copy Folder Path", action: model.copyExtensionFolderPath)
+        Button("Show in Finder", action: model.revealExtensionFolder).buttonStyle(.appleSecondary)
+        Button("Copy Folder Path", action: model.copyExtensionFolderPath).buttonStyle(.appleSecondary)
     }
 }

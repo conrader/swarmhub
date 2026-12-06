@@ -376,7 +376,7 @@ struct LinkPillRow: View {
     }
 }
 
-private struct MultipleChoiceCard: View {
+struct MultipleChoiceCard: View {
     let prompt: String
     var promptRun: TranscriptText.Run? = nil
     let options: [String]
@@ -402,6 +402,8 @@ private struct MultipleChoiceCard: View {
                 }
                 TextField("Add your own answer (optional)", text: $other)
                 Button("Send") { answer(.multiple(selected, other: other)) }
+                    .buttonStyle(.appleProminent)
+                    .controlSize(.small)
                     .disabled(selected.isEmpty && other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if let closed { ClosedChoiceReason(closure: closed) }
             }
@@ -479,7 +481,10 @@ struct ChoicesCard: View {
                 HStack {
                     TextField("Write your reply", text: $other)
                         .focused($otherFocused).onSubmit(sendOther)
-                    Button("Send", action: sendOther).disabled(other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Send", action: sendOther)
+                        .buttonStyle(.appleProminent)
+                        .controlSize(.small)
+                        .disabled(other.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
     }
@@ -522,7 +527,7 @@ struct ClosedChoiceReason: View {
 }
 
 /// Inline review and editing for a draft sent back to its author.
-private struct PageDraftCard: View {
+struct PageDraftCard: View {
     let draft: PageDraft
     let title: TranscriptText.Run?
     let prose: [TranscriptText.Prose]
@@ -577,10 +582,16 @@ private struct PageDraftCard: View {
     }
 
     private var actions: some View {
-        HStack {
-            if canShorten { Button("Make shorter") { decide(.shorten) }.help("Ask the author to shorten “\(draft.title)”.") }
+        HStack(spacing: 8) {
+            if canShorten {
+                Button("Make shorter") { decide(.shorten) }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .help("Ask the author to shorten “\(draft.title)”.")
+            }
             Button("Approve") { decide(.approve) }
-                .buttonStyle(.borderedProminent).tint(AppTheme.accentColor(for: accent))
+                .buttonStyle(.appleProminent)
+                .controlSize(.small)
                 .help("Approve the wording of “\(draft.title)”.")
         }
         .fixedSize().disabled(!enabled)
@@ -660,6 +671,8 @@ struct DraftCardView: View {
                         Button("Reset") { edits = draft }.buttonStyle(.link)
                     }
                     Button(isEditing ? "Done editing" : "Edit") { isEditing.toggle() }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
                 }
             }.padding(12)
             if editing || current.isEmail || current.to != nil || current.subject != nil || channelDetail != nil {
@@ -760,13 +773,40 @@ struct ChoiceOptionStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        configuration.label
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        ChoiceOptionSurface(shape: shape, picked: picked, answered: answered, pressed: configuration.isPressed, enabled: isEnabled) {
+            configuration.label
+        }
+    }
+}
+
+private struct ChoiceOptionSurface<Label: View>: View {
+    let shape: RoundedRectangle
+    let picked: Bool
+    let answered: Bool
+    let pressed: Bool
+    let enabled: Bool
+    @ViewBuilder let label: () -> Label
+    @State private var hovered = false
+
+    var body: some View {
+        label()
             .foregroundStyle(picked ? AnyShapeStyle(AppColor.onAccent) : AnyShapeStyle(.primary))
-            .padding(.horizontal, 11).padding(.vertical, 7).contentShape(Rectangle())
+            .padding(.horizontal, 12).padding(.vertical, 8).contentShape(Rectangle())
             .background(picked ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(AppColor.raised), in: shape)
-            .overlay { if !picked { shape.strokeBorder(AppColor.outline, lineWidth: 1) } }
-            .overlay { if configuration.isPressed { shape.fill(Color.primary.opacity(0.08)) } }
-            .opacity(picked ? 1 : answered ? 0.5 : isEnabled ? 1 : 0.7)
+            .overlay {
+                if !picked {
+                    shape.strokeBorder(hovered && enabled ? AppColor.outline : AppColor.outline.opacity(0.65), lineWidth: 1)
+                }
+            }
+            .overlay {
+                if pressed {
+                    shape.fill(Color.primary.opacity(0.10))
+                } else if hovered && enabled && !picked {
+                    shape.fill(Color.primary.opacity(0.045))
+                }
+            }
+            .opacity(picked ? 1 : answered ? 0.5 : enabled ? 1 : 0.7)
+            .onHover { hovered = $0 }
     }
 }

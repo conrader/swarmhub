@@ -116,7 +116,7 @@ extension HerdrClient {
         }
     }
 
-    func updateStatus() async throws -> UpdateStatus { try await updateCall("/api/update", method: "GET") }
+    func updateStatus() async throws -> UpdateStatus { try await updateCall("/api/update", method: "GET", timeout: 30) }
     func checkUpdate() async throws -> UpdateCheck { try await updateCall("/api/update/check", timeout: 90) }
     /// The server downloads the release itself, checks its signature, tries it and restarts into it. `version` is the
     /// one the person was shown; the server installs no other.

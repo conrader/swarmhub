@@ -508,20 +508,30 @@ struct BrowserBoxContent: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             header
             if model.state == .off {
                 BrowserBoxTurnOn(model: serverSwitch)
             } else if let state = model.state, state == .unavailable || state == .unknownBot {
-                Text(state.label).font(.callout).foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppColor.caution)
+                    Text(state.label).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }.appleCard(padding: 12)
             } else {
                 if model.holdsBrowser { BrowserChromeSection(model: chrome) }
-                controls
                 if !chromeMode { screen }
-                if let importProblem { Text(importProblem).font(.caption).foregroundStyle(.red) }
+                controls
+                if let importProblem {
+                    Label(importProblem, systemImage: "exclamationmark.circle.fill")
+                        .font(.caption).foregroundStyle(.red)
+                }
             }
             BrowserBoxSwitchNotes(model: serverSwitch)
-            if let problem = model.problem { Text(problem).font(.caption).foregroundStyle(.red) }
+            if let problem = model.problem {
+                Label(problem, systemImage: "exclamationmark.circle.fill")
+                    .font(.caption).foregroundStyle(.red)
+            }
         }
         .browserBoxRootfulQuestion(serverSwitch)
         // Read the bot's box at once when the server's box was just turned on, instead of at the next poll.
@@ -539,91 +549,243 @@ struct BrowserBoxContent: View {
         }
     }
 
+    private var statusDotColor: Color {
+        if viewer.link == .controlling { return .orange }
+        switch model.state {
+        case .running: return AppColor.good
+        case .starting, .stopping: return AppColor.sky
+        case .stopped, .off, .none, .unknown: return .secondary
+        case .unavailable, .unknownBot: return AppColor.caution
+        }
+    }
+
     private var header: some View {
-        HStack {
-            Label("Browser Box", systemImage: "macwindow").font(.headline)
-            Spacer()
+        HStack(spacing: 10) {
+            SymbolTile(symbol: "globe", colour: AppColor.sky, size: 28)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Browser Box").font(.headline)
+                if !compact {
+                    Text(botName).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            HStack(spacing: 5) {
+                Circle().fill(statusDotColor).frame(width: 7, height: 7)
+                Text(model.state?.label ?? "Checking…")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier("browserBox.state")
+            }
+            .padding(.horizontal, 9).padding(.vertical, 4)
+            .background(AppColor.raised, in: Capsule())
+            .overlay { Capsule().strokeBorder(AppColor.outline.opacity(0.45), lineWidth: 0.75) }
+
             if let floating {
                 Button {
                     floating.wrappedValue.toggle()
                 } label: {
-                    Image(systemName: floating.wrappedValue ? "pin.fill" : "pin")
+                    Label(floating.wrappedValue ? "Pinned" : "Pin", systemImage: floating.wrappedValue ? "pin.fill" : "pin")
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.appleGhost)
+                .controlSize(.small)
                 .help(floating.wrappedValue ? "Floating above other windows (click to unpin)" : "Keep floating above other windows")
                 .accessibilityLabel(floating.wrappedValue ? "Unpin floating window" : "Pin floating window")
             }
-            Text(model.state?.label ?? "Checking…").font(.caption).foregroundStyle(.secondary)
-                .accessibilityIdentifier("browserBox.state")
         }
     }
 
     @ViewBuilder private var controls: some View {
         let state = model.state
         let link = viewer.link
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) { buttons(state: state, link: link) }
-            VStack(alignment: .leading, spacing: 6) { buttons(state: state, link: link) }
-        }.controlSize(.small)
+        let opening = if case .opening = link { true } else { false }
+        VStack(alignment: .leading, spacing: 8) {
+            if compact {
+                HStack(spacing: 8) {
+                    primaryActionButton(state: state, link: link, opening: opening)
+                    if !chromeMode, let openWindow {
+                        Button {
+                            openWindow()
+                        } label: {
+                            Label("Open Browser Box", systemImage: "arrow.up.forward.app")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                    }
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        choosePasswordsFile()
+                    } label: {
+                        Label("Import passwords…", systemImage: "key")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil || model.busy != nil)
+                    .help("Import passwords from Chrome export…")
+                    .accessibilityLabel("Import passwords from Chrome export…")
+
+                    if state == .running || state == .starting {
+                        Button {
+                            Task { await model.stop() }
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                        }
+                        .buttonStyle(.appleDestructive)
+                        .controlSize(.small)
+                        .disabled(model.busy != nil)
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    primaryActionButton(state: state, link: link, opening: opening)
+                    if state == .running || state == .starting {
+                        Button {
+                            Task { await model.stop() }
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                        }
+                        .buttonStyle(.appleDestructive)
+                        .controlSize(.small)
+                        .disabled(model.busy != nil)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        choosePasswordsFile()
+                    } label: {
+                        Label("Import passwords from Chrome export…", systemImage: "key")
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .disabled(state == nil || model.busy != nil)
+                }
+            }
+        }
         if !model.screenReachable, !chromeMode {
             Text("The screen is shown only when this server is on this Mac or reached over SSH. Start, Stop and passwords still work.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    @ViewBuilder private func buttons(state: BrowserBoxState?, link: BrowserBoxViewer.Link) -> some View {
-        let opening = if case .opening = link { true } else { false }
+    @ViewBuilder private func primaryActionButton(state: BrowserBoxState?, link: BrowserBoxViewer.Link, opening: Bool) -> some View {
         if !chromeMode, state == .stopped || state == .stopping {
-            Button("Start") { Task { await model.open(control: false) } }.disabled(opening || state == .stopping)
-        }
-        if !chromeMode, model.screenReachable, !shownInWindow, state == .running || state == .starting {
+            Button {
+                Task { await model.open(control: false) }
+            } label: {
+                Label("Start", systemImage: "play.fill").frame(maxWidth: compact ? .infinity : nil)
+            }
+            .buttonStyle(.appleProminent)
+            .controlSize(.small)
+            .disabled(opening || state == .stopping)
+        } else if !chromeMode, model.screenReachable, !shownInWindow, state == .running || state == .starting {
             switch link {
             case .controlling:
-                Button("Return to watching") { Task { await model.open(control: false) } }
+                Button {
+                    Task { await model.open(control: false) }
+                } label: {
+                    Label("Return to watching", systemImage: "eye").frame(maxWidth: compact ? .infinity : nil)
+                }
+                .buttonStyle(.appleSecondary)
+                .controlSize(.small)
             case .watching:
-                Button("Take over") { Task { await model.open(control: true) } }
-                    .help("Use the box’s keyboard and mouse, for example to solve a captcha. The bot’s browser waits until you return.")
+                Button {
+                    Task { await model.open(control: true) }
+                } label: {
+                    Label("Take over", systemImage: "cursorarrow.click.2").frame(maxWidth: compact ? .infinity : nil)
+                }
+                .buttonStyle(.appleProminent)
+                .controlSize(.small)
+                .help("Use the box’s keyboard and mouse, for example to solve a captcha. The bot’s browser waits until you return.")
             case .idle, .ended:
-                Button("Watch") { Task { await model.open(control: false) } }
+                Button {
+                    Task { await model.open(control: false) }
+                } label: {
+                    Label("Watch", systemImage: "eye").frame(maxWidth: compact ? .infinity : nil)
+                }
+                .buttonStyle(.appleProminent)
+                .controlSize(.small)
             case .opening:
                 EmptyView()
             }
         }
-        if state == .running || state == .starting {
-            Button("Stop") { Task { await model.stop() } }.disabled(model.busy != nil)
-        }
-        Button("Import passwords from Chrome export…") { choosePasswordsFile() }
-            .disabled(state == nil || model.busy != nil)
-        if !chromeMode, let openWindow { Button("Open Browser Box", systemImage: "arrow.up.forward.app") { openWindow() } }
     }
 
     @ViewBuilder private var screen: some View {
         let link = viewer.link
-        if let note = model.note { Text(note).font(.caption).foregroundStyle(.secondary) }
-        if shownInWindow {
-            HStack {
-                Text("Shown in its window.").font(.callout).foregroundStyle(.secondary)
-                if let openWindow { Button("Open in its window") { openWindow() }.controlSize(.small) }
-            }
-        } else {
-        VStack(alignment: .leading, spacing: 4) {
-            switch link {
-            case .opening(let control):
-                ProgressView(control ? "Taking over…" : (model.state == .running ? "Opening the screen…" : "Starting the box…")).controlSize(.small)
-            case .watching: Text("Watching. Take over when the bot needs you, for example for a captcha.").font(.caption).foregroundStyle(.secondary)
-            case .controlling: Text("You have control. The bot’s browser waits until you return to watching; while it is paused, captchas pass more easily.").font(.caption).foregroundStyle(.secondary)
-            case .ended(let why): Text(why ?? "The screen connection ended.").font(.caption).foregroundStyle(.secondary)
-            case .idle: EmptyView()
-            }
-            if model.screenReachable {
-                BrowserBoxScreen(viewer: model.viewer)
-                    .aspectRatio(1280.0 / 800.0, contentMode: .fit)
-                    .frame(maxWidth: .infinity, minHeight: compact ? 160 : 300)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(link == .controlling ? Color.accentColor : AppColor.separator, lineWidth: link == .controlling ? 2 : 1) }
-                    .accessibilityLabel("Browser Box screen")
-            }
+        if let note = model.note {
+            Label(note, systemImage: "info.circle")
+                .font(.caption).foregroundStyle(.secondary)
         }
+        if shownInWindow {
+            VStack(spacing: 10) {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: 24)).foregroundStyle(.secondary)
+                Text("Shown in its floating window.")
+                    .font(.callout.weight(.medium))
+                if let openWindow {
+                    Button("Focus Window") { openWindow() }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+            .appleCard(padding: 12)
+        } else if model.state == .stopped {
+            VStack(spacing: 8) {
+                Image(systemName: "globe")
+                    .font(.system(size: 26)).foregroundStyle(.secondary)
+                Text("Browser Box is stopped")
+                    .font(.callout.weight(.medium))
+                Text("Start the box or let \(botName) open a page to see Chrome live here.")
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 22)
+            .appleCard(padding: 12)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                if model.screenReachable {
+                    let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    ZStack {
+                        Color(red: 0.08, green: 0.08, blue: 0.09)
+                        BrowserBoxScreen(viewer: model.viewer)
+                        if case .opening(let control) = link {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(control ? "Taking over…" : (model.state == .running ? "Opening the screen…" : "Starting the box…"))
+                                    .font(.callout.weight(.medium))
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        }
+                    }
+                    .aspectRatio(1280.0 / 800.0, contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: compact ? 168 : 340)
+                    .clipShape(shape)
+                    .overlay {
+                        shape.strokeBorder(
+                            link == .controlling ? Color.accentColor : AppColor.outline.opacity(0.6),
+                            lineWidth: link == .controlling ? 2 : 1
+                        )
+                    }
+                    .accessibilityLabel("Browser Box screen")
+                }
+                switch link {
+                case .watching:
+                    Label("Watching live · Take over when the bot needs you (e.g. a captcha).", systemImage: "eye")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .controlling:
+                    Label("You have control · Bot waits until you return to watching.", systemImage: "cursorarrow.click.2")
+                        .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
+                case .ended(let why):
+                    Label(why ?? "The screen connection ended.", systemImage: "wifi.slash")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .opening, .idle:
+                    EmptyView()
+                }
+            }
         }
     }
 
@@ -695,8 +857,8 @@ struct PasswordImportSheet: View {
             .font(.callout).fixedSize(horizontal: false, vertical: true)
         HStack {
             TextField("Search sites", text: $search).textFieldStyle(.roundedBorder)
-            Button("Select shown") { ticked.formUnion(shown.map(\.host)) }.disabled(running)
-            Button("None") { ticked = [] }.disabled(running)
+            Button("Select shown") { ticked.formUnion(shown.map(\.host)) }.buttonStyle(.appleSecondary).disabled(running)
+            Button("None") { ticked = [] }.buttonStyle(.appleSecondary).disabled(running)
         }.controlSize(.small)
         List(shown) { site in
             Toggle(isOn: Binding(get: { ticked.contains(site.host) }, set: { on in if on { ticked.insert(site.host) } else { ticked.remove(site.host) } })) {
@@ -714,8 +876,9 @@ struct PasswordImportSheet: View {
                 Text("Writing passwords into the box… This can take a few minutes.").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Cancel", role: .cancel) { close() }.keyboardShortcut(.cancelAction).disabled(running)
+            Button("Cancel", role: .cancel) { close() }.buttonStyle(.appleSecondary).keyboardShortcut(.cancelAction).disabled(running)
             Button("Import \(ticked.count) \(ticked.count == 1 ? "site" : "sites")…") { confirming = true }
+                .buttonStyle(.appleProminent)
                 .keyboardShortcut(.defaultAction).disabled(ticked.isEmpty || running || chosenRows.isEmpty)
         }
         .confirmationDialog("Import passwords for \(ticked.count) \(ticked.count == 1 ? "site" : "sites")?", isPresented: $confirming) {
@@ -738,8 +901,8 @@ struct PasswordImportSheet: View {
                 Button("Move CSV to Trash") {
                     do { try FileManager.default.trashItem(at: job.file, resultingItemURL: nil); trashed = true; failure = nil }
                     catch { failure = "Could not move the file to the Trash. Delete it in Finder." }
-                }.disabled(trashed)
-                Button("Done") { close() }.keyboardShortcut(.defaultAction)
+                }.buttonStyle(.appleSecondary).disabled(trashed)
+                Button("Done") { close() }.buttonStyle(.appleProminent).keyboardShortcut(.defaultAction)
             }
         }
     }

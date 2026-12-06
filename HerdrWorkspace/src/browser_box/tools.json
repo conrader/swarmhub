@@ -1122,6 +1122,51 @@
     "destructiveHint": false,
     "openWorldHint": true
    }
+  },
+  {
+   "name": "browser_fill_saved_login",
+   "description": "Fill a saved password from Chrome's password store into the visible password field on the current page without revealing the password. Origin-locked to the current page's exact origin and refuses to fill unless a visible password input is present. On 2-step or multi-account logins (such as Google, Microsoft, AWS, or Stripe), call without arguments to auto-fill or list available usernames for this origin, or pass username to pick one.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "username": {
+      "type": "string",
+      "description": "Optional saved username or email to select when multiple saved logins exist for this origin."
+     }
+    },
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Fill saved login",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "browser_narrate",
+   "description": "Show a concise status pill inside the Browser Box describing the current atomic step or form goal you are working on (for example, 'Signing into Google Cloud Console' or 'Filling OAuth consent screen'). Call when starting a meaningful step or form rather than on every individual click.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "status": {
+      "type": "string",
+      "description": "Short atomic description of what you are doing right now (e.g. 'Configuring OAuth redirect URI'). Pass an empty string to clear."
+     }
+    },
+    "required": [
+     "status"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Show live status in Browser Box",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
   }
  ]
 }

@@ -57,7 +57,7 @@ struct InfoPanel: View {
                         Label("Terminal", systemImage: "terminal").fixedSize()
                         Image(systemName: "terminal")
                     }
-                }.controlSize(.small).help("Show terminal in Details").accessibilityLabel("Show terminal in Details")
+                }.buttonStyle(.appleSecondary).controlSize(.small).help("Show terminal in Details").accessibilityLabel("Show terminal in Details")
             }
             Spacer(minLength: 4)
             Button { store.editingBot = bot } label: { Image(systemName: "gearshape").frame(width: 24, height: 24).contentShape(Rectangle()) }.buttonStyle(.plain).help(SimpleCopy.agentSettings).accessibilityLabel(SimpleCopy.agentSettings)
@@ -101,6 +101,7 @@ struct InfoPanel: View {
                 HerdrTeamActivity(bot: bot)
                 HerdrHelpersSection(bot: bot)
                 Button(store.startsHerdrHelpers(bot) ? "Helper instructions on" : "Helper instructions off") { store.editingBot = bot }
+                    .buttonStyle(.appleSecondary).controlSize(.small)
                     .help("Edit this bot’s helper instructions in Advanced settings")
             }.id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
         case .routines:
@@ -160,6 +161,7 @@ struct InfoPanel: View {
                 HerdrBotProjectsSection(bot: bot, quietWhenEmpty: true)
                 HerdrOverviewSection(bot: bot)
                 Button("Team activity", systemImage: AgentInfoTab.team.symbol) { store.openInfoTab(.team) }
+                    .buttonStyle(.appleSecondary).controlSize(.small)
                 HerdrActiveHelpersSection(bot: bot)
                 HerdrHelpersSection(bot: bot)
             }
@@ -181,7 +183,9 @@ struct InfoPanel: View {
                 Text("Groups").font(.headline)
                 ForEach(groups) { group in Button { store.open(group) } label: { Label(group.name, systemImage: "person.3") }.buttonStyle(.plain) }
             }
-            Button("New group with \(bot.name)…") { store.showingNewGroup = true }.disabled(bot.isReadOnlyArchive).padding(.top, 2)
+            Button("New group with \(bot.name)…") { store.showingNewGroup = true }
+                .buttonStyle(.appleSecondary).controlSize(.small)
+                .disabled(bot.isReadOnlyArchive).padding(.top, 2)
         }
     }
 }

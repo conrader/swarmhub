@@ -203,7 +203,7 @@ impl Workspace {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(command) = std::env::args_os().nth(1) {
         if command == "sign-in" {

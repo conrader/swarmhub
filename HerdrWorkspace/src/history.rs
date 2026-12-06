@@ -1032,6 +1032,12 @@ pub(crate) fn migrate(
         version = target;
     }
     crate::project_notes::prepare_search(db)?;
+    // Idempotent hot-path indexes for large journals (avoids full-table scans without changing user_version).
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS journal_launch_by_agent ON journal(agent, id DESC) WHERE launch_key IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS journal_parent_bot ON journal(parent_bot_id, id) WHERE parent_bot_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS journal_pending_by_profile ON journal(profile_id, core_id) WHERE state = 'pending';",
+    )?;
     Ok(())
 }
 

@@ -300,6 +300,8 @@ struct BrowserBoxServerBlock: View {
                 SettingBlock(title: "Browser Box") {
                     Text(problem).font(.callout).foregroundStyle(.orange)
                     Button("Retry") { Task { await model.load() } }
+                        .buttonStyle(.appleSecondary)
+                        .controlSize(.small)
                 }
                 .padding(.top, AppleMetrics.groupSpacing)
             }
@@ -487,11 +489,20 @@ struct BrowserBoxTurnOn: View {
     @ObservedObject var model: BrowserBoxSwitch
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("The Browser Box is off on this server.").font(.callout).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "globe").font(.title3).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Browser Box is off").font(.callout.weight(.semibold))
+                    Text("Turn it on to give this bot its own isolated Chrome with live viewing and takeover.").font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Button("Turn on…") { Task { await model.turn(on: true) } }
+                .buttonStyle(.appleProminent)
                 .controlSize(.small)
                 .disabled(model.busy)
         }
+        .appleCard(padding: 12)
     }
 }

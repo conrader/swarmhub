@@ -173,7 +173,8 @@ struct MoreInfoSections: View {
                     Image(systemName: "chevron.down").font(.caption2)
                 }.lineLimit(1)
             }
-            .controlSize(.small).fixedSize()
+            .buttonStyle(.appleSecondary)
+            .controlSize(.mini).fixedSize()
             .help("Model, team, skills and media")
             .accessibilityLabel(tabs.contains(.overview) ? "Details section" : "More Details sections")
             .accessibilityAddTraits(tabs.contains(selection) ? .isSelected : [])

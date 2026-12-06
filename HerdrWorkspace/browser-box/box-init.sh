@@ -161,10 +161,21 @@ for _ in $(seq 1 1200); do
 done
 [ -n "$chrome_up" ] || { echo "box-init: Chrome did not open its DevTools port within 120 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 
+# Start the local CDP visual overlay & blind saved-login proxy (127.0.0.1:9223 -> 9222, control :9224).
+node --no-warnings /opt/swarmhub/cdp-visual.mjs &
+pids+=($!)
+visual_up=""
+for _ in $(seq 1 100); do
+  (exec 3<>/dev/tcp/127.0.0.1/9223) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/9224) 2>/dev/null && { visual_up=1; break; }
+  sleep 0.1
+done
+[ -n "$visual_up" ] || { echo "box-init: cdp-visual did not open its ports within 10 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
+
 socat TCP-LISTEN:5902,bind="$BOX_IP",range="$DOOR_IP"/32,fork,reuseaddr \
-  EXEC:"/usr/local/bin/playwright-mcp --caps vision --cdp-endpoint http\://127.0.0.1\:9222" &  # socat needs ':' escaped
-# `--caps vision` adds the mouse tools, browser_mouse_wheel among them: it scrolls the panel under the
-# mouse (a sidebar menu), which no other tool does.
+  EXEC:"node --no-warnings /opt/swarmhub/mcp-proxy.mjs" &
+# mcp-proxy wraps `playwright-mcp --caps vision --cdp-endpoint http://127.0.0.1:9223` and adds
+# `browser_fill_saved_login` and `browser_narrate`. `--caps vision` adds the mouse tools,
+# browser_mouse_wheel among them: it scrolls the panel under the mouse (a sidebar menu).
 pids+=($!)
 
 wait -n

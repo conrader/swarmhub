@@ -100,12 +100,40 @@ struct Report {
 }
 
 impl Report {
-    /// The report and what the bot wrote before it.
+    /// The report and what the bot wrote before it (plain trailing JSON line or trailing ```json fence).
     fn read(reply: &str) -> Option<(Self, String)> {
         let text = reply.trim();
         let start = text.rfind('\n').map_or(0, |at| at + 1);
-        let report: Self = serde_json::from_str(text[start..].trim()).ok()?;
-        (!report.did.trim().is_empty()).then(|| (report, text[..start].trim().to_owned()))
+        let last = text[start..].trim();
+        if let Ok(report) = serde_json::from_str::<Self>(last) {
+            return (!report.did.trim().is_empty()).then(|| (report, text[..start].trim().to_owned()));
+        }
+        if last.len() >= 3 && last.chars().all(|c| c == '`') {
+            let ticks = last.len();
+            let before_close = text[..start].trim_end_matches(['\r', '\n']);
+            let mut cursor = before_close.len();
+            while cursor > 0 {
+                let line_start = before_close[..cursor].rfind('\n').map_or(0, |at| at + 1);
+                let line = before_close[line_start..cursor].trim();
+                let open_ticks = line.chars().take_while(|&c| c == '`').count();
+                if open_ticks >= ticks {
+                    let lang = line[open_ticks..].trim();
+                    if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
+                        let body = before_close[cursor..].trim();
+                        if let Ok(report) = serde_json::from_str::<Self>(body) {
+                            return (!report.did.trim().is_empty())
+                                .then(|| (report, before_close[..line_start].trim().to_owned()));
+                        }
+                    }
+                    break;
+                }
+                if line_start == 0 {
+                    break;
+                }
+                cursor = line_start - 1;
+            }
+        }
+        None
     }
 }
 

@@ -27,6 +27,8 @@ const MAX_ATTACHMENTS: usize = 16;
 const MAX_ATTACHMENT_CHARS: usize = 512;
 /// A step that was typed and has no reply after this long pauses the goal.
 const STEP_MS: i64 = 3_600_000;
+/// Minimum pause between consecutive autonomous goal steps so a goal cannot rapid-fire spin.
+const STEP_COOLDOWN_MS: i64 = 30_000;
 const SEEN: usize = 32;
 /// Said when a goal stalls on a number its steps did not move: the goal may need another kind of target.
 pub(crate) const FLAT_HINT: &str = "The measured number did not move. If other people move it, days after the work \
@@ -105,12 +107,41 @@ struct Report {
 }
 
 impl Report {
-    /// The report and what the bot wrote before it.
+    /// The report and what the bot wrote before it (plain trailing JSON line or trailing ```json fence).
     fn read(reply: &str) -> Option<(Self, String)> {
         let text = reply.trim();
         let start = text.rfind('\n').map_or(0, |at| at + 1);
-        let report: Self = serde_json::from_str(text[start..].trim()).ok()?;
-        (!report.evidence.trim().is_empty()).then(|| (report, text[..start].trim().to_owned()))
+        let last = text[start..].trim();
+        if let Ok(report) = serde_json::from_str::<Self>(last) {
+            return (!report.evidence.trim().is_empty()).then(|| (report, text[..start].trim().to_owned()));
+        }
+        // Accept a trailing ```json ... ``` fenced report so agents that fence JSON do not trigger retries.
+        if last.len() >= 3 && last.chars().all(|c| c == '`') {
+            let ticks = last.len();
+            let before_close = text[..start].trim_end_matches(['\r', '\n']);
+            let mut cursor = before_close.len();
+            while cursor > 0 {
+                let line_start = before_close[..cursor].rfind('\n').map_or(0, |at| at + 1);
+                let line = before_close[line_start..cursor].trim();
+                let open_ticks = line.chars().take_while(|&c| c == '`').count();
+                if open_ticks >= ticks {
+                    let lang = line[open_ticks..].trim();
+                    if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
+                        let body = before_close[cursor..].trim();
+                        if let Ok(report) = serde_json::from_str::<Self>(body) {
+                            return (!report.evidence.trim().is_empty())
+                                .then(|| (report, before_close[..line_start].trim().to_owned()));
+                        }
+                    }
+                    break;
+                }
+                if line_start == 0 {
+                    break;
+                }
+                cursor = line_start - 1;
+            }
+        }
+        None
     }
 }
 
@@ -210,6 +241,10 @@ fn read_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
 }
 
 fn save(ctx: &Ctx<'_>, goal: &Goal) -> rusqlite::Result<()> {
+    save_at(ctx, goal, ctx.now)
+}
+
+fn save_at(ctx: &Ctx<'_>, goal: &Goal, updated_ms: i64) -> rusqlite::Result<()> {
     ctx.db.execute(
         "UPDATE bot_goals SET state=?2,pause=?3,iteration=?4,detail=?5,best=?6,attempt=?7,outbox=?8,tries=?9,
                 stalls=?10,seen=?11,spent_usd=?12,baseline_spend_usd=?13,updated_ms=?14,format_retried=?15 WHERE id=?1",
@@ -227,7 +262,7 @@ fn save(ctx: &Ctx<'_>, goal: &Goal) -> rusqlite::Result<()> {
             serde_json::to_string(&goal.seen).unwrap_or_else(|_| "[]".into()),
             goal.spent_usd,
             goal.baseline_spend_usd,
-            ctx.now,
+            updated_ms,
             goal.format_retried
         ],
     )?;
@@ -679,7 +714,8 @@ pub(crate) fn resume(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<Option<Goal>>
     goal.pause = None;
     goal.stalls = 0;
     goal.seen.clear();
-    save(ctx, &goal)?;
+    // Explicit human resume skips the inter-step pacing cooldown.
+    save_at(ctx, &goal, ctx.now.saturating_sub(STEP_COOLDOWN_MS))?;
     Ok(Some(goal))
 }
 
@@ -695,7 +731,7 @@ pub(crate) fn person_answered(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<()> 
             .chars()
             .take(DETAIL_CHARS)
             .collect();
-        save(ctx, &goal)?;
+        save_at(ctx, &goal, ctx.now.saturating_sub(STEP_COOLDOWN_MS))?;
     }
     Ok(())
 }
@@ -722,6 +758,10 @@ pub(crate) fn advance(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
             |row| row.get(0),
         )?;
         if waiting {
+            continue;
+        }
+        // Pace consecutive autonomous steps so a goal cannot rapid-fire spin when waiting on external work.
+        if goal.iteration > 0 && ctx.now.saturating_sub(goal.updated_ms) < STEP_COOLDOWN_MS {
             continue;
         }
         if let Some(budget) = goal.budget_usd {
@@ -1474,5 +1514,38 @@ mod tests {
         let summary = status_text(&f.history.db().unwrap(), &f.bot).unwrap();
         assert!(summary.contains("Budget: $2.25 / $2.00 USD (this goal)"));
         assert!(summary.contains("Attachments: /work/deploy.log, checklist.md"));
+    }
+
+    #[test]
+    fn fenced_json_report_settles_without_retry_and_pacing_prevents_spin() {
+        let f = Fixture::new();
+        f.at(NOON, |ctx| start(ctx, &f.bot, "Ship release", Some(5))).unwrap();
+        // Step 1 fires immediately on start.
+        assert_eq!(f.at(NOON, advance), 1);
+        let (_, token) = f.typed(NOON);
+        // Agent wraps its JSON report inside a ```json fence: accepted directly with no format retry.
+        f.replies(
+            NOON + MINUTE,
+            &format!(
+                "Built the artifacts.\n```json\n{{\"iteration\":\"{token}\",\"outcome\":\"progress\",\"evidence\":\"Built macOS and Linux binaries\"}}\n```"
+            ),
+        );
+        assert_eq!(f.goal().state, "queued");
+        assert!(pending(&f.history).is_empty(), "no format-retry prompt queued");
+        assert_eq!(lines(&f.history, "Infra", "said").last().unwrap().1, "Built the artifacts.");
+
+        // Consecutive step waits for STEP_COOLDOWN_MS (30s) so a goal cannot rapid-fire spin.
+        assert_eq!(f.at(NOON + MINUTE + 15_000, advance), 0);
+        assert_eq!(f.at(NOON + MINUTE + STEP_COOLDOWN_MS, advance), 1);
+        let (_, token2) = f.typed(NOON + MINUTE + STEP_COOLDOWN_MS);
+        f.replies(
+            NOON + 2 * MINUTE,
+            &format!(r#"{{"iteration":"{token2}","outcome":"blocked","evidence":"Approve deploy?"}}"#),
+        );
+        assert_eq!(f.goal().state, "waiting");
+
+        // Explicit resume bypasses cooldown immediately.
+        f.at(NOON + 2 * MINUTE + 1_000, |ctx| resume(ctx, &f.bot.id));
+        assert_eq!(f.at(NOON + 2 * MINUTE + 1_000, advance), 1);
     }
 }

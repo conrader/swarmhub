@@ -73,7 +73,9 @@ struct HerdrApprovalReview: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: 140).fixedSize(horizontal: false, vertical: true)
             if let inspect {
-                Button("Inspect \(tool) request", action: inspect).controlSize(.small)
+                Button("Inspect \(tool) request", action: inspect)
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
                     .help("Show full arguments and enable decision shortcuts for this request.")
             }
             if let reviewer = request.reviewer {
@@ -88,9 +90,10 @@ struct HerdrApprovalReview: View {
                 }.accessibilityIdentifier("approval.commandReview")
             }
             LibraryFlow {
-                if openInboxChat == nil { allowOnce } else { deny }
+                if openInboxChat == nil { allowOnce.buttonStyle(.appleProminent) } else { deny }
                 if request.canRememberCommandHour == true {
                     Button("Allow here for 1 hour") { respond(.rememberCommandHour) }
+                        .buttonStyle(.appleSecondary)
                         .help("Allow this exact command for this bot and folder for one hour.")
                 }
                 if request.canRememberCommand == true {
@@ -98,14 +101,15 @@ struct HerdrApprovalReview: View {
                     Button { respond(.rememberCommand) } label: {
                         Text(verbatim: label).lineLimit(2).truncationMode(.middle)
                     }
+                        .buttonStyle(.appleSecondary)
                         .help("Save this exact command for this bot and folder. Revoke it in Details → Approvals.")
                 }
                 if openInboxChat != nil {
-                    allowOnce.buttonStyle(.borderedProminent)
+                    allowOnce.buttonStyle(.appleProminent)
                 } else {
                     deny
                 }
-            }.disabled(busy)
+            }.controlSize(.small).disabled(busy)
             if let error { Text(error).font(.caption).foregroundStyle(AppColor.caution) }
         }
     }
@@ -117,6 +121,7 @@ struct HerdrApprovalReview: View {
 
     private var deny: some View {
         Button("Deny") { respond(.deny) }
+            .buttonStyle(.appleDestructive)
             .keyboardShortcut(keyboardDecisions ? KeyboardShortcut(.delete, modifiers: .command) : nil)
     }
 
@@ -204,7 +209,7 @@ struct HerdrCommandRules: View {
                                 error = nil
                             } catch { self.error = error.localizedDescription }
                         }
-                    }
+                    }.buttonStyle(.appleDestructive).controlSize(.small)
                 }
             }
             if let error { Text(error).font(.caption).foregroundStyle(AppColor.caution) }

@@ -444,4 +444,28 @@ extension DraftReviewCardTests {
         #expect(restored.turns.nextMessages.isEmpty && source.metadata["draftSent.0"] == "1")
         #expect(!restored.performCardAction(target: target, sourceID: card.id, index: 0, expected: block))
     }
+
+    @Test func draftCardQuoteAndMachineGoalReportsRenderHumanTextInsteadOfRawJSON() throws {
+        let draft = DraftCard(to: "Maya", subject: nil, body: "See you at 3pm.", channel: "WhatsApp")
+        let fields = try #require(draft.approvedFields)
+        let reply = ChatMessage(
+            role: .user,
+            content: "Send it",
+            metadata: [ChoiceReply.cardKey: "draftSent.0", ChoiceReply.quoteKey: fields]
+        )
+        #expect(reply.displayedChoiceQuote == draft.copyText)
+        #expect(reply.displayedChoiceQuote?.contains("{\"") != true)
+
+        let withProse = "Deployed the update.\n" + #"{"iteration":"11111111-1111-1111-1111-111111111111","outcome":"complete","evidence":"Deployed v0.8.159"}"#
+        #expect(SwarmhubBlock.visibleText(withProse) == "Deployed the update.")
+
+        let fencedOnly = "```json\n" + #"{"iteration":"11111111-1111-1111-1111-111111111111","outcome":"progress","evidence":"Built Linux binary"}"# + "\n```"
+        #expect(SwarmhubBlock.visibleText(fencedOnly) == "Built Linux binary")
+
+        let missionOnly = #"{"cycle":"22222222-2222-2222-2222-222222222222","outcome":"progress","did":"Triaged 3 alerts"}"#
+        #expect(SwarmhubBlock.visibleText(missionOnly) == "Triaged 3 alerts")
+
+        let normalJson = "Here is the config:\n```json\n{\"port\":8080,\"debug\":true}\n```"
+        #expect(SwarmhubBlock.visibleText(normalJson) == normalJson)
+    }
 }

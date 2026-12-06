@@ -22,8 +22,8 @@ RUN mkdir -p /etc/opt/chrome/policies/managed /opt/swarmhub \
  && install -d -o 10001 -g 10001 -m 0700 /profile
 
 COPY policy.json /etc/opt/chrome/policies/managed/swarmhub.json
-COPY box-init.sh door.mjs /opt/swarmhub/
-RUN chmod 0755 /opt/swarmhub/box-init.sh /opt/swarmhub/door.mjs
+COPY box-init.sh door.mjs cdp-visual.mjs mcp-proxy.mjs /opt/swarmhub/
+RUN chmod 0755 /opt/swarmhub/box-init.sh /opt/swarmhub/door.mjs /opt/swarmhub/cdp-visual.mjs /opt/swarmhub/mcp-proxy.mjs
 
 USER 10001:10001
 ENV HOME=/home/browser

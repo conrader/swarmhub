@@ -63,7 +63,7 @@ struct SoftwareUpdatePane: View {
                 HeroHeader(title: summary.headline, detail: Self.detail(summary, servers: servers.map(\.name))) { UpdateMark(summary: summary) }
                 HStack(spacing: 10) {
                     if let action = summary.action { Button(action) { updateAll(summary) }.buttonStyle(.appleProminent).controlSize(.large).keyboardShortcut(.defaultAction) }
-                    Button("Check Now") { checkNow() }.controlSize(.large).disabled(summary.isChecking || summary.isWorking || app.checking)
+                    Button("Check Now") { checkNow() }.buttonStyle(.appleSecondary).controlSize(.large).disabled(summary.isChecking || summary.isWorking || app.checking)
                 }
             }.frame(maxWidth: .infinity)
 
@@ -163,7 +163,7 @@ private struct UpdateMark: View {
                 Group {
                     if summary.isChecking || summary.isWorking { ProgressView().controlSize(.small).padding(5).background(.regularMaterial, in: Circle()) }
                     else if summary.updates > 0 { badge("arrow.down.circle.fill", AppColor.sky) }
-                    else if summary.needsHand > 0 { badge("exclamationmark.circle.fill", AppColor.clay) }
+                    else if summary.needsHand > 0 || summary.headline == "Could not check for updates" { badge("exclamationmark.circle.fill", AppColor.clay) }
                     else if summary.headline == "Everything is up to date" { badge("checkmark.circle.fill", AppColor.sage) }
                 }.offset(x: 4, y: 4)
             }.accessibilityHidden(true)
@@ -196,7 +196,7 @@ private struct ServerUpdateCard: View {
                 if !stale.isEmpty {
                     HStack(spacing: 8) {
                         Text("Herdr on \(stale.joined(separator: ", ")) needs an update.").font(.callout).fixedSize(horizontal: false, vertical: true)
-                        Button("Update Herdr", action: updateCore).controlSize(.small).disabled(state.isBusy)
+                        Button("Update Herdr", action: updateCore).buttonStyle(.appleSecondary).controlSize(.small).disabled(state.isBusy)
                     }
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -204,13 +204,18 @@ private struct ServerUpdateCard: View {
                 if state.isBusy { ProgressView().controlSize(.small) }
                 else if state.installable != nil { Button("Update", action: update).buttonStyle(.appleProminent) }
                 else if good { Image(systemName: "checkmark.circle.fill").font(.system(size: 20)).foregroundStyle(AppColor.good).accessibilityLabel("Up to date") }
-                else if warns { Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 17)).foregroundStyle(AppColor.caution).accessibilityLabel("Needs attention") }
+                else if warns {
+                    Button("Retry", action: check).buttonStyle(.appleSecondary).controlSize(.small)
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 17)).foregroundStyle(AppColor.caution).accessibilityLabel("Needs attention")
+                }
                 Menu {
                     Button("Check Again", action: check)
-                    Button("Update Herdr Core", action: updateCore)
-                    if canGoBack, let from = state.bridge?.version { Button("Go Back from Workspace \(from)", action: goBack) }
+                    if state.reached {
+                        Button("Update Herdr Core", action: updateCore)
+                        if canGoBack, let from = state.bridge?.version { Button("Go Back from Workspace \(from)", action: goBack) }
+                    }
                 } label: { Image(systemName: "ellipsis.circle").font(.system(size: 16)) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(state.isBusy || !state.reached).accessibilityLabel("More for \(server.name)")
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().disabled(state.isBusy).accessibilityLabel("More for \(server.name)")
             }
         }.appleCard(padding: 12)
     }

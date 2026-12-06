@@ -56,8 +56,11 @@ struct HerdrBotRequestCard: View {
                                 FoldedWords(text: bot.persona == Bot.defaultPersona ? "No special instructions." : bot.persona, name: "instructions")
                             }
                             Spacer()
-                            Button("Remove", role: .destructive) { store.removeHerdrBot(bot, createdBy: manager) }.help("Deletes \(bot.name) and its chat, and ends its agent")
+                            Button("Remove", role: .destructive) { store.removeHerdrBot(bot, createdBy: manager) }
+                                .buttonStyle(.appleDestructive).controlSize(.small)
+                                .help("Deletes \(bot.name) and its chat, and ends its agent")
                             Button("Keep") { store.keepHerdrBot(bot) }
+                                .buttonStyle(.appleSecondary).controlSize(.small)
                         }
                     }
                 }
@@ -100,15 +103,16 @@ struct HerdrBotRequestCard: View {
                             if creating.contains(item.id) { ProgressView().controlSize(.small) }
                             else {
                                 Button("Dismiss") { store.refuseHerdrBot(item, manager: manager) }
+                                    .buttonStyle(.appleSecondary).controlSize(.small)
                                     .accessibilityLabel(inInbox ? "Dismiss proposal for " + item.request.name : "Dismiss")
                                 if !item.taken {
                                     Button(runtime.map { "Create with " + $0.label } ?? "Create") { create(item, runtime: runtime) }
-                                        .buttonStyle(.appleProminent)
+                                        .buttonStyle(.appleProminent).controlSize(.small)
                                         .disabled(item.request.sessionCapCents == 0 || (sensitive && runtime == nil))
                                         .accessibilityLabel("Create " + item.request.name + (runtime.map { " with " + $0.label } ?? ""))
                                     if sensitive, runtime == nil, item.request.documentReadOnly != true, item.request.sessionCapCents == nil {
                                         if case .checking = review { ProgressView().controlSize(.small) }
-                                        else { Button("Check again") { review = .checking; retry += 1 } }
+                                        else { Button("Check again") { review = .checking; retry += 1 }.buttonStyle(.appleSecondary).controlSize(.small) }
                                     }
                                 }
                             }
