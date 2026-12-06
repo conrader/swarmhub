@@ -1130,7 +1130,7 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
-               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
+               "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
                "remote_hosts":remote_hosts(),
                "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),

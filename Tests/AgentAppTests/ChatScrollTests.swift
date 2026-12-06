@@ -453,3 +453,28 @@ import SwiftUI
     _ = model.open(chat, shown: [row])
     #expect(!model.returnsToNewest(chat), "the chat opens at its newest anyway")
 }
+
+@MainActor @Test func pendingSendTakesPrecedenceOverUnreadOpeningWhenOpeningChat() {
+    let rows = (0..<10).map { ChatMessage(role: .assistant, content: "row \($0)", createdAt: Date(timeIntervalSince1970: Double($0) * 10)) }
+    let model = ChatScrollModel(), chat = UUID(), viewport = ChatViewport()
+    // Answering an approval from Needs Attention marks a send, then opening the chat records an unread anchor.
+    model.personSent(chat)
+    model.opensUnread(chat, at: .init(rows[2]))
+    viewport.show(chat, order: rows.map(\.id), model: model, rows: rows)
+    #expect(viewport.destination == .latest)
+    #expect(model.open(chat, shown: rows.map(\.id), unread: rows[2].id) == .newest)
+    #expect(!model.returnsToNewest(chat))
+}
+
+@MainActor @Test func sendAsNextMessageMarksChatScrollPersonSent() {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Worker", backend: .mock)
+    let bubble = ChatMessage(role: .user, content: "Follow up", metadata: [SteerKey.steer: "failed"])
+    bot.messages = [bubble]
+    store.bots = [bot]
+    // Simulate a running turn so sendAsNextMessage queues rather than dispatching immediately.
+    let turn = store.beginTurn(in: bot, bot: bot, assistant: ChatMessage(role: .assistant, content: "", isStreaming: true))
+    defer { store.endTurn(turn.token) }
+    #expect(store.sendAsNextMessage(bubble))
+    #expect(store.chatScroll.returnsToNewest(bot.id))
+}

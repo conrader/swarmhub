@@ -46,14 +46,22 @@ extension ChoiceFallback {
 extension AppStore {
     /// Whether the workspace server of the bot a card belongs to sends the card's default when nobody answers.
     /// An older (or not yet checked) server does not: the card then promises no countdown.
-    func serverAnswersChoiceDefaults(_ target: ConversationActionTarget?) -> Bool {
-        (serverLevel(target) ?? 0) >= ChoiceFallback.serverLevel
+    /// Only direct bot chats support server-sent choice defaults; group chats keep default delivery gated off.
+    func serverAnswersChoiceDefaults(_ target: ConversationActionTarget?, updates: SoftwareUpdateModel = .shared) -> Bool {
+        guard case .bot? = target else { return false }
+        return (serverLevel(target, updates: updates) ?? 0) >= ChoiceFallback.serverLevel
     }
 
-    /// The API level of the workspace server of the bot a card belongs to, once checked.
-    func serverLevel(_ target: ConversationActionTarget?) -> Int? {
-        guard case .bot(let botID)? = target, let bot = bots.first(where: { $0.id == botID }), bot.backend == .herdr else { return nil }
-        return SoftwareUpdateModel.shared.state(for: herdrServer(for: bot)).bridge?.api
+    /// The API level of the workspace server of the bot a card belongs to (direct or group author), once checked.
+    func serverLevel(_ target: ConversationActionTarget?, updates: SoftwareUpdateModel = .shared) -> Int? {
+        let botID: UUID
+        switch target {
+        case .bot(let id): botID = id
+        case .group(_, let id): botID = id
+        case nil: return nil
+        }
+        guard let bot = bots.first(where: { $0.id == botID }), bot.backend == .herdr else { return nil }
+        return updates.state(for: herdrServer(for: bot)).bridge?.api
     }
 
     /// Shows a default the server sent for the person as their answer to the card: the row a click makes (same
