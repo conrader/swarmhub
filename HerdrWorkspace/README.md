@@ -108,7 +108,9 @@ change only when it can verify the original daemon and finds no workspace
 containers, networks, profiles, or cleanup journal entries that still use it.
 Disabling preserves profiles. Restore the original daemon to use those profiles
 or finish cleanup. If a named context was retargeted, restore its original socket
-for normal use. Cleanup uses the saved socket and verifies its daemon identity.
+for normal use. Cleanup uses the saved socket. Each Docker CLI connection verifies the daemon’s
+identity and security mode on the same stream before sending commands. A socket
+that cannot keep that verified HTTP connection open is refused.
 
 Settings → Servers → Browser Box shows the workspace data directory and the
 command for choosing a Docker context on the server. For rootful Docker, the
@@ -117,22 +119,49 @@ when applying the approval. Docker retains its usual registry authentication
 through the saved config directory. Credential helpers must be available to the
 service account.
 
-**Before upgrading a workspace that used TCP, SSH, or Docker TLS**, keep the prior
-server binary, original Docker environment and workspace directory available.
-Use that version against the original daemon to disable Browser Box, finish any
-pending cleanup, and back up the profiles before attempting to move them to a
-local Unix socket. If an upgrade has already happened, use the prior version
-with the same workspace data and original Docker environment for those steps.
-The new version refuses unverified legacy bindings and preserves the saved
-selection and journal. Keep the existing deployment on the prior version until
-the migration can be verified.
+**Recovering a TCP, SSH, or Docker TLS binding.** Use the exact last
+`swarmhub-herdr` executable known to work with that workspace and daemon.
+Preserve its path and SHA-256 digest before upgrading. An executable with the
+same reported version may contain different code. Preserve the service account,
+effective data and config roots, Docker context or host, Docker config and TLS or
+SSH material, and any credential-helper paths.
+
+1. Stop the workspace service and keep it stopped during recovery. Confirm there
+   is no other bridge using the data directory. Back up the entire workspace data
+   directory, including SQLite sidecar files, Browser Box settings, the cleanup
+   journal, and workspace ownership files. Back up the service configuration and
+   any browser profile data on the original daemon before making changes.
+2. Before upgrading, run the exact compatible executable under that service
+   account with the original Docker environment and the same workspace roots.
+   Run `service browser disable` and verify that cleanup completes on the
+   original daemon. Disabling preserves browser profiles.
+3. If an upgrade has already modified the workspace, keep a stopped backup of
+   the current state and restore the matching pre-upgrade backup before opening
+   it with the older executable. Rolling back just the binary can expose it to
+   a newer database schema. If the exact binary or matching backup is missing,
+   keep the deployment stopped and preserve the evidence for recovery.
+4. Keep ownership files, daemon fingerprints, and cleanup records intact.
+   A TCP, SSH, or TLS binding cannot be cut over to a Unix socket in the same
+   workspace by this release. Use the compatible deployment for continued
+   access to those profiles.
+
+**Finding the effective service roots.** On Linux, use the data path shown in
+**Settings → Servers → Browser Box** or read the running service's configuration
+as its user. For a systemd user unit, inspect the actual unit and drop-ins with
+`systemctl --user cat UNIT`. Confirm the effective environment of its running
+main process if the manager supplies variables or the unit uses environment files.
+Inspect only `SWARMHUB_DATA_DIR`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, and `HOME`
+when resolving workspace roots. The data root is `SWARMHUB_DATA_DIR`, else
+`$XDG_STATE_HOME/swarmhub-herdr`, else `$HOME/.local/state/swarmhub-herdr`.
+The config root is the absolute `XDG_CONFIG_HOME` or `$HOME/.config`.
+Record both before stopping the unit. Use the service's roots and account when
+running the recovery CLI.
 
 New launchd and Linux user services pin the workspace data and config roots.
 macOS `service remove` gets those roots from the installed job and preserves the
 installed files if browser cleanup fails. Before removing a Linux unit, run
-`swarmhub-herdr service browser disable` with `SWARMHUB_DATA_DIR` set to the
-running service's data root and wait for cleanup to succeed. For existing Linux
-units, use the Browser Box status in the app to confirm that root.
+`swarmhub-herdr service browser disable` against its effective data root and wait
+for cleanup to succeed.
 
 ### First-time questions
 

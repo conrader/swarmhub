@@ -2,6 +2,7 @@
 //! This file holds the per-server setting and the shared secrets; `runtime` talks to the container CLI.
 
 mod cleanup;
+mod docker_transport;
 pub(crate) mod chrome;
 pub(crate) mod relay;
 mod routes;
@@ -477,10 +478,10 @@ fn runtime_unavailable(set: &Settings) -> String {
     if set.docker.is_some() {
         return "The saved Docker CLI is unavailable. Restore it at its original path to access the workspace’s browser resources.".into();
     }
-    match set.runtime {
-        Some(kind) => format!("The browser box was turned on for {}, which is no longer on this server. Run `swarmhub-herdr service browser enable` again.", setup::name(kind)),
-        None => NO_RUNTIME.to_string(),
+    if setup::needs_legacy_recovery(set) {
+        return setup::LEGACY_MIGRATION.into();
     }
+    NO_RUNTIME.to_string()
 }
 
 async fn verify_runtime(runtime: &Runtime, set: &Settings) -> Result<(), String> {
@@ -866,7 +867,7 @@ impl Boxes {
         let (child, runtime) = match self.chrome_spawn.get() {
             Some(spawn) => (
                 spawn(&chrome::endpoint::socket_path(data))
-                    .map_err(|e| could_not_start(e.to_string()))?,
+                    .map_err(|e| could_not_start(e.to_string()))?.into(),
                 None,
             ),
             None => {
@@ -918,7 +919,7 @@ impl Boxes {
             session,
         };
         let child = tool.child.as_mut().expect("just set");
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(mut stdin), Some(stdout)) = (child.child.stdin.take(), child.child.stdout.take()) else {
             return Err(could_not_start("the tool has no stdin or stdout.".into()));
         };
         let first = format!("{}\n", tool.secret);
@@ -1216,7 +1217,7 @@ impl Drop for Held {
 /// closed, then removes it, unless the bot has a newer tool by then: the CLI's death alone does not stop a
 /// `run -i` container.
 pub(crate) struct ChromeTool {
-    child: Option<tokio::process::Child>,
+    child: Option<runtime::RuntimeChild>,
     secret: String,
     boxes: Arc<Boxes>,
     data: PathBuf,
@@ -1261,7 +1262,7 @@ impl Drop for ChromeTool {
             self.session.take(),
         );
         handle.spawn(async move {
-            let _ = tokio::time::timeout(CHROME_TOOL_EXIT, child.wait()).await;
+            let _ = tokio::time::timeout(CHROME_TOOL_EXIT, child.child.wait()).await;
             drop(child);
             // Under the bot's start lock: a newer tool's start (which takes the same name) is never removed.
             let lock = boxes.start_lock(&bot);

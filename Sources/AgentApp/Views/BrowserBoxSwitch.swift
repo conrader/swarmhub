@@ -195,10 +195,14 @@ struct BrowserBoxServerBlock: View {
                     if let advice = status.installAdvice, !status.enabled {
                         Text(advice).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
-                    if let why = status.isolationProblem, status.runtime != nil || status.workspaceData == nil {
+                    if let why = status.isolationProblem, status.runtime != nil || status.install == nil || status.workspaceData == nil {
                         Text(BrowserBox.inAppWords(why)).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                     }
-                    if let data = status.workspaceData, !status.enabled {
+                    if let data = status.workspaceData, status.legacyRecovery {
+                        Text("Workspace data directory for recovery: \(data)")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
+                    if let data = status.workspaceData, !status.enabled, !status.legacyRecovery {
                         DisclosureGroup("Choose a Docker context on the server") {
                             Text("As the account running this server, set SWARMHUB_DATA_DIR to \(data) and run swarmhub-herdr service browser enable --docker-context NAME. Then refresh this status.")
                                 .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)

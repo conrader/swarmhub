@@ -299,6 +299,7 @@ extension HerdrClient {
         let daemon: String?
         let dockerTarget: String?
         let workspaceData: String?
+        let legacyRecovery: Bool
         /// nil when boxes are isolated; otherwise the server's reason they can't be.
         let isolationProblem: String?
         let image: String?
@@ -313,6 +314,7 @@ extension HerdrClient {
             case enabled, runtime, rootless, isolates, image, install, bot, daemon
             case dockerTarget = "docker_target"
             case workspaceData = "workspace_data"
+            case legacyRecovery = "legacy_recovery"
         }
 
         init(from decoder: Decoder) throws {
@@ -323,6 +325,7 @@ extension HerdrClient {
             daemon = try c.decodeIfPresent(String.self, forKey: .daemon)
             dockerTarget = try c.decodeIfPresent(String.self, forKey: .dockerTarget)
             workspaceData = try c.decodeIfPresent(String.self, forKey: .workspaceData)
+            legacyRecovery = try c.decodeIfPresent(Bool.self, forKey: .legacyRecovery) ?? false
             image = try c.decodeIfPresent(String.self, forKey: .image)
             install = try c.decodeIfPresent(String.self, forKey: .install)
             bot = try c.decodeIfPresent(String.self, forKey: .bot)

@@ -1,5 +1,5 @@
 //! Container runtime adapters. The argv builders are pure; `exec` runs one of them.
-use super::Secrets;
+use super::{Secrets, docker_transport::Transport};
 pub(super) use resources::CHROME_SESSION;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -63,14 +63,6 @@ impl DockerTarget {
 impl DockerSelection {
     pub(super) fn description(&self) -> String {
         format!("{} ({})", self.context, self.host)
-    }
-
-
-    fn select(&self, command: &mut tokio::process::Command) {
-        docker_config(command, &self.config);
-        // A named context is mutable. All daemon commands must use the inspected socket
-        // directly, with the same Docker config for image registry credentials.
-        DockerTarget::Host(self.host.clone()).select(command);
     }
 }
 
@@ -345,10 +337,14 @@ async fn docker_identity(selection: &DockerSelection) -> Result<(bool, String), 
         return Err(bad_info);
     }
     let options: Vec<String> = serde_json::from_str(options).map_err(|_| bad_info)?;
+    Ok(identity(selection, id, &options))
+}
+
+fn identity(selection: &DockerSelection, id: &str, options: &[String]) -> (bool, String) {
     let rootless = options
         .iter()
         .any(|option| option.split(',').any(|entry| entry == "name=rootless"));
-    Ok((rootless, daemon_fingerprint(&selection.context, &selection.host, id, rootless)))
+    (rootless, daemon_fingerprint(&selection.context, &selection.host, id, rootless))
 }
 
 fn daemon_fingerprint(context: &str, host: &str, id: &str, rootless: bool) -> String {
@@ -717,20 +713,21 @@ impl Runtime {
     /// Starts a long-running command (`run_chrome_tool`) with its stdin and stdout piped and stderr dropped,
     /// on the same Docker endpoint as `exec`. Dropping the child kills the CLI; a `run -i` container outlives
     /// that, so the caller removes it too.
-    pub(crate) async fn spawn(&self, args: Vec<OsString>) -> std::io::Result<tokio::process::Child> {
+    pub(crate) async fn spawn(&self, args: Vec<OsString>) -> std::io::Result<RuntimeChild> {
         self.verify_binding().await.map_err(std::io::Error::other)?;
-        let mut command = self.command().map_err(std::io::Error::other)?;
-        command
+        let (mut command, transport) = self.command(Vec::new()).map_err(std::io::Error::other)?;
+        let child = command
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .spawn()
+            .spawn()?;
+        Ok(RuntimeChild { child, _transport: transport })
     }
 
-    /// Recheck immediately before each CLI invocation, including commands issued from
-    /// a captured Runtime after a wait or after resource inspection.
+    /// Report binding changes before running the CLI or committing settings. Daemon
+    /// commands also verify every connection through the transport before forwarding.
     pub(super) async fn verify_binding(&self) -> Result<(), String> {
         if let Some(selection) = &self.selection {
             let (_, observed) = docker_identity(selection).await.map_err(|error| error.message())?;
@@ -743,16 +740,38 @@ impl Runtime {
         Ok(())
     }
 
-    fn command(&self) -> Result<tokio::process::Command, String> {
+    fn command(
+        &self,
+        env: Vec<(OsString, OsString)>,
+    ) -> Result<(tokio::process::Command, Option<Transport>), String> {
         if let Some(error) = self.docker_probe_error {
             return Err(error.message());
         }
         let mut command = tokio::process::Command::new(&self.program);
-        command.env_remove(crate::TOKEN_ENV);
-        if let Some(selection) = &self.selection {
-            selection.select(&mut command);
-        }
-        Ok(command)
+        command.envs(env).env_remove(crate::TOKEN_ENV);
+        let transport = if let Some(selection) = &self.selection {
+            let path = selection.host.strip_prefix("unix://").filter(|_| unix_socket(&selection.host))
+                .ok_or(DAEMON_HINT)?;
+            let expected = self.daemon.clone().ok_or(DAEMON_HINT)?;
+            let binding = selection.clone();
+            let rootless = self.rootless;
+            let transport = Transport::start(path.into(), move |id, options| {
+                if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return false;
+                }
+                let (observed_mode, observed) = identity(&binding, id, options);
+                observed_mode == rootless && observed == expected
+            }).map_err(|why| format!("Could not open the verified Docker transport: {why}"))?;
+            docker_config(&mut command, &selection.config);
+            DockerTarget::Host(transport.host()).select(&mut command);
+            Some(transport)
+        } else {
+            if self.kind == Kind::Docker && !cfg!(test) {
+                return Err(DAEMON_HINT.into());
+            }
+            None
+        };
+        Ok((command, transport))
     }
 
     async fn exec_full(
@@ -771,10 +790,9 @@ impl Runtime {
             _ => 30,
         });
         self.verify_binding().await?;
-        let mut command = self.command()?;
+        let (mut command, _transport) = self.command(env)?;
         let command = command
             .args(&args)
-            .envs(env)
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -803,6 +821,17 @@ impl Runtime {
             Some(line) => line.to_string(),
             None => format!("The container command failed ({}).", out.status),
         })
+    }
+}
+
+pub(crate) struct RuntimeChild {
+    pub(super) child: tokio::process::Child,
+    _transport: Option<Transport>,
+}
+
+impl From<tokio::process::Child> for RuntimeChild {
+    fn from(child: tokio::process::Child) -> Self {
+        Self { child, _transport: None }
     }
 }
 
@@ -1218,7 +1247,7 @@ mod tests {
         # Simulate a context retarget immediately after inspection and before info.
         touch "$(dirname "$0")/retargeted"
         ;;
-    info|image)
+    info)
         test -f "$(dirname "$0")/retargeted" || exit 2
         test "$DOCKER_HOST" = unix:///named.sock && test -z "${DOCKER_CONTEXT+x}" || exit 3
         test "$DOCKER_CONFIG" = "$(dirname "$0")/auth" || exit 4
@@ -1229,17 +1258,9 @@ esac"#,
         );
         let config = dir.path().join("auth");
         let requested = DockerTarget::Context("named".into());
-        let (selection, rootless, daemon) = docker_probe(&program, Some(&requested), &config, None, false).await.unwrap();
+        let (_, rootless, daemon) = docker_probe(&program, Some(&requested), &config, None, false).await.unwrap();
         assert!(rootless);
         assert_eq!(daemon, daemon_fingerprint("named", "unix:///named.sock", "fixture", true));
-
-        let runtime = Runtime {
-            selection: Some(selection),
-            daemon: Some(daemon),
-            program,
-            ..rt(Kind::Docker)
-        };
-        runtime.exec(os(&["image", "inspect", "fixture"])).await.unwrap();
     }
 
     #[tokio::test]

@@ -28,7 +28,11 @@ pub(super) fn name(kind: Kind) -> &'static str {
     }
 }
 
-pub(super) const LEGACY_MIGRATION: &str = "The original browser Docker binding cannot be verified. Keep this workspace and its settings. Before upgrading, use the previous workspace server with its original Docker environment and data directory to disable Browser Box, finish pending cleanup, and back up any browser profiles. Re-enable on a supported local Unix socket only after an operator has verified the migration.";
+pub(super) const LEGACY_MIGRATION: &str = "The original browser Docker binding cannot be verified. Stop the workspace service and keep the settings and cleanup journal. For TCP, SSH, or Docker TLS recovery, use the exact last server binary that worked with this daemon, its original Docker environment, and a compatible workspace backup. See the workspace README for recovery steps.";
+
+pub(super) fn needs_legacy_recovery(set: &super::Settings) -> bool {
+    set.docker.is_none() && (set.runtime.is_some() || set.enabled || set.daemon.is_some())
+}
 
 const SELECTION_IN_USE: &str = "The existing Docker selection is needed by this workspace's browser resources or cleanup journal. Keep the original daemon connected to stop boxes and access their profiles.";
 
@@ -69,7 +73,8 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
             } else {
                 "No container runtime is installed.".into()
             },
-            "image": image, "install": install_hint(), "workspace_data": data,
+            "image": image, "install": (!needs_legacy_recovery(&set) && set.docker.is_none()).then(install_hint),
+            "workspace_data": data, "legacy_recovery": needs_legacy_recovery(&set),
         });
     };
     let readiness = if set.runtime.is_some() && set.daemon.is_none() {
@@ -79,19 +84,20 @@ pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Val
     } else {
         found.can_isolate().await
     };
+    let legacy_recovery = readiness.is_err() && needs_legacy_recovery(&set);
     let isolates = match readiness {
         Ok(()) => json!(true),
         Err(why) => json!(why),
     };
     json!({
         "enabled": set.enabled, "runtime": name(found.kind), "rootless": found.known.then_some(found.rootless),
-        "isolates": isolates, "image": image, "install": null, "workspace_data": data,
+        "isolates": isolates, "image": image, "install": null, "workspace_data": data, "legacy_recovery": legacy_recovery,
         "daemon": found.daemon, "docker_target": found.selection.as_ref().map(|selection| selection.description()),
     })
 }
 
 pub(super) fn legacy_hint(set: &super::Settings, why: String) -> String {
-    if set.docker.is_none() && (set.runtime.is_some() || set.enabled || set.daemon.is_some()) {
+    if needs_legacy_recovery(set) {
         format!("{why} {LEGACY_MIGRATION}")
     } else {
         why
