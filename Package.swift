@@ -17,7 +17,7 @@ let package = Package(
         .target(
             name: "BotAvatarsKit",
             path: "Vendor/BotAvatarsKit/Sources/BotAvatarsKit",
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            swiftSettings: [.unsafeFlags(["-swift-version", "5"])]
         ),
         .executableTarget(
             name: "AgentApp",

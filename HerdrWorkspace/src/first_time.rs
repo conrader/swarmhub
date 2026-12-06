@@ -868,7 +868,7 @@ printf '%s\n' "$STANDARD_REPLY"
             &bots,
             Path::new("/x/swarmhub-herdr"),
             true,
-            None,
+            || None,
         );
         assert_eq!(said[0]["id"], "claude");
         assert!(
@@ -884,7 +884,7 @@ printf '%s\n' "$STANDARD_REPLY"
             &bots,
             Path::new("/x/swarmhub-herdr"),
             true,
-            None,
+            || None,
         );
         assert!(again[0]["done"] == true && again[0]["changed"] == false);
         assert!(record(&data).claude.is_some());
@@ -914,7 +914,7 @@ printf '%s\n' "$STANDARD_REPLY"
                 &bots,
                 Path::new("/x/swarmhub-herdr"),
                 true,
-                None
+                || None
             )[0]["changed"]
                 == false
         );
@@ -927,7 +927,7 @@ printf '%s\n' "$STANDARD_REPLY"
             &bots,
             Path::new("/x/swarmhub-herdr"),
             true,
-            None,
+            || None,
         );
         assert!(
             none[0]["done"] == false
@@ -943,7 +943,7 @@ printf '%s\n' "$STANDARD_REPLY"
             &bots,
             Path::new("/x/swarmhub-herdr"),
             false,
-            None,
+            || None,
         );
         assert_eq!(absent, json!([]));
     }
