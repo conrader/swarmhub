@@ -134,7 +134,7 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     let blocked = try #require(f.store.submit("hello", to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(#"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"live","created_ms":1,"status":{"state":"blocked"}}],"templates":[]}"#)
     await blocked.value
-    #expect(f.store.chats["a"]?.lines.last?.delivery?.label.hasPrefix("Not sent") == true)
+    #expect(f.store.chats["a"]?.lines.last?.delivery?.label.hasPrefix(MessageDelivery.failureLabel) == true)
     #expect(f.store.chats["a"]?.draft == "hello")
     let launch = try #require(f.store.submit("hello", to: chatBot, in: f.connection))
     try await f.next("/api/workspace").finish(#"{"core":"c","agents":[],"templates":[{"name":"codex"}]}"#)
@@ -381,23 +381,26 @@ private struct TranscriptFixtureView: View {
 }
 
 @MainActor @Test func onlyVerifiedWriteRefusalsEnableImmediateRetry() async throws {
-    for (body, refused) in [
-        (#"{"error":"Herdr Core changed. The task was not sent."}"#, true),
-        (#"{"error":"Agent is starting","kind":"not_ready"}"#, true),
-        (#"{"error":"Waiting for input","outcome":"not_sent","task_id":17}"#, true),
-        (#"{"error":"Connection lost","outcome":"unconfirmed","task_id":17}"#, false),
-        (#"{"error":"Some other conflict"}"#, false)
+    for (body, status, refused) in [
+        (#"{"error":"Herdr Core changed. The task was not sent."}"#, 409, true),
+        (#"{"error":"Agent is starting","kind":"not_ready"}"#, 409, true),
+        (#"{"error":"Waiting for input","outcome":"not_sent","task_id":17}"#, 409, true),
+        (#"{"error":"Connection lost","outcome":"unconfirmed","task_id":17}"#, 409, false),
+        (#"{"error":"Some other conflict"}"#, 409, false),
+        (#"{"error":"The workspace could not access its saved history. Check the workspace server."}"#, 500, true),
+        (#"{"error":"Unknown server error"}"#, 500, false)
     ] {
         let f = ChatFixture()
         f.store.setDraft("fixture", for: chatBot, in: f.connection)
         let write = try #require(f.store.submit("fixture", to: chatBot, in: f.connection))
         try await f.next("/api/workspace").finish(f.workspace)
         try await f.next("/api/history/c/t1/1").finish(f.oldPage)
-        try await f.next("/api/agents/t1/1/messages").finish(body, status: 409)
+        try await f.next("/api/agents/t1/1/messages").finish(body, status: status)
         await write.value
         let chat = try #require(f.store.chats["a"])
         #expect(chat.draft == "fixture" && chat.canSend("fixture") == refused)
         #expect(chat.outbox.first?.needsReview == !refused)
+        #expect(f.store.hasConfirmedSendFailure(for: chatBot, in: f.connection) == refused)
         if body.contains("task_id") { #expect(chat.outbox.first?.taskID == 17) }
     }
 }
@@ -594,10 +597,60 @@ private struct TranscriptFixtureView: View {
     f.store.setDraft("  keep me\n", for: chatBot, in: f.connection)
     #expect(f.store.submit("  keep me\n", to: chatBot, in: f.connection) == nil)
     #expect(f.store.journalProblem != nil && f.store.chats["a"]?.draft == "  keep me\n")
+    #expect(f.store.hasConfirmedSendFailure(for: chatBot, in: f.connection))
     try FileManager.default.removeItem(at: f.directory)
     f.store.retryChatStorage(in: f.connection)
     #expect(f.store.journalProblem == nil)
     #expect(MobileStore(api: api, journalDirectory: f.directory).chats["a"]?.draft == "  keep me\n")
+}
+
+@MainActor @Test func aJournalFailureKeepsItsBadgeThroughPollsUntilDismissedOrResolved() throws {
+    let failed = HistoryPage.Item(id: 16, kind: "task", state: "not_sent", text: "question", atMs: 16, detail: "The agent never started.")
+    let stale = HistoryPage.Item(id: 16, kind: "task", state: "pending", text: "question", atMs: 16)
+    let sent = HistoryPage.Item(id: 16, kind: "task", state: "sent", text: "question", atMs: 16)
+    var chat = MobileStore.Chat()
+    chat.select(chatSession)
+    chat.apply(.init(items: [failed], before: nil))
+    #expect(chat.hasConfirmedSendFailure)
+    #expect(chat.lines.first?.delivery?.label == "Message wasn’t sent. The agent never started.")
+    chat.apply(.init(items: [stale], before: nil))
+    #expect(chat.hasConfirmedSendFailure)
+    #expect(chat.dismissSendFailure("h16"))
+    #expect(!chat.hasConfirmedSendFailure && chat.lines.first?.delivery?.isConfirmedFailure == true)
+
+    let saved = try JSONEncoder().encode(ChatJournal.Saved(chat))
+    var restored = try JSONDecoder().decode(ChatJournal.Saved.self, from: saved).restored()
+    restored.apply(.init(items: [failed], before: nil))
+    #expect(!restored.hasConfirmedSendFailure && restored.lines.first?.delivery?.isConfirmedFailure == true)
+    chat.apply(.init(items: [sent], before: nil))
+    #expect(!chat.hasConfirmedSendFailure && chat.lines.first?.delivery == nil)
+    #expect(!MessageDelivery.uncertain("The connection dropped.").isConfirmedFailure)
+    #expect(!MessageDelivery.failed(MessageDelivery.recoveredDraft).isConfirmedFailure)
+}
+
+@MainActor @Test func aLateSendRefusalCannotBadgeTheSameBotIDInAnotherPairing() async throws {
+    let f = ChatFixture()
+    let firstAPI = try #require(f.store.api)
+    let secondAPI = WorkspaceAPI(base: firstAPI.base, token: "replacement-fixture", session: firstAPI.session)
+    let roster = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(f.workspace.utf8))
+    let write = try #require(f.store.submit("first pairing", to: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    let pending = try await f.next("/api/agents/t1/1/messages")
+    f.store.activate(secondAPI, workspace: roster)
+    pending.finish(#"{"error":"Agent never started","outcome":"not_sent","task_id":17}"#, status: 409)
+    await write.value
+    #expect(!f.store.hasConfirmedSendFailure(for: chatBot, in: f.connection))
+    #expect(!f.store.hasConfirmedSendFailure(for: chatBot, in: f.store.connectionID))
+
+    f.store.activate(firstAPI, workspace: roster)
+    let connection = f.store.connectionID
+    #expect(f.store.hasConfirmedSendFailure(for: chatBot, in: connection))
+    let failure = try #require(f.store.chats["a"]?.outbox.first?.id)
+    f.store.dismissSendFailure(failure, for: chatBot, in: f.connection)
+    #expect(f.store.hasConfirmedSendFailure(for: chatBot, in: connection))
+    f.store.dismissSendFailure(failure, for: chatBot, in: connection)
+    #expect(!f.store.hasConfirmedSendFailure(for: chatBot, in: connection))
 }
 
 @MainActor @Test func unreadableJournalIsPreservedUntilBothDraftsCanBeRecovered() throws {

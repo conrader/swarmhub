@@ -54,7 +54,7 @@ struct WorkspaceAPI: Sendable {
         return request
     }
 
-    private func response(for request: URLRequest) async throws -> (Data, Int) {
+    private func response(for request: URLRequest, sendingTask: Bool = false) async throws -> (Data, Int) {
         let (data, response): (Data, URLResponse)
         do { (data, response) = try await session.data(for: request) }
         catch { throw Failure.unreachable(error.localizedDescription) }
@@ -68,6 +68,12 @@ struct WorkspaceAPI: Sendable {
             let reason = refusal?.error
             if let reason, refusal?.outcome == "not_sent" { throw Failure.notSent(reason, refusal?.taskID) }
             if let reason, refusal?.outcome == "unconfirmed" { throw Failure.unconfirmed(reason, refusal?.taskID) }
+            // These task routes return StoreError before delivery. A failure to
+            // record the outcome after delivery is reported separately as uncertain.
+            if sendingTask, http.statusCode == 500, let reason,
+               reason == "The workspace could not access its saved history. Check the workspace server." {
+                throw Failure.notSent(reason, nil)
+            }
             if http.statusCode == 409, let reason,
                refusal?.kind == "not_ready" || reason == "Herdr Core changed. The task was not sent." {
                 throw Failure.notSent(reason, nil)
@@ -164,7 +170,7 @@ struct WorkspaceAPI: Sendable {
         let body = try JSONSerialization.data(withJSONObject: ["text": text, "expected_core": core])
         let path = "/api/agents/\(Self.segment(agent.address))/\(agent.createdMs)/messages"
         // Held sends can wait 75 seconds on the server before typing begins.
-        let (data, status) = try await response(for: request(path, method: "POST", body: body, timeout: 180))
+        let (data, status) = try await response(for: request(path, method: "POST", body: body, timeout: 180), sendingTask: true)
         if status == 202 {
             var receipt = (try? decode(data, as: MessageReceipt.self)) ?? MessageReceipt()
             receipt.queued = true
@@ -174,7 +180,10 @@ struct WorkspaceAPI: Sendable {
     }
 
     /// Starts an agent; `body` is the JSON of `MobileStore.launchBody`.
-    func launch(_ body: Data) async throws -> Launched { try await send(request("/api/agents", method: "POST", body: body, timeout: 180)) }
+    func launch(_ body: Data) async throws -> Launched {
+        let (data, _) = try await response(for: request("/api/agents", method: "POST", body: body, timeout: 180), sendingTask: true)
+        return try decode(data, as: Launched.self)
+    }
 
     func changeMission(bot: String, _ action: String) async throws {
         let _: Empty = try await post("/api/bots/\(Self.segment(bot))/mission/\(action)", json: [String: String]())
@@ -283,6 +292,7 @@ struct HistoryPage: Decodable, Sendable, Equatable {
         let state: String
         let text: String
         let atMs: Int64
+        var detail: String? = nil
     }
     let items: [Item]
     let before: Int?

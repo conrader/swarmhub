@@ -30,7 +30,8 @@ struct ChatView: View {
                     ChatTranscriptView(chat: chat, loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
                                        answer: { option, choices in Task { await store.answer(option, to: choices, from: bot, in: connection) } },
                                        restore: { store.setDraft($0, for: bot, in: connection) },
-                                       allowAnotherSend: { store.allowAnotherSend($0, for: bot, in: connection) })
+                                       allowAnotherSend: { store.allowAnotherSend($0, for: bot, in: connection) },
+                                       dismissSendFailure: { store.dismissSendFailure($0, for: bot, in: connection) })
                         .id(chat.session)
                 }
             }
@@ -126,6 +127,7 @@ struct LineView: View {
     var restore: ((String) -> Void)? = nil
     var reviewed = false
     var review: (() -> Void)? = nil
+    var dismissFailure: ((String) -> Void)? = nil
     @State private var showsReview = false
     let choose: (String, ChatLine.Choices) -> Void
 
@@ -148,7 +150,12 @@ struct LineView: View {
                     .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
                     .foregroundStyle(.white)
                 if let delivery = line.delivery {
-                    Text(delivery.label).font(.caption).foregroundStyle(.secondary)
+                    if delivery.isConfirmedFailure {
+                        Label(delivery.label, systemImage: "exclamationmark.circle.fill")
+                            .font(.caption).foregroundStyle(.red)
+                    } else {
+                        Text(delivery.label).font(.caption).foregroundStyle(.secondary)
+                    }
                     if let review {
                         Button("Review delivery") { showsReview = true }
                             .font(.footnote)
@@ -159,6 +166,9 @@ struct LineView: View {
                     }
                     if let restore, reviewed || delivery.isFailure {
                         Button("Edit message") { restore(line.text) }.font(.footnote)
+                    }
+                    if let dismissFailure {
+                        Button("Dismiss failure badge") { dismissFailure(line.displayID) }.font(.footnote)
                     }
                 }
                 if !time.isEmpty { stamp }

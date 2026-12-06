@@ -9,12 +9,14 @@ import Foundation
         var draft: String
         var draftRevision: Int
         var outbox: [MobileStore.Chat.Outgoing]
+        var dismissedSendFailures: Set<String>?
 
         init(_ chat: MobileStore.Chat) {
             session = chat.session
             draft = chat.draft
             draftRevision = chat.draftRevision
             outbox = chat.outbox
+            dismissedSendFailures = chat.dismissedSendFailures.isEmpty ? nil : chat.dismissedSendFailures
         }
 
         func restored(interrupted: Bool = true) -> MobileStore.Chat {
@@ -22,6 +24,7 @@ import Foundation
             chat.select(session)
             chat.draft = draft
             chat.draftRevision = draftRevision
+            chat.dismissedSendFailures = dismissedSendFailures ?? []
             chat.outbox = outbox.map { original in
                 guard interrupted else { return original }
                 var item = original
@@ -64,12 +67,13 @@ import Foundation
                 if !chat.draft.isEmpty && chat.draft != edits.draft {
                     chat.outbox.append(.init(id: "local" + UUID().uuidString, text: chat.draft,
                                              atMs: Int64(Date.now.timeIntervalSince1970 * 1000),
-                                             draftRevision: chat.draftRevision, delivery: .failed("Recovered an earlier draft.")))
+                                             draftRevision: chat.draftRevision, delivery: .failed(MessageDelivery.recoveredDraft)))
                 }
                 chat.draft = edits.draft
                 chat.draftRevision += edits.draftRevision
             }
             chat.outbox += edits.outbox
+            chat.dismissedSendFailures.formUnion(edits.dismissedSendFailures ?? [])
             disk[id] = Saved(chat)
             dirty = true
         }

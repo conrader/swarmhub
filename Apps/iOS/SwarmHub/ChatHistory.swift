@@ -2,12 +2,14 @@ import Foundation
 
 enum MessageDelivery: Codable, Equatable, Sendable {
     case waiting, sending, queued, accepted, failed(String), uncertain(String)
+    static let failureLabel = "Message wasn’t sent"
+    static let recoveredDraft = "Recovered an earlier draft."
 
-    init?(journalState: String) {
+    init?(journalState: String, detail: String? = nil) {
         switch journalState {
         case "sent": return nil
         case "pending": self = .queued
-        case "not_sent": self = .failed("The server recorded that the message was not sent.")
+        case "not_sent": self = .failed(detail.flatMap { $0.isEmpty ? nil : $0 } ?? "The server recorded that the message was not sent.")
         default: self = .uncertain("The server has not confirmed delivery.")
         }
     }
@@ -17,13 +19,18 @@ enum MessageDelivery: Codable, Equatable, Sendable {
         return false
     }
 
+    var isConfirmedFailure: Bool {
+        if case .failed(let reason) = self { return reason != Self.recoveredDraft }
+        return false
+    }
+
     var label: String {
         switch self {
         case .waiting: "Waiting to send"
         case .sending: "Sending…"
         case .queued: "Queued on server"
         case .accepted: "Accepted by server"
-        case .failed(let reason): "Not sent. " + reason
+        case .failed(let reason): isConfirmedFailure ? Self.failureLabel + ". " + reason : reason
         case .uncertain(let reason): "Delivery unconfirmed. " + reason
         }
     }
@@ -57,7 +64,9 @@ extension MobileStore {
         var draftRevision = 0
         var lastCompletedWrite: String?
         var outbox: [Outgoing] = []
+        var dismissedSendFailures: Set<String> = []
         var sending: Bool { outbox.contains { $0.delivery == .waiting || $0.delivery == .sending } }
+        var hasConfirmedSendFailure: Bool { lines.contains { showsSendFailureBadge(for: $0) } }
         var loadingOlder: UUID?
         var lastOlderPage: UUID?
         var readTarget: Int?
@@ -72,6 +81,15 @@ extension MobileStore {
         private var notices: [ChatLine] = []
         private(set) var lines: [ChatLine] = []
         private(set) var entries: [ChatTimeline.Entry] = []
+
+        func showsSendFailureBadge(for line: ChatLine) -> Bool {
+            line.delivery?.isConfirmedFailure == true && !dismissedSendFailures.contains(line.displayID)
+        }
+
+        mutating func dismissSendFailure(_ id: String) -> Bool {
+            guard let line = lines.first(where: { $0.displayID == id }), showsSendFailureBadge(for: line) else { return false }
+            return dismissedSendFailures.insert(id).inserted
+        }
 
         mutating func select(_ newSession: SessionRef?) {
             guard newSession != session else { return }
@@ -109,8 +127,10 @@ extension MobileStore {
                 // A late older read can overlap a newer poll, even for an item the
                 // transcript now hides. Only fill the part we didn't already know.
                 if cursor != nil, previousRanges.contains(where: { $0.contains(item.id) }) { continue }
-                if history[item.id]?.localID != nil, let known = taskStates[item.id],
-                   known == "sent" || known == "not_sent", item.state != known { continue }
+                if let known = taskStates[item.id] {
+                    if known == "sent", history[item.id]?.localID != nil, item.state != "sent" { continue }
+                    if known == "not_sent", item.state != "not_sent", item.state != "sent" { continue }
+                }
                 var line = Transcript.line(item)
                 line?.localID = history[item.id]?.localID
                 history[item.id] = line
@@ -153,9 +173,9 @@ extension MobileStore {
             } else if row.state == "sent" {
                 clearAcknowledgedDraft(outbox[index])
                 outbox.remove(at: index)
-            } else if row.state == "not_sent" {
+            } else if row.state == "not_sent", let failure = MessageDelivery(journalState: row.state, detail: row.detail) {
                 // Keep the refused text editable even when its journal isn't visible.
-                outbox[index].delivery = .failed("The server recorded that the message was not sent.")
+                outbox[index].delivery = failure
             } else if let delivery = MessageDelivery(journalState: row.state) {
                 outbox[index].delivery = delivery
             }
@@ -200,7 +220,9 @@ extension MobileStore {
                         clearAcknowledgedDraft(item)
                     case "not_sent":
                         var failed = item
-                        failed.delivery = .failed("The server recorded that the message was not sent.")
+                        if let failure = history[match]?.delivery ?? MessageDelivery(journalState: state) {
+                            failed.delivery = failure
+                        }
                         remaining.append(failed)
                         hiddenRefusals.insert(match)
                     default:

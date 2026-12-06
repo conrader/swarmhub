@@ -50,7 +50,7 @@ enum Transcript {
         switch item.kind {
         case "task":
             var line = task(item.text, id: id, at: item.atMs, state: item.state)
-            if line?.role == .person { line?.delivery = MessageDelivery(journalState: item.state) }
+            if line?.role == .person { line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail) }
             return line
         case "reply":
             let (text, choices) = reply(item.text)

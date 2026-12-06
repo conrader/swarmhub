@@ -98,6 +98,7 @@ import SwiftUI
             chat.outbox = recovered.outbox
             chat.draft = recovered.draft
             chat.draftRevision = recovered.draftRevision
+            chat.dismissedSendFailures = recovered.dismissedSendFailures
             chat.rebuild()
             chats[id] = chat
         }
@@ -454,6 +455,16 @@ import SwiftUI
             chat.draft = chat.outbox[i].text
             chat.draftRevision += 1
         }
+        chats[bot.id] = chat
+        save(chat, for: bot.id)
+    }
+
+    func hasConfirmedSendFailure(for bot: Bot, in connection: UUID) -> Bool {
+        connection == connectionID && chats[bot.id]?.hasConfirmedSendFailure == true
+    }
+
+    func dismissSendFailure(_ id: String, for bot: Bot, in connection: UUID) {
+        guard connection == connectionID, var chat = chats[bot.id], chat.dismissSendFailure(id) else { return }
         chats[bot.id] = chat
         save(chat, for: bot.id)
     }
