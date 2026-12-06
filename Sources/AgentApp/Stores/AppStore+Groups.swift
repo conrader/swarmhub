@@ -179,7 +179,7 @@ extension AppStore {
                                       replyToID: message.replyToID, attachments: attachments)
                 row.metadata[TurnWaitCopy.recipients] = bot.id.uuidString
                 if let turn = active.first(where: { $0.botID == bot.id }) {
-                    if steer(row, bot: bot, turn: turn) {
+                    if steer(row, bot: bot, turn: turn), row.metadata[SteerKey.steer] != "failed" {
                         dispatchedAny = true
                     } else if !group.messages.contains(where: { $0 === row }) {
                         row.metadata[SteerKey.steer] = "failed"
@@ -226,12 +226,15 @@ extension AppStore {
         }
         captureAttachments(message, readers: recipients)
         group.messages.append(message)
-        if usesComposerReply { draftReplyIDs[group.id] = nil }
         let draftWait = busy ? TurnWaitCopy.afterAnswer : nil
+        let sent: Bool
         if let reason = full ?? draftWait ?? (hasWaitingTurn(in: group) ? TurnWaitCopy.behind : nil) {
-            return waitForTurn(message, in: group, reason: reason, initialDraftSend: message.isDraftSend)
+            sent = waitForTurn(message, in: group, reason: reason, initialDraftSend: message.isDraftSend)
+        } else {
+            sent = startGroupRound(group, message: message, recipients: recipients, images: images)
         }
-        return startGroupRound(group, message: message, recipients: recipients, images: images)
+        if sent && usesComposerReply { draftReplyIDs[group.id] = nil }
+        return sent
     }
 
     @discardableResult private func startGroupMember(_ bot: Bot, in group: GroupChat, trigger: ChatMessage, images: [String]) -> Bool {

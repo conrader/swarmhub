@@ -203,6 +203,11 @@ final class StoreWriter: @unchecked Sendable {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             }
+            let dirFD = open(url.deletingLastPathComponent().path, O_RDONLY)
+            if dirFD >= 0 {
+                _ = fsync(dirFD)
+                close(dirFD)
+            }
         }
         renamed = true
         afterRename?()

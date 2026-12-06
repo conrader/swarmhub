@@ -44,7 +44,7 @@ extension AppStore {
             storeRestoreNote = StoreRestoreCopy.restored(offer.entries.count)
             errorMessage = nil
             restoreLedger()
-            storeWriter.drain()
+            flushNow()
             // Record the Undo baseline after ledger recovery (covering both restoreNextMessages and reconcileOrphanedSteers)
             // so immediate Undo and post-relaunch Undo match the actual settled store.json.
             if !turns.saveFailing, let current = storeRevision { rememberRestoreUndo(current) }
