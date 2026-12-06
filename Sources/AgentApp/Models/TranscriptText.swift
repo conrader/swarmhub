@@ -34,10 +34,11 @@ struct TranscriptText {
             media = pieces.flatMap(\.media).filter { seen.insert($0.url).inserted }
         }
 
-        /// Prose whose links `ChatCardParser.links(in:)` reads as one block: an image or a trailing choices list would
-        /// make it split the prose, and reorder the links.
+        /// Prose whose links `ChatCardParser.links(in:)` reads as one block: an image, a trailing choices list,
+        /// or a fenced code block (` ``` ` / `~~~`) would make it split or hide links across lines.
         static func composable(_ text: String) -> Bool {
             !text.contains("![") && !text.contains(ChatCardParser.choicesMarker)
+                && !text.contains("```") && !text.contains("~~~")
         }
     }
 

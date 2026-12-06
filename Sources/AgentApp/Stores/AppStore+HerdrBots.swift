@@ -105,7 +105,17 @@ extension AppStore {
             hasher.combine(other.canManageBots); hasher.combine(other.isReadOnlyArchive); hasher.combine(other.isDemo)
             hasher.combine(other.sampleRole != nil)
         }
-        for row in bot.messages.suffix(60) {
+        let tail = bot.messages.suffix(60)
+        let multipartTurns = Set(tail.compactMap(TurnReplyText.turnID(of:)))
+        if !multipartTurns.isEmpty {
+            let earlierCount = bot.messages.count - tail.count
+            for row in bot.messages.prefix(earlierCount) where row.role == .assistant {
+                guard let id = TurnReplyText.turnID(of: row), multipartTurns.contains(id) else { continue }
+                hasher.combine(ObjectIdentifier(row)); hasher.combine(row.isStreaming); hasher.combine(row.content)
+                hasher.combine(row.presentation); hasher.combine(row.metadata)
+            }
+        }
+        for row in tail {
             hasher.combine(ObjectIdentifier(row)); hasher.combine(row.isStreaming); hasher.combine(row.content)
             hasher.combine(row.presentation); hasher.combine(row.metadata)
         }

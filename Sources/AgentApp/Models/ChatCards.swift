@@ -124,7 +124,7 @@ struct ChoiceFallback: Equatable, Hashable {
     /// The option a field's value names: its text (any case, quotes dropped) or its number from 1.
     private static func named(_ value: String, options: [String]) -> String? {
         let wanted = value.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”'"))
-        if let number = Int(wanted), options.indices.contains(number - 1) { return options[number - 1] }
+        if let number = Int(wanted), number >= 1, number <= options.count { return options[number - 1] }
         return options.first { $0.caseInsensitiveCompare(wanted) == .orderedSame }
     }
 

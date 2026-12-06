@@ -213,4 +213,14 @@ struct StreamingRenderTests {
         // A generous ratio, so a busy CI machine does not fail it: on an idle mini it is about five.
         #expect(elapsed * 2 < whole)
     }
+
+    @Test func streamingLinksIgnoreLinksInsideFencedCodeAfterInlineImage() {
+        #expect(!TranscriptText.Links.composable(" ```text\n[clip](https://example.org/clip.mp4)\n```"))
+        #expect(!TranscriptText.Links.composable(" ~~~text\n[clip](https://example.org/clip.mp4)\n~~~"))
+        let reply = "![diagram](https://example.org/diagram.png) ```text\n[clip](https://example.org/clip.mp4)\n```"
+        var random = Seeded(state: 42)
+        if let failure = Self.stream(reply, steps: false, random: &random) {
+            Issue.record("\(failure)")
+        }
+    }
 }
