@@ -72,10 +72,10 @@ fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> 
         "not_installed" => {
             if let Some(u) = user {
                 Some(format!(
-                    "curl -fsSL https://get.docker.com | sudo sh && sudo usermod -aG docker {u}"
+                    "sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker && sudo usermod -aG docker {u}"
                 ))
             } else {
-                Some("curl -fsSL https://get.docker.com | sudo sh".into())
+                Some("sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker".into())
             }
         }
         _ => None,

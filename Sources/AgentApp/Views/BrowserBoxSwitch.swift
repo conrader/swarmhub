@@ -93,18 +93,25 @@ import SwiftUI
     }
 
     func runPrep(expected: PendingPrep? = nil) async {
-        guard !busy && !checking && !prepping, let status, let prepareDocker else { return }
-        if let expected,
-           status.diagnosis != expected.diagnosis || status.socket != expected.socket || status.user != expected.user {
-            problem = "Docker status changed before preparation started. Review the updated status and try again."
-            return
-        }
+        guard !busy && !checking && !prepping, let initial = status, let prepareDocker else { return }
         prepping = true
         problem = nil
         note = nil
         defer { prepping = false }
         do {
-            let summary = try await prepareDocker(status)
+            // Require a fresh status read immediately before executing privileged preparation.
+            guard let fresh = try await client().browserBoxServer() else {
+                hidden = true
+                problem = Self.olderServer
+                return
+            }
+            status = fresh
+            let target = expected ?? PendingPrep(diagnosis: initial.diagnosis, socket: initial.socket, user: initial.user)
+            guard fresh.diagnosis == target.diagnosis, fresh.socket == target.socket, fresh.user == target.user else {
+                problem = "Docker status changed before preparation started. Review the updated status and try again."
+                return
+            }
+            let summary = try await prepareDocker(fresh)
             await load()
             if problem == nil, let updated = self.status {
                 if updated.canTurnOn {
@@ -356,7 +363,8 @@ struct BrowserBoxServerBlock: View {
                     Text(BrowserBox.inAppWords(why)).font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
-                if let command = status.prepCommand, !command.isEmpty {
+                let manualCommand = HerdrRemoteSetup.manualDockerPrepCommand(for: status.diagnosis, socketPath: status.socket, workspaceUser: status.user)
+                if let command = manualCommand {
                     Text(command)
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
@@ -372,7 +380,7 @@ struct BrowserBoxServerBlock: View {
                             .controlSize(.small)
                             .disabled(model.busy || model.checking || model.prepping)
                     }
-                    if let command = status.prepCommand, !command.isEmpty {
+                    if let command = manualCommand {
                         Button("Copy command") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(command, forType: .string)

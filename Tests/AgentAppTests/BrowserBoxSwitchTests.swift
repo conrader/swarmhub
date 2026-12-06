@@ -250,10 +250,16 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     #expect(startScript?.contains("sudo -n systemctl enable --now docker\n") == true)
     #expect(startScript?.contains(#"sudo -n DOCKER_HOST="unix://$sock" docker info"#) == true)
 
+    #expect(HerdrRemoteSetup.manualDockerPrepCommand(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: "swarmhub") == "sudo usermod -aG docker swarmhub && sudo setfacl -m u:swarmhub:rw /var/run/docker.sock")
+    #expect(HerdrRemoteSetup.manualDockerPrepCommand(for: .permissionDenied, socketPath: "/tmp/evil.sock", workspaceUser: "swarmhub") == nil)
+    let installScript = HerdrRemoteSetup.dockerPrepScript(for: .notInstalled, socketPath: nil, workspaceUser: "swarmhub")
+    #expect(installScript?.contains("get.docker.com") == false && installScript?.contains("apt-get install -y docker.io") == true)
+
     let calls = LockedTrace()
     let (c, _) = client { _ -> (Int, Any) in
         calls.add("status")
-        return calls.read().count >= 3 ? (200, rootfulDocker()) : (200, permPayload())
+        // Call 1: initial load, Call 2: refreshStatus, Call 3: fresh recheck inside runPrep, Call 4: post-prep load.
+        return calls.read().count >= 4 ? (200, rootfulDocker()) : (200, permPayload())
     }
     let switcher = model(c)
     var prepRuns = 0
@@ -279,7 +285,8 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     let startCalls = LockedTrace()
     let (startClient, _) = client { _ -> (Int, Any) in
         startCalls.add("status")
-        return startCalls.read().count == 1 ? (200, stoppedPayload()) : (200, permPayload())
+        // Call 1: initial load, Call 2: fresh recheck before prep, Call 3: post-error load.
+        return startCalls.read().count <= 2 ? (200, stoppedPayload()) : (200, permPayload())
     }
     let startSwitcher = model(startClient)
     startSwitcher.prepareDocker = { _ in throw BackendError.unavailable("Docker still did not answer.") }

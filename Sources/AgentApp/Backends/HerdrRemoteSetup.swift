@@ -85,6 +85,9 @@ extension AppStore {
         if lines.contains("SWARMHUB_DOCKER_NEEDS_RESTART") {
             throw BackendError.unavailable("Added the workspace user to the docker group on \(server.name), but immediate socket ACL access could not be applied. Restart the workspace user session on \(server.name), then click Check again.")
         }
+        if lines.contains("SWARMHUB_DOCKER_MANUAL_INSTALL") {
+            throw BackendError.unavailable("Automatic Docker installation requires apt-get, dnf, or yum on \(server.name). Install Docker using the server’s package manager, then click Check again.")
+        }
         if lines.contains("SWARMHUB_DOCKER_STILL_UNAVAILABLE") {
             throw BackendError.unavailable("Updated Docker access on \(server.name), but Docker still did not answer. Check the Docker daemon on \(server.name), then click Check again.")
         }
@@ -249,6 +252,26 @@ enum HerdrRemoteSetup {
         return user
     }
 
+    /// Locally generated, shell-safe command shown and copied in Settings → Servers (never copied verbatim from server text).
+    static func manualDockerPrepCommand(for diagnosis: HerdrClient.BrowserBoxServer.Diagnosis, socketPath: String? = nil, workspaceUser: String? = nil) -> String? {
+        switch diagnosis {
+        case .permissionDenied:
+            guard let sock = standardDockerSocketPath(socketPath),
+                  let user = isSafeWorkspaceUser(workspaceUser) else { return nil }
+            return "sudo usermod -aG docker \(user) && sudo setfacl -m u:\(user):rw \(sock)"
+        case .daemonNotRunning:
+            guard standardDockerSocketPath(socketPath) != nil else { return nil }
+            return "sudo systemctl enable --now docker"
+        case .notInstalled:
+            if let user = isSafeWorkspaceUser(workspaceUser) {
+                return "sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker && sudo usermod -aG docker \(user)"
+            }
+            return "sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker"
+        default:
+            return nil
+        }
+    }
+
     static func dockerPrepScript(for diagnosis: HerdrClient.BrowserBoxServer.Diagnosis, socketPath: String? = nil, workspaceUser: String? = nil) -> String? {
         switch diagnosis {
         case .permissionDenied:
@@ -292,14 +315,17 @@ enum HerdrRemoteSetup {
             target='\#(user)'
             if [ "$(id -un)" != "$target" ]; then printf 'SWARMHUB_DOCKER_USER_MISMATCH\n'; exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
-            if ! command -v docker >/dev/null 2>&1; then
-                installer=$(mktemp)
-                log=$(mktemp)
-                trap 'rm -f "$installer" "$log"' EXIT
-                curl -fsSL https://get.docker.com -o "$installer"
-                if ! sudo -n sh "$installer" >"$log" 2>&1; then
-                    tail -n 30 "$log" >&2
-                    exit 1
+            if !command -v docker >/dev/null 2>&1; then
+                if command -v apt-get >/dev/null 2>&1; then
+                    sudo -n apt-get update
+                    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io
+                elif command -v dnf >/dev/null 2>&1; then
+                    sudo -n dnf install -y docker
+                elif command -v yum >/dev/null 2>&1; then
+                    sudo -n yum install -y docker
+                else
+                    printf 'SWARMHUB_DOCKER_MANUAL_INSTALL\n'
+                    exit 0
                 fi
             fi
             sudo -n systemctl enable --now docker

@@ -211,13 +211,19 @@ async fn output_of(program: &Path, args: &[&str], target: Option<&DockerTarget>)
 
 pub(crate) fn classify_docker_error(host: &str, stderr: &str, user: Option<String>) -> ProbeIssue {
     let lower = stderr.to_ascii_lowercase();
-    let local_unix = host.starts_with("unix://");
-    if local_unix && (lower.contains("permission denied") || lower.contains("eacces")) {
+    let local_socket = host.strip_prefix("unix://");
+    let mentions_socket = local_socket.is_some_and(|sock| {
+        lower.contains(&sock.to_ascii_lowercase())
+            || lower.contains("docker.sock")
+            || lower.contains("docker daemon socket")
+            || lower.contains("connect to the docker daemon")
+    });
+    if local_socket.is_some() && mentions_socket && (lower.contains("permission denied") || lower.contains("eacces")) {
         ProbeIssue::PermissionDenied {
             host: host.to_owned(),
             user,
         }
-    } else if local_unix
+    } else if local_socket.is_some()
         && (lower.contains("cannot connect to the docker daemon")
             || lower.contains("is the docker daemon running")
             || lower.contains("daemon is not running")
@@ -1156,8 +1162,12 @@ mod tests {
             classify_docker_error("ssh://user@host", "Permission denied (publickey).", Some("swarmhub".into())),
             ProbeIssue::Unavailable
         );
+        assert_eq!(
+            classify_docker_error("unix:///var/run/docker.sock", "WARNING: Error loading config file: /home/u/.docker/config.json: open: permission denied", Some("swarmhub".into())),
+            ProbeIssue::Unavailable
+        );
         assert!(matches!(
-            classify_docker_error("unix:///var/run/docker.sock", "permission denied while trying to connect", Some("swarmhub".into())),
+            classify_docker_error("unix:///var/run/docker.sock", "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock", Some("swarmhub".into())),
             ProbeIssue::PermissionDenied { .. }
         ));
     }
