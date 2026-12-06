@@ -365,17 +365,47 @@ enum ChatCardParser {
         return lowered.hasPrefix("https://") || lowered.hasPrefix("http://") || lowered.hasPrefix("data:image/")
     }
 
-    /// Splits prose around Markdown images with an http(s) or `data:image/` source.
+    /// Splits prose around Markdown images with an http(s) or `data:image/` source,
+    /// leaving tilde-fenced code blocks intact so images and URLs inside them stay fenced.
     private static func proseBlocks(_ text: String, preservingWhitespace: Bool) -> [ChatBlock] {
+        let fenced = tildeFenceRanges(in: text)
         var blocks: [ChatBlock] = []; var cursor = text.startIndex
         for match in imagePattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-            guard let range = Range(match.range, in: text), let alt = Range(match.range(at: 1), in: text), let url = Range(match.range(at: 2), in: text),
+            guard let range = Range(match.range, in: text),
+                  !fenced.contains(where: { $0.overlaps(range) }),
+                  let alt = Range(match.range(at: 1), in: text),
+                  let url = Range(match.range(at: 2), in: text),
                   isDisplayableImageURL(String(text[url])) else { continue }
             appendMarkdown(String(text[cursor..<range.lowerBound]), preservingWhitespace: preservingWhitespace, to: &blocks)
             blocks.append(.image(alt: String(text[alt]), url: String(text[url]))); cursor = range.upperBound
         }
         appendMarkdown(String(text[cursor...]), preservingWhitespace: preservingWhitespace, to: &blocks)
         return blocks
+    }
+
+    private static func tildeFenceRanges(in text: String) -> [Range<String.Index>] {
+        guard text.contains("~~~") else { return [] }
+        var ranges: [Range<String.Index>] = []
+        var lineStart = text.startIndex
+        while lineStart < text.endIndex {
+            let lineEnd = text[lineStart...].firstIndex(of: "\n") ?? text.endIndex
+            let next = lineEnd == text.endIndex ? lineEnd : text.index(after: lineEnd)
+            guard let fence = fenceOpening(String(text[lineStart..<lineEnd]), includingTildeFences: true),
+                  fence.mark == "~" else {
+                lineStart = next
+                continue
+            }
+            let start = lineStart
+            lineStart = next
+            while lineStart < text.endIndex {
+                let end = text[lineStart...].firstIndex(of: "\n") ?? text.endIndex
+                let line = String(text[lineStart..<end])
+                lineStart = end == text.endIndex ? end : text.index(after: end)
+                if closesFence(line, mark: "~", length: fence.length) { break }
+            }
+            ranges.append(start..<lineStart)
+        }
+        return ranges
     }
 
     private static func appendMarkdown(_ text: String, preservingWhitespace: Bool, to blocks: inout [ChatBlock]) {

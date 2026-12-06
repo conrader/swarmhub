@@ -229,5 +229,16 @@ struct StreamingRenderTests {
             let links = rendered.text.parts.flatMap { $0 }.compactMap(\.links)
             #expect(links.allSatisfy { $0.all.isEmpty && $0.bare.isEmpty }, "fenced URLs must be excluded from prose links")
         }
+
+        let tildeWithImage = "~~~text\n![inside](https://example.org/inside.png)\nhttps://example.org/inside-bare\n~~~"
+        var random = Seeded(state: 43)
+        if let failure = Self.stream(tildeWithImage, steps: false, random: &random) {
+            Issue.record("\(failure)")
+        }
+        let blocks = ChatCardParser.parseVisibleReply(tildeWithImage)
+        #expect(!blocks.contains { if case .image = $0 { true } else { false } }, "images inside tilde fences must not split the fence")
+        let renderedTilde = RenderedReply(content: tildeWithImage, activity: nil)
+        let tildeLinks = renderedTilde.text.parts.flatMap { $0 }.compactMap(\.links)
+        #expect(tildeLinks.allSatisfy { $0.all.isEmpty && $0.bare.isEmpty }, "URLs after images inside tilde fences must remain excluded")
     }
 }

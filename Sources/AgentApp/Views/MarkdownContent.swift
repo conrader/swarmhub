@@ -613,7 +613,6 @@ struct DraftCardSendControl: Equatable {
 
 struct DraftCardView: View {
     @EnvironmentObject private var store: AppStore
-    @ObservedObject private var updates = SoftwareUpdateModel.shared
     @ObservedObject var message: ChatMessage
     let target: ConversationActionTarget?
     let index: Int
