@@ -37,6 +37,7 @@ struct HerdrTurnFollower: Sendable {
     var priorSpendRefusals = 0
     private var spendFailure: HerdrClient.Failure?
     private var agentState: String?
+    private var agentMessage: String?
     private var loginPrompt: HerdrClient.AgentRef?
     private var nextLoginCheck: ContinuousClock.Instant?
 
@@ -101,6 +102,7 @@ struct HerdrTurnFollower: Sendable {
             spendFailure = .http(409, message)
         }
         agentState = agent.status?.state ?? ""
+        agentMessage = agent.status?.msg
         let current = agentState == "blocked" && agent.status?.kind?.lowercased() == "auth" ? agent.ref : nil
         if current != loginPrompt { nextLoginCheck = nil }
         loginPrompt = current
@@ -174,7 +176,7 @@ struct HerdrTurnFollower: Sendable {
         // Working again after a reply: the queued message is being answered, so keep waiting for it.
         if state == "working", settleSince != nil { settleSince = now }
         if state == "working" { began = true }
-        let status = HerdrTurnStatus.of(agentState: state, program: program, began: began, starting: starting)
+        let status = HerdrTurnStatus.of(agentState: state, program: program, detail: agentMessage, began: began, starting: starting)
         if status != lastStatus { steps.append(.status(status)); lastStatus = status }
         // "done" or "idle" with nothing saved: the hook may still be writing; stop waiting once it cannot be.
         guard state == "done" || state == "idle" else { quietSince = nil; return .waiting }

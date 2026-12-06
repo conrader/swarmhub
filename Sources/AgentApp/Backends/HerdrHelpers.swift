@@ -57,7 +57,8 @@ extension HerdrClient {
                 switch status?.state {
                 case "working": "Working"
                 case "blocked": "Waiting for an answer in its terminal"
-                case "error": "Reported an error"
+                case "error":
+                    if let detail = HerdrTurnStatus.cleanDetail(status?.msg) { "Reported an error: \(detail)" } else { "Reported an error" }
                 case "done": "Finishing"
                 default: "Starting"
                 }

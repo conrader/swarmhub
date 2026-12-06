@@ -70,7 +70,7 @@ struct HerdrClient: Sendable {
     }
 
     struct Agent: Decodable, Sendable, Equatable {
-        struct Status: Decodable, Sendable, Equatable { let state: String?; var kind: String? = nil }
+        struct Status: Decodable, Sendable, Equatable { let state: String?; var kind: String? = nil; var msg: String? = nil }
         /// Core types the first task only once the agent reports that it is ready; a start-up prompt leaves it unsent.
         struct FirstMessage: Decodable, Sendable, Equatable { let sent: Bool? }
         let address: String; let name: String; let state: String; let createdMs: UInt64; let template: String?; let status: Status?

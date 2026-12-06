@@ -99,6 +99,8 @@ struct ActivityRow: View {
             let said = ActivityCopy.agentStatus(reported, phase: phase)
             if said?.needsPerson == true {
                 Image(systemName: "terminal").foregroundStyle(.secondary).accessibilityHidden(true)
+            } else if said?.isFailing == true {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(AppColor.caution).accessibilityHidden(true)
             } else { ProgressView().controlSize(.mini) }
             Text(ActivityCopy.liveLine(activity, since: message.createdAt, lastText: message.lastTextAt, now: now, status: reported)).monospacedDigit()
                 .accessibilityIdentifier("reply.status")

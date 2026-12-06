@@ -79,15 +79,49 @@ impl Hello {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct Status {
     pub state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     pub app: String,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     pub msg: String,
+}
+
+impl Status {
+    fn exposed_error_msg(&self) -> Option<String> {
+        if self.state != "error" {
+            return None;
+        }
+        let masked = crate::secret_mask::mask(&self.msg);
+        let single_line = masked.split_whitespace().collect::<Vec<_>>().join(" ");
+        if single_line.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for ch in single_line.chars().take(200) {
+            out.push(ch);
+        }
+        Some(out)
+    }
+}
+
+impl Serialize for Status {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let msg = self.exposed_error_msg();
+        let len = 1 + usize::from(self.kind.is_some()) + usize::from(msg.is_some());
+        let mut s = serializer.serialize_struct("Status", len)?;
+        s.serialize_field("state", &self.state)?;
+        if let Some(kind) = &self.kind {
+            s.serialize_field("kind", kind)?;
+        }
+        if let Some(msg) = &msg {
+            s.serialize_field("msg", msg)?;
+        }
+        s.end()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1726,5 +1760,25 @@ mod workspace_tests {
             let folder = bot_workspace_at(root.path(), None, name).unwrap();
             assert!(!folder.join(".swarmhub-workspace").exists());
         }
+    }
+
+    #[test]
+    fn status_serializes_sanitized_msg_only_for_errors() {
+        let err = Status {
+            state: "error".into(),
+            kind: None,
+            app: "antigravity".into(),
+            msg: "  Network\tissue\nconnecting to server  ".into(),
+        };
+        let encoded = serde_json::to_value(&err).unwrap();
+        assert_eq!(encoded, json!({"state": "error", "msg": "Network issue connecting to server"}));
+
+        let working = Status {
+            state: "working".into(),
+            kind: None,
+            app: "antigravity".into(),
+            msg: "Approve plan".into(),
+        };
+        assert_eq!(serde_json::to_value(&working).unwrap(), json!({"state": "working"}));
     }
 }
