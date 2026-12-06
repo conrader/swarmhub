@@ -230,6 +230,12 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
             let _ = write.lock().await.write_all(line.as_bytes()).await;
             continue;
         }
+        if message["params"]["name"] == "no_lf" {
+            let mut write = write.lock().await;
+            write.write_all(&serde_json::to_vec(&reply).unwrap()).await.unwrap();
+            write.shutdown().await.unwrap();
+            return;
+        }
         let slow = message["params"]["name"] == "slow";
         let (write, release) = (write.clone(), release.clone());
         let answer = async move {
@@ -582,6 +588,38 @@ async fn accept_queued_client(listener: &UnixListener) -> BufReader<UnixStream> 
 }
 
 #[tokio::test]
+async fn fresh_input_survives_the_old_deadline_after_an_idle_reconnect() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("relay/browser.sock");
+    let listener = bind_private(&socket).unwrap();
+    let (mut agent, input) = tokio::io::duplex(128);
+    let mut output = Vec::new();
+    let budget = Duration::from_secs(2);
+    let request = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+    let reply = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n";
+    let client = run_client_at(|| Ok(socket.clone()), "fixture-key", input, &mut output, budget);
+    let bridge = async {
+        let mut first = accept_queued_client(&listener).await;
+        first.write_all(b"{\"ok\":true}\n").await.unwrap();
+        drop(first);
+
+        let mut next = accept_queued_client(&listener).await;
+        next.write_all(b"{\"ok\":true}\n").await.unwrap();
+        tokio::time::sleep(budget).await;
+        agent.write_all(request).await.unwrap();
+        drop(agent);
+        let mut line = Vec::new();
+        next.read_until(b'\n', &mut line).await.unwrap();
+        assert_eq!(line, request);
+        assert_eq!(next.read(&mut [0]).await.unwrap(), 0);
+        next.write_all(reply).await.unwrap();
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(client, bridge) }).await.unwrap();
+    assert_eq!(result, Ok(()));
+    assert_eq!(output, reply);
+}
+
+#[tokio::test]
 async fn queued_eof_survives_two_disconnects_in_order() {
     struct SignalEof<'a>(&'a [u8], Option<tokio::sync::oneshot::Sender<()>>);
 
@@ -718,6 +756,19 @@ async fn the_bridge_finishes_a_slow_reply_after_the_client_half_closes() {
     assert!(timeout(Duration::from_millis(100), c.line()).await.is_err());
     r.release.notify_one();
     assert_eq!(c.recv().await["id"], 2);
+    assert_eq!(c.line().await, None);
+}
+
+#[tokio::test]
+async fn the_bridge_does_not_forward_valid_upstream_json_without_a_newline() {
+    let r = rig("relay-no-lf").await;
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(call(2, "browser_navigate", "complete")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "complete");
+    c.send(call(3, "no_lf", "incomplete frame")).await;
+    c.write.shutdown().await.unwrap();
+    assert_eq!(c.recv().await, tool_error(&json!(3), STOPPED));
     assert_eq!(c.line().await, None);
 }
 

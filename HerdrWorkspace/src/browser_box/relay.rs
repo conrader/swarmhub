@@ -434,6 +434,10 @@ async fn relay_client(
     let mut sending = Vec::new();
     let mut offset = 0;
     let mut drain = None;
+    // Only the backlog present at connection time is subject to the recovery
+    // deadline. Keep the retry budget separately for a connection that closes
+    // again without making progress.
+    let mut write_recovery = (*recovery).filter(|_| !state.waiting.is_empty());
     loop {
         if offset == sending.len() && let Some(next) = state.waiting.pop_front() {
             sending = next;
@@ -445,7 +449,7 @@ async fn relay_client(
                 .map_err(|why| why.to_string())?;
             drain = Some(deadline);
         }
-        let write_deadline = (*recovery).filter(|_| offset < sending.len());
+        let write_deadline = write_recovery.filter(|_| offset < sending.len());
         tokio::select! {
             biased;
             () = until(drain) => return Err(DRAIN_EXPIRED.into()),
@@ -481,6 +485,7 @@ async fn relay_client(
                         if offset == sending.len() {
                             state.sent(&sending);
                             if state.waiting.is_empty() {
+                                write_recovery = None;
                                 *recovery = None;
                             }
                         }
@@ -898,8 +903,8 @@ async fn read_line(read: &mut (impl AsyncBufRead + Unpin), buf: &mut Vec<u8>) ->
             buf.clear();
             Line::TooLong { head, tail }
         }
-        // The last line, cut off by the end of the stream.
-        Ok(_) => Line::Data(std::mem::take(buf)),
+        // EOF without a newline does not complete a frame.
+        Ok(_) => Line::Closed,
     }
 }
 
