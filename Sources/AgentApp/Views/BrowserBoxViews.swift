@@ -117,24 +117,74 @@ import WebKit
 }
 
 /// The session's one web view, drawn in the Desktop tab or the box's window. Each place gets its own host view and
-/// the web view moves into it, so the place being torn down (a closed window) removes only its host, never the screen
-/// the other place shows now.
+/// the web view moves into it once the host is in a window with real bounds, so enlarging into the floating window
+/// reparents the live WKWebView without a 0×0 resize or VNC reconnect.
 struct BrowserBoxScreen: NSViewRepresentable {
     let viewer: BrowserBoxViewer
-    func makeNSView(context: Context) -> NSView {
-        let host = NSView()
-        Self.show(viewer.webView, in: host)
+    func makeNSView(context: Context) -> BrowserBoxScreenHost {
+        let host = BrowserBoxScreenHost()
+        host.attach(viewer.webView)
         return host
     }
-    func updateNSView(_ host: NSView, context: Context) {
-        if viewer.webView.superview !== host { Self.show(viewer.webView, in: host) }
+    func updateNSView(_ host: BrowserBoxScreenHost, context: Context) {
+        host.attach(viewer.webView)
     }
 
     static func show(_ screen: NSView, in host: NSView) {
-        screen.removeFromSuperview()
-        screen.frame = host.bounds
-        screen.autoresizingMask = [.width, .height]
-        host.addSubview(screen)
+        if screen.superview !== host {
+            screen.removeFromSuperview()
+            screen.autoresizingMask = [.width, .height]
+            host.addSubview(screen)
+        }
+        if screen.frame != host.bounds {
+            screen.frame = host.bounds
+        }
+    }
+}
+
+final class BrowserBoxScreenHost: NSView {
+    private weak var screen: NSView?
+
+    func attach(_ view: NSView) {
+        screen = view
+        mountIfReady()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        mountIfReady()
+    }
+
+    override func layout() {
+        super.layout()
+        mountIfReady()
+    }
+
+    private func mountIfReady() {
+        guard let screen else { return }
+        // Wait until the host is attached to a window (or already owns the view) so we never
+        // bounce WKWebView into an unattached 0×0 host between the inspector and floating window.
+        if window == nil && screen.superview != nil && screen.superview !== self { return }
+        BrowserBoxScreen.show(screen, in: self)
+    }
+}
+
+/// Applies floating window level (`NSWindow.Level.floating`) to the Browser Box window so enlarging
+/// keeps Chrome visible over the main SwarmHub window while you chat with the bot.
+private struct BrowserBoxWindowStyle: NSViewRepresentable {
+    let floating: Bool
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { Self.apply(floating: floating, to: view.window) }
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) {
+        DispatchQueue.main.async { Self.apply(floating: floating, to: view.window) }
+    }
+    private static func apply(floating: Bool, to window: NSWindow?) {
+        guard let window else { return }
+        window.level = floating ? .floating : .normal
+        window.collectionBehavior.insert(.moveToActiveSpace)
     }
 }
 
@@ -369,7 +419,10 @@ struct BrowserBoxPanel: View {
         switch store.browserBoxSection(for: bot) {
         case .controls:
             let server = store.herdrServer(for: bot)
-            BrowserBoxContent(model: store.browserBoxSession(bot: bot.id, server: server), botName: bot.name, server: server, compact: true) {
+            let session = store.browserBoxSession(bot: bot.id, server: server)
+            BrowserBoxContent(model: session, botName: bot.name, server: server, compact: true) {
+                store.browserBoxWindows.insert(bot.id)
+                session.setInWindow(true)
                 openWindow(value: BrowserBoxWindowRequest(server: server, bot: bot.id, botName: bot.name))
             }
             .id("\(bot.id)-\(server.id)-\(server.place)-\(server.address)")
@@ -388,10 +441,11 @@ struct BrowserBoxPanel: View {
     }
 }
 
-/// The box in its own window.
+/// The box in its own floating window.
 struct BrowserBoxWindow: View {
     let request: BrowserBoxWindowRequest
     @EnvironmentObject private var store: AppStore
+    @State private var floating = true
 
     /// A window restored for a bot that no longer holds the browser shows only where it is now.
     static func showsControls(for bot: UUID, in store: AppStore) -> Bool {
@@ -402,8 +456,9 @@ struct BrowserBoxWindow: View {
     var body: some View {
         Group {
             if Self.showsControls(for: request.bot, in: store) {
-                BrowserBoxContent(model: store.browserBoxSession(bot: request.bot, server: request.server), botName: request.botName,
-                                  server: request.server, compact: false, openWindow: nil)
+                let server = store.bots.first(where: { $0.id == request.bot }).map { store.herdrServer(for: $0) } ?? request.server
+                BrowserBoxContent(model: store.browserBoxSession(bot: request.bot, server: server), botName: request.botName,
+                                  server: server, compact: false, floating: $floating, openWindow: nil)
                     .onAppear { store.browserBoxWindows.insert(request.bot) }
                     .onDisappear { store.browserBoxWindows.remove(request.bot) }
             } else if let bot = store.bots.first(where: { $0.id == request.bot }), let holder = store.browserBot(for: bot) {
@@ -419,6 +474,7 @@ struct BrowserBoxWindow: View {
             .padding(12)
             .navigationTitle("\(request.botName) · Browser Box")
             .frame(minWidth: 640, minHeight: 480)
+            .background(BrowserBoxWindowStyle(floating: floating))
     }
 }
 
@@ -426,10 +482,13 @@ struct BrowserBoxContent: View {
     let botName: String
     let server: HerdrServer
     let compact: Bool
+    let floating: Binding<Bool>?
     let openWindow: (() -> Void)?
     @EnvironmentObject private var store: AppStore
     /// The store's session: it outlives this view, so leaving the chat keeps the connection.
     @ObservedObject private var model: BrowserBoxModel
+    /// Observed directly so controls and screen state update immediately as `viewer.link` changes.
+    @ObservedObject private var viewer: BrowserBoxViewer
     /// The holder's browser mode: in Chrome mode the box's screen and its Watch / Take over are hidden.
     @ObservedObject private var chrome: BrowserChromeModel
     private var bot: UUID { model.bot }
@@ -441,9 +500,10 @@ struct BrowserBoxContent: View {
     @State private var importing: PasswordImport?
     @State private var importProblem: String?
 
-    init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, openWindow: (() -> Void)?) {
-        self.botName = botName; self.server = server; self.compact = compact; self.openWindow = openWindow
+    init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
+        self.botName = botName; self.server = server; self.compact = compact; self.floating = floating; self.openWindow = openWindow
         _model = ObservedObject(wrappedValue: model)
+        _viewer = ObservedObject(wrappedValue: model.viewer)
         _chrome = ObservedObject(wrappedValue: model.chrome)
     }
 
@@ -483,6 +543,16 @@ struct BrowserBoxContent: View {
         HStack {
             Label("Browser Box", systemImage: "macwindow").font(.headline)
             Spacer()
+            if let floating {
+                Button {
+                    floating.wrappedValue.toggle()
+                } label: {
+                    Image(systemName: floating.wrappedValue ? "pin.fill" : "pin")
+                }
+                .buttonStyle(.borderless)
+                .help(floating.wrappedValue ? "Floating above other windows (click to unpin)" : "Keep floating above other windows")
+                .accessibilityLabel(floating.wrappedValue ? "Unpin floating window" : "Pin floating window")
+            }
             Text(model.state?.label ?? "Checking…").font(.caption).foregroundStyle(.secondary)
                 .accessibilityIdentifier("browserBox.state")
         }
@@ -490,7 +560,7 @@ struct BrowserBoxContent: View {
 
     @ViewBuilder private var controls: some View {
         let state = model.state
-        let link = model.viewer.link
+        let link = viewer.link
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 8) { buttons(state: state, link: link) }
             VStack(alignment: .leading, spacing: 6) { buttons(state: state, link: link) }
@@ -528,7 +598,7 @@ struct BrowserBoxContent: View {
     }
 
     @ViewBuilder private var screen: some View {
-        let link = model.viewer.link
+        let link = viewer.link
         if let note = model.note { Text(note).font(.caption).foregroundStyle(.secondary) }
         if shownInWindow {
             HStack {

@@ -147,6 +147,28 @@ private func json(_ request: URLRequest) -> [String: Any] {
     #expect(decoded == first)
 }
 
+@Test @MainActor func screenHostWaitsForWindowBeforeReparentingLiveWebView() {
+    _ = NSApplication.shared
+    let webView = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+    let firstHost = BrowserBoxScreenHost(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+    let window1 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+    window1.contentView = firstHost
+    firstHost.attach(webView)
+    #expect(webView.superview === firstHost)
+
+    // An unattached host (before SwiftUI inserts it into the floating NSWindow) must not steal the live web view.
+    let unattachedHost = BrowserBoxScreenHost(frame: .zero)
+    unattachedHost.attach(webView)
+    #expect(webView.superview === firstHost)
+
+    // Once the floating window owns the new host, it smoothly reparents the exact same web view at full bounds.
+    let window2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 625), styleMask: [.titled], backing: .buffered, defer: false)
+    unattachedHost.frame = NSRect(x: 0, y: 0, width: 1000, height: 625)
+    window2.contentView = unattachedHost
+    #expect(webView.superview === unattachedHost)
+    #expect(webView.frame == unattachedHost.bounds)
+}
+
 // MARK: Chrome passwords export
 
 private let export = """
