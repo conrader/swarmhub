@@ -28,7 +28,10 @@
     <input id="code" type="text" placeholder="From SwarmHub → Details → Desktop" autocomplete="off" spellcheck="false">
     <label for="mac">Mac name</label>
     <input id="mac" type="text" value="Mac" maxlength="64" autocomplete="off">
-    <button id="pair">Pair</button>
+    <p id="scope" class="line" aria-live="polite"></p>
+    <p class="line muted">Only tabs in the holder’s SwarmHub tab group are shared.</p>
+    <button id="pair">Confirm pairing</button>
+    <button id="manual" hidden>Enter manually</button>
   </section>
 
   <section id="waiting" hidden>

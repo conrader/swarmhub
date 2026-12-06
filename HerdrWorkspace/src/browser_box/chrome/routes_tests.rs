@@ -60,6 +60,11 @@ pub(super) async fn rig(names: &[&str]) -> Rig {
         port,
         token: TOKEN.into(),
     };
+    let data = crate::browser_box::data(&w);
+    std::fs::create_dir_all(data).unwrap();
+    let mut settings = crate::browser_box::settings(data);
+    settings.enabled = true;
+    crate::browser_box::save(data, &settings).unwrap();
     let app = crate::workspace_router(w.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let http = reqwest::Client::builder()
@@ -568,6 +573,29 @@ async fn unpair_closes_the_socket() {
 }
 
 #[tokio::test]
+async fn bridge_disable_disconnects_chrome_and_allows_hello_after_reenable() {
+    let r = rig(&["ana"]).await;
+    let token = r.paired_token();
+    let mut socket = r.connected(&token).await;
+    let (status, body) = r.post("/api/browser-box", json!({"enabled":false})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(recv(&mut socket).await, None);
+    assert_eq!(r.status().await["connected"], false);
+
+    let mut retry = r.open().await;
+    send(&mut retry, json!({"type":"hello","token":token})).await;
+    let refusal = recv(&mut retry).await.unwrap();
+    assert_eq!(refusal["type"], "refused");
+    assert_eq!(refusal["code"], "unavailable");
+
+    let data = crate::browser_box::data(&r.w);
+    let mut set = crate::browser_box::settings(data);
+    set.enabled = true;
+    crate::browser_box::save(data, &set).unwrap();
+    let _socket = r.connected(&token).await;
+}
+
+#[tokio::test]
 async fn routes_need_the_token() {
     let r = rig(&["ana"]).await;
     let response = r
@@ -684,7 +712,7 @@ async fn calls_go_over_the_socket() {
 #[tokio::test(start_paused = true)]
 async fn call_times_out_and_drop_fails_pending() {
     let link = Arc::new(super::Link::default());
-    let (generation, mut out) = link.connect(None);
+    let (generation, mut out, _canceled) = link.connect(None);
     let call = |method: &'static str| {
         let link = link.clone();
         tokio::spawn(async move { link.call(method, json!({})).await })
@@ -727,13 +755,15 @@ async fn silence_closes_after_sixty_seconds() {
             Ok::<_, ()>(tx)
         },
     ));
-    let session = tokio::spawn(super::socket::run(
-        link.clone(),
-        incoming,
-        outgoing,
-        json!({"type":"welcome"}),
-        None,
-    ));
+    let root = tempfile::tempdir().unwrap();
+    let mut set = crate::browser_box::settings(root.path());
+    set.enabled = true;
+    crate::browser_box::save(root.path(), &set).unwrap();
+    let active = super::socket::Active::new(&link, json!({"type":"welcome"}), None, set.pairing_revision);
+    let session_link = link.clone();
+    let session = tokio::spawn(async move {
+        super::socket::run(session_link, incoming, outgoing, active, root.path()).await;
+    });
     assert!(matches!(from_server.recv().await, Some(Frame::Text(_))));
     assert!(link.status().connected);
 
@@ -835,6 +865,28 @@ async fn unpair_denies_a_waiting_pairing() {
     );
     assert_eq!(recv(&mut socket).await.unwrap()["type"], "refused");
     assert_eq!(pairing::paired(&r.w.history.db().unwrap()).unwrap(), None);
+}
+
+#[tokio::test]
+async fn scoped_invitation_requires_the_selected_chrome_holder() {
+    let r = rig(&["ana", "ben"]).await;
+    let path = "/api/browser-chrome/code";
+    assert_eq!(r.post(path, json!({"bot":id_of("ana")})).await.0, 409);
+    assert_eq!(
+        r.post("/api/browser-chrome/mode", json!({"mode":"chrome"})).await.0,
+        200
+    );
+    assert_eq!(r.post(path, json!({"bot":id_of("ben")})).await.0, 409);
+    let (status, body) = r.post(path, json!({"bot":id_of("ana")})).await;
+    assert_eq!(status, 200);
+    let code = body["code"].as_str().unwrap();
+    let data = r.w.history.file().parent().unwrap().to_path_buf();
+    crate::browser_box::set_holder(&data, Some(&id_of("ben")), "test").unwrap();
+    crate::browser_box::set_holder(&data, Some(&id_of("ana")), "test").unwrap();
+    let mut socket = r.open().await;
+    send(&mut socket, json!({"type":"pair","code":code,"mac":"Mac"})).await;
+    assert_eq!(recv(&mut socket).await.unwrap()["code"], "code_invalid");
+    assert_eq!(r.status().await["pairing_request"], Value::Null);
 }
 
 #[tokio::test]

@@ -51,6 +51,9 @@ pub(crate) struct Secrets {
 #[serde(default)]
 pub(crate) struct Settings {
     pub enabled: bool,
+    /// A disable invalidates outstanding Chrome invitations, including across CLI and bridge processes.
+    #[serde(skip_serializing_if = "zero_revision")]
+    pub(crate) pairing_revision: u64,
     pub runtime: Option<Kind>,
     pub rootful_ok: bool,
     pub daemon: Option<String>,
@@ -63,6 +66,10 @@ pub(crate) struct Settings {
     pub bot_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bot_at_ms: Option<i64>,
+}
+
+fn zero_revision(revision: &u64) -> bool {
+    *revision == 0
 }
 
 pub(crate) fn settings(data: &Path) -> Settings {
@@ -80,6 +87,32 @@ pub(crate) fn save(data: &Path, settings: &Settings) -> io::Result<()> {
     file.as_file().sync_all()?;
     file.persist(data.join(SETTINGS_FILE)).map_err(|e| e.error)?;
     Ok(())
+}
+
+fn settings_lock(data: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(data.join("browser-box-settings.lock"))
+}
+
+/// Serializes whole-file settings updates, including across CLI and bridge processes.
+fn update_settings(data: &Path, update: impl FnOnce(&mut Settings) -> bool) -> io::Result<Settings> {
+    // Holder changes already hold the history DB. Starts and setup hold the lifecycle lock.
+    // This lock is innermost: no DB access, lifecycle acquisition, or await while holding it.
+    let lock = settings_lock(data)?;
+    lock.lock()?;
+    let mut set = settings(data);
+    if update(&mut set) {
+        save(data, &set)?;
+    }
+    Ok(set)
 }
 
 pub(crate) fn enabled(data: &Path) -> bool {
@@ -111,12 +144,26 @@ pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result
 /// Gives the browser to `bot` (`None`: back to the main bot), recording `by` (who changed it) and when. The previous
 /// holder's calls are refused from now on and its box stops at the next sweep (its profile stays).
 pub(crate) fn set_holder(data: &Path, bot: Option<&str>, by: &str) -> io::Result<()> {
-    let mut set = settings(data);
-    set.bot = bot.map(str::to_owned);
-    set.bot_by = Some(by.to_owned());
-    set.bot_at_ms = Some(crate::history::now());
-    eprintln!("Browser Box: browser bot set to {} by {by}", bot.unwrap_or("the main bot"));
-    save(data, &set)
+    update_holder(data, bot, by, None)
+}
+
+/// Clears the explicit choice only if it still names the bot being removed.
+pub(crate) fn clear_removed_holder(data: &Path, removed: &str, by: &str) -> io::Result<()> {
+    update_holder(data, None, by, Some(removed))
+}
+
+fn update_holder(data: &Path, bot: Option<&str>, by: &str, removed: Option<&str>) -> io::Result<()> {
+    update_settings(data, |set| {
+        if removed.is_some_and(|id| set.bot.as_deref() != Some(id)) {
+            return false;
+        }
+        set.bot = bot.map(str::to_owned);
+        set.bot_by = Some(by.to_owned());
+        set.bot_at_ms = Some(crate::history::now().max(set.bot_at_ms.unwrap_or(0).saturating_add(1)));
+        eprintln!("Browser Box: browser bot set to {} by {by}", bot.unwrap_or("the main bot"));
+        true
+    })?;
+    Ok(())
 }
 
 /// What a bot that does not have the browser is told when it tries to use it.
@@ -546,17 +593,26 @@ impl Boxes {
     /// The start itself; the caller holds the bot's lock.
     async fn start_locked(&self, data: &Path, bot: &str) -> Result<(u16, Secrets), String> {
         let _setup = setup::lifecycle_guard(data, false).await?;
-        let mut set = settings(data);
+        let set = settings(data);
         if !set.enabled {
             return Err(OFF.into());
         }
         // Checked again under the bot's lock: the removal's stop holds it while clearing the box away.
         self.check_present(bot)?;
-        let runtime = configured_runtime(&self.folders(), &set).await?;
+        let mut runtime = configured_runtime(&self.folders(), &set).await?;
         if set.runtime.is_none() || set.daemon.is_none() {
-            set.runtime = Some(runtime.kind);
-            set.daemon = runtime.daemon.clone();
-            save(data, &set).map_err(|why| format!("Could not record the browser box daemon: {why}"))?;
+            let saved = update_settings(data, |latest| {
+                if latest.runtime.is_some() && latest.daemon.is_some() {
+                    return false;
+                }
+                latest.runtime = Some(runtime.kind);
+                latest.daemon = runtime.daemon.clone();
+                true
+            })
+            .map_err(|why| format!("Could not record the browser box daemon: {why}"))?;
+            if saved.runtime != Some(runtime.kind) || saved.daemon != runtime.daemon {
+                runtime = configured_runtime(&self.folders(), &saved).await?;
+            }
         }
         let owner = runtime::Owner::new(data, bot)?;
         let prior = cleanup::record(data, bot)?;
@@ -870,9 +926,12 @@ impl Boxes {
         let input = serde_json::to_vec(&serde_json::json!({ "logins": logins })).map_err(|e| e.to_string())?;
         for first in [true, false] {
             {
-                let _setup = setup::lifecycle_guard(data, false).await?;
                 let lock = self.start_lock(bot);
                 let _held = lock.lock().await;
+                let _setup = setup::lifecycle_guard(data, false).await?;
+                if !enabled(data) {
+                    return Err(OFF.into());
+                }
                 self.check_present(bot)?;
                 self.stop_locked(data, bot, false).await?;
                 let runtime = configured_runtime(&self.folders(), &settings(data)).await?;
@@ -1367,6 +1426,7 @@ mod tests {
             bot: Some("ana".into()),
             bot_by: Some("the person".into()),
             bot_at_ms: Some(5),
+            pairing_revision: 0,
         };
         save(dir.path(), &saved).unwrap();
         assert!(enabled(dir.path()));
@@ -1466,6 +1526,40 @@ mod tests {
     fn image_constant_is_set() {
         assert!(!IMAGE.is_empty());
     }
+
+    #[test]
+    fn holder_write_waits_for_the_settings_read_modify_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        save(data, &Settings { enabled: true, ..Settings::default() }).unwrap();
+
+        std::thread::scope(|scope| {
+            let (entered, starting) = std::sync::mpsc::channel();
+            let (done, finished) = std::sync::mpsc::channel();
+            update_settings(data, |set| {
+                scope.spawn(move || {
+                    entered.send(()).unwrap();
+                    done.send(set_holder(data, Some("ana"), "test")).unwrap();
+                });
+                starting.recv().unwrap();
+                assert_eq!(
+                    finished.recv_timeout(Duration::from_millis(100)).unwrap_err(),
+                    std::sync::mpsc::RecvTimeoutError::Timeout,
+                );
+                set.enabled = false;
+                set.pairing_revision += 1;
+                true
+            })
+            .unwrap();
+            finished.recv().unwrap().unwrap();
+        });
+
+        let set = settings(data);
+        assert!(!set.enabled);
+        assert_eq!(set.pairing_revision, 1);
+        assert_eq!(set.bot.as_deref(), Some("ana"));
+    }
+
 }
 
 #[cfg(test)]
@@ -2367,6 +2461,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
@@ -2398,6 +2493,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
@@ -2511,6 +2607,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
@@ -2539,6 +2636,7 @@ exec python3 -S '{fixture}' "$@"
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
+                pairing_revision: 0,
             },
         )
         .unwrap();
