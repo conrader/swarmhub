@@ -24,6 +24,8 @@ struct HerdrClient: Sendable {
         let name: String; let description: String?; let error: String?; let runtime: Runtime?
         /// Set when the template can start its agent on a chosen model; `discoverModels` when the agent program can list them.
         var supportsToolReview: Bool? = nil
+        var toolReviewProgram: String? = nil
+        var toolReviewCommandSha256: String? = nil
         var supportsDocumentReview: Bool? = nil
         var supportsSessionCap: Bool? = nil
         var modelAgent: String? = nil; var models: [Model]? = nil; var discoverModels: Bool? = nil
@@ -76,6 +78,8 @@ struct HerdrClient: Sendable {
         var vaultSessionStale: Bool?
         var autoRestartPending: Bool?
         var documentReadOnly: Bool? = nil
+        var launchToolReview: Bool? = nil
+        var reviewedRole: BotAgentSettings.ReviewedRole? = nil
         var sessionCapCents: Int? = nil, spendRefusals: Int? = nil, spendRefusalReason: String? = nil
         var sessionUsage: SessionUsage? = nil
         var codexSessionModel: String? = nil
@@ -136,6 +140,7 @@ struct HerdrClient: Sendable {
         var attachments: Bool? = nil
         var botSleep: Bool? = nil
         var botWorkspaces: Bool? = nil
+        var reviewedRolesV1: Bool? = nil
         var routineTransfers: Bool? = nil
         var workspaceRoot: String? = nil
         var endIfIdle: Bool? = nil
@@ -266,6 +271,8 @@ struct HerdrClient: Sendable {
     let baseURL: URL
     let token: String
     var expectsDocumentReview = false
+    var expectsToolReview = false
+    var expectedReviewedRole: BotAgentSettings.ReviewedRole? = nil
     var expectedSessionCapCents: Int? = nil
     var forwardedHost: String? = nil
     var session: URLSession = .shared
@@ -395,6 +402,13 @@ struct HerdrClient: Sendable {
     func launch(name: String, template: String, task: String?, profileID: Int?, modelID: String? = nil, projects: [Int] = [], workspaceID: UUID? = nil, files: [TaskFile] = [], expectedCore: String? = nil, turnReference: String? = nil) async throws -> Agent {
         var body: [String: Any] = ["name": name, "template": template]
         if let turnReference { body["turn_reference"] = turnReference }
+        if expectsToolReview || expectedReviewedRole != nil { body["expected_tool_review"] = true }
+        if let role = expectedReviewedRole {
+            guard role.core == expectedCore, role.bot == workspaceID?.uuidString.lowercased(), role.template == template else {
+                throw Failure.http(409, "The approved review workspace or template changed.")
+            }
+            body["expected_reviewed_role"] = true
+        }
         if expectsDocumentReview { body["expected_document_read_only"] = true }
         if let expectedSessionCapCents { body["expected_session_cap_cents"] = expectedSessionCapCents }
         if let task { body["task"] = task } else { body["warm"] = true }
@@ -402,11 +416,15 @@ struct HerdrClient: Sendable {
         if let modelID { body["model_id"] = modelID }
         if !projects.isEmpty { body["projects"] = projects }
         if let workspaceID { body["workspace_id"] = workspaceID.uuidString.lowercased() }
+        if expectedReviewedRole != nil || !files.isEmpty { body["expected_core"] = expectedCore }
+        let agent: Agent
         if !files.isEmpty {
-            body["expected_core"] = expectedCore
-            return try await postFileTask("/api/agents/with-files", body, files: files, sendingTask: task != nil)
+            agent = try await postFileTask("/api/agents/with-files", body, files: files, sendingTask: task != nil)
+        } else {
+            agent = try await post("/api/agents", body, sendingTask: task != nil)
         }
-        return try await post("/api/agents", body, sendingTask: task != nil)
+        if expectedReviewedRole != nil { try checkLaunchRestrictions(of: agent) }
+        return agent
     }
 
     /// The models a template can start on: its named ones, and what the agent program lists when it can.
@@ -589,7 +607,13 @@ struct HerdrClient: Sendable {
     /// Starts this bot's agent ahead of time when none is running, exactly as its first message would (the same name,
     /// template, model and projects), but with no task: the first message then finds it running (`deliver`).
     /// Never a second agent: a running one is returned as it is.
-    private func checkLaunchRestrictions(of agent: Agent) throws {
+    func checkLaunchRestrictions(of agent: Agent) throws {
+        if let role = expectedReviewedRole, agent.reviewedRole != role {
+            throw Failure.http(409, "This session is not the bot’s approved reviewed launch.")
+        }
+        if (expectsToolReview || expectedReviewedRole != nil) && agent.launchToolReview != true {
+            throw Failure.http(409, "This session has no confirmed per-tool approval.")
+        }
         if expectsDocumentReview && agent.documentReadOnly != true {
             throw Failure.http(409, "This session does not have read-only document access.")
         }
@@ -873,13 +897,21 @@ struct HerdrClient: Sendable {
     /// A bot that ran before keeps its saved profile, so its earlier sessions stay together in the workspace.
     func start(name: String, template: String?, model: String?, task: String?, projects: [HerdrBotProject], workspaceID: UUID? = nil, files: [TaskFile] = [], turnReference: String? = nil, in current: Workspace) async throws -> Agent {
         guard let chosen = current.launchTemplate(named: template) else { throw HerdrRetiredProgram.missing(template, else: Failure.noTemplate) }
+        if let role = expectedReviewedRole,
+           current.reviewedRolesV1 != true || current.core != role.core || chosen.name != role.template
+               || chosen.toolReviewProgram != role.program || chosen.toolReviewCommandSha256 != role.commandSha256 {
+            throw Failure.http(409, "The approved review workspace or template changed.")
+        }
+        if expectsToolReview && (chosen.supportsToolReview != true || current.botWorkspaces != true || workspaceID == nil) {
+            throw Failure.http(409, "This workspace cannot confirm per-tool approval for the selected runtime.")
+        }
         if expectsDocumentReview && (chosen.supportsDocumentReview != true || current.botWorkspaces != true || workspaceID == nil) {
             throw Failure.http(409, "Choose an OpenCode workspace that supports read-only document review.")
         }
         if expectedSessionCapCents != nil && (chosen.supportsSessionCap != true || current.botWorkspaces != true || workspaceID == nil) {
             throw Failure.http(409, "Choose an OpenCode workspace that supports this bot’s spending limit.")
         }
-        let known = try await profiles().first { $0.runtimeName == name || Self.suffix(of: $0.runtimeName) == Self.suffix(of: name) }
+        let known = try await profiles().first { $0.runtimeName == name || (expectedReviewedRole == nil && Self.suffix(of: $0.runtimeName) == Self.suffix(of: name)) }
         // A bot with no model of its own starts on the first one the server offers for the template (`defaultModel`):
         // the model the app shows for it. Only a template with no list leaves the choice to the agent program.
         var modelID = chosen.takesModel ? model.flatMap { $0.isEmpty ? nil : $0 } : nil

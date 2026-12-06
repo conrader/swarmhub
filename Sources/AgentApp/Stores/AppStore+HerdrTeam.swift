@@ -263,7 +263,8 @@ extension AppStore {
                 agentName: backend.agentName, template: backend.template ?? "",
                 model: TeamSync.localModel(backend.model ?? "", copy: copies[id]), instructions: instructions,
                 projects: projects, main: main == bot.id,
-                takesMessages: herdrTakesMessages(bot), takesInitiative: takesInitiative(bot), notifications: bot.notificationsEnabled)
+                takesMessages: herdrTakesMessages(bot), takesInitiative: takesInitiative(bot), notifications: bot.notificationsEnabled,
+                expectedToolReview: bot.reviewedRole != nil ? true : nil)
         }
     }
 

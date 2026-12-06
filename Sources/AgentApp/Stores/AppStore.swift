@@ -193,6 +193,7 @@ import UserNotifications
     @Published var composerFocus: UUID?
     var herdrLanding: (bot: UUID, messages: Int)?
     /// Requests of a main bot's reply that the app is settling right now (`AppStore+HerdrBots.swift`): not offered meanwhile.
+    var herdrReviewCreating: Set<String> = []
     var herdrSettling: Set<String> = []
     lazy var grokBotPresent: Bool = GrokLocator.live().isPresent
     /// The sidebar column is collapsed (the window has no title bar, so the toggle lives in the sidebar row and the headers).

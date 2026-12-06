@@ -437,6 +437,10 @@ extension HerdrClient {
         }
         let choice: HerdrHelperPolicy.Tier?
         let autoMode: Bool
+        struct ReviewedRole: Codable, Equatable, Sendable {
+            let bot, template, program, core, commandSha256: String
+        }
+        var reviewedRole: ReviewedRole? = nil
         var reviewEveryTool: Bool? = nil
         var documentReadOnly: Bool? = nil
         var sessionCapCents: Int? = nil
@@ -482,6 +486,25 @@ extension HerdrClient {
 
     func setToolReview(_ enabled: Bool, for bot: UUID, existingAgents: [String] = []) async throws -> BotAgentSettings {
         try await post("/api/bot-agent-settings/\(bot.uuidString.lowercased())", ["review_every_tool": enabled, "existing_agents": existingAgents])
+    }
+
+    func confirmToolReview(_ role: BotAgentSettings.ReviewedRole) async throws {
+        let expected = ["bot": role.bot, "template": role.template, "program": role.program,
+                        "core": role.core, "command_sha256": role.commandSha256]
+        let saved: BotAgentSettings = try await post("/api/bot-agent-settings/\(role.bot)", ["review_every_tool": true, "expected_role": expected])
+        guard saved.reviewEveryTool == true, !saved.autoMode, saved.reviewedRole == role else {
+            throw BackendError.unavailable("The workspace did not confirm per-tool approval for this bot and template.")
+        }
+    }
+
+    func registerReviewedBot(_ role: BotAgentSettings.ReviewedRole, name: String, agentName: String) async throws {
+        struct Answer: Decodable { let bot: TeamMember; let reviewedRole: BotAgentSettings.ReviewedRole }
+        let answer: Answer = try await post("/api/bots/\(role.bot)", [
+            "name": name, "agent_name": agentName, "template": role.template, "expected_tool_review": true,
+        ])
+        guard answer.reviewedRole == role, answer.bot.id == role.bot, answer.bot.template == role.template, answer.bot.agentName == agentName else {
+            throw BackendError.unavailable("The workspace did not acknowledge the approved bot registration.")
+        }
     }
 
     func setAutonomy(_ level: String, for bot: UUID) async throws -> BotAgentSettings {

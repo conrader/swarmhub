@@ -7,6 +7,7 @@ extension HerdrClient {
         var projects: [Int]
         var main, takesMessages, takesInitiative, notifications: Bool
         // Ordinary registration omits this field, preserving the workspace's state on every device.
+        var expectedToolReview: Bool? = nil
         private(set) var sleepState: Bool? = nil
         var sleeping: Bool { sleepState ?? false }
         /// The bot's revision as the server last answered it (`TeamSync`); nil on the app's own copy and from a server
@@ -16,7 +17,7 @@ extension HerdrClient {
         enum CodingKeys: String, CodingKey {
             case id, name, agentName, template, model, instructions, projects, main, takesMessages, takesInitiative, notifications
             case sleepState = "sleeping"
-            case revision
+            case revision, expectedToolReview
         }
     }
 

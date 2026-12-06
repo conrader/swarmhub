@@ -242,6 +242,7 @@ async fn send_task(
     if agent.launch_key() != Some(owner.launch.as_str()) {
         return Err(Failure::Missing.into());
     }
+    crate::bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let exe = std::env::current_exe()
         .ok()
         .and_then(|path| path.into_os_string().into_string().ok())

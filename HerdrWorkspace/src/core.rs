@@ -22,6 +22,10 @@ const SIGN_IN_TEMPLATE_LABEL: &str = "swarmhub.sign-in-template";
 pub(crate) const COMPLETION_START: &str = "fixture.terminal.run";
 #[cfg(any(test, feature = "fleet-test-fixture"))]
 pub(crate) const COMPLETION_SEND: &str = "fixture.terminal.send_idle";
+// Core must compare the instance and loaded command before running or accepting input.
+pub(crate) const REVIEWED_RUN: &str = "terminal.run_reviewed_v1";
+pub(crate) const REVIEWED_SEND: &str = "terminal.send_reviewed_v1";
+pub(crate) const REVIEWED_LABEL: &str = "swarmhub.reviewed-command-sha256";
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 pub const MAX_FILE: usize = 8 * 1024 * 1024;
 
@@ -54,6 +58,10 @@ pub struct Hello {
 impl Hello {
     pub fn supports(&self, method: &str) -> bool {
         self.methods.iter().any(|name| name == method)
+    }
+
+    pub(crate) fn supports_reviewed_role(&self) -> bool {
+        self.supports(REVIEWED_RUN) && self.supports(REVIEWED_SEND)
     }
 
     pub(crate) fn supports_completion_start(&self) -> bool {
@@ -152,6 +160,7 @@ pub enum LaunchSource {
     Warm(String),
     FixtureWarm { template: String, core: String },
     DirectOpenCode(String, String),
+    Reviewed { role: crate::bot_agent_settings::ReviewedRole, task: Option<String> },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -644,11 +653,17 @@ impl Core {
         source: LaunchSource,
         env: LaunchEnv<'_>,
     ) -> Result<Terminal, Failure> {
+        let mut reviewed = None;
         let (template, task, line, fixture_core) = match source {
             LaunchSource::Template(template, task) => (template, Some(task), None, None),
             LaunchSource::Warm(template) => (template, None, None, None),
             LaunchSource::FixtureWarm { template, core } => (template, None, None, Some(core)),
             LaunchSource::DirectOpenCode(template, command) => (template, None, Some(command), None),
+            LaunchSource::Reviewed { role, task } => {
+                let template = role.template.clone();
+                reviewed = Some(role);
+                (template, task, None, None)
+            }
         };
         if !valid_name(&name) || !valid_name(&template) {
             return Err(Failure::Input(
@@ -720,7 +735,14 @@ impl Core {
         } else if let Some(cwd) = agent_cwd().map_err(|_| Failure::Input(AGENT_CWD_ERROR))? {
             params["cwd"] = cwd.into();
         }
-        let method = match fixture_core {
+        let method = if let Some(role) = &reviewed {
+            if !env.review_every_tool || env.auto_mode {
+                return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+            }
+            params["expected_core"] = json!(role.core);
+            params["expected_command_sha256"] = json!(role.command_sha256);
+            REVIEWED_RUN
+        } else { match fixture_core {
             #[cfg(any(test, feature = "fleet-test-fixture"))]
             Some(core) => {
                 params["core"] = core.into();
@@ -729,9 +751,16 @@ impl Core {
             #[cfg(not(any(test, feature = "fleet-test-fixture")))]
             Some(_) => return Err(Failure::Input("Fixture launches are disabled.")),
             None => "terminal.run",
-        };
+        }};
         let mut terminal: Terminal = self.rpc(method, params, 85, true).await?;
         terminal.hydrate_template();
+        if let Some(role) = &reviewed
+            && (terminal.launch_key() != Some(env.key)
+                || terminal.template.as_deref() != Some(role.template.as_str())
+                || terminal.labels.get(REVIEWED_LABEL) != Some(&role.command_sha256))
+        {
+            return Err(Failure::Uncertain);
+        }
         // Core returns the initial terminal snapshot with its first-message receipt. If it
         // withheld the task at a dialog, include the current status that explains why.
         if terminal.first_message.as_ref().is_some_and(|receipt| !receipt.sent)
@@ -799,6 +828,30 @@ impl Core {
 
     pub(crate) async fn send(&self, agent: &Terminal, task: &str) -> Result<TerminalSend, Failure> {
         self.send_terminal(agent, task, false).await
+    }
+
+    pub(crate) async fn send_reviewed(
+        &self, role: &crate::bot_agent_settings::ReviewedRole, agent: &Terminal, task: &str,
+        state: Option<&str>,
+    ) -> Result<Delivery, Failure> {
+        crate::person_profile::validate_prompt(task)?;
+        agent.require_live()?;
+        let key = agent.launch_key().ok_or(Failure::Missing)?;
+        let params = json!({
+            "expected_core": role.core, "terminal": agent.address, "created_ms": agent.created_ms,
+            "launch_key": key, "expected_command_sha256": role.command_sha256, "text": task, "if": state,
+        });
+        #[derive(Deserialize)]
+        struct Accepted {
+            accepted: bool,
+            #[serde(flatten)]
+            delivery: Delivery,
+        }
+        let reply: Accepted = self.rpc(REVIEWED_SEND, params, 135, true).await?;
+        if !reply.accepted {
+            return Err(Failure::Input(crate::bot_agent_settings::ROLE_UNAVAILABLE));
+        }
+        Ok(reply.delivery)
     }
 
     /// Type into a live terminal only while it is actively working (mid-turn steer).
@@ -1078,6 +1131,10 @@ impl Terminal {
         self.name.as_deref().unwrap_or(&self.address)
     }
 
+    pub(crate) fn reviewed_command(&self) -> Option<&str> {
+        self.labels.get(REVIEWED_LABEL).map(String::as_str)
+    }
+
     pub fn launch_key(&self) -> Option<&str> {
         self.labels.get(LAUNCH_LABEL).map(String::as_str)
     }
@@ -1301,6 +1358,45 @@ mod tests {
             methods.push("terminal.keys");
         }
         json!({"generation":1,"version":"fixture","core":{"id":"core"},"methods":methods})
+    }
+
+    #[tokio::test]
+    async fn reviewed_launch_pins_core_and_command_and_requires_receipt_proof() {
+        let role = crate::bot_agent_settings::ReviewedRole {
+            bot: "approved".into(), core: "approved-core".into(), template: "reviewed".into(),
+            program: "claude".into(), command_sha256: "a".repeat(64),
+        };
+        let base: Hello = serde_json::from_value(hello(false)).unwrap();
+        assert!(!base.supports_reviewed_role());
+        for (proof, accepted) in [("a".repeat(64), true), ("b".repeat(64), false)] {
+            let (connect, mut connections) = mpsc::unbounded_channel::<UnixStream>();
+            let server = tokio::spawn(async move {
+                let mut stream = BufReader::new(connections.recv().await.unwrap());
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(call["method"], REVIEWED_RUN);
+                assert_eq!(call["params"]["expected_core"], "approved-core");
+                assert_eq!(call["params"]["expected_command_sha256"], "a".repeat(64));
+                assert_eq!(call["params"]["env"][crate::agent::TOOL_REVIEW_ENV], "1");
+                assert_eq!(call["params"]["env"][crate::bot_agent_settings::AUTO_ENV], "");
+                let mut agent = terminal("idle", 1);
+                agent["template"] = json!("reviewed");
+                agent["labels"][LAUNCH_LABEL] = json!("fixture");
+                agent["labels"][REVIEWED_LABEL] = json!(proof);
+                let reply = json!({"jsonrpc":"2.0","id":1,"result":agent});
+                stream.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            });
+            let core = Core(PathBuf::new());
+            let result = CONNECTIONS.scope(connect, core.launch("approved".into(),
+                LaunchSource::Reviewed { role: role.clone(), task: None }, LaunchEnv {
+                    auto_mode: false, review_every_tool: true, key: "fixture", journal: "/fixture/journal",
+                    approval_socket: "/fixture/socket", vault_session: None, model: None, results: None,
+                    opencode_first_task: None, helper: None, workspace: Some("/fixture"),
+                })).await;
+            assert_eq!(result.is_ok(), accepted);
+            server.await.unwrap();
+        }
     }
 
     async fn terminal_send(

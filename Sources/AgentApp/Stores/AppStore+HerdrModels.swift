@@ -260,6 +260,7 @@ extension AppStore {
         let targets = eligibleHerdrBots(on: server)
         let changes = plan.changes.filter { change in
             guard let bot = targets.first(where: { $0.id == change.bot }),
+                  (bot.reviewedRole.map { $0.template == change.template } ?? true),
                   hasHerdrModelChoice(bot, template: change.beforeTemplate, model: change.beforeModel) else { return false }
             setHerdrTemplate(change.template, for: bot)
             setHerdrModel(change.model, for: bot)
@@ -350,6 +351,7 @@ extension AppStore {
         let targets = herdrServer(id: record.server).map(herdrBots(on:)) ?? []
         let restored = record.changes.compactMap { change -> HerdrModelPlan.Change? in
             guard let bot = targets.first(where: { $0.id == change.bot }),
+                  (bot.reviewedRole.map { $0.template == change.beforeTemplate } ?? true),
                   hasHerdrModelChoice(bot, template: change.template, model: change.model) else { return nil }
             setHerdrTemplate(change.beforeTemplate, for: bot)
             setHerdrModel(change.beforeModel, for: bot)
