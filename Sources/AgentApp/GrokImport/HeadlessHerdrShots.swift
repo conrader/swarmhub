@@ -231,7 +231,7 @@ import SwiftUI
         func pane<V: View>(_ view: V, _ size: NSSize) -> AnyView {
             AnyView(ScrollView { view.padding(.horizontal, 28).padding(.vertical, 22).frame(maxWidth: .infinity, alignment: .leading) }.frame(width: size.width, height: size.height).background(AppColor.panel))
         }
-        write(other[0], await png(pane(SettingsAccountPane(), settings), store, settings))
+        write(other[0], await png(pane(SettingsAccountPane(serverAIsRequest: .constant(nil)), settings), store, settings))
         let adding = NSSize(width: 570, height: 900)
         write(other[18], await png(pane(HerdrSettingsSection(chosen: "+"), adding), store, adding))
         write(other[1], await png(AnyView(SettingsSimplePane().background(AppColor.panel)), store, HeadlessSetup.settingsSize))
