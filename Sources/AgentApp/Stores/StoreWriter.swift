@@ -77,7 +77,7 @@ final class StoreWriter: @unchecked Sendable {
     static func withFileLock<T>(for url: URL, _ body: () throws -> T) throws -> T {
         let lockURL = url.deletingLastPathComponent().appending(path: ".\(url.lastPathComponent).lock")
         let fd = open(lockURL.path, O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else { return try body() }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer {
             flock(fd, LOCK_UN)
             close(fd)

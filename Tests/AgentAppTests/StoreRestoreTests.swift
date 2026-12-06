@@ -458,3 +458,37 @@ private func setup() throws -> (url: URL, defaults: UserDefaults) {
     #expect(FileManager.default.fileExists(atPath: url.path))
     #expect(store.storeRestoreNote?.contains("kept") == true)
 }
+
+@Test @MainActor func restoreUndoSucceedsEvenWhenAdoptionPrunesStaleSidebarPin() throws {
+    let (url, defaults) = try setup()
+    let bot = Bot(name: "PinnedBot", backend: .herdr)
+    let stalePinID = UUID()
+    var file = StoreFile(bots: [bot], groups: [])
+    var org = SidebarOrganisation()
+    org.pinned = [stalePinID]
+    file.sidebar = org
+    let backup = url.appendingPathExtension("bak-stale-pin")
+    let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+    try encoder.encode(file).write(to: backup)
+
+    let store = launch(url, defaults)
+    #expect(store.restoreSetAsideStore())
+    #expect(!store.sidebar.pinned.contains(stalePinID))
+    #expect(store.restoreUndoRevision != nil)
+    store.undoStoreRestore()
+    #expect(store.bots.isEmpty && !FileManager.default.fileExists(atPath: url.path))
+}
+
+@Test func storeWriterLockFailsClosedWhenLockPathIsDirectory() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: "lock-dir-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let storeURL = dir.appending(path: "store.json")
+    let lockURL = dir.appending(path: ".store.json.lock")
+    try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: true)
+    var ran = false
+    #expect(throws: (any Error).self) {
+        try StoreWriter.withFileLock(for: storeURL) { ran = true }
+    }
+    #expect(!ran)
+}

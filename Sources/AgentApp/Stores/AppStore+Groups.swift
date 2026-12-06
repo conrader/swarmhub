@@ -55,18 +55,20 @@ extension AppStore {
         let previousGroups = groups
         let previousDeleted = deletedGroupIDs
         let previousSelected = selectedGroup
+        let previousSelectedBot = selectedBot
         if !deletedGroupIDs.contains(group.id) { deletedGroupIDs.append(group.id) }
         groups.removeAll { $0.id == group.id }
-        if selectedGroup?.id == group.id { selectVisibleChat() }
         objectWillChange.send()
         saveNow()
         if turns.saveFailing {
             groups = previousGroups
             deletedGroupIDs = previousDeleted
             selectedGroup = previousSelected
+            selectedBot = previousSelectedBot
             objectWillChange.send()
             return
         }
+        if selectedGroup?.id == group.id { selectVisibleChat() }
         discardComposerAttachments(for: group.id)
         grokHistory.remove(group.id)
     }
@@ -184,7 +186,9 @@ extension AppStore {
                             save()
                         }
                     }
-                    else { startGroupMember(bot, in: group, trigger: row, images: images) }
+                    else {
+                        guard startGroupMember(bot, in: group, trigger: row, images: images) else { return false }
+                    }
                 }
             }
             if usesComposerReply { draftReplyIDs[group.id] = nil }
@@ -217,7 +221,7 @@ extension AppStore {
         return startGroupRound(group, message: message, recipients: recipients, images: images)
     }
 
-    private func startGroupMember(_ bot: Bot, in group: GroupChat, trigger: ChatMessage, images: [String]) {
+    @discardableResult private func startGroupMember(_ bot: Bot, in group: GroupChat, trigger: ChatMessage, images: [String]) -> Bool {
         let run = GroupRun(groupID: group.id)
         let slot = ConversationTurn(conversation: group, botID: bot.id, assistant: nil, groupRun: run)
         runningTurns[slot.token] = slot
@@ -227,13 +231,14 @@ extension AppStore {
             trigger.metadata[SteerKey.steer] = "failed"
             addWarning(TurnWaitCopy.notSent, in: group, after: trigger)
             objectWillChange.send()
-            return
+            return false
         }
         slot.task = Task {
             await groupTurn(bot: bot, group: group, run: run, token: slot.token, images: images, trigger: trigger)
             endTurn(slot.token)
             sendQueuedNextMessage()
         }
+        return true
     }
 
     private func validateGroupDraft(_ text: String, attachments: [ChatAttachment], bot: Bot, group: GroupChat) -> Bool {

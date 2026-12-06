@@ -37,7 +37,6 @@ extension AppStore {
             }
             let digest = Data(SHA256.hash(data: restored))
             storeWriter.adopt(restored, stamp: stamp, digest: digest)
-            rememberRestoreUndo(digest)
             resolveStoreRecovery()
             defaults.set(true, forKey: Self.samplesMigrationKey)
             adoptRestoredStore(file)
@@ -47,6 +46,7 @@ extension AppStore {
             restoreLedger()
             turns.bursts.values.forEach { $0.timer?.cancel() }; turns.bursts = [:]
             turns.pendingFlushes.values.forEach { $0.cancel() }; turns.pendingFlushes = [:]
+            rememberRestoreUndo(digest)
             return true
         } catch {
             let reviewed: Date? = defaults.object(forKey: StoreRestore.decisionKey(for: fileURL)) as? Date
@@ -60,15 +60,21 @@ extension AppStore {
 
     private var restoreUndoKey: String { StoreRestore.decisionKey(for: fileURL) + ".undoDigest" }
 
+    func captureRestoreUndoLiveBaseline() {
+        restoreUndoLiveDigest = try? Data(SHA256.hash(data: storeSnapshot().encoded()))
+    }
+
     /// `digest`: SHA-256 of the restored store.json.
     func rememberRestoreUndo(_ digest: Data) {
         restoreUndoRevision = digest
+        captureRestoreUndoLiveBaseline()
         defaults.set(digest, forKey: restoreUndoKey)
     }
 
     func recoverRestoreUndoIfAvailable(_ data: Data) {
         guard let saved = defaults.data(forKey: restoreUndoKey), saved == Data(SHA256.hash(data: data)) else { return }
         restoreUndoRevision = saved
+        captureRestoreUndoLiveBaseline()
         storeRestoreNote = "Restored backup."
     }
 
@@ -77,8 +83,9 @@ extension AppStore {
         flushPendingSave()
         do {
             let liveDigest = Data(SHA256.hash(data: try storeSnapshot().encoded()))
+            let expectedLive = restoreUndoLiveDigest ?? restored
             guard !turns.saveFailing, !storeWriter.lastWriteFailed,
-                  storeWriter.diskMatchesLastWrite, storeRevision == restored, liveDigest == restored,
+                  storeWriter.diskMatchesLastWrite, storeRevision == restored, liveDigest == expectedLive,
                   runningTurns.isEmpty else {
                 throw CocoaError(.fileWriteUnknown)
             }
@@ -89,6 +96,7 @@ extension AppStore {
             }
             storeWriter.adopt(nil, stamp: nil)
             restoreUndoRevision = nil
+            restoreUndoLiveDigest = nil
             defaults.removeObject(forKey: restoreUndoKey)
             adoptRestoredStore(StoreFile(bots: [], groups: []))
             turns.nextMessages.removeAll()
