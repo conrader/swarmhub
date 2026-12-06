@@ -20,8 +20,9 @@ async fn a_pasted_token_is_typed_to_the_agent_but_saved_masked() {
         .post(format!("{ORIGIN}/api/agents/t7/42/messages"))
         .bearer_auth(AUTH)
         .header("origin", ORIGIN)
+        .header(crate::DIRECT_SEND_HEADER, crate::DIRECT_SEND_VERSION)
         .header("content-type", "application/json")
-        .body(json!({ "text": text }).to_string())
+        .body(json!({ "text": text, "expected_core":"core" }).to_string())
         .send()
         .await
         .unwrap();

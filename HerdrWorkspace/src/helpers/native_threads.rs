@@ -165,7 +165,8 @@ pub(super) async fn request_claude_stop(
             expected_core: Some(core), turn_reference: None, reply_to: None,
         };
         if let Err(error) = crate::send_message(w.clone(), address, created, message, vec![]).await {
-            if !matches!(error, ApiError::Core(Failure::Uncertain) | ApiError::Storage(_)) {
+            if !matches!(error, ApiError::Core(Failure::Uncertain) | ApiError::Storage(_)
+                | ApiError::DirectSend(crate::DirectSendError::Unconfirmed(_))) {
                 w.history.db()?.execute(
                     "UPDATE claude_children SET record=json_remove(record,'$.requested_at')
                      WHERE launch=(SELECT id FROM journal WHERE launch_key=?) AND thread=?

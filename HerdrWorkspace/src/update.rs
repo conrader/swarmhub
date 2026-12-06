@@ -65,8 +65,9 @@ pub(crate) const VERSION: &str = match option_env!("SWARMHUB_BRIDGE_VERSION") {
 /// Level 3 adds scoped Codex steering, detached activity and routine transfers. Level 4: a `choices` card's
 /// default is sent for the person when nobody answers by its deadline (`bots::card_defaults`). Level 5: bots name a
 /// `recommended:` option on every card, a mark only that is never sent as a default.
-pub(crate) const API: u32 = 5;
-/// The oldest app level this server still serves. It goes up only when something an older app relies on is removed.
+/// Level 6 requires the separate direct-send receipt contract on the two direct message routes.
+pub(crate) const API: u32 = 6;
+/// The oldest app level this server still serves outside separately gated routes.
 pub(crate) const API_MIN: u32 = 1;
 /// The release key (Ed25519, base64): the Mac app's `SUPublicEDKey`. A check build may be given a throwaway one.
 const RELEASE_KEY: &str = match option_env!("SWARMHUB_UPDATE_PUBLIC_KEY") {

@@ -524,7 +524,7 @@ struct HerdrClient: Sendable {
         var body = ["text": text]
         body["expected_core"] = expectedCore
         body["turn_reference"] = turnReference
-        let delivery: Delivery = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/messages", body)
+        let delivery: Delivery = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/messages", body, sendingTask: true)
         return delivery.queued == true
     }
 
@@ -668,7 +668,7 @@ struct HerdrClient: Sendable {
         let path = "/api/agents/\(agent.address)/\(agent.createdMs)/messages/with-files"
         var body = ["text": text, "expected_core": core]
         body["turn_reference"] = turnReference
-        let delivery: Delivery = try await postFileTask(path, body, files: files)
+        let delivery: Delivery = try await postFileTask(path, body, files: files, sendingTask: true)
         return delivery.queued == true
     }
 
@@ -705,7 +705,7 @@ struct HerdrClient: Sendable {
         } catch Failure.http(let code, _) where code >= 500 { throw Failure.unconfirmedDelivery }
     }
 
-    private func postFileTask<T: Decodable>(_ path: String, _ payload: [String: Any], files: [TaskFile]) async throws -> T {
+    private func postFileTask<T: Decodable>(_ path: String, _ payload: [String: Any], files: [TaskFile], sendingTask: Bool = false) async throws -> T {
         let boundary = UUID().uuidString
         var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n".utf8)
         body.append(try JSONSerialization.data(withJSONObject: payload))
@@ -718,7 +718,7 @@ struct HerdrClient: Sendable {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         var upload = try request(path, method: "POST", body: body)
         upload.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        return try await send(upload)
+        return try await send(upload, sendingTask: sendingTask)
     }
 
     /// Plain text as the bridge accepts it: no control characters except new lines and tabs, cut to `bytes` of UTF-8
@@ -1034,8 +1034,8 @@ struct HerdrClient: Sendable {
     /// server (`HerdrSkills.swift`) says how long that may take, and the client waits a little longer.
     func get<T: Decodable>(_ path: String, timeout: TimeInterval = Self.requestSeconds) async throws -> T { try await send(request(path, method: "GET", body: nil, timeout: timeout)) }
 
-    func post<T: Decodable>(_ path: String, _ body: [String: Any], timeout: TimeInterval = Self.requestSeconds) async throws -> T {
-        try await send(request(path, method: "POST", body: try JSONSerialization.data(withJSONObject: body), timeout: timeout))
+    func post<T: Decodable>(_ path: String, _ body: [String: Any], timeout: TimeInterval = Self.requestSeconds, sendingTask: Bool = false) async throws -> T {
+        try await send(request(path, method: "POST", body: try JSONSerialization.data(withJSONObject: body), timeout: timeout), sendingTask: sendingTask)
     }
 
     static let requestSeconds: TimeInterval = 100
@@ -1099,18 +1099,23 @@ struct HerdrClient: Sendable {
         return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
     }
 
-    private struct Problem: Decodable { let error: String }
+    private struct Problem: Decodable { let error: String; let outcome: String? }
 
     /// What a status other than 2xx means, with the bridge's own sentence when its body carries one.
-    static func failure(status code: Int, body: Data) -> Failure {
+    static func failure(status code: Int, body: Data, sendingTask: Bool = false) -> Failure {
         if code == 401 { return .unauthorized }
         if code == 403 { return .refusedHost }
-        return .http(code, (try? JSONDecoder().decode(Problem.self, from: body))?.error ?? "The Herdr workspace answered HTTP \(code).")
+        let problem = try? JSONDecoder().decode(Problem.self, from: body)
+        if sendingTask, let problem {
+            if problem.outcome == "not_sent" { return .notDelivered(problem.error) }
+            if problem.outcome == "unconfirmed" { return .unconfirmedDelivery }
+        }
+        return .http(code, problem?.error ?? "The Herdr workspace answered HTTP \(code).")
     }
 
-    func send<T: Decodable>(_ request: URLRequest) async throws -> T {
+    func send<T: Decodable>(_ request: URLRequest, sendingTask: Bool = false) async throws -> T {
         let (data, status) = try await raw(request)
-        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data, sendingTask: sendingTask) }
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(T.self, from: data.isEmpty ? Data("{}".utf8) : data)
     }

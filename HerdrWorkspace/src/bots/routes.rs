@@ -80,7 +80,7 @@ fn storage<T>(_: T) -> Refusal {
     refusal(
         StatusCode::INTERNAL_SERVER_ERROR,
         "storage",
-        "The workspace could not access its saved history. Check the workspace server.",
+        crate::HISTORY_ERROR,
     )
 }
 
@@ -122,7 +122,7 @@ fn directory(db: &rusqlite::Connection) -> rusqlite::Result<Value> {
         view["open_exchanges"] = waiting.into();
         view["last"] = last_line(db, bot)?;
         view["warnings"] = json!(warnings.iter().filter(|w| w.bot == bot.id).collect::<Vec<_>>());
-        view["quota_fallback"] = super::quota_fallback::view(db, &bot.id).unwrap_or(Value::Null);
+        view["quota_fallback"] = super::quota_fallback::view(db, &bot.id)?.unwrap_or(Value::Null);
         listed.push(view);
     }
     Ok(json!({
@@ -197,10 +197,9 @@ fn without_notes(text: &str) -> &str {
 }
 
 async fn list(State(w): State<Workspace>) -> Response {
-    answered((|| {
-        let db = w.history.db().map_err(storage)?;
-        Ok(Json(directory(&db).map_err(storage)?).into_response())
-    })())
+    crate::history_http::read(&w.history, directory).await
+        .map(|body| Json(body).into_response())
+        .unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn fleet_policy(State(w): State<Workspace>) -> Response {
@@ -469,12 +468,11 @@ struct HistoryQuery {
 }
 
 async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) -> Response {
-    answered((|| {
-        let db = w.history.db().map_err(storage)?;
+    crate::history_http::read(&w.history, move |db| {
         let limit = query.limit.unwrap_or(PAGE).clamp(1, 500);
         let bot = query.bot.map(|bot| bot.to_ascii_lowercase());
         let mut items = rules::entries(
-            &db,
+            db,
             &rules::Lines {
                 bot: bot.as_deref(),
                 kind: query.kind.as_deref(),
@@ -482,8 +480,7 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
                 before: query.before,
                 limit: limit + 1,
             },
-        )
-        .map_err(storage)?;
+        )?;
         let more = items.len() > limit;
         if more {
             // The extra line is the one furthest from where the reader is.
@@ -495,19 +492,18 @@ async fn history(State(w): State<Workspace>, Query(query): Query<HistoryQuery>) 
         }
         // Every bot's newest goal comes with the feed the app already reads, so the app shows a goal the
         // workspace advanced while it was closed without asking again.
-        let goals = goals::latest_all(&db).map_err(storage)?;
-        let missions = missions::latest_all(&db, crate::history::now()).map_err(storage)?;
+        let goals = goals::latest_all(db)?;
+        let missions = missions::latest_all(db, crate::history::now())?;
         let sleeping: Vec<String> = db.prepare_cached("SELECT id FROM bots WHERE sleeping AND removed_ms IS NULL")
-            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect()).map_err(storage)?;
-        let bots = super::all(&db).map_err(storage)?;
-        let fallbacks = quota_fallbacks(&db, &bots);
+            .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())?;
+        let bots = super::all(db)?;
+        let fallbacks = quota_fallbacks(db, &bots)?;
         let revisions = revisions(&bots);
         // Every card's state, so the app greys out the ones that no longer hold (`card_life`).
-        let cards = super::card_life::feed(&db, crate::history::now()).map_err(storage)?;
-        Ok(Json(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
+        let cards = super::card_life::feed(db, crate::history::now())?;
+        Ok(json!({"items":items,"more":more,"goals":goals,"missions":missions,"sleeping_bots":sleeping,
                 "quota_fallbacks":fallbacks,"bot_revisions":revisions,"cards":cards}))
-            .into_response())
-    })())
+    }).await.map(|body| Json(body).into_response()).unwrap_or_else(IntoResponse::into_response)
 }
 
 /// Each bot's revision, so the app reads the directory again only after a bot was changed on the server.
@@ -516,11 +512,11 @@ fn revisions(bots: &[Bot]) -> serde_json::Map<String, Value> {
 }
 
 /// Each bot's quota fallback setting and the fallback it is on (null when none), for the feed the app polls.
-fn quota_fallbacks(db: &rusqlite::Connection, bots: &[Bot]) -> Vec<Value> {
+fn quota_fallbacks(db: &rusqlite::Connection, bots: &[Bot]) -> rusqlite::Result<Vec<Value>> {
     bots.iter()
         .map(|bot| {
-            let on = super::quota_fallback::view(db, &bot.id).unwrap_or(Value::Null);
-            json!({"bot":bot.id,"fallback":bot.fallback,"quota_fallback":on})
+            let on = super::quota_fallback::view(db, &bot.id)?.unwrap_or(Value::Null);
+            Ok(json!({"bot":bot.id,"fallback":bot.fallback,"quota_fallback":on}))
         })
         .collect()
 }
@@ -1258,7 +1254,7 @@ mod tests {
             "provider":"Antigravity","since_ms":1,"until_ms":5_000,"reason":"429","strikes":1});
         history.db().unwrap().execute("INSERT INTO bot_state(key,value) VALUES(?1,?2)", params![format!("quota_fallback:{}", main.id), record.to_string()]).unwrap();
         let db = history.db().unwrap();
-        let listed = quota_fallbacks(&db, &crate::bots::all(&db).unwrap());
+        let listed = quota_fallbacks(&db, &crate::bots::all(&db).unwrap()).unwrap();
         let of = |id: &str| listed.iter().find(|entry| entry["bot"] == id).cloned().unwrap();
         assert_eq!(of(&main.id), json!({"bot":main.id,"fallback":true,
             "quota_fallback":{"to":{"template":"swarmhub-codex","model":"gpt-6.2-sol"},"until":5_000,"provider":"Antigravity"}}));

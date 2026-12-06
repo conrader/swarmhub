@@ -408,19 +408,32 @@ pub(crate) async fn send(
     record: Option<i64>,
     wait: Wait,
 ) -> Result<Delivery, Failure> {
+    send_task(w, agent, prompt, group, record, wait, None).await
+}
+
+pub(crate) async fn send_direct(
+    w: &Workspace, agent: &Terminal, prompt: String, record: i64, wait: Wait, core: &str,
+) -> Result<Delivery, Failure> {
+    send_task(w, agent, prompt, None, Some(record), wait, Some(core)).await
+}
+
+async fn send_task(
+    w: &Workspace, agent: &Terminal, prompt: String, group: Option<crate::group_preview::Binding>,
+    record: Option<i64>, wait: Wait, bound_core: Option<&str>,
+) -> Result<Delivery, Failure> {
     let Some(key) = agent.launch_key() else {
-        return send_prompt(w, agent, prompt, group, None, record, wait).await;
+        return send_prompt(w, agent, prompt, group, None, record, wait, bound_core).await;
     };
     let lookup =
         |_| Failure::Input("The workspace could not read this session. The task was not sent.");
     if waiting(&w.history, key).map_err(lookup)?.is_none() {
-        return send_prompt(w, agent, prompt, group, None, record, wait).await;
+        return send_prompt(w, agent, prompt, group, None, record, wait, bound_core).await;
     }
     let gate = gate(key);
     let _one = gate.lock().await;
     // Another task may have been the first while this one waited its turn.
     let Some(waiting) = waiting(&w.history, key).map_err(lookup)? else {
-        return send_prompt(w, agent, prompt, group, None, record, wait).await;
+        return send_prompt(w, agent, prompt, group, None, record, wait, bound_core).await;
     };
     core::validate_task(&prompt)?;
     let hints: Vec<&str> = waiting.hints.iter().map(String::as_str).collect();
@@ -429,10 +442,18 @@ pub(crate) async fn send(
     } else {
         first_message(&prompt, &waiting.instructions, &hints)?
     };
-    let agent = ready(w, agent, wait).await?;
+    let current = ready(w, agent, wait).await.map_err(|error| match error {
+        Failure::Rejected(kind, _) if bound_core.is_some() && kind == NOT_READY => {
+            Failure::Input("The intended session is still starting. Your message was not sent.")
+        }
+        other => other,
+    })?;
+    if bound_core.is_some() && current.direct_binding() != agent.direct_binding() {
+        return Err(Failure::Missing);
+    }
     // From here on the agent may have been written to, so it is never ended for being idle.
     mark(&w.history, waiting.launch, "tried_ms").map_err(lookup)?;
-    send_prompt(w, &agent, prompt, group, Some(waiting.launch), record, wait).await
+    send_prompt(w, &current, prompt, group, Some(waiting.launch), record, wait, bound_core).await
 }
 
 async fn send_prompt(
@@ -443,19 +464,37 @@ async fn send_prompt(
     warm_launch: Option<i64>,
     record: Option<i64>,
     wait: Wait,
+    bound_core: Option<&str>,
 ) -> Result<Delivery, Failure> {
     if agent.uses_opencode_api() {
+        if bound_core.is_some() {
+            return Err(Failure::Input("This OpenCode transport does not support bound direct delivery."));
+        }
         let delivery = w.send_opencode(agent, prompt, group, wait).await?;
         if let Some(launch) = warm_launch {
             mark(&w.history, launch, "delivered_ms").map_err(|_| Failure::Uncertain)?;
         }
         return Ok(delivery);
     }
-    if crate::antigravity_agent::artifact_footer(agent) {
+    if bound_core.is_none() && crate::antigravity_agent::artifact_footer(agent) {
         crate::antigravity_agent::recover_footer(w, agent).await;
     }
     let crate::person_profile::Prompt { text: typed, shown } =
         crate::person_profile::prompt(&w.history, agent.display_name(), prompt.clone())?;
+    if let Some(core) = bound_core {
+        let probe = crate::antigravity_agent::Dispatch::begin(&w.history, agent, record, &typed);
+        let mut delivery = w.core.send_bound(core, agent, &typed).await?;
+        if delivery.started != Some(true) && probe.is_some_and(|p| p.observed(&w.history)) {
+            delivery.started = Some(true);
+        }
+        if delivery.started == Some(true) {
+            if let Some(launch) = warm_launch {
+                let _ = mark(&w.history, launch, "delivered_ms");
+            }
+            shown.delivered(&w.history);
+        }
+        return Ok(delivery);
+    }
     let settling_until = warm_launch.map(|_| Instant::now() + Duration::from_secs(10));
     loop {
         wait.check_delivery(&w.history, agent)?;
