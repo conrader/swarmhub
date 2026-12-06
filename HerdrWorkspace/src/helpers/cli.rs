@@ -436,7 +436,21 @@ fn fingerprint(dir: &Path) -> Result<String, String> {
             hash.update(target.to_string_lossy().as_bytes());
         } else if meta.is_file() {
             hash.update(b"F:");
+            #[cfg(unix)]
+            let mut file = {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&full)
+                    .map_err(|e| format!("could not read untracked file {display}: {e}"))?
+            };
+            #[cfg(not(unix))]
             let mut file = std::fs::File::open(&full).map_err(|e| format!("could not read untracked file {display}: {e}"))?;
+            let opened = file.metadata().map_err(|e| format!("could not inspect untracked file {display}: {e}"))?;
+            if !opened.is_file() {
+                return Err(format!("untracked file {display} changed to a non-regular file"));
+            }
             let mut buf = [0u8; 16384];
             loop {
                 let n = file.read(&mut buf).map_err(|e| format!("could not read untracked file {display}: {e}"))?;

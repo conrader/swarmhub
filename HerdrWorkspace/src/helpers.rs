@@ -567,12 +567,10 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
             );
             // An ended helper's worktree that is still there (`worktree`): plain metadata, no git.
             if !helper.live()
-                && let Some(left) = stored(w.history.db()).ok().and_then(|db| {
-                    let launch: i64 = db
-                        .query_row("SELECT id FROM journal WHERE launch_key=?1", [helper.launch_key()], |row| row.get(0))
-                        .ok()?;
-                    worktree::left_behind(&db, launch)
-                })
+                && let Some(left) = db
+                    .query_row("SELECT id FROM journal WHERE launch_key=?1", [helper.launch_key()], |row| row.get::<_, i64>(0))
+                    .ok()
+                    .and_then(|launch| worktree::left_behind(&db, launch))
             {
                 text.push('\n');
                 text.push_str(&left);
@@ -814,6 +812,16 @@ fn effective_provider(
                         .and_then(normalize_provider);
                 }
                 _ => {}
+            }
+        }
+        if let Some(m) = model {
+            if let Some((prefix, _)) = m.split_once('/') {
+                return normalize_provider(prefix);
+            }
+            if let Some((_, models)) = catalog.models(template)
+                && let Some(found) = models.iter().find(|choice| choice.id == m)
+            {
+                return normalize_provider(&found.provider);
             }
         }
         if let Some(provider) = catalog
