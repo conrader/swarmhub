@@ -205,6 +205,7 @@ pub(super) struct Wanted<'a> {
     pub(super) model: &'a str,
     pub(super) runtime: &'a str,
     pub(super) task: &'a str,
+    pub(super) review_check: Option<(&'a str, &'a str)>,
 }
 
 /// Counts this agent's running helpers and records one more, in one transaction. `live` holds the launch keys of
@@ -264,6 +265,9 @@ pub(super) fn admit(
             wanted.model
         ],
     )?;
+    if let Some((fingerprint, folder)) = wanted.review_check {
+        super::save_check(&tx, &key, fingerprint, folder)?;
+    }
     tx.commit()?;
     Ok(Ok(Admitted {
         record,
@@ -702,6 +706,7 @@ mod tests {
             model: "small",
             runtime: "{}",
             task: "Count the files",
+            review_check: None,
         }
     }
 

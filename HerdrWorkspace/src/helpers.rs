@@ -555,7 +555,8 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
                 }
                 None => None,
             };
-            let saved = stored(w.history.db()).ok().and_then(|db| saved_check(&db, &helper.launch_key));
+            let db = stored(w.history.db())?;
+            let saved = saved_check_strict(&db, &helper.launch_key).map_err(|_| STORAGE)?;
             let mut text = read_text(
                 helper,
                 screen.as_ref().map(|(lines, text)| (*lines, &**text)),
@@ -566,12 +567,10 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
             );
             // An ended helper's worktree that is still there (`worktree`): plain metadata, no git.
             if !helper.live()
-                && let Some(left) = stored(w.history.db()).ok().and_then(|db| {
-                    let launch: i64 = db
-                        .query_row("SELECT id FROM journal WHERE launch_key=?1", [helper.launch_key()], |row| row.get(0))
-                        .ok()?;
-                    worktree::left_behind(&db, launch)
-                })
+                && let Some(left) = db
+                    .query_row("SELECT id FROM journal WHERE launch_key=?1", [helper.launch_key()], |row| row.get::<_, i64>(0))
+                    .ok()
+                    .and_then(|launch| worktree::left_behind(&db, launch))
             {
                 text.push('\n');
                 text.push_str(&left);
@@ -757,8 +756,93 @@ fn no_reviewer(author: Option<&str>, tool_review: bool) -> String {
 }
 const NO_DIFF: &str = "A review needs the diff and a checkout fingerprint: update swarmhub-herdr; this client sent no diff or fingerprint.";
 
+fn normalize_provider(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(match trimmed.as_str() {
+        "claude" | "anthropic" => "anthropic".into(),
+        "codex" | "openai" => "openai".into(),
+        "gemini" | "antigravity" | "google" => "google".into(),
+        "opencode" => return None,
+        other => other.into(),
+    })
+}
+
+/// Resolves the actual AI provider behind `(template_name, model_id)`.
+/// OpenCode templates require a determinable model provider (e.g. `anthropic/...` -> `anthropic`),
+/// so two Anthropic runtimes (Claude Code + OpenCode running Claude) are never treated as independent.
+fn effective_provider(
+    template_name: &str,
+    model_id: Option<&str>,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> Option<String> {
+    let model = model_id.map(str::trim).filter(|m| !m.is_empty() && *m != "@provider-default");
+    if let Some(template) = templates.iter().find(|t| t.name == template_name) {
+        if let Some(target) = catalog.model_target(template) {
+            match target {
+                crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Claude) => {
+                    return Some("anthropic".into());
+                }
+                crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex) => {
+                    return Some("openai".into());
+                }
+                crate::runtimes::ModelTarget::Builtin(
+                    crate::runtimes::ModelAgent::Gemini | crate::runtimes::ModelAgent::Antigravity,
+                ) => {
+                    return Some("google".into());
+                }
+                crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::OpenCode) => {
+                    if let Some(m) = model {
+                        if let Some((prefix, _)) = m.split_once('/') {
+                            return normalize_provider(prefix);
+                        }
+                        if let Some((_, models)) = catalog.models(template)
+                            && let Some(found) = models.iter().find(|choice| choice.id == m)
+                        {
+                            return normalize_provider(&found.provider);
+                        }
+                    }
+                    return catalog
+                        .runtime(template)
+                        .provider
+                        .as_deref()
+                        .and_then(normalize_provider);
+                }
+                _ => {}
+            }
+        }
+        if let Some(m) = model {
+            if let Some((prefix, _)) = m.split_once('/') {
+                return normalize_provider(prefix);
+            }
+            if let Some((_, models)) = catalog.models(template)
+                && let Some(found) = models.iter().find(|choice| choice.id == m)
+            {
+                return normalize_provider(&found.provider);
+            }
+        }
+        if let Some(provider) = catalog
+            .runtime(template)
+            .provider
+            .as_deref()
+            .and_then(normalize_provider)
+        {
+            return Some(provider);
+        }
+    }
+    if let Some(m) = model
+        && let Some((prefix, _)) = m.split_once('/')
+    {
+        return normalize_provider(prefix);
+    }
+    crate::bots::quota_fallback::provider(template_name).and_then(normalize_provider)
+}
+
 /// The tier for a review helper: the first of `allowed` (the policy's tiers, easy first, then the fleet's
-/// fallback models: what the person let helpers use) on another provider than the author's (`author`, when
+/// fallback models: what the person let helpers use) on another actual AI provider than the author's (`author`, when
 /// known) that has quota and that Herdr can start. A provider that is only installed is never used: the code
 /// would go to a vendor nobody chose.
 fn review_tier(
@@ -769,11 +853,10 @@ fn review_tier(
     out: &[(String, i64)],
     tool_review: bool,
 ) -> Option<Tier> {
+    let author_provider = author.and_then(normalize_provider)?;
     allowed.iter().find(|tier| {
-        let provider = crate::bots::quota_fallback::provider(&tier.template);
-        provider.is_some()
-            && author.is_some()
-            && provider != author
+        let provider = effective_provider(&tier.template, Some(&tier.model), templates, catalog);
+        provider.as_deref().is_some_and(|p| p != author_provider)
             && !crate::bots::quota_fallback::is_out(out, &tier.template)
             && fit(templates, catalog, tier).is_ok()
             // A bot that reviews every tool call can only have a helper whose runtime supports that.
@@ -786,27 +869,96 @@ fn check_key(helper_key: &str) -> String {
     format!("review_check:{helper_key}")
 }
 
+fn review_marker_key(helper_key: &str) -> String {
+    format!("review_helper:{helper_key}")
+}
+
 fn valid_fingerprint(text: &str) -> bool {
     (1..=300).contains(&text.len()) && text.chars().all(|c| !c.is_control())
 }
 
 fn save_check(db: &rusqlite::Connection, helper_key: &str, fingerprint: &str, folder: &str) -> rusqlite::Result<()> {
+    db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,'1')", [review_marker_key(helper_key)])?;
     db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![check_key(helper_key), fingerprint])?;
     db.execute("INSERT OR REPLACE INTO bot_state (key,value) VALUES (?1,?2)", params![format!("review_dir:{helper_key}"), folder])?;
     Ok(())
 }
 
-/// The fingerprint and the folder kept for a review helper.
-fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<(String, String)> {
-    let get = |key: String| -> Option<String> {
-        db.query_row("SELECT value FROM bot_state WHERE key=?1", [key], |row| row.get(0)).optional().ok().flatten()
+fn saved_check_strict(db: &rusqlite::Connection, helper_key: &str) -> rusqlite::Result<Option<(String, String)>> {
+    let marker: Option<String> = db
+        .query_row("SELECT value FROM bot_state WHERE key=?1", [review_marker_key(helper_key)], |row| row.get(0))
+        .optional()?;
+    let check: Option<String> = db
+        .query_row("SELECT value FROM bot_state WHERE key=?1", [check_key(helper_key)], |row| row.get(0))
+        .optional()?;
+    let dir: Option<String> = db
+        .query_row("SELECT value FROM bot_state WHERE key=?1", [format!("review_dir:{helper_key}")], |row| row.get(0))
+        .optional()?;
+    if marker.is_none() && check.is_none() && dir.is_none() {
+        return Ok(None);
+    }
+    let Some(check) = check.filter(|c| !c.is_empty()) else {
+        return Err(rusqlite::Error::InvalidQuery);
     };
-    Some((get(check_key(helper_key))?, get(format!("review_dir:{helper_key}"))?))
+    let Some(dir) = dir.filter(|d| !d.is_empty()) else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    Ok(Some((check, dir)))
+}
+
+/// The fingerprint and the folder kept for a review helper.
+#[cfg(test)]
+fn saved_check(db: &rusqlite::Connection, helper_key: &str) -> Option<(String, String)> {
+    saved_check_strict(db, helper_key).ok().flatten()
 }
 
 /// Whether this launch is a review helper, whose verdict its author must read through the command.
+/// Fails closed (returns `true`) if review metadata is partially missing or unreadable.
 pub(crate) fn is_review(db: &rusqlite::Connection, helper_key: &str) -> bool {
-    saved_check(db, helper_key).is_some()
+    match saved_check_strict(db, helper_key) {
+        Ok(Some(_)) | Err(_) => true,
+        Ok(None) => false,
+    }
+}
+
+/// Resolves the author launch's actual AI provider from the real `journal` schema (`launch_template`, `launch_runtime`)
+/// and, when absent, the bot's configured template/model.
+fn author_provider(
+    db: &rusqlite::Connection,
+    key: &str,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> Result<Option<String>, String> {
+    let saved: Option<(Option<String>, Option<String>)> = db
+        .query_row("SELECT launch_template, launch_runtime FROM journal WHERE launch_key=?1", [key], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()
+        .map_err(|_| STORAGE)?;
+    let (saved_template, saved_runtime_json) = saved.unwrap_or((None, None));
+    let parsed_runtime: Option<crate::runtimes::Runtime> = saved_runtime_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str(json).ok());
+    if let Some(provider) = parsed_runtime
+        .as_ref()
+        .and_then(|rt| rt.provider.as_deref())
+        .and_then(normalize_provider)
+    {
+        return Ok(Some(provider));
+    }
+    let runtime_model = parsed_runtime.as_ref().and_then(|rt| rt.model_id.as_deref());
+    // When the journal recorded a launch template, establish the provider solely from that saved launch
+    // (never falling back to the bot's mutable current model, which may have changed since launch).
+    if let Some(template_name) = saved_template.as_deref() {
+        return Ok(effective_provider(template_name, runtime_model, templates, catalog));
+    }
+    let bot = match crate::bots::of_launch(db, key) {
+        Ok(crate::bots::Who::Bot(bot)) => Some(bot),
+        _ => None,
+    };
+    let template_name = bot.as_ref().map(|b| b.template.as_str());
+    let model_id = runtime_model.or_else(|| bot.as_ref().map(|b| b.model.as_str()));
+    Ok(template_name.and_then(|t| effective_provider(t, model_id, templates, catalog)))
 }
 
 async fn start(
@@ -848,64 +1000,87 @@ async fn start(
     let review_every_tool = settings.review_every_tool || parent_review;
     let templates = w.core.templates().await.map_err(explain)?;
     let catalog = crate::runtimes::Catalog::load(w.history.file());
-    let policy = match Policy::load(w.history.file()) {
-        Ok(policy) => policy,
-        Err(Unusable::Missing) => {
-            let tier = resolve_on_demand_tier(
-                &*stored(w.history.db())?,
-                &key,
-                settings.choice.as_ref(),
-                &templates,
-                &catalog,
-            )
-            .ok_or_else(|| Unusable::Missing.for_agent().to_owned())?;
-            Policy::on_demand_default(tier)
-        }
+    let loaded_policy = match Policy::load(w.history.file()) {
+        Ok(policy) => Some(policy),
+        Err(Unusable::Missing) => None,
         Err(Unusable::Invalid) => return Err(Unusable::Invalid.for_agent().to_owned()),
     };
-    let default = policy.tier(difficulty)?;
-    let tier = with_quota(
-        &*stored(w.history.db())?,
-        settings.choice.as_ref().unwrap_or(default),
-        &policy,
-        &templates,
-        &catalog,
-    );
     let reviewer;
-    let tier = if review.is_some() {
+    let policy;
+    let tier_owned;
+    let tier: &Tier = if review.is_some() {
+        // Reviews never auto-select merely installed providers via on-demand fallback, and resolve
+        // allowed review tiers before the normal easy-tier gate.
         let db = stored(w.history.db())?;
         let out = crate::bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
-        let settings = crate::bots::Settings::load(&db).unwrap_or_default();
-        let saved: Option<String> = db
-            .query_row("SELECT launch_template FROM journal WHERE launch_key=?1", [&key], |row| row.get(0))
-            .optional()
-            .map_err(|_| STORAGE)?
-            .flatten();
-        // The launch's own template, else the bot's runtime; unknown means no review.
-        let template = saved.or_else(|| match crate::bots::of_launch(&db, &key) {
-            Ok(crate::bots::Who::Bot(bot)) => Some(bot.template.clone()),
-            _ => None,
-        });
-        let author = template.as_deref().and_then(crate::bots::quota_fallback::provider);
-        let mut allowed: Vec<Tier> = policy.tier(Difficulty::Easy).ok().cloned().into_iter().collect();
-        allowed.extend(policy.tiers().map(|(_, tier)| tier.clone()));
-        allowed.extend(settings.fallback_models.iter().map(|m| Tier { template: m.template.clone(), model: m.model.clone() }));
-        reviewer = review_tier(author, &allowed, &templates, &catalog, &out, review_every_tool)
-            .ok_or_else(|| no_reviewer(author, review_every_tool))?;
+        let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
+        let author = author_provider(&db, &key, &templates, &catalog)?;
+        let mut allowed: Vec<Tier> = Vec::new();
+        if let Some(ref p) = loaded_policy {
+            if let Ok(easy) = p.tier(Difficulty::Easy) {
+                allowed.push(easy.clone());
+            }
+            allowed.extend(p.tiers().map(|(_, tier)| tier.clone()));
+        }
+        allowed.extend(bot_settings.fallback_models.iter().map(|m| Tier {
+            template: m.template.clone(),
+            model: m.model.clone(),
+        }));
+        reviewer = review_tier(author.as_deref(), &allowed, &templates, &catalog, &out, review_every_tool)
+            .ok_or_else(|| no_reviewer(author.as_deref(), review_every_tool))?;
+        policy = loaded_policy.unwrap_or_else(|| Policy::on_demand_default(reviewer.clone()));
         &reviewer
     } else {
-        tier.as_ref()
+        policy = match loaded_policy {
+            Some(p) => p,
+            None => {
+                let resolved = resolve_on_demand_tier(
+                    &*stored(w.history.db())?,
+                    &key,
+                    settings.choice.as_ref(),
+                    &templates,
+                    &catalog,
+                )
+                .ok_or_else(|| Unusable::Missing.for_agent().to_owned())?;
+                Policy::on_demand_default(resolved)
+            }
+        };
+        let default = policy.tier(difficulty)?;
+        tier_owned = with_quota(
+            &*stored(w.history.db())?,
+            settings.choice.as_ref().unwrap_or(default),
+            &policy,
+            &templates,
+            &catalog,
+        )
+        .into_owned();
+        &tier_owned
     };
     // The brief names a private file the workspace writes once the helper is admitted.
-    let (task, review_file, review_check) = match review {
+    // Review helpers run in the sanitized reviews folder instead of the live checkout so unmasked secrets stay out of scope.
+    let (task, review_file, review_check, cwd) = match review {
         Some((diff, check)) => {
-            if cwd.is_none() {
+            let Some(checkout) = cwd else {
                 return Err("A review helper starts in the branch's folder: run `helper start --review` there.".into());
+            };
+            if !valid_folder(&checkout) {
+                return Err("A helper cannot start in this folder. Leave out --here to start it in the workspace's agent folder.".into());
             }
-            let (brief, file) = cli::ReviewFile::reserve(&cli::reviews_dir(w.history.file()), &task, &diff)?;
-            (brief, Some(file), Some((check, cwd.clone().unwrap_or_default())))
+            let reviews_folder = cli::reviews_dir(w.history.file());
+            let (brief, file) = cli::ReviewFile::reserve(&reviews_folder, &task, &diff)?;
+            let isolated_cwd = file
+                .dir()
+                .to_str()
+                .ok_or("The reviews folder path is not UTF-8.")?
+                .to_owned();
+            (brief, Some(file), Some((check, checkout)), Some(isolated_cwd))
         }
-        None => (task, None, None),
+        None => {
+            if cwd.as_deref().is_some_and(|path| !valid_folder(path)) {
+                return Err("A helper cannot start in this folder. Leave out --here to start it in the workspace's agent folder.".into());
+            }
+            (task, None, None, cwd)
+        }
     };
     let task = task.trim().to_owned();
     if task.len() > TASK_LIMIT || core::validate_task(&task).is_err() {
@@ -916,9 +1091,6 @@ async fn start(
             "Use 1–20 lowercase letters, digits, dashes or underscores for --name, starting with a letter or digit."
                 .into(),
         );
-    }
-    if cwd.as_deref().is_some_and(|path| !valid_folder(path)) {
-        return Err("A helper cannot start in this folder. Leave out --here to start it in the workspace's agent folder.".into());
     }
     // `--worktree`: the repository and branch are checked before the helper takes a place. No git runs here.
     let worktree = match (worktree, cwd.as_deref()) {
@@ -999,6 +1171,7 @@ async fn start(
             model: &tier.model,
             runtime: &runtime,
             task: &task,
+            review_check: review_check.as_ref().map(|(c, f)| (c.as_str(), f.as_str())),
         },
     ))??;
     drop(parent_turn);
@@ -1047,13 +1220,9 @@ async fn start(
         if let Some(file) = &review_file
             && let Err(reason) = file.write()
         {
+            file.remove();
             let _ = w.history.finish(record, DeliveryState::NotSent, Some(&reason), None);
             return Err(reason);
-        }
-        if let Some((check, folder)) = &review_check
-            && let Ok(db) = w.history.db()
-        {
-            let _ = save_check(&db, &helper_key, check, folder);
         }
         let journal = w
             .history
@@ -1061,7 +1230,10 @@ async fn start(
             .to_str()
             .ok_or("The workspace data directory must have a UTF-8 path.")?;
         let approval_socket = crate::approvals::socket_path(&w.history);
-        let vault_session = w.vault.as_ref().and_then(|vault| vault.session(&helper_key, &terminal_name));
+        let is_review_helper = review_file.is_some();
+        let vault_session = (!is_review_helper)
+            .then(|| w.vault.as_ref().and_then(|vault| vault.session(&helper_key, &terminal_name)))
+            .flatten();
         let launched = w
             .core
             .launch(
@@ -1069,7 +1241,7 @@ async fn start(
                 core::LaunchSource::Template(template_name, message),
                 core::LaunchEnv {
                     key: &helper_key,
-                    auto_mode,
+                    auto_mode: if is_review_helper { false } else { auto_mode },
                     review_every_tool,
                     journal,
                     approval_socket: approval_socket.to_str().unwrap_or_default(),
@@ -1349,6 +1521,95 @@ mod tests {
         assert_eq!(pick(Some("Claude"), &both, &[]), Some(codex_tier));
         // A bot that must review every tool call can only have a Claude helper: a Codex tier is skipped.
         assert_eq!(review_tier(Some("Claude"), &allowed, &templates, &catalog, &[], true), None);
+    }
+
+    #[test]
+    fn review_tier_compares_underlying_opencode_provider_and_refuses_unknown() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let opencode: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-opencode", "description": "", "error": null, "command": "/usr/bin/swarmhub-herdr run-opencode mini"
+        }))
+        .unwrap();
+        let templates = [codex, opencode];
+        let opencode_anthropic = Tier { template: "swarmhub-opencode".into(), model: "anthropic/claude-sonnet-4".into() };
+        let opencode_openai = Tier { template: "swarmhub-opencode".into(), model: "openai/gpt-5".into() };
+        let opencode_unknown = Tier { template: "swarmhub-opencode".into(), model: "local-alias".into() };
+        assert_eq!(
+            effective_provider("swarmhub-opencode", Some("anthropic/claude-sonnet-4"), &templates, &catalog).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            effective_provider("swarmhub-opencode", Some("local-alias"), &templates, &catalog),
+            None
+        );
+        // Claude author + OpenCode running Anthropic must be refused (same provider).
+        assert_eq!(review_tier(Some("anthropic"), &[opencode_anthropic.clone()], &templates, &catalog, &[], false), None);
+        // OpenCode with an undetermined model provider must be refused.
+        assert_eq!(review_tier(Some("anthropic"), &[opencode_unknown], &templates, &catalog, &[], false), None);
+        // OpenCode running OpenAI is an independent provider from Anthropic.
+        assert_eq!(
+            review_tier(Some("anthropic"), &[opencode_anthropic, opencode_openai.clone()], &templates, &catalog, &[], false),
+            Some(opencode_openai)
+        );
+    }
+
+    #[test]
+    fn admit_persists_review_check_atomically_and_strict_read_fails_closed_on_missing_dir() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let parent_key = crate::bots::testing::session(&history, "Main", "t7");
+        let mut db = history.db().unwrap();
+        let policy: Policy = serde_json::from_str(
+            r#"{"max_running":2,"difficulties":{"medium":{"template":"fixture","model":"small"}}}"#,
+        )
+        .unwrap();
+        let live = HashSet::new();
+        let admitted = admit(
+            &mut db,
+            &policy,
+            &live,
+            &Wanted {
+                review_every_tool: false,
+                core: "core",
+                parent_key: &parent_key,
+                parent_address: "t7",
+                name: None,
+                difficulty: Difficulty::Medium,
+                template: "fixture",
+                model: "small",
+                runtime: "{}",
+                task: "Review diff",
+                review_check: Some(("head=abc tree=def", "/work/repo")),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            saved_check_strict(&db, &admitted.key).unwrap(),
+            Some(("head=abc tree=def".into(), "/work/repo".into()))
+        );
+        // Corrupting/removing either the directory row or fingerprint row makes BOTH strict read AND is_review fail closed.
+        db.execute("DELETE FROM bot_state WHERE key=?1", [format!("review_dir:{}", admitted.key)]).unwrap();
+        assert!(saved_check_strict(&db, &admitted.key).is_err());
+        assert!(is_review(&db, &admitted.key));
+        db.execute("DELETE FROM bot_state WHERE key=?1", [check_key(&admitted.key)]).unwrap();
+        assert!(saved_check_strict(&db, &admitted.key).is_err());
+        assert!(is_review(&db, &admitted.key));
+    }
+
+    #[test]
+    fn author_provider_reads_real_journal_schema_including_opencode_runtime() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let key = crate::bots::testing::session(&history, "Main", "t8");
+        let db = history.db().unwrap();
+        // Store a serialized OpenCode runtime pointing to Anthropic in journal.launch_runtime.
+        db.execute(
+            "UPDATE journal SET launch_template='swarmhub-opencode', launch_runtime=?1 WHERE launch_key=?2",
+            params![r#"{"harness":"OpenCode","provider":"anthropic","model":"Claude Sonnet","model_id":"anthropic/claude-sonnet-4"}"#, &key],
+        )
+        .unwrap();
+        assert_eq!(author_provider(&db, &key, &[codex], &catalog).unwrap().as_deref(), Some("anthropic"));
     }
 
     #[test]
