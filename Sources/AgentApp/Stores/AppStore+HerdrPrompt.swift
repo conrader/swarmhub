@@ -65,6 +65,12 @@ extension AppStore {
         if (try? await client.runtimeAccount(template: herdrTemplate(for: bot)))?.state == .signedOut { return false }
         if let workspace = try? await client.workspace(), let live = workspace.agents.first(where: { $0.ref == agent && $0.isLive }),
            live.status?.state == "blocked" {
+            // Only end a blocked session to relaunch when the bridge explicitly advertises hand-off-preserving relaunch;
+            // older bridges ignore `relaunch: true` and call `stopped_agent`, closing accepted hand-offs irreversibly.
+            guard workspace.relaunchPreservesHandoffs == true else {
+                errorMessage = "Update the workspace server before restarting this signed-in session so open hand-offs are preserved, or finish in the terminal."
+                return false
+            }
             // Ended only to start again signed in: the server keeps the bot's open hand-offs for the next agent.
             try? await client.end(agent, relaunch: true)
         }

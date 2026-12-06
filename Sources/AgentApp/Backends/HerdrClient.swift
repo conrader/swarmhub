@@ -139,6 +139,7 @@ struct HerdrClient: Sendable {
         var routineTransfers: Bool? = nil
         var workspaceRoot: String? = nil
         var endIfIdle: Bool? = nil
+        var relaunchPreservesHandoffs: Bool? = nil
         var helperResults: Bool? = nil
         var helperParentsQuery: Bool? = nil
         var helperSessionParents: [AgentRef]? = nil
