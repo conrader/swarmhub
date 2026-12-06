@@ -144,18 +144,21 @@ async fn spawn_retrying(command: &mut tokio::process::Command) -> std::io::Resul
     }
 }
 
-/// Current POSIX username when safe to show in diagnostics and commands.
+/// Effective POSIX username of this workspace process, resolved from `geteuid()`/`getpwuid` (never from `USER`/`LOGNAME`).
 pub(crate) fn current_user() -> Option<String> {
-    ["USER", "LOGNAME"].into_iter().find_map(|key| {
-        let value = std::env::var(key).ok()?;
-        let trimmed = value.trim();
-        (!trimmed.is_empty()
-            && trimmed.len() <= 64
-            && trimmed
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-        .then(|| trimmed.to_owned())
-    })
+    let name = unsafe {
+        let pw = libc::getpwuid(libc::geteuid());
+        if pw.is_null() || (*pw).pw_name.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr((*pw).pw_name).to_str().ok()?.trim().to_owned()
+    };
+    (!name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    .then_some(name)
 }
 
 enum ProbeOutputErr {

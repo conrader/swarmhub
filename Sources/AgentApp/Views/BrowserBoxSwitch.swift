@@ -89,7 +89,7 @@ import SwiftUI
     }
 
     nonisolated static func showsDiagnostics(for status: HerdrClient.BrowserBoxServer) -> Bool {
-        !status.canTurnOn || (!status.enabled && status.diagnosis == .rootfulConsentRequired)
+        !status.canTurnOn || status.diagnosis == .rootfulConsentRequired
     }
 
     func runPrep(expected: PendingPrep? = nil) async {

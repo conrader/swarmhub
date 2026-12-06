@@ -226,6 +226,13 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
                                                     from: JSONSerialization.data(withJSONObject: permPayload(enabled: true)))
     #expect(BrowserBoxSwitch.showsDiagnostics(for: enabledButDenied), "diagnostics stay visible if Docker breaks while enabled")
 
+    var enabledRootful = rootfulDocker()
+    enabledRootful["enabled"] = true
+    enabledRootful["diagnosis"] = "rootful_consent_required"
+    let enabledNeedsRenewal = try JSONDecoder().decode(HerdrClient.BrowserBoxServer.self,
+                                                       from: JSONSerialization.data(withJSONObject: enabledRootful))
+    #expect(BrowserBoxSwitch.showsDiagnostics(for: enabledNeedsRenewal), "diagnostics stay visible when rootful consent must be renewed")
+
     let stoppedStatus = try JSONDecoder().decode(HerdrClient.BrowserBoxServer.self,
                                                  from: JSONSerialization.data(withJSONObject: stoppedPayload()))
     #expect(stoppedStatus.diagnosis == .daemonNotRunning && !stoppedStatus.canTurnOn)
@@ -236,9 +243,12 @@ private func posts(_ host: String) -> [URLRequest] { MockHTTPProtocol.recorded(h
     #expect(HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: nil) == nil)
     let permScript = HerdrRemoteSetup.dockerPrepScript(for: .permissionDenied, socketPath: "/var/run/docker.sock", workspaceUser: "swarmhub")
     #expect(permScript != nil)
+    #expect(permScript?.contains(#"[ "$(id -un)" != "$target" ]"#) == true)
     #expect(permScript?.contains("SWARMHUB_DOCKER_USER_MISMATCH") == true)
     #expect(permScript?.contains("loginctl terminate-user") == false)
-    #expect(permScript?.contains("if check_target; then exit 0; fi") == false)
+    let startScript = HerdrRemoteSetup.dockerPrepScript(for: .daemonNotRunning, socketPath: "/var/run/docker.sock", workspaceUser: "swarmhub")
+    #expect(startScript?.contains("sudo -n systemctl enable --now docker\n") == true)
+    #expect(startScript?.contains(#"sudo -n DOCKER_HOST="unix://$sock" docker info"#) == true)
 
     let calls = LockedTrace()
     let (c, _) = client { _ -> (Int, Any) in

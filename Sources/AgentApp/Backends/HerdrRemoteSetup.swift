@@ -259,11 +259,7 @@ enum HerdrRemoteSetup {
             if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
             sock='\#(sock)'
             target='\#(user)'
-            if ! id -u "$target" >/dev/null 2>&1; then printf 'SWARMHUB_DOCKER_USER_MISSING\n'; exit 0; fi
-            if ! ps -u "$target" -o comm= 2>/dev/null | grep -qx 'swarmhub-herdr'; then
-                printf 'SWARMHUB_DOCKER_USER_MISMATCH\n'
-                exit 0
-            fi
+            if [ "$(id -un)" != "$target" ]; then printf 'SWARMHUB_DOCKER_USER_MISMATCH\n'; exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
             if [ -L "$sock" ] || [ ! -S "$sock" ]; then printf 'SWARMHUB_DOCKER_STILL_UNAVAILABLE\n'; exit 0; fi
             sudo -n usermod -aG docker "$target"
@@ -279,13 +275,14 @@ enum HerdrRemoteSetup {
             set -eu
             if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
             sock='\#(sock)'
-            if [ ! -L "$sock" ] && [ -S "$sock" ] && (systemctl is-active --quiet docker 2>/dev/null || systemctl --user is-active --quiet docker 2>/dev/null); then
-                exit 0
+            if systemctl --user start docker >/dev/null 2>&1 && systemctl --user is-active --quiet docker 2>/dev/null; then
+                if DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then exit 0; fi
             fi
-            if systemctl --user start docker >/dev/null 2>&1 && [ ! -L "$sock" ] && [ -S "$sock" ]; then exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
-            sudo -n systemctl enable --now docker >/dev/null 2>&1 || true
-            if [ -L "$sock" ] || [ ! -S "$sock" ]; then printf 'SWARMHUB_DOCKER_STILL_UNAVAILABLE\n'; fi
+            sudo -n systemctl enable --now docker
+            if [ -L "$sock" ] || [ ! -S "$sock" ] || ! sudo -n DOCKER_HOST="unix://$sock" docker info >/dev/null 2>&1; then
+                printf 'SWARMHUB_DOCKER_STILL_UNAVAILABLE\n'
+            fi
             """#
         case .notInstalled:
             guard let user = isSafeWorkspaceUser(workspaceUser) else { return nil }
@@ -293,11 +290,7 @@ enum HerdrRemoteSetup {
             set -eu
             if [ "$(uname -s)" != Linux ]; then printf 'SWARMHUB_DOCKER_UNSUPPORTED_OS\n'; exit 0; fi
             target='\#(user)'
-            if ! id -u "$target" >/dev/null 2>&1; then printf 'SWARMHUB_DOCKER_USER_MISSING\n'; exit 0; fi
-            if ! ps -u "$target" -o comm= 2>/dev/null | grep -qx 'swarmhub-herdr'; then
-                printf 'SWARMHUB_DOCKER_USER_MISMATCH\n'
-                exit 0
-            fi
+            if [ "$(id -un)" != "$target" ]; then printf 'SWARMHUB_DOCKER_USER_MISMATCH\n'; exit 0; fi
             if ! sudo -n true 2>/dev/null; then printf 'SWARMHUB_DOCKER_NEEDS_SUDO\n'; exit 0; fi
             if ! command -v docker >/dev/null 2>&1; then
                 installer=$(mktemp)
@@ -309,7 +302,7 @@ enum HerdrRemoteSetup {
                     exit 1
                 fi
             fi
-            sudo -n systemctl enable --now docker >/dev/null 2>&1 || true
+            sudo -n systemctl enable --now docker
             sudo -n usermod -aG docker "$target"
             acl_applied=no
             if command -v setfacl >/dev/null 2>&1 && [ ! -L /var/run/docker.sock ] && [ -S /var/run/docker.sock ]; then

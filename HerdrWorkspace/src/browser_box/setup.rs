@@ -59,7 +59,7 @@ fn prep_command_for(diagnosis: &str, host: Option<&str>, user: Option<&str>) -> 
     }
     match diagnosis {
         "permission_denied" => {
-            let u = user.unwrap_or("<user>");
+            let u = user?;
             let sock = host.and_then(standard_docker_socket)?;
             Some(format!(
                 "sudo usermod -aG docker {u} && sudo setfacl -m u:{u}:rw {sock}"
