@@ -1206,6 +1206,7 @@ async fn start(
         if let Some(file) = &review_file
             && let Err(reason) = file.write()
         {
+            file.remove();
             let _ = w.history.finish(record, DeliveryState::NotSent, Some(&reason), None);
             return Err(reason);
         }

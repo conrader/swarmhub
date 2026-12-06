@@ -404,14 +404,17 @@ fn fingerprint(dir: &Path) -> Result<String, String> {
     let head = String::from_utf8_lossy(&git_output(dir, &["rev-parse", "HEAD"])?).trim().to_owned();
     // A detached HEAD has no branch ref.
     let branch = git_output(dir, &["symbolic-ref", "-q", "HEAD"]).map(|out| String::from_utf8_lossy(&out).trim().to_owned()).unwrap_or_default();
+    let top = std::path::PathBuf::from(
+        String::from_utf8_lossy(&git_output(dir, &["rev-parse", "--show-toplevel"])?).trim(),
+    );
     let mut hash = Sha256::new();
-    hash.update(git_output(dir, &["status", "--porcelain=v1", "-uall"])?);
+    hash.update(git_output(&top, &["status", "--porcelain=v1", "-uall"])?);
     hash.update(b"\0cached\0");
-    hash.update(git_output(dir, &["diff", "--cached"])?);
+    hash.update(git_output(&top, &["diff", "--cached", "--binary"])?);
     hash.update(b"\0worktree\0");
-    hash.update(git_output(dir, &["diff"])?);
+    hash.update(git_output(&top, &["diff", "--binary"])?);
     hash.update(b"\0untracked\0");
-    let untracked = git_output(dir, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let untracked = git_output(&top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let mut paths: Vec<&[u8]> = untracked.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
     paths.sort_unstable();
     for raw_path in paths {
@@ -422,7 +425,7 @@ fn fingerprint(dir: &Path) -> Result<String, String> {
         #[cfg(not(unix))]
         let rel = std::path::Path::new(std::str::from_utf8(raw_path).map_err(|_| "untracked file path is not UTF-8")?);
         let display = String::from_utf8_lossy(raw_path);
-        let full = dir.join(rel);
+        let full = top.join(rel);
         let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("could not inspect untracked file {display}: {e}"))?;
         if meta.file_type().is_symlink() {
             hash.update(b"L:");

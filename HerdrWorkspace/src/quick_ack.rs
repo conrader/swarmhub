@@ -420,7 +420,7 @@ pub(crate) struct Cache {
     inflight: Mutex<
         std::collections::HashMap<
             (String, String),
-            tokio::sync::watch::Receiver<Option<Option<String>>>,
+            tokio::sync::watch::Sender<Option<Option<String>>>,
         >,
     >,
 }
@@ -452,7 +452,7 @@ impl Cache {
         '_,
         std::collections::HashMap<
             (String, String),
-            tokio::sync::watch::Receiver<Option<Option<String>>>,
+            tokio::sync::watch::Sender<Option<Option<String>>>,
         >,
     > {
         self.inflight.lock().unwrap_or_else(|e| e.into_inner())
@@ -476,11 +476,11 @@ impl Cache {
             return CacheClaim::Hit(value.clone());
         }
         let mut inflight = self.inflight_lock();
-        if let Some(rx) = inflight.get(key) {
-            return CacheClaim::Wait(rx.clone());
+        if let Some(tx) = inflight.get(key) {
+            return CacheClaim::Wait(tx.subscribe());
         }
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        inflight.insert(key.clone(), rx);
+        let (tx, _rx) = tokio::sync::watch::channel(None);
+        inflight.insert(key.clone(), tx.clone());
         CacheClaim::Lead(tx)
     }
     pub(super) async fn deduplicated(
@@ -519,6 +519,10 @@ impl Cache {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.lock().len()
+    }
+    #[cfg(test)]
+    pub(super) fn waiters(&self, key: &(String, String)) -> usize {
+        self.inflight_lock().get(key).map_or(0, |tx| tx.receiver_count())
     }
 }
 
@@ -990,7 +994,10 @@ mod tests {
             })
             .await
         });
-        tokio::task::yield_now().await;
+        let key = ("b".to_owned(), ID.to_owned());
+        while cache.waiters(&key) < 1 {
+            tokio::task::yield_now().await;
+        }
         release.notify_one();
 
         let (a, b) = tokio::join!(first, second);

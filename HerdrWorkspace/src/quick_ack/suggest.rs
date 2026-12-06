@@ -324,7 +324,10 @@ mod tests {
             })
             .await
         });
-        tokio::task::yield_now().await;
+        let key = ("b".to_owned(), LAST.to_owned());
+        while cache.waiters(&key) < 1 {
+            tokio::task::yield_now().await;
+        }
         release.notify_one();
 
         let (a, b) = tokio::join!(first, second);
