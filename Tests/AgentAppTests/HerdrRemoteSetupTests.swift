@@ -16,13 +16,20 @@ import Testing
             try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
             let commands = [
                 "hc": "exit 0",
-                "swarmhub-herdr": "exit 0",
+                "swarmhub-herdr": #"""
+                    if [ "$1 $2" = "service run" ]; then
+                        printf 'service run\n' >> "$SETUP_TRACE"
+                        touch "$SETUP_STARTED"
+                    fi
+                    """#,
                 "curl": #"""
-                    if [ "$1" = -s ]; then [ "$SETUP_OCCUPIED" = yes ]; fi
+                    if [ "$1" = -s ]; then [ "$SETUP_OCCUPIED" = yes ]
+                    elif [ "$SETUP_SYSTEMD" = no ]; then test -f "$SETUP_STARTED"; fi
                     """#,
                 "systemctl": #"""
                     printf 'systemctl %s\n' "$*" >> "$SETUP_TRACE"
                     case "$2" in
+                        show-environment) test "$SETUP_SYSTEMD" = yes ;;
                         is-active) test -n "$SETUP_OWN_PORT" ;;
                         show)
                             if [ "$5" = MainPID ]; then printf '1234\n'
@@ -48,7 +55,7 @@ import Testing
         }
 
         func setup(occupied: Bool = false, ownPort: Int? = nil, listenerPID: Int = 1234,
-                   canEnable: Bool = false) throws -> (status: Int32, output: String, stderr: String) {
+                   canEnable: Bool = false, systemd: Bool = true) throws -> (status: Int32, output: String, stderr: String) {
             let process = Process(), output = Pipe(), errors = Pipe()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = ["-c", HerdrRemoteSetup.linuxMoveSetup(port: 8787)]
@@ -57,7 +64,12 @@ import Testing
                 "SETUP_TRACE": trace.path, "SETUP_OCCUPIED": occupied ? "yes" : "no",
                 "SETUP_LISTENER_PID": String(listenerPID),
                 "SETUP_OWN_PORT": ownPort.map(String.init) ?? "", "SETUP_CAN_ENABLE": canEnable ? "yes" : "no",
-                "SETUP_LINGER_FILE": home.appendingPathComponent("linger").path
+                "SETUP_LINGER_FILE": home.appendingPathComponent("linger").path,
+                "SETUP_STARTED": home.appendingPathComponent("started").path,
+                "SETUP_SYSTEMD": systemd ? "yes" : "no",
+                "DOCKER_CONTEXT": "fixture-context", "DOCKER_HOST": "unix:///fixture.sock",
+                "DOCKER_CONFIG": home.appendingPathComponent("docker-config").path,
+                "DOCKER_CERT_PATH": home.appendingPathComponent("docker-certs").path
             ]
             process.standardOutput = output
             process.standardError = errors
@@ -170,12 +182,25 @@ import Testing
             """))
             let unit = try String(contentsOf: remote.unit, encoding: .utf8)
             #expect(unit.contains(#"Environment="PATH=%h/.local/bin:%h/.npm-global/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin""#))
+            #expect(unit.contains("ExecStart=%h/.local/bin/swarmhub-herdr service run"))
+            #expect(!unit.contains("DOCKER_") && !unit.contains("fixture-context"))
             let retry = try remote.setup(occupied: true, ownPort: 8787)
             #expect(retry.status == 0, Comment(rawValue: retry.stderr))
             #expect(HerdrRemoteSetup.lingerWarning(in: retry.output, for: server) == nil)
             let retryTrace = try String(contentsOf: remote.trace, encoding: .utf8).dropFirst(trace.count)
             #expect(retryTrace.contains("loginctl show-user deployed -p Linger --value"))
             #expect(!retryTrace.contains("loginctl enable-linger"))
+        }
+    }
+
+    @Test func setupWithoutSystemdStartsTheSameBridgeEntryPoint() throws {
+        try withRemote { remote in
+            let setup = try remote.setup(systemd: false)
+            #expect(setup.status == 0, Comment(rawValue: setup.stderr))
+            #expect(!FileManager.default.fileExists(atPath: remote.unit.path))
+            let trace = try String(contentsOf: remote.trace, encoding: .utf8)
+            #expect(trace.contains("service run"))
+            #expect(!trace.contains("systemctl --user enable"))
         }
     }
 

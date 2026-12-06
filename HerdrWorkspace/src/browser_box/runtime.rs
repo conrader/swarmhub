@@ -27,27 +27,60 @@ pub(crate) struct Runtime {
     pub known: bool,
     /// Fingerprint of the endpoint, daemon ID and security mode observed together.
     pub daemon: Option<String>,
-    target: Option<DockerTarget>,
+    pub(crate) selection: Option<DockerSelection>,
     docker_probe_error: Option<DockerProbeError>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DockerSelection {
+    program: PathBuf,
+    config: PathBuf,
+    context: String,
+    host: String,
+}
+
 #[derive(Clone, Debug)]
-enum DockerTarget {
+pub(crate) enum DockerTarget {
     Host(String),
     Context(String),
 }
 
 impl DockerTarget {
     fn select(&self, command: &mut tokio::process::Command) {
+        command.env_remove("DOCKER_CONTEXT").env_remove("DOCKER_HOST");
         match self {
             Self::Host(host) => {
-                command.env_remove("DOCKER_CONTEXT").env("DOCKER_HOST", host);
+                command.env("DOCKER_HOST", host);
             }
             Self::Context(context) => {
-                command.env_remove("DOCKER_HOST").env("DOCKER_CONTEXT", context);
+                command.env("DOCKER_CONTEXT", context);
             }
         }
     }
+}
+
+impl DockerSelection {
+    fn select(&self, command: &mut tokio::process::Command) {
+        docker_config(command, &self.config);
+        // A named context is mutable. All daemon commands must use the inspected socket
+        // directly, with the same Docker config for image registry credentials.
+        DockerTarget::Host(self.host.clone()).select(command);
+    }
+}
+
+fn docker_config(command: &mut tokio::process::Command, config: &Path) {
+    command
+        .env("DOCKER_CONFIG", config)
+        .env_remove("DOCKER_CERT_PATH")
+        .env_remove("DOCKER_TLS")
+        .env_remove("DOCKER_TLS_VERIFY");
+}
+
+fn unix_socket(host: &str) -> bool {
+    host.strip_prefix("unix://").is_some_and(|path| {
+        path.starts_with('/') && path.len() > 1
+            && !path.chars().any(|c| c.is_control() || matches!(c, '?' | '#' | '@'))
+    })
 }
 
 pub(super) const DAEMON_HINT: &str = "Docker did not answer with its daemon identity and security options. Start Docker and check access to the selected context's daemon socket, then try again.";
@@ -146,11 +179,15 @@ enum ProbeError {
 enum DockerProbeError {
     Context(ProbeError),
     Info(ProbeError),
+    UnsupportedSelection,
+    ChangedSelection,
 }
 
 impl DockerProbeError {
     fn message(self) -> String {
         let (operation, error, guidance) = match self {
+            Self::UnsupportedSelection => return "The Docker selection cannot be bound safely. Choose a local Unix socket without TLS or use a local Docker context without TLS.".into(),
+            Self::ChangedSelection => return "The saved Docker context endpoint has changed. Run `swarmhub-herdr service browser enable --docker-context NAME` to approve the context again.".into(),
             Self::Context(error) => (
                 "Docker context inspection",
                 error,
@@ -187,9 +224,13 @@ async fn output_of(
     program: &Path,
     args: &[&str],
     target: Option<&DockerTarget>,
+    config: Option<&Path>,
 ) -> Result<Vec<u8>, ProbeError> {
     let mut command = tokio::process::Command::new(program);
     command.env_remove(crate::TOKEN_ENV);
+    if let Some(config) = config {
+        docker_config(&mut command, config);
+    }
     if let Some(target) = target {
         target.select(&mut command);
     }
@@ -210,52 +251,77 @@ async fn output_of(
     Ok(out.stdout)
 }
 
-/// Capture Docker's effective endpoint (including context and DOCKER_HOST overrides), then
-/// probe and run with that selection even if the user's current context changes during startup.
+/// Resolve the context once and probe only its bound local socket.
 async fn docker_probe(
     program: &Path,
-    explicit_context: Option<&OsStr>,
-) -> Result<(DockerTarget, bool, String), DockerProbeError> {
+    requested: Option<&DockerTarget>,
+    config: &Path,
+    saved: Option<&DockerSelection>,
+) -> Result<(DockerSelection, bool, String), DockerProbeError> {
     let bad_context = DockerProbeError::Context(ProbeError::MalformedOutput);
-    // Honor an explicit context across CLI versions that give DOCKER_HOST priority.
-    let explicit = explicit_context
-        .filter(|context| !context.is_empty())
-        .map(|context| {
-            context.to_str().map(|name| DockerTarget::Context(name.into())).ok_or(bad_context)
-        })
-        .transpose()?;
-    let selection = output_of(
-        program,
-        &[
-            "context",
-            "inspect",
-            "--format",
-            "{{.Name}}{{println}}{{.Endpoints.docker.Host}}",
-        ],
-        explicit.as_ref(),
-    )
-    .await
-    .map_err(DockerProbeError::Context)?;
-    let selection = std::str::from_utf8(&selection).map_err(|_| bad_context)?;
-    let (context, host) = selection.trim().split_once('\n').ok_or(bad_context)?;
-    if context.is_empty() || host.is_empty() || host.contains('\n') {
-        return Err(bad_context);
+    let unsupported = DockerProbeError::UnsupportedSelection;
+    if !config.is_absolute() || !program.is_absolute() {
+        return Err(unsupported);
     }
-    if let Some(DockerTarget::Context(expected)) = explicit
-        && context != expected.as_str()
-    {
-        return Err(bad_context);
-    }
-    // Named contexts can carry their own TLS credentials. Keep that context for its commands.
-    let target = if context == "default" {
-        DockerTarget::Host(host.into())
-    } else {
-        DockerTarget::Context(context.into())
+    let saved_context = saved.map(|selection| DockerTarget::Context(selection.context.clone()));
+    let requested = saved_context.as_ref().or(requested);
+    let (context, host) = match (saved, requested) {
+        // An explicitly selected socket and a saved default socket are independent of
+        // the CLI's current context and environment.
+        (Some(selection), _) if selection.context == "default" => {
+            ("default".to_string(), selection.host.clone())
+        }
+        (_, Some(DockerTarget::Host(host))) => ("default".to_string(), host.clone()),
+        _ => {
+            // The context format includes binding metadata for named contexts. Inspect
+            // the endpoint and TLS fields in one read so they refer to the same entry.
+            let output = output_of(
+                program,
+                &[
+                    "context", "inspect", "--format",
+                    "{{.Name}}{{println}}{{.Endpoints.docker.Host}}{{if ne .Name \"default\"}}{{println}}{{json .Endpoints.docker.SkipTLSVerify}}{{println}}{{json .TLSMaterial}}{{end}}",
+                ],
+                requested,
+                Some(config),
+            )
+            .await
+            .map_err(DockerProbeError::Context)?;
+            let output = std::str::from_utf8(&output).map_err(|_| bad_context)?;
+            let mut lines = output.trim_end_matches('\n').split('\n');
+            let context = lines.next().filter(|name| !name.is_empty()).ok_or(bad_context)?;
+            let host = lines.next().ok_or(bad_context)?;
+            if let Some(DockerTarget::Context(expected)) = requested
+                && context != expected
+            {
+                return Err(bad_context);
+            }
+            if context != "default" {
+                let verify = lines.next().ok_or(unsupported)?;
+                let material: serde_json::Value =
+                    serde_json::from_str(lines.next().ok_or(unsupported)?).map_err(|_| unsupported)?;
+                if verify != "false"
+                    || !material.as_object().is_some_and(|m| m.is_empty()) && !material.is_null()
+                {
+                    return Err(unsupported);
+                }
+            }
+            if lines.next().is_some() {
+                return Err(bad_context);
+            }
+            (context.into(), host.into())
+        }
     };
+    if saved.is_some_and(|selection| selection.host != host) {
+        return Err(DockerProbeError::ChangedSelection);
+    }
+    if !unix_socket(&host) {
+        return Err(unsupported);
+    }
     let info = output_of(
         program,
         &["info", "--format", "{{.ID}}{{println}}{{json .SecurityOptions}}"],
-        Some(&target),
+        Some(&DockerTarget::Host(host.clone())),
+        Some(config),
     )
     .await
     .map_err(DockerProbeError::Info)?;
@@ -269,8 +335,8 @@ async fn docker_probe(
     let rootless = options
         .iter()
         .any(|option| option.split(',').any(|entry| entry == "name=rootless"));
-    let fingerprint = daemon_fingerprint(context, host, id, rootless);
-    Ok((target, rootless, fingerprint))
+    let fingerprint = daemon_fingerprint(&context, &host, id, rootless);
+    Ok((DockerSelection { program: program.into(), config: config.into(), context, host }, rootless, fingerprint))
 }
 
 fn daemon_fingerprint(context: &str, host: &str, id: &str, rootless: bool) -> String {
@@ -289,21 +355,31 @@ pub(super) fn fixture_daemon() -> Option<String> {
 
 /// The first runtime found in `folders`: docker (OrbStack, Colima and Docker Desktop all
 /// provide it), then podman, then Apple's container.
+#[cfg(test)]
 pub(crate) async fn find(folders: &[PathBuf]) -> Option<Runtime> {
-    find_kind(folders, None).await
+    find_kind(folders, None, None, None).await
 }
 
 /// Like `find`, but only the runtime of this kind when given.
-pub(crate) async fn find_kind(folders: &[PathBuf], only: Option<Kind>) -> Option<Runtime> {
+pub(crate) async fn find_kind(
+    folders: &[PathBuf],
+    only: Option<Kind>,
+    saved: Option<&DockerSelection>,
+    requested: Option<&DockerTarget>,
+) -> Option<Runtime> {
     for (name, kind) in [
         ("docker", Kind::Docker),
         ("podman", Kind::Podman),
         ("container", Kind::AppleContainer),
     ] {
-        if only.is_some_and(|only| only != kind) {
+        if only.is_some_and(|only| only != kind) || ((saved.is_some() || requested.is_some()) && kind != Kind::Docker) {
             continue;
         }
-        let Some(program) = folders.iter().map(|f| f.join(name)).find(|p| executable(p)) else {
+        let program = match saved {
+            Some(selection) => executable(&selection.program).then(|| selection.program.clone()),
+            None => folders.iter().map(|f| f.join(name)).find(|p| executable(p)),
+        };
+        let Some(program) = program else {
             continue;
         };
         let mut runtime = Runtime {
@@ -312,18 +388,40 @@ pub(crate) async fn find_kind(folders: &[PathBuf], only: Option<Kind>) -> Option
             known: false,
             rootless: false,
             daemon: None,
-            target: None,
+            selection: None,
             docker_probe_error: None,
         };
         match kind {
             Kind::Docker => {
-                let explicit_context = std::env::var_os("DOCKER_CONTEXT");
-                match docker_probe(&runtime.program, explicit_context.as_deref()).await {
-                    Ok((target, rootless, daemon)) => {
+                let config = saved.map(|selection| selection.config.clone()).or_else(|| {
+                    std::env::var_os("DOCKER_CONFIG").filter(|p| !p.is_empty()).map(PathBuf::from)
+                        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".docker")))
+                });
+                let implicit_context = std::env::var_os("DOCKER_CONTEXT").filter(|value| !value.is_empty());
+                let probe = match (config, implicit_context.as_deref()) {
+                    (Some(config), _) if saved.is_some() || requested.is_some() => {
+                        docker_probe(&runtime.program, requested, &config, saved).await
+                    }
+                    (Some(config), context) => {
+                        if context.is_some_and(|name| name.to_str().is_none())
+                            || ["DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]
+                                .iter().any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+                        {
+                            Err(DockerProbeError::UnsupportedSelection)
+                        } else {
+                            let context = context.and_then(OsStr::to_str)
+                                .map(|name| DockerTarget::Context(name.into()));
+                            docker_probe(&runtime.program, context.as_ref(), &config, None).await
+                        }
+                    }
+                    _ => Err(DockerProbeError::UnsupportedSelection),
+                };
+                match probe {
+                    Ok((selection, rootless, daemon)) => {
                         runtime.known = true;
                         runtime.rootless = rootless;
                         runtime.daemon = Some(daemon);
-                        runtime.target = Some(target);
+                        runtime.selection = Some(selection);
                     }
                     Err(error) => runtime.docker_probe_error = Some(error),
                 }
@@ -332,6 +430,7 @@ pub(crate) async fn find_kind(folders: &[PathBuf], only: Option<Kind>) -> Option
                 if let Ok(rootless) = output_of(
                     &runtime.program,
                     &["info", "--format", "{{.Host.Security.Rootless}}"],
+                    None,
                     None,
                 )
                 .await
@@ -370,7 +469,7 @@ impl Runtime {
     /// so the box and door aliases would not resolve without netavark.
     #[allow(dead_code)]
     pub(crate) async fn podman_network_ready(&self) -> Result<(), String> {
-        let backend = output_of(&self.program, &["info", "--format", "{{.Host.NetworkBackend}}"], None).await;
+        let backend = output_of(&self.program, &["info", "--format", "{{.Host.NetworkBackend}}"], None, None).await;
         if backend.is_ok_and(|b| String::from_utf8_lossy(&b).trim() == "netavark") {
             Ok(())
         } else {
@@ -596,11 +695,7 @@ impl Runtime {
     /// on the same Docker endpoint as `exec`. Dropping the child kills the CLI; a `run -i` container outlives
     /// that, so the caller removes it too.
     pub(crate) fn spawn(&self, args: Vec<OsString>) -> std::io::Result<tokio::process::Child> {
-        let mut command = tokio::process::Command::new(&self.program);
-        command.env_remove(crate::TOKEN_ENV);
-        if let Some(target) = &self.target {
-            target.select(&mut command);
-        }
+        let mut command = self.command().map_err(std::io::Error::other)?;
         command
             .args(&args)
             .stdin(Stdio::piped())
@@ -608,6 +703,18 @@ impl Runtime {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
+    }
+
+    fn command(&self) -> Result<tokio::process::Command, String> {
+        if let Some(error) = self.docker_probe_error {
+            return Err(error.message());
+        }
+        let mut command = tokio::process::Command::new(&self.program);
+        command.env_remove(crate::TOKEN_ENV);
+        if let Some(selection) = &self.selection {
+            selection.select(&mut command);
+        }
+        Ok(command)
     }
 
     async fn exec_full(
@@ -625,11 +732,7 @@ impl Runtime {
             "network" | "volume" if args.get(1).is_some_and(|a| a != "inspect") => 120,
             _ => 30,
         });
-        let mut command = tokio::process::Command::new(&self.program);
-        command.env_remove(crate::TOKEN_ENV);
-        if let Some(target) = &self.target {
-            target.select(&mut command);
-        }
+        let mut command = self.command()?;
         let command = command
             .args(&args)
             .envs(env)
@@ -678,7 +781,7 @@ mod tests {
             rootless: false,
             known: true,
             daemon: None,
-            target: None,
+            selection: None,
             docker_probe_error: None,
         }
     }
@@ -912,7 +1015,7 @@ mod tests {
             rootless: false,
             known: true,
             daemon: None,
-            target: None,
+            selection: None,
             docker_probe_error: None,
         };
         let s = secrets();
@@ -958,7 +1061,7 @@ mod tests {
             rootless: false,
             known: true,
             daemon: None,
-            target: None,
+            selection: None,
             docker_probe_error: None,
         };
         assert_eq!(
@@ -977,7 +1080,7 @@ mod tests {
             rootless: false,
             known: true,
             daemon: None,
-            target: None,
+            selection: None,
             docker_probe_error: None,
         };
         assert_eq!(r.exec(os(&["ps"])).await.unwrap().trim(), "hello");
@@ -988,7 +1091,7 @@ mod tests {
             rootless: false,
             known: true,
             daemon: None,
-            target: None,
+            selection: None,
             docker_probe_error: None,
         };
         assert!(r.exec(os(&["ps"])).await.unwrap_err().contains("failed"));
@@ -1027,9 +1130,12 @@ mod tests {
             ("printf 'default\\nunix:///fixture.sock\\n'", "echo stderr-marker >&2; exit 1",
                 DockerProbeError::Info(ProbeError::UnsuccessfulExit),
                 "Docker daemon info probe exited unsuccessfully."),
-            ("printf 'default\\nssh://user:credential-marker@fixture\\n'", "printf 'daemon-marker\\nstdout-marker\\n'",
-                DockerProbeError::Info(ProbeError::MalformedOutput),
-                "Docker daemon info probe returned invalid daemon identity or security options."),
+            ("printf 'default\\nssh://user:credential-marker@fixture\\n'", "",
+                DockerProbeError::UnsupportedSelection,
+                "The Docker selection cannot be bound safely."),
+            ("printf 'named\\nunix:///fixture.sock\\nfalse\\n{\"docker\":[\"credential-marker\"]}\\n'", "",
+                DockerProbeError::UnsupportedSelection,
+                "The Docker selection cannot be bound safely."),
             ("printf 'default\\nunix:///fixture.sock\\n'", "printf 'daemon-marker\\nnull\\n'",
                 DockerProbeError::Info(ProbeError::MalformedOutput),
                 "Docker daemon info probe returned invalid daemon identity or security options."),
@@ -1041,7 +1147,7 @@ mod tests {
             let found = find(&[dir.path().to_path_buf()]).await.unwrap();
             assert_eq!(found.docker_probe_error, Some(error));
             assert!(!found.known && !found.rootless);
-            assert!(found.daemon.is_none() && found.target.is_none());
+            assert!(found.daemon.is_none() && found.selection.is_none());
             let why = found.can_isolate().await.unwrap_err();
             assert!(why.starts_with(expected), "{why}");
             assert!(!why.contains("-marker"), "{why}");
@@ -1066,24 +1172,34 @@ mod tests {
         let program = script(
             dir.path(),
             "docker",
-            r#"test "${DOCKER_CONTEXT:-}" = named && test -z "${DOCKER_HOST+x}" || exit 1
-case "$1" in
-    context) printf 'named\nunix:///named.sock\n' ;;
-    info) printf 'fixture\n["name=rootless"]\n' ;;
+            r#"case "$1" in
+    context)
+        test "$DOCKER_CONTEXT" = named && test -z "${DOCKER_HOST+x}" || exit 1
+        printf 'named\nunix:///named.sock\nfalse\n{}\n'
+        # Simulate a context retarget immediately after inspection and before info.
+        touch "$(dirname "$0")/retargeted"
+        ;;
+    info|image)
+        test -f "$(dirname "$0")/retargeted" || exit 2
+        test "$DOCKER_HOST" = unix:///named.sock && test -z "${DOCKER_CONTEXT+x}" || exit 3
+        test "$DOCKER_CONFIG" = "$(dirname "$0")/auth" || exit 4
+        if [ "$1" = info ]; then printf 'fixture\n["name=rootless"]\n'; fi
+        ;;
     *) exit 99 ;;
 esac"#,
         );
-        let (target, rootless, daemon) = docker_probe(&program, Some(OsStr::new("named"))).await.unwrap();
-        assert!(matches!(target, DockerTarget::Context(name) if name == "named"));
+        let config = dir.path().join("auth");
+        let requested = DockerTarget::Context("named".into());
+        let (selection, rootless, daemon) = docker_probe(&program, Some(&requested), &config, None).await.unwrap();
         assert!(rootless);
         assert_eq!(daemon, daemon_fingerprint("named", "unix:///named.sock", "fixture", true));
 
-        let mut command = tokio::process::Command::new(&program);
-        command.env("DOCKER_HOST", "unix:///competing.sock");
-        DockerTarget::Context("named".into()).select(&mut command);
-        let env: Vec<_> = command.as_std().get_envs().collect();
-        assert!(env.contains(&(OsStr::new("DOCKER_HOST"), None)));
-        assert!(env.contains(&(OsStr::new("DOCKER_CONTEXT"), Some(OsStr::new("named")))));
+        let runtime = Runtime {
+            selection: Some(selection),
+            program,
+            ..rt(Kind::Docker)
+        };
+        runtime.exec(os(&["image", "inspect", "fixture"])).await.unwrap();
     }
 
     #[tokio::test]
@@ -1114,7 +1230,7 @@ esac"#,
                 rootless: true,
                 known: true,
                 daemon: None,
-                target: None,
+                selection: None,
                 docker_probe_error: None,
             };
             assert_eq!(r.can_isolate().await.unwrap_err(), NO_ISOLATION, "{help}");
@@ -1134,7 +1250,7 @@ esac"#,
                 rootless: true,
                 known: true,
                 daemon: None,
-                target: None,
+                selection: None,
                 docker_probe_error: None,
             };
             assert_eq!(
@@ -1156,7 +1272,7 @@ esac"#,
                 rootless: true,
                 known: true,
                 daemon: None,
-                target: None,
+                selection: None,
                 docker_probe_error: None,
             };
             assert_eq!(r.podman_network_ready().await.is_ok(), ok, "{backend}");

@@ -1727,7 +1727,7 @@ pub(crate) async fn cli() -> Result<(), Failed> {
     print(json, result)
 }
 
-const BROWSER_USAGE: &str = "Usage: swarmhub-herdr service browser enable [--allow-rootful] | disable | status [--json]";
+const BROWSER_USAGE: &str = "Usage: swarmhub-herdr service browser enable [--docker-context NAME | --docker-host unix:///PATH] [--allow-rootful] | disable | status [--json]";
 
 /// `service browser ...` from the command line: progress lines of `enable` go to stdout, or to stderr under `--json`.
 async fn browser_cli(args: Vec<String>, json: bool) -> Result<(), Failed> {
@@ -1751,15 +1751,31 @@ async fn browser(
 ) -> Result<Value, Stop> {
     let mut words = args.iter().filter(|a| a.as_str() != "--json");
     let verb = words.next().map(String::as_str).unwrap_or_default();
-    let flags: Vec<&String> = words.collect();
-    let allow_rootful = flags.iter().any(|f| f.as_str() == "--allow-rootful");
-    if flags.iter().any(|f| f.as_str() != "--allow-rootful") || (allow_rootful && verb != "enable") {
-        return Err(Stop::failed(BROWSER_USAGE));
+    use crate::browser_box::runtime::DockerTarget;
+    let mut allow_rootful = false;
+    let mut requested = None;
+    while let Some(flag) = words.next() {
+        if verb != "enable" {
+            return Err(Stop::failed(BROWSER_USAGE));
+        }
+        match flag.as_str() {
+            "--allow-rootful" if !allow_rootful => allow_rootful = true,
+            "--docker-context" | "--docker-host" if requested.is_none() => {
+                let value = words.next().filter(|arg| !arg.is_empty() && !arg.starts_with('-'))
+                    .ok_or_else(|| Stop::failed(BROWSER_USAGE))?;
+                requested = Some(if flag == "--docker-context" {
+                    DockerTarget::Context(value.clone())
+                } else {
+                    DockerTarget::Host(value.clone())
+                });
+            }
+            _ => return Err(Stop::failed(BROWSER_USAGE)),
+        }
     }
     let data = &places.data;
     let said = match verb {
         "status" => Ok(crate::browser_box::setup_status(data, folders, image).await),
-        "enable" => crate::browser_box::enable(data, folders, image, allow_rootful, say).await,
+        "enable" => crate::browser_box::enable_selected(data, folders, image, allow_rootful, requested.as_ref(), say).await,
         "disable" => crate::browser_box::disable(data, folders, image).await,
         _ => return Err(Stop::failed(BROWSER_USAGE)),
     };
@@ -2138,7 +2154,8 @@ mod tests {
         let status = browser_run(root.path(), &folders, PUBLISHED, &["status"]).await.unwrap();
         assert!(status["runtime"] == "docker" && status["rootless"].is_null());
         let hint = status["isolates"].as_str().unwrap();
-        assert!(hint.contains("Start Docker") && hint.contains("socket"));
+        assert!(hint.starts_with("Docker daemon info probe exited unsuccessfully."));
+        assert!(hint.contains("socket") && !hint.contains("Cannot connect"));
         for args in [vec!["enable"], vec!["enable", "--allow-rootful"]] {
             let refusal = browser_run(root.path(), &folders, PUBLISHED, &args).await.err().unwrap();
             assert_eq!(refusal.message, hint);
@@ -2339,6 +2356,10 @@ mod tests {
             "<string>/tmp/a&amp;b</string>",
         ] {
             assert!(text.contains(part), "{part}\n{text}");
+        }
+        for name in ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY"] {
+            assert!(!CARRIED.contains(&name));
+            assert!(!text.contains(name));
         }
         let scratch = tempfile::tempdir().unwrap();
         let job = scratch.path().join("job.plist");

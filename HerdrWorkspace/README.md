@@ -84,6 +84,32 @@ The bridge runs on macOS, on Apple silicon and Intel, with the same routes, jour
 
 `--label NAME` gives the job another name (checks use one). `SWARMHUB_SERVICE_PATH` names the folders to look for programs in, in place of asking the shell. The job keeps the settings the install was run with (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `SWARMHUB_DATA_DIR`, `SWARMHUB_AGENT_CWD`, `SWARMHUB_UPDATE_FEED`, `HC_SESSION`, `HC_SOCKET`). The job's output is `service.log` in the data folder.
 
+### Browser Docker selection
+
+On the bridge machine, as the account that runs the bridge, run one of these commands:
+
+```sh
+swarmhub-herdr service browser enable --docker-context desktop-linux
+swarmhub-herdr service browser enable --docker-host unix:///run/user/1000/docker.sock
+swarmhub-herdr service browser status
+```
+
+Add `--allow-rootful` if you intend to grant SwarmHub root-equivalent Docker access.
+Enabling saves the Docker CLI, config directory, socket, and daemon fingerprint in the
+workspace's private `browser-box.json`. The bridge reads that selection under launchd,
+systemd-user or a manual `service run`, including after it restarts. Use the same
+workspace data directory when running the CLI. This directory defaults to
+`~/.local/state/swarmhub-herdr`; if the service uses `SWARMHUB_DATA_DIR` or
+`XDG_STATE_HOME`, match that setting in the terminal.
+
+`enable` without a selection flag reuses the saved selection, or detects Docker
+on first use. To change it, run `enable` again with a selection flag. Status and
+startup reject a changed daemon fingerprint. Named contexts must still point to
+the saved socket. Supported contexts use a local Unix socket without TLS. TCP,
+SSH, and contexts with TLS settings are refused. Docker retains its usual registry
+authentication through the saved config directory. Credential helpers must be
+available to the service account.
+
 ### First-time questions
 
 Claude Code asks once per folder whether the folder is trusted, and Codex asks a person to review hooks it has not seen. Both ask in the agent's terminal, where no chat shows the question, and a first message waits there until it is given up. `service prepare` answers them for this bridge, with the consent of whoever runs it (the Mac app asks in its setup window):

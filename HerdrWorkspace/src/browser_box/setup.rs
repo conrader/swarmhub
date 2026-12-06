@@ -3,7 +3,9 @@
 //! container runtime directly.
 
 use super::{
-    PULL_NOTE, cleanup, configured_runtime, prepare_image, runtime, runtime::Kind, save, settings,
+    PULL_NOTE, cleanup, configured_runtime, prepare_image, runtime,
+    runtime::{DockerTarget, Kind},
+    runtime_unavailable, save, settings, verify_runtime,
 };
 use serde_json::{Value, json};
 use std::{
@@ -45,13 +47,23 @@ fn rootful_refusal() -> String {
 /// `{"enabled","runtime","rootless","isolates","image","install"}`.
 pub(crate) async fn status(data: &Path, folders: &[PathBuf], image: &str) -> Value {
     let set = settings(data);
-    let Some(found) = runtime::find(folders).await else {
+    let Some(found) = runtime::find_kind(folders, set.runtime, set.docker.as_ref(), None).await else {
         return json!({
             "enabled": set.enabled, "runtime": null, "rootless": null,
-            "isolates": "No container runtime is installed.", "image": image, "install": install_hint(),
+            "isolates": if set.runtime.is_some() || set.docker.is_some() {
+                runtime_unavailable(&set)
+            } else {
+                "No container runtime is installed.".into()
+            },
+            "image": image, "install": install_hint(),
         });
     };
-    let isolates = match found.can_isolate().await {
+    let readiness = if set.enabled || set.daemon.is_some() || set.docker.is_some() {
+        verify_runtime(&found, &set).await
+    } else {
+        found.can_isolate().await
+    };
+    let isolates = match readiness {
         Ok(()) => json!(true),
         Err(why) => json!(why),
     };
@@ -103,9 +115,26 @@ pub(crate) async fn enable(
     allow_rootful: bool,
     say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<Value, String> {
+    enable_selected(data, folders, image, allow_rootful, None, say).await
+}
+
+pub(crate) async fn enable_selected(
+    data: &Path,
+    folders: &[PathBuf],
+    image: &str,
+    allow_rootful: bool,
+    requested: Option<&DockerTarget>,
+    say: &mut (dyn FnMut(&str) + Send),
+) -> Result<Value, String> {
     let _setup = lifecycle_guard(data, true).await?;
-    let Some(found) = runtime::find(folders).await else {
-        return Err(install_hint().into());
+    let mut set = settings(data);
+    let saved = set.docker.as_ref().filter(|_| requested.is_none());
+    let Some(found) = runtime::find_kind(folders, None, saved, requested).await else {
+        return Err(if saved.is_some() {
+            runtime_unavailable(&set)
+        } else {
+            install_hint().into()
+        });
     };
     found.can_isolate().await?;
     if !found.rootless && !allow_rootful {
@@ -121,11 +150,11 @@ pub(crate) async fn enable(
     }
     prepare_image(&found, image, true, PULL_NOTE, Some(say)).await?;
     say("The image is ready.");
-    let mut set = settings(data);
     set.enabled = true;
     set.runtime = Some(found.kind);
     set.rootful_ok = !found.rootless;
-    set.daemon = found.daemon.clone();
+    set.daemon = found.daemon;
+    set.docker = found.selection;
     save(data, &set).map_err(|e| format!("SwarmHub could not save the setting: {e}"))?;
     say("The browser box is on.");
     Ok(status(data, folders, image).await)

@@ -10,7 +10,7 @@ mod secrets;
 mod setup;
 
 pub(crate) use routes::known;
-pub(crate) use setup::{disable, enable, status as setup_status, stop_all};
+pub(crate) use setup::{disable, enable_selected, status as setup_status, stop_all};
 
 use crate::Workspace;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -54,6 +54,7 @@ pub(crate) struct Settings {
     pub runtime: Option<Kind>,
     pub rootful_ok: bool,
     pub daemon: Option<String>,
+    pub docker: Option<runtime::DockerSelection>,
     /// The id of the one bot that has this server's browser; none (or a bot since removed) means the main bot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bot: Option<String>,
@@ -429,18 +430,36 @@ async fn knock(port: u16, secret: &str) -> Result<TcpStream, String> {
 /// Verify the current selection on every start and cleanup. Legacy settings which only
 /// recorded a rootful boolean cannot establish consent for the daemon selected today.
 async fn configured_runtime(folders: &[PathBuf], set: &Settings) -> Result<Runtime, String> {
-    let runtime = runtime::find_kind(folders, set.runtime).await.ok_or_else(|| match set.runtime {
+    let runtime = runtime::find_kind(folders, set.runtime, set.docker.as_ref(), None)
+        .await
+        .ok_or_else(|| runtime_unavailable(set))?;
+    verify_runtime(&runtime, set).await?;
+    Ok(runtime)
+}
+
+fn runtime_unavailable(set: &Settings) -> String {
+    if set.docker.is_some() {
+        return "The saved Docker CLI is unavailable. Select Docker again with --docker-context or --docker-host.".into();
+    }
+    match set.runtime {
         Some(kind) => format!("The browser box was turned on for {}, which is no longer on this server. Run `swarmhub-herdr service browser enable` again.", setup::name(kind)),
         None => NO_RUNTIME.to_string(),
-    })?;
+    }
+}
+
+async fn verify_runtime(runtime: &Runtime, set: &Settings) -> Result<(), String> {
     runtime.can_isolate().await?;
-    if !runtime.rootless && (!set.rootful_ok || set.daemon.is_none() || set.daemon != runtime.daemon) {
+    if set.daemon.is_some() && set.daemon != runtime.daemon {
+        let consent = if runtime.rootless { "" } else { " --allow-rootful" };
+        return Err(format!("The selected Docker daemon, endpoint or security mode has changed. Run `swarmhub-herdr service browser enable{consent}` again."));
+    }
+    if !runtime.rootless && (!set.rootful_ok || set.daemon.is_none()) {
         return Err("The selected Docker daemon runs as root. Run `swarmhub-herdr service browser enable --allow-rootful` to allow this daemon and endpoint.".into());
     }
-    if set.daemon.is_some() && set.daemon != runtime.daemon {
-        return Err("The selected Docker daemon, endpoint or security mode has changed. Run `swarmhub-herdr service browser enable` again.".into());
+    if set.docker.is_some() && set.daemon.is_none() {
+        return Err("The saved Docker selection has no verified daemon identity. Run `swarmhub-herdr service browser enable` again.".into());
     }
-    Ok(runtime)
+    Ok(())
 }
 
 impl Boxes {
@@ -1364,6 +1383,7 @@ mod tests {
             runtime: Some(Kind::Podman),
             rootful_ok: true,
             daemon: None,
+            docker: None,
             bot: Some("ana".into()),
             bot_by: Some("the person".into()),
             bot_at_ms: Some(5),
@@ -2364,6 +2384,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Podman),
                 rootful_ok: false,
                 daemon: None,
+                docker: None,
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
@@ -2395,6 +2416,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Docker),
                 rootful_ok: false,
                 daemon: None,
+                docker: None,
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
@@ -2498,6 +2520,33 @@ exec python3 -S '{fixture}' "$@"
     }
 
     #[tokio::test]
+    async fn status_and_restarted_box_refuse_the_same_saved_daemon_mismatch() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("data");
+        let bin = fake_cli(home.path(), 1234, r#"
+            if [ "$1" = info ] && [ -f "$(dirname "$0")/replacement" ]; then
+                printf 'other-daemon\n[]\n'
+                exit 0
+            fi
+        "#);
+        let folders = [bin.clone()];
+        let socket = runtime::DockerTarget::Host("unix:///fixture.sock".into());
+        setup::enable_selected(&data, &folders, "local/swarmhub-browser:dev", true, Some(&socket), &mut |_| {})
+            .await
+            .unwrap();
+        let restarted = Boxes::with_folders(Vec::new());
+        assert_eq!(setup::status(&data, &[], restarted.image()).await["isolates"], true);
+
+        fs::write(bin.join("replacement"), "").unwrap();
+        let status = setup::status(&data, &[], restarted.image()).await;
+        let why = restarted.ensure(&data, "ana").await.err().unwrap();
+        assert!(why.contains(status["isolates"].as_str().unwrap()), "{why}");
+        assert!(!why.contains("other-daemon"));
+        let log = fs::read_to_string(home.path().join("log")).unwrap();
+        assert!(!log.lines().any(|line| line.starts_with("create ")));
+    }
+
+    #[tokio::test]
     async fn an_unanswered_probe_is_not_remembered_and_not_called_root() {
         let fake = fake(false, "case \"$*\" in *SecurityOptions*) if [ -f \"$(dirname \"$0\")/FLAG\" ]; then printf 'fixture\\n[\"name=rootless\"]\\n'; else exit 1; fi; exit 0 ;; esac").await;
         let data = fake.data();
@@ -2508,6 +2557,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Docker),
                 rootful_ok: false,
                 daemon: None,
+                docker: None,
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
@@ -2536,6 +2586,7 @@ exec python3 -S '{fixture}' "$@"
                 runtime: Some(Kind::Docker),
                 rootful_ok: false,
                 daemon: None,
+                docker: None,
                 bot: None,
                 bot_by: None,
                 bot_at_ms: None,
