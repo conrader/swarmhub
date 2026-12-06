@@ -181,9 +181,12 @@ struct DraftCard: Hashable, Codable {
     var subject: String?
     var body: String
     var channel: String? = nil
+    var from: String? = nil
+    var emailFence: Bool? = nil
 
     var isEmail: Bool {
-        channel?.caseInsensitiveCompare("Email") == .orderedSame || subject != nil
+        emailFence == true || channel?.caseInsensitiveCompare("Email") == .orderedSame
+            || subject != nil || from != nil
     }
 }
 
@@ -299,12 +302,18 @@ enum ChatCardParser {
             return .pageDraft(draft)
         case "draft", "email", "message":
             var draft = DraftCard(body: "")
+            var beforeFrom: (DraftCard, Int)?
+            var from: String?
+            let emailFence = language.lowercased() == "email"
             var rest = body[...]
             headers: while let line = rest.first, let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 switch key {
                 case "to": draft.to = value
+                case "from":
+                    if beforeFrom == nil { beforeFrom = (draft, rest.startIndex) }
+                    from = value
                 case "subject": draft.subject = value
                 case "channel", "via": draft.channel = value.isEmpty ? nil : value
                 default: break headers
@@ -312,7 +321,17 @@ enum ChatCardParser {
                 rest = rest.dropFirst()
             }
             if rest.first?.trimmingCharacters(in: .whitespaces).isEmpty == true { rest = rest.dropFirst() }
-            if draft.channel == nil, language.lowercased() == "email" { draft.channel = "Email" }
+            if emailFence {
+                if draft.channel == nil { draft.channel = "Email" }
+                if !draft.isEmail { draft.emailFence = true }
+            }
+            if draft.isEmail {
+                draft.from = from
+            } else if let (prior, firstFrom) = beforeFrom {
+                // In legacy non-email cards, the From line begins the body.
+                draft = prior
+                rest = body[firstFrom...]
+            }
             draft.body = rest.joined(separator: "\n")
             return .draft(draft)
         default:

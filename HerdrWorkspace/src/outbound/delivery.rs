@@ -1,5 +1,5 @@
-//! A durable reservation fences provider submission. Recovery only reads Sent.
-use super::{Payload, Version, gmail, is_latest};
+//! A durable reservation fences provider submission. Recovery never submits.
+use super::{Payload, Version, comms, gmail, is_latest};
 use crate::{
     fleet_policy::{Authority, Evidence, principals::Purpose},
     history,
@@ -11,10 +11,17 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct Executor {
-    account: gmail::Account,
-    adapter: Arc<dyn Adapter>,
+    backend: Backend,
 }
 
+#[derive(Clone)]
+enum Backend {
+    #[cfg(test)]
+    Gmail(gmail::Account, Arc<dyn Adapter>),
+    Comms(Arc<dyn comms::Adapter>),
+}
+
+#[cfg(test)]
 pub(crate) trait Adapter: Send + Sync {
     fn submit(&self, email: &super::Email, message_id: &str, reserved_ms: i64) -> gmail::SendReply;
     fn lookup(&self, email: &super::Email, message_id: &str, reserved_ms: i64) -> Option<String>;
@@ -23,15 +30,59 @@ pub(crate) trait Adapter: Send + Sync {
 impl Executor {
     #[cfg(test)]
     pub(crate) fn fixture(account: gmail::Account, adapter: Arc<dyn Adapter>) -> Self {
-        Self { account, adapter }
+        Self { backend: Backend::Gmail(account, adapter) }
+    }
+
+    /// The production service has no enrolled Comms bridge yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn for_comms(adapter: Arc<dyn comms::Adapter>) -> Self {
+        Self { backend: Backend::Comms(adapter) }
+    }
+
+    pub(crate) fn is_comms(&self) -> bool {
+        matches!(&self.backend, Backend::Comms(_))
+    }
+
+    pub(crate) fn resolve_sender(&self, requested: Option<&str>) -> Option<String> {
+        match &self.backend {
+            Backend::Comms(adapter) => adapter.verified_sender(requested).filter(|sender| {
+                crate::email_drafts::mailbox(sender) && requested.is_none_or(|value| value == sender)
+            }),
+            #[cfg(test)]
+            Backend::Gmail(..) => None,
+        }
+    }
+
+    pub(crate) fn comms_from(&self, version: &Version) -> Option<String> {
+        if !self.is_comms() {
+            return None;
+        }
+        self.approved_email(version).ok().map(|email| email.sender.clone())
+    }
+
+    pub(crate) fn validate_stage(&self, email: &super::Email) -> Result<(), Error> {
+        if self.is_comms() {
+            if self.resolve_sender(Some(&email.sender)).is_none() {
+                return Err(Error::Blocked(Blocker::OutboundSender));
+            }
+            if comms::Dispatch::new("", email).is_none() {
+                return Err(Error::InvalidManifest);
+            }
+        }
+        Ok(())
     }
 
     fn approved_email<'a>(&self, version: &'a Version) -> Result<&'a super::Email, Error> {
         let Payload::Email(email) = &version.payload else {
             return Err(Error::Blocked(Blocker::OutboundDisabled));
         };
-        if !self.account.permits(email) {
-            return Err(Error::Blocked(Blocker::OutboundSender));
+        match &self.backend {
+            #[cfg(test)]
+            Backend::Gmail(account, _) if !account.permits(email) =>
+                return Err(Error::Blocked(Blocker::OutboundSender)),
+            Backend::Comms(_) => self.validate_stage(email)?,
+            #[cfg(test)]
+            Backend::Gmail(..) => {}
         }
         Ok(email)
     }
@@ -58,7 +109,7 @@ impl rusqlite::types::FromSql for SendStatus {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Receipt {
     draft_id: String,
     version: i64,
@@ -132,7 +183,23 @@ pub(crate) fn reserve(
     if version.park != *park {
         return Err(Error::Conflict);
     }
-    let claimable = claimable(tx, &version)?;
+    let comms = executor.is_comms();
+    if comms {
+        let mut prior = version.in_flight.iter().filter(|entry| entry.receipt.is_some());
+        if let Some(entry) = prior.next() {
+            if prior.next().is_some() || version.receipt.is_some() {
+                return Err(Error::Conflict);
+            }
+            let claimed = super::for_park(tx, &entry.park)?.ok_or(Error::Conflict)?;
+            let receipt = claimed.receipt.as_ref().ok_or(Error::Conflict)?;
+            check_binding(tx, &claimed, receipt)?;
+            if claimed.draft_id != version.draft_id || claimed.payload_digest != version.payload_digest {
+                return Err(Error::Conflict);
+            }
+            return Ok(Reservation::Existing(receipt.clone()));
+        }
+    }
+    let claimable = !(comms && version.receipt.is_some()) && claimable(tx, &version)?;
     if !claimable {
         if let Some(receipt) = &version.receipt {
             check_binding(tx, &version, receipt)?;
@@ -145,14 +212,14 @@ pub(crate) fn reserve(
     }
     let approval = version.approval.as_ref().filter(|_| !version.approval_revoked)
         .ok_or(Error::Blocked(Blocker::OutboundApproval))?;
-    executor.approved_email(&version)?;
+    let email = executor.approved_email(&version)?;
     authority.with_park_decision(&**tx, park, Purpose::AuthorizeOutbound,
         Evidence::OperatorSignature(approval), None, |_, _| {
             let approval_id = version.approval_id.ok_or(Error::Conflict)?;
             let attempt = claim(version.receipt.is_some())?;
             let now = history::now();
             if let Some(receipt) = version.receipt {
-                if receipt.attempt != attempt || receipt.provider_account != executor.account.sender
+                if receipt.attempt != attempt || receipt.provider_account != email.sender
                     || tx.execute(
                         "UPDATE outbound_receipts SET status='submitting',approval_id=?2,updated_ms=?3
                          WHERE park_id=?1 AND status='not_submitted'",
@@ -167,7 +234,7 @@ pub(crate) fn reserve(
                          message_id,provider_account,approval_id,status,reserved_ms,updated_ms)
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'submitting',?9,?9)",
                     params![park.id, version.draft_id, version.version, attempt, version.payload_digest,
-                        message_id(&attempt), executor.account.sender, approval_id, now],
+                        message_id(&attempt), email.sender, approval_id, now],
                 )?;
             }
             Ok(Reservation::Claimed)
@@ -180,7 +247,8 @@ pub(crate) fn submit(
 ) -> Result<Receipt, Error> {
     let version = super::for_park(db, &park.id)?.ok_or(Error::Missing)?;
     let receipt = version.receipt.as_ref().ok_or(Error::Conflict)?;
-    if version.park != *park || receipt.provider_account != executor.account.sender
+    let email = executor.approved_email(&version)?;
+    if version.park != *park || receipt.provider_account != email.sender
         || !matches!(version.state, State::Executing | State::Reconciliation)
         || !matches!(receipt.status, SendStatus::Submitting | SendStatus::Reconciliation)
         || version.approval_id != Some(receipt.approval_id)
@@ -190,17 +258,35 @@ pub(crate) fn submit(
     check_binding(db, &version, receipt)?;
     let approval = version.approval.as_ref().filter(|_| !version.approval_revoked)
         .ok_or(Error::Blocked(Blocker::OutboundApproval))?;
-    let email = executor.approved_email(&version)?;
     // Both signatures and the protected policy are checked again at the effect boundary.
     // If authorization fails here, the provider was never called.
     let outcome = authority.with_park_decision(&*db, park, Purpose::Execute, evidence, None, |db, _| {
         authority.with_park_decision(db, park, Purpose::AuthorizeOutbound,
             Evidence::OperatorSignature(approval), None, |_, _| {
-                executor.adapter.submit(email, &receipt.message_id, receipt.reserved_ms).into()
+                match &executor.backend {
+                    #[cfg(test)]
+                    Backend::Gmail(_, adapter) => adapter.submit(email, &receipt.message_id, receipt.reserved_ms).into(),
+                    Backend::Comms(adapter) => {
+                        let Some(request) = comms::Dispatch::new(&version.draft_id, email) else {
+                            return gmail::Submission::NotSubmitted;
+                        };
+                        request.outcome(adapter.dispatch(&request))
+                    }
+                }
             })
     }).and_then(|result| result).unwrap_or(gmail::Submission::NotSubmitted);
-    let result = settle(db, receipt, outcome)?;
-    if result.status == SendStatus::Reconciliation {
+    let result = match settle(db, receipt, outcome) {
+        Ok(result) => result,
+        Err(_) if executor.is_comms() => {
+            // The committed claim survives a failed receipt write. Only try to persist uncertainty.
+            return Ok(settle(db, receipt, gmail::Submission::Reconciliation).unwrap_or_else(|_| Receipt {
+                status: SendStatus::Reconciliation,
+                ..receipt.clone()
+            }));
+        }
+        Err(error) => return Err(error),
+    };
+    if result.status == SendStatus::Reconciliation && !executor.is_comms() {
         return reconcile(db, park, executor);
     }
     Ok(result)
@@ -216,13 +302,21 @@ pub(super) fn reconcile(db: &mut Connection, park: &ParkRef, executor: &Executor
     if matches!(receipt.status, SendStatus::Accepted | SendStatus::NotSubmitted) {
         return Ok(version.receipt.unwrap());
     }
-    if receipt.provider_account != executor.account.sender {
-        return Err(Error::Blocked(Blocker::OutboundSender));
+    // The Comms send log cannot attest to the complete approved payload.
+    if executor.is_comms() {
+        return settle(db, receipt, gmail::Submission::Reconciliation);
     }
     let email = executor.approved_email(&version)?;
-    let outcome = executor.adapter.lookup(email, &receipt.message_id, receipt.reserved_ms)
-        .filter(|id| gmail::provider_id(id))
-        .map_or(gmail::Submission::Reconciliation, gmail::Submission::Accepted);
+    if receipt.provider_account != email.sender {
+        return Err(Error::Blocked(Blocker::OutboundSender));
+    }
+    let outcome = match &executor.backend {
+        #[cfg(test)]
+        Backend::Gmail(_, adapter) => adapter.lookup(email, &receipt.message_id, receipt.reserved_ms)
+            .filter(|id| gmail::provider_id(id))
+            .map_or(gmail::Submission::Reconciliation, gmail::Submission::Accepted),
+        Backend::Comms(_) => gmail::Submission::Reconciliation,
+    };
     settle(db, receipt, outcome)
 }
 
