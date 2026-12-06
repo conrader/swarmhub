@@ -146,4 +146,55 @@ import Testing
         #expect(await store.finishClearing(clear) == 1)
         #expect(store.pendingCI(on: fixture.server, readings: readings) == [failure])
     }
+
+    @Test func olderClearAllDoesNotMarkCIReviewedOrClobberNewerClearOrDismissal() async {
+        let reviewed = LockedTrace()
+        let fixture = ServerFixture { request in
+            reviewed.add(request.url?.path ?? "")
+            return (200, ["reviewed": true])
+        }
+        let store = fixture.store
+        at(store, 0)
+        let failure = HerdrClient.CIFailure(id: 77, bot: "Writer", pullRequest: "1", checkRun: "")
+        let readings = [fixture.server.id: WorkspaceAttentionReading(server: fixture.server, failures: [failure])]
+        let mark = AttentionMark.ci(failure, on: fixture.server)
+
+        // Second 0: Clear All #1 hides the CI failure.
+        let clear1 = store.clearAttention(inboxes: [:], readings: readings)
+        #expect(clear1.result.cleared == 1)
+        // Second 2: Show Again, then Clear All #2 opens a new Undo window.
+        at(store, 2)
+        store.showAgain(mark)
+        let clear2 = store.clearAttention(inboxes: [:], readings: readings)
+        #expect(clear2.result.cleared == 1)
+
+        // Second 8: Clear All #1's timer fires, but Clear All #2 owns the dismissal now: no server POST!
+        #expect(await store.finishClearing(clear1) == 0)
+        #expect(reviewed.read().isEmpty)
+        // Undo of Clear All #1 also must not revert Clear All #2's dismissal.
+        store.undoClear(clear1)
+        #expect(store.isDismissed(mark))
+        // Undo of Clear All #2 brings the CI failure back cleanly.
+        store.undoClear(clear2)
+        #expect(!store.isDismissed(mark))
+        #expect(await store.finishClearing(clear2) == 0)
+        #expect(reviewed.read().isEmpty)
+    }
+
+    @Test func uncommittedClearAllCIDismissalIsNotPersistedAcrossQuitDuringUndo() async throws {
+        let fixture = ServerFixture { _ in (200, ["reviewed": true]) }
+        let store = fixture.store
+        at(store, 0)
+        let failure = HerdrClient.CIFailure(id: 88, bot: "Writer", pullRequest: "2", checkRun: "")
+        let readings = [fixture.server.id: WorkspaceAttentionReading(server: fixture.server, failures: [failure])]
+        let mark = AttentionMark.ci(failure, on: fixture.server)
+
+        let clear = store.clearAttention(inboxes: [:], readings: readings)
+        #expect(clear.result.cleared == 1)
+        #expect(store.isDismissed(mark), "hidden in memory during Undo window")
+        #expect(store.storeFile.dismissedAttention?[mark.key] == nil, "not persisted until Undo commits")
+        // Once Undo commits (finishClearing succeeds), the dismissal is persisted.
+        _ = await store.finishClearing(clear)
+        #expect(store.storeFile.dismissedAttention?[mark.key] != nil)
+    }
 }
