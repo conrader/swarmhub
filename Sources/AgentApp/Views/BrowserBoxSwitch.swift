@@ -111,12 +111,23 @@ import SwiftUI
                     note = updated.rootful
                         ? "\(summary) Docker is reachable (runs as root). Turn on Browser Box above to confirm and enable it."
                         : "\(summary) You can turn on Browser Box above."
+                } else if updated.diagnosis == .permissionDenied {
+                    problem = "Docker socket access is still denied for the running workspace process. Restart the workspace service on the server so the new docker group takes effect, then click Check again."
                 } else {
                     problem = Self.recheckSummary(for: updated)
                 }
             }
         } catch {
-            problem = error.localizedDescription
+            let prepError = error.localizedDescription
+            await load()
+            if let updated = self.status, updated.canTurnOn {
+                problem = nil
+                note = updated.rootful
+                    ? "Docker is reachable (runs as root). Turn on Browser Box above to confirm and enable it."
+                    : "Docker is ready. You can turn on Browser Box above."
+            } else {
+                problem = prepError
+            }
         }
     }
 
