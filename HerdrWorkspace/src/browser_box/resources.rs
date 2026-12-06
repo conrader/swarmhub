@@ -64,31 +64,16 @@ fn workspace(data: &Path) -> Result<String, String> {
 
     // Existing journal rows refer to Docker objects under the original ID. A new
     // identity here could make their cleanup appear to succeed simply by finding nothing.
-    if super::super::cleanup::initialized(data)? {
-        let recorded: bool = crate::history::connection(&data.join("workspace.sqlite3"))
-            .and_then(|db| {
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM browser_box_cleanup)",
-                    [],
-                    |r| r.get(0),
-                )
-            })
-            .map_err(|why| {
-                format!(
-                    "Could not check the browser cleanup journal before creating {ID_FILE}: {why}"
-                )
-            })?;
-        if recorded {
-            // Another initializer might have published the marker and begun a launch
-            // since our first read. Use its ID when present.
-            return read_workspace_id(&path).map_err(|why| {
-                if why.kind() == io::ErrorKind::NotFound {
-                    format!("The browser cleanup journal contains existing resources. Restore the original {ID_FILE} from backup before continuing.")
-                } else {
-                    error(why)
-                }
-            });
-        }
+    if !super::super::cleanup::daemons(data)?.is_empty() {
+        // Another initializer might have published the marker and begun a launch
+        // since our first read. Use its ID when present.
+        return read_workspace_id(&path).map_err(|why| {
+            if why.kind() == io::ErrorKind::NotFound {
+                format!("The browser cleanup journal contains existing resources. Restore the original {ID_FILE} from backup before continuing.")
+            } else {
+                error(why)
+            }
+        });
     }
 
     let mut bytes = [0u8; 32];
@@ -357,7 +342,7 @@ impl Runtime {
             return Ok(false);
         };
         if let Some(expected) = session
-            && object["Config"]["Labels"][CHROME_SESSION].as_str() != Some(expected)
+            && object["Config"]["Labels"][CHROME_SESSION].as_str().unwrap_or("") != expected
         {
             return Ok(false);
         }
@@ -405,10 +390,16 @@ impl Runtime {
         Ok(true)
     }
 
+    pub(in crate::browser_box) async fn chrome_session(&self, owner: &Owner) -> Result<Option<Option<String>>, String> {
+        Ok(self.inspect_owned(owner, "chrome").await?.map(|(_, object)| {
+            object["Config"]["Labels"][CHROME_SESSION].as_str().map(str::to_owned)
+        }))
+    }
+
     /// Removes the bot's Chrome-mode tool container, if any. Not part of `cleanup`: the box's own stops (idle,
     /// a new start) leave a Chrome session alone.
     pub(crate) async fn remove_chrome_tool(&self, owner: &Owner) -> Result<bool, String> {
-        self.remove_owned(owner, "chrome", true, None).await
+        self.remove_owned(owner, "chrome", true, Some("")).await
     }
 
     pub(in crate::browser_box) async fn remove_chrome_session(&self, owner: &Owner, session: &str) -> Result<bool, String> {

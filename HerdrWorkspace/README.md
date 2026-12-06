@@ -144,6 +144,13 @@ SSH material, and any credential-helper paths.
    A TCP, SSH, or TLS binding cannot be cut over to a Unix socket in the same
    workspace by this release. Use the compatible deployment for continued
    access to those profiles.
+5. Before resuming on the compatible deployment, account for work created after
+   the restored backup. Keep the newer stopped backup and reconcile its cleanup
+   obligations separately against the original daemon. Record which containers,
+   networks, and profiles were verified and which operations remain pending.
+   An absent container alone does not close an uncertain Chrome create. Resume
+   the compatible service with Browser Box disabled after completing this
+   accounting. Re-enable it only after cleanup has been verified.
 
 **Finding the effective service roots.** On Linux, use the data path shown in
 **Settings → Servers → Browser Box** or read the running service's configuration

@@ -13,7 +13,7 @@ use std::{
     error::Error,
     fs,
     io::{self, BufRead as _, Read as _, Write as _},
-    os::unix::fs::FileTypeExt,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -90,7 +90,7 @@ const KNOWN_TOOLS: &str = include_str!("tools.json");
 pub(super) type Lookup = Arc<dyn Fn(&str) -> Result<String, &'static str> + Send + Sync>;
 
 pub(crate) fn socket_path(journal: &Path) -> PathBuf {
-    journal.with_file_name("browser.sock")
+    journal.with_file_name("browser-relay").join("browser.sock")
 }
 
 // MARK: The agent's side (`swarmhub-herdr mcp-browser`)
@@ -295,17 +295,43 @@ fn bot_of(who: Option<Who>) -> Result<String, &'static str> {
     }
 }
 
-/// Opens `browser.sock` next to the journal for the agents' `mcp-browser`.
-pub(crate) fn listen(w: Workspace) -> io::Result<()> {
-    let path = socket_path(w.history.file());
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
-        Ok(_) => return Err(io::Error::other("Browser socket path is not a socket")),
+fn bind_private(path: &Path) -> io::Result<UnixListener> {
+    let dir = path.parent().expect("relay socket has a directory");
+    // Reject a journal directory where another account could replace the relay pathname.
+    // SAFETY: geteuid returns the service account's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    let parent = fs::metadata(dir.parent().expect("relay directory has a parent"))?;
+    if parent.uid() != uid || parent.mode() & 0o022 != 0 {
+        return Err(io::Error::other("Browser relay requires a service-owned journal directory without group or other write access"));
+    }
+    // A restrictive umask can subtract owner bits. The initial mode already
+    // excludes every group and other bit before the directory is published.
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other("Browser relay directory must be owned by the service account with no group or other access"));
+    }
+    if metadata.mode() & 0o7777 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() && meta.uid() == uid => fs::remove_file(path)?,
+        Ok(_) => return Err(io::Error::other("Browser relay path is not a service-owned socket")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    // The journal directory is private and held by the workspace's exclusive lock.
     let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Opens the owner-only relay for the agents' `mcp-browser`.
+pub(crate) fn listen(w: Workspace) -> io::Result<()> {
+    let listener = bind_private(&socket_path(w.history.file()))?;
     let data = super::data(&w).to_path_buf();
     let boxes = w.browser_boxes.clone();
     let lookup: Lookup = Arc::new(move |key| {
@@ -317,9 +343,14 @@ pub(crate) fn listen(w: Workspace) -> io::Result<()> {
 }
 
 pub(super) fn serve_on(listener: UnixListener, lookup: Lookup, boxes: Arc<Boxes>, data: PathBuf) {
+    // SAFETY: geteuid returns the service account's effective UID.
+    let uid = unsafe { libc::geteuid() };
     let slots = Arc::new(Semaphore::new(SESSIONS));
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
+                continue;
+            }
             let Ok(slot) = slots.clone().try_acquire_owned() else {
                 continue;
             };

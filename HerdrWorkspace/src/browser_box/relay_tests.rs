@@ -384,8 +384,53 @@ impl std::io::Read for SlowEnd {
 }
 
 #[test]
-fn the_socket_sits_next_to_the_journal() {
-    assert_eq!(socket_path(Path::new("/d/journal.sqlite")), PathBuf::from("/d/browser.sock"));
+fn the_socket_sits_in_a_dedicated_directory() {
+    assert_eq!(socket_path(Path::new("/d/journal.sqlite")), PathBuf::from("/d/browser-relay/browser.sock"));
+}
+
+#[tokio::test]
+async fn the_relay_binds_inside_an_owner_only_directory() {
+    const CHILD: &str = "SWARMHUB_RELAY_TEST_WITH_UMASK";
+    if std::env::var_os(CHILD).is_none() {
+        for mask in ["000", "777"] {
+            let status = std::process::Command::new("sh")
+                .args(["-c", r#"umask "$1"; exec "$2" the_relay_binds_inside_an_owner_only_directory"#, "sh", mask])
+                .arg(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .status().unwrap();
+            assert!(status.success(), "relay bind failed under umask {mask}");
+        }
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = socket_path(&root.path().join("journal.sqlite"));
+    let dir = socket.parent().unwrap();
+    let listener = bind_private(&socket).unwrap();
+    let metadata = fs::symlink_metadata(dir).unwrap();
+    assert_eq!(metadata.mode() & 0o7777, 0o700);
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(fs::symlink_metadata(&socket).unwrap().mode() & 0o7777, 0o600);
+    let stream = UnixStream::connect(&socket).await.unwrap();
+    let (peer, _) = listener.accept().await.unwrap();
+    assert_eq!(peer.peer_cred().unwrap().uid(), metadata.uid());
+    drop((stream, peer, listener));
+    bind_private(&socket).unwrap();
+}
+
+#[tokio::test]
+async fn the_relay_refuses_public_and_symlink_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = socket_path(&root.path().join("journal.sqlite"));
+    let dir = socket.parent().unwrap();
+    fs::create_dir(dir).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(bind_private(&socket).is_err());
+    assert!(!socket.exists());
+    fs::remove_dir(dir).unwrap();
+    std::os::unix::fs::symlink(root.path(), dir).unwrap();
+    assert!(bind_private(&socket).is_err());
+    assert!(!root.path().join("browser.sock").exists());
 }
 
 #[tokio::test]

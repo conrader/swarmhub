@@ -284,7 +284,7 @@ async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, Stri
         };
         // A Chrome-mode tool session goes too (`Runtime::remove_chrome_tool`); its failure does not keep the
         // box running: both are tried and both errors reported.
-        match runtime.remove_chrome_tool(&owner).await {
+        match cleanup::remove_chrome_tool(data, &bot, &owner, &runtime).await {
             Ok(removed) => count += usize::from(removed),
             Err(why) => errors.push(format!("{bot}: {why}")),
         }
@@ -304,6 +304,13 @@ async fn stop_all_locked(data: &Path, folders: &[PathBuf]) -> Result<usize, Stri
         match boxes {
             Ok(removed) => count += removed,
             Err(why) => errors.push(format!("{bot}: {why}")),
+        }
+    }
+    for job in cleanup::chrome_jobs(data)? {
+        match cleanup::reconcile_chrome(data, &runtime, &job).await {
+            Ok(Some(removed)) => count += usize::from(removed),
+            Ok(None) => errors.push(format!("{}: Chrome tool creation is still unconfirmed", job.bot)),
+            Err(why) => errors.push(format!("{}: {why}", job.bot)),
         }
     }
     if errors.is_empty() {

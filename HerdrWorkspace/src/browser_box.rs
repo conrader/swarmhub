@@ -282,7 +282,7 @@ pub(crate) struct Boxes {
     /// Starts a Chrome-mode tool in place of the container runtime (tests).
     pub(crate) chrome_spawn: std::sync::OnceLock<ChromeSpawn>,
     /// Which start each bot's current Chrome-mode tool is (`ChromeTool`); changed under the bot's start lock.
-    chrome_tools: Mutex<HashMap<String, u64>>,
+    chrome_tools: Mutex<HashMap<String, (u64, Option<String>)>>,
 }
 
 impl Default for Boxes {
@@ -864,12 +864,9 @@ impl Boxes {
         bot: &str,
     ) -> Result<ChromeSession, String> {
         let mut session = None;
-        let (child, runtime) = match self.chrome_spawn.get() {
-            Some(spawn) => (
-                spawn(&chrome::endpoint::socket_path(data))
-                    .map_err(|e| could_not_start(e.to_string()))?.into(),
-                None,
-            ),
+        let child = match self.chrome_spawn.get() {
+            Some(spawn) => spawn(&chrome::endpoint::socket_path(data))
+                .map_err(|e| could_not_start(e.to_string()))?.into(),
             None => {
                 let _setup = setup::lifecycle_guard(data, false).await?;
                 let set = read_settings(data).map_err(|why| why.to_string())?;
@@ -880,12 +877,14 @@ impl Boxes {
                 let runtime = configured_runtime(&self.folders(), &set).await?;
                 remember_runtime(data, &set, &runtime)?;
                 let owner = runtime::Owner::new(data, bot)?;
-                cleanup::remember_binding(data, bot, runtime.daemon.as_deref().ok_or(runtime::DAEMON_HINT)?)?;
+                let daemon = runtime.daemon.as_deref().ok_or(runtime::DAEMON_HINT)?;
+                cleanup::remember_binding(data, bot, daemon)?;
                 self.image_ready(&runtime).await?;
-                runtime.remove_chrome_tool(&owner).await.map_err(|why| {
+                cleanup::remove_chrome_tool(data, bot, &owner, &runtime).await.map_err(|why| {
                     could_not_start(format!("removing the earlier Chrome tool: {why}"))
                 })?;
                 let launch = Secrets::generate()?.tool;
+                cleanup::begin_chrome(data, bot, &launch, daemon)?;
                 let mut args = runtime.run_chrome_tool(
                     &owner,
                     &self.image,
@@ -894,19 +893,23 @@ impl Boxes {
                 args.splice(args.len() - 1..args.len() - 1, [
                     "--label".into(), format!("{}={launch}", runtime::CHROME_SESSION).into(),
                 ]);
-                let child = runtime
-                    .spawn(args)
-                    .await
-                    .map_err(|e| could_not_start(e.to_string()))?;
+                let child = match runtime.spawn(args).await {
+                    Ok(child) => child,
+                    Err(error) => {
+                        // spawn can fail before the CLI starts, so no create was submitted.
+                        cleanup::chrome_create_finished(data, bot, &launch)?;
+                        return Err(could_not_start(error.to_string()));
+                    }
+                };
                 session = Some(launch);
-                (child, Some(runtime))
+                child
             }
         };
         let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
         self.chrome_tools
             .lock()
             .unwrap()
-            .insert(bot.to_string(), generation);
+            .insert(bot.to_string(), (generation, session.clone()));
         // From here on an error drops the tool, which ends its session and removes its container.
         let mut tool = ChromeTool {
             secret: chrome::endpoint::mint(&self.chrome),
@@ -915,7 +918,6 @@ impl Boxes {
             data: data.to_path_buf(),
             bot: bot.to_string(),
             generation,
-            runtime,
             session,
         };
         let child = tool.child.as_mut().expect("just set");
@@ -1051,11 +1053,39 @@ impl Boxes {
         }
     }
 
+    async fn retry_chrome(&self, data: &Path, only_bot: Option<&str>) {
+        let jobs = match cleanup::chrome_jobs(data) {
+            Ok(jobs) => jobs,
+            Err(why) => {
+                eprintln!("Chrome tool cleanup: {why}");
+                return;
+            }
+        };
+        for job in jobs.into_iter().filter(|job| only_bot.is_none_or(|bot| bot == job.bot.as_str())) {
+            let lock = self.start_lock(&job.bot);
+            let _guard = lock.lock().await;
+            if self.chrome_tools.lock().unwrap().get(&job.bot)
+                .is_some_and(|(_, session)| session.as_ref() == Some(&job.session))
+            {
+                continue;
+            }
+            let result = async {
+                let _setup = setup::lifecycle_guard(data, false).await?;
+                let runtime = self.runtime_for_cleanup(data).await?.ok_or(runtime::DAEMON_HINT)?;
+                cleanup::reconcile_chrome(data, &runtime, &job).await
+            }.await;
+            if let Err(why) = result {
+                eprintln!("Chrome tool cleanup for {} is pending: {why}", job.bot);
+            }
+        }
+    }
+
     pub(crate) async fn adopt_or_stop(&self, data: &Path) {
         if let Err(e) = cleanup::recover_active(data) {
             eprintln!("Browser box recovery: {e}");
         }
         self.retry_pending(data).await;
+        self.retry_chrome(data, None).await;
         let result = async {
             let Some(runtime) = self.runtime_for_cleanup(data).await? else {
                 return Ok(());
@@ -1073,9 +1103,8 @@ impl Boxes {
                 // An earlier run's Chrome-mode tool has no session any more. A failure to remove it does not
                 // skip the box's cleanup below.
                 let chrome = async {
-                    runtime
-                        .remove_chrome_tool(&runtime::Owner::new(data, &bot)?)
-                        .await
+                    let owner = runtime::Owner::new(data, &bot)?;
+                    cleanup::remove_chrome_tool(data, &bot, &owner, &runtime).await
                 }
                 .await;
                 if let Err(why) = chrome {
@@ -1119,6 +1148,7 @@ impl Boxes {
     pub(crate) async fn sweep(&self, data: &Path) {
         // Turned off elsewhere: every record goes, whatever its viewers (the containers were stopped).
         self.retry_pending(data).await;
+        self.retry_chrome(data, None).await;
         let off = !enabled(data);
         let quiet = |r: &Running| off || (r.viewers == 0 && Instant::now().duration_since(r.last_use) > IDLE);
         // A bot that lost the browser (given to another bot, or the main role moved) has its box stopped too.
@@ -1134,7 +1164,7 @@ impl Boxes {
             .lock()
             .unwrap()
             .iter()
-            .max_by_key(|(_, generation)| **generation)
+            .max_by_key(|(_, (generation, _))| *generation)
             .map(|(bot, _)| bot.clone());
         if newest.is_some_and(|bot| lost(&bot)) {
             chrome::endpoint::revoke_all(&self.chrome);
@@ -1214,8 +1244,7 @@ impl Drop for Held {
 
 /// A running Chrome-mode tool session (`Boxes::start_chrome_tool`). Dropping it ends the session's endpoint
 /// secret (unless a newer session's replaced it), gives the container 5 s to end on its own after its stdin
-/// closed, then removes it, unless the bot has a newer tool by then: the CLI's death alone does not stop a
-/// `run -i` container.
+/// closed, then reconciles its durable cleanup obligation.
 pub(crate) struct ChromeTool {
     child: Option<runtime::RuntimeChild>,
     secret: String,
@@ -1224,7 +1253,6 @@ pub(crate) struct ChromeTool {
     bot: String,
     generation: u64,
     /// None for a test's `ChromeSpawn`.
-    runtime: Option<Runtime>,
     session: Option<String>,
 }
 
@@ -1253,42 +1281,32 @@ impl Drop for ChromeTool {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let (boxes, data, bot, generation, runtime, session) = (
+        let (boxes, data, bot, generation, session) = (
             self.boxes.clone(),
             self.data.clone(),
             self.bot.clone(),
             self.generation,
-            self.runtime.take(),
             self.session.take(),
         );
         handle.spawn(async move {
-            let _ = tokio::time::timeout(CHROME_TOOL_EXIT, child.child.wait()).await;
+            let finished = matches!(
+                tokio::time::timeout(CHROME_TOOL_EXIT, child.child.wait()).await,
+                Ok(Ok(status)) if status.success()
+            );
             drop(child);
-            // Under the bot's start lock: a newer tool's start (which takes the same name) is never removed.
-            let lock = boxes.start_lock(&bot);
-            let _held = lock.lock().await;
             {
+                let lock = boxes.start_lock(&bot);
+                let _held = lock.lock().await;
                 let mut tools = boxes.chrome_tools.lock().unwrap();
-                if tools.get(&bot) != Some(&generation) {
-                    return;
+                if tools.get(&bot).is_some_and(|(current, _)| *current == generation) {
+                    tools.remove(&bot);
                 }
-                tools.remove(&bot);
             }
-            let (Some(runtime), Some(session)) = (runtime, session) else {
-                return;
-            };
-            let removed = async {
-                let _setup = setup::lifecycle_guard(&data, false).await?;
-                let set = read_settings(&data).map_err(|why| why.to_string())?;
-                if set.daemon != runtime.daemon || set.docker.as_ref().is_some_and(|saved| Some(saved) != runtime.selection.as_ref()) {
-                    return Err("The browser Docker binding changed before Chrome tool cleanup.".into());
+            if let Some(session) = session {
+                if finished && let Err(why) = cleanup::chrome_create_finished(&data, &bot, &session) {
+                    eprintln!("Could not record Chrome tool completion for {bot}: {why}");
                 }
-                let owner = runtime::Owner::new(&data, &bot)?;
-                runtime.remove_chrome_session(&owner, &session).await
-            }
-            .await;
-            if let Err(why) = removed {
-                eprintln!("The Chrome tool of {bot} could not be removed: {why}");
+                boxes.retry_chrome(&data, Some(&bot)).await;
             }
         });
     }
@@ -1702,6 +1720,8 @@ exec python3 -S '{fixture}' "$@"
         let conn = rusqlite::Connection::open(data.join("workspace.sqlite3")).unwrap();
         conn.execute_batch(include_str!("migrate-browser-box-cleanup.sql"))
             .unwrap();
+        conn.execute_batch(include_str!("migrate-browser-chrome-cleanup.sql"))
+            .unwrap();
     }
 
     fn position(log: &[String], start: &str) -> usize {
@@ -1738,6 +1758,7 @@ exec python3 -S '{fixture}' "$@"
         let secret = next_line(&mut out).await;
         assert_eq!(secret.len(), 64);
         assert!(chrome::endpoint::admits(&f.boxes.chrome, &secret));
+        assert_eq!(cleanup::chrome_jobs(&f.data()).unwrap().len(), 1);
         // The MCP traffic follows on the same stdin.
         stdin
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1}\n")
@@ -1760,6 +1781,54 @@ exec python3 -S '{fixture}' "$@"
         // The secret is in no command line.
         assert!(!log.iter().any(|l| l.contains(&secret)), "{log:#?}");
         drop((stdin, out, tool));
+    }
+
+    #[tokio::test]
+    async fn uncertain_chrome_create_survives_restart_and_daemon_outage() {
+        let f = fake(true, r#"if [ -f "$(dirname "$0")/offline" ]; then
+            echo 'Cannot connect to the Docker daemon' >&2; exit 1
+        fi"#).await;
+        let data = f.data();
+        let owner = f.owner("ana");
+        let runtime = f.boxes.runtime().await.unwrap();
+        let daemon = runtime.daemon.as_deref().unwrap();
+        let old = "old-session";
+        let newer = "newer-session";
+        let name = owner.chrome_name();
+        // The journal write precedes submission. A lost CLI leaves no evidence
+        // about whether Docker will materialize the create.
+        cleanup::remember_binding(&data, "ana", daemon).unwrap();
+        cleanup::begin_chrome(&data, "ana", old, daemon).unwrap();
+        f.boxes.retry_chrome(&data, None).await;
+        assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
+        assert!(setup::stop_all(&data, &f.boxes.folders()).await.is_err());
+
+        let offline = f.dir.path().join("bin/offline");
+        fs::write(&offline, "").unwrap();
+        let restarted = Boxes::with_folders(f.boxes.folders());
+        restarted.adopt_or_stop(&data).await;
+        assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
+        fs::remove_file(offline).unwrap();
+        restarted.sweep(&data).await;
+        assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
+
+        let create = |session: &str| {
+            let mut args = runtime.run_chrome_tool(&owner, "fixture", &data.join("browser-chrome"));
+            args.splice(args.len() - 1..args.len() - 1, [
+                "--label".into(), format!("{}={session}", runtime::CHROME_SESSION).into(),
+            ]);
+            args
+        };
+        runtime.exec(create(newer)).await.unwrap();
+        restarted.sweep(&data).await;
+        assert_eq!(runtime.chrome_session(&owner).await.unwrap().flatten().as_deref(), Some(newer));
+        assert_eq!(cleanup::chrome_jobs(&data).unwrap().len(), 1);
+        assert!(runtime.remove_chrome_session(&owner, newer).await.unwrap());
+
+        runtime.exec(create(old)).await.unwrap();
+        restarted.sweep(&data).await;
+        assert!(!f.present("container", &name));
+        assert!(cleanup::chrome_jobs(&data).unwrap().is_empty());
     }
 
     #[tokio::test]
