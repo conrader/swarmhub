@@ -3,6 +3,8 @@
 
 use crate::history::{History, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -70,7 +72,6 @@ pub(crate) struct IdleCodex {
 pub(crate) struct Dispatch {
     pub id: i64,
     pub runtime: IdleCodex,
-    pub prompt: String,
 }
 
 /// Authoritative Core evidence scoped to the dispatch ID and the exact runtime and baseline turn.
@@ -88,10 +89,19 @@ pub(crate) struct Queue<'a>(pub &'a History);
 impl Queue<'_> {
     /// Zero disables new work. Existing leases can still be reconciled.
     pub(crate) fn set_cap(&self, cap: u32) -> Result<(), Error> {
-        self.0.db()?.execute(
+        let mut db = self.0.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !initialized(&tx)? {
+            if cap == 0 {
+                return Ok(());
+            }
+            tx.execute_batch(include_str!("agent_fifo/schema.sql"))?;
+        }
+        tx.execute(
             "UPDATE agent_fifo_config SET active_cap=?1 WHERE singleton=1",
             [cap],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -108,13 +118,17 @@ impl Queue<'_> {
         }
         let mut db = self.0.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !initialized(&tx)? {
+            return Err(Error::Disabled);
+        }
+        let digest: [u8; 32] = Sha256::digest(prompt.as_bytes()).into();
         let prior = tx.query_row(
-            "SELECT id, state, agent_id, prompt FROM agent_fifo WHERE submission_key=?1",
+            "SELECT id, state, agent_id, prompt_digest FROM agent_fifo WHERE submission_key=?1",
             [key],
-            |row| Ok((read_status(row)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+            |row| Ok((read_status(row)?, row.get::<_, String>(2)?, row.get::<_, Vec<u8>>(3)?)),
         ).optional()?;
-        if let Some((status, prior_agent, prior_prompt)) = prior {
-            return if prior_agent == agent_id && prior_prompt == prompt {
+        if let Some((status, prior_agent, prior_digest)) = prior {
+            return if prior_agent == agent_id && prior_digest.as_slice() == digest.as_slice() {
                 Ok(status)
             } else {
                 Err(Error::Conflict)
@@ -124,8 +138,8 @@ impl Queue<'_> {
             return Err(Error::Disabled);
         }
         tx.execute(
-            "INSERT INTO agent_fifo(submission_key, agent_id, prompt) VALUES (?1, ?2, ?3)",
-            params![key, agent_id, prompt],
+            "INSERT INTO agent_fifo(submission_key, agent_id, prompt_digest) VALUES (?1, ?2, ?3)",
+            params![key, agent_id, digest.as_slice()],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -134,6 +148,9 @@ impl Queue<'_> {
 
     pub(crate) fn status(&self, id: i64) -> Result<Option<Status>, Error> {
         let db = self.0.db()?;
+        if !initialized(&db)? {
+            return Ok(None);
+        }
         lookup(&db, id)
     }
 
@@ -141,27 +158,38 @@ impl Queue<'_> {
     pub(crate) fn cancel(&self, id: i64) -> Result<Option<Status>, Error> {
         let mut db = self.0.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !initialized(&tx)? {
+            return Ok(None);
+        }
         tx.execute("UPDATE agent_fifo SET state='cancelled' WHERE id=?1 AND state='queued'", [id])?;
         let status = lookup(&tx, id)?;
         tx.commit()?;
         Ok(status)
     }
 
-    /// Reserve the next item and record its exact target before attempting any external write.
-    /// Strict FIFO leaves the head pending when its agent is unavailable.
-    pub(crate) fn claim(&self, runtime: &IdleCodex) -> Result<Option<Dispatch>, Error> {
-        if runtime.agent_id.is_empty() || runtime.core_id.is_empty() || runtime.address.is_empty()
-            || runtime.launch_key.is_empty() || runtime.created_ms <= 0 || runtime.turn < 0
-        {
-            return Err(Error::InvalidInput);
+    /// Reserve the oldest job among a workspace-wide snapshot of eligible idle runtimes.
+    /// A future coordinator must serialize each claim and guarded write attempt.
+    pub(crate) fn claim(&self, idle: &[IdleCodex]) -> Result<Option<Dispatch>, Error> {
+        let mut agents = HashSet::new();
+        for runtime in idle {
+            if runtime.agent_id.is_empty() || runtime.core_id.is_empty()
+                || runtime.address.is_empty() || runtime.launch_key.is_empty()
+                || runtime.created_ms <= 0 || runtime.turn < 0
+                || !agents.insert(runtime.agent_id.as_str())
+            {
+                return Err(Error::InvalidInput);
+            }
         }
         let mut db = self.0.db()?;
-        claim_next(&mut db, runtime)
+        claim_next(&mut db, idle)
     }
 
-    /// After restart, recover leases for evidence lookup only. Never resend these prompts.
+    /// After restart, recover leases for evidence lookup only.
     pub(crate) fn outstanding(&self) -> Result<Vec<(i64, IdleCodex)>, Error> {
         let db = self.0.db()?;
+        if !initialized(&db)? {
+            return Ok(Vec::new());
+        }
         let mut query = db.prepare(
             "SELECT id, agent_id, core_id, address, created_ms, launch_key, idle_turn
              FROM agent_fifo WHERE state IN ('dispatching','running') ORDER BY id",
@@ -183,7 +211,11 @@ impl Queue<'_> {
             Evidence::RejectedBeforeWrite => ("failed", false),
             Evidence::RuntimeExited => ("failed", true),
         };
-        let changed = self.0.db()?.execute(
+        let db = self.0.db()?;
+        if !initialized(&db)? {
+            return Ok(false);
+        }
+        let changed = db.execute(
             "UPDATE agent_fifo SET state=?8
              WHERE id=?1 AND agent_id=?2 AND core_id=?3 AND address=?4
                AND created_ms=?5 AND launch_key=?6 AND idle_turn=?7
@@ -195,29 +227,65 @@ impl Queue<'_> {
     }
 }
 
-fn claim_next(db: &mut Connection, runtime: &IdleCodex) -> Result<Option<Dispatch>, Error> {
+fn claim_next(db: &mut Connection, idle: &[IdleCodex]) -> Result<Option<Dispatch>, Error> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let cap = active_cap(&tx)?;
-    if cap == 0 {
+    if idle.is_empty() || !initialized(&tx)? {
         return Ok(None);
     }
-    let claimed = tx.query_row(
+    let cap = active_cap(&tx)?;
+    let active: u32 = tx.query_row(
+        "SELECT count(*) FROM agent_fifo WHERE state IN ('dispatching','running')",
+        [],
+        |row| row.get(0),
+    )?;
+    if active >= cap {
+        return Ok(None);
+    }
+
+    let mut oldest: Option<Dispatch> = None;
+    {
+        let mut eligible = tx.prepare(
+            "SELECT id FROM agent_fifo WHERE state='queued' AND agent_id=?1
+             AND NOT EXISTS (
+                 SELECT 1 FROM agent_fifo WHERE state IN ('dispatching','running')
+                 AND (agent_id=?1 OR (core_id=?2 AND address=?3))
+             )
+             ORDER BY id LIMIT 1",
+        )?;
+        for runtime in idle {
+            let id: Option<i64> = eligible.query_row(
+                params![runtime.agent_id, runtime.core_id, runtime.address],
+                |row| row.get(0),
+            ).optional()?;
+            if let Some(id) = id {
+                if oldest.as_ref().is_none_or(|job| id < job.id) {
+                    oldest = Some(Dispatch { id, runtime: runtime.clone() });
+                }
+            }
+        }
+    }
+
+    let Some(job) = oldest else {
+        return Ok(None);
+    };
+    let runtime = &job.runtime;
+    tx.execute(
         "UPDATE agent_fifo
          SET state='dispatching', core_id=?2, address=?3, created_ms=?4, launch_key=?5, idle_turn=?6
-         WHERE id=(SELECT id FROM agent_fifo WHERE state='queued' ORDER BY id LIMIT 1)
-           AND agent_id=?1
-           AND (SELECT count(*) FROM agent_fifo WHERE state IN ('dispatching','running')) < ?7
-           AND NOT EXISTS (
-               SELECT 1 FROM agent_fifo WHERE state IN ('dispatching','running')
-               AND (agent_id=?1 OR (core_id=?2 AND address=?3))
-           )
-         RETURNING id, prompt",
-        params![runtime.agent_id, runtime.core_id, runtime.address, runtime.created_ms,
-                runtime.launch_key, runtime.turn, cap],
-        |row| Ok(Dispatch { id: row.get(0)?, prompt: row.get(1)?, runtime: runtime.clone() }),
-    ).optional()?;
+         WHERE id=?1",
+        params![job.id, runtime.core_id, runtime.address, runtime.created_ms,
+                runtime.launch_key, runtime.turn],
+    )?;
     tx.commit()?;
-    Ok(claimed)
+    Ok(Some(job))
+}
+
+fn initialized(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_fifo_config')",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn active_cap(db: &Connection) -> rusqlite::Result<u32> {

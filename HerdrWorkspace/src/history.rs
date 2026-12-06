@@ -895,7 +895,6 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-session-metrics.sql"),
         include_str!("migrate-card-life.sql"),
         include_str!("migrate-helper-worktrees.sql"),
-        include_str!("migrate-agent-fifo.sql"),
     ]
 }
 

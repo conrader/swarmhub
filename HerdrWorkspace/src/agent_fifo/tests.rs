@@ -43,30 +43,49 @@ fn off_by_default_and_duplicate_submission_preserves_original_status() {
     assert_eq!(queue.cancel(first.id).unwrap(), Some(cancelled));
     queue.set_cap(0).unwrap();
     assert_eq!(queue.submit_codex_direct("key", "a", "task").unwrap().state, State::Cancelled);
-    assert!(queue.claim(&idle("a")).unwrap().is_none());
+    assert!(queue.claim(&[idle("a")]).unwrap().is_none());
 }
 
 #[test]
-fn fifo_blocks_barging_and_releases_capacity_after_completion_or_cancellation() {
+fn unavailable_head_keeps_its_place_and_eligible_jobs_start_in_sequence() {
     let workspace = FakeWorkspace::new();
     let queue = workspace.queue();
     queue.set_cap(1).unwrap();
+    let first = queue.submit_codex_direct("first", "a", "task").unwrap();
+    let second = queue.submit_codex_direct("second", "b", "task").unwrap();
+    let third = queue.submit_codex_direct("third", "c", "task").unwrap();
     let a = idle("a");
     let b = idle("b");
+    let c = idle("c");
+
+    let dispatch = queue.claim(&[c.clone(), b.clone()]).unwrap().unwrap();
+    assert_eq!(dispatch.id, second.id);
+    assert_eq!(queue.status(first.id).unwrap(), Some(Status { id: first.id, state: State::Queued }));
+    assert!(queue.claim(std::slice::from_ref(&a)).unwrap().is_none());
+    assert!(queue.reconcile(second.id, &b, Evidence::Completed).unwrap());
+    assert_eq!(queue.claim(&[c.clone(), a.clone()]).unwrap().unwrap().id, first.id);
+    assert!(queue.reconcile(first.id, &a, Evidence::Completed).unwrap());
+    assert_eq!(queue.claim(&[c]).unwrap().unwrap().id, third.id);
+}
+
+#[test]
+fn address_alias_is_skipped_until_its_lease_is_released() {
+    let workspace = FakeWorkspace::new();
+    let queue = workspace.queue();
+    queue.set_cap(3).unwrap();
+    let a = idle("a");
+    let mut alias = idle("alias");
+    alias.address.clone_from(&a.address);
+    let b = idle("b");
     let first = queue.submit_codex_direct("first", "a", "task").unwrap();
-    let second = queue.submit_codex_direct("second", "a", "task").unwrap();
+    let second = queue.submit_codex_direct("second", "alias", "task").unwrap();
     let third = queue.submit_codex_direct("third", "b", "task").unwrap();
 
-    assert!(queue.claim(&b).unwrap().is_none());
-    assert_eq!(queue.claim(&a).unwrap().unwrap().id, first.id);
-    assert_eq!(queue.cancel(first.id).unwrap().unwrap().state, State::Dispatching);
-    assert!(queue.claim(&a).unwrap().is_none());
-    assert_eq!(queue.cancel(second.id).unwrap().unwrap().state, State::Cancelled);
-    assert!(queue.claim(&b).unwrap().is_none());
-    assert!(queue.reconcile(first.id, &a, Evidence::Accepted).unwrap());
+    assert_eq!(queue.claim(std::slice::from_ref(&a)).unwrap().unwrap().id, first.id);
+    assert_eq!(queue.claim(&[alias.clone(), b]).unwrap().unwrap().id, third.id);
+    assert_eq!(queue.status(second.id).unwrap(), Some(Status { id: second.id, state: State::Queued }));
     assert!(queue.reconcile(first.id, &a, Evidence::Completed).unwrap());
-    assert!(!queue.reconcile(first.id, &a, Evidence::Completed).unwrap());
-    assert_eq!(queue.claim(&b).unwrap().unwrap().id, third.id);
+    assert_eq!(queue.claim(&[alias]).unwrap().unwrap().id, second.id);
 }
 
 #[test]
@@ -82,8 +101,8 @@ fn cap_and_per_agent_lease_apply_across_journal_connections() {
     queue.submit_codex_direct("third", "b", "task").unwrap();
 
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| claim_next(&mut other, &a).unwrap());
-        let local = queue.claim(&a).unwrap();
+        let worker = scope.spawn(|| claim_next(&mut other, std::slice::from_ref(&a)).unwrap());
+        let local = queue.claim(std::slice::from_ref(&a)).unwrap();
         let remote = worker.join().unwrap();
         assert_ne!(local.is_some(), remote.is_some());
         assert_eq!(local.or(remote).unwrap().id, first.id);
@@ -91,9 +110,9 @@ fn cap_and_per_agent_lease_apply_across_journal_connections() {
     let mut replacement = a.clone();
     replacement.address.push_str("-replacement");
     replacement.created_ms += 1;
-    assert!(claim_next(&mut other, &replacement).unwrap().is_none());
+    assert!(claim_next(&mut other, std::slice::from_ref(&replacement)).unwrap().is_none());
     assert_eq!(queue.cancel(second.id).unwrap().unwrap().state, State::Cancelled);
-    assert!(claim_next(&mut other, &b).unwrap().is_some());
+    assert!(claim_next(&mut other, std::slice::from_ref(&b)).unwrap().is_some());
 }
 
 #[test]
@@ -104,23 +123,112 @@ fn restart_holds_ambiguous_dispatches_and_only_matching_evidence_can_release_the
     queue.set_cap(1).unwrap();
     let first = queue.submit_codex_direct("first", "a", "task").unwrap();
     let next = queue.submit_codex_direct("next", "a", "task").unwrap();
-    queue.claim(&runtime).unwrap().unwrap();
+    queue.claim(std::slice::from_ref(&runtime)).unwrap().unwrap();
 
     let FakeWorkspace { scratch, history } = workspace;
     drop(history);
     let reopened = History::open_at(&scratch.path().join("journal")).unwrap();
     let queue = Queue(&reopened);
     assert_eq!(queue.outstanding().unwrap(), vec![(first.id, runtime.clone())]);
-    assert!(queue.claim(&runtime).unwrap().is_none());
+    assert!(queue.claim(std::slice::from_ref(&runtime)).unwrap().is_none());
     let mut replacement = runtime.clone();
     replacement.launch_key.push_str("-replacement");
     replacement.created_ms += 1;
     assert!(!queue.reconcile(first.id, &replacement, Evidence::Completed).unwrap());
     assert!(queue.reconcile(first.id, &runtime, Evidence::Completed).unwrap());
-    let dispatch = queue.claim(&replacement).unwrap().unwrap();
+    let dispatch = queue.claim(std::slice::from_ref(&replacement)).unwrap().unwrap();
     assert_eq!(dispatch.id, next.id);
     assert!(!queue.reconcile(first.id, &runtime, Evidence::RuntimeExited).unwrap());
     assert!(!queue.reconcile(next.id, &runtime, Evidence::RuntimeExited).unwrap());
     assert!(queue.reconcile(next.id, &replacement, Evidence::RejectedBeforeWrite).unwrap());
     assert_eq!(queue.status(next.id).unwrap().unwrap().state, State::Failed);
+}
+
+#[test]
+fn reduced_cap_holds_existing_leases_and_waits_until_below_the_new_limit() {
+    let workspace = FakeWorkspace::new();
+    let queue = workspace.queue();
+    queue.set_cap(2).unwrap();
+    let a = idle("a");
+    let b = idle("b");
+    let c = idle("c");
+    let first = queue.submit_codex_direct("first", "a", "fixture").unwrap();
+    let second = queue.submit_codex_direct("second", "b", "fixture").unwrap();
+    let third = queue.submit_codex_direct("third", "c", "fixture").unwrap();
+    let mut other = crate::history::connection(workspace.history.file()).unwrap();
+    assert_eq!(queue.claim(&[b.clone(), a.clone()]).unwrap().unwrap().id, first.id);
+    assert_eq!(queue.claim(std::slice::from_ref(&b)).unwrap().unwrap().id, second.id);
+    assert!(queue.reconcile(first.id, &a, Evidence::Accepted).unwrap());
+
+    queue.set_cap(1).unwrap();
+    assert_eq!(queue.outstanding().unwrap().len(), 2);
+    assert!(claim_next(&mut other, std::slice::from_ref(&c)).unwrap().is_none());
+    assert!(queue.reconcile(first.id, &a, Evidence::Completed).unwrap());
+    assert!(claim_next(&mut other, std::slice::from_ref(&c)).unwrap().is_none());
+    assert!(queue.reconcile(second.id, &b, Evidence::Completed).unwrap());
+    assert_eq!(claim_next(&mut other, &[c]).unwrap().unwrap().id, third.id);
+}
+
+#[test]
+fn rollback_keeps_the_previous_schema_version_and_existing_history() {
+    let workspace = FakeWorkspace::new();
+    let queue = workspace.queue();
+    let (launch_id, _) = workspace.history
+        .start_launch("core", "previous-agent", "previous task", None, "codex", "")
+        .unwrap().unwrap();
+    let previous = crate::history::connection(workspace.history.file()).unwrap();
+    let version = |db: &Connection| {
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0)).unwrap()
+    };
+    assert_eq!(version(&previous), 115);
+    queue.set_cap(0).unwrap();
+    assert_eq!(queue.status(1).unwrap(), None);
+    assert!(queue.outstanding().unwrap().is_empty());
+    assert!(!initialized(&previous).unwrap());
+
+    queue.set_cap(2).unwrap();
+    let job = queue.submit_codex_direct("first", "a", "fixture").unwrap();
+    assert_eq!(version(&previous), 115);
+    crate::history::migrate(&previous, None).unwrap();
+    assert!(initialized(&previous).unwrap());
+    assert!(workspace.history.start_launch("core", "next-agent", "next task", None, "codex", "")
+        .unwrap().unwrap().0 > launch_id);
+    assert_eq!(queue.status(job.id).unwrap(), Some(job));
+}
+
+#[test]
+fn terminal_rows_retain_only_digest_and_ids_survive_row_removal() {
+    let workspace = FakeWorkspace::new();
+    let queue = workspace.queue();
+    queue.set_cap(1).unwrap();
+    let prompt = "fixture payload whose raw bytes must never be written";
+    let cancelled = queue.submit_codex_direct("cancelled", "a", prompt).unwrap();
+    queue.cancel(cancelled.id).unwrap();
+    let completed = queue.submit_codex_direct("completed", "a", prompt).unwrap();
+    let a = idle("a");
+    queue.claim(std::slice::from_ref(&a)).unwrap().unwrap();
+    assert!(queue.reconcile(completed.id, &a, Evidence::Completed).unwrap());
+    let failed = queue.submit_codex_direct("failed", "a", prompt).unwrap();
+    queue.claim(std::slice::from_ref(&a)).unwrap().unwrap();
+    assert!(queue.reconcile(failed.id, &a, Evidence::RejectedBeforeWrite).unwrap());
+
+    let db = workspace.history.db().unwrap();
+    let mut query = db.prepare("SELECT prompt_digest FROM agent_fifo ORDER BY id").unwrap();
+    let digests = query.query_map([], |row| row.get::<_, Vec<u8>>(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    let digest: [u8; 32] = Sha256::digest(prompt.as_bytes()).into();
+    assert_eq!(digests, vec![digest.to_vec(); 3]);
+    let raw_columns: u32 = db.query_row(
+        "SELECT count(*) FROM pragma_table_info('agent_fifo') WHERE name LIKE '%prompt%' AND name != 'prompt_digest'",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(raw_columns, 0);
+    drop(query);
+    db.execute("DELETE FROM agent_fifo WHERE id=?1", [failed.id]).unwrap();
+    drop(db);
+
+    assert_eq!(queue.submit_codex_direct("completed", "a", prompt).unwrap().state, State::Completed);
+    assert!(matches!(queue.submit_codex_direct("completed", "a", "different"), Err(Error::Conflict)));
+    assert!(queue.submit_codex_direct("next", "a", prompt).unwrap().id > failed.id);
 }
