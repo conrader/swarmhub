@@ -53,6 +53,9 @@ extension AppStore {
 
     /// Lists a hidden item in Needs Attention again.
     func showAgain(_ mark: AttentionMark) {
+        guard !inFlightCIReviewKeys.contains(mark.key) else { return }
+        dismissedAttentionOwners[mark.key] = nil
+        pendingClearCIKeys.remove(mark.key)
         guard dismissedAttention.removeValue(forKey: mark.key) != nil else { return }
         save()
     }

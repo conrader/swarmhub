@@ -9,6 +9,13 @@ import UserNotifications
     lazy var attentionCache = WorkspaceAttentionCache(store: self)
     /// Needs Attention items the person dismissed, by `AttentionMark.key` (`AppStore+AttentionDismiss.swift`).
     @Published var dismissedAttention: [String: Date] = [:]
+    /// Owning operation ID for each active dismissal (`AttentionMark.key` → owner UUID), so an older Clear All
+    /// cannot commit or undo an item superseded by Show Again, individual Dismiss, or a newer Clear All.
+    var dismissedAttentionOwners: [String: UUID] = [:]
+    /// CI failure keys cleared inside an uncommitted Clear All Undo window; excluded from `store.json` until committed.
+    var pendingClearCIKeys: Set<String> = []
+    /// CI failure keys whose server review request is currently in flight.
+    var inFlightCIReviewKeys: Set<String> = []
     /// Why the server refused to mark a CI failure reviewed, by `AttentionMark.key`; this launch only.
     @Published var ciReviewProblems: [String: String] = [:]
     @Published var completedWorkspaceReviews: [WorkspaceReview] = []
@@ -487,7 +494,7 @@ import UserNotifications
         let date = now()
         let receipts = recentInboxDecisions.filter { botIDs.contains($0.botID) && $0.isRecent(at: date) }
         file.recentInboxDecisions = receipts.isEmpty ? nil : receipts
-        let dismissed = prunedAttentionDismissals(dismissedAttention)
+        let dismissed = prunedAttentionDismissals(dismissedAttention).filter { !pendingClearCIKeys.contains($0.key) }
         file.dismissedAttention = dismissed.isEmpty ? nil : dismissed
         return file
     }

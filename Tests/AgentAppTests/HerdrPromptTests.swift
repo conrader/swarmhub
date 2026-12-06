@@ -14,6 +14,7 @@ private final class PromptBridge: @unchecked Sendable {
     private var currentSteer = false
     /// The server's Core stages files (`attachments`), so a message with files may join the current turn too.
     private var stagesFiles = false
+    private var relaunchPreservesHandoffs = true
     /// The names of files steered into the current turn, in order.
     let steeredFiles = AwaitableLog<String>()
     /// The app ended the agent (after a sign-in), and what the server says about the program's account.
@@ -37,6 +38,7 @@ private final class PromptBridge: @unchecked Sendable {
     func takesCurrentSteer() { lock.withLock { currentSteer = true } }
     func takesFiles() { lock.withLock { stagesFiles = true } }
     func signedIn() { lock.withLock { account = ["state": "signed_in", "sign_in": true] } }
+    func withoutRelaunchPreservesHandoffs() { lock.withLock { relaunchPreservesHandoffs = false } }
 
     func session() -> (address: String, session: URLSession) {
         let (host, session) = MockHTTPProtocol.serve { [self] in answer($0) }
@@ -55,8 +57,10 @@ private final class PromptBridge: @unchecked Sendable {
                     agents.append(["address": "t8", "created_ms": 10, "name": "Helper", "state": "live",
                                    "status": ["state": "done"], "parent": ["address": "t7", "created_ms": 9]])
                 }
-                return (200, ["core": "c", "version": "1", "agents": agents, "end_if_idle": true, "templates": [template],
-                              "current_turn_steer": currentSteer, "attachments": stagesFiles])
+                var payload: [String: Any] = ["core": "c", "version": "1", "agents": agents, "end_if_idle": true, "templates": [template],
+                                              "current_turn_steer": currentSteer, "attachments": stagesFiles]
+                if relaunchPreservesHandoffs { payload["relaunch_preserves_handoffs"] = true }
+                return (200, payload)
             case "POST /api/agents/t7/9/steer":
                 let body = promptRequestBody(request)
                 guard currentSteer, state == "working", body["reference"] as? String == "current", body["expected_core"] as? String == "c" else {
@@ -487,6 +491,28 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         await backend.emit(.token("One"), .completed); await backend.end()
         try await waitUntil { !store.anyTurnRunning && !store.hasWaitingTurn(in: bot) }
         #expect(bot.messages.filter { $0.role == .assistant }.map(\.content) == ["One"] && backend.calls.all == ["send:First", "send:First"])
+    }
+
+    @Test func resumeAfterSignInDoesNotEndBlockedAgentOnOlderBridgeWithoutRelaunchCapability() async throws {
+        let backend = ScriptedTurnBackend(steerless: true), (store, bot) = steerStore(backend)
+        let bridge = PromptBridge(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id))
+        bridge.statusKind("auth")
+        bridge.withoutRelaunchPreservesHandoffs()
+        let served = bridge.session()
+        store.saveHerdrServer(.init(id: HerdrServer.defaultID, name: "Studio", kind: .address, address: served.address), token: "t")
+        store.herdrClientSetup = { $0.session = served.session }
+        #expect(store.send(text: "First"))
+        try await backend.calls.wait { $0 == ["send:First"] }
+        let ref = HerdrClient.AgentRef(address: "t7", createdMs: 9)
+        await backend.fail(HerdrClient.Failure.signInRequired(ref, "Agent One"))
+        try await waitUntil { store.isIdle(bot) && store.hasWaitingTurn(in: bot) }
+        bridge.signedIn()
+
+        // An older bridge that does not advertise `relaunch_preserves_handoffs` must NOT receive `/end`.
+        #expect(await store.resumeAfterSignIn(for: bot, in: nil, agent: ref) == false)
+        #expect(bridge.ends.all.isEmpty)
+        #expect(store.herdrPrompt(for: bot, in: nil)?.agent == ref)
+        #expect(store.errorMessage?.contains("Update the workspace server") == true)
     }
 
     @Test func aWaitingAgentIsRaisedOnceAsUnreadAndANotification() async throws {

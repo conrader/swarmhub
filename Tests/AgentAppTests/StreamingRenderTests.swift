@@ -213,4 +213,21 @@ struct StreamingRenderTests {
         // A generous ratio, so a busy CI machine does not fail it: on an idle mini it is about five.
         #expect(elapsed * 2 < whole)
     }
+
+    @Test func streamingLinksIgnoreLinksInsideFencedCodeAfterInlineImage() {
+        #expect(!TranscriptText.Links.composable(" ```text\n[clip](https://example.org/clip.mp4)\n```"))
+        #expect(!TranscriptText.Links.composable(" ~~~text\n[clip](https://example.org/clip.mp4)\n~~~"))
+        for reply in [
+            "![diagram](https://example.org/diagram.png) ```text\n[clip](https://example.org/clip.mp4)\nhttps://example.org/bare.mp4\n```",
+            "![diagram](https://example.org/diagram.png) ~~~text\n[clip](https://example.org/clip.mp4)\nhttps://example.org/bare.mp4\n~~~",
+        ] {
+            var random = Seeded(state: 42)
+            if let failure = Self.stream(reply, steps: false, random: &random) {
+                Issue.record("\(failure)")
+            }
+            let rendered = RenderedReply(content: reply, activity: nil)
+            let links = rendered.text.parts.flatMap { $0 }.compactMap(\.links)
+            #expect(links.allSatisfy { $0.all.isEmpty && $0.bare.isEmpty }, "fenced URLs must be excluded from prose links")
+        }
+    }
 }

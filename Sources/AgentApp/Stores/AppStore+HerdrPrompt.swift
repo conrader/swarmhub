@@ -52,6 +52,7 @@ extension AppStore {
     func serverSignIn(for bot: Bot) async -> HerdrClient.SignInStart? {
         let template = herdrTemplate(for: bot)
         guard let client = try? herdrClient(for: herdrServer(for: bot)),
+              (try? await client.workspace())?.supportsRelaunchPreservingHandoffs == true,
               (try? await client.runtimeAccount(template: template))?.signIn == true else { return nil }
         return try? await client.startSignIn(template: template)
     }
@@ -65,8 +66,23 @@ extension AppStore {
         if (try? await client.runtimeAccount(template: herdrTemplate(for: bot)))?.state == .signedOut { return false }
         if let workspace = try? await client.workspace(), let live = workspace.agents.first(where: { $0.ref == agent && $0.isLive }),
            live.status?.state == "blocked" {
+            // Only end a blocked session to relaunch when the bridge explicitly advertises hand-off-preserving relaunch;
+            // older bridges ignore `relaunch: true` and call `stopped_agent`, closing accepted hand-offs irreversibly.
+            guard workspace.supportsRelaunchPreservingHandoffs else {
+                errorMessage = "Update the workspace server before restarting this signed-in session so open hand-offs are preserved, or finish in the terminal."
+                return false
+            }
             // Ended only to start again signed in: the server keeps the bot's open hand-offs for the next agent.
-            try? await client.end(agent, relaunch: true)
+            do {
+                try await client.end(agent, relaunch: true)
+            } catch {
+                // If the blocked agent exited on its own between the workspace read and /end, continue resuming.
+                let stillLive = (try? await client.workspace())?.agents.contains(where: { $0.ref == agent && $0.isLive }) ?? true
+                if stillLive {
+                    errorMessage = error.localizedDescription
+                    return false
+                }
+            }
         }
         guard bots.contains(bot) else { return false }
         if let group {

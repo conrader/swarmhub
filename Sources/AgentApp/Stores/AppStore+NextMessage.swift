@@ -90,6 +90,7 @@ extension AppStore {
         bubble.metadata[SteerKey.explicitNext] = "1"
         bubble.metadata[SteerKey.steer] = "next"
         guard enqueueNextMessage(QueuedNextMessage(conversation: conversation, bubble: bubble)) else { bubble.metadata[SteerKey.steer] = "failed"; return false }
+        chatScroll.personSent(conversation.id)
         objectWillChange.send(); save()
         sendQueuedNextMessage()
         return true
