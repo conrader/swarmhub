@@ -127,7 +127,7 @@ private func account(_ state: HerdrClient.RuntimeAccount.State, signIn: Bool? = 
 
     let readOnly = HerdrAIRow.rows(programs: providers, offer: offer, accounts: [:])
     #expect(readOnly.count == 3)
-    #expect(readOnly.allSatisfy(\.needsWorkspaceUpdate))
+    #expect(readOnly.allSatisfy { $0.needsWorkspaceUpdate })
     #expect(readOnly.allSatisfy { !$0.canAdd })
     #expect(!readOnly[0].usable)
 

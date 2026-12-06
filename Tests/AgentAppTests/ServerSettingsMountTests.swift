@@ -51,7 +51,12 @@ import Vision
     let request = VNRecognizeTextRequest()
     request.recognitionLanguages = ["en-US"]
     try VNImageRequestHandler(cgImage: #require(bitmap.cgImage)).perform([request])
-    let bounds = try #require(request.results?.first { $0.topCandidates(1).first?.string == label }?.boundingBox)
+    let bounds: CGRect = try #require(request.results?.compactMap { obs -> CGRect? in
+        guard let candidate = obs.topCandidates(1).first else { return nil }
+        if candidate.string == label { return obs.boundingBox }
+        guard let range = candidate.string.range(of: label) else { return nil }
+        return (try? candidate.boundingBox(for: range)?.boundingBox) ?? obs.boundingBox
+    }.first)
     let y = host.isFlipped ? 1 - bounds.midY : bounds.midY
     let point = host.convert(CGPoint(x: bounds.midX * host.bounds.width, y: y * host.bounds.height), to: nil)
     for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
@@ -163,7 +168,7 @@ import Vision
         HerdrAlertAddressBlock(server: fixture.server)
         HerdrAllBotsModelBlock(server: fixture.server)
         HerdrServerAIsBlock(server: fixture.server)
-    }, fixture: fixture) { host in
+    }, fixture: fixture, size: CGSize(width: 600, height: 850)) { host in
         try await waitUntil(timeout: .seconds(10)) { Set(fixture.paths) == ["/api/alerts", "/api/workspace", "/api/ais"] }
         let text = try await mountedText(host)
         #expect(text.contains("Alerts when SwarmHub is closed"))
@@ -208,14 +213,13 @@ import Vision
 }
 
 @Test @MainActor func installUsesTheSelectedWorkspaceAndWaitsForAnExplicitClick() async throws {
-    let pending = ["id": "claude", "name": "Claude", "installed": false,
-                   "can_install": true, "template": "swarmhub-claude", "how": "Use the official installer."] as [String: Any]
-    var installed = pending
-    installed["installed"] = true
-    installed["template_written"] = true
-    let completed = installed
     let fixture = ServerFixture { request in
-        switch request.url?.path {
+        let pending: [String: Any] = ["id": "claude", "name": "Claude", "installed": false,
+                                      "can_install": true, "template": "swarmhub-claude", "how": "Use the official installer."]
+        var completed = pending
+        completed["installed"] = true
+        completed["template_written"] = true
+        return switch request.url?.path {
         case "/api/ais": (200, ["can_add_ai": true, "verified_install": true, "programs": [pending]] as [String: Any])
         case "/api/ais/claude/install": (200, ["can_add_ai": true, "verified_install": true, "programs": [completed]] as [String: Any])
         case "/api/workspace": (200, ["agents": [], "templates": [["name": "swarmhub-claude"]]] as [String: Any])

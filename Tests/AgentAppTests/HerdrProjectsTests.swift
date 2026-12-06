@@ -335,7 +335,7 @@ private func passAIs(_ flow: inout SetupFlow) {
     var again = HerdrMainBotDraft(); again.begin(offer: offer, bots: store.setupHerdrBots(on: stepServer))
     #expect(again.keep == ada.id)
     #expect(try store.commitSetupWizard(server: stepServer, key: nil, main: again, more: [], offer: offer, aiRows: aiRows, projects: [shop, docs]) === ada && store.herdrProjects(for: ada) == [shop, docs])
-    #expect(try store.commitSetupWizard(server: stepServer, key: nil, main: again, more: [], offer: offer) === ada && store.herdrProjects(for: ada) == [shop, docs], "skipping the step takes nothing away")
+    #expect(try store.commitSetupWizard(server: stepServer, key: nil, main: again, more: [], offer: offer, aiRows: aiRows) === ada && store.herdrProjects(for: ada) == [shop, docs], "skipping the step takes nothing away")
 }
 
 /// The step and the Projects part of Settings render in each of their states, each differently.
