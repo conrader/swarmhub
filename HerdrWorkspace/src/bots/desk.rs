@@ -75,6 +75,7 @@ pub(crate) async fn answer(
         }
     })?;
     let sending = matches!(&ask, Ask::Send { .. });
+    let browser_change = matches!(&ask, Ask::Browser { .. });
     let said = match ask {
         Ask::FinalStatus { id, text } => {
             // A history-only command has no delivery for the desk to process.
@@ -101,6 +102,10 @@ pub(crate) async fn answer(
         _ => super::write(&w.history, |ctx| perform(ctx, key, ask))
             .map_err(|_| STORAGE.to_owned())?,
     };
+    if browser_change && said.is_ok() {
+        w.browser_boxes.chrome.invalidate_pairing();
+        crate::browser_box::chrome::endpoint::revoke_all(&w.browser_boxes.chrome);
+    }
     if !sending || said.is_ok() {
         kick();
     }
@@ -134,8 +139,7 @@ fn perform(ctx: &super::Ctx<'_>, key: &str, ask: Ask) -> rusqlite::Result<Result
             }
             None => Err("A message is an ask, a tell or a handoff.".to_owned()),
         },
-        // An older command line's `bot browser give/take`: no bot moves the browser, not even the main bot.
-        Ask::Browser { .. } => Err(super::browser::PERSON_ONLY.into()),
+        Ask::Browser { to } => super::browser::give(ctx, &bot, to.as_deref())?,
         Ask::Reply { id, text } => {
             rules::close(ctx, &bot, id, rules::Closing::Reply(&text), "command")?
         }
@@ -2832,18 +2836,55 @@ mod tests {
     }
 
     #[test]
-    fn no_bot_moves_the_browser_not_even_the_main_bot() {
+    fn only_the_main_bot_moves_the_browser_and_helpers_are_refused() {
         let (_scratch, history) = testing::journal(&["Jarvis", "Shop"]);
         let (jarvis, shop) = (testing::session(&history, "Jarvis", "t7"), testing::session(&history, "Shop", "t8"));
+        // Add a helper session launched by Jarvis.
+        let helper_key = "helper-launch-key";
+        history
+            .db()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+                 VALUES(999,'{helper_key}','core','t99',1,'helper','task','sent','work',1);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                 VALUES(999,'{jarvis}','sub','easy','code','default');"
+            ))
+            .unwrap();
         let set = Settings::default();
-        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask));
-        // An older command line's request is still refused, with where the person chooses.
-        for key in [&jarvis, &shop] {
-            assert_eq!(run(key, Ask::Browser { to: Some("Shop".into()) }).unwrap_err(), crate::bots::browser::PERSON_ONLY);
-            assert_eq!(run(key, Ask::Browser { to: None }).unwrap_err(), crate::bots::browser::PERSON_ONLY);
-        }
         let data = history.file().parent().unwrap();
+        let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask));
+
+        // Non-main bot is refused and leaves holder unchanged.
+        assert_eq!(run(&shop, Ask::Browser { to: Some("Shop".into()) }).unwrap_err(), crate::bots::browser::MAIN_ONLY);
+        assert_eq!(run(&shop, Ask::Browser { to: None }).unwrap_err(), crate::bots::browser::MAIN_ONLY);
+        // Helper is refused and leaves holder unchanged.
+        assert_eq!(run(helper_key, Ask::Browser { to: Some("Shop".into()) }).unwrap_err(), HELPER);
+        assert_eq!(run(helper_key, Ask::Browser { to: None }).unwrap_err(), HELPER);
+        // Unknown target returns an error and leaves holder unchanged.
+        assert!(run(&jarvis, Ask::Browser { to: Some("Nobody".into()) }).unwrap_err().starts_with("No bot named \"Nobody\""));
         assert_eq!(crate::browser_box::settings(data).bot, None);
+        assert_eq!(crate::browser_box::holder(&history.db().unwrap(), data).unwrap().map(|bot| bot.name).as_deref(), Some("Jarvis"));
+
+        // Main bot gives the browser to Shop: holder switches, audit bot_by recorded, fleet note updates.
+        crate::browser_box::save(data, &crate::browser_box::Settings { enabled: true, ..Default::default() }).unwrap();
+        let before_note = crate::fleet_notes::changed_for(&history.db().unwrap(), "L1", false).unwrap().unwrap();
+        assert!(before_note.contains("browser: Jarvis holds the Browser Box; hand browser work to Jarvis"), "{before_note}");
+
+        let said = run(&jarvis, Ask::Browser { to: Some("Shop".into()) }).unwrap();
+        assert!(said.starts_with("\"Shop\" has the browser now."), "{said}");
+        let saved = crate::browser_box::settings(data);
+        assert_eq!(saved.bot.as_deref(), Some(testing::id_of("Shop").as_str()));
+        assert_eq!(saved.bot_by.as_deref(), Some("the main bot (Jarvis) on the person's demand"));
+        assert_eq!(crate::browser_box::holder(&history.db().unwrap(), data).unwrap().map(|bot| bot.name).as_deref(), Some("Shop"));
+        let after_note = crate::fleet_notes::changed_for(&history.db().unwrap(), "L1", false).unwrap().unwrap();
+        assert!(after_note.contains("browser: Shop holds the Browser Box; hand browser work to Shop"), "{after_note}");
+
+        // Main bot takes the browser back: settings.bot returns to None.
+        run(&jarvis, Ask::Browser { to: None }).unwrap();
+        let saved = crate::browser_box::settings(data);
+        assert_eq!(saved.bot, None);
+        assert_eq!(saved.bot_by.as_deref(), Some("the main bot (Jarvis) on the person's demand"));
         assert_eq!(crate::browser_box::holder(&history.db().unwrap(), data).unwrap().map(|bot| bot.name).as_deref(), Some("Jarvis"));
     }
 

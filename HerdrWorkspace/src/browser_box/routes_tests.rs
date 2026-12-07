@@ -400,6 +400,74 @@ async fn the_person_gives_the_browser_to_another_bot_and_back() {
     let (code, back) = rig.post("/api/browser-box/bot", json!({"bot": null})).await;
     assert_eq!((code, back["bot"].clone()), (200, json!(rig.bot)));
     assert_eq!(crate::browser_box::settings(&data).bot, None);
+    assert_eq!(crate::browser_box::settings(&data).bot_by.as_deref(), Some(crate::bots::browser::BY_PERSON));
+}
+
+#[tokio::test]
+async fn main_bot_browser_command_invalidates_chrome_pairing_and_revokes_tokens() {
+    let rig = rig("Jarvis", true).await;
+    let data = rig.w.history.file().parent().unwrap().to_path_buf();
+    let shop = crate::bots::Registration {
+        id: id_of("Shop"),
+        name: Some("Shop".into()),
+        main: Some(false),
+        template: Some("fixture".into()),
+        model: Some(String::new()),
+        ..Default::default()
+    };
+    crate::bots::register(&rig.w.history.db().unwrap(), &shop, 5).unwrap().unwrap();
+    let jarvis_key = crate::bots::testing::session(&rig.w.history, "Jarvis", "t7");
+    let shop_key = crate::bots::testing::session(&rig.w.history, "Shop", "t8");
+
+    // Active Chrome pairing request and extension session token before the switch.
+    let (_req_id, mut answered) = rig.w.browser_boxes.chrome.request_pairing("My Mac", "Jarvis");
+    let token = crate::browser_box::chrome::endpoint::mint(&rig.w.browser_boxes.chrome);
+    assert!(rig.w.browser_boxes.chrome.pairing_request().is_some());
+    assert!(crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token));
+
+    // A refused non-main call does not invalidate Chrome pairing or tokens.
+    let err = crate::bots::desk::answer(
+        &rig.w,
+        Ok("core".into()),
+        &shop_key,
+        crate::bots::Ask::Browser { to: Some("Shop".into()) },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, crate::bots::browser::MAIN_ONLY);
+    assert!(rig.w.browser_boxes.chrome.pairing_request().is_some());
+    assert!(crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token));
+
+    // Main bot switches holder to Shop: pairing is denied/cleared and token is revoked.
+    let ok = crate::bots::desk::answer(
+        &rig.w,
+        Ok("core".into()),
+        &jarvis_key,
+        crate::bots::Ask::Browser { to: Some("Shop".into()) },
+    )
+    .await
+    .unwrap();
+    assert!(ok.starts_with("\"Shop\" has the browser now."), "{ok}");
+    assert!(rig.w.browser_boxes.chrome.pairing_request().is_none());
+    assert_eq!(answered.try_recv().ok(), Some(false));
+    assert!(!crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token));
+    let set = crate::browser_box::settings(&data);
+    assert_eq!(set.bot.as_deref(), Some(id_of("Shop").as_str()));
+    assert_eq!(set.bot_by.as_deref(), Some("the main bot (Jarvis) on the person's demand"));
+
+    // Main bot takes it back: another Chrome session is also revoked and settings.bot returns to None.
+    let token2 = crate::browser_box::chrome::endpoint::mint(&rig.w.browser_boxes.chrome);
+    assert!(crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token2));
+    crate::bots::desk::answer(
+        &rig.w,
+        Ok("core".into()),
+        &jarvis_key,
+        crate::bots::Ask::Browser { to: None },
+    )
+    .await
+    .unwrap();
+    assert!(!crate::browser_box::chrome::endpoint::admits(&rig.w.browser_boxes.chrome, &token2));
+    assert_eq!(crate::browser_box::settings(&data).bot, None);
 }
 
 #[tokio::test]

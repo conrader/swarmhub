@@ -127,8 +127,8 @@ pub(crate) fn routes() -> axum::Router<Workspace> {
     routes::routes().merge(chrome::routes::routes())
 }
 
-/// The one bot on this server that has the browser: the bot the person chose in the app, while it
-/// is registered, else the main bot. Every other bot hands browser work to it.
+/// The one bot on this server that has the browser: the bot chosen by the person or the main bot on the person's
+/// demand, while it is registered, else the main bot. Every other bot hands browser work to it.
 pub(crate) fn holder(db: &rusqlite::Connection, data: &Path) -> rusqlite::Result<Option<crate::bots::Bot>> {
     if let Some(id) = settings(data).bot
         && let Some(bot) = crate::bots::one(db, &id)?

@@ -17,6 +17,7 @@ import SwiftUI
     /// The server has no switch (older than workspace server 0.2.60).
     @Published private(set) var hidden = false
     @Published private(set) var busy = false
+    @Published private(set) var switchingBrowserBot = false
     @Published private(set) var checking = false
     @Published private(set) var prepping = false
     @Published var problem: String?
@@ -193,15 +194,20 @@ import SwiftUI
     func cancelBrowserBot() { proposedBrowserBot = nil }
 
     /// Sends the confirmed choice over the person's route; nil when nothing changed.
-    func confirmBrowserBot() async -> Move? {
-        guard let to = proposedBrowserBot else { return nil }
+    func confirmBrowserBot(_ target: String? = nil) async -> Move? {
+        guard let to = target ?? proposedBrowserBot else { return nil }
         proposedBrowserBot = nil
         let from = status?.bot
         busy = true
-        defer { busy = false }
+        switchingBrowserBot = true
+        defer {
+            busy = false
+            switchingBrowserBot = false
+        }
         problem = nil; note = nil
         do {
             status = try await client().setBrowserBoxHolder(bot: to)
+            note = "Browser bot updated."
             return Move(from: from, to: status?.bot)
         } catch BrowserBox.Failure.notOnServer {
             problem = Self.olderServer
@@ -259,7 +265,9 @@ struct BrowserBoxSwitchNotes: View {
         if model.busy {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
-                Text(model.status?.enabled == true ? "Turning off and stopping running boxes…" : "Turning on… Getting the box’s image ready can take a few minutes.")
+                Text(model.switchingBrowserBot
+                     ? "Changing browser bot…"
+                     : (model.status?.enabled == true ? "Turning off and stopping running boxes…" : "Turning on… Getting the box’s image ready can take a few minutes."))
                     .font(.callout).foregroundStyle(.secondary)
             }
         }
@@ -465,7 +473,10 @@ struct BrowserBotPicker: View {
             }
             .confirmationDialog("Change the browser bot?", isPresented: Binding(get: { model.proposedBrowserBot != nil },
                                                                               set: { if !$0 { model.cancelBrowserBot() } })) {
-                Button("Change") { Task { await confirm(bots: bots) } }
+                Button("Change") {
+                    let target = model.proposedBrowserBot
+                    Task { await confirm(target: target, bots: bots) }
+                }
                 Button("Cancel", role: .cancel) { model.cancelBrowserBot() }
             } message: {
                 let name = bots.first { $0.id.uuidString.lowercased() == model.proposedBrowserBot }?.name ?? "this bot"
@@ -474,9 +485,10 @@ struct BrowserBotPicker: View {
         }
     }
 
-    private func confirm(bots: [Bot]) async {
-        guard let move = await model.confirmBrowserBot() else { return }
+    private func confirm(target: String?, bots: [Bot]) async {
+        guard let move = await model.confirmBrowserBot(target) else { return }
         store.browserBoxBots[server.id] = .bot(move.to)
+        store.browserBoxHolderReads[server.id] = .now
         if let old = bots.first(where: { $0.id.uuidString.lowercased() == move.from }) {
             dismissWindow(value: BrowserBoxWindowRequest(server: server, bot: old.id, botName: old.name))
         }

@@ -15,6 +15,8 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
       A tell waits for the recipient's next turn (--fyi is the default); --alert wakes it now.
       An event ID deduplicates FYI retries for any recipient.
   swarmhub-herdr bot handoff NAME TEXT        it takes the work over and reports back when done
+  swarmhub-herdr bot browser give NAME        main bot only (on the person's demand): NAME gets this server's one browser
+  swarmhub-herdr bot browser take             main bot only (on the person's demand): the browser comes back to you
   swarmhub-herdr bot reply ID TEXT            answer an ask, or report the result of a hand-off you accepted
   swarmhub-herdr bot final-status ID TEXT     record one final status for the work of a capped exchange
   swarmhub-herdr bot accept ID                take over the work of a hand-off
@@ -110,7 +112,7 @@ pub(crate) enum Ask {
         text: String,
     },
     FinalStatus { id: i64, text: String },
-    /// `bot browser give NAME` / `take` from an older command line: always refused (`browser::PERSON_ONLY`).
+    /// `bot browser give NAME` (`Some`) or `bot browser take` (`None`): main bot only, on the person's demand.
     Browser { to: Option<String> },
     Reply {
         id: i64,
@@ -516,8 +518,11 @@ fn parse(
                 text: text(words, "Write what to send.")?,
             }
         }
-        // Only the person chooses which bot holds the browser; a bot hands browser work to it instead.
-        ("bot", "browser") => return Err(super::browser::PERSON_ONLY.into()),
+        ("bot", "browser") => match rest {
+            ["give", name] => Ask::Browser { to: Some((*name).to_owned()) },
+            ["take"] => Ask::Browser { to: None },
+            _ => return Err("Use bot browser give NAME or bot browser take. Quote a NAME of several words.".into()),
+        },
         ("bot", "reply" | "report" | "answer") => Ask::Reply {
             id: id(rest.first())?,
             text: text(&rest[1..], "Write the answer.")?,
@@ -730,12 +735,13 @@ mod tests {
     }
 
     #[test]
-    fn bots_cannot_move_the_browser() {
-        // Only the person chooses the browser bot (the app's route); the command only says so.
-        for line in ["browser", "browser give Shop", "browser take", "browser give A B"] {
-            assert_eq!(parsed("bot", line).unwrap_err(), crate::bots::browser::PERSON_ONLY, "{line}");
+    fn reads_who_gets_the_browser() {
+        assert_eq!(ask("bot", "browser give Shop"), Ask::Browser { to: Some("Shop".into()) });
+        assert_eq!(ask("bot", "browser take"), Ask::Browser { to: None });
+        for line in ["browser", "browser give", "browser take Shop", "browser give A B"] {
+            assert!(parsed("bot", line).is_err(), "{line}");
         }
-        assert!(!USAGE.contains("bot browser"));
+        assert!(USAGE.contains("bot browser give NAME") && USAGE.contains("bot browser take"));
     }
 
     #[test]
