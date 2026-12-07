@@ -180,14 +180,10 @@ enum NotificationClassifier {
         let blocks = ChatCardParser.parseVisibleReply(content)
         for (index, block) in blocks.enumerated() {
             switch block {
-            case .choices(let prompt, let options, let fallback, _):
+            case .choices(let prompt, let options, _, _):
                 var question = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
                 if question.isEmpty, index > 0, case .markdown(let prose) = blocks[index - 1] {
                     question = prose.split(separator: "\n").last.map(String.init)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                }
-                if let fallback {
-                    return [question, "Without an answer: \(fallback.option) after \(ChoiceFallback.span(fallback.minutes))."]
-                        .filter { !$0.isEmpty }.joined(separator: " ")
                 }
                 if !question.isEmpty { return question }
                 if !options.isEmpty { return options.joined(separator: " / ") }

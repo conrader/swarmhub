@@ -3,7 +3,7 @@
 //! (`cards` in the history feed it polls) and falls back to the same rules, read from the chat, on an older server.
 //!
 //! A card is open while all of these hold:
-//! - nobody clicked it ("Answered"; a default the server sent for the person counts as a click);
+//! - nobody clicked it ("Answered"; a historical default the server sent for the person still counts as a click);
 //! - the person has not written to the bot after it ("Answered in chat": a written answer or a change of topic,
 //!   either way the conversation moved on, even before the bot replies);
 //! - no newer card of the same bot asks the same question ("Replaced by a newer question"); a card the bot's
@@ -12,15 +12,13 @@
 //! - its bot was not removed ("The bot's session ended"; sleep and a context rotation are not an end: a sleeping
 //!   bot's card waits for it to wake).
 //!
-//! When unsure, a card stays open: a wrongly disabled approval is worse than a stale one. A card whose default still
-//! waits never goes out of date before its deadline and an hour (a click or typed message from the person still
-//! closes it and cancels its waiting default); "answered in chat" needs a message the person typed (`typed`: never a
-//! card's button, never "Ask again", never a row the app or the workspace sent for them) right after the card's
-//! reply; "answered" needs a click that quotes exactly the card's question; "replaced" needs the same question with
-//! the same options.
+//! When unsure, a card stays open: a wrongly disabled approval is worse than a stale one. "Answered in chat" needs a
+//! message the person typed (`typed`: never a card's button, never "Ask again", never a row the app or the workspace
+//! sent for them) right after the card's reply; "answered" needs a click that quotes exactly the card's question;
+//! "replaced" needs the same question with the same options.
 //!
-//! The bot may also withdraw its own card (`bot card withdraw ID WHY`). A card that closes takes its waiting
-//! default (`card_defaults`) with it. Nobody is told when a card closes: the app greys it out.
+//! The bot may also withdraw its own card (`bot card withdraw ID WHY`). Nobody is told when a card closes: the app
+//! greys it out.
 
 use super::{Bot, Ctx};
 use super::card_defaults::same_question;
@@ -31,8 +29,6 @@ use serde_json::{Value, json};
 pub(crate) const MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 /// A kept card still closes after a week.
 pub(crate) const KEPT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-/// A card whose default still waits stays open until its deadline and this much more.
-pub(crate) const GRACE_MS: i64 = 60 * 60 * 1000;
 /// The feed sends every open card and the cards asked or closed in this window; the app keeps what it was sent.
 pub(crate) const FEED_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 
@@ -281,15 +277,13 @@ fn verdict(
     posted_ms: i64,
     kept: bool,
 ) -> rusqlite::Result<Option<&'static str>> {
-    // A default the server sent for the person answers the card as a click would; one still waiting or being typed
-    // keeps it open.
-    let (defaulted, pending): (bool, Option<i64>) = ctx.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM bot_card_defaults WHERE reply=?1 AND card=?2 AND state='sent'),
-                (SELECT max(due_ms) FROM bot_card_defaults WHERE reply=?1 AND card=?2 AND state IN ('waiting','queued'))",
+    // A historical default the server already sent for the person still counts as answered.
+    let defaulted: bool = ctx.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_card_defaults WHERE reply=?1 AND card=?2 AND state='sent')",
         params![reply, card],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     )?;
-    if defaulted && pending.is_none() {
+    if defaulted {
         return Ok(Some("answered"));
     }
     // Only a removed bot's session truly ended: a sleeping bot's card waits for it to wake.
@@ -337,17 +331,15 @@ fn verdict(
             return Ok(Some("answered_in_chat"));
         }
     }
-    if ctx.now >= cutoff(posted_ms, kept, pending) {
+    if ctx.now >= cutoff(posted_ms, kept) {
         return Ok(Some("out_of_date"));
     }
     Ok(None)
 }
 
-/// When an open card goes out of date: a day after it was asked (a week if kept), and never before its waiting
-/// default's deadline and an hour.
-fn cutoff(posted_ms: i64, kept: bool, due: Option<i64>) -> i64 {
-    let age = if kept { KEPT_MS } else { MAX_AGE_MS };
-    (posted_ms + age).max(due.map_or(i64::MIN, |due| due + GRACE_MS))
+/// When an open card goes out of date: a day after it was asked (a week if kept).
+fn cutoff(posted_ms: i64, kept: bool) -> i64 {
+    posted_ms + if kept { KEPT_MS } else { MAX_AGE_MS }
 }
 
 /// `bot card withdraw ID WHY`: the bot closes its own open card.
@@ -384,23 +376,21 @@ pub(crate) fn keep(ctx: &Ctx<'_>, bot: &Bot, id: i64) -> rusqlite::Result<Result
 
 /// `bot card list`: the bot's open cards, newest first.
 pub(crate) fn list_text(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<String> {
-    let open: Vec<(i64, String, i64, bool, Option<i64>)> = ctx
+    let open: Vec<(i64, String, i64, bool)> = ctx
         .db
         .prepare_cached(
-            "SELECT c.id,c.question,c.posted_ms,c.kept,(SELECT max(d.due_ms) FROM bot_card_defaults d
-               WHERE d.reply=c.reply AND d.card=c.card AND d.state IN ('waiting','queued'))
-             FROM bot_cards c WHERE c.bot=?1 AND c.state='open' ORDER BY c.id DESC LIMIT 30",
+            "SELECT id,question,posted_ms,kept FROM bot_cards WHERE bot=?1 AND state='open' ORDER BY id DESC LIMIT 30",
         )?
-        .query_map([&bot.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+        .query_map([&bot.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
         .collect::<Result<_, _>>()?;
     if open.is_empty() {
         return Ok("You have no open `choices` cards.".into());
     }
     let cmd = ctx.cmd;
     let mut lines = vec!["Your open `choices` cards:".to_owned()];
-    for (id, question, posted_ms, kept, due) in open {
+    for (id, question, posted_ms, kept) in open {
         let question: String = question.chars().take(160).collect();
-        let left = format!("out of date in {}", ago(cutoff(posted_ms, kept, due) - ctx.now));
+        let left = format!("out of date in {}", ago(cutoff(posted_ms, kept) - ctx.now));
         let life = if kept { format!("kept open, {left}") } else { left };
         lines.push(format!("#{id} {question} (asked {} ago; {life})", ago(ctx.now - posted_ms)));
     }
@@ -575,25 +565,23 @@ mod tests {
     }
 
     #[test]
-    fn a_written_message_or_click_closes_a_card_with_a_waiting_default_and_cancels_the_default() {
-        // Plain-text reply closes immediately and settles the waiting default as answered so it never fires.
+    fn a_written_message_or_click_closes_a_card_with_legacy_default_lines_and_records_no_default() {
+        // Plain-text reply closes immediately; no bot_card_defaults row is ever recorded.
         let f = Fixture::new();
         f.reply(DEFAULTED, NOON);
+        let count: i64 = f.history.db().unwrap().query_row("SELECT count(*) FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
         f.person("Wait, let me check #382 myself.");
         assert_eq!(f.evaluate(NOON + MINUTE), 1);
         assert_eq!(f.states(), ["answered_in_chat"]);
-        let default: String = f.history.db().unwrap().query_row("SELECT state FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
-        assert_eq!(default, "answered");
         assert_eq!(testing::at(&f.history, NOON + 50 * MINUTE, &f.set, super::super::card_defaults::fire_due), 0);
 
-        // A click before the deadline closes immediately as answered and cancels the waiting default too.
+        // A click closes immediately as answered and never fires any default.
         let f = Fixture::new();
         f.reply(DEFAULTED, NOON);
         f.person("In reply to “Jarvis: Push the image, or release without the Browser Box?”\nPush the image");
         assert_eq!(f.evaluate(NOON + MINUTE), 1);
         assert_eq!(f.states(), ["answered"]);
-        let default: String = f.history.db().unwrap().query_row("SELECT state FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
-        assert_eq!(default, "answered");
         assert_eq!(testing::at(&f.history, NOON + 50 * MINUTE, &f.set, super::super::card_defaults::fire_due), 0);
     }
 
@@ -649,16 +637,15 @@ mod tests {
     }
 
     #[test]
-    fn a_card_whose_default_still_waits_stays_open_until_its_deadline_and_an_hour() {
+    fn a_card_with_legacy_deadline_follows_normal_24h_expiry_and_sleep_does_not_close_it() {
         let f = Fixture::new();
         f.reply(&DEFAULTED.replace("deadline: 45m", "deadline: 30h"), NOON);
-        // A day old, but its default is still to come: open.
-        assert_eq!(f.evaluate(NOON + 25 * HOUR), 0);
-        assert_eq!(f.evaluate(NOON + 30 * HOUR + 59 * MINUTE), 0);
+        // Legacy deadline lines do not extend expiry beyond 24 hours (use `bot card keep ID` for that).
+        assert_eq!(f.evaluate(NOON + 23 * HOUR), 0);
         assert_eq!(f.states(), ["open"]);
-        assert_eq!(f.evaluate(NOON + 31 * HOUR), 1);
+        assert_eq!(f.evaluate(NOON + 24 * HOUR), 1);
         assert_eq!(f.states(), ["out_of_date"]);
-        // Nothing else closes it early either: a sleeping bot's default settles at its deadline.
+        // A sleeping bot's card stays open.
         let f = Fixture::new();
         f.reply(DEFAULTED, NOON);
         let bot = testing::bot(&f.history, "Jarvis");
@@ -697,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bot_withdraws_its_own_card_and_its_default_with_it() {
+    fn the_bot_withdraws_its_own_card() {
         let f = Fixture::new();
         f.reply(DEFAULTED, NOON);
         let id = f.ids()[0];
@@ -708,8 +695,8 @@ mod tests {
         let done = f.run(NOON + MINUTE, |ctx, bot| withdraw(ctx, bot, id, "0.8.154 shipped without it"));
         assert!(done.as_ref().is_ok_and(|said| said.contains("Withdrew card #")), "{done:?}");
         assert_eq!(f.states(), ["withdrawn"]);
-        let default: String = f.history.db().unwrap().query_row("SELECT state FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
-        assert_eq!(default, "superseded");
+        let count: i64 = f.history.db().unwrap().query_row("SELECT count(*) FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
         assert_eq!(reason("withdrawn", Some("0.8.154 shipped without it"), NOON, NOON), "Withdrawn by the bot: 0.8.154 shipped without it");
         // Not twice, and never another bot's card.
         assert!(f.run(NOON + 2 * MINUTE, |ctx, bot| withdraw(ctx, bot, id, "again")).is_err());
@@ -740,7 +727,7 @@ mod tests {
         history.db().unwrap().execute("UPDATE journal SET at_ms=?2 WHERE id=?1", params![second, NOON]).unwrap();
         testing::at(&history, NOON, &set, |ctx| rules::on_reply(ctx, &jarvis, &key, second, &later));
         let listed = testing::at(&history, NOON + HOUR, &set, |ctx| list_text(ctx, &jarvis));
-        assert!(listed.contains("Browser Box? (asked 1 h ago; out of date in 30 h)"), "{listed}");
+        assert!(listed.contains("Browser Box? (asked 1 h ago; out of date in 23 h)"), "{listed}");
         assert_eq!(testing::at(&history, NOON, &set, |ctx| list_text(ctx, &infra)), "You have no open `choices` cards.");
         assert!(testing::at(&history, NOON, &set, |ctx| withdraw(ctx, &infra, id, "not mine")).is_err());
         assert!(testing::at(&history, NOON, &set, |ctx| keep(ctx, &infra, id)).is_err());
@@ -768,26 +755,29 @@ mod tests {
     }
 
     #[test]
-    fn a_default_sent_for_the_person_answers_the_card() {
+    fn legacy_default_never_fires_while_historical_sent_default_still_marks_answered() {
         let f = Fixture::new();
-        f.reply(DEFAULTED, NOON);
-        testing::at(&f.history, NOON + 45 * MINUTE, &f.set, super::super::card_defaults::fire_due);
-        // Queued but not typed yet: still open.
+        let reply = f.reply(DEFAULTED, NOON);
+        assert_eq!(testing::at(&f.history, NOON + 45 * MINUTE, &f.set, super::super::card_defaults::fire_due), 0);
+        // Never auto-answered when the deadline passes: stays open.
         f.evaluate(NOON + 46 * MINUTE);
         assert_eq!(f.states(), ["open"]);
-        f.history.db().unwrap().execute("UPDATE bot_outbox SET state='typed',task=-1", []).unwrap();
-        testing::at(&f.history, NOON + 47 * MINUTE, &f.set, super::super::card_defaults::delivered);
+        // A pre-existing historical `sent` default in the DB still marks its card answered.
+        f.history.db().unwrap().execute(
+            "INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms,settled_ms)
+             VALUES ('jarvis-id',?1,?2,0,'Push?','Revert #382',45,?3,?4,'sent',?3,?4)",
+            params![f.key, reply, NOON, NOON + 45 * MINUTE],
+        ).unwrap();
         f.evaluate(NOON + 48 * MINUTE);
         assert_eq!(f.states(), ["answered"]);
     }
 
     #[test]
     fn an_old_open_card_closes_as_out_of_date_on_the_first_evaluation_without_telling_the_bot() {
-        // The migration copies the defaults still waiting; the first look closes those older than a day.
+        // Legacy waiting defaults do not extend 24h card expiry: both close as out_of_date after 24h.
         let f = Fixture::new();
         let db = f.history.db().unwrap();
         db.execute("DELETE FROM bot_cards", []).unwrap();
-        // One whose deadline passed while the server was down, one whose default is still days away.
         for (reply, minutes) in [(1, 45), (2, 5000)] {
             db.execute("INSERT INTO bot_card_defaults (bot,launch_key,reply,card,question,option,minutes,posted_ms,due_ms,state,created_ms)
                 VALUES ('jarvis-id',?1,?2,0,'Merge?','Hold',?3,?4,?5,'waiting',?4)", params![f.key, reply, minutes, NOON, NOON + minutes * MINUTE]).unwrap();
@@ -798,8 +788,8 @@ mod tests {
         let before = outbox(&db);
         drop(db);
         assert_eq!(f.states(), ["open", "open"]);
-        assert_eq!(f.evaluate(NOON + 30 * HOUR), 1);
-        assert_eq!(f.states(), ["out_of_date", "open"]);
+        assert_eq!(f.evaluate(NOON + 30 * HOUR), 2);
+        assert_eq!(f.states(), ["out_of_date", "out_of_date"]);
         assert_eq!(outbox(&f.history.db().unwrap()), before, "no bot is told");
     }
 

@@ -626,7 +626,7 @@ private struct AttentionOpenCardView: View {
         switch card.kind {
         case .choice:
             if let index = blockIndex(prefix: "picked."), blocks.indices.contains(index),
-               case .choices(let prompt, let options, let fallback, let recommended) = blocks[index] {
+               case .choices(let prompt, let options, _, let recommended) = blocks[index] {
                 let status = store.choiceStatus(message, target: target, key: card.key, binary: ChoiceReply.isYesNo(options))
                 let closed = store.choiceClosure(message, target: target, key: card.key)
                 let questionText: String = {
@@ -642,9 +642,6 @@ private struct AttentionOpenCardView: View {
                     picked: status.picked ?? message.metadata[card.key],
                     enabled: status.enabled,
                     recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(target)),
-                    fallback: fallback.map {
-                        ChoicesCard.Fallback(choice: $0, posted: ChoiceFallback.posted(message), applied: store.serverAnswersChoiceDefaults(target))
-                    },
                     closed: closed,
                     askAgain: store.askedChoiceAgain(message, target: target, key: card.key) ? nil : {
                         store.askChoiceAgain(target: target, source: message, key: card.key, question: ChoiceLifecycle.questions(in: shownContent)[card.key] ?? questionText)

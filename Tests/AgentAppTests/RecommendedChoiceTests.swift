@@ -44,8 +44,8 @@ import Testing
         let directTarget = ConversationActionTarget.bot(botID: bot.id)
         #expect(store.serverLevel(groupTarget, updates: updates) == 5)
         #expect(ChoiceFallback.marked("Hold", serverLevel: store.serverLevel(groupTarget, updates: updates)) == "Hold")
-        #expect(!store.serverAnswersChoiceDefaults(groupTarget, updates: updates), "group chats do not support server-sent choice defaults")
-        #expect(store.serverAnswersChoiceDefaults(directTarget, updates: updates))
+        #expect(!store.serverAnswersChoiceDefaults(groupTarget, updates: updates), "automatic choice defaults are disabled")
+        #expect(!store.serverAnswersChoiceDefaults(directTarget, updates: updates), "automatic choice defaults are disabled")
     }
 
     @Test func theCardMarksTheRecommendedOptionOnlyOnAServerThatKnowsIt() {

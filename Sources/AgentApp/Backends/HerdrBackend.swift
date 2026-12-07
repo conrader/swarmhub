@@ -168,15 +168,11 @@ struct HerdrBackend: AgentBackend {
 
     static let documentReviewNote = "Your workspace role is read-only document review. Use the read tool to inspect documents and reply with your findings. When answering a request from another bot, send its named requester a tell block with the answer."
 
-    /// Said with a message that asks to merge or release (the standing notes have no room left for it): 0.8.150 lost
-    /// nine hours to a merge that broke the release build and seven to a release question nobody saw overnight.
-    /// `defaults`: the bot's server sends a card's default at its deadline (API level 4). An older one never does,
-    /// so its bot is not told to wait for one.
-    static func releaseNote(defaults: Bool) -> String {
+    /// Said with a message that asks to merge or release (the standing notes have no room left for it).
+    /// SwarmHub never auto-answers `choices` cards for the person; `defaults` is kept for signature compatibility.
+    static func releaseNote(defaults: Bool = false) -> String {
         let lead = "Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it; if it fails, do not merge: report the failing line and offer to fix it. "
-        let card = defaults
-            ? "A question that blocks the release or other requested work must offer a safe option that needs no consent (hold, revert, skip) as its default, with a deadline: add `default: OPTION` and `deadline: 45m` lines to the `choices` fence. If nobody answers by then, SwarmHub sends that default for the person, once; it is not their consent. "
-            : "A question that blocks the release or other requested work must name a safe option that needs no consent (hold, revert, skip) and what you will do if nobody answers; this workspace does not answer for the person, so plan a check-in for that time. "
+        let card = "When a question blocks the release or other requested work, ask with a `choices` card (`recommended: OPTION`) and wait for the person's answer — SwarmHub never clicks or sends a default for them. "
         return lead + card + "At each check-in, re-raise an unanswered blocking card with one line, \"Still waiting: …\", not a new card."
     }
     var serverSendsChoiceDefaults = false

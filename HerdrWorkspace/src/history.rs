@@ -1205,6 +1205,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-project-identities.sql"),
         include_str!("migrate-person-queue.sql"),
         include_str!("migrate-reply-to.sql"),
+        include_str!("migrate-disable-card-defaults.sql"),
     ]
 }
 

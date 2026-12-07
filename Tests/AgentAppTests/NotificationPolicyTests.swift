@@ -86,6 +86,8 @@ struct NotificationPolicyTests {
         ```
         """
         #expect(NotificationClassifier.classifyReply(blockingChoices) == .decision)
+        #expect(NotificationClassifier.decisionBody(from: blockingChoices) == "Revert #382?")
+        #expect(!NotificationClassifier.decisionBody(from: blockingChoices).contains("Without an answer"))
 
         let emailDraft = """
         Ready to send:

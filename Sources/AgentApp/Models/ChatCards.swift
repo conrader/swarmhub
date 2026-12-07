@@ -4,8 +4,9 @@ import Foundation
 enum ChatBlock: Equatable {
     case markdown(String)
     case code(language: String, body: String)
-    /// Question with options; picking one sends it as the user's reply. `fallback`: the option the app picks
-    /// when the person has not answered in time (`default:` and `deadline:` lines in the fence).
+    /// Question with options; picking one sends it as the user's reply. `fallback`: legacy `default:` and `deadline:`
+    /// metadata parsed and stripped from closed fences so older bots do not leak raw metadata into the question text
+    /// (automatic choice defaults are disabled and never trigger countdowns or auto-answers).
     /// `recommended`: the option the bot recommends (its `recommended:` line), which the card marks.
     case choices(prompt: String, options: [String], fallback: ChoiceFallback? = nil, recommended: String? = nil)
     case multiChoices(prompt: String, options: [String])
@@ -15,12 +16,9 @@ enum ChatBlock: Equatable {
     case image(alt: String, url: String)
 }
 
-/// What a `choices` card does when nobody answers: `minutes` after the reply that holds it ended, the workspace
-/// server sends `option` for the person, as their click would (`HerdrWorkspace/src/bots/card_defaults.rs`).
-/// Written in the fence as two lines, which do not show:
-///
-///     default: Revert #382 and release without it     (an option's text, or its number)
-///     deadline: 45m                                   (minutes; also 45, 2h, 1h30m)
+/// Legacy `default:` / `deadline:` metadata parsed from closed `choices` fences so older bots do not leak raw lines
+/// into the visible question, and so historical `Chosen automatically after ...` transcript entries still match their
+/// original card. Automatic choice defaults are disabled: SwarmHub never triggers countdowns or auto-answers cards.
 struct ChoiceFallback: Equatable, Hashable {
     let option: String
     let minutes: Int

@@ -1833,7 +1833,7 @@ pub(crate) fn on_reply(
     text: &str,
 ) -> rusqlite::Result<()> {
     let db = ctx.db;
-    // A card in the reply that has a default is the server's to send when nobody answers it.
+    // Automatic choice defaults are disabled (no-op).
     super::card_defaults::record_isolated(ctx, bot, key, reply, text);
     // Every card of the reply is open until it is answered, replaced, out of date or withdrawn (`card_life`).
     super::card_life::record_isolated(ctx, bot, key, reply, text);

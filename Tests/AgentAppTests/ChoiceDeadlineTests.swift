@@ -2,7 +2,8 @@ import Foundation
 import Testing
 @testable import AgentApp
 
-/// A `choices` card with a default and a deadline (the 0.8.150 release question that waited 7 hours overnight).
+/// Legacy `choices` card default/deadline stripping, disabled automatic defaults,
+/// and backward-compatible rendering of historical `Chosen automatically after ...` transcript rows.
 @MainActor struct ChoiceDeadlineTests {
     static let card = """
     The release is blocked: the Browser Box image is not on GHCR yet.
@@ -18,11 +19,27 @@ import Testing
     static let fallback = ChoiceFallback(option: "Revert #382", minutes: 45)
     static let posted = Date(timeIntervalSince1970: 1_800_000_000)
 
-    @Test func theDefaultAndDeadlineAreParsedAndHiddenFromTheQuestion() {
+    @Test func legacyDefaultAndDeadlineLinesAreStrippedWhileKeepingRecommended() {
         let blocks = ChatCardParser.parseVisibleReply(Self.card)
         #expect(blocks.last == .choices(prompt: "Push the image, or release without the Browser Box?",
                                         options: ["Push the image from the Mac (needs your OK)", "Revert #382"],
                                         fallback: Self.fallback))
+        let withRecommended = """
+        ```choices
+        Merge #50 now?
+        - Merge #50
+        - don't merge #50
+        recommended: Merge #50
+        default: don't merge #50
+        deadline: 45m
+        ```
+        """
+        #expect(ChatCardParser.parse(withRecommended) == [
+            .choices(prompt: "Merge #50 now?",
+                     options: ["Merge #50", "don't merge #50"],
+                     fallback: ChoiceFallback(option: "don't merge #50", minutes: 45),
+                     recommended: "Merge #50")
+        ])
         // By number, any case, and other ways to write the time.
         let numbered = "```choices\nGo?\n- Yes\n- No\nDefault: 2\nDeadline: 1h30m\n```"
         #expect(ChatCardParser.parse(numbered) == [.choices(prompt: "Go?", options: ["Yes", "No"], fallback: ChoiceFallback(option: "No", minutes: 90))])
@@ -35,20 +52,34 @@ import Testing
         #expect(ChatCardParser.parse(unknown) == [.choices(prompt: "Go? default: Maybe deadline: 5m", options: ["Yes", "No"])])
         #expect(ChatCardParser.parse("```choices\nGo?\n- Yes\n- No\ndefault: No\n```") == [.choices(prompt: "Go? default: No", options: ["Yes", "No"])])
         #expect(ChatCardParser.parse("```choices\nGo?\n- Yes\n- No\ndefault: No\ndeadline: 5m") == [.choices(prompt: "Go? default: No deadline: 5m", options: ["Yes", "No"])])
-        #expect(ChoiceFallback.blocksWork(Self.card) && !ChoiceFallback.blocksWork("```choices\nGo?\n- Yes\n- No\n```"))
     }
 
-    @Test func theCardShowsTheDefaultAndTheTimeLeftCountedFromTheReplysEnd() {
-        #expect(Self.fallback.notice(posted: Self.posted, now: Self.posted) == "If you don't answer, Revert #382 in 45 min")
-        #expect(Self.fallback.notice(posted: Self.posted, now: Self.posted.addingTimeInterval(44 * 60 + 1)) == "If you don't answer, Revert #382 in 1 min")
-        #expect(ChoiceFallback(option: "Hold", minutes: 150).notice(posted: Self.posted, now: Self.posted) == "If you don't answer, Hold in 2 h 30 min")
-        #expect(Self.fallback.notice(posted: Self.posted, now: Self.posted.addingTimeInterval(46 * 60)) == "If you don't answer, Revert #382 is sent for you now")
-        #expect(Self.fallback.unappliedNotice == "Suggested default: Revert #382 (this workspace server does not send it by itself)")
-        #expect(AppStore.blockingCardLine(Self.card) == "Push the image, or release without the Browser Box? Without an answer: Revert #382 after 45 min.")
-        // A reply that took 20 minutes: the server counts from its end, and so does the card.
+    @Test func notificationsAndChoiceCardsNeverShowAutoAnswerPromiseOrCountdown() {
+        let blockingLine = AppStore.blockingCardLine(Self.card)
+        #expect(blockingLine == "Push the image, or release without the Browser Box?")
+        #expect(!blockingLine.contains("Without an answer"))
+        #expect(!blockingLine.contains("45 min"))
+
+        let decisionLine = NotificationClassifier.decisionBody(from: Self.card)
+        #expect(decisionLine == "Push the image, or release without the Browser Box?")
+        #expect(!decisionLine.contains("Without an answer"))
+        #expect(!decisionLine.contains("45 min"))
+
+        // ChoiceFallback.posted still counts from the reply's end for 24h card lifecycle expiry.
         let reply = ChatMessage(role: .assistant, content: Self.card, createdAt: Self.posted)
         reply.runSummary = RunSummary(model: nil, seconds: 20 * 60, tools: 0)
         #expect(ChoiceFallback.posted(reply) == Self.posted.addingTimeInterval(20 * 60))
+
+        // ChoicesCard constructs cleanly with recommended option and no automatic-default footer.
+        let view = ChoicesCard(
+            prompt: "Merge #50 now?",
+            options: [ChatChoiceOption(label: "Merge #50", reply: "Merge #50"),
+                      ChatChoiceOption(label: "Hold", reply: "Hold")],
+            picked: nil,
+            enabled: true,
+            recommended: "Merge #50"
+        ) { _ in }
+        #expect(view.recommended == "Merge #50" && view.enabled)
     }
 
     private func herdrStore() -> (AppStore, Bot, ChatMessage, HerdrServer) {
@@ -68,7 +99,7 @@ import Testing
                                    code: ChoiceReply.serverDefaultCode, journal: journal, message: nil)
     }
 
-    @Test func theServersDefaultShowsAsTheSameAnswerAClickMakes() throws {
+    @Test func historicalServerDefaultsStillRenderCleanlyForBackwardCompatibility() throws {
         let (clicked, clickedBot, clickedSource, _) = herdrStore()
         let blocks = ChatCardParser.parseVisibleReply(clickedSource.content)
         #expect(clicked.performCardAction(target: .bot(botID: clickedBot.id), sourceID: clickedSource.id, index: blocks.count - 1,
@@ -90,7 +121,7 @@ import Testing
         #expect(!store.anyTurnRunning)
     }
 
-    @Test func aDefaultWhoseCardIsNotHereYetWaitsWhileHistoryIsHeldBack() {
+    @Test func historicalDefaultWhoseCardIsNotHereYetWaitsWhileHistoryIsHeldBack() {
         let (store, bot, _, server) = herdrStore()
         bot.messages = []
         #expect(!store.applyServerChoiceDefault(line(6), entry: "one:6", to: bot, server: server, waiting: true))
@@ -99,63 +130,32 @@ import Testing
         #expect(store.applyServerChoiceDefault(line(6), entry: "one:6", to: bot, server: server, waiting: false))
         #expect(bot.messages.map(\.content) == ["Revert #382"] && ChoiceReply.automaticCaption(bot.messages[0]) != nil)
         #expect(ChoiceReply.serverDefault("Chosen automatically after 1 h 30 min: Hold")! == (90, "Hold"))
+        #expect(ChoiceReply.serverDefault("Chosen automatically after 45 min: don't merge #50")! == (45, "don't merge #50"))
         #expect(ChoiceReply.serverDefault("Something else") == nil)
     }
 
-    @Test func onlyAServerThatSendsDefaultsGetsTheCountdown() {
+    @Test func serverAnswersChoiceDefaultsAlwaysReturnsFalseEvenOnLevel5Server() {
         let (store, bot, _, _) = herdrStore()
-        // The server's level is not known in a test: no countdown is promised.
+        let server = store.herdrServer(for: bot)
+        var state = HerdrServerUpdate()
+        state.take(.answered(bridge: HerdrBridgeInfo(version: "0.2.72", api: 5, apiMin: 1, target: nil, updates: nil), core: nil))
+        let updates = SoftwareUpdateModel(servers: [server.id: state])
+        #expect(!store.serverAnswersChoiceDefaults(.bot(botID: bot.id), updates: updates))
         #expect(!store.serverAnswersChoiceDefaults(.bot(botID: bot.id)))
-        #expect(ChoiceFallback.serverLevel == 4 && HerdrCompatibility.level >= ChoiceFallback.serverLevel)
     }
 
-    @Test func onlyAnExactSafeDefaultGetsACountdown() {
-        for option in ["Revert #382", "Hold", "Hold v0.8.153", "Don't merge", "Do not deploy #412", "Wstrzymaj", "Nie wydawaj", "Not now",
-                       "Cofnij v0.8.150", "Don't merge .", "Nie wydawaj .", "Nic nie rób"] {
-            #expect(!ChoiceFallback(option: option, minutes: 5).needsConsent, "\(option)")
+    @Test func releaseNoteRemindsPreflightAndNeverInstructsAutoDefaults() {
+        for flag in [true, false] {
+            let note = HerdrBackend.releaseNote(defaults: flag)
+            #expect(note.contains("before merging into main, run `scripts/release-preflight.sh` on the PR branch"))
+            #expect(note.contains("if it fails, do not merge: report the failing line and offer to fix it"))
+            #expect(note.contains("`recommended: OPTION`"))
+            #expect(note.contains("SwarmHub never clicks or sends a default for them"))
+            #expect(note.contains("re-raise an unanswered blocking card with one line, \"Still waiting: …\", not a new card"))
+            #expect(!note.contains("default: OPTION"))
+            #expect(!note.contains("deadline: 45m"))
+            #expect(!note.contains("SwarmHub sends that default"))
         }
-        for option in ["Don't stop the deploy", "Nie wstrzymuj", "Keep going", "Skip review", "Cancel the hold", "Stop waiting",
-                       "Hold — merge", "Hold. Merge", "Hold\nmerge", "Hold (then merge)", "Hold or merge", "Skip tests/merge",
-                       "Hold +merge", "Revert #382 and redeploy", "Yes", "Tak", "Go ahead", "", "Hold..",
-                       "Cancel", "Skip it", "Revert", "Anuluj", "Nic nie ro\u{301}b", "Don't merge  #"] {
-            #expect(ChoiceFallback(option: option, minutes: 5).needsConsent, "\(option)")
-        }
-    }
-
-    /// The server's file, where this checkout has it (a prebuilt bundle does not).
-    nonisolated static let serverSource = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        .deletingLastPathComponent().appendingPathComponent("HerdrWorkspace/src/bots/card_defaults.rs")
-
-    @Test(.enabled(if: FileManager.default.fileExists(atPath: serverSource.path),
-                   "HerdrWorkspace/src/bots/card_defaults.rs is not in this checkout, so the lists cannot be compared"))
-    func theSafeDefaultListsMatchTheServers() throws {
-        let source = try String(contentsOf: Self.serverSource, encoding: .utf8)
-        func list(_ name: String) throws -> [String] {
-            let start = try #require(source.range(of: "const \(name): "), "\(name) is not in card_defaults.rs")
-            let rest = source[start.upperBound...]
-            let end = try #require(rest.range(of: ";\n"))
-            let value = rest[..<end.lowerBound]
-            let body = value.contains("[") ? value[(value.range(of: "= [")?.upperBound ?? value.startIndex)...] : value
-            return body.split(separator: "\"", omittingEmptySubsequences: false).enumerated().filter { $0.offset % 2 == 1 }.map { String($0.element) }
-        }
-        #expect(try list("SAFE") == ChoiceFallback.safe)
-        #expect(try list("UNDO") == ChoiceFallback.undo)
-        #expect(try list("NEGATIONS") == ChoiceFallback.negations)
-        #expect(try list("ACTIONS") == ChoiceFallback.actions)
-        #expect(try list("PL_NEGATION") == [ChoiceFallback.plNegation])
-        #expect(try list("PL_ACTIONS") == ChoiceFallback.plActions)
-    }
-
-    @Test func aMessageAskingToMergeOrReleaseRemindsTheBotOfThePreflightAndDefaults() {
-        let note = HerdrBackend.releaseNote(defaults: true)
-        let older = HerdrBackend.releaseNote(defaults: false)
-        #expect(!older.contains("SwarmHub sends") && older.contains("plan a check-in") && older.contains("release-preflight.sh"))
-        #expect(note.contains("it is not their consent"))
-        #expect(note.contains("before merging into main, run `scripts/release-preflight.sh` on the PR branch"))
-        #expect(note.contains("if it fails, do not merge: report the failing line and offer to fix it"))
-        #expect(note.contains("safe option that needs no consent (hold, revert, skip) as its default, with a deadline"))
-        #expect(note.contains("`default: OPTION` and `deadline: 45m`") && note.contains("SwarmHub sends that default for the person"))
-        #expect(note.contains("re-raise an unanswered blocking card with one line, \"Still waiting: …\", not a new card"))
         for asked in ["merge it", "merge all", "after that release new version", "release!", "ok, release", "release 0.8.151",
                       "merge the PR and release v0.8.151", "zmerguj to", "wydaj nową wersję", "Merge #412 into main"] {
             #expect(ManagementIntent.mergesOrReleases(asked), "\(asked)")
@@ -165,10 +165,10 @@ import Testing
                       "the release went fine", "ship it"] {
             #expect(!ManagementIntent.mergesOrReleases(other), "\(other)")
         }
-        var backend = HerdrBackend(client: HerdrClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"), botName: "SwarmHub", botID: UUID(), template: nil)
-        #expect(backend.managementReminder(for: "merge it")?.contains(older) == true)
-        backend.serverSendsChoiceDefaults = true
-        #expect(backend.managementReminder(for: "merge it")?.contains(note) == true)
+        let backend = HerdrBackend(client: HerdrClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"), botName: "SwarmHub", botID: UUID(), template: nil)
+        let reminder = backend.managementReminder(for: "merge it")
+        #expect(reminder?.contains(HerdrBackend.releaseNote(defaults: false)) == true)
+        #expect(reminder?.contains("deadline: 45m") == false)
         #expect(backend.managementReminder(for: "how are you") == nil)
     }
 }

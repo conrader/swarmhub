@@ -21,18 +21,17 @@ pub(crate) const QUIET: &str = "NOTHING TO REPORT";
 /// Said at every check-in and mission cycle: a question the person has not answered is raised again, briefly.
 /// The same in few words, for a mission cycle typed in its shortest form.
 pub(crate) const STILL_WAITING_SHORT: &str = "Re-raise unanswered blocking cards as \"Still waiting: …\" lines.";
-pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION (default: OPTION at TIME)\", not a new card; at its deadline SwarmHub sends you its default as the answer.";
+pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks work is still unanswered, start your reply with one line per card, \"Still waiting: QUESTION\", not a new card.";
 /// In the standing note: the check before merging into main (0.8.150 lost nine hours to a merge that broke the
-/// release build), and a question that blocks work has a safe default (sent by `card_defaults` at its deadline).
-/// In the standing note of every bot (0.8.150: one unanswered card stopped the whole chain overnight): decide what
-/// is routine, leave a one-line record of it, ask only about the four kinds of thing that need the person, and name a
-/// recommendation on every card (`card_defaults` makes a safe one the default when a deadline has no `default:`).
+/// release build). Decide what is routine, leave a one-line record of it, ask only about the kinds of thing that
+/// need the person, and name a `recommended:` option on every `choices` card (a mark only; SwarmHub never
+/// auto-answers cards).
 pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\". Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
 /// Fan-out & helper-first rule, folded into the helper line: offload >30s work, parallelize, a worktree each, no stash, a build cap.
 const FAN_OUT: &str = "Offload >30s work (code/builds/tests/audits/research) via `helper start --worktree --after \"NEXT STEP\"` & end turn; avoid `helper wait` in chat. Parallel: --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
-- Every `choices` card names `recommended: OPTION`; a blocking one ends with `default: SAFE OPTION` + `deadline: 45m`; unanswered, SwarmHub sends it only if exactly hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z). When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; they close after 24 h unless `bot card keep ID`.\n";
+- Every `choices` card names `recommended: OPTION`. SwarmHub never clicks or auto-answers a card for the person — wait for their reply. When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; unanswered cards close after 24 h unless `bot card keep ID`.\n";
 
 /// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
 /// question that blocks work. The app checks the default names an option; here the two lines are enough.
@@ -574,11 +573,12 @@ mod tests {
         assert!(!note.contains("You are the main bot"));
         // 4,500 until 0.8.155, plus the rulings line every bot now reads.
         assert!(note.len() < 4_800, "{} bytes", note.len());
-        // The exact grammar `card_defaults::safe_default` accepts; check-ins carry the "Still waiting" wording.
-        assert!(note.contains("`default: SAFE OPTION`") && note.contains("deadline: 45m"));
-        assert!(note.contains("hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z)"));
+        // Bots are never told to add default:/deadline: 45m or expect SwarmHub to auto-answer cards.
+        assert!(note.contains("Every `choices` card names `recommended: OPTION`"));
+        assert!(note.contains("SwarmHub never clicks or auto-answers a card for the person — wait for their reply."));
+        assert!(!note.contains("default:") && !note.contains("deadline: 45m") && !note.contains("SwarmHub sends"));
         assert!(note.contains("When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply"));
-        assert!(note.contains("bot card withdraw ID") && note.contains("bot card keep ID"));
+        assert!(note.contains("bot card withdraw ID WHY") && note.contains("bot card keep ID"));
         assert!(!note.contains("Before deleting anything") && !note.contains("you only offer"));
         // The careful level asks before deleting, sending, spending or deploying; the standing operational
         // approvals are its only exceptions.
@@ -795,7 +795,8 @@ mod tests {
         let often = checkin("swarmhub-herdr", 8, "Look at CI.", Some("every 2 hours"), 0, chrono_tz::UTC);
         for text in [&once, &often] {
             assert!(text.contains("Still waiting: QUESTION"), "{text}");
-            assert!(text.contains("not a new card") && text.contains("SwarmHub sends you its default"), "{text}");
+            assert!(text.contains("not a new card"), "{text}");
+            assert!(!text.contains("default:") && !text.contains("SwarmHub sends"), "{text}");
         }
         // A quiet recurring check-in may not hide a card that still waits.
         assert!(often.contains("A card still waiting is never nothing new"));
