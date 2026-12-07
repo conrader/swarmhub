@@ -211,6 +211,23 @@ impl Desk {
         let Some(helper_name) = helper_name else {
             return Err("You can only resolve approvals for your own helpers.".into());
         };
+        let verb = if approve { "Approved" } else { "Denied" };
+        let assessment = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(note) => format!("{verb} by parent bot {bot_name}: {note}"),
+            None => format!("{verb} by parent bot {bot_name} (Full Autonomy)"),
+        };
+        let updated = db
+            .execute(
+                "UPDATE approvals SET reviewer_bot_id=?2,reviewer_name=?3,reviewer_model=?4,assessment=?5 WHERE id=?1 AND state='pending'",
+                params![id, bot_id, bot_name, "parent-bot", assessment],
+            )
+            .map_err(|err| {
+                eprintln!("SwarmHub could not record parent-bot approval audit for #{id}: {err}");
+                "The workspace could not record this approval decision.".to_owned()
+            })?;
+        if updated != 1 {
+            return Err("This approval request is no longer waiting for a decision.".into());
+        }
         let answer = self
             .pending
             .lock()
@@ -231,15 +248,6 @@ impl Desk {
         if !answer.is_some_and(|sender| sender.send(decision).is_ok()) {
             return Err("This approval request is no longer waiting for a decision.".into());
         }
-        let verb = if approve { "Approved" } else { "Denied" };
-        let assessment = match reason.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(note) => format!("{verb} by parent bot {bot_name}: {note}"),
-            None => format!("{verb} by parent bot {bot_name} (Full Autonomy)"),
-        };
-        let _ = db.execute(
-            "UPDATE approvals SET reviewer_bot_id=?2,reviewer_name=?3,reviewer_model=?4,assessment=?5 WHERE id=?1",
-            params![id, bot_id, bot_name, "parent-bot", assessment],
-        );
         Ok(format!(
             "{verb} approval #{id} for helper {helper_name} ({tool})."
         ))
@@ -567,18 +575,26 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
         None
     };
     let helper_auto = if !every_tool && automatic.is_none() {
-        let candidate = w.history.db().ok().and_then(|db| {
-            helper_auto_approval(
+        let candidate = match w.history.db() {
+            Ok(db) => match helper_auto_approval(
                 &db,
                 &launch,
                 every_tool,
                 &request.tool,
                 &request.cwd,
                 request.input.get(),
-            )
-            .ok()
-            .flatten()
-        });
+            ) {
+                Ok(auto) => auto,
+                Err(err) => {
+                    eprintln!("SwarmHub could not evaluate helper auto-approval: {err}");
+                    None
+                }
+            },
+            Err(err) => {
+                eprintln!("SwarmHub could not open history for helper auto-approval: {err:?}");
+                None
+            }
+        };
         if candidate.is_some() && launch_live(&w, &launch).await {
             candidate
         } else {
@@ -1013,100 +1029,85 @@ fn helper_auto_approval(
 }
 
 /// Deterministic safety classifier for routine helper tool approvals when the parent bot has
-/// `Autonomy::Full` and `!review_every_tool`. Returns `Some(reason)` only for clearly safe,
-/// reversible local workspace/dev operations; returns `None` to escalate everything else.
+/// `Autonomy::Full` and `!review_every_tool`. Returns `Some(reason)` ONLY for read-only
+/// file/search tools strictly confined inside the helper's canonicalized `cwd`; all `Bash`
+/// commands, file writes/edits, and everything else return `None` to escalate.
 pub(crate) fn helper_auto_decision(tool: &str, cwd: &str, input_json: &str) -> Option<&'static str> {
     if cwd.is_empty() || cwd.contains(char::is_control) || is_sensitive_path(cwd) {
+        return None;
+    }
+    let cwd_path = FilePath::new(cwd);
+    if !cwd_path.is_absolute() {
+        return None;
+    }
+    let real_cwd = fs::canonicalize(cwd_path).ok()?;
+    if is_sensitive_path(&real_cwd.to_string_lossy()) {
         return None;
     }
     let parsed: serde_json::Value = serde_json::from_str(input_json).ok()?;
     let map = parsed.as_object()?;
     match tool {
         "Read" | "Glob" | "Grep" | "LS" | "read" | "list" | "glob" | "grep" => {
-            for field in ["file_path", "path", "file", "dir", "directory", "pattern", "glob"] {
+            let mut has_explicit_path = false;
+            for field in ["file_path", "path", "file", "dir", "directory"] {
                 if let Some(value) = map.get(field) {
                     if value.is_null() {
                         continue;
                     }
                     let text = value.as_str()?;
-                    if is_sensitive_path(text) {
+                    if text.is_empty()
+                        || is_sensitive_path(text)
+                        || path_within_cwd(cwd, text).is_none()
+                    {
                         return None;
                     }
+                    has_explicit_path = true;
                 }
             }
-            if let Some(resources) = map.get("resources") {
+            if let Some(resources) = map.get("resources")
+                && !resources.is_null()
+            {
                 let items = resources.as_array()?;
                 if items.is_empty() {
                     return None;
                 }
                 for item in items {
                     let text = item.as_str()?;
-                    if text.is_empty() || is_sensitive_path(text) {
+                    if text.is_empty()
+                        || is_sensitive_path(text)
+                        || path_within_cwd(cwd, text).is_none()
+                    {
                         return None;
                     }
                 }
+                has_explicit_path = true;
+            }
+            for field in ["pattern", "glob"] {
+                if let Some(value) = map.get(field) {
+                    if value.is_null() {
+                        continue;
+                    }
+                    let text = value.as_str()?;
+                    if text.contains(char::is_control)
+                        || text.contains("..")
+                        || text.contains('~')
+                        || text.contains('$')
+                        || is_sensitive_path(text)
+                    {
+                        return None;
+                    }
+                    if FilePath::new(text).is_absolute() && path_within_cwd(cwd, text).is_none() {
+                        return None;
+                    }
+                }
+            }
+            if matches!(tool, "Read" | "read") && !has_explicit_path {
+                return None;
             }
             Some("Safe read-only workspace inspection")
         }
-        "Edit" | "Write" | "MultiEdit" | "edit" | "write" => {
-            let target = map
-                .get("file_path")
-                .or_else(|| map.get("path"))
-                .and_then(serde_json::Value::as_str)?;
-            if !safe_edit_target(cwd, target) {
-                return None;
-            }
-            Some("Safe workspace file edit within helper cwd")
-        }
-        "apply_patch" => {
-            let patch = map
-                .get("command")
-                .or_else(|| map.get("patch"))
-                .or_else(|| map.get("input"))
-                .and_then(serde_json::Value::as_str)?;
-            let mut count = 0usize;
-            for line in patch.lines() {
-                let target = line
-                    .strip_prefix("*** Update File: ")
-                    .or_else(|| line.strip_prefix("*** Add File: "))
-                    .or_else(|| line.strip_prefix("*** Delete File: "))
-                    .or_else(|| line.strip_prefix("*** Move to: "));
-                if let Some(target) = target {
-                    let target = target.trim();
-                    if !safe_edit_target(cwd, target) {
-                        return None;
-                    }
-                    count += 1;
-                }
-            }
-            if count == 0 {
-                return None;
-            }
-            Some("Safe workspace file patch within helper cwd")
-        }
-        "Bash" | "bash" => {
-            let command = map.get("command").and_then(serde_json::Value::as_str)?;
-            if is_safe_helper_bash(cwd, command) {
-                Some("Safe local dev/test/inspection command")
-            } else {
-                None
-            }
-        }
         _ => None,
     }
-}
-
-fn safe_edit_target(cwd: &str, target: &str) -> bool {
-    if target.is_empty() || is_sensitive_path(target) {
-        return false;
-    }
-    let Some(norm) = path_within_cwd(cwd, target) else {
-        return false;
-    };
-    if is_sensitive_path(&norm.to_string_lossy()) {
-        return false;
-    }
-    !norm.components().any(|c| c.as_os_str() == ".git")
 }
 
 fn normalize_lexical(path: &FilePath) -> Option<PathBuf> {
@@ -1133,11 +1134,13 @@ fn normalize_lexical(path: &FilePath) -> Option<PathBuf> {
 }
 
 fn path_within_cwd(cwd: &str, raw_target: &str) -> Option<PathBuf> {
+    use std::path::Component;
     if cwd.is_empty()
         || raw_target.is_empty()
         || cwd.contains(char::is_control)
         || raw_target.contains(char::is_control)
         || raw_target.starts_with('~')
+        || raw_target.contains('$')
     {
         return None;
     }
@@ -1145,29 +1148,43 @@ fn path_within_cwd(cwd: &str, raw_target: &str) -> Option<PathBuf> {
     if !cwd_path.is_absolute() {
         return None;
     }
-    let norm_cwd = normalize_lexical(cwd_path)?;
     let target_path = FilePath::new(raw_target);
+    if target_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+    {
+        return None;
+    }
+    // Fail closed if cwd cannot be canonicalized.
+    let real_cwd = fs::canonicalize(cwd_path).ok()?;
+    if is_sensitive_path(&real_cwd.to_string_lossy()) {
+        return None;
+    }
     let joined = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else {
-        norm_cwd.join(target_path)
+        real_cwd.join(target_path)
     };
     let norm_target = normalize_lexical(&joined)?;
-    if !norm_target.starts_with(&norm_cwd) {
+    if !norm_target.starts_with(&real_cwd) {
         return None;
     }
-    if let Ok(real_cwd) = fs::canonicalize(&norm_cwd) {
-        if fs::symlink_metadata(&norm_target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+    if fs::symlink_metadata(&norm_target).is_ok() {
+        let real_target = fs::canonicalize(&norm_target).ok()?;
+        if !real_target.starts_with(&real_cwd)
+            || is_sensitive_path(&real_target.to_string_lossy())
+        {
             return None;
         }
-        let mut probe = norm_target.as_path();
-        while !probe.exists() {
-            probe = probe.parent()?;
-        }
-        let real_probe = fs::canonicalize(probe).ok()?;
-        if !real_probe.starts_with(&real_cwd) {
-            return None;
-        }
+        return Some(real_target);
+    }
+    let mut probe = norm_target.as_path();
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let real_probe = fs::canonicalize(probe).ok()?;
+    if !real_probe.starts_with(&real_cwd) || is_sensitive_path(&real_probe.to_string_lossy()) {
+        return None;
     }
     Some(norm_target)
 }
@@ -1208,371 +1225,6 @@ fn is_sensitive_path(raw: &str) -> bool {
         }
     }
     false
-}
-
-fn is_safe_helper_bash(cwd: &str, command: &str) -> bool {
-    let trimmed = command.trim();
-    if trimmed.is_empty() || trimmed.len() > 4096 {
-        return false;
-    }
-    // Never auto-approve command substitution, redirection, or multi-line scripts.
-    if trimmed.contains("$(")
-        || trimmed.contains('`')
-        || trimmed.contains('>')
-        || trimmed.contains("<(")
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
-        || trimmed.contains('\0')
-    {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    for blocked in [
-        "rm -rf",
-        "rm -fr",
-        "gh release",
-        "npm publish",
-        "cargo publish",
-        "keychain",
-        "vault",
-        "stripe",
-        "billing",
-        ".ssh",
-        "~/.ssh",
-        ".aws",
-        ".gnupg",
-        "secret",
-        "token",
-        "credential",
-    ] {
-        if lower.contains(blocked) {
-            return false;
-        }
-    }
-    let Some(segments) = split_shell_segments(trimmed) else {
-        return false;
-    };
-    segments
-        .iter()
-        .all(|segment| is_safe_bash_segment(cwd, segment))
-}
-
-fn split_shell_segments(cmd: &str) -> Option<Vec<String>> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = cmd.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            current.push(ch);
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                current.push(ch);
-                let next = chars.next()?;
-                current.push(next);
-            } else {
-                if ch == '"' {
-                    in_double = false;
-                }
-                current.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\\' => {
-                current.push(ch);
-                let next = chars.next()?;
-                current.push(next);
-            }
-            '\'' => {
-                in_single = true;
-                current.push(ch);
-            }
-            '"' => {
-                in_double = true;
-                current.push(ch);
-            }
-            ';' => {
-                let seg = current.trim();
-                if seg.is_empty() {
-                    return None;
-                }
-                segments.push(seg.to_owned());
-                current.clear();
-            }
-            '&' => {
-                if chars.next() != Some('&') {
-                    // Reject backgrounding (`&`).
-                    return None;
-                }
-                let seg = current.trim();
-                if seg.is_empty() {
-                    return None;
-                }
-                segments.push(seg.to_owned());
-                current.clear();
-            }
-            '|' => {
-                if chars.peek() == Some(&'|') {
-                    chars.next();
-                }
-                let seg = current.trim();
-                if seg.is_empty() {
-                    return None;
-                }
-                segments.push(seg.to_owned());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    if in_single || in_double {
-        return None;
-    }
-    let tail = current.trim();
-    if tail.is_empty() {
-        return None;
-    }
-    segments.push(tail.to_owned());
-    Some(segments)
-}
-
-fn split_shell_words(segment: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut has_token = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = segment.chars();
-    while let Some(ch) = chars.next() {
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                let next = chars.next()?;
-                current.push(next);
-            } else if ch == '"' {
-                in_double = false;
-            } else {
-                current.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\\' => {
-                let next = chars.next()?;
-                current.push(next);
-                has_token = true;
-            }
-            '\'' => {
-                in_single = true;
-                has_token = true;
-            }
-            '"' => {
-                in_double = true;
-                has_token = true;
-            }
-            c if c.is_ascii_whitespace() => {
-                if has_token {
-                    words.push(std::mem::take(&mut current));
-                    has_token = false;
-                }
-            }
-            _ => {
-                current.push(ch);
-                has_token = true;
-            }
-        }
-    }
-    if in_single || in_double {
-        return None;
-    }
-    if has_token {
-        words.push(current);
-    }
-    if words.is_empty() { None } else { Some(words) }
-}
-
-fn is_safe_env_assignment(word: &str) -> bool {
-    let Some((key, val)) = word.split_once('=') else {
-        return false;
-    };
-    !key.is_empty()
-        && key
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| {
-                if i == 0 {
-                    b.is_ascii_alphabetic() || b == b'_'
-                } else {
-                    b.is_ascii_alphanumeric() || b == b'_'
-                }
-            })
-        && !is_sensitive_path(key)
-        && !is_sensitive_path(val)
-}
-
-fn is_hard_brake_token(word: &str) -> bool {
-    matches!(
-        word.to_ascii_lowercase().as_str(),
-        "sudo"
-            | "su"
-            | "doas"
-            | "rm"
-            | "push"
-            | "deploy"
-            | "publish"
-            | "curl"
-            | "wget"
-            | "ssh"
-            | "scp"
-            | "rsync"
-            | "sftp"
-            | "kill"
-            | "pkill"
-            | "killall"
-            | "launchctl"
-            | "systemctl"
-            | "chmod"
-            | "chown"
-            | "chgrp"
-            | "eval"
-            | "exec"
-            | "source"
-            | "dd"
-            | "mkfs"
-            | "reboot"
-            | "shutdown"
-            | "stripe"
-            | "billing"
-            | "env"
-            | "printenv"
-    )
-}
-
-fn is_safe_bash_segment(cwd: &str, segment: &str) -> bool {
-    let Some(words) = split_shell_words(segment) else {
-        return false;
-    };
-    let mut idx = 0;
-    while idx < words.len() && is_safe_env_assignment(&words[idx]) {
-        idx += 1;
-    }
-    let slice = &words[idx..];
-    let Some((prog, args)) = slice.split_first() else {
-        return false;
-    };
-    if slice
-        .iter()
-        .any(|w| is_hard_brake_token(w) || is_sensitive_path(w))
-    {
-        return false;
-    }
-    match prog.as_str() {
-        "cd" => matches!(args, [dir] if path_within_cwd(cwd, dir).is_some()),
-        "git" => is_safe_git_args(cwd, args),
-        "cargo" => matches!(
-            args.first().map(String::as_str),
-            Some("check" | "test" | "build" | "clippy" | "fmt" | "doc" | "metadata" | "tree")
-        ),
-        "swift" => matches!(args.first().map(String::as_str), Some("build" | "test")),
-        "npm" | "pnpm" | "bun" | "yarn" => match args.first().map(String::as_str) {
-            Some("test" | "lint" | "typecheck" | "check" | "build") => true,
-            Some("run") => matches!(
-                args.get(1).map(String::as_str),
-                Some("build" | "test" | "lint" | "check" | "typecheck" | "fmt" | "format")
-            ),
-            _ => false,
-        },
-        "pytest" => true,
-        "python" | "python3" => {
-            matches!(
-                (args.first().map(String::as_str), args.get(1).map(String::as_str)),
-                (Some("-m"), Some("pytest"))
-            )
-        }
-        "ls" | "cat" | "rg" | "grep" | "egrep" | "fgrep" | "head" | "tail" | "wc" | "pwd"
-        | "sort" | "uniq" | "cut" | "tr" | "diff" | "stat" | "file" | "true" | "false" => true,
-        "find" => !args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-exec"
-                    | "-execdir"
-                    | "-ok"
-                    | "-okdir"
-                    | "-delete"
-                    | "-fls"
-                    | "-fprint"
-                    | "-fprintf"
-            )
-        }),
-        "sed" => {
-            let has_quiet = args.iter().any(|a| {
-                a == "-n"
-                    || a == "--quiet"
-                    || a == "--silent"
-                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('n'))
-            });
-            let has_inplace = args.iter().any(|a| {
-                a == "-i"
-                    || a.starts_with("-i")
-                    || a == "--in-place"
-                    || a.starts_with("--in-place=")
-                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('i'))
-            });
-            has_quiet && !has_inplace
-        }
-        _ => false,
-    }
-}
-
-fn is_safe_git_args(cwd: &str, args: &[String]) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--no-pager" => i += 1,
-            "-C" => {
-                let Some(dir) = args.get(i + 1) else {
-                    return false;
-                };
-                if path_within_cwd(cwd, dir).is_none() {
-                    return false;
-                }
-                i += 2;
-            }
-            _ => break,
-        }
-    }
-    let Some((sub, rest)) = args[i..].split_first() else {
-        return false;
-    };
-    match sub.as_str() {
-        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "grep" | "describe"
-        | "shortlog" | "blame" => true,
-        "branch" => !rest.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-d" | "-D" | "--delete" | "-f" | "--force" | "-m" | "-M" | "--move" | "-c" | "-C" | "--copy"
-            )
-        }),
-        "add" => !rest
-            .iter()
-            .any(|a| matches!(a.as_str(), "-f" | "--force")),
-        "commit" => !rest.iter().any(|a| a == "--no-verify"),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -1688,145 +1340,141 @@ mod helper_auto_tests {
     }
 
     #[test]
-    fn classifier_allows_safe_reads_edits_and_dev_commands() {
-        let cwd = "/workspace/repo";
-        // Safe reads
+    fn classifier_allows_only_cwd_confined_safe_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let cwd = repo.to_str().unwrap();
+
+        // Safe reads inside canonicalized cwd
         assert!(helper_auto_decision("Read", cwd, r#"{"file_path":"src/main.rs"}"#).is_some());
         assert!(helper_auto_decision("Glob", cwd, r#"{"pattern":"**/*.rs","path":"src"}"#).is_some());
+        assert!(helper_auto_decision("Glob", cwd, r#"{"pattern":"**/*.rs"}"#).is_some());
         assert!(helper_auto_decision("Grep", cwd, r#"{"pattern":"fn main","path":"src"}"#).is_some());
         assert!(helper_auto_decision("LS", cwd, r#"{"path":"src"}"#).is_some());
-        assert!(helper_auto_decision("read", cwd, r#"{"resources":["src/lib.rs"]}"#).is_some());
-        assert!(helper_auto_decision("grep", cwd, r#"{"resources":["src/"]}"#).is_some());
-
-        // Safe edits inside cwd
-        assert!(helper_auto_decision("Edit", cwd, r#"{"file_path":"src/approvals.rs"}"#).is_some());
-        assert!(helper_auto_decision("Write", cwd, r#"{"file_path":"/workspace/repo/src/new.rs"}"#).is_some());
-        assert!(helper_auto_decision("MultiEdit", cwd, r#"{"file_path":"./src/helpers.rs"}"#).is_some());
-        assert!(helper_auto_decision(
-            "apply_patch",
-            cwd,
-            r#"{"command":"*** Begin Patch\n*** Update File: src/approvals.rs\n@@\n-a\n+b\n*** End Patch"}"#
-        )
-        .is_some());
-
-        // Safe local dev/test/git-inspection commands
-        for cmd in [
-            "git status",
-            "git diff --stat && git log -n 5",
-            "git branch --show-current",
-            "git show HEAD --stat",
-            "git add . && git commit -m \"update tests\"",
-            "cargo check && cargo test --lib approvals",
-            "RUST_BACKTRACE=1 cargo build",
-            "swift build && swift test",
-            "npm test",
-            "pnpm run build",
-            "bun run lint",
-            "pytest tests/",
-            "python3 -m pytest tests/",
-            "ls -la src/ && rg -n 'helper_auto' src/ | head -n 20",
-            "find . -name '*.rs' | wc -l",
-            "sed -n '1,40p' src/approvals.rs",
-        ] {
-            let input = json!({ "command": cmd }).to_string();
-            assert!(
-                helper_auto_decision("Bash", cwd, &input).is_some(),
-                "expected auto-approve for safe command: {cmd}"
-            );
-        }
+        assert!(helper_auto_decision("LS", cwd, r#"{}"#).is_some());
+        assert!(helper_auto_decision("read", cwd, r#"{"resources":["src/main.rs"]}"#).is_some());
+        assert!(helper_auto_decision("grep", cwd, r#"{"resources":["src"]}"#).is_some());
+        assert!(helper_auto_decision("list", cwd, r#"{"dir":"src"}"#).is_some());
     }
 
     #[test]
-    fn classifier_escalates_sensitive_paths_escapes_and_hard_brake_commands() {
-        let cwd = "/workspace/repo";
-        // Sensitive read paths
+    fn classifier_escalates_all_bash_writes_escapes_nonexistent_cwd_and_sensitive_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret_note.txt"), "nope").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret_note.txt"), repo.join("escape_link"))
+            .unwrap();
+        let cwd = repo.to_str().unwrap();
+
+        // ALL Bash commands must escalate (return None)
+        for cmd in [
+            "git status",
+            "RUSTC_WRAPPER=/tmp/x cargo build",
+            "rg --pre sh foo",
+            "sed -n '1,10p' src/main.rs",
+            "cat ~/.s?h/id_r?a",
+            "cargo test",
+            "ls -la",
+        ] {
+            let input = json!({ "command": cmd }).to_string();
+            assert!(
+                helper_auto_decision("Bash", cwd, &input).is_none(),
+                "expected escalation for Bash command: {cmd}"
+            );
+            assert!(
+                helper_auto_decision("bash", cwd, &input).is_none(),
+                "expected escalation for bash command: {cmd}"
+            );
+        }
+
+        // ALL file write/edit tools must escalate (return None)
+        for (tool, input) in [
+            ("Edit", r#"{"file_path":"src/main.rs"}"#),
+            ("Write", r#"{"file_path":"src/new.rs"}"#),
+            ("MultiEdit", r#"{"file_path":"src/main.rs"}"#),
+            ("edit", r#"{"file_path":"src/main.rs"}"#),
+            ("write", r#"{"file_path":"src/new.rs"}"#),
+            (
+                "apply_patch",
+                r#"{"command":"*** Begin Patch\n*** Update File: src/main.rs\n@@\n-a\n+b\n*** End Patch"}"#,
+            ),
+        ] {
+            assert!(
+                helper_auto_decision(tool, cwd, input).is_none(),
+                "expected escalation for write/edit tool {tool}"
+            );
+        }
+
+        // Reads outside cwd, symlinks escaping cwd, .., ~, $VAR
+        for input in [
+            r#"{"file_path":"/etc/passwd"}"#,
+            r#"{"file_path":"~/.config/gh/hosts.yml"}"#,
+            r#"{"file_path":"../other-repo/file"}"#,
+            r#"{"file_path":"$HOME/notes.txt"}"#,
+            r#"{"file_path":"escape_link"}"#,
+            r#"{"resources":["/etc/passwd"]}"#,
+        ] {
+            assert!(
+                helper_auto_decision("Read", cwd, input).is_none(),
+                "expected escalation for out-of-cwd read: {input}"
+            );
+        }
+        assert!(helper_auto_decision("Read", cwd, r#"{}"#).is_none());
+
+        // Non-existent cwd must fail closed (cannot canonicalize)
+        let missing_cwd = temp.path().join("does-not-exist");
+        assert!(
+            helper_auto_decision(
+                "Read",
+                missing_cwd.to_str().unwrap(),
+                r#"{"file_path":"src/main.rs"}"#
+            )
+            .is_none()
+        );
+
+        // Sensitive paths inside cwd and globs matching sensitive paths
         for input in [
             r#"{"file_path":".env"}"#,
-            r#"{"file_path":"/workspace/repo/.env.local"}"#,
-            r#"{"file_path":"~/.ssh/id_rsa"}"#,
-            r#"{"file_path":"/Users/konrad/.ssh/config"}"#,
-            r#"{"file_path":"/Users/konrad/.aws/credentials"}"#,
-            r#"{"file_path":"/Users/konrad/.gnupg/secring.gpg"}"#,
+            r#"{"file_path":".env.local"}"#,
+            r#"{"file_path":"secrets.json"}"#,
             r#"{"file_path":"config/secrets.yaml"}"#,
             r#"{"file_path":"api_token.txt"}"#,
             r#"{"file_path":"vault/keys.json"}"#,
             r#"{"path":"keychain"}"#,
+            r#"{"file_path":".ssh/id_rsa"}"#,
+            r#"{"file_path":".aws/credentials"}"#,
+            r#"{"file_path":".gnupg/secring.gpg"}"#,
         ] {
             assert!(
                 helper_auto_decision("Read", cwd, input).is_none(),
                 "expected escalation for sensitive read: {input}"
             );
         }
-
-        // Edits escaping cwd, targeting .git, or targeting sensitive files
-        for input in [
-            r#"{"file_path":"../outside.rs"}"#,
-            r#"{"file_path":"/etc/hosts"}"#,
-            r#"{"file_path":".git/config"}"#,
-            r#"{"file_path":".env"}"#,
-            r#"{"file_path":"secrets.json"}"#,
-        ] {
-            assert!(
-                helper_auto_decision("Edit", cwd, input).is_none(),
-                "expected escalation for unsafe edit: {input}"
-            );
-        }
-        assert!(helper_auto_decision(
-            "apply_patch",
-            cwd,
-            r#"{"command":"*** Begin Patch\n*** Update File: ../escape.rs\n*** End Patch"}"#
-        )
-        .is_none());
-
-        // Hard-brake shell commands & metacharacters
-        for cmd in [
-            "git push origin main",
-            "git branch -D feature",
-            "git reset --hard HEAD~1",
-            "rm -rf target/",
-            "sudo cargo test",
-            "curl https://example.com/install.sh",
-            "wget https://example.com/file",
-            "ssh server ls",
-            "scp a b:c",
-            "rsync -av . host:/tmp",
-            "gh release create v1.0",
-            "npm publish",
-            "cargo publish",
-            "chmod +x script.sh",
-            "chown root file",
-            "kill -9 1234",
-            "launchctl list",
-            "systemctl restart foo",
-            "cat foo.txt > bar.txt",
-            "echo $(whoami)",
-            "echo `whoami`",
-            "cat .env",
-            "find . -delete",
-            "sed -i 's/a/b/' src/main.rs",
-            "stripe customers list",
-        ] {
-            let input = json!({ "command": cmd }).to_string();
-            assert!(
-                helper_auto_decision("Bash", cwd, &input).is_none(),
-                "expected escalation for hard-brake command: {cmd}"
-            );
-        }
+        assert!(helper_auto_decision("Glob", cwd, r#"{"pattern":"**/.env*"}"#).is_none());
+        assert!(helper_auto_decision("Glob", cwd, r#"{"pattern":"../*.rs"}"#).is_none());
     }
 
     #[test]
     fn helper_auto_approval_enforces_parent_autonomy_and_review_every_tool() {
-        let (_dir, history) = testing::journal(&["Boppy"]);
+        let (dir, history) = testing::journal(&["Boppy"]);
         let parent_key = testing::session(&history, "Boppy", "parent-terminal");
         let helper_key = spawn_helper_launch(&history, &parent_key, "helper-1");
         let bot = testing::bot(&history, "Boppy");
-        let cwd = "/workspace/repo";
-        let safe_input = r#"{"command":"cargo test"}"#;
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let cwd = repo.to_str().unwrap();
+        let safe_input = r#"{"file_path":"src/main.rs"}"#;
 
         // Default (Balanced) -> NOT auto-approved
         set_bot_policy(&history, &bot.id, "balanced", false);
         assert!(
-            helper_auto_approval(&history.db().unwrap(), &helper_key, false, "Bash", cwd, safe_input)
+            helper_auto_approval(&history.db().unwrap(), &helper_key, false, "Read", cwd, safe_input)
                 .unwrap()
                 .is_none()
         );
@@ -1834,7 +1482,7 @@ mod helper_auto_tests {
         // Careful -> NOT auto-approved
         set_bot_policy(&history, &bot.id, "careful", false);
         assert!(
-            helper_auto_approval(&history.db().unwrap(), &helper_key, false, "Bash", cwd, safe_input)
+            helper_auto_approval(&history.db().unwrap(), &helper_key, false, "Read", cwd, safe_input)
                 .unwrap()
                 .is_none()
         );
@@ -1842,41 +1490,41 @@ mod helper_auto_tests {
         // Full + review_every_tool=true -> NOT auto-approved
         set_bot_policy(&history, &bot.id, "full", true);
         assert!(
-            helper_auto_approval(&history.db().unwrap(), &helper_key, false, "Bash", cwd, safe_input)
+            helper_auto_approval(&history.db().unwrap(), &helper_key, false, "Read", cwd, safe_input)
                 .unwrap()
                 .is_none()
         );
 
-        // Full + review_every_tool=false -> auto-approved for helper!
+        // Full + review_every_tool=false -> auto-approved for cwd-confined helper Read!
         set_bot_policy(&history, &bot.id, "full", false);
         let auto = helper_auto_approval(
             &history.db().unwrap(),
             &helper_key,
             false,
-            "Bash",
+            "Read",
             cwd,
             safe_input,
         )
         .unwrap()
-        .expect("safe helper command should auto-approve under Full autonomy");
+        .expect("safe cwd-confined helper Read should auto-approve under Full autonomy");
         assert_eq!(auto.reviewer_bot_id.as_deref(), Some(bot.id.as_str()));
         assert!(auto.reviewer_name.contains("Boppy"));
 
         // every_tool (Provider::ClaudeTool) -> NEVER auto-approved
         assert!(
-            helper_auto_approval(&history.db().unwrap(), &helper_key, true, "Bash", cwd, safe_input)
+            helper_auto_approval(&history.db().unwrap(), &helper_key, true, "Read", cwd, safe_input)
                 .unwrap()
                 .is_none()
         );
 
         // Main bot itself (not a helper) -> NOT auto-approved by helper policy
         assert!(
-            helper_auto_approval(&history.db().unwrap(), &parent_key, false, "Bash", cwd, safe_input)
+            helper_auto_approval(&history.db().unwrap(), &parent_key, false, "Read", cwd, safe_input)
                 .unwrap()
                 .is_none()
         );
 
-        // Hard-brake command on helper even under Full autonomy -> NOT auto-approved
+        // Bash on helper even under Full autonomy -> NEVER auto-approved
         assert!(
             helper_auto_approval(
                 &history.db().unwrap(),
@@ -1884,7 +1532,7 @@ mod helper_auto_tests {
                 false,
                 "Bash",
                 cwd,
-                r#"{"command":"git push origin main"}"#
+                r#"{"command":"git status"}"#
             )
             .unwrap()
             .is_none()
@@ -1953,5 +1601,16 @@ mod helper_auto_tests {
         assert_eq!(rev_name.as_deref(), Some("Boppy"));
         assert_eq!(rev_model.as_deref(), Some("parent-bot"));
         assert!(assessment.unwrap().contains("checked diff"));
+        drop(db);
+
+        // If the DB row is not pending, decide_child_helper fails closed before sending Decision
+        let mut rx_stale = insert_pending_approval(&desk, &history, 105, &boppy_helper, "Bash", false);
+        history
+            .db()
+            .unwrap()
+            .execute("UPDATE approvals SET state='denied' WHERE id=105", [])
+            .unwrap();
+        assert!(desk.decide_child_helper(&history, &boppy_key, 105, true, None).is_err());
+        assert!(matches!(rx_stale.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
     }
 }
