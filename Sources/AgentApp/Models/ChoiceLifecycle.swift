@@ -52,7 +52,8 @@ enum ChoiceLifecycle {
     static let feedWindow: TimeInterval = 3 * 24 * 60 * 60
 
     /// What the person sends to ask an out-of-date question again.
-    static func askAgainText(_ question: String) -> String { "Is this still relevant? \(question)" }
+    static let askAgainPrefix = "Is this still relevant?"
+    static func askAgainText(_ question: String) -> String { "\(askAgainPrefix) \(question)" }
 
     /// On the reply row: the server's state of its card `key` (`picked.3`), as "state\taskedMs\tnote\treason\tseenMs"
     /// (`seenMs`: when the feed last said so).
@@ -156,11 +157,21 @@ enum ChoiceLifecycle {
     }
 
     /// Whether the person typed this row: not a row the app sends for them, and not any card's button (a choice, a
-    /// multiple choice, a choice read from the bot's words, a draft's Send, a Page draft's decision, "Ask again").
-    /// The server's rule is `card_life::typed`.
+    /// multiple choice, a choice read from the bot's words, a draft's Send, a Page draft's decision, "Ask again",
+    /// or a server-sent default). The server's rule is `card_life::typed`.
     static func personTyped(_ row: ChatMessage) -> Bool {
-        OpenCardIndex.personWrote(row) && row.metadata[ChoiceReply.cardKey] == nil && row.metadata[askAgainKey] == nil
-            && !row.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trimmed = row.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        return OpenCardIndex.personWrote(row) && row.metadata[ChoiceReply.cardKey] == nil
+            && row.metadata[askAgainKey] == nil && row.metadata[ChoiceReply.automaticKey] == nil
+            && !trimmed.isEmpty && !trimmed.hasPrefix(askAgainPrefix)
+    }
+
+    /// An older store's click on a sibling choice card of `source`, linked to `source.id` without `ChoiceReply.cardKey`.
+    private static func isLegacySiblingPick(_ row: ChatMessage, of source: ChatMessage, excluding key: String) -> Bool {
+        guard row.replyToID == source.id, row.metadata[ChoiceReply.cardKey] == nil else { return false }
+        return source.metadata.contains { metaKey, value in
+            metaKey != key && metaKey.hasPrefix("picked.") && value == row.content
+        }
     }
 
     /// A question as both sides name it: `sameQuestion`, and a card with no question of its own by its options
@@ -191,8 +202,9 @@ enum ChoiceLifecycle {
     /// from the chat). When unsure, the card stays open:
     /// - answered by a click on it;
     /// - replaced by a later card of the same bot with the same question and options;
-    /// - answered in chat only when the person wrote to the bot after the card's reply and before the bot's next
-    ///   reply, and that reply exists (a click on another card, "Ask again" and rows the app sends are not writing);
+    /// - answered in chat as soon as the person writes to the bot after the card's reply and before the bot's next
+    ///   reply, including while queued or waiting for a reply (a click on another card, "Ask again" and rows the app
+    ///   sends are not writing);
     /// - out of date after a day. Sleep never closes a card: only the server says a session ended.
     static func local(_ source: ChatMessage, key: String, messages: [ChatMessage], position: Int,
                       now: Date) -> ChoiceClosure? {
@@ -208,7 +220,9 @@ enum ChoiceLifecycle {
         for row in messages.dropFirst(position + 1) {
             if row.role == .user {
                 if row.replyToID == source.id, row.metadata[ChoiceReply.cardKey] == key { return .answered }
-                if !replied, toBot(row), personTyped(row) { wrote = true }
+                if !replied, toBot(row), personTyped(row), !isLegacySiblingPick(row, of: source, excluding: key) {
+                    wrote = true
+                }
                 continue
             }
             guard fromBot(row), !row.isStreaming else { continue }
@@ -219,20 +233,20 @@ enum ChoiceLifecycle {
                 if wrote { return .answeredInChat }
             }
         }
+        if wrote { return .answeredInChat }
         let posted = ChoiceFallback.posted(source)
         if now.timeIntervalSince(posted) >= maxAge { return .outOfDate(asked: posted) }
         return nil
     }
 
-    /// Card `key` of `source`: a click answers it at once; otherwise the server decides where it said something, and
-    /// the chat's own rules where it did not. A card the server reports open is never shown out of date.
+    /// Card `key` of `source`: a click or a typed reply in chat closes it at once, even before the server reports
+    /// back; otherwise the server decides where it said something, and the chat's own rules where it did not.
+    /// A card the server reports open is never shown out of date.
     static func closure(_ source: ChatMessage, key: String, messages: [ChatMessage], position: Int, now: Date) -> ChoiceClosure? {
         if source.metadata[key] != nil { return .answered }
-        let clicked = { messages.dropFirst(position + 1).contains { $0.role == .user && $0.replyToID == source.id && $0.metadata[ChoiceReply.cardKey] == key } }
         switch serverVerdict(source, key: key, now: now) {
         case .closed(let closure): return closure
-        case .open: return clicked() ? .answered : nil
-        case .staleOpen:
+        case .open, .staleOpen:
             let local = local(source, key: key, messages: messages, position: position, now: now)
             if case .outOfDate = local { return nil }
             return local
