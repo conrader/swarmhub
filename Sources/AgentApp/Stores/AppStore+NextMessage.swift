@@ -186,11 +186,20 @@ extension AppStore {
 
     private func checkPromptQueue(_ next: QueuedNextMessage, bot: Bot, serverID: String) {
         guard turns.checkingPromptQueues.insert(next.id).inserted else { return }
+        let isRetry = !promptQueueChecked.insert(next.id).inserted
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            if isRetry {
+                try? await Task.sleep(for: .seconds(2))
+            }
             guard let self else { return }
             // Re-enter the normal drain, which only dispatches claims still in the queue.
-            defer { turns.checkingPromptQueues.remove(next.id); sendQueuedNextMessage() }
+            defer {
+                turns.checkingPromptQueues.remove(next.id)
+                if !turns.nextMessages.contains(where: { $0.id == next.id }) {
+                    promptQueueChecked.remove(next.id)
+                }
+                sendQueuedNextMessage()
+            }
             guard turns.nextMessages.contains(where: { $0.id == next.id }) else { return }
             guard bots.contains(bot) else {
                 turns.nextMessages.removeAll { $0.id == next.id }
@@ -230,6 +239,7 @@ extension AppStore {
                 guard agent.status?.state == "idle" || agent.status?.state == "done" else { return }
             }
             TurnWaitCopy.clearDestination(of: next.bubble)
+            promptQueueChecked.remove(next.id)
         }
     }
 

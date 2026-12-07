@@ -340,3 +340,41 @@ private func ackPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     try await Task.sleep(for: .milliseconds(200))
     #expect(ackPosts(bridge).isEmpty)
 }
+
+@Test func forwardWaitIsTightenedTo1200ms() {
+    #expect(QuickAck.forwardWait == .milliseconds(1200))
+}
+
+@Test @MainActor func aSteeredBurstDispatchesImmediatelyAndAttachesQuickAckAsynchronously() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "working"
+    bridge.codexSteer = true
+    bridge.holds = { $0.hasSuffix("First question") }
+    let (store, bot) = try ackStore(bridge)
+    store.burstQuiet = .zero
+    #expect(store.send(text: "First question"))
+    try await waitUntil(timeout: .seconds(5)) { store.turn(in: bot)?.steerAvailable == true && ackPosts(bridge).count == 1 }
+
+    bridge.ackDelay = .milliseconds(400)
+    store.forwardWait = .seconds(5)
+    store.burstQuiet = .milliseconds(50)
+    let started = ContinuousClock.now
+    #expect(store.send(text: "Also check the build script"))
+    try await waitUntil(timeout: .seconds(5)) { bridge.sent.contains { $0.route == "steer" } }
+    #expect(ContinuousClock.now - started < .milliseconds(350), "steer must not block on ack or forwardWait")
+    #expect(store.turns.pendingFlushes[bot.id] == nil)
+    let steered = try #require(bot.messages.last { $0.role == .user })
+    #expect(steered.metadata[QuickAckKey.forwarded] == nil)
+    try await waitUntil(timeout: .seconds(5)) { steered.metadata[QuickAckKey.sentence] == ackLine }
+    #expect(steered.metadata[QuickAckKey.forwarded] == nil)
+
+    bridge.liveNames.forEach { bridge.setState("idle", for: $0) }
+    bridge.release("Done.")
+    try await waitUntil(timeout: .seconds(10)) { store.runningTurns.isEmpty }
+
+    // Once the turn has settled, a late quick-ack for a steered row is not attached.
+    let late = ChatMessage(role: .user, content: "too late", metadata: [SteerKey.steer: "delivered"])
+    bot.messages.append(late)
+    store.storeAcknowledgement(ackLine, on: late, bot: bot)
+    #expect(late.metadata[QuickAckKey.sentence] == nil)
+}
