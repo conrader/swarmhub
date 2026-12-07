@@ -31,6 +31,12 @@ export const EXTRA_TOOLS = [
           description:
             "Optional saved username or email to select when multiple saved logins exist for this origin.",
         },
+        tab: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "Optional 0-based tab index to target. Omit to target the currently active/selected browser tab.",
+        },
       },
       additionalProperties: false,
     },
@@ -438,8 +444,12 @@ export function startMcpProxy(options = {}) {
 
       if (name === "browser_fill_saved_login") {
         const username = typeof toolArgs.username === "string" ? toolArgs.username : "";
+        const payload = { username };
+        if (toolArgs.tab !== undefined && toolArgs.tab !== null) {
+          payload.tab = toolArgs.tab;
+        }
         try {
-          const res = await postControl(controlPort, "/fill-saved-login", { username }, 12000);
+          const res = await postControl(controlPort, "/fill-saved-login", payload, 12000);
           const formatted = formatFillSavedLoginResult(res);
           sendToolResult(msg.id, formatted.text, formatted.isError);
         } catch (err) {
