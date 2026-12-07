@@ -14,6 +14,7 @@ struct ChatView: View {
     @FocusState private var typing: Bool
 
     private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
+    private var heldBurst: MobileStore.HeldBurst? { connection == store.connectionID ? store.heldBursts[bot.id] : nil }
 
     private func syncDraftToStore(immediately: Bool) {
         draftSyncTask?.cancel()
@@ -26,7 +27,7 @@ struct ChatView: View {
     var body: some View {
         VStack(spacing: 0) {
             Group {
-                if chat.lines.isEmpty && chat.before == nil {
+                if chat.lines.isEmpty && chat.before == nil && heldBurst == nil {
                     if let problem = chat.problem {
                         ContentUnavailableView {
                             Label("Couldn’t load messages", systemImage: "exclamationmark.triangle")
@@ -41,6 +42,7 @@ struct ChatView: View {
                 } else {
                     ChatTranscriptView(chat: chat,
                                        draftIsEmpty: draft.isEmpty,
+                                       heldBurst: heldBurst,
                                        loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
                                        answer: { option, choices in Task { await store.answer(option, to: choices, from: bot, in: connection) } },
                                        restore: { restored in
@@ -51,7 +53,19 @@ struct ChatView: View {
                                            store.setDraft(restored, for: bot, in: connection, immediately: false)
                                        },
                                        allowAnotherSend: { store.allowAnotherSend($0, for: bot, in: connection) },
-                                       dismissSendFailure: { store.dismissSendFailure($0, for: bot, in: connection) })
+                                       dismissSendFailure: { store.dismissSendFailure($0, for: bot, in: connection) },
+                                       sendHeldNow: { store.flushHeldBurst(for: bot.id) },
+                                       cancelHeld: {
+                                           guard let cancelled = store.cancelHeldBurst(for: bot.id) else { return }
+                                           draftSyncTask?.cancel()
+                                           draftSyncTask = nil
+                                           let combined = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                               ? cancelled
+                                               : cancelled + "\n" + draft
+                                           draft = combined
+                                           lastSyncedDraft = combined
+                                           store.setDraft(combined, for: bot, in: connection, immediately: false)
+                                       })
                         .id(chat.session)
                 }
             }
@@ -64,13 +78,18 @@ struct ChatView: View {
         }
         .onDisappear {
             syncDraftToStore(immediately: false)
+            store.flushHeldBurst(for: bot.id)
         }
         .onChange(of: phase) { _, next in
             if next != .active {
                 syncDraftToStore(immediately: true)
+                store.flushHeldBurst(for: bot.id)
             }
         }
         .onChange(of: draft) { _, next in
+            if connection == store.connectionID {
+                store.noteComposerTyping(for: bot.id, hasDraft: !next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
             guard next != lastSyncedDraft else { return }
             draftSyncTask?.cancel()
             draftSyncTask = Task {
@@ -144,8 +163,13 @@ struct ChatView: View {
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
                     .accessibilityIdentifier("chat.input")
                 Button {
+                    let text = draft
                     syncDraftToStore(immediately: false)
-                    store.submit(draft, to: bot, in: connection)
+                    store.submit(text, to: bot, in: connection)
+                    if connection == store.connectionID, store.chats[bot.id]?.draft.isEmpty == true, !draft.isEmpty {
+                        draft = ""
+                        lastSyncedDraft = ""
+                    }
                 } label: {
                     Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
                 }
@@ -155,6 +179,69 @@ struct ChatView: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(.bar)
+    }
+}
+
+/// Subtle held-burst bubble(s) shown at the bottom of the transcript during the post-send grace window.
+struct HeldBurstView: View, Equatable {
+    let burst: MobileStore.HeldBurst
+    let canSendNow: Bool
+    let sendNow: (() -> Void)?
+    let canCancel: Bool
+    let cancel: (() -> Void)?
+
+    init(burst: MobileStore.HeldBurst, sendNow: (() -> Void)? = nil, cancel: (() -> Void)? = nil) {
+        self.burst = burst
+        self.canSendNow = sendNow != nil
+        self.sendNow = sendNow
+        self.canCancel = cancel != nil
+        self.cancel = cancel
+    }
+
+    nonisolated static func == (lhs: HeldBurstView, rhs: HeldBurstView) -> Bool {
+        lhs.burst == rhs.burst
+            && lhs.canSendNow == rhs.canSendNow
+            && lhs.canCancel == rhs.canCancel
+    }
+
+    private var statusText: String {
+        burst.isComposingFollowUp ? "Waiting while you type…" : "Sending in a moment…"
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            ForEach(Array(burst.lines.enumerated()), id: \.offset) { _, text in
+                Text(text)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.accentColor.opacity(0.45), in: RoundedRectangle(cornerRadius: 16))
+                    .foregroundStyle(.white)
+            }
+            HStack(spacing: 10) {
+                Text(statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("chat.heldStatus")
+                if let sendNow {
+                    Button("Send now", action: sendNow)
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityIdentifier("chat.heldSendNow")
+                }
+                if let cancel {
+                    Button("Cancel", action: cancel)
+                        .font(.caption)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("chat.heldCancel")
+                }
+            }
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, 40)
     }
 }
 

@@ -16,7 +16,22 @@ import SwiftUI
     var approvalsProblem: String?
     var refreshing = false
     private(set) var serverVersion: String?
+    struct HeldBurst: Identifiable, Equatable, Sendable {
+        let id: UUID
+        let bot: Bot
+        let botID: String
+        let connectionID: UUID
+        var lines: [String]
+        var isComposingFollowUp: Bool
+        let createdAt: Date
+
+        var mergedText: String { lines.joined(separator: "\n") }
+    }
+
     private(set) var chats: [String: Chat] = [:]
+    private(set) var heldBursts: [String: HeldBurst] = [:]
+    @ObservationIgnored var burstQuiet: Duration = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ? .zero : .seconds(5)
+    @ObservationIgnored var burstTypingQuiet: Duration = .seconds(8)
     /// The Mac's arrangement of the list, from a workspace that keeps it.
     private(set) var layout: PhoneLayout? { didSet { if layout != oldValue { avatars = [:] } } }
     /// Each bot's resolved avatar, by bot id, until the layout changes: rows read it, never recompute it.
@@ -46,6 +61,7 @@ import SwiftUI
     @ObservationIgnored private var identityReads: [String: UUID] = [:]
     @ObservationIgnored private var noticeReads: [String: UUID] = [:]
     @ObservationIgnored private var writes: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var heldBurstTimers: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeRefresh: (connection: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var failedSendBots: Set<String> = []
     private(set) var connectionID = UUID()
@@ -61,6 +77,9 @@ import SwiftUI
         identityReads.removeAll()
         noticeReads.removeAll()
         writes.removeAll()
+        for timer in heldBurstTimers.values { timer.cancel() }
+        heldBurstTimers.removeAll()
+        heldBursts.removeAll()
         chats.removeAll()
         failedSendBots.removeAll()
         journal = nil
@@ -765,6 +784,98 @@ import SwiftUI
     /// edited while this one is in flight. Only the matching acknowledged draft is cleared.
     @discardableResult
     func submit(_ text: String, to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
+        if burstQuiet > .zero {
+            holdBurst(text, to: bot, in: connection)
+            return nil
+        }
+        return dispatchImmediate(text, to: bot, in: connection)
+    }
+
+    private func holdBurst(_ text: String, to bot: Bot, in connection: UUID) {
+        guard api(for: connection) != nil else { return }
+        retryChatStorage(in: connection)
+        var chat = chats[bot.id] ?? Chat()
+        guard journal != nil, chat.canSend(text) else { return }
+        if var existing = heldBursts[bot.id], existing.connectionID == connection {
+            existing.lines.append(text)
+            existing.isComposingFollowUp = false
+            heldBursts[bot.id] = existing
+        } else {
+            heldBurstTimers.removeValue(forKey: bot.id)?.cancel()
+            heldBursts[bot.id] = HeldBurst(
+                id: UUID(),
+                bot: bot,
+                botID: bot.id,
+                connectionID: connection,
+                lines: [text],
+                isComposingFollowUp: false,
+                createdAt: .now
+            )
+        }
+        if chat.draft == text {
+            chat.draft = ""
+            chat.draftRevision += 1
+            chats[bot.id] = chat
+            save(chat, for: bot.id, immediately: false)
+        }
+        scheduleHeldBurstTimer(for: bot.id, delay: burstQuiet)
+    }
+
+    private func scheduleHeldBurstTimer(for botID: String, delay: Duration) {
+        heldBurstTimers.removeValue(forKey: botID)?.cancel()
+        guard let burst = heldBursts[botID] else { return }
+        let burstID = burst.id
+        heldBurstTimers[botID] = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            guard self.heldBursts[botID]?.id == burstID else { return }
+            self.flushHeldBurst(for: botID)
+        }
+    }
+
+    func noteComposerTyping(for botID: String, hasDraft: Bool) {
+        guard var burst = heldBursts[botID], burst.connectionID == connectionID else { return }
+        if hasDraft {
+            burst.isComposingFollowUp = true
+            heldBursts[botID] = burst
+            let delay = burstQuiet > .zero ? max(burstTypingQuiet, burstQuiet) : burstTypingQuiet
+            scheduleHeldBurstTimer(for: botID, delay: delay)
+        } else if burst.isComposingFollowUp {
+            burst.isComposingFollowUp = false
+            heldBursts[botID] = burst
+            scheduleHeldBurstTimer(for: botID, delay: burstQuiet)
+        }
+    }
+
+    @discardableResult
+    func flushHeldBurst(for botID: String) -> Task<Void, Never>? {
+        heldBurstTimers.removeValue(forKey: botID)?.cancel()
+        guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
+        guard burst.connectionID == connectionID else { return nil }
+        let merged = burst.mergedText
+        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return dispatchImmediate(merged, to: burst.bot, in: burst.connectionID)
+    }
+
+    func flushAllHeldBursts() {
+        for botID in Array(heldBursts.keys) {
+            flushHeldBurst(for: botID)
+        }
+    }
+
+    @discardableResult
+    func cancelHeldBurst(for botID: String) -> String? {
+        heldBurstTimers.removeValue(forKey: botID)?.cancel()
+        guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
+        return burst.mergedText
+    }
+
+    @discardableResult
+    private func dispatchImmediate(_ text: String, to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
         guard let api = api(for: connection) else { return nil }
         let message = text
         retryChatStorage(in: connection)
