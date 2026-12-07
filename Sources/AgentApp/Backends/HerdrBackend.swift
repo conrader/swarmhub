@@ -352,7 +352,8 @@ struct HerdrBackend: AgentBackend {
                                                                partial: { continuation.yield(.replace($0)) }, live: { backend.onLive?($0, name == backend.agentName ? nil : name) },
                                                                published: { result in
                                                                    if let serverID = backend.serverID { continuation.yield(.published(serverID, result)) }
-                                                               })
+                                                               },
+                                                               steps: { continuation.yield(.steps($0)) })
                     for (source, handoff, attached) in context.included {
                         source.delivered?(HerdrHandoffReceipt(launch: backend.launch(of: turn), handoff: handoff, withFiles: attached))
                     }

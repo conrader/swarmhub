@@ -413,12 +413,30 @@ struct HerdrClient: Sendable {
         try await historyPage(core: core, address: address, createdMs: createdMs).items
     }
 
-    /// What a running turn shows before its reply is saved: the reply so far, when the template publishes one, and
-    /// the launch's newest tool calls. An older bridge sends no `tools`.
-    func preview(core: String, address: String, createdMs: UInt64) async throws -> (draft: String?, tools: [ToolCall]) {
-        struct Preview: Decodable { struct Draft: Decodable { let text: String }; let draft: Draft?; let tools: [ToolCall]? }
+    struct Preview: Decodable, Sendable, Equatable {
+        struct Draft: Decodable, Sendable, Equatable { let text: String }
+        let draft: Draft?
+        let tools: [ToolCall]?
+        let steps: [HerdrTodoStep]?
+    }
+
+    /// What a running turn shows before its reply is saved: the reply so far, when the template publishes one,
+    /// the launch's newest tool calls, and the live checklist steps. Older bridges omit `tools` and `steps`.
+    func preview(core: String, address: String, createdMs: UInt64) async throws -> (draft: String?, tools: [ToolCall], steps: [HerdrTodoStep]) {
         let preview: Preview = try await get("/api/history/\(core)/\(address)/\(createdMs)/draft")
-        return (preview.draft?.text, preview.tools ?? [])
+        return (preview.draft?.text, preview.tools ?? [], preview.steps ?? [])
+    }
+
+    /// Global fleet todos across all bots on this workspace server (`GET /api/fleet/todos`).
+    func fleetTodos() async throws -> FleetTodosResponse {
+        let (data, status) = try await raw(request("/api/fleet/todos", method: "GET", body: nil))
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return try JSONDecoder().decode(FleetTodosResponse.self, from: data.isEmpty ? Data("{}".utf8) : data)
+    }
+
+    /// Closes an open promise for a bot (`POST /api/bots/{bot_id}/promises/{id}/close`).
+    func closePromise(botID: String, promiseID: Int, state: String = "done") async throws {
+        let _: TeamOK = try await post("/api/bots/\(botID)/promises/\(promiseID)/close", ["state": state])
     }
 
     /// `projects`: the ids of the projects on other servers the new agent may use (`HerdrProjects.swift`). The bridge
@@ -1000,7 +1018,8 @@ struct HerdrClient: Sendable {
 
     func replyWithActivity(to turn: Turn, quietLimit: Duration = .seconds(45), status: @Sendable (HerdrTurnStatus) -> Void,
                            tool: @Sendable (ToolCall, Bool) -> Void, partial: @Sendable (String) -> Void,
-                           live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?, replyToId: Int?, replyToExcerpt: String?) {
+                           live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in },
+                           steps onSteps: @Sendable ([HerdrTodoStep]) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?, replyToId: Int?, replyToExcerpt: String?) {
         var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit,
                                         program: turn.program, starting: turn.starting, submittedText: turn.submittedText)
         follower.priorSpendRefusals = turn.priorSpendRefusals
@@ -1009,6 +1028,7 @@ struct HerdrClient: Sendable {
                 switch step {
                 case .status(let now): status(now)
                 case .tool(let call, let isNew): tool(call, isNew)
+                case .checklist(let items): onSteps(items)
                 case .partial(let text): partial(text)
                 case .published(let result): published(result)
                 }
@@ -1048,7 +1068,7 @@ struct HerdrClient: Sendable {
                 onRows(polledRows)
                 follower.take(rows: polledRows)
                 // The preview is a convenience: a failed read never ends the turn.
-                if let seen = try? await preview(core: turn.core, address: turn.address, createdMs: turn.createdMs) { follower.take(tools: seen.tools); follower.take(draftText: seen.draft) }
+                if let seen = try? await preview(core: turn.core, address: turn.address, createdMs: turn.createdMs) { follower.take(tools: seen.tools); follower.take(draftText: seen.draft); follower.take(steps: seen.steps) }
                 // A message steered into the turn is one more task. The agent may answer it within the same reply, or queue
                 // it and answer it right after: then a second reply follows, and the turn's text is both.
                 let saved = follower.judgeSaved(now: clock.now)

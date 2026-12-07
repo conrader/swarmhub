@@ -62,6 +62,7 @@ extension AppStore {
         // What the agent's server says the turn is waiting for; it goes with the reply into each new part.
         var agentStatus: String?
         let bufferID = group == nil ? bot.id : assistant.id
+        if group == nil { liveSteps.removeValue(forKey: bot.id) }
         // A token, tool or status event redraws the chat it changed (and, in a group, the member's sidebar row), not
         // every view of the store; the reply row publishes its own properties.
         func chatChanged() {
@@ -202,6 +203,15 @@ extension AppStore {
                 activity.apply(tool, at: now(), textOffset: owner.content.utf16.count)
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
                 if activity.total > 0 { owner.activity = activity; chatChanged() }
+            case .steps(let steps):
+                if group == nil {
+                    if steps.isEmpty {
+                        liveSteps.removeValue(forKey: bot.id)
+                    } else {
+                        liveSteps[bot.id] = steps
+                    }
+                    chatChanged()
+                }
             case .accepted(let receipt):
                 if let taskID = receipt.taskID,
                    let userID = assistant.metadata[TurnKey.forUser],
@@ -251,8 +261,12 @@ extension AppStore {
         assistant.metadata["status"] = nil; assistant.metadata[TurnKey.reconnecting] = nil; assistant.metadata[TurnKey.agent] = nil
         herdrTurnStatus(nil, for: bot, in: conversation as? GroupChat)
         if var activity = assistant.activity { activity.finish(at: now()); assistant.activity = activity }
-        if assistant.turnState == .stopped { return TurnOutcome.classify(.stoppedByUser) }
+        if assistant.turnState == .stopped {
+            if conversation === bot { liveSteps.removeValue(forKey: bot.id) }
+            return TurnOutcome.classify(.stoppedByUser)
+        }
         let outcome = TurnOutcome.classify(end)
+        if conversation === bot, outcome.state == .finished { liveSteps.removeValue(forKey: bot.id) }
         if outcome.state != .incomplete || outcome.why == "error" { assistant.deliveryReceipt = nil }
         assistant.turnState = outcome.state
         assistant.metadata[TurnKey.why] = outcome.state == .finished ? nil : outcome.why
