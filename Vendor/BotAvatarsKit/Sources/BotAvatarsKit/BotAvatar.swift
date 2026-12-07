@@ -93,6 +93,7 @@ private struct BotAvatarBody: View {
     var body: some View {
         let size = props.size
         let full = size * BOT_AVATAR_OVERSCAN
+        let needsGeometry = stage != nil || (props.interactive && props.gaze == nil)
         Color.clear
             .frame(width: size, height: size)
             .overlay {
@@ -104,26 +105,48 @@ private struct BotAvatarBody: View {
                         .allowsHitTesting(false)
                 }
             }
-            .background(GeometryReader { g in
-                let global = g.frame(in: .global)
-                let local = stage.map { g.frame(in: .named($0.spaceName)) } ?? .zero
-                Color.clear
-                    .onAppear { model.globalFrame = global; stage?.register(model, frame: local) }
-                    .onChange(of: global) { _, f in model.globalFrame = f }
-                    .onChange(of: local) { _, f in stage?.register(model, frame: f) }
-                    .onDisappear { stage?.unregister(model) }
-            })
-            .contentShape(Rectangle())
-            .onTapGesture { if props.interactive && !props.paused { model.sim.poke() } }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                    .onChanged { v in if props.interactive { BotAvatarPointer.shared.location = v.location } }
-                    .onEnded { _ in BotAvatarPointer.shared.location = nil }
-            )
+            // TORVLI: (g) attach GeometryReader only when needed (stage or interactive pointer-tracking without gaze) to avoid per-row scroll overhead.
+            .background {
+                if needsGeometry {
+                    GeometryReader { g in
+                        let global = g.frame(in: .global)
+                        let local = stage.map { g.frame(in: .named($0.spaceName)) } ?? .zero
+                        Color.clear
+                            .onAppear { model.globalFrame = global; stage?.register(model, frame: local) }
+                            .onChange(of: global) { _, f in model.globalFrame = f }
+                            .onChange(of: local) { _, f in stage?.register(model, frame: f) }
+                            .onDisappear { stage?.unregister(model) }
+                    }
+                }
+            }
+            // TORVLI: (g) attach tap/drag gestures only when interactive to avoid gesture arbitration on List rows during scroll.
+            .modifier(BotAvatarInteractionModifier(interactive: props.interactive, paused: props.paused, model: model))
             .onChange(of: props, initial: true) { _, p in model.apply(p) }
             .onDisappear { model.stop() }
             .accessibilityLabel(label)
             .accessibilityAddTraits(.isImage)
+    }
+}
+
+// TORVLI: (g) conditionally attach hit-testing and tap/drag gestures only when interactive.
+private struct BotAvatarInteractionModifier: ViewModifier {
+    let interactive: Bool
+    let paused: Bool
+    let model: BotAvatarModel
+
+    func body(content: Content) -> some View {
+        if interactive {
+            content
+                .contentShape(Rectangle())
+                .onTapGesture { if !paused { model.sim.poke() } }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                        .onChanged { v in BotAvatarPointer.shared.location = v.location }
+                        .onEnded { _ in BotAvatarPointer.shared.location = nil }
+                )
+        } else {
+            content
+        }
     }
 }
 
@@ -163,7 +186,8 @@ private struct BotAvatarCanvas: View {
     var body: some View {
         /* reading the clock's frame here makes the canvas redraw each tick */
         let frame = BotAvatarClock.shared.frame
-        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { ctx, size in
+        // TORVLI: (g) rasterize off the main thread; draw state and caches are lock-protected.
+        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: true) { ctx, size in
             model.draw(&ctx, size: size, frame: frame)
         }
     }
@@ -186,13 +210,21 @@ final class BotAvatarModel {
     private var frozen = false
     private var restOnly = false
     private var lastDrawnFrame = -1
+    // TORVLI: (h) lock-protected draw snapshot so rendersAsynchronously: true never races with main-thread apply/tick.
+    private let drawLock = NSLock()
+    private var hasDrawState = false
+    private var drawPose = BotAvatarPose()
+    private var drawCfg: BotAvatarDrawConfig
+    private var drawRunning = false
     /// CPU seconds of the last tick and the last draw, for the demo.
     private(set) var lastTick = 0.0
     private(set) var lastDraw = 0.0
 
     init() {
         sim = BotAvatarSim(seed: Double.random(in: 0..<1))
-        cfg = BotAvatarDrawConfig(type: .clover)
+        let initialCfg = BotAvatarDrawConfig(type: .clover)
+        cfg = initialCfg
+        drawCfg = initialCfg
     }
 
     func apply(_ p: BotAvatarProps) {
@@ -240,16 +272,30 @@ final class BotAvatarModel {
             warmBotAvatarPlastic(p.type, devicePx: p.size * p.scale, depth: c.depth)
         }
         if frozen || restOnly { stop() } else { start() }
+        // TORVLI: (h) publish immutable pose/config snapshot for async Canvas draws.
+        let snapshotPose = restOnly ? (p.gaze?.restPose(p.state) ?? BotAvatarPose.rest(p.state)) : sim.pose
+        drawLock.lock()
+        drawCfg = c
+        drawPose = snapshotPose
+        drawRunning = running
+        hasDrawState = true
+        drawLock.unlock()
     }
 
     private func start() {
         if running { return }
         running = true
+        drawLock.lock()
+        drawRunning = true
+        drawLock.unlock()
         BotAvatarClock.shared.subscribe(ObjectIdentifier(self)) { [weak self] dt in self?.tick(dt) }
     }
     func stop() {
         if !running { return }
         running = false
+        drawLock.lock()
+        drawRunning = false
+        drawLock.unlock()
         BotAvatarClock.shared.unsubscribe(ObjectIdentifier(self))
     }
 
@@ -271,26 +317,34 @@ final class BotAvatarModel {
             sim.setPointer(x: 0, y: 0, strength: 0)
         }
         sim.update(dt * p.speed)
+        if !restOnly {
+            drawLock.lock()
+            drawPose = sim.pose
+            drawLock.unlock()
+        }
         let cost = CFAbsoluteTimeGetCurrent() - t0
         lastTick = cost
-        BotAvatarClock.shared.stats.tickSeconds += cost
-        BotAvatarClock.shared.stats.ticks += 1
+        BotAvatarClock.shared.recordTick(cost)
     }
 
     func draw(_ ctx: inout GraphicsContext, size: CGSize, frame: Int) {
-        guard let p = props else { return }
+        drawLock.lock()
+        guard hasDrawState else { drawLock.unlock(); return }
+        let pose = drawPose
+        let cfg = drawCfg
+        let countDraw = drawRunning && frame != lastDrawnFrame
+        lastDrawnFrame = frame
+        drawLock.unlock()
         let t0 = CFAbsoluteTimeGetCurrent()
         let box = size.width / BOT_AVATAR_OVERSCAN
-        // TORVLI: retain the inward target under Reduce Motion. Live poses come directly from the rig.
-        let pose = restOnly ? (p.gaze?.restPose(p.state) ?? BotAvatarPose.rest(p.state)) : sim.pose
         drawBotAvatarFrame(&ctx, box: box, pose: pose, cfg: cfg, state: render)
         let cost = CFAbsoluteTimeGetCurrent() - t0
+        drawLock.lock()
         lastDraw = cost
-        if running && frame != lastDrawnFrame {
-            BotAvatarClock.shared.stats.drawSeconds += cost
-            BotAvatarClock.shared.stats.draws += 1
+        drawLock.unlock()
+        if countDraw {
+            BotAvatarClock.shared.recordDraw(cost)
         }
-        lastDrawnFrame = frame
     }
 }
 
