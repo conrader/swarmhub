@@ -109,15 +109,23 @@ pub(super) fn give(ctx: &Ctx<'_>, caller: &Bot, to: Option<&str>) -> rusqlite::R
     let Some(to) = to else { return give_to_by(ctx, None, &by_main) };
     let wanted = notes::line(to).to_lowercase();
     let bots = super::all(ctx.db)?;
-    let found = bots
+    let by_name: Vec<&Bot> = bots
         .iter()
-        .find(|bot| notes::line(&bot.name).to_lowercase() == wanted)
-        .or_else(|| bots.iter().find(|bot| bot.agent_name == to || bot.id == to));
-    match found {
-        Some(bot) => give_to_by(ctx, Some(bot), &by_main),
-        None => Ok(Err(format!(
-            "No bot named \"{}\" here. `bot list` shows the bots.",
-            notes::line(to).chars().take(40).collect::<String>()
+        .filter(|bot| notes::line(&bot.name).to_lowercase() == wanted)
+        .collect();
+    let matches = if !by_name.is_empty() {
+        by_name
+    } else {
+        bots.iter()
+            .filter(|bot| bot.id.eq_ignore_ascii_case(to) || bot.agent_name == to)
+            .collect()
+    };
+    let label: String = notes::line(to).chars().take(40).collect();
+    match matches.as_slice() {
+        [bot] => give_to_by(ctx, Some(bot), &by_main),
+        [] => Ok(Err(format!("No bot named \"{label}\" here. `bot list` shows the bots."))),
+        _ => Ok(Err(format!(
+            "More than one bot matches \"{label}\". Use an exact bot name or id from `bot list`."
         ))),
     }
 }

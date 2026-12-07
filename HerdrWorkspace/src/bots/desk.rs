@@ -2841,16 +2841,21 @@ mod tests {
         let (jarvis, shop) = (testing::session(&history, "Jarvis", "t7"), testing::session(&history, "Shop", "t8"));
         // Add a helper session launched by Jarvis.
         let helper_key = "helper-launch-key";
-        history
-            .db()
-            .unwrap()
-            .execute_batch(&format!(
-                "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
-                 VALUES(999,'{helper_key}','core','t99',1,'helper','task','sent','work',1);
-                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
-                 VALUES(999,'{jarvis}','sub','easy','code','default');"
-            ))
-            .unwrap();
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO journal(launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES(?1,'core','t99',1,'helper','task','sent','work',1)",
+            params![helper_key],
+        )
+        .unwrap();
+        let helper_launch = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+             VALUES(?1,?2,'sub','easy','code','default')",
+            params![helper_launch, &jarvis],
+        )
+        .unwrap();
+        drop(db);
         let set = Settings::default();
         let data = history.file().parent().unwrap();
         let run = |key: &str, ask: Ask| testing::at(&history, 1_794_830_400_000, &set, |ctx| perform(ctx, key, ask));
