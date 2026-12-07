@@ -1760,6 +1760,9 @@ mod job_delivery {
         drain(&w).await;
         assert_eq!(core.writes().len(), 1);
         assert!(core.writes()[0]["text"].as_str().unwrap().contains("Does this ask reach you?"));
+        // Finish the ask turn so the agent is idle again; lane-5 FIFO must still hold the
+        // second background outcome behind the stalled completion even while idle.
+        core.agents(vec![agent.clone()]);
         drain(&w).await;
         assert_eq!(core.writes().len(), 1, "same-lane outcome waits behind stalled completion");
         db.execute("UPDATE bot_outbox SET give_up_ms=? WHERE id IN (SELECT outbox FROM job_deliveries)",
