@@ -38,6 +38,18 @@ import AppKit
     @Published var recentInboxDecisions: [InboxDecisionReceipt] = []
     @Published var showOnlyAttention = false
     @Published var showingActivity = false
+    @Published var showingTodos = false
+    /// Live checklist steps for each bot's active turn, keyed by `bot.id`.
+    @Published var liveSteps: [UUID: [HerdrTodoStep]] = [:]
+    /// Latest `/api/fleet/todos` snapshot per server id, used for the sidebar open-count badge.
+    @Published var fleetTodosByServer: [String: FleetTodosResponse] = [:]
+
+    var fleetTodoOpenCount: Int {
+        if !fleetTodosByServer.isEmpty {
+            return fleetTodosByServer.values.reduce(0) { $0 + $1.openBadgeCount }
+        }
+        return liveSteps.values.filter { !$0.isEmpty }.count
+    }
     @Published var inspectorTerminal: TerminalBrowserRequest?
 
     func previewInInspector(_ request: TerminalBrowserRequest, fallbackBot: Bot? = nil) {

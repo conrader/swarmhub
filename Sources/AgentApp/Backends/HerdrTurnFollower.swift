@@ -6,7 +6,7 @@ import Foundation
 /// when an agent that saved nothing has gone quiet. Because it also remembers what it already reported, a turn can
 /// move from the stream to polling in the middle and no step is shown twice.
 struct HerdrTurnFollower: Sendable {
-    enum Step: Sendable, Equatable { case status(HerdrTurnStatus), tool(HerdrClient.ToolCall, isNew: Bool), partial(String), published(HerdrPublishedResult) }
+    enum Step: Sendable, Equatable { case status(HerdrTurnStatus), tool(HerdrClient.ToolCall, isNew: Bool), checklist([HerdrTodoStep]), partial(String), published(HerdrPublishedResult) }
     enum Verdict: Sendable, Equatable { case waiting, reply(String), failed(HerdrClient.Failure) }
 
     /// The newest saved row and tool call before the turn: its own are the ones after those.
@@ -26,6 +26,7 @@ struct HerdrTurnFollower: Sendable {
     private var reported: [UInt64: Bool] = [:]
     var toolCount: Int { reported.count }
     private var steps: [Step] = []
+    private var lastChecklist: [HerdrTodoStep] = []
     private var lastStatus: HerdrTurnStatus?, lastDraft = ""
     /// The agent program's name for the status lines, and whether the turn started the agent (or found it starting):
     /// until the agent shows work, such a turn is "starting", any other "delivered" (`HerdrTurnStatus.of`).
@@ -78,6 +79,14 @@ struct HerdrTurnFollower: Sendable {
             if reported[call.seq] == nil { steps.append(.tool(call, isNew: true)) } else if call.finished { steps.append(.tool(call, isNew: false)) } else { continue }
             reported[call.seq] = call.finished; began = true
         }
+    }
+
+    /// Live checklist steps for this turn, reported whenever the list changes.
+    mutating func take(steps newSteps: [HerdrTodoStep]) {
+        guard newSteps != lastChecklist else { return }
+        lastChecklist = newSteps
+        steps.append(.checklist(newSteps))
+        if !newSteps.isEmpty { began = true }
     }
 
     /// The reply so far as the polling route gives it: the text alone, or nil when there is none.
@@ -239,7 +248,7 @@ extension HerdrClient {
                     case .snapshot(let snapshot):
                         delivered = true; failures = 0
                         live(.following(true))
-                        follower.take(rows: snapshot.rows); follower.take(tools: snapshot.tools); follower.take(draft: snapshot.draft)
+                        follower.take(rows: snapshot.rows); follower.take(tools: snapshot.tools); follower.take(draft: snapshot.draft); follower.take(steps: snapshot.steps)
                         if let agent = snapshot.agent { follower.take(agent: agent) }
                         live(.helpers(snapshot.helpers))
                     case .history(let row): follower.take(rows: [row])
@@ -247,7 +256,13 @@ extension HerdrClient {
                     case .draftAppend(let id, let offset, let text):
                         // Text that does not fit what is held: connect again and take the reply so far whole.
                         if !follower.append(draft: id, offset: offset, text: text) { break connection }
-                    case .tool(let call): follower.take(tools: [call])
+                    case .tool(let call):
+                        follower.take(tools: [call])
+                        if HerdrBackend.toolName(call.tool) == "todo",
+                           let seen = try? await preview(core: turn.core, address: turn.address, createdMs: turn.createdMs) {
+                            follower.take(steps: seen.steps)
+                        }
+                    case .steps(let items): follower.take(steps: items)
                     case .agent(let agent): follower.take(agent: agent)
                     case .helpers(let helpers): live(.helpers(helpers))
                     case .end:
