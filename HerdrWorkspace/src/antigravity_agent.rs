@@ -158,6 +158,13 @@ pub(crate) fn has_running_tasks_footer(screen: &str) -> bool {
 }
 
 fn line_has_running_tasks(line: &str) -> bool {
+    let lower_line = line.to_ascii_lowercase();
+    let has_status_bar_context = line.contains('·')
+        || lower_line.contains("/tasks")
+        || lower_line.contains("for shortcuts");
+    if !has_status_bar_context {
+        return false;
+    }
     let mut prev: Option<&str> = None;
     for token in line.split_whitespace() {
         let lower = token.to_ascii_lowercase();
@@ -1036,8 +1043,9 @@ fn capture_stop(
         let prefix = format!("agy:{id}:");
         let newer_reply: bool = tx.query_row(
             "SELECT EXISTS (
-                 SELECT 1 FROM journal WHERE reply_for=?1 AND event_key GLOB ?2||'*'
-                   AND CAST(substr(event_key,length(?2)+1) AS INTEGER)>?3
+                 SELECT 1 FROM journal WHERE reply_for=?1
+                   AND substr(event_key, 1, length(?2)) = ?2
+                   AND CAST(substr(event_key, length(?2)+1) AS INTEGER) > ?3
              )",
             rusqlite::params![launch, prefix, found.index],
             |r| r.get(0),
@@ -1046,8 +1054,6 @@ fn capture_stop(
             Change::Start(id.clone(), None).save_to(&tx, launch)?;
             if let Some(report) = session {
                 Change::Report(id, report).save_to(&tx, launch)?;
-            } else {
-                tx.execute("UPDATE journal SET session_usage=NULL WHERE launch_key=?", [launch])?;
             }
         }
         tx.commit()?;
@@ -1186,7 +1192,7 @@ fn is_terminal_step_status(status: &str) -> bool {
 fn is_running_step_status(status: &str) -> bool {
     matches!(
         status.to_ascii_uppercase().as_str(),
-        "RUNNING" | "PENDING" | "IN_PROGRESS" | "WAITING" | "QUEUED"
+        "RUNNING" | "IN_PROGRESS"
     )
 }
 
@@ -1278,7 +1284,9 @@ fn task_step_index_suffix(task_id: &str) -> Option<u64> {
 /// completion notification.
 fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
     let mut active_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut completed_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut active_unnamed: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut completed_unnamed: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for line in log.lines() {
         if line.is_empty() {
             continue;
@@ -1288,12 +1296,14 @@ fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
         };
         let step_index = step["step_index"].as_u64();
         if step_index.is_some_and(|i| i > end) {
-            break;
+            continue;
         }
         let step_type = step["type"].as_str().unwrap_or("");
         if step_type == "USER_INPUT" {
             active_tasks.clear();
+            completed_tasks.clear();
             active_unnamed.clear();
+            completed_unnamed.clear();
             continue;
         }
         let status = step["status"].as_str().unwrap_or("");
@@ -1302,8 +1312,10 @@ fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
             let done_ids = extract_completed_system_task_ids(content);
             for id in &done_ids {
                 active_tasks.remove(*id);
+                completed_tasks.insert((*id).to_owned());
                 if let Some(idx) = task_step_index_suffix(id) {
                     active_unnamed.remove(&idx);
+                    completed_unnamed.insert(idx);
                 }
             }
             if !done_ids.is_empty()
@@ -1314,38 +1326,54 @@ fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
             }
             continue;
         }
-        if let Some(id) = extract_started_background_task_id(content) {
-            active_tasks.insert(id.to_owned());
-            continue;
-        }
         if matches!(step_type, "GENERIC" | "RUN_COMMAND" | "TOOL_CALL") {
-            if let Some((id, task_status)) = extract_manage_task_status(content) {
-                if is_running_step_status(task_status) {
+            if let Some(id) = extract_started_background_task_id(content) {
+                if !completed_tasks.contains(id) {
                     active_tasks.insert(id.to_owned());
-                } else if is_terminal_step_status(task_status) {
+                }
+                continue;
+            }
+            if let Some((id, task_status)) = extract_manage_task_status(content) {
+                if is_terminal_step_status(task_status) {
                     active_tasks.remove(id);
+                    completed_tasks.insert(id.to_owned());
                     if let Some(idx) = task_step_index_suffix(id) {
                         active_unnamed.remove(&idx);
+                        completed_unnamed.insert(idx);
                     }
+                } else if is_running_step_status(task_status) && !completed_tasks.contains(id) {
+                    active_tasks.insert(id.to_owned());
                 }
             }
             if is_terminal_step_status(status) {
                 if let Some(idx) = step_index {
                     active_unnamed.remove(&idx);
+                    completed_unnamed.insert(idx);
                 }
-                if let Some(id) = step["task_id"].as_str() {
+                if let Some(id) = step["task_id"].as_str().filter(|s| !s.is_empty()) {
                     active_tasks.remove(id);
+                    completed_tasks.insert(id.to_owned());
                 }
                 let lower = content.to_ascii_lowercase();
                 if lower.contains("killed") || lower.contains("cancelled") || lower.contains("canceled") {
-                    active_tasks.retain(|id| !content.contains(id.as_str()));
+                    let matched: Vec<String> = active_tasks
+                        .iter()
+                        .filter(|id| content.contains(id.as_str()))
+                        .cloned()
+                        .collect();
+                    for id in matched {
+                        active_tasks.remove(&id);
+                        completed_tasks.insert(id);
+                    }
                 }
-            } else if is_running_step_status(status)
-                || (step_type == "RUN_COMMAND" && !status.is_empty() && !is_terminal_step_status(status))
-            {
+            } else if is_running_step_status(status) {
                 if let Some(id) = step["task_id"].as_str().filter(|s| !s.is_empty()) {
-                    active_tasks.insert(id.to_owned());
-                } else if let Some(idx) = step_index {
+                    if !completed_tasks.contains(id) {
+                        active_tasks.insert(id.to_owned());
+                    }
+                } else if let Some(idx) = step_index
+                    && !completed_unnamed.contains(&idx)
+                {
                     active_unnamed.insert(idx);
                 }
             }
@@ -2225,8 +2253,55 @@ mod tests {
 
         // A new USER_INPUT resets unresolved background tasks from an earlier turn.
         let user_next = json!({"step_index":30,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Next task"});
-        let next_turn = make_log(&[user0, bg1, user_next, sync_cmd]);
+        let next_turn = make_log(&[user0.clone(), bg1, user_next, sync_cmd]);
         assert!(!has_active_background_tasks(&next_turn, 35));
+
+        // Arbitrary/unknown statuses like WAITING on RUN_COMMAND/GENERIC do NOT mark active.
+        let waiting_cmd = json!({"step_index":40,"type":"RUN_COMMAND","source":"MODEL","status":"WAITING","content":"cargo test"});
+        let unknown_cmd = json!({"step_index":41,"type":"RUN_COMMAND","source":"MODEL","status":"SKIPPED","content":"cargo test"});
+        let waiting_log = make_log(&[user0.clone(), waiting_cmd, unknown_cmd]);
+        assert!(!has_active_background_tasks(&waiting_log, 45));
+
+        // Assistant prose mentioning background task markers does NOT mark active.
+        let prose_step = json!({
+            "step_index": 50,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "The log said: Tool is running as a background task with task id: conv-1/task-50"
+        });
+        let prose_log = make_log(&[user0.clone(), prose_step]);
+        assert!(!has_active_background_tasks(&prose_log, 55));
+
+        // Out-of-order manage_task RUNNING after completion does NOT re-activate a completed task ID.
+        let completed_first = json!({
+            "step_index": 60,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "content": "[Message] sender=conv-1/task-60 content=Task id \"conv-1/task-60\" finished with result: ok"
+        });
+        let stale_running = json!({
+            "step_index": 61,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "Task: conv-1/task-60\nStatus: RUNNING\n"
+        });
+        let ooo_log = make_log(&[user0.clone(), completed_first, stale_running]);
+        assert!(!has_active_background_tasks(&ooo_log, 65));
+
+        // Non-monotonic step_index (> end followed by <= end) still processes the <= end step.
+        let future_step = json!({"step_index": 99, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "later"});
+        let active_before_end = json!({
+            "step_index": 70,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "content": "Tool is running as a background task with task id: conv-1/task-70"
+        });
+        let non_mono = make_log(&[user0, future_step, active_before_end]);
+        assert!(has_active_background_tasks(&non_mono, 75));
     }
 
     #[test]
@@ -2367,22 +2442,25 @@ mod tests {
     #[test]
     fn has_running_tasks_footer_detects_live_task_counts_in_footer_only() {
         for active in [
-            "1 task(s)",
-            "2 task(s)",
+            "auto · Gemini 4 Neon · medium · 1 task(s) · /tasks",
+            "2 task(s) · /tasks",
+            "1 task(s) for shortcuts",
             "⏵ 1 task(s) · esc to interrupt\n>",
             "Done waiting\nrunning · 12 task(s)\n>",
-            "status (3 task(s))\n>",
         ] {
             assert!(has_running_tasks_footer(active), "expected active footer for {active:?}");
         }
         for inactive in [
             "",
-            "0 task(s)",
-            "no task(s)",
+            "3 task(s)",
+            "We have 3 task(s) remaining in the backlog.",
+            "status (3 task(s))\n>",
+            "0 task(s) · /tasks",
+            "no task(s) · /tasks",
             "1 artifact · /artifact to review\n>",
-            "1 task(s)foo",
-            "foo1 task(s)",
-            "1 task(s)\nline1\nline2\nline3\nline4\nline5\nline6\n>",
+            "1 task(s)foo · /tasks",
+            "foo1 task(s) · /tasks",
+            "auto · 1 task(s) · /tasks\nline1\nline2\nline3\nline4\nline5\nline6\n>",
         ] {
             assert!(!has_running_tasks_footer(inactive), "expected no active footer for {inactive:?}");
         }

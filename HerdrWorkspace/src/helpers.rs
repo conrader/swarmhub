@@ -348,12 +348,11 @@ pub(crate) async fn stop_answered(w: &Workspace) {
     for item in due {
         if let Some((task, hard)) = item.unanswered_task {
             save_last_output(w, item.terminal, task, if hard { unanswered_hard } else { unanswered }).await;
-        } else if item.antigravity
-            && !item.past_unanswered_limit
-            && let Ok(screen) = w.core.output(item.terminal).await
-            && crate::antigravity_agent::has_running_tasks_footer(&screen.text)
-        {
-            continue;
+        } else if item.antigravity && !item.past_unanswered_limit {
+            match w.core.output(item.terminal).await {
+                Ok(screen) if !crate::antigravity_agent::has_running_tasks_footer(&screen.text) => {}
+                Ok(_) | Err(_) => continue,
+            }
         }
         let _ = w.core.end(item.terminal).await;
     }

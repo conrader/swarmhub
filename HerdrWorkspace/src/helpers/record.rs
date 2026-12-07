@@ -698,9 +698,13 @@ pub(super) fn overdue<'a>(
             .query_row(params![key, task], |row| row.get(0))
             .optional()?;
         let past_unanswered_limit = asked_ms <= asked_before_ms;
-        let active_tool = drafts
-            .helper_activity(key, asked_ms)?
-            .is_some_and(|activity| activity.running);
+        let active_tool = match drafts.helper_activity(key, asked_ms) {
+            Ok(activity) => activity.is_some_and(|activity| activity.running),
+            Err(error) => {
+                eprintln!("Could not check helper draft activity for {key}: {error:?}");
+                false
+            }
+        };
         let working = agent
             .status
             .as_ref()
