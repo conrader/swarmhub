@@ -91,7 +91,7 @@ struct GroupChatView: View {
                                      send: { send() }, stop: { store.stop(group) }, attach: { intake.attach($0, store: store) },
                                      pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                                      reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
-                                     mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)), wantsFocus: store.composerFocus == group.id, tookFocus: { store.composerFocus = nil }, recipient: group.name,
+                                     mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)), isGroupChat: true, wantsFocus: store.composerFocus == group.id, tookFocus: { store.composerFocus = nil }, recipient: group.name,
                                      goalCommand: { store.handleGoalCommand($0, in: group) })
                         }
                     }
