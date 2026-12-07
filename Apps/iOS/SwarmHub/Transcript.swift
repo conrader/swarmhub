@@ -205,8 +205,15 @@ enum Transcript {
 
     /// A workspace notice or a bot's words to a turn the workspace started, from the bot's history.
     static func line(_ entry: BotHistory.Entry) -> ChatLine? {
-        // A remediated trigger event is a routine success, not a chat line.
-        if entry.code == "trigger_remediated" { return nil }
+        // Routine remediation and session rotation successes are not chat lines.
+        if entry.code == "trigger_remediated" || entry.code == "context_rotation" { return nil }
+        if entry.kind == "notice",
+           entry.text == "Session rotated. Its next launch will receive the conversation handoff."
+            || entry.text == "Idle session rotated. Its next launch will receive the conversation handoff."
+            || entry.text.hasPrefix("Prepared a session handoff at ")
+            || entry.text.hasPrefix("Prepared an idle session handoff at ") {
+            return nil
+        }
         switch entry.kind {
         case "notice":
             return ChatLine(id: "b\(entry.id)", role: .system, text: entry.text, atMs: entry.atMs)
