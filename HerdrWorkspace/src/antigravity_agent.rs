@@ -1467,6 +1467,136 @@ fn final_step<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<FinalStep> {
     None
 }
 
+const STEPS_READ_LIMIT: u64 = 512 * 1024;
+const STEPS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Scans `transcript.jsonl` backwards within the current turn (stopping at `USER_INPUT`)
+/// and returns the latest `update_steps` checklist from a `PLANNER_RESPONSE`'s `tool_calls`.
+fn latest_transcript_steps(log: &Transcript) -> Option<Vec<crate::todo_steps::TodoStep>> {
+    for line in log.lines().rev().filter(|l| !l.is_empty()) {
+        let Ok(step) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        match step["type"].as_str() {
+            Some("USER_INPUT") => return None,
+            Some("PLANNER_RESPONSE") => {
+                if let Some(calls) = step["tool_calls"].as_array() {
+                    for call in calls.iter().rev() {
+                        if call["name"].as_str() == Some("update_steps")
+                            && let Some(steps) =
+                                crate::todo_steps::parse_tool_steps("update_steps", &call["args"])
+                        {
+                            return Some(steps);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn antigravity_conversation_for_launch(
+    history: &history::History,
+    launch_key: &str,
+) -> Option<String> {
+    let db = history.db().ok()?;
+    db.query_row(
+        "SELECT coalesce(s.conversation, l.usage_thread)
+         FROM journal l
+         LEFT JOIN antigravity_sessions s ON s.launch = l.id
+         WHERE l.launch_key = ?1
+           AND json_extract(CASE WHEN json_valid(l.launch_runtime) THEN l.launch_runtime END, '$.harness') = 'Antigravity CLI'",
+        [launch_key],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+}
+
+#[cfg(test)]
+fn sync_live_steps_at(
+    history: &history::History,
+    drafts: &crate::live_reply::Drafts,
+    launch_key: &str,
+    home: &Path,
+) {
+    let Some(conversation) = antigravity_conversation_for_launch(history, launch_key) else {
+        return;
+    };
+    let Some(path) = compact_path(home, &conversation) else {
+        return;
+    };
+    let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT) else {
+        return;
+    };
+    match latest_transcript_steps(&log) {
+        Some(steps) => drafts.apply_steps(launch_key, steps),
+        None => drafts.clear_steps(launch_key),
+    }
+}
+
+/// Polls active Antigravity transcripts for `update_steps` tool calls and publishes them
+/// into `w.drafts` so `/draft` and `/api/fleet/todos` stream live checklists.
+pub(crate) fn start_step_polling(w: crate::Workspace) {
+    tokio::spawn(async move {
+        let mut seen: std::collections::HashMap<String, (u64, Option<std::time::SystemTime>)> =
+            std::collections::HashMap::new();
+        let mut tick = tokio::time::interval(STEPS_POLL_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+                continue;
+            };
+            let Ok(agents) = w.core.agents().await else {
+                continue;
+            };
+            let live_keys: std::collections::HashSet<String> = agents
+                .iter()
+                .filter(|agent| agent.require_live().is_ok())
+                .filter_map(crate::core::Terminal::launch_key)
+                .map(str::to_owned)
+                .collect();
+            let ended: Vec<String> = seen
+                .keys()
+                .filter(|key| !live_keys.contains(*key))
+                .cloned()
+                .collect();
+            for key in ended {
+                seen.remove(&key);
+                w.drafts.clear_steps(&key);
+            }
+            for key in live_keys {
+                let Some(conversation) = antigravity_conversation_for_launch(&w.history, &key)
+                else {
+                    continue;
+                };
+                let Some(path) = compact_path(&home, &conversation) else {
+                    continue;
+                };
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                let stamp = (meta.len(), meta.modified().ok());
+                if seen.get(&key) == Some(&stamp) {
+                    continue;
+                }
+                if let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT) {
+                    match latest_transcript_steps(&log) {
+                        Some(steps) => w.drafts.apply_steps(&key, steps),
+                        None => w.drafts.clear_steps(&key),
+                    }
+                    seen.insert(key, stamp);
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2584,5 +2714,66 @@ mod tests {
 > hello\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n"));
+    }
+
+    #[test]
+    fn sync_live_steps_reads_latest_update_steps_and_resets_on_new_turn() {
+        let (tmp, db, _task, probe, file) = dispatch_fixture();
+        let drafts = crate::live_reply::Drafts::default();
+        let turn1 = format!(
+            "{}{}\n{}\n",
+            input_line("Ship release", 5, probe.at_ms),
+            json!({
+                "step_index": 6,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {
+                        "name": "update_steps",
+                        "args": {
+                            "steps": "[{\"status\":\"in_progress\",\"title\":\"Build\"},{\"status\":\"pending\",\"title\":\"Deploy\"}]"
+                        }
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 8,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {
+                        "name": "update_steps",
+                        "args": {
+                            "steps": "[{\"status\":\"done\",\"title\":\"Build\"},{\"status\":\"in_progress\",\"title\":\"Deploy\"}]"
+                        }
+                    }
+                ]
+            }),
+        );
+        fs::write(&file, turn1).unwrap();
+        sync_live_steps_at(&db, &drafts, &probe.launch, tmp.path());
+        let preview = drafts.preview(&probe.launch).unwrap();
+        assert_eq!(
+            preview.steps,
+            vec![
+                crate::todo_steps::TodoStep {
+                    title: "Build".into(),
+                    status: "done".into(),
+                },
+                crate::todo_steps::TodoStep {
+                    title: "Deploy".into(),
+                    status: "in_progress".into(),
+                },
+            ]
+        );
+
+        // A subsequent USER_INPUT without update_steps clears the previous turn's checklist.
+        let mut turn2 = fs::read_to_string(&file).unwrap();
+        turn2.push_str(&input_line("Next task", 12, probe.at_ms + 5000));
+        fs::write(&file, turn2).unwrap();
+        sync_live_steps_at(&db, &drafts, &probe.launch, tmp.path());
+        assert!(drafts.preview(&probe.launch).unwrap().steps.is_empty());
     }
 }
