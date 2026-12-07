@@ -116,7 +116,9 @@ extension AppStore {
                 sendQueuedNextMessage()
             }
         }
-        let client = herdrClient(for: server)
+        guard let client = try? herdrClient(for: server) else {
+            return !Task.isCancelled && current()
+        }
         var outcome: HerdrDeliveryReceipt.Outcome
         guard current() else { return false }
         do {

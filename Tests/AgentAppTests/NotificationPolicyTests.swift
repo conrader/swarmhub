@@ -130,7 +130,7 @@ struct NotificationPolicyTests {
         let defaults = isolatedDefaults()
         let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
         let server = HerdrServer(id: HerdrServer.defaultID, name: "Mini", kind: .local, address: "http://127.0.0.1:9999")
-        store.herdrServers = [server]
+        store.saveHerdrServer(server, token: nil)
         let bot = Bot(name: "BankRelay", backend: .herdr)
         store.bots = [bot]
         store.selectedBot = nil
