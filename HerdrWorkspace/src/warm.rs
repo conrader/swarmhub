@@ -436,6 +436,31 @@ pub(crate) async fn send(
     send_prompt(w, &agent, prompt, group, Some(waiting.launch), record, wait).await
 }
 
+/// Whether a recovery write is permitted for this delivery wait mode.
+///
+/// Outbox attempts require a still-authorized attempt and no pending approval.
+/// Pressing Enter (`has_input == true`) is allowed; pasting a second time (`has_input == false`)
+/// is only allowed when an active Antigravity transcript probe proves no `USER_INPUT` arrived.
+fn allow_recovery_write(
+    wait: Wait,
+    delivery_ok: bool,
+    no_pending_approval: bool,
+    has_input: bool,
+    has_probe: bool,
+    observed: bool,
+) -> bool {
+    if !delivery_ok {
+        return false;
+    }
+    if !matches!(wait, Wait::Outbox { .. }) {
+        return true;
+    }
+    if !no_pending_approval {
+        return false;
+    }
+    has_input || (has_probe && !observed)
+}
+
 async fn send_prompt(
     w: &Workspace,
     agent: &Terminal,
@@ -478,10 +503,18 @@ async fn send_prompt(
             Ok(sent) => {
                 let observed = || probe.as_ref().is_some_and(|p| p.observed(&w.history));
                 let mut outcome = w.core.recover_send(agent, &typed, &prompt, sent, observed, |has_input| {
-                    // Outbox attempts may have reached the agent. Only press Enter on
-                    // a still-authorized attempt. Never paste its message a second time.
-                    wait.check_delivery(&w.history, agent).is_ok() && (!matches!(wait, Wait::Outbox { .. }) || (has_input
-                        && agent.launch_key().is_some_and(|key| matches!(w.approvals.waits_on(key), Ok(false)))))
+                    let delivery_ok = wait.check_delivery(&w.history, agent).is_ok();
+                    let no_pending_approval = agent
+                        .launch_key()
+                        .is_some_and(|key| matches!(w.approvals.waits_on(key), Ok(false)));
+                    allow_recovery_write(
+                        wait,
+                        delivery_ok,
+                        no_pending_approval,
+                        has_input,
+                        probe.is_some(),
+                        observed(),
+                    )
                 }).await;
                 if let Ok(delivery) = &mut outcome
                     && delivery.started == Some(false) && observed()
@@ -916,5 +949,25 @@ mod tests {
         // A caller that is held is not kept for minutes.
         assert_eq!(start_wait(None, Wait::Held), HELD_WAIT);
         assert_eq!(start_wait(Some("40"), Wait::Held), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn outbox_recovery_allows_single_guarded_retry_only_with_unobserved_probe() {
+        let outbox = Wait::Outbox { id: 1, task: 10 };
+        // Antigravity outbox: bare composer + active probe + !observed + authorized + no approval -> allowed.
+        assert!(allow_recovery_write(outbox, true, true, false, true, false));
+        // Transcript observed USER_INPUT -> vetoed.
+        assert!(!allow_recovery_write(outbox, true, true, false, true, true));
+        // Non-Antigravity outbox (no transcript probe) with bare composer -> vetoed (never repastes).
+        assert!(!allow_recovery_write(outbox, true, true, false, false, false));
+        // Visible composer input (Enter only) -> allowed even without a probe.
+        assert!(allow_recovery_write(outbox, true, true, true, false, false));
+        // Gated by wait.check_delivery and !approvals.waits_on.
+        assert!(!allow_recovery_write(outbox, false, true, false, true, false));
+        assert!(!allow_recovery_write(outbox, true, false, false, true, false));
+        assert!(!allow_recovery_write(outbox, true, false, true, true, false));
+        // Non-outbox waits remain gated only by delivery_ok.
+        assert!(allow_recovery_write(Wait::Queued, true, false, false, false, false));
+        assert!(!allow_recovery_write(Wait::Queued, false, true, true, true, false));
     }
 }
