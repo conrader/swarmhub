@@ -1256,7 +1256,11 @@ mod tests {
     fn migration_keeps_current_grants_and_retires_stale_ids() {
         let db = Connection::open_in_memory().unwrap();
         let migrations = crate::history::migrations();
-        for script in &migrations[..migrations.len() - 1] {
+        let before_project_identities = migrations
+            .iter()
+            .position(|script| crate::history::declared_version(script) == Some(118))
+            .unwrap();
+        for script in &migrations[..before_project_identities] {
             db.execute_batch(script).unwrap();
         }
         db.pragma_update(None, "foreign_keys", false).unwrap();

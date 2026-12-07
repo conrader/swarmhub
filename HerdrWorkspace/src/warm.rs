@@ -1008,6 +1008,7 @@ mod tests {
             .unwrap();
         assert!(old_ended.is_some());
         assert!(cur_ended.is_none());
+        drop(db);
         assert_eq!(idle(&history, i64::MAX).unwrap().len(), 1);
     }
 }

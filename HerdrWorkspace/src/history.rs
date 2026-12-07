@@ -514,7 +514,8 @@ impl History {
         task_id: i64,
         is_user: bool,
     ) -> Result<(), StoreError> {
-        set_active_task_on(&self.db()?, launch_key, task_id, is_user)?;
+        let db = self.db()?;
+        set_active_task_on(&db, launch_key, task_id, is_user)?;
         Ok(())
     }
 
@@ -1204,6 +1205,34 @@ pub(crate) fn migrate(
             tx.execute_batch(script)?;
             crate::person_profile::migrate(&tx, server_zone)?;
             tx.commit()?;
+        } else if target == 120 {
+            let has_reply_to: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal') WHERE name = 'reply_to_id')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_reply_to {
+                db.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     CREATE INDEX IF NOT EXISTS journal_reply_to ON journal(reply_to_id, id) WHERE reply_to_id IS NOT NULL;
+                     CREATE TABLE IF NOT EXISTS journal_reply_links (
+                       reply_id INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE,
+                       task_id INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE,
+                       PRIMARY KEY (reply_id, task_id)
+                     );
+                     CREATE INDEX IF NOT EXISTS journal_reply_links_by_task ON journal_reply_links(task_id, reply_id);
+                     CREATE TABLE IF NOT EXISTS session_active_task (
+                       launch_key TEXT PRIMARY KEY,
+                       task_id INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE,
+                       is_user INTEGER NOT NULL CHECK (is_user IN (0, 1)),
+                       dispatched_ms INTEGER NOT NULL
+                     );
+                     PRAGMA user_version = 120;
+                     COMMIT;",
+                )?;
+            } else {
+                db.execute_batch(script)?;
+            }
         } else {
             db.execute_batch(script)?;
         }

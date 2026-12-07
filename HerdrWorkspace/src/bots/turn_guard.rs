@@ -503,7 +503,8 @@ mod tests {
         waiting.insert(main.id.clone());
 
         // With live helper terminal present, active_helpers == 1.
-        let obs = observe_main_bot(&db, "core", &[main_terminal.clone(), helper_terminal], &waiting)
+        let terminals = [main_terminal, helper_terminal];
+        let obs = observe_main_bot(&db, "core", &terminals, &waiting)
             .unwrap()
             .unwrap();
         assert_eq!(obs.bot_id, main.id);
@@ -516,7 +517,7 @@ mod tests {
         assert_eq!(obs.active_helpers, 1);
 
         // Without live helper terminal, active_helpers == 0.
-        let obs_no_helper = observe_main_bot(&db, "core", &[main_terminal], &waiting)
+        let obs_no_helper = observe_main_bot(&db, "core", &terminals[..1], &waiting)
             .unwrap()
             .unwrap();
         assert_eq!(obs_no_helper.active_helpers, 0);

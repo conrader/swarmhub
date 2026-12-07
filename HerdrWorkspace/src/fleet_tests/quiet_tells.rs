@@ -387,7 +387,8 @@ async fn a_plain_agent_message_is_unchanged() {
         terminal("plain", "plain-launch", "t8", 43, "idle"),
     ]);
     assert!(f.person("t8", 43, "Please deploy the site.").await);
-    assert_eq!(f.typed(), [alone.clone()]);
+    let sent = f.newest_task();
+    assert_eq!(f.typed(), [format!("[SwarmHub message #{sent}]\nPlease deploy the site.")]);
     assert_eq!(f.outbox(tell), ("deferred".into(), None));
 
     // A bot with nothing waiting: its message is typed as it always was.

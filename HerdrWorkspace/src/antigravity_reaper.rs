@@ -459,13 +459,13 @@ mod tests {
         // Live child helper of b5 (k5).
         db.execute(
             "INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms,launch_template)
-             VALUES(8,'helper-k5','core','t8',8,'helper','task','sent','subtask',?1,'swarmhub-antigravity')",
+             VALUES(9,'helper-k5','core','t8',8,'helper','task','sent','subtask',?1,'swarmhub-antigravity')",
             [old],
         )
         .unwrap();
         db.execute(
             "INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
-             VALUES(8,'k5','sub','easy','swarmhub-antigravity','default')",
+             VALUES(9,'k5','sub','easy','swarmhub-antigravity','default')",
             [],
         )
         .unwrap();
