@@ -179,6 +179,23 @@ final class HandoffBridge: @unchecked Sendable {
     func answer(_ request: URLRequest) -> (Int, Any) {
         let method = request.httpMethod ?? "GET", path = request.url?.path ?? ""
         let pieces = path.split(separator: "/").map(String.init)
+        if method == "POST", pieces.count == 4, pieces[1] == "bots", pieces[3] == "acknowledge" {
+            let ackConfig: (route: Bool, delay: Duration, status: Int, sentence: String?) = lock.withLock {
+                log.append(method + " " + path)
+                guard ackRoute else { return (false, .zero, 404, nil) }
+                let (body, _) = Self.parts(request)
+                ackBodies.append(body)
+                return (true, ackDelay, ackStatus, ackSentence)
+            }
+            if ackConfig.route {
+                if ackConfig.delay > .zero {
+                    Thread.sleep(forTimeInterval: Double(ackConfig.delay.components.seconds) + Double(ackConfig.delay.components.attoseconds) / 1e18)
+                }
+                if ackConfig.status != 200 { return (ackConfig.status, ["error": "failed"]) }
+                return (200, ["sentence": ackConfig.sentence as Any? ?? NSNull()])
+            }
+            return (404, ["error": "not found"])
+        }
         return lock.withLock { () -> (Int, Any) in
             log.append(method + " " + path)
             if method == "POST", path.hasPrefix("/api/runtime-models/") { return (200, ["models": [["id": "gpt-x", "label": "GPT X"]]]) }
@@ -195,13 +212,6 @@ final class HandoffBridge: @unchecked Sendable {
                 let workspace: [String: Any] = ["core": "c", "version": "1", "attachments": attachments, "launch_attachments": launchAttachments,
                                                 "codex_turn_steer": codexSteer, "bot_workspaces": true, "relaunch_preserves_handoffs": true, "agents": agents, "templates": [template]]
                 return (200, workspace)
-            }
-            if method == "POST", ackRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "acknowledge" {
-                let (body, _) = Self.parts(request)
-                ackBodies.append(body)
-                if ackDelay > .zero { Thread.sleep(forTimeInterval: Double(ackDelay.components.seconds) + Double(ackDelay.components.attoseconds) / 1e18) }
-                if ackStatus != 200 { return (ackStatus, ["error": "failed"]) }
-                return (200, ["sentence": ackSentence as Any? ?? NSNull()])
             }
             if method == "POST", suggestRoute, pieces.count == 4, pieces[1] == "bots", pieces[3] == "suggest" {
                 let (body, _) = Self.parts(request)
