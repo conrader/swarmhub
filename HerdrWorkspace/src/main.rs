@@ -1662,6 +1662,10 @@ async fn launch_agent(
     let (record, key) = started.ok_or(ApiError::Conflict(
         "A session for this profile is already starting.",
     ))?;
+    if !body.warm {
+        // The person asked this agent for something on a cold start (or after rotation): a bot may take its browser back.
+        browser_box::person_wrote(&body.name);
+    }
     if let Some(id) = owner {
         if let Err(error) = w.history.db().and_then(|db| {
             db.execute("UPDATE journal SET parent_bot_id=?1,launch_auto=?3,launch_tool_review=?4,session_cap_cents=?5,document_read_only=?6 WHERE id=?2", rusqlite::params![id, record, auto_mode, review_every_tool && reviewed.is_none(), settings.session_cap_cents, settings.document_read_only])
