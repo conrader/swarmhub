@@ -413,11 +413,13 @@ async fn browser_box_files_round_trip_and_validation() {
     assert_eq!(empty["files"], json!([]));
 
     // Upload binary content (non-UTF-8 bytes must survive intact).
+    let origin = format!("http://127.0.0.1:{}", r.port);
     let payload: Vec<u8> = vec![0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0xfe, 0x10, 0x89];
     let upload = r
         .http
         .post(format!("{base}?name=invoice%202026.pdf"))
         .bearer_auth(TOKEN)
+        .header("Origin", &origin)
         .body(payload.clone())
         .send()
         .await
@@ -462,6 +464,7 @@ async fn browser_box_files_round_trip_and_validation() {
             .http
             .post(format!("{base}?name={bad}"))
             .bearer_auth(TOKEN)
+            .header("Origin", &origin)
             .body("x")
             .send()
             .await
@@ -474,6 +477,7 @@ async fn browser_box_files_round_trip_and_validation() {
         .http
         .delete(format!("{base}/invoice%202026.pdf"))
         .bearer_auth(TOKEN)
+        .header("Origin", &origin)
         .send()
         .await
         .unwrap();
