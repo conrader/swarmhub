@@ -101,6 +101,36 @@ import Vision
     }
 }
 
+@Test @MainActor func phonePairingEmptyHostsOffersAutoSetupAndCollapsibleManualInstructions() async throws {
+    let localFixture = ServerFixture(kind: .local) { _ in
+        (200, ["agents": [], "templates": [], "remote_hosts": []] as [String: Any])
+    }
+    try await withMountedBlock(PhonePairingBlock(server: localFixture.server), fixture: localFixture) { host in
+        try await waitUntil(timeout: .seconds(10)) { localFixture.paths == ["/api/workspace"] }
+        let collapsed = try await mountedText(host)
+        #expect(collapsed.contains("Enable iPhone access"))
+        #expect(collapsed.contains("Manual instructions"))
+        #expect(!collapsed.contains("tailscale serve --bg"))
+        try clickMountedButton("Manual instructions", in: host)
+        try await waitUntil(timeout: .seconds(10)) { (try? await mountedText(host))?.contains("Copy command") == true }
+        let expanded = try await mountedText(host)
+        #expect(expanded.contains("tailscale serve --bg --https=8444"))
+    }
+
+    let addressFixture = ServerFixture(kind: .address) { _ in
+        (200, ["agents": [], "templates": [], "remote_hosts": []] as [String: Any])
+    }
+    try await withMountedBlock(PhonePairingBlock(server: addressFixture.server), fixture: addressFixture) { host in
+        try await waitUntil(timeout: .seconds(10)) { addressFixture.paths == ["/api/workspace"] }
+        let collapsed = try await mountedText(host)
+        #expect(!collapsed.contains("Enable iPhone access"))
+        #expect(collapsed.contains("Manual instructions"))
+        #expect(!collapsed.contains("tailscale serve --bg"))
+        try clickMountedButton("Manual instructions", in: host)
+        try await waitUntil(timeout: .seconds(10)) { (try? await mountedText(host))?.contains("<server-port>") == true }
+    }
+}
+
 @Test @MainActor func fleetNotesDestinationLoadsOnlyNotesAndClearsOnEndpointChange() async throws {
     let fixture = ServerFixture { request in
         guard request.url?.path == "/api/bots/fleet-notes" else { return (404, [:]) }

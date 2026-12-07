@@ -36,7 +36,7 @@ fn status_of(w: &Workspace) -> Result<Value, ApiError> {
         .map(|p| json!({"mac":p.mac,"paired_ms":p.paired_ms}));
     let link = &w.browser_boxes.chrome;
     let now = link.status();
-    let addresses: Vec<String> = crate::remote_hosts()
+    let addresses: Vec<String> = crate::effective_remote_hosts_with_db(&db)
         .iter()
         .map(|host| format!("https://{host}"))
         .collect();

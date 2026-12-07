@@ -447,6 +447,7 @@ fn workspace_router(workspace: Workspace) -> Router {
         .merge(github_project::routes())
         .merge(vault::routes())
         .route("/api/workspace", get(workspace_state))
+        .route("/api/remote-hosts", post(add_remote_host))
         .route("/api/server-load", get(server_load))
         .route("/api/agents/{id}/{created}/geometry", get(terminal_geometry))
         .route("/api/agents", post(launch))
@@ -524,18 +525,21 @@ async fn local_browser(State(state): State<Workspace>, request: Request, next: N
         .is_some_and(|value| token_matches(value, &state.token));
     // The Chrome extension's socket: no token (it authenticates by its first message), only from the pinned
     // extension Origin on an allowed Host. Nothing else on that path passes.
-    let extension = chrome_extension_socket(
-        request.method(),
-        request.uri().path(),
-        request.headers(),
-        state.port,
-        remote_hosts(),
-    );
+    let extension = request.uri().path() == browser_box::chrome::SOCKET_PATH
+        && chrome_extension_socket(
+            request.method(),
+            request.uri().path(),
+            request.headers(),
+            state.port,
+            &effective_remote_hosts(&state.history),
+        );
     if request.uri().path() == browser_box::chrome::SOCKET_PATH && !extension {
         return StatusCode::FORBIDDEN.into_response();
     }
     let forwarded = (authorized && ssh_forward(request.headers(), state.port))
-        || (authorized && remote_client(request.headers(), remote_hosts()))
+        || (authorized
+            && !request.headers().contains_key(header::ORIGIN)
+            && remote_client(request.headers(), &effective_remote_hosts(&state.history)))
         || (request.method() == axum::http::Method::GET
             && terminal::forwarded_resource(request.uri().path(), request.headers()));
     if !extension
@@ -615,12 +619,132 @@ fn same_origin(headers: &HeaderMap, port: u16) -> bool {
         && host.is_some_and(|host| origin == Some(format!("http://{host}").as_str()))
 }
 
+const REMOTE_HOSTS_STATE_KEY: &str = "remote_hosts";
+const MAX_SAVED_REMOTE_HOSTS: usize = 16;
+
 /// Addresses a native client may use to reach this API through a private network that forwards to the
 /// loopback listener, such as `tailscale serve` (which keeps its own name in Host). From
 /// `SWARMHUB_REMOTE_HOSTS`: comma-separated `host` or `host:port`, compared without case.
-fn remote_hosts() -> &'static [String] {
+fn env_remote_hosts() -> &'static [String] {
     static HOSTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     HOSTS.get_or_init(|| parse_remote_hosts(&std::env::var("SWARMHUB_REMOTE_HOSTS").unwrap_or_default()))
+}
+
+fn merge_remote_hosts(primary: &[String], extra: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(primary.len() + extra.len());
+    for host in primary.iter().chain(extra.iter()) {
+        if !merged.iter().any(|seen: &String| seen.eq_ignore_ascii_case(host)) {
+            merged.push(host.clone());
+        }
+    }
+    merged
+}
+
+fn saved_remote_hosts_strict(db: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+    use rusqlite::OptionalExtension;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM bot_state WHERE key=?1",
+            [REMOTE_HOSTS_STATE_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|text| parse_remote_hosts(&text)).unwrap_or_default())
+}
+
+fn saved_remote_hosts(db: &rusqlite::Connection) -> Vec<String> {
+    saved_remote_hosts_strict(db).unwrap_or_default()
+}
+
+pub(crate) fn effective_remote_hosts_with_db(db: &rusqlite::Connection) -> Vec<String> {
+    merge_remote_hosts(env_remote_hosts(), &saved_remote_hosts(db))
+}
+
+fn effective_remote_hosts(history: &History) -> Vec<String> {
+    match history.db() {
+        Ok(db) => effective_remote_hosts_with_db(&db),
+        Err(_) => env_remote_hosts().to_vec(),
+    }
+}
+
+fn save_remote_host(db: &rusqlite::Connection, host: &str) -> Result<Vec<String>, rusqlite::Error> {
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let res = (|| {
+        let existing = saved_remote_hosts_strict(db)?;
+        let saved = merge_remote_hosts(&existing, &[host.to_owned()]);
+        if saved.len() > MAX_SAVED_REMOTE_HOSTS {
+            return Err(rusqlite::Error::InvalidParameterCount(saved.len(), MAX_SAVED_REMOTE_HOSTS));
+        }
+        let serialized = saved.join(",");
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![REMOTE_HOSTS_STATE_KEY, serialized],
+        )?;
+        Ok(merge_remote_hosts(env_remote_hosts(), &saved))
+    })();
+    match res {
+        Ok(hosts) => {
+            db.execute_batch("COMMIT")?;
+            Ok(hosts)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddRemoteHost {
+    host: String,
+}
+
+fn valid_remote_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 || trimmed.contains(',') {
+        return None;
+    }
+    let (name, port) = match trimmed.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed.as_str(), None),
+    };
+    if let Some(p) = port {
+        let num: u16 = p.parse().ok()?;
+        if num == 0 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    if name.is_empty() || name == "localhost" || !name.contains('.') {
+        return None;
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    if labels.iter().any(|l| {
+        l.is_empty()
+            || l.len() > 63
+            || l.starts_with('-')
+            || l.ends_with('-')
+            || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+async fn add_remote_host(
+    State(w): State<Workspace>,
+    Json(wanted): Json<AddRemoteHost>,
+) -> Result<Response, StoreError> {
+    let Some(host) = valid_remote_host(&wanted.host) else {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": "Give one valid hostname or host:port."})),
+        )
+            .into_response());
+    };
+    let db = w.history.db()?;
+    let hosts = save_remote_host(&db, &host)?;
+    Ok(Json(json!({"remote_hosts": hosts})).into_response())
 }
 
 fn parse_remote_hosts(raw: &str) -> Vec<String> {
@@ -669,6 +793,36 @@ fn remote_client(headers: &HeaderMap, hosts: &[String]) -> bool {
             .get(header::HOST)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|host| hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(host)))
+}
+
+#[cfg(test)]
+#[test]
+fn saved_remote_hosts_merge_and_persist_without_duplicates() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+        .unwrap();
+    assert!(saved_remote_hosts(&db).is_empty());
+    let merged = merge_remote_hosts(
+        &["one.ts.net:8444".to_owned()],
+        &["ONE.ts.net:8444".to_owned(), "two.ts.net:8444".to_owned()],
+    );
+    assert_eq!(merged, ["one.ts.net:8444", "two.ts.net:8444"]);
+    save_remote_host(&db, "mybox.tail123.ts.net:8444").unwrap();
+    save_remote_host(&db, "mybox.tail123.ts.net:8444").unwrap();
+    save_remote_host(&db, "second.tail123.ts.net:8444").unwrap();
+    assert_eq!(
+        saved_remote_hosts(&db),
+        ["mybox.tail123.ts.net:8444", "second.tail123.ts.net:8444"]
+    );
+    assert_eq!(
+        valid_remote_host(" MyBox.Tail123.ts.net:8444 ").as_deref(),
+        Some("mybox.tail123.ts.net:8444")
+    );
+    assert_eq!(valid_remote_host(""), None);
+    assert_eq!(valid_remote_host("a.ts.net:8444,b.ts.net:8444"), None);
+    assert_eq!(valid_remote_host("bad host:8444"), None);
+    assert_eq!(valid_remote_host(":8444"), None);
+    assert_eq!(valid_remote_host("-bad.ts.net"), None);
 }
 
 #[cfg(test)]
@@ -1123,15 +1277,18 @@ async fn workspace_state(State(w): State<Workspace>, Query(query): Query<Workspa
         .filter(|(terminal, helper)| helper.is_none() || terminal.state == "live")
         .map(|(terminal, helper)| AgentView::new(&w, &hello, terminal, helper.cloned().flatten()))
         .collect();
-    let timezone = {
+    let (timezone, remote_hosts) = {
         let db = w.history.db()?;
-        person_profile::effective_timezone(&db).map_err(StoreError::from)?
+        (
+            person_profile::effective_timezone(&db).map_err(StoreError::from)?,
+            effective_remote_hosts_with_db(&db),
+        )
     };
     let mut roster = json!({"timezone":timezone,"version":hello.version,"core":hello.core.id,"bridge":update::info(),"agents":agents,"templates":templates,
                "demo":std::env::var("SWARMHUB_DEMO").as_deref() == Ok("1"),
                "runtime_catalog_warning":catalog.warning,
                "attachments":hello.supports("terminal.put"),"terminal_preview":true,"bot_sleep":true,"bot_workspaces":true,"routine_transfers":true,"launch_attachments":true,"group_workflow_file":true,"codex_turn_steer":true,"terminal_turn_steer":true,"current_turn_steer":true,"helper_results":true,"end_if_idle":true,"relaunch_preserves_handoffs":true,"bot_goals":true,"bot_missions":true,"alerts":true,"server_ais":true,
-               "remote_hosts":remote_hosts(),
+               "remote_hosts":remote_hosts,
                "reviewed_roles_v1":hello.supports_reviewed_role(),
                "workspace_root":core::bot_workspace_root().ok().flatten(),"terminal_attach":hello.supports("terminal.attach"),
                "connected_files":w.connected_files.is_some() || w.drive_files.as_ref().is_some_and(drive_files::Drive::connected)});
