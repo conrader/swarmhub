@@ -2187,6 +2187,10 @@ pub(crate) struct Entry {
     pub direction: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<MessageView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_excerpt: Option<String>,
 }
 
 /// Which lines of the histories to read.
@@ -2238,6 +2242,8 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                         promise: row.get(10)?,
                         direction: None,
                         message: None,
+                        reply_to_id: None,
+                        reply_to_excerpt: None,
                     },
                     row.get::<_, Option<i64>>(11)?,
                 ))
@@ -2254,6 +2260,22 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                     entry.direction = Some(if about.sender == entry.bot { "out" } else { "in" });
                 }
                 entry.message = Some(view(db, about));
+            }
+            if let Some(journal_id) = entry.journal
+                && let Some((reply_to_id, task_text)) = db
+                    .prepare_cached(
+                        "SELECT j.reply_to_id, t.text
+                         FROM journal j
+                         JOIN journal t ON t.id = j.reply_to_id
+                         WHERE j.id = ?1 AND j.reply_to_id IS NOT NULL",
+                    )?
+                    .query_row([journal_id], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()?
+            {
+                entry.reply_to_id = Some(reply_to_id);
+                entry.reply_to_excerpt = Some(crate::history::preview_excerpt(&task_text, 180));
             }
             Ok(entry)
         })

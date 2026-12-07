@@ -2276,6 +2276,10 @@ async fn send_message(
     if let (Some(instruction), Some(token)) = (instruction, token) {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
+    let tag = format!("[SwarmHub message #{record}]\n");
+    if prompt.len() + tag.len() <= core::MAX_TASK_BYTES {
+        prompt.insert_str(0, &tag);
+    }
     if body.queue_if_busy {
         let bot_id = w.history.db().ok().and_then(|db| {
             let key = agent.launch_key()?;
@@ -2392,6 +2396,9 @@ async fn type_recorded_task(
     prompt: String,
     wait: warm::Wait,
 ) -> Result<core::Delivery, Failure> {
+    if let Some(key) = agent.launch_key() {
+        let _ = w.history.set_active_task_from_journal(key, record);
+    }
     let outcome = w.send_to_agent_waiting(agent, prompt, None, Some(record), wait).await;
     finish_task(&w.history, record, outcome)
 }
@@ -2480,6 +2487,7 @@ async fn deliver_completion(
     }) else {
         return;
     };
+    let _ = w.history.set_active_task(key, record, false);
     let outcome = warm::send_completion(w, core, current, key, record, text.to_owned()).await;
     let state = match outcome {
         Ok(delivery) if delivery.started == Some(false) => DeliveryState::StartNotObserved,
