@@ -1205,6 +1205,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-project-identities.sql"),
         include_str!("migrate-person-queue.sql"),
         include_str!("migrate-reply-to.sql"),
+        include_str!("migrate-project-notes-phase1.sql"),
     ]
 }
 
@@ -1284,6 +1285,41 @@ pub(crate) fn migrate(
                      COMMIT;",
                 );
                 db.execute_batch(&sql)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 121 {
+            let has_archived_ms: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('note_revisions') WHERE name = 'archived_ms')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_archived_ms {
+                db.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     DROP TRIGGER IF EXISTS note_revision_immutable;
+                     CREATE TRIGGER note_revision_immutable
+                     BEFORE UPDATE OF proposal,project,note,revision,title,body,source,provenance,author,author_name,proposed_ms,approved_by,approved_ms
+                     ON note_revisions BEGIN
+                       SELECT RAISE(ABORT,'Note revisions are immutable');
+                     END;
+                     DROP VIEW IF EXISTS current_project_notes;
+                     CREATE VIEW current_project_notes AS
+                       SELECT r.* FROM note_revisions r
+                       WHERE r.archived_ms IS NULL
+                         AND NOT EXISTS (
+                           SELECT 1 FROM note_revisions newer
+                           WHERE newer.project = r.project
+                             AND newer.note = r.note
+                             AND newer.revision > r.revision
+                         );
+                     CREATE INDEX IF NOT EXISTS note_revisions_active
+                       ON note_revisions(project, note, revision)
+                       WHERE archived_ms IS NULL;
+                     ANALYZE note_revisions;
+                     PRAGMA user_version = 121;
+                     COMMIT;",
+                )?;
             } else {
                 db.execute_batch(script)?;
             }

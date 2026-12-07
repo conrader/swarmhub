@@ -123,6 +123,88 @@ async fn project_notes_spool_to_operator_library_and_back() {
     assert!(projects::grant_launch(&history, &key, &[]).unwrap());
     assert!(helpers::fixture::ask(&spool, &key, queued).await.is_err());
     assert!(helpers::fixture::ask(&spool, &key, get()).await.is_err());
+
+    // Operator soft-archive & unarchive HTTP endpoint.
+    let archive_path = format!("/api/projects/1/notes/{id}/archive");
+    let archive_resp = api
+        .client
+        .post(format!("{ORIGIN}{archive_path}"))
+        .header("Origin", ORIGIN)
+        .bearer_auth(AUTH)
+        .header("Content-Type", "application/json")
+        .body(r#"{"archived":true}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(archive_resp.status(), StatusCode::OK);
+    assert_eq!(api.status("/api/projects/1/notes?q=Bicycle").await, json!([]));
+    assert_eq!(
+        api.client
+            .get(format!("{ORIGIN}/api/projects/1/notes/{id}"))
+            .bearer_auth(AUTH)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api.status(&format!("/api/projects/1/notes/{id}?include_archived=true"))
+            .await["title"],
+        "Bicycle"
+    );
+
+    // Operator bulk import HTTP endpoint enforces secret-scan without echoing secret values.
+    let leaked_secret = concat!("sk-", "proj9876543210fedcba987654");
+    let bad_import = api
+        .client
+        .post(format!("{ORIGIN}/api/projects/1/notes/import"))
+        .header("Origin", ORIGIN)
+        .bearer_auth(AUTH)
+        .header("Content-Type", "application/json")
+        .body(
+            json!({
+                "items": [{
+                    "key": "wiki/leaked.md",
+                    "title": "Leaked",
+                    "body": format!("Token: {leaked_secret}"),
+                    "source": "wiki/leaked.md"
+                }]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_import.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_body = bad_import.text().await.unwrap();
+    assert!(!bad_body.contains(leaked_secret), "HTTP 422 MUST NEVER echo secret: {bad_body}");
+
+    let good_import = api
+        .client
+        .post(format!("{ORIGIN}/api/projects/1/notes/import"))
+        .header("Origin", ORIGIN)
+        .bearer_auth(AUTH)
+        .header("Content-Type", "application/json")
+        .body(
+            json!({
+                "items": [{
+                    "key": "wiki/curated.md",
+                    "title": "Zgłoszenia vps-98fe3bb4",
+                    "body": "Curated operational notes without secrets.",
+                    "source": "wiki/curated.md"
+                }]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_import.status(), StatusCode::OK);
+    let found = api.status("/api/projects/1/notes?q=zgloszenia").await;
+    assert_eq!(found.as_array().unwrap().len(), 1);
+    assert_eq!(found[0]["title"], "Zgłoszenia vps-98fe3bb4");
+
     listener.abort();
     let _ = listener.await;
 }
