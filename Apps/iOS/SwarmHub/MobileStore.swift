@@ -12,11 +12,30 @@ import SwiftUI
     var browserBot: String?
     var missions: [String: Mission] = [:]
     var approvals: [Approvals.Pending] = []
+    private(set) var liveSteps: [String: [TodoStep]] = [:]
+    private(set) var fleetTodos = FleetTodosSnapshot()
     var problem: String?
     var approvalsProblem: String?
+    var fleetTodosProblem: String?
+    var pendingBotNavigation: String?
     var refreshing = false
     private(set) var serverVersion: String?
+    struct HeldBurst: Identifiable, Equatable, Sendable {
+        let id: UUID
+        let bot: Bot
+        let botID: String
+        let connectionID: UUID
+        var lines: [String]
+        var isComposingFollowUp: Bool
+        let createdAt: Date
+
+        var mergedText: String { lines.joined(separator: "\n") }
+    }
+
     private(set) var chats: [String: Chat] = [:]
+    private(set) var heldBursts: [String: HeldBurst] = [:]
+    @ObservationIgnored var burstQuiet: Duration = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ? .zero : .seconds(5)
+    @ObservationIgnored var burstTypingQuiet: Duration = .seconds(8)
     /// The Mac's arrangement of the list, from a workspace that keeps it.
     private(set) var layout: PhoneLayout? { didSet { if layout != oldValue { avatars = [:] } } }
     /// Each bot's resolved avatar, by bot id, until the layout changes: rows read it, never recompute it.
@@ -46,6 +65,7 @@ import SwiftUI
     @ObservationIgnored private var identityReads: [String: UUID] = [:]
     @ObservationIgnored private var noticeReads: [String: UUID] = [:]
     @ObservationIgnored private var writes: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var heldBurstTimers: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeRefresh: (connection: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var failedSendBots: Set<String> = []
     private(set) var connectionID = UUID()
@@ -61,6 +81,9 @@ import SwiftUI
         identityReads.removeAll()
         noticeReads.removeAll()
         writes.removeAll()
+        for timer in heldBurstTimers.values { timer.cancel() }
+        heldBurstTimers.removeAll()
+        heldBursts.removeAll()
         chats.removeAll()
         failedSendBots.removeAll()
         journal = nil
@@ -70,8 +93,12 @@ import SwiftUI
         browserBot = nil
         missions = [:]
         approvals = []
+        liveSteps = [:]
+        fleetTodos = FleetTodosSnapshot()
         problem = nil
         approvalsProblem = nil
+        fleetTodosProblem = nil
+        pendingBotNavigation = nil
         serverVersion = nil
         layout = nil
         avatars = [:]
@@ -308,6 +335,7 @@ import SwiftUI
             async let agents = api.workspace(codejobs: true)
             async let arrangement = api.layout()
             async let holder = api.browserBot()
+            async let todos = api.fleetTodos()
 
             let found = try await directory
             guard current() else { return }
@@ -351,6 +379,7 @@ import SwiftUI
 
             // An older server without the route: nobody wears the globe.
             let nextBrowserBot = (try? await holder)?.bot
+            let nextFleetTodos = try? await todos
 
             let nextWorkspace = try? await agents
             let nextHelperLists: [String: HelperList]?
@@ -373,6 +402,10 @@ import SwiftUI
             if let nextMissions, missions != nextMissions { missions = nextMissions }
             if layoutUpdated, layout != nextLayout { layout = nextLayout }
             if browserBot != nextBrowserBot { browserBot = nextBrowserBot }
+            if let nextFleetTodos {
+                if fleetTodos != nextFleetTodos { fleetTodos = nextFleetTodos }
+                if fleetTodosProblem != nil { fleetTodosProblem = nil }
+            }
             if let nextWorkspace, workspace != nextWorkspace { workspace = nextWorkspace }
             if let nextHelperLists, helperLists != nextHelperLists { helperLists = nextHelperLists }
             rebuildListSnapshot(now: .now)
@@ -765,6 +798,122 @@ import SwiftUI
     /// edited while this one is in flight. Only the matching acknowledged draft is cleared.
     @discardableResult
     func submit(_ text: String, to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
+        if burstQuiet > .zero {
+            holdBurst(text, to: bot, in: connection)
+            return nil
+        }
+        return dispatchImmediate(text, to: bot, in: connection)
+    }
+
+    private func holdBurst(_ text: String, to bot: Bot, in connection: UUID) {
+        guard api(for: connection) != nil else { return }
+        retryChatStorage(in: connection)
+        var chat = chats[bot.id] ?? Chat()
+        guard journal != nil, chat.canSend(text) else { return }
+        if var existing = heldBursts[bot.id], existing.connectionID == connection {
+            existing.lines.append(text)
+            existing.isComposingFollowUp = false
+            heldBursts[bot.id] = existing
+        } else {
+            heldBurstTimers.removeValue(forKey: bot.id)?.cancel()
+            heldBursts[bot.id] = HeldBurst(
+                id: UUID(),
+                bot: bot,
+                botID: bot.id,
+                connectionID: connection,
+                lines: [text],
+                isComposingFollowUp: false,
+                createdAt: .now
+            )
+        }
+        if chat.draft == text {
+            chat.draft = ""
+            chat.draftRevision += 1
+            chats[bot.id] = chat
+            save(chat, for: bot.id, immediately: false)
+        }
+        scheduleHeldBurstTimer(for: bot.id, delay: burstQuiet)
+    }
+
+    private func scheduleHeldBurstTimer(for botID: String, delay: Duration) {
+        heldBurstTimers.removeValue(forKey: botID)?.cancel()
+        guard let burst = heldBursts[botID] else { return }
+        let burstID = burst.id
+        heldBurstTimers[botID] = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else { return }
+            guard self.heldBursts[botID]?.id == burstID else { return }
+            self.flushHeldBurst(for: botID)
+        }
+    }
+
+    func noteComposerTyping(for botID: String, hasDraft: Bool) {
+        guard var burst = heldBursts[botID], burst.connectionID == connectionID else { return }
+        if hasDraft {
+            burst.isComposingFollowUp = true
+            heldBursts[botID] = burst
+            let delay = burstQuiet > .zero ? max(burstTypingQuiet, burstQuiet) : burstTypingQuiet
+            scheduleHeldBurstTimer(for: botID, delay: delay)
+        } else if burst.isComposingFollowUp {
+            burst.isComposingFollowUp = false
+            heldBursts[botID] = burst
+            scheduleHeldBurstTimer(for: botID, delay: burstQuiet)
+        }
+    }
+
+    private func restoreHeldBurstToDraft(_ merged: String, for botID: String) {
+        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        var chat = chats[botID] ?? Chat()
+        let existing = chat.draft
+        let combined = existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? merged
+            : merged + "\n" + existing
+        chat.draft = combined
+        chat.draftRevision += 1
+        chats[botID] = chat
+        save(chat, for: botID, immediately: false)
+    }
+
+    func rotateConnectionIDForTesting() {
+        connectionID = UUID()
+    }
+
+    @discardableResult
+    func flushHeldBurst(for botID: String) -> Task<Void, Never>? {
+        heldBurstTimers.removeValue(forKey: botID)?.cancel()
+        guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
+        let merged = burst.mergedText
+        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard burst.connectionID == connectionID else {
+            restoreHeldBurstToDraft(merged, for: botID)
+            return nil
+        }
+        guard let write = dispatchImmediate(merged, to: burst.bot, in: burst.connectionID) else {
+            restoreHeldBurstToDraft(merged, for: botID)
+            return nil
+        }
+        return write
+    }
+
+    func flushAllHeldBursts() {
+        for botID in Array(heldBursts.keys) {
+            flushHeldBurst(for: botID)
+        }
+    }
+
+    @discardableResult
+    func cancelHeldBurst(for botID: String) -> String? {
+        heldBurstTimers.removeValue(forKey: botID)?.cancel()
+        guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
+        return burst.mergedText
+    }
+
+    @discardableResult
+    private func dispatchImmediate(_ text: String, to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
         guard let api = api(for: connection) else { return nil }
         let message = text
         retryChatStorage(in: connection)
@@ -967,5 +1116,56 @@ import SwiftUI
             _ = await missionPage(bot, in: connection)
             return nil
         } catch { return error.localizedDescription }
+    }
+
+    // MARK: Todos
+
+    func refreshLiveSteps(for bot: Bot, in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
+        guard let session = chats[bot.id]?.session ?? liveSession(of: bot, in: workspace) else {
+            if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
+            return
+        }
+        do {
+            let preview = try await api.draftPreview(session)
+            guard !Task.isCancelled, connection == connectionID else { return }
+            if preview.steps.isEmpty {
+                if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
+            } else if liveSteps[bot.id] != preview.steps {
+                liveSteps[bot.id] = preview.steps
+            }
+        } catch WorkspaceAPI.Failure.http(404, _) {
+            guard !Task.isCancelled, connection == connectionID else { return }
+            if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
+        } catch {
+            // Keep last known steps on transient poll failure.
+        }
+    }
+
+    func refreshFleetTodos(in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
+        do {
+            let next = try await api.fleetTodos()
+            guard !Task.isCancelled, connection == connectionID else { return }
+            if fleetTodos != next { fleetTodos = next }
+            if fleetTodosProblem != nil { fleetTodosProblem = nil }
+        } catch {
+            guard !Task.isCancelled, connection == connectionID else { return }
+            let message = error.localizedDescription
+            if fleetTodosProblem != message { fleetTodosProblem = message }
+        }
+    }
+
+    func closePromise(_ promise: FleetTodosSnapshot.Promise, in connection: UUID) async {
+        guard let api = api(for: connection) else { return }
+        do {
+            try await api.closePromise(botID: promise.botId, promiseID: promise.id, state: "done")
+            guard connection == connectionID else { return }
+            fleetTodos.promises.removeAll { $0.id == promise.id && $0.botId == promise.botId }
+            if fleetTodosProblem != nil { fleetTodosProblem = nil }
+        } catch {
+            guard connection == connectionID else { return }
+            fleetTodosProblem = error.localizedDescription
+        }
     }
 }

@@ -37,6 +37,7 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route("/api/bots/history", get(history))
         .route("/api/bots/fleet-policy", get(fleet_policy))
         .route("/api/bots/fleet-notes", get(fleet_notes).post(set_fleet_note))
+        .route("/api/fleet/todos", get(super::fleet_todos::route))
         .route("/api/bots/events", get(events))
         .route("/api/bots/{id}", post(update))
         .route("/api/bots/{id}/remove", post(remove))

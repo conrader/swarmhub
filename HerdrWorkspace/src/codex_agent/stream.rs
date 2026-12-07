@@ -88,7 +88,6 @@ const UNUSED: &[&str] = &[
     "item/plan/delta",
     "item/mcpToolCall/progress",
     "turn/diff/updated",
-    "turn/plan/updated",
     "turn/moderationMetadata",
     "hook/started",
     "hook/completed",
@@ -408,6 +407,9 @@ pub async fn run() -> Result<(), Failed> {
                         if let Some(command) = follower.command.take() {
                             feed.show_command(&command).await;
                         }
+                        if let Some(steps) = follower.steps.take() {
+                            feed.show_steps(&steps).await;
+                        }
                         if follower.reviewer.is_some() || follower.review_event.is_some() || follower.sandbox.is_some() || follower.policy.is_some() {
                             save_review(&journal, &feed.key, follower.reviewer.take(), follower.review_event.take(), follower.sandbox.take(), follower.policy.take());
                         }
@@ -685,6 +687,7 @@ struct Follower {
     children: children::Children,
     launch_key: String,
     command: Option<crate::tool_activity::Frame>,
+    steps: Option<crate::live_reply::StepsUpdate>,
     usage: Option<usage::Change>,
     model_change: Option<usage::Change>,
     models: HashMap<String, String>,
@@ -980,6 +983,17 @@ impl Follower {
                     self.usage = Some(usage::Change::Report(thread.to_owned(), report));
                 }
             }
+            "turn/plan/updated" if self.joined.contains(thread) => {
+                if let Some(steps) = crate::todo_steps::parse_tool_steps("update_plan", &params) {
+                    let update = crate::live_reply::StepsUpdate {
+                        key: self.launch_key.clone(),
+                        steps,
+                    };
+                    if update.valid() {
+                        self.steps = Some(update);
+                    }
+                }
+            }
             "turn/started" if self.joined.contains(thread) => {
                 self.activate(thread);
                 self.final_by_thread.remove(thread);
@@ -1206,6 +1220,16 @@ impl Feed {
             socket.write_all(&line).await?;
             // The workspace closes this socket after applying the frame. Keep a following
             // final reply from overtaking the last activity event.
+            socket.read(&mut [0]).await
+        }).await;
+    }
+
+    async fn show_steps(&self, update: &crate::live_reply::StepsUpdate) {
+        let Ok(mut line) = serde_json::to_vec(update) else { return };
+        line.push(b'\n');
+        let _ = timeout(FEED_WAIT, async {
+            let mut socket = UnixStream::connect(&self.path).await?;
+            socket.write_all(&line).await?;
             socket.read(&mut [0]).await
         }).await;
     }
@@ -1736,5 +1760,41 @@ mod tests {
         let mut received = String::new();
         accepted.read_to_string(&mut received).await.unwrap();
         assert!(received.contains("\"Partial answer\""));
+    }
+
+    #[test]
+    fn turn_plan_updated_captures_live_steps() {
+        let mut follower = Follower {
+            launch_key: "00112233445566778899aabbccddeeff".into(),
+            ..Default::default()
+        };
+        follower.joined.insert(THREAD.into());
+        let notification = json!({
+            "method": "turn/plan/updated",
+            "params": {
+                "threadId": THREAD,
+                "turnId": "turn_1",
+                "plan": [
+                    {"step": "Read files", "status": "completed"},
+                    {"step": "Edit backend", "status": "inProgress"}
+                ]
+            }
+        });
+        let _ = follower.heard(&notification.to_string());
+        let update = follower.steps.expect("steps captured");
+        assert_eq!(update.key, "00112233445566778899aabbccddeeff");
+        assert_eq!(
+            update.steps,
+            vec![
+                crate::todo_steps::TodoStep {
+                    title: "Read files".into(),
+                    status: "done".into(),
+                },
+                crate::todo_steps::TodoStep {
+                    title: "Edit backend".into(),
+                    status: "in_progress".into(),
+                },
+            ]
+        );
     }
 }

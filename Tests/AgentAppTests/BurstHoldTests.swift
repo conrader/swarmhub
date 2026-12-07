@@ -461,3 +461,122 @@ private func turnPosts(_ bridge: HandoffBridge) -> [HandoffBridge.Sent] {
     #expect(row.metadata[QuickAckKey.sentence] == longSentence)
     #expect(row.metadata[QuickAckKey.forwarded] == nil, "stale forwarded=1 must be cleared when replacement sentence does not fit")
 }
+
+@Test @MainActor func typingWithinBurstQuietExtendsHoldUsingBurstTypingQuiet() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try burstStore(bridge, quiet: .milliseconds(60))
+    store.burstTypingQuiet = .milliseconds(250)
+
+    #expect(store.send(text: "first line"))
+    let heldRow = try #require(bot.messages.last { $0.isHeldForBurst })
+    #expect(store.turns.bursts[bot.id]?.isComposingFollowUp == false)
+    #expect(store.deliveryStatusLine(for: heldRow, now: heldRow.createdAt)?.hasPrefix("Preparing to send") == true)
+
+    // Start typing within burstQuiet: hold switches to burstTypingQuiet and stays open past burstQuiet.
+    try await Task.sleep(for: .milliseconds(25))
+    store.noteComposerTyping(bot, hasDraft: true)
+    #expect(store.turns.bursts[bot.id]?.isComposingFollowUp == true)
+    #expect(store.deliveryStatusLine(for: heldRow, now: heldRow.createdAt)?.hasPrefix("Waiting while you type…") == true)
+
+    for _ in 0..<3 {
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(turnPosts(bridge).isEmpty, "must not flush while typing continues within burstTypingQuiet")
+        store.noteComposerTyping(bot, hasDraft: true)
+    }
+
+    // Once typing stops, the burst flushes after burstTypingQuiet.
+    try await waitUntil(timeout: .seconds(5)) { !turnPosts(bridge).isEmpty }
+    #expect(turnPosts(bridge).count == 1)
+    #expect(turnPosts(bridge)[0].text.contains("first line"))
+    try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func clearingComposerReturnsHoldToBurstQuietAndFlushes() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try burstStore(bridge, quiet: .milliseconds(60))
+    store.burstTypingQuiet = .seconds(30)
+
+    #expect(store.send(text: "only line"))
+    let heldRow = try #require(bot.messages.last { $0.isHeldForBurst })
+    store.noteComposerTyping(bot, hasDraft: true)
+    #expect(store.turns.bursts[bot.id]?.isComposingFollowUp == true)
+
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(turnPosts(bridge).isEmpty, "held by long burstTypingQuiet while draft is non-empty")
+
+    // Clearing the composer switches back to burstQuiet (60ms) and flushes promptly.
+    store.noteComposerTyping(bot, hasDraft: false)
+    #expect(store.turns.bursts[bot.id]?.isComposingFollowUp == false)
+    #expect(store.deliveryStatusLine(for: heldRow, now: heldRow.createdAt)?.hasPrefix("Preparing to send") == true)
+
+    try await waitUntil(timeout: .seconds(2)) { !turnPosts(bridge).isEmpty }
+    #expect(turnPosts(bridge).count == 1)
+    #expect(turnPosts(bridge)[0].text.contains("only line"))
+    try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func followUpSentWhileTypingHeldMergesIntoOneDispatch() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try burstStore(bridge, quiet: .milliseconds(60))
+    store.burstTypingQuiet = .seconds(30)
+
+    #expect(store.send(text: "first thought"))
+    store.noteComposerTyping(bot, hasDraft: true)
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(turnPosts(bridge).isEmpty)
+
+    // Submitting the follow-up resets composing state and merges both lines into one dispatch after burstQuiet.
+    #expect(store.send(text: "second thought"))
+    #expect(store.turns.bursts[bot.id]?.isComposingFollowUp == false)
+    #expect(store.turns.bursts[bot.id]?.rows.count == 2)
+
+    try await waitUntil(timeout: .seconds(2)) { !turnPosts(bridge).isEmpty }
+    #expect(turnPosts(bridge).count == 1)
+    #expect(turnPosts(bridge)[0].text.contains("first thought\nsecond thought"))
+    let users = bot.messages.filter { $0.role == .user }
+    #expect(users.count == 1)
+    #expect(users[0].content == "first thought\nsecond thought")
+    try await waitUntil { store.runningTurns.isEmpty }
+}
+
+@Test @MainActor func cancelHeldBurstStopsTimerRemovesBubblesAndRestoresDraft() async throws {
+    let bridge = HandoffBridge()
+    bridge.agentState = "idle"
+    let (store, bot) = try burstStore(bridge, quiet: .milliseconds(80))
+
+    #expect(store.send(text: "draft one"))
+    #expect(store.send(text: "draft two"))
+    #expect(bot.messages.filter(\.isHeldForBurst).count == 2)
+    let lastHeld = try #require(bot.messages.last { $0.isHeldForBurst })
+    let firstHeld = try #require(bot.messages.first { $0.isHeldForBurst })
+    #expect(store.heldBurstBot(forLastRow: lastHeld) === bot)
+    #expect(store.heldBurstBot(forLastRow: firstHeld) == nil)
+
+    // Preserves any text already in the composer when restoring.
+    store.drafts.set("still typing", for: bot.id)
+    let cancelled = store.cancelHeldBurst(for: bot, restoreDraft: true)
+    #expect(cancelled == "draft one\ndraft two")
+    #expect(store.turns.bursts[bot.id] == nil)
+    #expect(bot.messages.isEmpty)
+    #expect(store.drafts.text(for: bot.id) == "draft one\ndraft two\nstill typing")
+
+    // Nothing reaches the backend even after the original quiet window passes.
+    try await Task.sleep(for: .milliseconds(160))
+    #expect(turnPosts(bridge).isEmpty)
+
+    // Cancelling with restoreDraft: false discards without touching the composer draft.
+    store.drafts.set("keep existing", for: bot.id)
+    #expect(store.send(text: "discard me"))
+    let discarded = store.cancelHeldBurst(for: bot, restoreDraft: false)
+    #expect(discarded == "discard me")
+    #expect(bot.messages.isEmpty)
+    #expect(store.drafts.text(for: bot.id) == "keep existing")
+    try await Task.sleep(for: .milliseconds(160))
+    #expect(turnPosts(bridge).isEmpty)
+
+    // Cancelling when no burst is held returns nil.
+    #expect(store.cancelHeldBurst(for: bot) == nil)
+}

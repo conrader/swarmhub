@@ -38,6 +38,18 @@ import AppKit
     @Published var recentInboxDecisions: [InboxDecisionReceipt] = []
     @Published var showOnlyAttention = false
     @Published var showingActivity = false
+    @Published var showingTodos = false
+    /// Live checklist steps for each bot's active turn, keyed by `bot.id`.
+    @Published var liveSteps: [UUID: [HerdrTodoStep]] = [:]
+    /// Latest `/api/fleet/todos` snapshot per server id, used for the sidebar open-count badge.
+    @Published var fleetTodosByServer: [String: FleetTodosResponse] = [:]
+
+    var fleetTodoOpenCount: Int {
+        if !fleetTodosByServer.isEmpty {
+            return fleetTodosByServer.values.reduce(0) { $0 + $1.openBadgeCount }
+        }
+        return liveSteps.values.filter { !$0.isEmpty }.count
+    }
     @Published var inspectorTerminal: TerminalBrowserRequest?
 
     func previewInInspector(_ request: TerminalBrowserRequest, fallbackBot: Bot? = nil) {
@@ -254,7 +266,9 @@ import AppKit
     /// Tests that do not look at bursts run with `.zero`, so their sends go out at once.
     /// The last 200 flushed bursts (rows and how each went), for tests; the same facts go to the unified log.
     var burstLog: [(rows: Int, outcome: BurstOutcome)] = []
-    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .milliseconds(1200)
+    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(5)
+    /// How long a held burst waits while the person is actively typing or attaching a follow-up in the composer.
+    var burstTypingQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(8)
     /// How long a message about to start waits for its acknowledgement sentence (`AppStore+QuickAck.swift`).
     var forwardWait: Duration = QuickAck.forwardWait
     /// Queued prompt-server claims that have already run their immediate first check and now poll on a 2s interval.

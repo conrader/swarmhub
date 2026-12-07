@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct ChatView: View {
@@ -198,7 +199,24 @@ struct ChatView: View {
             }
             .onChange(of: draft) { _, value in
                 store.drafts.set(value, for: bot.id)
-                if !value.isEmpty { store.noteComposerTyping(bot) }
+                if store.turns.bursts[bot.id] != nil {
+                    let hasInput = !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !intake.items.isEmpty || intake.isReading
+                    store.noteComposerTyping(bot, hasDraft: hasInput)
+                }
+            }
+            .onReceive(store.drafts.$texts.dropFirst()) { texts in
+                let stored = texts[bot.id] ?? ""
+                if draft != stored { draft = stored }
+            }
+            .onReceive(intake.$items.dropFirst()) { items in
+                guard store.turns.bursts[bot.id] != nil else { return }
+                let hasInput = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty || intake.isReading
+                store.noteComposerTyping(bot, hasDraft: hasInput)
+            }
+            .onReceive(intake.$reading.dropFirst()) { reading in
+                guard store.turns.bursts[bot.id] != nil else { return }
+                let hasInput = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !intake.items.isEmpty || !reading.isEmpty
+                store.noteComposerTyping(bot, hasDraft: hasInput)
             }
             .onChange(of: store.pendingComposerAttachment) { _, _ in takePendingAttachment() }
     }
@@ -283,6 +301,7 @@ struct ChatView: View {
                 Text(bot.retiredBackend.map { "Read-only chat from \($0)." } ?? "Read-only chat from Grok Bot.").font(.system(size: 12)).foregroundStyle(.secondary).padding(14).frame(maxWidth: .infinity)
             } else {
                 let helpers = store.herdrHelpers[bot.id]?.inChat ?? []
+                let liveSteps = store.liveSteps[bot.id] ?? []
                 // What needs the person waits here, above the message box: an agent that asks something in its
                 // terminal; and what the main bot asks: new bots (Create or Dismiss), additions to "About you"
                 // (Remember or Don't save), and, once, the offer to get to know them.
@@ -311,7 +330,10 @@ struct ChatView: View {
                             terminal = HerdrTerminalTarget(agent: helper.ref, title: "\(bot.name) · \(helper.name)")
                         }, openDetails: { helper in store.open(helper, of: bot) })
                     }
-                }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil || !helpers.isEmpty ? 8 : 0).frame(maxWidth: .infinity)
+                    if !liveSteps.isEmpty {
+                        LiveChecklistView(steps: liveSteps, tint: bot.colours)
+                    }
+                }.padding(.top, store.createsHerdrBots(bot) || store.herdrPrompts[bot.id] != nil || !helpers.isEmpty || !liveSteps.isEmpty ? 8 : 0).frame(maxWidth: .infinity)
                 if let goal = bot.goal, goal.showsStatus {
                     GoalStatusView(bot: bot, goal: goal)
                 }

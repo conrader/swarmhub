@@ -197,6 +197,31 @@ struct SidebarView: View {
                 }
             } label: { Image(systemName: "terminal").frame(width: 24, height: SidebarMetrics.roundButton) }
                 .buttonStyle(.plain).accessibilityLabel("Live terminals").help("Preview agent and helper terminals")
+            Button { store.showOnlyAttention = false; store.showingTodos = true } label: {
+                let todoCount = store.fleetTodoOpenCount
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 4) {
+                        Label("Todos", systemImage: "checklist").fixedSize()
+                        if todoCount > 0 {
+                            Text(todoCount > 99 ? "99+" : "\(todoCount)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        }
+                    }.fixedSize()
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "checklist").frame(width: 24, height: SidebarMetrics.roundButton)
+                        if todoCount > 0 {
+                            Circle().fill(Color.accentColor).frame(width: 6, height: 6).offset(x: -2, y: 4)
+                        }
+                    }
+                }.font(.system(size: 13, weight: .medium))
+                    .frame(height: SidebarMetrics.roundButton)
+            }.buttonStyle(.plain).accessibilityLabel("Todos")
+                .accessibilityValue(store.fleetTodoOpenCount == 0 ? "None" : "\(store.fleetTodoOpenCount) open")
+                .help("Fleet todos across all bots")
+                .accessibilityIdentifier("sidebar.todos")
             Button { store.showOnlyAttention = false; store.showingActivity = true } label: {
                 ViewThatFits(in: .horizontal) {
                     Label("Activity", systemImage: AppCommand.activity.icon).fixedSize()

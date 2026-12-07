@@ -144,10 +144,39 @@ struct MessageView: View {
                         }
                     }
                 } else { content }
-                if showsLiveDelivery {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text(store.deliveryStatusLine(for: message, now: context.date) ?? "")
-                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                let heldBurstBot = store.heldBurstBot(forLastRow: message)
+                if showsLiveDelivery || heldBurstBot != nil {
+                    HStack(spacing: 6) {
+                        if showsLiveDelivery {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                Text(store.deliveryStatusLine(for: message, now: context.date) ?? "")
+                                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                            }
+                        }
+                        if let bot = heldBurstBot {
+                            if showsLiveDelivery {
+                                Text("·").font(.caption2).foregroundStyle(.tertiary)
+                            }
+                            Button("Send now") {
+                                store.flushBurst(for: bot, settle: true)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .help("Send now without waiting")
+                            .accessibilityIdentifier("message.burst.sendNow")
+
+                            Text("·").font(.caption2).foregroundStyle(.tertiary)
+
+                            Button("Cancel") {
+                                store.cancelHeldBurst(for: bot)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .help("Cancel sending and restore to the composer")
+                            .accessibilityIdentifier("message.burst.cancel")
+                        }
                     }
                 }
                 if mine, let answer = answerMessage, let onJump {

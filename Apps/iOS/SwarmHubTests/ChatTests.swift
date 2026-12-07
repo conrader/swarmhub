@@ -56,6 +56,27 @@ private final class ChatRequests: URLProtocol, @unchecked Sendable {
     }
 
     func loseResponse() { client?.urlProtocol(self, didFailWithError: URLError(.timedOut)) }
+
+    func jsonBody() -> [String: Any]? {
+        let data: Data
+        if let body = request.httpBody {
+            data = body
+        } else if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read <= 0 { break }
+                collected.append(buffer, count: read)
+            }
+            data = collected
+        } else {
+            return nil
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
 }
 
 @MainActor private struct ChatFixture {
@@ -684,6 +705,7 @@ private struct TranscriptFixtureView: View {
     try await f.next("/api/bots/history").finish(f.emptyFeed)
     try await f.next("/api/app/layout").finish("{}", status: 404)
     try await f.next("/api/browser-box/bot").finish("{}")
+    try await f.next("/api/fleet/todos").finish("{}")
     await list.value
     let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
@@ -709,6 +731,7 @@ private struct TranscriptFixtureView: View {
         try await fixture.next("/api/bots/history").finish(fixture.emptyFeed)
         try await fixture.next("/api/app/layout").finish(#"{"layout":{"pinned":["a"]}}"#)
         try await fixture.next("/api/browser-box/bot").finish(#"{"bot":"a"}"#)
+        try await fixture.next("/api/fleet/todos").finish("{}")
         return (refresh, held)
     }
 
@@ -969,4 +992,104 @@ private struct TranscriptFixtureView: View {
     let awaiting = chat.awaitingAnswerEntryIDs()
     #expect(!awaiting.contains("h1"))
     #expect(awaiting.contains("h3"))
+}
+
+@MainActor @Test func burstHoldMergesTwoMessagesIntoOneServerDispatch() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.burstQuiet = .milliseconds(80)
+
+    f.store.setDraft("first", for: chatBot, in: f.connection)
+    #expect(f.store.submit("first", to: chatBot, in: f.connection) == nil)
+    #expect(f.store.heldBursts["a"]?.lines == ["first"])
+    #expect(f.store.chats["a"]?.draft == "")
+
+    f.store.setDraft("second", for: chatBot, in: f.connection)
+    #expect(f.store.submit("second", to: chatBot, in: f.connection) == nil)
+    #expect(f.store.heldBursts["a"]?.lines == ["first", "second"])
+    #expect(f.store.heldBursts["a"]?.isComposingFollowUp == false)
+
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    let post = try await f.next("/api/agents/t1/1/messages")
+    #expect(post.jsonBody()?["text"] as? String == "first\nsecond")
+    post.finish(#"{"task_id":40,"started":true}"#)
+
+    #expect(f.store.heldBursts["a"] == nil)
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        try await Task.sleep(for: .milliseconds(120))
+    }
+    #expect(f.store.chats["a"]?.outbox.count == 1)
+    #expect(f.store.chats["a"]?.outbox.first?.text == "first\nsecond")
+}
+
+@MainActor @Test func burstHoldTypingInComposerExtendsHoldPastBurstQuietUntilTypingQuiet() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.burstQuiet = .milliseconds(60)
+    f.store.burstTypingQuiet = .milliseconds(240)
+
+    f.store.submit("first", to: chatBot, in: f.connection)
+    f.store.noteComposerTyping(for: chatBot.id, hasDraft: true)
+    #expect(f.store.heldBursts["a"]?.isComposingFollowUp == true)
+
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(f.store.heldBursts["a"] != nil)
+    }
+
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    let post = try await f.next("/api/agents/t1/1/messages")
+    #expect(post.jsonBody()?["text"] as? String == "first")
+    post.finish(#"{"task_id":41,"started":true}"#)
+    #expect(f.store.heldBursts["a"] == nil)
+}
+
+@MainActor @Test func flushHeldBurstSendsImmediatelyAndCancelHeldBurstSendsNothingAndReturnsText() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.burstQuiet = .seconds(30)
+
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        f.store.submit("draft one", to: chatBot, in: f.connection)
+        f.store.submit("draft two", to: chatBot, in: f.connection)
+        let cancelled = f.store.cancelHeldBurst(for: chatBot.id)
+        #expect(cancelled == "draft one\ndraft two")
+        #expect(f.store.heldBursts["a"] == nil)
+        try await Task.sleep(for: .milliseconds(30))
+    }
+    #expect(f.store.chats["a"]?.outbox.isEmpty == true)
+
+    f.store.submit("send now", to: chatBot, in: f.connection)
+    #expect(f.store.heldBursts["a"]?.lines == ["send now"])
+    let write = try #require(f.store.flushHeldBurst(for: chatBot.id))
+    #expect(f.store.heldBursts["a"] == nil)
+
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    let post = try await f.next("/api/agents/t1/1/messages")
+    #expect(post.jsonBody()?["text"] as? String == "send now")
+    post.finish(#"{"task_id":42,"started":true}"#)
+    await write.value
+    #expect(f.store.chats["a"]?.outbox.first?.text == "send now")
+}
+
+@MainActor @Test func flushHeldBurstRestoresDraftWhenConnectionChangesBeforeFlush() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.burstQuiet = .seconds(30)
+
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        f.store.submit("held line 1", to: chatBot, in: f.connection)
+        f.store.submit("held line 2", to: chatBot, in: f.connection)
+        f.store.setDraft("follow-up typing", for: chatBot, in: f.connection)
+        f.store.rotateConnectionIDForTesting()
+
+        let task = f.store.flushHeldBurst(for: chatBot.id)
+        #expect(task == nil)
+        #expect(f.store.heldBursts["a"] == nil)
+        #expect(f.store.chats["a"]?.draft == "held line 1\nheld line 2\nfollow-up typing")
+        #expect(f.store.chats["a"]?.outbox.isEmpty == true)
+    }
 }
