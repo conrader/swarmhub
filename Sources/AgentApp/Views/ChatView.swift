@@ -139,10 +139,12 @@ struct ChatView: View {
                         }
                         let openers = Self.openers(page)
                         let answers = Self.answerByQuestionID(shown)
+                        let awaitingAnswerIDs = Self.awaitingAnswerIDs(shown)
                         if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
                         ForEach(page) { message in
                             MessageView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
                                         answerMessage: message.role == .user ? answers[message.id] : nil,
+                                        isAfterLatestReply: awaitingAnswerIDs.contains(message.id),
                                         onJump: { jump(to: $0) },
                                         isHighlighted: highlightedMessageID == message.id,
                                         actionTarget: .bot(botID: bot.id), reply: { store.replyTo = message }, author: author(of: message, openers: openers),
@@ -254,6 +256,13 @@ struct ChatView: View {
             map[questionID] = message
         }
         return map
+    }
+
+    /// User message IDs strictly after the latest assistant reply (excluding old pre-migration messages).
+    static func awaitingAnswerIDs(_ shown: [ChatMessage]) -> Set<UUID> {
+        let start = shown.lastIndex(where: { $0.role == .assistant }).map { $0 + 1 } ?? 0
+        guard start < shown.count else { return [] }
+        return Set(shown[start...].compactMap { $0.role == .user ? $0.id : nil })
     }
 
     private func jump(to id: UUID) {

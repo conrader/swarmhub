@@ -310,41 +310,87 @@ pub(crate) fn newest_task(
     )
 }
 
+/// Marks the session's newest task as having been steered by a direct message from the person,
+/// so subsequent bot commands during that turn start fresh person-owned work instead of inheriting
+/// a prior bot-to-bot exchange.
+pub(crate) fn note_person_steer(db: &Connection, key: &str) -> rusqlite::Result<()> {
+    if let Some(task) = newest_task(db, key, None)? {
+        db.execute(
+            "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,'1')",
+            [format!("person_steered:{task}")],
+        )?;
+    }
+    Ok(())
+}
+
 /// The piece of work a new message of `sender` belongs to. A message sent while answering something another
-/// bot or the workspace sent about a piece of work belongs to that work. Anything else (a turn the person
-/// started, a check-in) starts a new piece of work, which further messages of the same turn join.
+/// bot or the workspace sent about a piece of work belongs to that work — unless the person steered the
+/// turn directly, or the delivered foreign message (e.g. an ask from another bot) was already answered or
+/// closed. Anything else (a turn the person started, a steered direct message, a check-in) starts a new
+/// piece of work owned by `sender`, which further messages of the same turn join.
 fn work_for(ctx: &Ctx<'_>, sender: &Bot, task: Option<i64>) -> rusqlite::Result<Work> {
-    let caused: Option<(String, Option<i64>)> = match task {
-        Some(task) => ctx
+    let steered = match task {
+        Some(task) => ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)",
+            [format!("person_steered:{task}")],
+            |row| row.get::<_, bool>(0),
+        )?,
+        None => false,
+    };
+    let caused: Option<(String, Option<i64>, Option<i64>)> = match task {
+        Some(task) if !steered => ctx
             .db
             .query_row(
-                "SELECT cause,work FROM bot_outbox WHERE task=?1",
+                "SELECT cause,work,message FROM bot_outbox WHERE task=?1",
                 [task],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?,
-        None => None,
+        _ => None,
     };
-    if let Some((_, Some(id))) = caused {
-        return work(ctx.db, id);
+    let mut stale_foreign_message = false;
+    if let Some((cause, Some(id), msg_id)) = &caused {
+        let existing = work(ctx.db, *id)?;
+        stale_foreign_message = cause == "message"
+            && existing.owner != sender.id
+            && match msg_id {
+                Some(mid) => {
+                    let state: Option<String> = ctx
+                        .db
+                        .query_row("SELECT state FROM bot_messages WHERE id=?1", [mid], |row| {
+                            row.get(0)
+                        })
+                        .optional()?;
+                    !matches!(state.as_deref(), Some("open" | "accepted" | "stopped"))
+                }
+                None => false,
+            };
+        if !stale_foreign_message {
+            return Ok(existing);
+        }
     }
     let known: Option<i64> = ctx
         .db
         .query_row(
             // Without a task to go by, a piece of work that was ended is not taken up again.
             "SELECT id FROM bot_work WHERE started_by=?1 AND anchor IS ?2 AND (state='open' OR ?2 IS NOT NULL)
+               AND (NOT ?3 OR (owner=?1 AND state='open'))
              ORDER BY id DESC LIMIT 1",
-            params![sender.id, task],
+            params![sender.id, task, steered],
             |row| row.get(0),
         )
         .optional()?;
     if let Some(id) = known {
         return work(ctx.db, id);
     }
-    let origin = match (&caused, task) {
-        (Some((cause, _)), _) => cause.as_str(),
-        (None, Some(_)) => "person",
-        (None, None) => "none",
+    let origin = if steered || stale_foreign_message {
+        "person"
+    } else {
+        match (&caused, task) {
+            (Some((cause, _, _)), _) => cause.as_str(),
+            (None, Some(_)) => "person",
+            (None, None) => "none",
+        }
     };
     let id: i64 = ctx.db.query_row(
         "INSERT INTO bot_work (started_by,owner,origin,anchor,chain,started_ms) VALUES (?1,?1,?2,?3,?4,?5) RETURNING id",
@@ -2141,6 +2187,10 @@ pub(crate) struct Entry {
     pub direction: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<MessageView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to_excerpt: Option<String>,
 }
 
 /// Which lines of the histories to read.
@@ -2192,6 +2242,8 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                         promise: row.get(10)?,
                         direction: None,
                         message: None,
+                        reply_to_id: None,
+                        reply_to_excerpt: None,
                     },
                     row.get::<_, Option<i64>>(11)?,
                 ))
@@ -2208,6 +2260,22 @@ pub(crate) fn entries(db: &Connection, lines: &Lines<'_>) -> rusqlite::Result<Ve
                     entry.direction = Some(if about.sender == entry.bot { "out" } else { "in" });
                 }
                 entry.message = Some(view(db, about));
+            }
+            if let Some(journal_id) = entry.journal
+                && let Some((reply_to_id, task_text)) = db
+                    .prepare_cached(
+                        "SELECT j.reply_to_id, t.text
+                         FROM journal j
+                         JOIN journal t ON t.id = j.reply_to_id
+                         WHERE j.id = ?1 AND j.reply_to_id IS NOT NULL",
+                    )?
+                    .query_row([journal_id], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .optional()?
+            {
+                entry.reply_to_id = Some(reply_to_id);
+                entry.reply_to_excerpt = Some(crate::history::preview_excerpt(&task_text, 180));
             }
             Ok(entry)
         })
@@ -5153,5 +5221,120 @@ mod tests {
             .find(|m| m.id == quiet_tell)
             .unwrap();
         assert!(!rode_view.wakes, "quiet tell that rode on another task still does not wake");
+    }
+
+    /// Regression for Comms #3399: after Comms answers Accounter's ask (#3390) or receives a steered
+    /// direct message from the person, a new hand-off by Comms must start fresh Comms-owned work rather
+    /// than inheriting Accounter's stale `bot_work` and failing with "Accounter owns it".
+    #[test]
+    fn answered_foreign_ask_or_person_steer_never_inherits_stale_work_ownership() {
+        let (_scratch, history) = testing::journal(&["Accounter", "Comms", "Infra"]);
+        let set = Settings::default();
+        let accounter_key = testing::session(&history, "Accounter", "t1");
+        let comms_key = testing::session(&history, "Comms", "t2");
+        let accounter = testing::bot(&history, "Accounter");
+        let comms = testing::bot(&history, "Comms");
+
+        // 1. Accounter sends an ask to Comms (like #3390), delivered as a task in Comms's session.
+        let accounter_task = newest_task(&history.db().unwrap(), &accounter_key, None).unwrap();
+        let ask = testing::at(&history, T0, &set, |ctx| {
+            send(ctx, &accounter, accounter_task, Kind::Ask, "Comms", "Check invoice status?", "command")
+        })
+        .unwrap()
+        .id;
+        let ask_work = message(&history.db().unwrap(), ask).unwrap().unwrap().work;
+        let comms_terminal: crate::core::Terminal = serde_json::from_value(serde_json::json!({
+            "address": "t2",
+            "name": comms.agent_name,
+            "state": "live",
+            "status": null,
+            "template": "fixture",
+            "created_ms": 42,
+            "exit_code": null,
+            "reason": null,
+            "first_message": null,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": comms_key}
+        }))
+        .unwrap();
+        let (ask_task, _) = history
+            .start_task("core", &comms_terminal, "Accounter's ask", None, false, &[])
+            .unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE bot_outbox SET task=?1,state='typed' WHERE message=?2",
+                params![ask_task, ask],
+            )
+            .unwrap();
+
+        // While the ask is still open and unsteered, a sub-ask by Comms still joins Accounter's work.
+        let sub_ask = testing::at(&history, T0 + 1_000, &set, |ctx| {
+            send(ctx, &comms, Some(ask_task), Kind::Ask, "Infra", "Need logs for invoice?", "command")
+        })
+        .unwrap()
+        .id;
+        assert_eq!(message(&history.db().unwrap(), sub_ask).unwrap().unwrap().work, ask_work);
+
+        // 2. Comms answers Accounter's ask (#3390).
+        closed(&history, T0 + 2_000, &set, "Comms", ask, Closing::Reply("All settled.")).unwrap();
+        assert_eq!(state(&history, ask), "answered");
+
+        // 3. Even before a new journal task row exists (e.g., steered direct message), Comms hands off
+        //    fresh work to Infra. Must NOT fail with "Accounter owns it" and must create Comms-owned work.
+        let task_now = newest_task(&history.db().unwrap(), &comms_key, None).unwrap();
+        assert_eq!(task_now, Some(ask_task));
+        let handoff = testing::at(&history, T0 + 3_000, &set, |ctx| {
+            send(ctx, &comms, task_now, Kind::Handoff, "Infra", "Deploy hotfix.", "command")
+        })
+        .expect("fresh hand-off after answered foreign ask must succeed")
+        .id;
+        let handoff_msg = message(&history.db().unwrap(), handoff).unwrap().unwrap();
+        assert_ne!(handoff_msg.work, ask_work, "must not inherit Accounter's stale work");
+        let (owner, origin): (String, String) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT owner, origin FROM bot_work WHERE id=?1",
+                [handoff_msg.work],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(owner, comms.id);
+        assert_eq!(origin, "person");
+
+        // 4. Even while a second foreign ask is STILL OPEN, a person steer breaks inheritance so Comms
+        //    starts fresh person-owned work instead of inheriting Accounter's open work.
+        let ask2 = testing::at(&history, T0 + 4_000, &set, |ctx| {
+            send(ctx, &accounter, accounter_task, Kind::Ask, "Comms", "Another question?", "command")
+        })
+        .unwrap()
+        .id;
+        let ask2_work = message(&history.db().unwrap(), ask2).unwrap().unwrap().work;
+        let (ask2_task, _) = history
+            .start_task("core", &comms_terminal, "Accounter's second ask", None, false, &[])
+            .unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE bot_outbox SET task=?1,state='typed' WHERE message=?2",
+                params![ask2_task, ask2],
+            )
+            .unwrap();
+        note_person_steer(&history.db().unwrap(), &comms_key).unwrap();
+        let steered_handoff = testing::at(&history, T0 + 5_000, &set, |ctx| {
+            send(ctx, &comms, Some(ask2_task), Kind::Handoff, "Infra", "Person steered task.", "command")
+        })
+        .expect("steered direct message must start fresh person-owned work")
+        .id;
+        let steered_work = message(&history.db().unwrap(), steered_handoff).unwrap().unwrap().work;
+        assert_ne!(steered_work, ask2_work);
+        let steered_owner: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT owner FROM bot_work WHERE id=?1", [steered_work], |r| r.get(0))
+            .unwrap();
+        assert_eq!(steered_owner, comms.id);
     }
 }

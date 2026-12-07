@@ -24,6 +24,7 @@ struct MessageView: View {
     @ObservedObject var message: ChatMessage
     let repliedMessage: ChatMessage?
     let answerMessage: ChatMessage?
+    var isAfterLatestReply = false
     let onJump: ((UUID) -> Void)?
     var isHighlighted = false
     let reply: () -> Void
@@ -40,9 +41,9 @@ struct MessageView: View {
     var showsRemovedAuthor = false
     var reviewBot: Bot?
     var proposals: [HerdrCreationProposal]
-    init(message: ChatMessage, repliedMessage: ChatMessage? = nil, answerMessage: ChatMessage? = nil, onJump: ((UUID) -> Void)? = nil, isHighlighted: Bool = false, actionTarget: ConversationActionTarget? = nil, reply: @escaping () -> Void = {}, author: Bot? = nil, showsRemovedAuthor: Bool = false, reviewBot: Bot? = nil, proposals: [HerdrCreationProposal] = []) {
+    init(message: ChatMessage, repliedMessage: ChatMessage? = nil, answerMessage: ChatMessage? = nil, isAfterLatestReply: Bool = false, onJump: ((UUID) -> Void)? = nil, isHighlighted: Bool = false, actionTarget: ConversationActionTarget? = nil, reply: @escaping () -> Void = {}, author: Bot? = nil, showsRemovedAuthor: Bool = false, reviewBot: Bot? = nil, proposals: [HerdrCreationProposal] = []) {
         self.actionTarget = actionTarget; self.message = message; self.repliedMessage = repliedMessage
-        self.answerMessage = answerMessage; self.onJump = onJump; self.isHighlighted = isHighlighted
+        self.answerMessage = answerMessage; self.isAfterLatestReply = isAfterLatestReply; self.onJump = onJump; self.isHighlighted = isHighlighted
         self.reply = reply; self.author = author
         self.showsRemovedAuthor = showsRemovedAuthor
         self.reviewBot = reviewBot; self.proposals = proposals
@@ -215,6 +216,7 @@ struct MessageView: View {
 
     private var showsWaitingForAnswer: Bool {
         mine
+        && isAfterLatestReply
         && answerMessage == nil
         && message.metadata[AppStore.herdrTaskIDKey] != nil
         && !message.isQueuedUserMessage

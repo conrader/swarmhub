@@ -1,7 +1,6 @@
 import Combine
 import Foundation
 import AppKit
-import UserNotifications
 
 @MainActor final class AppStore: ObservableObject {
     @Published var autonomyReceipts: [HerdrServer: AutonomyReceipt] = [:]
@@ -172,6 +171,7 @@ import UserNotifications
     /// Waiting terminal prompts, keyed by the bot or group conversation ID.
     @Published var herdrPrompts: [UUID: HerdrPrompt] = [:]
     var herdrPromptBook = HerdrPromptBook()
+    var notificationBook = NotificationBook()
     @Published var summarizingChats: Set<UUID> = []
     var herdrWarming: [UUID: Task<Void, Never>] = [:]
     @Published var serverAIRevision = 0
@@ -775,11 +775,6 @@ import UserNotifications
         saveNow().map { .unavailable("Could not save this message in chat history. \($0)") }
     }
 
-    func notifyIfNeeded(bot: Bot, message: String) {
-        guard !SilentReply.isSilent(message), Bundle.main.bundleIdentifier != nil, bot.notificationsEnabled, UserDefaults.standard.bool(forKey: "notifications"), let app = NSApp, !app.isActive else { return }
-        let content = UNMutableNotificationContent(); content.title = bot.name; content.body = String(message.prefix(140)); content.sound = .default
-        UNUserNotificationCenter.current().add(.init(identifier: UUID().uuidString, content: content, trigger: nil))
-    }
     func backend(for bot: Bot) throws -> any AgentBackend {
         if let backendFactory { return try backendFactory(bot) }
         switch bot.backend {

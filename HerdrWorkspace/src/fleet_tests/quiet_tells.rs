@@ -328,13 +328,14 @@ async fn a_persons_message_carries_waiting_tells() {
     let typed = f.typed();
     assert_eq!(typed.len(), 1);
     let text = &typed[0];
+    let person = text.find("Please deploy the site.").expect("person message first");
+    let sep = text.find("\n\n---\n\n").expect("separator before background notices");
     let tells = text.find("Messages from other bots (no reply needed):\n\n").expect("tells group");
     let notices = text.find("SwarmHub notices (no reply needed):\n\n").expect("notices group");
-    let task = text.find("\n\n---\n\nYour task:\n\nPlease deploy the site.").expect("separator, then the message");
-    assert!(tells < text.find("build-2").unwrap() && text.find("build-2").unwrap() < notices && notices < task, "{text}");
-    assert!(text.starts_with("Messages from other bots"), "{text}");
-    // Both rows rode with the person's task, once it was sent.
     let sent = f.newest_task();
+    assert!(text.starts_with(&format!("[SwarmHub message #{sent}]\nPlease deploy the site.")), "{text}");
+    assert!(person < sep && sep < tells && tells < text.find("build-2").unwrap() && text.find("build-2").unwrap() < notices, "{text}");
+    // Both rows rode with the person's task, once it was sent.
     assert_eq!(f.outbox(first), ("typed".into(), Some(sent)));
     let db = f.w.history.db().unwrap();
     let rest: i64 = db.query_row("SELECT count(*) FROM bot_outbox WHERE bot=?1 AND state='deferred'", [INFRA], |r| r.get(0)).unwrap();
@@ -375,8 +376,7 @@ async fn a_plain_agent_message_is_unchanged() {
     let quiet = Fixture::new();
     quiet.core.agents(vec![terminal("plain", "plain-launch", "t8", 43, "idle")]);
     assert!(quiet.person("t8", 43, "Please deploy the site.").await);
-    let alone = quiet.typed()[0].clone();
-    assert!(alone.contains("Please deploy the site.") && !alone.contains("Your task:"), "{alone}");
+    assert_eq!(quiet.typed(), ["Please deploy the site."]);
 
     // An agent of no bot, while a bot has a tell waiting: typed byte for byte as before, and the tell waits.
     let f = Fixture::new();
@@ -386,11 +386,20 @@ async fn a_plain_agent_message_is_unchanged() {
         terminal("plain", "plain-launch", "t8", 43, "idle"),
     ]);
     assert!(f.person("t8", 43, "Please deploy the site.").await);
-    assert_eq!(f.typed(), [alone.clone()]);
+    assert_eq!(f.typed(), ["Please deploy the site."]);
     assert_eq!(f.outbox(tell), ("deferred".into(), None));
+}
 
-    // A bot with nothing waiting: its message is typed as it always was.
+#[tokio::test]
+async fn a_bot_message_gets_swarmhub_message_id_prefix() {
     let g = Fixture::new();
     assert!(g.person("t7", 42, "Please deploy the site.").await);
-    assert!(!g.typed()[0].contains("Your task:") && g.typed()[0].contains("Please deploy the site."));
+    let sent = g.newest_task();
+    let typed = g.typed();
+    assert_eq!(typed.len(), 1);
+    assert!(
+        typed[0].starts_with(&format!("[SwarmHub message #{sent}]\nPlease deploy the site.")),
+        "{}",
+        typed[0]
+    );
 }

@@ -28,8 +28,8 @@ pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks
 /// is routine, leave a one-line record of it, ask only about the four kinds of thing that need the person, and name a
 /// recommendation on every card (`card_defaults` makes a safe one the default when a deadline has no `default:`).
 pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\". Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
-/// Fan-out, folded into the helper line: parallelize across multiple helpers, a worktree each, no stash, a build cap.
-const FAN_OUT: &str = "Parallelize: start multiple helpers at once, --worktree for code, no git stash, ≤2 release builds/host.";
+/// Fan-out & helper-first rule, folded into the helper line: offload >30s work, parallelize, a worktree each, no stash, a build cap.
+const FAN_OUT: &str = "Offload >30s work (code/builds/tests/audits/research) via `helper start --worktree --after \"NEXT STEP\"` & end turn; avoid `helper wait` in chat. Parallel: --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
 - Every `choices` card names `recommended: OPTION`; a blocking one ends with `default: SAFE OPTION` + `deadline: 45m`; unanswered, SwarmHub sends it only if exactly hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z). When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; they close after 24 h unless `bot card keep ID`.\n";
@@ -161,16 +161,16 @@ pub(crate) fn standing(
             )
         };
         note.push_str(&format!(
-            "- {names} Prefer `swarmhub` MCP tools or shell commands. Messaging a bot is internal, never \"sending out\": it needs no yes from the person, and neither does answering a bot.\n  \
-             {cmd} bot ask NAME \"TEXT\"  ask; answer later, do not poll\n  \
+            "- {names} Use `swarmhub` MCP or shell. Messaging a bot is internal, never \"sending out\": it needs no yes from the person, nor does answering a bot.\n  \
+             {cmd} bot ask NAME \"TEXT\"  ask; don't poll\n  \
              {cmd} bot tell NAME \"TEXT\"  FYI, no answer\n  \
-             {cmd} bot handoff NAME \"TEXT\"  delegate; it reports back when done\n  \
-             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  visible parallel work, not scripts; then `helper after NAME \"NEXT\"`. {FAN_OUT}\n  \
-             The other bot knows nothing of this chat: include all context. Never answer a tell (FYI) — not even to say \"noted\".\n"
+             {cmd} bot handoff NAME \"TEXT\"  delegate; reports back\n  \
+             {cmd} helper start --difficulty easy|medium|hard \"TASK\"  {FAN_OUT}\n  \
+             Other bots lack this chat's context; include it. Never answer a tell (FYI) — not even to say \"noted\".\n"
         ));
     } else {
         note.push_str(&format!(
-            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run parallel/background work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not detached shell scripts) so live steps and steering show in the sidebar. {FAN_OUT}\n"
+            "- The person turned off messages to other bots for you: do not write to other bots, ask the person instead. Run work via MCP `helper_start` or `{cmd} helper start --difficulty easy|medium|hard \"TASK\"` (not scripts) so steps show in the sidebar. {FAN_OUT}\n"
         ));
     }
     if bot.takes_initiative {
@@ -509,6 +509,10 @@ mod tests {
             let note = standing(bot, &all, "swarmhub-herdr", false, Autonomy::Balanced, &[], "");
             for said in [
                 FAN_OUT,
+                "Offload >30s work",
+                "--worktree --after \"NEXT STEP\"",
+                "end turn",
+                "avoid `helper wait` in chat",
                 "--worktree for code",
                 "no git stash",
                 "≤2 release builds/host",

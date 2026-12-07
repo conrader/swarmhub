@@ -87,12 +87,34 @@ async fn search(
     if input.q.chars().count() > 256 {
         return Err(Failure::Input("Use at most 256 search characters.").into());
     }
-    in_project(&w, project, false, |db| {
-        Ok(json!(
-            retrieval::search(db, project, &input.q, retrieval::model())
-                .map_err(StoreError::from)?
-        ))
+    // Run FTS5/BM25 reads on a pooled read-only WAL connection via spawn_blocking so
+    // note searches never contend with the server's main writer SQLite mutex.
+    let permit = w
+        .history
+        .reader_slot()
+        .ok_or(ApiError::Journal(crate::history_http::Error::ReadersFull))?;
+    let history = w.history.clone();
+    let query = input.q;
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        history.read_snapshot(|db| {
+            if projects::one(db, project)?.is_none() {
+                return Ok(None);
+            }
+            let hits = retrieval::search(db, project, &query, retrieval::model())?;
+            Ok(Some(json!(hits)))
+        })
     })
+    .await
+    .map_err(|_| ApiError::Storage(StoreError))?;
+    match outcome {
+        Ok(Some(hits)) => Ok(Json(hits)),
+        Ok(None) => Err(ApiError::NotFound),
+        Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            Err(ApiError::Journal(crate::history_http::Error::ReadBusy))
+        }
+        Err(error) => Err(StoreError::from(error).into()),
+    }
 }
 
 #[derive(Deserialize)]

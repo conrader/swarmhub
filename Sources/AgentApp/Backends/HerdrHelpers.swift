@@ -302,18 +302,13 @@ enum HerdrHelperNote {
     static let difficulties = ["easy", "medium", "hard"]
 
     static let text = """
-        Delegate a self-contained task in your shell:
-        swarmhub-herdr helper start --difficulty \(difficulties.joined(separator: "|")) [--name NAME] [--here] "TASK"
+        Delegate a self-contained task in your shell (offload any >30s work — coding, builds/tests, audits, multi-file edits, deep research — via SwarmHub helpers, not detached shell scripts, so live steps and steering show in the sidebar and main chat stays fast):
+        swarmhub-herdr helper start --difficulty \(difficulties.joined(separator: "|")) [--name NAME] [--dir PATH|--here] [--worktree[=BRANCH]] [--after "NEXT STEP"] "TASK"
 
-        \(marker) starts, its result appears in chat. If you owe the user another step, before ending your turn use the \
-        start receipt’s exact `helper after NAME "NEXT STEP"` command. On older workspaces, plan a check-in. \
-        Acknowledge the handoff and leave chat available. Use `helper wait NAME` for foreground work. \
-        `helper list` lists helpers, `helper read NAME` reads the result, `helper send NAME "TEXT"` assigns more work, \
-        and `helper stop NAME` ends it. Include the context the helper needs in TASK. Use --here to share your working directory.
+        \(marker) starts, its result appears in chat. Pass `--after "NEXT STEP"` on `helper start` (or run `helper after NAME "NEXT STEP"` before ending your turn), then end your main turn immediately and leave chat available. Avoid `helper wait NAME` in main chat (it caps at 20–30s and blocks the user). \
+        `helper list` lists helpers, `helper read NAME` reads the result, `helper send NAME "TEXT"` assigns more work, and `helper stop NAME` ends it. Include the context the helper needs in TASK. Use `--worktree` for code changes.
         Choose easy for small mechanical edits, medium for normal features and fixes, hard for design-heavy or risky work. \
-        The server uses the person's helper model choice for this bot or its default for the difficulty. It limits concurrent helpers \
-        and stops a helper a short while after it has answered. Check the saved answer before relying on it.
-        Run parallel, background, or longer tasks (coding, builds/tests, deep research, audits) via SwarmHub helpers (not detached shell scripts) so live steps and steering show in the sidebar and your main session stays fast and responsive for chat.
+        The server uses the person's helper model choice for this bot or its default for the difficulty. It limits concurrent helpers and stops a helper a short while after it has answered. Check the saved answer before relying on it.
         If an optional helper is unavailable, continue authorized work directly. Ask for a decision only when it blocks the user’s objective.
         """
 }

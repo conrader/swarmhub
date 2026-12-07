@@ -82,6 +82,16 @@ pub struct Item {
     memory_proposal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     email_draft: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply_to_excerpt: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reply_to_ids: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_user_message: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -257,8 +267,13 @@ impl History {
         migrate(&db, crate::bots::configured_server_timezone().as_deref())?;
         recover_interrupted_parks(&db)?;
         db.execute(
-            "UPDATE journal SET state = 'unconfirmed' WHERE state = 'pending'",
+            "UPDATE journal SET state = 'unconfirmed' WHERE state = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM person_pending WHERE task = journal.id AND state = 'pending')",
             [],
+        )?;
+        db.execute(
+            "UPDATE person_pending SET state = 'failed', finished_ms = ?1, prompt = '' WHERE state = 'delivering'",
+            [now()],
         )?;
         db.execute(
             "UPDATE group_deliveries SET state = 'unconfirmed' WHERE state = 'pending'",
@@ -400,7 +415,7 @@ impl History {
     ) -> Result<(i64, Option<String>), StoreError> {
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Ok(Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files)?)
+        Ok(Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files, "system")?)
     }
 
     /// The direct-message route has already staged its files. Only a refused BEGIN IMMEDIATE
@@ -430,7 +445,7 @@ impl History {
                 }
             }
             match db.transaction_with_behavior(TransactionBehavior::Immediate) {
-                Ok(tx) => return Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files).map(Some),
+                Ok(tx) => return Self::insert_task(tx, core_id, agent, task, quote, allow_thread_answer, files, "user").map(Some),
                 Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => continue,
                 Err(error) => return Err(error),
             }
@@ -446,11 +461,16 @@ impl History {
         quote: Option<&ReplyQuote>,
         allow_thread_answer: bool,
         files: &[crate::groups::Upload],
+        origin: &str,
     ) -> rusqlite::Result<(i64, Option<String>)> {
         // The first message to an agent that was started ahead of it is that agent's launch row (`warm`).
         if quote.is_none()
             && let Some(id) = crate::warm::take_first_task(&tx, core_id, agent, task, now())?
         {
+            tx.execute(
+                "UPDATE journal SET task_origin=?2 WHERE id=?1",
+                params![id, origin],
+            )?;
             for file in files {
                 tx.execute(
                     "INSERT INTO direct_task_files (task_id,name,data) VALUES (?1,?2,?3)",
@@ -461,9 +481,9 @@ impl History {
             return Ok((id, None));
         }
         let (id,token) = tx.query_row(
-            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, in_reply_to, reply_excerpt, thread_reply_token)
+            "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms, in_reply_to, reply_excerpt, thread_reply_token, task_origin)
              VALUES (?1, ?2, ?3, ?4, 'task', 'pending', ?5, ?6, ?7, ?8,
-                    CASE WHEN ?9 THEN lower(hex(randomblob(16))) END) RETURNING id,thread_reply_token",
+                    CASE WHEN ?9 THEN lower(hex(randomblob(16))) END, ?10) RETURNING id,thread_reply_token",
             params![
                 core_id,
                 agent.address,
@@ -474,6 +494,7 @@ impl History {
                 quote.map(|quote| quote.id),
                 quote.map(|quote| quote.text.as_str()),
                 quote.is_some() && allow_thread_answer,
+                origin,
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -485,6 +506,35 @@ impl History {
         }
         tx.commit()?;
         Ok((id, token))
+    }
+
+    pub(crate) fn set_active_task(
+        &self,
+        launch_key: &str,
+        task_id: i64,
+        is_user: bool,
+    ) -> Result<(), StoreError> {
+        let db = self.db()?;
+        set_active_task_on(&db, launch_key, task_id, is_user)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_active_task_from_journal(
+        &self,
+        launch_key: &str,
+        task_id: i64,
+    ) -> Result<(), StoreError> {
+        self.db()?.execute(
+            "INSERT INTO session_active_task (launch_key, task_id, is_user, dispatched_ms)
+             SELECT ?1, id, CASE WHEN task_origin = 'user' THEN 1 ELSE 0 END, ?3
+             FROM journal WHERE id = ?2
+             ON CONFLICT(launch_key) DO UPDATE SET
+               task_id = excluded.task_id,
+               is_user = excluded.is_user,
+               dispatched_ms = excluded.dispatched_ms",
+            params![launch_key, task_id, now()],
+        )?;
+        Ok(())
     }
 
     pub fn direct_reply_quote(
@@ -594,6 +644,7 @@ impl History {
             .collect::<Result<Vec<_>, _>>()?;
         populate_task_files(db, &mut items)?;
         populate_proposals(db, &mut items)?;
+        populate_reply_links(db, &mut items)?;
         Ok(chronological_page(items))
     }
 
@@ -821,6 +872,174 @@ impl History {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PersonPending {
+    pub id: i64,
+    pub bot: Option<String>,
+    pub core_id: String,
+    pub address: String,
+    pub created_ms: u64,
+    pub task: i64,
+    pub prompt: String,
+}
+
+impl History {
+    /// Durably enqueues a person's direct message to be delivered immediately when the agent's
+    /// active turn ends, ahead of any queued `bot_outbox` items for that bot.
+    pub(crate) fn enqueue_person_pending(
+        &self,
+        bot: Option<&str>,
+        core_id: &str,
+        agent: &Terminal,
+        task: i64,
+        prompt: &str,
+    ) -> Result<i64, StoreError> {
+        let db = self.db()?;
+        Ok(db.query_row(
+            "INSERT INTO person_pending (bot, core_id, address, created_ms, task, prompt, state, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)
+             RETURNING id",
+            params![bot, core_id, agent.address, agent.created_ms, task, prompt, now()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// True while a bot has any person-priority message waiting or currently being delivered.
+    pub(crate) fn has_person_pending_for_bot(db: &Connection, bot: &str) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM person_pending WHERE bot = ?1 AND state IN ('pending', 'delivering'))",
+            [bot],
+            |row| row.get(0),
+        )
+    }
+
+    /// True while a bot or plain agent session has any person-priority message waiting or delivering.
+    pub(crate) fn has_person_pending_for_session(
+        db: &Connection,
+        bot: Option<&str>,
+        core_id: &str,
+        address: &str,
+        created_ms: u64,
+    ) -> rusqlite::Result<bool> {
+        match bot {
+            Some(bot) => Self::has_person_pending_for_bot(db, bot),
+            None => db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM person_pending
+                    WHERE bot IS NULL AND core_id = ?1 AND address = ?2 AND created_ms = ?3
+                      AND state IN ('pending', 'delivering')
+                 )",
+                params![core_id, address, created_ms],
+                |row| row.get(0),
+            ),
+        }
+    }
+
+    /// The oldest waiting person-priority message for each bot (or non-bot session), oldest first.
+    /// A bot/session that already has a row in `delivering` is skipped until that delivery settles.
+    pub(crate) fn pending_person_messages(db: &Connection) -> rusqlite::Result<Vec<PersonPending>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT p.id, p.bot, p.core_id, p.address, p.created_ms, p.task, p.prompt
+             FROM person_pending p
+             WHERE p.state = 'pending'
+               AND NOT EXISTS (
+                   SELECT 1 FROM person_pending older
+                   WHERE older.state IN ('pending', 'delivering')
+                     AND older.id < p.id
+                     AND ((p.bot IS NOT NULL AND older.bot = p.bot)
+                          OR (p.bot IS NULL AND older.bot IS NULL
+                              AND older.core_id = p.core_id
+                              AND older.address = p.address
+                              AND older.created_ms = p.created_ms))
+               )
+             ORDER BY p.id ASC
+             LIMIT 200",
+        )?;
+        stmt.query_map([], |row| {
+            Ok(PersonPending {
+                id: row.get(0)?,
+                bot: row.get(1)?,
+                core_id: row.get(2)?,
+                address: row.get(3)?,
+                created_ms: row.get(4)?,
+                task: row.get(5)?,
+                prompt: row.get(6)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Atomically claims a pending person message for delivery (`pending` -> `delivering`).
+    pub(crate) fn claim_person_pending(db: &Connection, id: i64) -> rusqlite::Result<bool> {
+        let changed = db.execute(
+            "UPDATE person_pending SET state = 'delivering' WHERE id = ?1 AND state = 'pending'",
+            [id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Returns a claimed person message back to `pending` when the agent is still busy or unreachable.
+    pub(crate) fn release_person_pending(db: &Connection, id: i64) -> rusqlite::Result<()> {
+        db.execute(
+            "UPDATE person_pending SET state = 'pending' WHERE id = ?1 AND state = 'delivering'",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// Settles a person-priority queue row as `delivered`, `failed`, or `cancelled`, clearing the stored prompt.
+    pub(crate) fn finish_person_pending(db: &Connection, id: i64, state: &str) -> rusqlite::Result<()> {
+        db.execute(
+            "UPDATE person_pending SET state = ?2, finished_ms = ?3, prompt = ''
+             WHERE id = ?1 AND state IN ('pending', 'delivering')",
+            params![id, state, now()],
+        )?;
+        Ok(())
+    }
+
+    /// TTL (10 minutes) for queued `person_pending` rows so a permanently hung agent never starves
+    /// the bot's outbox forever.
+    pub(crate) const PERSON_PENDING_TTL_MS: i64 = 600_000;
+
+    /// Expires `person_pending` rows older than `PERSON_PENDING_TTL_MS`, marking them `failed` and
+    /// settling their still-pending journal rows as `unconfirmed`.
+    pub(crate) fn expire_stale_person_pending(db: &Connection) -> rusqlite::Result<usize> {
+        Self::expire_stale_person_pending_at(db, now())
+    }
+
+    pub(crate) fn expire_stale_person_pending_at(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+        let cutoff = now_ms.saturating_sub(Self::PERSON_PENDING_TTL_MS);
+        let mut stmt = db.prepare_cached(
+            "SELECT id, task FROM person_pending
+             WHERE state IN ('pending', 'delivering') AND created_at_ms <= ?1",
+        )?;
+        let expired: Vec<(i64, i64)> = stmt
+            .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for (id, task) in expired {
+            let changed = db.execute(
+                "UPDATE person_pending SET state = 'failed', finished_ms = ?2, prompt = ''
+                 WHERE id = ?1 AND state IN ('pending', 'delivering')",
+                params![id, now_ms],
+            )?;
+            if changed == 1 {
+                count += 1;
+                let _ = db.execute(
+                    "UPDATE journal SET state = 'unconfirmed', detail = COALESCE(detail, ?2)
+                     WHERE id = ?1 AND state = 'pending'",
+                    params![task, "The queued message timed out waiting for the agent to finish its turn."],
+                );
+            }
+        }
+        Ok(count)
+    }
+}
+
 pub(crate) fn connection(path: &Path) -> rusqlite::Result<Connection> {
     connect(path, Duration::from_secs(3))
 }
@@ -984,6 +1203,8 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-codejob-windows.sql"),
         include_str!("migrate-project-notes.sql"),
         include_str!("migrate-project-identities.sql"),
+        include_str!("migrate-person-queue.sql"),
+        include_str!("migrate-reply-to.sql"),
     ]
 }
 
@@ -1026,6 +1247,46 @@ pub(crate) fn migrate(
             tx.execute_batch(script)?;
             crate::person_profile::migrate(&tx, server_zone)?;
             tx.commit()?;
+        } else if target == 120 {
+            let has_reply_to: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal') WHERE name = 'reply_to_id')",
+                [],
+                |row| row.get(0),
+            )?;
+            let has_task_origin: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal') WHERE name = 'task_origin')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_reply_to || has_task_origin {
+                let mut sql = String::from("BEGIN IMMEDIATE;\n");
+                if !has_reply_to {
+                    sql.push_str("ALTER TABLE journal ADD COLUMN reply_to_id INTEGER REFERENCES journal(id);\n");
+                }
+                if !has_task_origin {
+                    sql.push_str("ALTER TABLE journal ADD COLUMN task_origin TEXT;\n");
+                }
+                sql.push_str(
+                    "CREATE INDEX IF NOT EXISTS journal_reply_to ON journal(reply_to_id, id) WHERE reply_to_id IS NOT NULL;
+                     CREATE TABLE IF NOT EXISTS journal_reply_links (
+                       reply_id INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE,
+                       task_id INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE,
+                       PRIMARY KEY (reply_id, task_id)
+                     );
+                     CREATE INDEX IF NOT EXISTS journal_reply_links_by_task ON journal_reply_links(task_id, reply_id);
+                     CREATE TABLE IF NOT EXISTS session_active_task (
+                       launch_key TEXT PRIMARY KEY,
+                       task_id INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE,
+                       is_user INTEGER NOT NULL CHECK (is_user IN (0, 1)),
+                       dispatched_ms INTEGER NOT NULL
+                     );
+                     PRAGMA user_version = 120;
+                     COMMIT;",
+                );
+                db.execute_batch(&sql)?;
+            } else {
+                db.execute_batch(script)?;
+            }
         } else {
             db.execute_batch(script)?;
         }
@@ -1087,6 +1348,247 @@ pub fn publish_reply(
     publish_reply_on(&connection(path)?, launch_key, source, text, event_key)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnansweredQuestion {
+    pub id: i64,
+    pub excerpt: String,
+}
+
+pub(crate) fn set_active_task_on(
+    db: &Connection,
+    launch_key: &str,
+    task_id: i64,
+    is_user: bool,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO session_active_task (launch_key, task_id, is_user, dispatched_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(launch_key) DO UPDATE SET
+           task_id = excluded.task_id,
+           is_user = excluded.is_user,
+           dispatched_ms = excluded.dispatched_ms",
+        params![launch_key, task_id, i64::from(is_user), now()],
+    )?;
+    Ok(())
+}
+
+/// Truncates `text` to at most `max_chars` characters, collapsing whitespace/control characters
+/// into single spaces and appending `…` if truncated.
+pub(crate) fn preview_excerpt(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in text.trim().chars() {
+        let normalized = if ch.is_control() || ch.is_whitespace() { ' ' } else { ch };
+        if normalized == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(normalized);
+        count += 1;
+    }
+    if truncated {
+        out = out.trim_end().to_owned();
+        out.push('…');
+    }
+    out
+}
+
+/// Parses an optional leading `[reply-to:100]` or `[reply-to:100,101]` tag from `text`.
+/// Returns `(parsed_ids, stripped_text)`. If no valid leading tag is present, returns `(Vec::new(), text)`.
+pub(crate) fn parse_reply_to_tag(text: &str) -> (Vec<i64>, &str) {
+    let trimmed = text.trim_start();
+    let Some(rest) = trimmed.strip_prefix("[reply-to:") else {
+        return (Vec::new(), text);
+    };
+    let Some(close) = rest.find(']') else {
+        return (Vec::new(), text);
+    };
+    let inside = &rest[..close];
+    let mut ids = Vec::new();
+    for part in inside.split(',') {
+        let part = part.trim();
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return (Vec::new(), text);
+        }
+        let Ok(id) = part.parse::<i64>() else {
+            return (Vec::new(), text);
+        };
+        if id <= 0 {
+            return (Vec::new(), text);
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return (Vec::new(), text);
+    }
+    let after = &rest[close + 1..];
+    let stripped = after.trim_start_matches([' ', '\t', '\r', '\n']);
+    (ids, stripped)
+}
+
+/// Returns unanswered user questions in the session identified by `launch_key`, oldest first.
+pub(crate) fn unanswered_user_questions(
+    db: &Connection,
+    launch_key: &str,
+) -> rusqlite::Result<Vec<UnansweredQuestion>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT t.id, t.text
+         FROM journal l
+         JOIN journal t
+           ON t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms
+         WHERE l.launch_key = ?1
+           AND t.kind = 'task'
+           AND t.task_origin = 'user'
+           AND t.state IN ('sent', 'unconfirmed')
+           AND t.in_reply_to IS NULL
+           AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
+         ORDER BY t.id ASC",
+    )?;
+    stmt.query_map([launch_key], |row| {
+        let id: i64 = row.get(0)?;
+        let text: String = row.get(1)?;
+        Ok(UnansweredQuestion {
+            id,
+            excerpt: preview_excerpt(&text, 80),
+        })
+    })?
+    .collect()
+}
+
+fn stamp_reply_links(
+    db: &Connection,
+    launch_key: &str,
+    reply_id: i64,
+    core_id: &str,
+    address: Option<&str>,
+    created_ms: Option<i64>,
+    explicit_ids: &[i64],
+) -> rusqlite::Result<()> {
+    // Tier 1: Explicit [reply-to:...] tag. Validate each ID is a task in the same session with id < reply_id.
+    if !explicit_ids.is_empty() {
+        let mut valid = Vec::new();
+        for &task_id in explicit_ids {
+            if task_id >= reply_id {
+                continue;
+            }
+            let matches_session: bool = match (address, created_ms) {
+                (Some(addr), Some(created)) => db.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM journal
+                         WHERE id = ?1 AND kind = 'task' AND id < ?2
+                           AND core_id = ?3 AND address = ?4 AND created_ms = ?5
+                     )",
+                    params![task_id, reply_id, core_id, addr, created],
+                    |row| row.get(0),
+                )?,
+                _ => db.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM journal
+                         WHERE id = ?1 AND kind = 'task' AND id < ?2 AND launch_key = ?3
+                     )",
+                    params![task_id, reply_id, launch_key],
+                    |row| row.get(0),
+                )?,
+            };
+            if matches_session {
+                valid.push(task_id);
+            }
+        }
+        if !valid.is_empty() {
+            db.execute(
+                "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
+                params![valid[0], reply_id],
+            )?;
+            for task_id in valid {
+                db.execute(
+                    "INSERT OR IGNORE INTO journal_reply_links (reply_id, task_id) VALUES (?1, ?2)",
+                    params![reply_id, task_id],
+                )?;
+            }
+            return Ok(());
+        }
+    }
+
+    // Tier 2: session_active_task lookup for launch_key.
+    let active: Option<(i64, i64)> = db
+        .query_row(
+            "SELECT task_id, is_user FROM session_active_task WHERE launch_key = ?1",
+            [launch_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((task_id, is_user)) = active {
+        if is_user == 1 && task_id < reply_id {
+            let valid_task: bool = db.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM journal
+                     WHERE id = ?1 AND kind = 'task' AND state != 'not_sent'
+                 )",
+                [task_id],
+                |row| row.get(0),
+            )?;
+            if valid_task {
+                db.execute(
+                    "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
+                    params![task_id, reply_id],
+                )?;
+                db.execute(
+                    "INSERT OR IGNORE INTO journal_reply_links (reply_id, task_id) VALUES (?1, ?2)",
+                    params![reply_id, task_id],
+                )?;
+            }
+        }
+        // When is_user == 0 (helper wakeup / desk task), intentionally leave reply_to_id = NULL
+        // and do NOT fall through to Tier 3 so a helper wakeup never consumes an unanswered user question.
+        return Ok(());
+    }
+
+    // Tier 3: Restart fallback (only when session_active_task has no row).
+    // Stamp latest delivered task in the session ONLY if it is a user task (or pre-migration non-outbox task).
+    if let (Some(addr), Some(created)) = (address, created_ms) {
+        let latest: Option<(i64, Option<String>, bool)> = db
+            .query_row(
+                "SELECT t.id, t.task_origin,
+                        EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task = t.id)
+                 FROM journal t
+                 WHERE t.core_id = ?1 AND t.address = ?2 AND t.created_ms = ?3
+                   AND t.kind = 'task' AND t.state != 'not_sent' AND t.id < ?4
+                   AND t.id NOT IN (SELECT launch FROM warm_launches WHERE first_task_ms IS NULL)
+                 ORDER BY t.id DESC LIMIT 1",
+                params![core_id, addr, created, reply_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((task_id, origin, in_outbox)) = latest {
+            let is_user = origin.as_deref() == Some("user")
+                || (origin.is_none() && !in_outbox);
+            if is_user {
+                db.execute(
+                    "UPDATE journal SET reply_to_id = ?1 WHERE id = ?2",
+                    params![task_id, reply_id],
+                )?;
+                db.execute(
+                    "INSERT OR IGNORE INTO journal_reply_links (reply_id, task_id) VALUES (?1, ?2)",
+                    params![reply_id, task_id],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn publish_reply_on(
     db: &Connection,
     launch_key: &str,
@@ -1094,14 +1596,28 @@ pub(crate) fn publish_reply_on(
     text: &str,
     event_key: Option<&str>,
 ) -> Result<bool, StoreError> {
-    let changed = db.execute(
-        "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, event_key)
-         SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', ?2, ?3, ?4, ?5
-         FROM journal WHERE launch_key = ?1
-         ON CONFLICT(reply_for, event_key) WHERE event_key IS NOT NULL DO NOTHING",
-        params![launch_key, text, source, now(), event_key],
-    )?;
-    if changed == 1 {
+    let (explicit_ids, clean_text) = parse_reply_to_tag(text);
+    let inserted: Option<(i64, String, Option<String>, Option<i64>)> = db
+        .query_row(
+            "INSERT INTO journal (reply_for, core_id, address, created_ms, agent, kind, state, text, detail, at_ms, event_key)
+             SELECT launch_key, core_id, address, created_ms, agent, 'reply', 'received', ?2, ?3, ?4, ?5
+             FROM journal WHERE launch_key = ?1
+             ON CONFLICT(reply_for, event_key) WHERE event_key IS NOT NULL DO NOTHING
+             RETURNING id, core_id, address, created_ms",
+            params![launch_key, clean_text, source, now(), event_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    if let Some((reply_id, core_id, address, created_ms)) = inserted {
+        stamp_reply_links(
+            db,
+            launch_key,
+            reply_id,
+            &core_id,
+            address.as_deref(),
+            created_ms,
+            &explicit_ids,
+        )?;
         return Ok(true);
     }
     Ok(event_key.is_some()
@@ -1173,7 +1689,66 @@ fn item(row: &Row<'_>) -> rusqlite::Result<Item> {
         routine_proposal: None,
         memory_proposal: None,
         email_draft: None,
+        reply_to_id: None,
+        reply_to_excerpt: None,
+        reply_to_ids: Vec::new(),
+        answer_id: None,
+        is_user_message: None,
     })
+}
+
+fn populate_reply_links(db: &Connection, items: &mut [Item]) -> rusqlite::Result<()> {
+    let mut reply_lookup = db.prepare_cached(
+        "SELECT j.reply_to_id, t.text
+         FROM journal j
+         LEFT JOIN journal t ON t.id = j.reply_to_id
+         WHERE j.id = ?1",
+    )?;
+    let mut links_lookup = db.prepare_cached(
+        "SELECT task_id FROM journal_reply_links WHERE reply_id = ?1 ORDER BY task_id ASC",
+    )?;
+    let mut task_origin_lookup = db.prepare_cached(
+        "SELECT j.task_origin, EXISTS(SELECT 1 FROM bot_outbox o WHERE o.task = j.id)
+         FROM journal j WHERE j.id = ?1",
+    )?;
+    let mut answer_lookup = db.prepare_cached(
+        "SELECT min(reply_id) FROM journal_reply_links WHERE task_id = ?1",
+    )?;
+    for item in items.iter_mut() {
+        if item.kind == "reply" {
+            if let Some((reply_to_id, task_text)) = reply_lookup
+                .query_row([item.id], |row| {
+                    Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+                && let Some(rid) = reply_to_id
+            {
+                item.reply_to_id = Some(rid);
+                item.reply_to_excerpt = task_text.map(|t| preview_excerpt(&t, 180));
+            }
+            let links: Vec<i64> = links_lookup
+                .query_map([item.id], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            if links.len() > 1 {
+                item.reply_to_ids = links;
+            }
+        } else if item.kind == "task" {
+            if let Some((origin, in_outbox)) = task_origin_lookup
+                .query_row([item.id], |row| {
+                    Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?))
+                })
+                .optional()?
+            {
+                let is_user = origin.as_deref() == Some("user")
+                    || (origin.is_none() && !in_outbox);
+                item.is_user_message = Some(is_user);
+                if is_user {
+                    item.answer_id = answer_lookup.query_row([item.id], |row| row.get(0))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn populate_task_files(db: &Connection, items: &mut [Item]) -> rusqlite::Result<()> {
@@ -1440,5 +2015,437 @@ mod tests {
             let permissions = fs::metadata(data.join(name)).unwrap().permissions();
             assert_eq!(permissions.mode() & 0o077, 0, "{name} must remain private");
         }
+    }
+
+    #[test]
+    fn person_pending_fifo_lifecycle_and_restart_recovery() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("workspace");
+        let agent_a: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t1","created_ms":10}))
+                .unwrap();
+        let agent_b: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t2","created_ms":20}))
+                .unwrap();
+        let (task1, task2, task3, q1, q2, q3);
+        {
+            let history = History::open_at(&data).unwrap();
+            (task1, _) = history.start_task("core", &agent_a, "First", None, false, &[]).unwrap();
+            (task2, _) = history.start_task("core", &agent_a, "Second", None, false, &[]).unwrap();
+            (task3, _) = history.start_task("core", &agent_b, "Plain", None, false, &[]).unwrap();
+
+            q1 = history
+                .enqueue_person_pending(Some("comms-id"), "core", &agent_a, task1, "First prompt")
+                .unwrap();
+            q2 = history
+                .enqueue_person_pending(Some("comms-id"), "core", &agent_a, task2, "Second prompt")
+                .unwrap();
+            q3 = history
+                .enqueue_person_pending(None, "core", &agent_b, task3, "Plain prompt")
+                .unwrap();
+
+            let db = history.db().unwrap();
+            assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+            assert!(!History::has_person_pending_for_bot(&db, "other-id").unwrap());
+            assert!(History::has_person_pending_for_session(&db, None, "core", "t2", 20).unwrap());
+
+            // Strict FIFO: only the oldest pending row per bot / plain session is returned.
+            let waiting = History::pending_person_messages(&db).unwrap();
+            assert_eq!(waiting.len(), 2);
+            assert_eq!(waiting[0].id, q1);
+            assert_eq!(waiting[0].prompt, "First prompt");
+            assert_eq!(waiting[1].id, q3);
+
+            // Claiming q1 blocks q2 from being selected while q1 is delivering.
+            assert!(History::claim_person_pending(&db, q1).unwrap());
+            assert!(!History::claim_person_pending(&db, q1).unwrap());
+            let waiting = History::pending_person_messages(&db).unwrap();
+            assert_eq!(waiting.iter().map(|p| p.id).collect::<Vec<_>>(), vec![q3]);
+
+            // Releasing q1 puts it back at the head of comms-id's queue.
+            History::release_person_pending(&db, q1).unwrap();
+            let waiting = History::pending_person_messages(&db).unwrap();
+            assert_eq!(waiting.iter().map(|p| p.id).collect::<Vec<_>>(), vec![q1, q3]);
+
+            // Delivering q1 clears its prompt and advances comms-id to q2.
+            assert!(History::claim_person_pending(&db, q1).unwrap());
+            History::finish_person_pending(&db, q1, "delivered").unwrap();
+            let waiting = History::pending_person_messages(&db).unwrap();
+            assert_eq!(waiting.iter().map(|p| p.id).collect::<Vec<_>>(), vec![q2, q3]);
+            let cleared: String = db
+                .query_row("SELECT prompt FROM person_pending WHERE id = ?1", [q1], |r| r.get(0))
+                .unwrap();
+            assert!(cleared.is_empty());
+
+            // Leave q2 in 'pending' and q3 in 'delivering' across a simulated crash/restart.
+            assert!(History::claim_person_pending(&db, q3).unwrap());
+        }
+
+        // Reopen: pending person message (q2) preserves journal.state='pending', while
+        // in-flight delivering message (q3) becomes unconfirmed/failed so it is not double-typed.
+        let reopened = History::open_at(&data).unwrap();
+        let db = reopened.db().unwrap();
+        let state_of = |table: &str, id: i64| -> String {
+            db.query_row(&format!("SELECT state FROM {table} WHERE id = ?1"), [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(state_of("person_pending", q2), "pending");
+        assert_eq!(state_of("journal", task2), "pending");
+        assert_eq!(state_of("person_pending", q3), "failed");
+        assert_eq!(state_of("journal", task3), "unconfirmed");
+        assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+        assert!(!History::has_person_pending_for_session(&db, None, "core", "t2", 20).unwrap());
+    }
+
+    #[test]
+    fn person_pending_expires_after_ten_minute_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("workspace");
+        let history = History::open_at(&data).unwrap();
+        let agent: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t1","created_ms":10}))
+                .unwrap();
+        let (task, _) = history.start_task("core", &agent, "Queued msg", None, false, &[]).unwrap();
+        let id = history
+            .enqueue_person_pending(Some("comms-id"), "core", &agent, task, "Queued msg")
+            .unwrap();
+        let db = history.db().unwrap();
+        let created_at_ms: i64 = db
+            .query_row("SELECT created_at_ms FROM person_pending WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+
+        // Still fresh before 10 minutes.
+        assert_eq!(
+            History::expire_stale_person_pending_at(&db, created_at_ms + History::PERSON_PENDING_TTL_MS - 1).unwrap(),
+            0
+        );
+        assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+
+        // At 10 minutes, row expires: person_pending -> failed, journal -> unconfirmed, bot unblocked.
+        assert_eq!(
+            History::expire_stale_person_pending_at(&db, created_at_ms + History::PERSON_PENDING_TTL_MS).unwrap(),
+            1
+        );
+        assert!(!History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+        let p_state: String = db
+            .query_row("SELECT state FROM person_pending WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        let j_state: String = db
+            .query_row("SELECT state FROM journal WHERE id = ?1", [task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p_state, "failed");
+        assert_eq!(j_state, "unconfirmed");
+    }
+
+    #[test]
+    fn parse_reply_to_tag_handles_single_multi_and_invalid() {
+        assert_eq!(parse_reply_to_tag("[reply-to:100]\nAnswer"), (vec![100], "Answer"));
+        assert_eq!(
+            parse_reply_to_tag("  [reply-to:100,101] Both done"),
+            (vec![100, 101], "Both done")
+        );
+        assert_eq!(
+            parse_reply_to_tag("[reply-to:100, 100, 102]\nDedup"),
+            (vec![100, 102], "Dedup")
+        );
+        assert_eq!(
+            parse_reply_to_tag("[reply-to:abc] Not a tag"),
+            (Vec::new(), "[reply-to:abc] Not a tag")
+        );
+        assert_eq!(
+            parse_reply_to_tag("[reply-to:0] Zero is invalid"),
+            (Vec::new(), "[reply-to:0] Zero is invalid")
+        );
+        assert_eq!(
+            parse_reply_to_tag("Regular reply"),
+            (Vec::new(), "Regular reply")
+        );
+    }
+
+    #[test]
+    fn reply_to_migration_creates_columns_and_tables() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let db = history.db().unwrap();
+        let version: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, latest_version());
+        let has_links: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='journal_reply_links')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let has_active: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='session_active_task')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_links);
+        assert!(has_active);
+    }
+
+    #[tokio::test]
+    async fn reply_to_auto_stamping_tier2_and_helper_wakeup_isolation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let (launch_id, key) = history
+            .start_launch("core", "bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live",
+            "address": "t1",
+            "created_ms": 100,
+            "name": "bot"
+        }))
+        .unwrap();
+        history.finish(launch_id, State::Sent, None, Some(&agent)).unwrap();
+
+        // 1. User message stamped via Tier 2 (session_active_task.is_user = 1).
+        let (user_q1, _) = history
+            .start_message("core", &agent, "What is the deploy status?", None, false, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        history.set_active_task_from_journal(&key, user_q1).unwrap();
+        history.finish(user_q1, State::Sent, None, None).unwrap();
+        assert!(publish_reply(history.file(), &key, "Agent", "Deploy is green.", Some("r1")).unwrap());
+
+        let page = history.page("core", "t1", 100, None).unwrap();
+        let q1_item = page.items.iter().find(|i| i.id == user_q1).unwrap();
+        let r1_item = page.items.iter().find(|i| i.text == "Deploy is green.").unwrap();
+        assert_eq!(r1_item.reply_to_id, Some(user_q1));
+        assert_eq!(r1_item.reply_to_excerpt.as_deref(), Some("What is the deploy status?"));
+        assert!(r1_item.reply_to_ids.is_empty());
+        assert_eq!(q1_item.is_user_message, Some(true));
+        assert_eq!(q1_item.answer_id, Some(r1_item.id));
+        let r1_json = serde_json::to_value(r1_item).unwrap();
+        assert!(r1_json.get("reply_to_ids").is_none());
+
+        // 2. Second user question arrives, then a system/helper wakeup runs before it is answered.
+        let (user_q2, _) = history
+            .start_message("core", &agent, "Can you also check billing?", None, false, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        history.finish(user_q2, State::Sent, None, None).unwrap();
+
+        let (sys_wakeup, _) = history
+            .start_task("core", &agent, "Helper finished background task.", None, false, &[])
+            .unwrap();
+        history.set_active_task_from_journal(&key, sys_wakeup).unwrap();
+        history.finish(sys_wakeup, State::Sent, None, None).unwrap();
+
+        // Helper wakeup reply must NOT falsely consume user_q2.
+        assert!(publish_reply(history.file(), &key, "Agent", "Noted helper output.", Some("r2")).unwrap());
+        let page = history.page("core", "t1", 100, None).unwrap();
+        let r2_item = page.items.iter().find(|i| i.text == "Noted helper output.").unwrap();
+        assert_eq!(r2_item.reply_to_id, None);
+        assert_eq!(r2_item.reply_to_excerpt, None);
+
+        let sys_item = page.items.iter().find(|i| i.id == sys_wakeup).unwrap();
+        assert_eq!(sys_item.is_user_message, Some(false));
+        assert_eq!(sys_item.answer_id, None);
+
+        let unanswered = unanswered_user_questions(&history.db().unwrap(), &key).unwrap();
+        assert_eq!(unanswered.len(), 1);
+        assert_eq!(unanswered[0].id, user_q2);
+    }
+
+    #[tokio::test]
+    async fn reply_to_explicit_tag_strips_and_links_multiple_tasks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let (l1, key1) = history
+            .start_launch("core", "bot", "Boot 1", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent1: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live",
+            "address": "t1",
+            "created_ms": 100,
+            "name": "bot"
+        }))
+        .unwrap();
+        history.finish(l1, State::Sent, None, Some(&agent1)).unwrap();
+
+        let (l2, _key2) = history
+            .start_launch("core", "other", "Boot 2", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent2: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live",
+            "address": "t2",
+            "created_ms": 200,
+            "name": "other"
+        }))
+        .unwrap();
+        history.finish(l2, State::Sent, None, Some(&agent2)).unwrap();
+
+        let (q1, _) = history
+            .start_message("core", &agent1, "First question", None, false, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        history.finish(q1, State::Sent, None, None).unwrap();
+        let (q2, _) = history
+            .start_message("core", &agent1, "Second question", None, false, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        history.finish(q2, State::Sent, None, None).unwrap();
+        let (other_q, _) = history
+            .start_message("core", &agent2, "Foreign session question", None, false, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        history.finish(other_q, State::Sent, None, None).unwrap();
+
+        // Even with a system task active, explicit [reply-to:q1,q2,other_q] overrides and strips tag.
+        let (wakeup, _) = history
+            .start_task("core", &agent1, "Wakeup", None, false, &[])
+            .unwrap();
+        history.set_active_task_from_journal(&key1, wakeup).unwrap();
+        history.finish(wakeup, State::Sent, None, None).unwrap();
+
+        let tagged = format!("[reply-to:{q1},{q2},{other_q}]\nAnswered both!");
+        assert!(publish_reply(history.file(), &key1, "Agent", &tagged, Some("multi")).unwrap());
+
+        let page = history.page("core", "t1", 100, None).unwrap();
+        let reply = page.items.iter().find(|i| i.kind == "reply").unwrap();
+        assert_eq!(reply.text, "Answered both!");
+        assert_eq!(reply.reply_to_id, Some(q1));
+        assert_eq!(reply.reply_to_excerpt.as_deref(), Some("First question"));
+        assert_eq!(reply.reply_to_ids, vec![q1, q2]);
+        let json = serde_json::to_value(reply).unwrap();
+        assert_eq!(json["reply_to_ids"], serde_json::json!([q1, q2]));
+
+        assert_eq!(page.items.iter().find(|i| i.id == q1).unwrap().answer_id, Some(reply.id));
+        assert_eq!(page.items.iter().find(|i| i.id == q2).unwrap().answer_id, Some(reply.id));
+        assert!(unanswered_user_questions(&history.db().unwrap(), &key1).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reply_to_tier3_restart_fallback_only_stamps_user_tasks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let (l1, key) = history
+            .start_launch("core", "bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live",
+            "address": "t1",
+            "created_ms": 100,
+            "name": "bot"
+        }))
+        .unwrap();
+        history.finish(l1, State::Sent, None, Some(&agent)).unwrap();
+
+        // System task with no session_active_task row -> Tier 3 must NOT stamp.
+        let (sys_id, _) = history
+            .start_task("core", &agent, "System notice", None, false, &[])
+            .unwrap();
+        history.finish(sys_id, State::Sent, None, None).unwrap();
+        assert!(publish_reply(history.file(), &key, "Agent", "Sys ack", Some("t3-sys")).unwrap());
+        let r_sys = history
+            .page("core", "t1", 100, None)
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|i| i.text == "Sys ack")
+            .unwrap();
+        assert_eq!(r_sys.reply_to_id, None);
+
+        // User task with no session_active_task row -> Tier 3 stamps it.
+        let (user_id, _) = history
+            .start_message("core", &agent, "User question", None, false, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        history.finish(user_id, State::Sent, None, None).unwrap();
+        assert!(publish_reply(history.file(), &key, "Agent", "User ack", Some("t3-user")).unwrap());
+        let r_user = history
+            .page("core", "t1", 100, None)
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|i| i.text == "User ack")
+            .unwrap();
+        assert_eq!(r_user.reply_to_id, Some(user_id));
+
+        // Pre-migration user task (task_origin IS NULL, not in bot_outbox) -> Tier 3 stamps it.
+        let legacy_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+                 VALUES ('core', 't1', 100, 'bot', 'task', 'sent', 'Legacy user prompt', ?1) RETURNING id",
+                [now()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(publish_reply(history.file(), &key, "Agent", "Legacy ack", Some("t3-legacy")).unwrap());
+        let r_legacy = history
+            .page("core", "t1", 100, None)
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|i| i.text == "Legacy ack")
+            .unwrap();
+        assert_eq!(r_legacy.reply_to_id, Some(legacy_id));
+    }
+
+    #[tokio::test]
+    async fn reply_to_leaves_explicit_thread_answers_untouched() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("db")).unwrap();
+        let (l1, key) = history
+            .start_launch("core", "bot", "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live",
+            "address": "t1",
+            "created_ms": 100,
+            "name": "bot"
+        }))
+        .unwrap();
+        history.finish(l1, State::Sent, None, Some(&agent)).unwrap();
+        assert!(publish_reply(history.file(), &key, "Agent", "Root reply", Some("root")).unwrap());
+        let root_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM journal WHERE event_key='root'", [], |r| r.get(0))
+            .unwrap();
+        let quote = History::direct_reply_quote(&history.db().unwrap(), "core", "t1", 100, root_id)
+            .unwrap()
+            .unwrap();
+        let (followup_id, token) = history
+            .start_message("core", &agent, "Thread question", Some(&quote), true, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        history.finish(followup_id, State::Sent, None, None).unwrap();
+
+        // Threaded follow-ups (in_reply_to IS NOT NULL) are excluded from unanswered_user_questions.
+        assert!(unanswered_user_questions(&history.db().unwrap(), &key).unwrap().is_empty());
+
+        // Explicit thread-reply sets answers_task and leaves reply_to_id NULL.
+        assert!(publish_thread_answer(history.file(), &key, &token.unwrap(), "Thread answer").unwrap());
+        let (answers_task, reply_to_id): (Option<i64>, Option<i64>) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT answers_task, reply_to_id FROM journal WHERE text='Thread answer'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(answers_task, Some(followup_id));
+        assert_eq!(reply_to_id, None);
     }
 }

@@ -149,8 +149,15 @@ extension AppStore {
         if reply.countsAsUnreadReply && (state == .finished || state == .incomplete) && !showsGroupChat(group) { group.unreadCount += 1 }
         if state == .finished && !text.isEmpty {
             AvatarReactions.shared.completed(bot)
-            if ChoiceFallback.blocksWork(reply.content) { notifyBlockingCard(bot: bot, group: group, reply: reply) }
-            else { notifyIfNeeded(group: group, bot: bot, message: reply.finalText.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            if ChoiceFallback.blocksWork(reply.content) {
+                notifyBlockingCard(bot: bot, group: group, reply: reply)
+            } else {
+                let kind = NotificationClassifier.classifyReply(reply.content)
+                let body = kind == .decision
+                    ? NotificationClassifier.decisionBody(from: reply.content)
+                    : reply.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                notify(bot: bot, group: group, kind: kind, body: body)
+            }
         }
     }
 }

@@ -650,6 +650,16 @@ fn untouched(agent: &Terminal) -> bool {
             .is_none_or(|status| !matches!(status.state.as_str(), "working" | "blocked"))
 }
 
+/// Marks `ended_ms` on open warm launches belonging to a previous Core so they do not stay open forever.
+fn end_stale_core_launches(history: &History, current_core_id: &str) -> Result<usize, StoreError> {
+    Ok(history.db()?.execute(
+        "UPDATE warm_launches SET ended_ms = ?1
+         WHERE ended_ms IS NULL
+           AND launch IN (SELECT id FROM journal WHERE core_id != ?2)",
+        params![now(), current_core_id],
+    )?)
+}
+
 async fn end_idle(w: &Workspace, limit: i64) -> Result<(), Failure> {
     let lookup = |_| Failure::Uncertain;
     if idle(&w.history, now() - limit).map_err(lookup)?.is_empty() {
@@ -657,8 +667,9 @@ async fn end_idle(w: &Workspace, limit: i64) -> Result<(), Failure> {
     }
     // Asked only when there is something to end: an idle workspace does not call Core every minute.
     let hello = w.core.identify().await?;
+    end_stale_core_launches(&w.history, &hello.core.id).map_err(lookup)?;
     for launch in idle(&w.history, now() - limit).map_err(lookup)? {
-        // An agent on another Core cannot be asked about here. It is left alone.
+        // An agent on another Core cannot be asked about here; stale-core rows were already marked ended above.
         if launch.core != hello.core.id {
             continue;
         }
@@ -969,5 +980,35 @@ mod tests {
         // Non-outbox waits remain gated only by delivery_ok.
         assert!(allow_recovery_write(Wait::Queued, true, false, false, false, false));
         assert!(!allow_recovery_write(Wait::Queued, false, true, true, true, false));
+    }
+
+    #[test]
+    fn stale_core_warm_launches_are_marked_ended() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let (old_launch, _old_key, _old_agent) = started(&history, &[]);
+        let (cur_launch, cur_key) =
+            start(&history, "new-core", "bot", None, "{}", INSTRUCTIONS, &[])
+                .unwrap()
+                .unwrap();
+        let cur_agent = terminal("t8", &cur_key, false, 0);
+        history
+            .finish(cur_launch, crate::history::State::Sent, None, Some(&cur_agent))
+            .unwrap();
+
+        let ended = end_stale_core_launches(&history, "new-core").unwrap();
+        assert_eq!(ended, 1);
+
+        let db = history.db().unwrap();
+        let old_ended: Option<i64> = db
+            .query_row("SELECT ended_ms FROM warm_launches WHERE launch=?1", [old_launch], |r| r.get(0))
+            .unwrap();
+        let cur_ended: Option<i64> = db
+            .query_row("SELECT ended_ms FROM warm_launches WHERE launch=?1", [cur_launch], |r| r.get(0))
+            .unwrap();
+        assert!(old_ended.is_some());
+        assert!(cur_ended.is_none());
+        drop(db);
+        assert_eq!(idle(&history, i64::MAX).unwrap().len(), 1);
     }
 }

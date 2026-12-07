@@ -10,17 +10,18 @@ use std::{
 };
 
 pub(crate) const USAGE: &str = "Helpers (another agent for one task; the workspace picks its model from the difficulty):
-  swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here] [--worktree[=BRANCH]] TASK
-      TASK `-` reads standard input. --here starts it in this folder instead of the workspace's agent folder.
+  swarmhub-herdr helper start --difficulty easy|medium|hard [--name NAME] [--here|--dir PATH] [--worktree[=BRANCH]] [--after \"NEXT STEP\"] TASK
+      TASK `-` reads standard input. --here starts it in this folder; --dir PATH starts it in PATH (or names the repo for --worktree).
       --worktree starts it in its own git worktree of this folder's repository, on a new branch (BRANCH, or one named
       after the helper). The helper makes it and removes it when it finishes cleanly without commits; after a stop
       or timeout, or when it kept commits, you remove it once you have checked the branch. Split independent work
       into helpers started together, each with --worktree. Never use `git stash`: every worktree shares it.
-  swarmhub-herdr helper start --review [BASE]
+      --after \"NEXT STEP\" registers the follow-up atomically so you can end your turn immediately.
+  swarmhub-herdr helper start --review [BASE] [--after \"NEXT STEP\"]
       Before a merge: a cheap helper on another AI provider reviews `git diff BASE...HEAD` (BASE defaults to main) and answers PASS, CONCERNS or FAIL.
   swarmhub-herdr helper managed KEY -           queue an enrolled fixture job from JSON on stdin
   swarmhub-herdr helper list
-  swarmhub-herdr helper wait NAME [--seconds N]   wait for its answer, then print it (default 100 seconds)
+  swarmhub-herdr helper wait NAME [--seconds N]   wait for its answer (default 20s, max 30s); prefer --after so chat stays available
   swarmhub-herdr helper after NAME NEXT_STEP     resume your bot when this assignment finishes
   swarmhub-herdr helper read NAME [--lines N]     its latest answer, or the last N lines of its screen
   swarmhub-herdr helper send NAME TEXT            give it a follow-up
@@ -33,16 +34,16 @@ pub(crate) const TOO_LONG: &str = "That is too long. Use up to 12 KB of plain te
 const ANSWERED: &str = "This is the workspace's answer, not a sandbox failure: running the command outside the sandbox would give the same answer.";
 /// Starting an agent can take more than a minute on a busy machine.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(170);
-const WAIT_SECONDS: u64 = 100;
-const MAX_WAIT_SECONDS: u64 = 590;
+const WAIT_SECONDS: u64 = 20;
+const MAX_WAIT_SECONDS: u64 = 30;
 const POLL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Call(Action),
     Wait { name: String, seconds: u64 },
-    /// `start --review [BASE]`: the diff against BASE, reviewed by a helper on another provider.
-    Review { base: String },
+    /// `start --review [BASE] [--after NEXT_STEP]`: the diff against BASE, reviewed by a helper on another provider.
+    Review { base: String, after: Option<String> },
     Help,
 }
 
@@ -135,15 +136,16 @@ fn parse(
     let command = match verb.as_str() {
         "--help" | "-h" | "help" => return Ok(Command::Help),
         "start" if review => {
-            if option("difficulty").is_some() || here {
-                return Err("--review picks the helper itself: leave out --difficulty and --here.".into());
+            if option("difficulty").is_some() || here || worktree.is_some() {
+                return Err("--review picks the helper itself: leave out --difficulty, --here and --worktree.".into());
             }
+            let after = option("after");
             if let Some((unknown, _)) = options.first() {
                 return Err(format!("--{} is not an option of `helper start --review`.\n{USAGE}", unknown.chars().take(40).collect::<String>()));
             }
             match words.as_slice() {
-                [] => return Ok(Command::Review { base: "main".into() }),
-                [base] => return Ok(Command::Review { base: (*base).to_owned() }),
+                [] => return Ok(Command::Review { base: "main".into(), after }),
+                [base] => return Ok(Command::Review { base: (*base).to_owned(), after }),
                 _ => return Err("Name one base for --review, such as main.".into()),
             }
         }
@@ -152,18 +154,38 @@ fn parse(
                 "Choose how hard the task is: --difficulty easy|medium|hard. The workspace picks the model.",
             )?;
             let helper = option("name");
+            let dir = option("dir");
+            let after = option("after");
+            if dir.is_some() && here {
+                return Err("Use either --dir PATH or --here, not both.".into());
+            }
             let task = match words.as_slice() {
                 [] => return Err(format!("Give the helper a task.\n{USAGE}")),
                 ["-"] => stdin()?,
                 words => words.join(" "),
             };
-            let cwd = match (here || worktree.is_some(), cwd) {
-                (false, _) => None,
-                (true, Some(cwd)) => Some(cwd),
-                (true, None) if worktree.is_some() => {
-                    return Err("This folder cannot be used. Leave out --worktree.".into());
+            let cwd = if let Some(dir) = dir {
+                let trimmed = dir.trim();
+                if trimmed.is_empty() {
+                    return Err("--dir needs a folder path.".into());
                 }
-                (true, None) => return Err("This folder cannot be used. Leave out --here.".into()),
+                let path = Path::new(trimmed);
+                if path.is_absolute() {
+                    Some(trimmed.to_owned())
+                } else if let Some(base) = cwd {
+                    Some(Path::new(&base).join(path).to_string_lossy().into_owned())
+                } else {
+                    return Err("Pass an absolute path to --dir.".into());
+                }
+            } else {
+                match (here || worktree.is_some(), cwd) {
+                    (false, _) => None,
+                    (true, Some(cwd)) => Some(cwd),
+                    (true, None) if worktree.is_some() => {
+                        return Err("This folder cannot be used. Leave out --worktree.".into());
+                    }
+                    (true, None) => return Err("This folder cannot be used. Leave out --here.".into()),
+                }
             };
             Command::Call(Action::Start {
                 difficulty,
@@ -174,6 +196,7 @@ fn parse(
                 diff: None,
                 fingerprint: None,
                 worktree,
+                after,
             })
         }
         "list" => {
@@ -514,10 +537,26 @@ fn check_diff_size(diff: &str, base: &str) -> Result<(), String> {
 
 /// The request for a review: the base in `task`, the diff in the body and the folder the agent works in, where
 /// the reviewer starts to read the branch's checkout. It touches no file.
-fn review_action(base: &str, diff: String, folder: Option<String>, fingerprint: String) -> Result<Action, String> {
+fn review_action(
+    base: &str,
+    diff: String,
+    folder: Option<String>,
+    fingerprint: String,
+    after: Option<String>,
+) -> Result<Action, String> {
     check_diff_size(&diff, base)?;
     let folder = folder.ok_or("This folder cannot be used: run `helper start --review` in the branch's folder.")?;
-    let action = Action::Start { difficulty: "easy".into(), name: None, task: base.to_owned(), cwd: Some(folder), worktree: None, review: true, diff: Some(diff), fingerprint: Some(fingerprint) };
+    let action = Action::Start {
+        difficulty: "easy".into(),
+        name: None,
+        task: base.to_owned(),
+        cwd: Some(folder),
+        worktree: None,
+        review: true,
+        diff: Some(diff),
+        fingerprint: Some(fingerprint),
+        after,
+    };
     // JSON escaping can make the request bigger than the diff.
     if serde_json::to_vec(&action).map_or(true, |line| line.len() > REQUEST_LIMIT - 16 * 1024) {
         return Err(format!("The diff against {base} is too big for one request once it is encoded. Review it in parts: a narrower base."));
@@ -621,11 +660,11 @@ fn perform() -> Result<String, String> {
             let reply = call(&journal, &launch, action)?;
             settled(reply, &std::env::current_dir().unwrap_or_default())
         }
-        Command::Review { base } => {
+        Command::Review { base, after } => {
             let folder = std::env::current_dir().ok().and_then(|path| path.into_os_string().into_string().ok());
             let here = std::env::current_dir().map_err(|_| "This folder cannot be used.")?;
             let fingerprint = fingerprint(&here)?;
-            Ok(call(&journal, &launch, review_action(&base, git_diff(&base)?, folder, fingerprint)?)?.text)
+            Ok(call(&journal, &launch, review_action(&base, git_diff(&base)?, folder, fingerprint, after)?)?.text)
         }
         Command::Wait { name, seconds } => {
             let until = Instant::now() + Duration::from_secs(seconds);
@@ -643,7 +682,7 @@ fn perform() -> Result<String, String> {
                 }
                 if Instant::now() + POLL > until {
                     return Ok(format!(
-                        "{}\nStill working after {seconds} seconds. Run the same command again to keep waiting.",
+                        "{}\nStill working after {seconds}s. Do not block main chat waiting on a helper: register a follow-up with `swarmhub-herdr helper after {name} \"NEXT STEP\"` (or start with `--after`) and end your turn now.",
                         reply.text
                     ));
                 }
@@ -685,6 +724,7 @@ mod tests {
             diff: None,
             fingerprint: None,
             worktree: None,
+            after: None,
         }))
     }
 
@@ -723,6 +763,7 @@ mod tests {
                 diff: None,
                 fingerprint: None,
                 worktree: None,
+                after: None,
             }))
         );
         let args = ["start", "--difficulty", "easy", "--here", "x"].map(str::to_owned);
@@ -748,8 +789,16 @@ mod tests {
 
     #[test]
     fn reads_a_review_start_with_a_base_that_defaults_to_main() {
-        assert_eq!(parsed("start --review"), Ok(Command::Review { base: "main".into() }));
-        assert_eq!(parsed("start --review origin/main"), Ok(Command::Review { base: "origin/main".into() }));
+        assert_eq!(parsed("start --review"), Ok(Command::Review { base: "main".into(), after: None }));
+        assert_eq!(parsed("start --review origin/main"), Ok(Command::Review { base: "origin/main".into(), after: None }));
+        assert_eq!(
+            parse(
+                &["start", "--review", "main", "--after", "merge if green"].map(str::to_owned),
+                Some("/work".into()),
+                || unreachable!(),
+            ),
+            Ok(Command::Review { base: "main".into(), after: Some("merge if green".into()) })
+        );
         assert!(parsed("start --review --difficulty hard").unwrap_err().contains("--review"));
         assert!(parsed("start --review a b").unwrap_err().contains("one base"));
         assert!(parsed("list --review").is_err());
@@ -784,14 +833,15 @@ mod tests {
     #[test]
     fn a_review_request_carries_the_diff_and_the_authors_folder_and_needs_no_write_access() {
         // The agent's side touches no file: the diff, the base and the folder travel in the request.
-        let action = review_action("main", "diff --git a/x b/x\n+1\n".into(), Some("/work/repo".into()), "head=1".into()).unwrap();
-        let Action::Start { difficulty, task, cwd, review, diff, fingerprint, .. } = &action else { panic!("{action:?}") };
+        let action = review_action("main", "diff --git a/x b/x\n+1\n".into(), Some("/work/repo".into()), "head=1".into(), Some("merge if green".into())).unwrap();
+        let Action::Start { difficulty, task, cwd, review, diff, fingerprint, after, .. } = &action else { panic!("{action:?}") };
         assert_eq!(fingerprint.as_deref(), Some("head=1"));
+        assert_eq!(after.as_deref(), Some("merge if green"));
         assert_eq!((difficulty.as_str(), task.as_str(), cwd.as_deref(), *review), ("easy", "main", Some("/work/repo"), true));
         assert_eq!(diff.as_deref(), Some("diff --git a/x b/x\n+1\n"));
         assert!(serde_json::to_string(&action).unwrap().len() < REQUEST_LIMIT);
         // Without a usable folder the reviewer cannot read the branch's checkout.
-        assert!(review_action("main", "+a".into(), None, "h".into()).unwrap_err().contains("folder"));
+        assert!(review_action("main", "+a".into(), None, "h".into(), None).unwrap_err().contains("folder"));
     }
 
     #[test]
@@ -819,17 +869,17 @@ mod tests {
     #[test]
     fn a_diff_over_the_cap_is_refused_with_a_clear_message() {
         let big = "x".repeat(DIFF_LIMIT + 1);
-        let refused = review_action("main", big.clone(), Some("/w".into()), "h".into()).unwrap_err();
+        let refused = review_action("main", big.clone(), Some("/w".into()), "h".into(), None).unwrap_err();
         assert!(refused.contains("over the 2048 KB") && refused.contains("main"), "{refused}");
         let scratch = tempfile::tempdir().unwrap();
         let dir = scratch.path().join("reviews");
         assert!(ReviewFile::reserve(&dir, "main", &big).err().unwrap().contains("Review it in parts"));
         assert!(!dir.exists(), "nothing is written for a refused diff");
         // Exactly the cap still goes, and fits in a request.
-        let action = review_action("main", "x".repeat(DIFF_LIMIT), Some("/w".into()), "h".into()).unwrap();
+        let action = review_action("main", "x".repeat(DIFF_LIMIT), Some("/w".into()), "h".into(), None).unwrap();
         assert!(serde_json::to_vec(&action).unwrap().len() < REQUEST_LIMIT);
         // JSON escaping can grow a small diff past the request: that is refused up front, in the same words.
-        let escaped = review_action("main", "\u{1}".repeat(DIFF_LIMIT), Some("/w".into()), "h".into()).unwrap_err();
+        let escaped = review_action("main", "\u{1}".repeat(DIFF_LIMIT), Some("/w".into()), "h".into(), None).unwrap_err();
         assert!(escaped.contains("Review it in parts"), "{escaped}");
     }
 
@@ -991,6 +1041,7 @@ mod tests {
                 worktree: Some(super::super::worktree::Wanted {
                     branch: branch.map(str::to_owned),
                 }),
+                after: None,
             }))
         };
         assert_eq!(parsed("start --worktree --difficulty easy x"), in_worktree(None, "x"));
@@ -1016,6 +1067,54 @@ mod tests {
         let args = ["start", "--difficulty", "easy", "--worktree", "x"].map(str::to_owned);
         assert!(parse(&args, None, || unreachable!()).unwrap_err().contains("--worktree"));
         assert!(USAGE.contains("--worktree[=BRANCH]") && USAGE.contains("git stash"));
+    }
+
+    #[test]
+    fn start_supports_dir_and_after_and_wait_caps_at_20s_default_30s_max() {
+        assert_eq!(WAIT_SECONDS, 20);
+        assert_eq!(MAX_WAIT_SECONDS, 30);
+        assert_eq!(
+            parse(
+                &["start", "--difficulty", "medium", "--dir", "/repos/app", "--worktree", "--after", "verify and merge", "fix bug"]
+                    .map(str::to_owned),
+                Some("/work".into()),
+                || unreachable!(),
+            ),
+            Ok(Command::Call(Action::Start {
+                difficulty: "medium".into(),
+                name: None,
+                task: "fix bug".into(),
+                cwd: Some("/repos/app".into()),
+                review: false,
+                diff: None,
+                fingerprint: None,
+                worktree: Some(super::super::worktree::Wanted { branch: None }),
+                after: Some("verify and merge".into()),
+            }))
+        );
+        // Relative --dir resolves against cwd.
+        assert_eq!(
+            parse(
+                &["start", "--difficulty", "easy", "--dir", "swarmhub", "--worktree", "audit"].map(str::to_owned),
+                Some("/work".into()),
+                || unreachable!(),
+            ),
+            Ok(Command::Call(Action::Start {
+                difficulty: "easy".into(),
+                name: None,
+                task: "audit".into(),
+                cwd: Some("/work/swarmhub".into()),
+                review: false,
+                diff: None,
+                fingerprint: None,
+                worktree: Some(super::super::worktree::Wanted { branch: None }),
+                after: None,
+            }))
+        );
+        assert!(parsed("start --difficulty easy --dir /repo --here x").unwrap_err().contains("not both"));
+        assert!(parse(&["start", "--difficulty", "easy", "--dir", "rel", "x"].map(str::to_owned), None, || unreachable!()).is_err());
+        assert_eq!(parsed("wait easy-1"), Ok(Command::Wait { name: "easy-1".into(), seconds: 20 }));
+        assert_eq!(parsed("wait easy-1 --seconds 120"), Ok(Command::Wait { name: "easy-1".into(), seconds: 30 }));
     }
 
     #[test]

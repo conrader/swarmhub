@@ -683,18 +683,98 @@ class SimpleCdpClient {
   }
 }
 
-async function withPageCdp(upstreamPort, targetIdHint, fn) {
+const TAB_ACTIVATION_METHODS = new Set([
+  "Page.bringToFront",
+  "Page.navigate",
+  "Page.reload",
+  "Input.dispatchMouseEvent",
+  "Input.dispatchKeyEvent",
+  "Input.insertText",
+]);
+
+const PROBE_VISIBILITY_EXPR =
+  "({ visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false })";
+
+async function probePageVisibility(upstreamPort, page) {
+  let client = null;
+  try {
+    const parsed = new URL(page.webSocketDebuggerUrl);
+    const { socket, leftover } = await connectRawWs(
+      parsed.hostname,
+      Number(parsed.port || upstreamPort),
+      parsed.pathname + parsed.search,
+    );
+    client = new SimpleCdpClient(socket, leftover);
+    const res = await client.send(
+      "Runtime.evaluate",
+      { expression: PROBE_VISIBILITY_EXPR, returnByValue: true },
+      1500,
+    );
+    const val = res?.result?.value;
+    if (val && typeof val === "object") {
+      return { visible: Boolean(val.visible), focused: Boolean(val.focused) };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    client?.close();
+  }
+}
+
+export async function resolveActivePageTarget(
+  pages,
+  { targetIdHint = null, tabIndex = null, probeVisibility = null } = {},
+) {
+  if (!Array.isArray(pages) || pages.length === 0) {
+    throw new Error("No open browser tab found.");
+  }
+  if (tabIndex !== null && tabIndex !== undefined) {
+    if (typeof tabIndex !== "number" || !Number.isInteger(tabIndex) || tabIndex < 0) {
+      throw new Error("Tab index must be a non-negative integer.");
+    }
+    if (tabIndex >= pages.length) {
+      throw new Error(
+        `Tab index ${tabIndex} is out of range (${pages.length} open ${pages.length === 1 ? "tab" : "tabs"}).`,
+      );
+    }
+    return pages[tabIndex];
+  }
+  if (pages.length === 1) {
+    return pages[0];
+  }
+  if (typeof probeVisibility === "function") {
+    const probes = await Promise.all(
+      pages.map(async (page) => ({ page, state: await probeVisibility(page) })),
+    );
+    const visible = probes.filter((entry) => entry.state && entry.state.visible);
+    if (visible.length > 0) {
+      const focused = visible.filter((entry) => entry.state.focused);
+      const pool = focused.length > 0 ? focused : visible;
+      if (targetIdHint) {
+        const hinted = pool.find((entry) => entry.page.id === targetIdHint);
+        if (hinted) return hinted.page;
+      }
+      return (pool.find((entry) => originOf(entry.page.url) !== null) || pool[0]).page;
+    }
+  }
+  if (targetIdHint) {
+    const hinted = pages.find((p) => p.id === targetIdHint);
+    if (hinted) return hinted;
+  }
+  return pages.find((p) => originOf(p.url) !== null) || pages[0];
+}
+
+async function withPageCdp(upstreamPort, targetIdHint, fn, { tabIndex = null } = {}) {
   const targets = await httpRequestJson(upstreamPort, "/json/list");
   const pages = Array.isArray(targets)
     ? targets.filter((t) => t && t.type === "page" && t.webSocketDebuggerUrl)
     : [];
-  if (pages.length === 0) {
-    throw new Error("No open browser tab found.");
-  }
-  let target = targetIdHint ? pages.find((p) => p.id === targetIdHint) : null;
-  if (!target) {
-    target = pages.find((p) => originOf(p.url) !== null) || pages[0];
-  }
+  const target = await resolveActivePageTarget(pages, {
+    targetIdHint,
+    tabIndex,
+    probeVisibility: (page) => probePageVisibility(upstreamPort, page),
+  });
   const parsed = new URL(target.webSocketDebuggerUrl);
   const { socket, leftover } = await connectRawWs(
     parsed.hostname,
@@ -906,7 +986,11 @@ export function startVisualProxy(options = {}) {
 
   async function handleFillSavedLogin(body) {
     const requestedUsername = typeof body?.username === "string" ? body.username.trim() : "";
-    return withPageCdp(upstreamPort, state.lastActiveTargetId, async (client) => {
+    const tabIndex = body?.tab !== undefined && body?.tab !== null ? body.tab : null;
+    return withPageCdp(
+      upstreamPort,
+      state.lastActiveTargetId,
+      async (client) => {
       const evalRes = await client.send("Runtime.evaluate", {
         expression: INSPECT_LOGIN_DOM_EXPR,
         returnByValue: true,
@@ -1014,7 +1098,7 @@ export function startVisualProxy(options = {}) {
         username: account.username,
         filledUsername,
       };
-    });
+    }, { tabIndex });
   }
 
   // ---- CDP HTTP + WebSocket Proxy Server ----
@@ -1138,7 +1222,7 @@ export function startVisualProxy(options = {}) {
       }
 
       const sid = typeof msg.sessionId === "string" ? msg.sessionId : "";
-      if (sid && sessionTargetIds.has(sid)) {
+      if (sid && sessionTargetIds.has(sid) && TAB_ACTIVATION_METHODS.has(msg.method)) {
         state.lastActiveTargetId = sessionTargetIds.get(sid);
       }
       if (msg.method === "Target.activateTarget" && msg.params?.targetId) {
@@ -1233,13 +1317,16 @@ export function startVisualProxy(options = {}) {
             pageSessions.add(sid);
             if (info.targetId) {
               sessionTargetIds.set(sid, info.targetId);
-              state.lastActiveTargetId = info.targetId;
             }
             installOverlay(sid);
           }
         } else if (msg && msg.method === "Target.detachedFromTarget") {
           const sid = msg.params?.sessionId;
           if (sid) {
+            const detachedTargetId = sessionTargetIds.get(sid);
+            if (detachedTargetId && state.lastActiveTargetId === detachedTargetId) {
+              state.lastActiveTargetId = null;
+            }
             pageSessions.delete(sid);
             sessionTargetIds.delete(sid);
           }

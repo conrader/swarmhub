@@ -82,6 +82,34 @@ extension MobileStore {
         private(set) var lines: [ChatLine] = []
         private(set) var entries: [ChatTimeline.Entry] = []
 
+        /// Resolves a server journal row ID to its rendered timeline entry ID, handling both
+        /// normal history lines (`h<id>`) and locally-sent bubbles (`local...`).
+        func entryID(forJournalID id: Int) -> String? {
+            if let entry = entries.first(where: { $0.line?.journalID == id }) {
+                return entry.id
+            }
+            if let line = history[id], entries.contains(where: { $0.id == line.displayID }) {
+                return line.displayID
+            }
+            if let outgoing = outbox.first(where: { $0.session == session && $0.taskID == id }),
+               entries.contains(where: { $0.id == outgoing.id }) {
+                return outgoing.id
+            }
+            return nil
+        }
+
+        /// Entry IDs of user messages strictly after the latest bot reply that are genuinely awaiting an answer.
+        /// Excludes older pre-migration user messages that predate `reply_to` tracking.
+        func awaitingAnswerEntryIDs() -> Set<String> {
+            let start = entries.lastIndex(where: { $0.line?.role == .bot }).map { $0 + 1 } ?? 0
+            guard start < entries.count else { return [] }
+            return Set(entries[start...].compactMap { entry in
+                guard let line = entry.line, line.role == .person, line.answerID == nil,
+                      !line.pending, line.delivery == nil else { return nil }
+                return entry.id
+            })
+        }
+
         func showsSendFailureBadge(for line: ChatLine) -> Bool {
             line.delivery?.isConfirmedFailure == true && !dismissedSendFailures.contains(line.displayID)
         }
@@ -183,6 +211,16 @@ extension MobileStore {
             return true
         }
 
+        /// Stops tracking a receipt whose session or core has died before the task settled,
+        /// keeping the user's message visible as a delivery failure instead of removing it.
+        mutating func clearStaleReceipt(_ item: Outgoing) -> Bool {
+            guard let index = outbox.firstIndex(where: { $0.id == item.id }),
+                  outbox[index].tracksReceipt, outbox[index].taskID == item.taskID, outbox[index].session == item.session else { return false }
+            outbox[index].delivery = .failed("The session ended before delivery was confirmed.")
+            rebuild()
+            return true
+        }
+
         mutating func clearAcknowledgedDraft(_ item: Outgoing) {
             guard item.draftRevision == draftRevision,
                   draft == item.text else { return }
@@ -240,7 +278,8 @@ extension MobileStore {
             var visible = history.filter { !hiddenRefusals.contains($0.key) }.sorted { $0.key < $1.key }.map(\.value) + notices
             visible += remaining.filter { !hidden.contains($0.id) }.map {
                 ChatLine(id: $0.id, role: .person, text: $0.text, atMs: $0.atMs,
-                         pending: $0.delivery != .accepted, delivery: $0.delivery)
+                         pending: $0.delivery != .accepted, delivery: $0.delivery,
+                         journalID: $0.session == session ? $0.taskID : nil)
             }
             visible.sort { $0.atMs < $1.atMs }
             if visible != lines {

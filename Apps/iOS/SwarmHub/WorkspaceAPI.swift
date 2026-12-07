@@ -293,6 +293,10 @@ struct HistoryPage: Decodable, Sendable, Equatable {
         let text: String
         let atMs: Int64
         var detail: String? = nil
+        var replyToId: Int? = nil
+        var replyToExcerpt: String? = nil
+        var replyToIds: [Int]? = nil
+        var answerId: Int? = nil
     }
     let items: [Item]
     let before: Int?
