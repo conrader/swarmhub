@@ -133,6 +133,17 @@ pub(crate) enum Action {
     Stop {
         name: String,
     },
+    Approvals,
+    Approve {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Deny {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// `swarmhub-herdr project …` (`projects`): the same road to the workspace, another desk.
     Project(crate::projects::Ask),
     /// `swarmhub-herdr bot|checkin|promise …` (`bots`).
@@ -497,6 +508,70 @@ async fn perform(
             let wanted = (difficulty.as_str(), name, task, cwd, worktree);
             return start(w, request.launch, wanted, diff, defer).await;
         }
+        Action::Approvals => {
+            let _ = registered(w, &request.launch).await?;
+            let pending = stored(w.approvals.child_pending(&w.history, &request.launch))?;
+            let text = if pending.is_empty() {
+                "No pending approvals for your helpers.".to_owned()
+            } else {
+                pending
+                    .into_iter()
+                    .map(|item| {
+                        format!(
+                            "#{} [{}] {} ({}) cwd={} args={}",
+                            item.id,
+                            item.helper_name,
+                            item.tool,
+                            item.provider,
+                            item.cwd,
+                            one_line(&item.arguments, 240)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            return Ok((
+                Reply {
+                    text,
+                    ..Reply::default()
+                },
+                None,
+            ));
+        }
+        Action::Approve { id, reason } => {
+            let _ = registered(w, &request.launch).await?;
+            let text = w.approvals.decide_child_helper(
+                &w.history,
+                &request.launch,
+                id,
+                true,
+                reason.as_deref(),
+            )?;
+            return Ok((
+                Reply {
+                    text,
+                    ..Reply::default()
+                },
+                None,
+            ));
+        }
+        Action::Deny { id, reason } => {
+            let _ = registered(w, &request.launch).await?;
+            let text = w.approvals.decide_child_helper(
+                &w.history,
+                &request.launch,
+                id,
+                false,
+                reason.as_deref(),
+            )?;
+            return Ok((
+                Reply {
+                    text,
+                    ..Reply::default()
+                },
+                None,
+            ));
+        }
         Action::Project(ask) => {
             let core_id = registered(w, &request.launch).await;
             let said = crate::projects::answer(w, core_id, &request.launch, ask).await?;
@@ -595,7 +670,12 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
             })
     };
     match action {
-        Action::Start { .. } | Action::Project(_) | Action::Bot(_) => unreachable!("handled above"),
+        Action::Start { .. }
+        | Action::Approvals
+        | Action::Approve { .. }
+        | Action::Deny { .. }
+        | Action::Project(_)
+        | Action::Bot(_) => unreachable!("handled above"),
         Action::List => Ok(Reply {
             text: list_text(
                 &helpers,

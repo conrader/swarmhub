@@ -43,8 +43,18 @@ pub struct Desk {
 struct Pending {
     info: Review,
     launch: String,
+    every_tool: bool,
     until: Instant,
     answer: Option<oneshot::Sender<Decision>>,
+}
+
+pub(crate) struct ChildApproval {
+    pub id: i64,
+    pub helper_name: String,
+    pub tool: String,
+    pub provider: &'static str,
+    pub cwd: String,
+    pub arguments: String,
 }
 
 #[derive(Serialize)]
@@ -102,6 +112,137 @@ impl Desk {
                 Ok(item)
             })
             .collect()
+    }
+
+    pub(crate) fn child_pending(
+        &self,
+        history: &History,
+        parent_key: &str,
+    ) -> Result<Vec<ChildApproval>, StoreError> {
+        let pending = self
+            .pending
+            .lock()
+            .map_err(|_| StoreError)?
+            .values()
+            .filter(|item| {
+                item.answer.is_some() && !item.every_tool && Instant::now() < item.until
+            })
+            .map(|item| (item.launch.clone(), item.info.clone()))
+            .collect::<Vec<_>>();
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = history.db()?;
+        let mut stmt = db.prepare(
+            "SELECT h.name FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1 AND h.parent_key=?2",
+        )?;
+        let mut out = Vec::new();
+        for (launch, info) in pending {
+            if let Some(helper_name) = stmt
+                .query_row(params![launch, parent_key], |row| row.get::<_, String>(0))
+                .optional()?
+            {
+                out.push(ChildApproval {
+                    id: info.id,
+                    helper_name,
+                    tool: info.tool,
+                    provider: info.provider,
+                    cwd: info.cwd,
+                    arguments: info.arguments,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn decide_child_helper(
+        &self,
+        history: &History,
+        parent_key: &str,
+        id: i64,
+        approve: bool,
+        reason: Option<&str>,
+    ) -> Result<String, String> {
+        let db = history
+            .db()
+            .map_err(|_| "The workspace could not use its saved history.")?;
+        let caller = crate::bots::of_launch(&db, parent_key)
+            .map_err(|_| "The workspace could not use its saved history.")?;
+        if matches!(caller, crate::bots::Who::Helper) {
+            return Err("Helpers cannot resolve approvals.".into());
+        }
+        let settings = crate::bot_agent_settings::for_launch(&db, parent_key)
+            .map_err(|_| "The workspace could not load this bot's autonomy settings.")?;
+        if settings.review_every_tool
+            || settings.effective_autonomy() != crate::bot_agent_settings::Autonomy::Full
+        {
+            return Err(
+                "Only a parent bot with Full autonomy (and without per-tool review) can resolve helper approvals."
+                    .into(),
+            );
+        }
+        let (bot_id, bot_name) = match caller {
+            crate::bots::Who::Bot(bot) => (Some(bot.id), bot.name),
+            _ => (None, "Parent Bot".to_owned()),
+        };
+        let meta = self
+            .pending
+            .lock()
+            .map_err(|_| "The approval desk is unavailable.")?
+            .get(&id)
+            .and_then(|item| {
+                (item.answer.is_some() && Instant::now() < item.until)
+                    .then(|| (item.launch.clone(), item.every_tool, item.info.tool.clone()))
+            });
+        let Some((child_launch, every_tool, tool)) = meta else {
+            return Err("This approval request is no longer waiting for a decision.".into());
+        };
+        if every_tool {
+            return Err("Per-tool review prompts must be resolved by the person.".into());
+        }
+        let helper_name: Option<String> = db
+            .query_row(
+                "SELECT h.name FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1 AND h.parent_key=?2",
+                params![child_launch, parent_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "The workspace could not use its saved history.")?;
+        let Some(helper_name) = helper_name else {
+            return Err("You can only resolve approvals for your own helpers.".into());
+        };
+        let answer = self
+            .pending
+            .lock()
+            .map_err(|_| "The approval desk is unavailable.")?
+            .get_mut(&id)
+            .and_then(|item| {
+                if item.launch == child_launch && !item.every_tool && Instant::now() < item.until {
+                    item.answer.take()
+                } else {
+                    None
+                }
+            });
+        let decision = if approve {
+            Decision::Approve
+        } else {
+            Decision::Deny
+        };
+        if !answer.is_some_and(|sender| sender.send(decision).is_ok()) {
+            return Err("This approval request is no longer waiting for a decision.".into());
+        }
+        let verb = if approve { "Approved" } else { "Denied" };
+        let assessment = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(note) => format!("{verb} by parent bot {bot_name}: {note}"),
+            None => format!("{verb} by parent bot {bot_name} (Full Autonomy)"),
+        };
+        let _ = db.execute(
+            "UPDATE approvals SET reviewer_bot_id=?2,reviewer_name=?3,reviewer_model=?4,assessment=?5 WHERE id=?1",
+            params![id, bot_id, bot_name, "parent-bot", assessment],
+        );
+        Ok(format!(
+            "{verb} approval #{id} for helper {helper_name} ({tool})."
+        ))
     }
 }
 
@@ -316,10 +457,23 @@ async fn inbox(
                 provider: row.get(6)?,
                 automatic: row.get(7)?,
                 unconfirmed: row.get(8)?,
-                reviewer: if let Some(id) = row.get::<_,Option<String>>(9)? {
-                    Some(crate::command_reviewer::Advice { bot_id: Some(id), bot_name: row.get(10)?,
-                        model: row.get(11)?, assessment: row.get(12)?, problem: None })
-                } else { None },
+                reviewer: {
+                    let bot_id: Option<String> = row.get(9)?;
+                    let bot_name: Option<String> = row.get(10)?;
+                    let model: Option<String> = row.get(11)?;
+                    let assessment: Option<String> = row.get(12)?;
+                    if bot_id.is_some() || bot_name.is_some() || assessment.is_some() {
+                        Some(crate::command_reviewer::Advice {
+                            bot_id,
+                            bot_name,
+                            model: model.unwrap_or_default(),
+                            assessment,
+                            problem: None,
+                        })
+                    } else {
+                        None
+                    }
+                },
             })
         })
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
@@ -412,14 +566,36 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
     } else {
         None
     };
-    let reviewer = if matches!(request.provider, Provider::Codex) && request.tool == "Bash" {
+    let helper_auto = if !every_tool && automatic.is_none() {
+        let candidate = w.history.db().ok().and_then(|db| {
+            helper_auto_approval(
+                &db,
+                &launch,
+                every_tool,
+                &request.tool,
+                &request.cwd,
+                request.input.get(),
+            )
+            .ok()
+            .flatten()
+        });
+        if candidate.is_some() && launch_live(&w, &launch).await {
+            candidate
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let auto_approve = automatic.is_some() || helper_auto.is_some();
+    let reviewer = if !auto_approve && matches!(request.provider, Provider::Codex) && request.tool == "Bash" {
         w.history.db().ok().and_then(|db| crate::bot_agent_settings::for_launch(&db, &launch).ok())
             .and_then(|s| crate::command_reviewer::Advice::pending(s.command_reviewer, s.reviewer_bot_id))
     } else { None };
     let review_input = reviewer.clone().map(|model| (model, json!({
         "tool": request.tool, "working_directory": request.cwd, "arguments": request.input
     }).to_string()));
-    let registered = match register(&w, request, read.is_some(), command.is_some(), automatic.is_some(), reviewer) {
+    let registered = match register(&w, request, every_tool, read.is_some(), command.is_some(), auto_approve, reviewer) {
         Ok(Some(id)) => id,
         _ => return,
     };
@@ -506,7 +682,7 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
     };
     let kind = if sent && !applied && confirmed {
         Some("unconfirmed")
-    } else if state == "approved" && automatic.is_some() {
+    } else if state == "approved" && (automatic.is_some() || helper_auto.is_some()) {
         Some("rule")
     } else {
         None
@@ -515,10 +691,25 @@ async fn serve_hook(w: Workspace, mut stream: UnixStream) {
         .db()
         .and_then(|mut db| {
             let tx = db.transaction()?;
-            tx.execute(
-                "UPDATE approvals SET state=?2,resolved_ms=?3 WHERE id=?1 AND state='pending'",
-                params![id, state, now()],
-            )?;
+            if let Some(auto) = helper_auto.as_ref().filter(|_| state == "approved") {
+                tx.execute(
+                    "UPDATE approvals SET state=?2,resolved_ms=?3,reviewer_bot_id=?4,reviewer_name=?5,reviewer_model=?6,assessment=?7 WHERE id=?1 AND state='pending'",
+                    params![
+                        id,
+                        state,
+                        now(),
+                        auto.reviewer_bot_id,
+                        auto.reviewer_name,
+                        "helper-policy",
+                        auto.assessment
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE approvals SET state=?2,resolved_ms=?3 WHERE id=?1 AND state='pending'",
+                    params![id, state, now()],
+                )?;
+            }
             if let Some(kind) = kind {
                 tx.execute(
                     "INSERT INTO approval_rule_audit(approval_id,kind) VALUES (?1,?2)",
@@ -586,6 +777,7 @@ struct Registered {
 fn register(
     w: &Workspace,
     request: HookRequest,
+    every_tool: bool,
     can_remember_read: bool,
     can_remember_command: bool,
     automatic: bool,
@@ -623,6 +815,7 @@ fn register(
         id,
         Pending {
             launch: request.key,
+            every_tool,
             info: Review {
                 id,
                 agent: agent.clone(),
@@ -771,6 +964,617 @@ fn ask(provider: Provider, event: &str, hook: Permission) -> Result<Option<u8>, 
     Ok(Some(byte[0]))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HelperAuto {
+    reviewer_bot_id: Option<String>,
+    reviewer_name: String,
+    assessment: &'static str,
+}
+
+fn helper_auto_approval(
+    db: &rusqlite::Connection,
+    launch: &str,
+    every_tool: bool,
+    tool: &str,
+    cwd: &str,
+    input_json: &str,
+) -> rusqlite::Result<Option<HelperAuto>> {
+    if every_tool {
+        return Ok(None);
+    }
+    let parent_key: Option<String> = db
+        .query_row(
+            "SELECT h.parent_key FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1",
+            [launch],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(parent_key) = parent_key else {
+        return Ok(None);
+    };
+    let settings = crate::bot_agent_settings::for_launch(db, &parent_key)?;
+    if settings.review_every_tool
+        || settings.effective_autonomy() != crate::bot_agent_settings::Autonomy::Full
+    {
+        return Ok(None);
+    }
+    let Some(assessment) = helper_auto_decision(tool, cwd, input_json) else {
+        return Ok(None);
+    };
+    let (reviewer_bot_id, reviewer_name) = match crate::bots::of_launch(db, &parent_key)? {
+        crate::bots::Who::Bot(bot) => (Some(bot.id), format!("{} (Full Autonomy)", bot.name)),
+        _ => (None, "Helper Policy (Full Autonomy)".to_owned()),
+    };
+    Ok(Some(HelperAuto {
+        reviewer_bot_id,
+        reviewer_name,
+        assessment,
+    }))
+}
+
+/// Deterministic safety classifier for routine helper tool approvals when the parent bot has
+/// `Autonomy::Full` and `!review_every_tool`. Returns `Some(reason)` only for clearly safe,
+/// reversible local workspace/dev operations; returns `None` to escalate everything else.
+pub(crate) fn helper_auto_decision(tool: &str, cwd: &str, input_json: &str) -> Option<&'static str> {
+    if cwd.is_empty() || cwd.contains(char::is_control) || is_sensitive_path(cwd) {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(input_json).ok()?;
+    let map = parsed.as_object()?;
+    match tool {
+        "Read" | "Glob" | "Grep" | "LS" | "read" | "list" | "glob" | "grep" => {
+            for field in ["file_path", "path", "file", "dir", "directory", "pattern", "glob"] {
+                if let Some(value) = map.get(field) {
+                    if value.is_null() {
+                        continue;
+                    }
+                    let text = value.as_str()?;
+                    if is_sensitive_path(text) {
+                        return None;
+                    }
+                }
+            }
+            if let Some(resources) = map.get("resources") {
+                let items = resources.as_array()?;
+                if items.is_empty() {
+                    return None;
+                }
+                for item in items {
+                    let text = item.as_str()?;
+                    if text.is_empty() || is_sensitive_path(text) {
+                        return None;
+                    }
+                }
+            }
+            Some("Safe read-only workspace inspection")
+        }
+        "Edit" | "Write" | "MultiEdit" | "edit" | "write" => {
+            let target = map
+                .get("file_path")
+                .or_else(|| map.get("path"))
+                .and_then(serde_json::Value::as_str)?;
+            if !safe_edit_target(cwd, target) {
+                return None;
+            }
+            Some("Safe workspace file edit within helper cwd")
+        }
+        "apply_patch" => {
+            let patch = map
+                .get("command")
+                .or_else(|| map.get("patch"))
+                .or_else(|| map.get("input"))
+                .and_then(serde_json::Value::as_str)?;
+            let mut count = 0usize;
+            for line in patch.lines() {
+                let target = line
+                    .strip_prefix("*** Update File: ")
+                    .or_else(|| line.strip_prefix("*** Add File: "))
+                    .or_else(|| line.strip_prefix("*** Delete File: "))
+                    .or_else(|| line.strip_prefix("*** Move to: "));
+                if let Some(target) = target {
+                    let target = target.trim();
+                    if !safe_edit_target(cwd, target) {
+                        return None;
+                    }
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return None;
+            }
+            Some("Safe workspace file patch within helper cwd")
+        }
+        "Bash" | "bash" => {
+            let command = map.get("command").and_then(serde_json::Value::as_str)?;
+            if is_safe_helper_bash(cwd, command) {
+                Some("Safe local dev/test/inspection command")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn safe_edit_target(cwd: &str, target: &str) -> bool {
+    if target.is_empty() || is_sensitive_path(target) {
+        return false;
+    }
+    let Some(norm) = path_within_cwd(cwd, target) else {
+        return false;
+    };
+    if is_sensitive_path(&norm.to_string_lossy()) {
+        return false;
+    }
+    !norm.components().any(|c| c.as_os_str() == ".git")
+}
+
+fn normalize_lexical(path: &FilePath) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) => return None,
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn path_within_cwd(cwd: &str, raw_target: &str) -> Option<PathBuf> {
+    if cwd.is_empty()
+        || raw_target.is_empty()
+        || cwd.contains(char::is_control)
+        || raw_target.contains(char::is_control)
+        || raw_target.starts_with('~')
+    {
+        return None;
+    }
+    let cwd_path = FilePath::new(cwd);
+    if !cwd_path.is_absolute() {
+        return None;
+    }
+    let norm_cwd = normalize_lexical(cwd_path)?;
+    let target_path = FilePath::new(raw_target);
+    let joined = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        norm_cwd.join(target_path)
+    };
+    let norm_target = normalize_lexical(&joined)?;
+    if !norm_target.starts_with(&norm_cwd) {
+        return None;
+    }
+    if let Ok(real_cwd) = fs::canonicalize(&norm_cwd) {
+        if fs::symlink_metadata(&norm_target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return None;
+        }
+        let mut probe = norm_target.as_path();
+        while !probe.exists() {
+            probe = probe.parent()?;
+        }
+        let real_probe = fs::canonicalize(probe).ok()?;
+        if !real_probe.starts_with(&real_cwd) {
+            return None;
+        }
+    }
+    Some(norm_target)
+}
+
+fn is_sensitive_path(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    for needle in [
+        "~/.ssh",
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        "keychain",
+        "secrets",
+        "secret",
+        "credentials",
+        "credential",
+        "token",
+        "vault",
+        "id_rsa",
+        "id_ed25519",
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    for seg in lower.split(['/', '\\']) {
+        if seg == ".env"
+            || seg.starts_with(".env.")
+            || seg.ends_with(".env")
+            || seg.ends_with(".pem")
+            || seg.ends_with(".key")
+            || seg.ends_with(".p12")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_helper_bash(cwd: &str, command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return false;
+    }
+    // Never auto-approve command substitution, redirection, or multi-line scripts.
+    if trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains('>')
+        || trimmed.contains("<(")
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for blocked in [
+        "rm -rf",
+        "rm -fr",
+        "gh release",
+        "npm publish",
+        "cargo publish",
+        "keychain",
+        "vault",
+        "stripe",
+        "billing",
+        ".ssh",
+        "~/.ssh",
+        ".aws",
+        ".gnupg",
+        "secret",
+        "token",
+        "credential",
+    ] {
+        if lower.contains(blocked) {
+            return false;
+        }
+    }
+    let Some(segments) = split_shell_segments(trimmed) else {
+        return false;
+    };
+    segments
+        .iter()
+        .all(|segment| is_safe_bash_segment(cwd, segment))
+}
+
+fn split_shell_segments(cmd: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            current.push(ch);
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                current.push(ch);
+                let next = chars.next()?;
+                current.push(next);
+            } else {
+                if ch == '"' {
+                    in_double = false;
+                }
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                current.push(ch);
+                let next = chars.next()?;
+                current.push(next);
+            }
+            '\'' => {
+                in_single = true;
+                current.push(ch);
+            }
+            '"' => {
+                in_double = true;
+                current.push(ch);
+            }
+            ';' => {
+                let seg = current.trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                segments.push(seg.to_owned());
+                current.clear();
+            }
+            '&' => {
+                if chars.next() != Some('&') {
+                    // Reject backgrounding (`&`).
+                    return None;
+                }
+                let seg = current.trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                segments.push(seg.to_owned());
+                current.clear();
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                let seg = current.trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                segments.push(seg.to_owned());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    let tail = current.trim();
+    if tail.is_empty() {
+        return None;
+    }
+    segments.push(tail.to_owned());
+    Some(segments)
+}
+
+fn split_shell_words(segment: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                let next = chars.next()?;
+                current.push(next);
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                let next = chars.next()?;
+                current.push(next);
+                has_token = true;
+            }
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if has_token {
+                    words.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                has_token = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if has_token {
+        words.push(current);
+    }
+    if words.is_empty() { None } else { Some(words) }
+}
+
+fn is_safe_env_assignment(word: &str) -> bool {
+    let Some((key, val)) = word.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| {
+                if i == 0 {
+                    b.is_ascii_alphabetic() || b == b'_'
+                } else {
+                    b.is_ascii_alphanumeric() || b == b'_'
+                }
+            })
+        && !is_sensitive_path(key)
+        && !is_sensitive_path(val)
+}
+
+fn is_hard_brake_token(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "sudo"
+            | "su"
+            | "doas"
+            | "rm"
+            | "push"
+            | "deploy"
+            | "publish"
+            | "curl"
+            | "wget"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "sftp"
+            | "kill"
+            | "pkill"
+            | "killall"
+            | "launchctl"
+            | "systemctl"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "eval"
+            | "exec"
+            | "source"
+            | "dd"
+            | "mkfs"
+            | "reboot"
+            | "shutdown"
+            | "stripe"
+            | "billing"
+            | "env"
+            | "printenv"
+    )
+}
+
+fn is_safe_bash_segment(cwd: &str, segment: &str) -> bool {
+    let Some(words) = split_shell_words(segment) else {
+        return false;
+    };
+    let mut idx = 0;
+    while idx < words.len() && is_safe_env_assignment(&words[idx]) {
+        idx += 1;
+    }
+    let slice = &words[idx..];
+    let Some((prog, args)) = slice.split_first() else {
+        return false;
+    };
+    if slice
+        .iter()
+        .any(|w| is_hard_brake_token(w) || is_sensitive_path(w))
+    {
+        return false;
+    }
+    match prog.as_str() {
+        "cd" => matches!(args, [dir] if path_within_cwd(cwd, dir).is_some()),
+        "git" => is_safe_git_args(cwd, args),
+        "cargo" => matches!(
+            args.first().map(String::as_str),
+            Some("check" | "test" | "build" | "clippy" | "fmt" | "doc" | "metadata" | "tree")
+        ),
+        "swift" => matches!(args.first().map(String::as_str), Some("build" | "test")),
+        "npm" | "pnpm" | "bun" | "yarn" => match args.first().map(String::as_str) {
+            Some("test" | "lint" | "typecheck" | "check" | "build") => true,
+            Some("run") => matches!(
+                args.get(1).map(String::as_str),
+                Some("build" | "test" | "lint" | "check" | "typecheck" | "fmt" | "format")
+            ),
+            _ => false,
+        },
+        "pytest" => true,
+        "python" | "python3" => {
+            matches!(
+                (args.first().map(String::as_str), args.get(1).map(String::as_str)),
+                (Some("-m"), Some("pytest"))
+            )
+        }
+        "ls" | "cat" | "rg" | "grep" | "egrep" | "fgrep" | "head" | "tail" | "wc" | "pwd"
+        | "sort" | "uniq" | "cut" | "tr" | "diff" | "stat" | "file" | "true" | "false" => true,
+        "find" => !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-delete"
+                    | "-fls"
+                    | "-fprint"
+                    | "-fprintf"
+            )
+        }),
+        "sed" => {
+            let has_quiet = args.iter().any(|a| {
+                a == "-n"
+                    || a == "--quiet"
+                    || a == "--silent"
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('n'))
+            });
+            let has_inplace = args.iter().any(|a| {
+                a == "-i"
+                    || a.starts_with("-i")
+                    || a == "--in-place"
+                    || a.starts_with("--in-place=")
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('i'))
+            });
+            has_quiet && !has_inplace
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_git_args(cwd: &str, args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-pager" => i += 1,
+            "-C" => {
+                let Some(dir) = args.get(i + 1) else {
+                    return false;
+                };
+                if path_within_cwd(cwd, dir).is_none() {
+                    return false;
+                }
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+    let Some((sub, rest)) = args[i..].split_first() else {
+        return false;
+    };
+    match sub.as_str() {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "grep" | "describe"
+        | "shortlog" | "blame" => true,
+        "branch" => !rest.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-d" | "-D" | "--delete" | "-f" | "--force" | "-m" | "-M" | "--move" | "-c" | "-C" | "--copy"
+            )
+        }),
+        "add" => !rest
+            .iter()
+            .any(|a| matches!(a.as_str(), "-f" | "--force")),
+        "commit" => !rest.iter().any(|a| a == "--no-verify"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod switch_tests {
     use super::*;
@@ -800,7 +1604,7 @@ mod switch_tests {
             info: Review { id:7, agent:bot.agent_name, tool:"SSH directory listing (fixture)".into(),
                 provider:"Gemini", cwd:"/fixture".into(), arguments:"archived-project".into(),
                 expires_ms:30_000, can_remember_read:false, can_remember_command:false, can_remember_command_hour:false, reviewer:None },
-            launch:key.clone(), until:Instant::now() + WAIT, answer:Some(tx),
+            launch:key.clone(), every_tool:false, until:Instant::now() + WAIT, answer:Some(tx),
         });
         let summary = desk.summary(&history).unwrap().pop().unwrap();
         assert_eq!(summary.model.as_deref(), Some("Gemini Neon"));
@@ -808,5 +1612,346 @@ mod switch_tests {
         assert!(desk.waits_on(&key).unwrap());
         assert!(!desk.waits_on("another-launch").unwrap());
         assert!(matches!(decision.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    }
+}
+
+#[cfg(test)]
+mod helper_auto_tests {
+    use super::*;
+    use crate::bots::testing;
+
+    fn set_bot_policy(history: &History, bot_id: &str, autonomy: &str, review_every_tool: bool) {
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO bot_agent_settings (bot, auto_mode, autonomy, review_every_tool)
+             VALUES (?1, 1, ?2, ?3)
+             ON CONFLICT(bot) DO UPDATE SET autonomy=excluded.autonomy, review_every_tool=excluded.review_every_tool",
+            params![bot_id, autonomy, review_every_tool],
+        )
+        .unwrap();
+    }
+
+    fn spawn_helper_launch(history: &History, parent_key: &str, name: &str) -> String {
+        let (launch_id, helper_key) = history
+            .start_launch("core", name, "Helper task.", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO helpers (launch, parent_key, name, difficulty, template, model)
+             VALUES (?1, ?2, ?3, 'easy', 'fixture', 'fixture-model')",
+            params![launch_id, parent_key, name],
+        )
+        .unwrap();
+        helper_key
+    }
+
+    fn insert_pending_approval(
+        desk: &Desk,
+        history: &History,
+        id: i64,
+        launch: &str,
+        tool: &str,
+        every_tool: bool,
+    ) -> oneshot::Receiver<Decision> {
+        let db = history.db().unwrap();
+        db.execute(
+            "INSERT INTO approvals (id, agent, tool, requested_ms, provider, state)
+             VALUES (?1, 'helper', ?2, 1000, 'Claude Code', 'pending')",
+            params![id, tool],
+        )
+        .unwrap();
+        let (tx, rx) = oneshot::channel();
+        desk.pending.lock().unwrap().insert(
+            id,
+            Pending {
+                info: Review {
+                    id,
+                    agent: "helper".into(),
+                    tool: tool.into(),
+                    provider: "Claude Code",
+                    cwd: "/workspace/repo".into(),
+                    arguments: r#"{"command":"git status"}"#.into(),
+                    expires_ms: 30_000,
+                    can_remember_read: false,
+                    can_remember_command: false,
+                    can_remember_command_hour: false,
+                    reviewer: None,
+                },
+                launch: launch.to_owned(),
+                every_tool,
+                until: Instant::now() + WAIT,
+                answer: Some(tx),
+            },
+        );
+        rx
+    }
+
+    #[test]
+    fn classifier_allows_safe_reads_edits_and_dev_commands() {
+        let cwd = "/workspace/repo";
+        // Safe reads
+        assert!(helper_auto_decision("Read", cwd, r#"{"file_path":"src/main.rs"}"#).is_some());
+        assert!(helper_auto_decision("Glob", cwd, r#"{"pattern":"**/*.rs","path":"src"}"#).is_some());
+        assert!(helper_auto_decision("Grep", cwd, r#"{"pattern":"fn main","path":"src"}"#).is_some());
+        assert!(helper_auto_decision("LS", cwd, r#"{"path":"src"}"#).is_some());
+        assert!(helper_auto_decision("read", cwd, r#"{"resources":["src/lib.rs"]}"#).is_some());
+        assert!(helper_auto_decision("grep", cwd, r#"{"resources":["src/"]}"#).is_some());
+
+        // Safe edits inside cwd
+        assert!(helper_auto_decision("Edit", cwd, r#"{"file_path":"src/approvals.rs"}"#).is_some());
+        assert!(helper_auto_decision("Write", cwd, r#"{"file_path":"/workspace/repo/src/new.rs"}"#).is_some());
+        assert!(helper_auto_decision("MultiEdit", cwd, r#"{"file_path":"./src/helpers.rs"}"#).is_some());
+        assert!(helper_auto_decision(
+            "apply_patch",
+            cwd,
+            r#"{"command":"*** Begin Patch\n*** Update File: src/approvals.rs\n@@\n-a\n+b\n*** End Patch"}"#
+        )
+        .is_some());
+
+        // Safe local dev/test/git-inspection commands
+        for cmd in [
+            "git status",
+            "git diff --stat && git log -n 5",
+            "git branch --show-current",
+            "git show HEAD --stat",
+            "git add . && git commit -m \"update tests\"",
+            "cargo check && cargo test --lib approvals",
+            "RUST_BACKTRACE=1 cargo build",
+            "swift build && swift test",
+            "npm test",
+            "pnpm run build",
+            "bun run lint",
+            "pytest tests/",
+            "python3 -m pytest tests/",
+            "ls -la src/ && rg -n 'helper_auto' src/ | head -n 20",
+            "find . -name '*.rs' | wc -l",
+            "sed -n '1,40p' src/approvals.rs",
+        ] {
+            let input = json!({ "command": cmd }).to_string();
+            assert!(
+                helper_auto_decision("Bash", cwd, &input).is_some(),
+                "expected auto-approve for safe command: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifier_escalates_sensitive_paths_escapes_and_hard_brake_commands() {
+        let cwd = "/workspace/repo";
+        // Sensitive read paths
+        for input in [
+            r#"{"file_path":".env"}"#,
+            r#"{"file_path":"/workspace/repo/.env.local"}"#,
+            r#"{"file_path":"~/.ssh/id_rsa"}"#,
+            r#"{"file_path":"/Users/konrad/.ssh/config"}"#,
+            r#"{"file_path":"/Users/konrad/.aws/credentials"}"#,
+            r#"{"file_path":"/Users/konrad/.gnupg/secring.gpg"}"#,
+            r#"{"file_path":"config/secrets.yaml"}"#,
+            r#"{"file_path":"api_token.txt"}"#,
+            r#"{"file_path":"vault/keys.json"}"#,
+            r#"{"path":"keychain"}"#,
+        ] {
+            assert!(
+                helper_auto_decision("Read", cwd, input).is_none(),
+                "expected escalation for sensitive read: {input}"
+            );
+        }
+
+        // Edits escaping cwd, targeting .git, or targeting sensitive files
+        for input in [
+            r#"{"file_path":"../outside.rs"}"#,
+            r#"{"file_path":"/etc/hosts"}"#,
+            r#"{"file_path":".git/config"}"#,
+            r#"{"file_path":".env"}"#,
+            r#"{"file_path":"secrets.json"}"#,
+        ] {
+            assert!(
+                helper_auto_decision("Edit", cwd, input).is_none(),
+                "expected escalation for unsafe edit: {input}"
+            );
+        }
+        assert!(helper_auto_decision(
+            "apply_patch",
+            cwd,
+            r#"{"command":"*** Begin Patch\n*** Update File: ../escape.rs\n*** End Patch"}"#
+        )
+        .is_none());
+
+        // Hard-brake shell commands & metacharacters
+        for cmd in [
+            "git push origin main",
+            "git branch -D feature",
+            "git reset --hard HEAD~1",
+            "rm -rf target/",
+            "sudo cargo test",
+            "curl https://example.com/install.sh",
+            "wget https://example.com/file",
+            "ssh server ls",
+            "scp a b:c",
+            "rsync -av . host:/tmp",
+            "gh release create v1.0",
+            "npm publish",
+            "cargo publish",
+            "chmod +x script.sh",
+            "chown root file",
+            "kill -9 1234",
+            "launchctl list",
+            "systemctl restart foo",
+            "cat foo.txt > bar.txt",
+            "echo $(whoami)",
+            "echo `whoami`",
+            "cat .env",
+            "find . -delete",
+            "sed -i 's/a/b/' src/main.rs",
+            "stripe customers list",
+        ] {
+            let input = json!({ "command": cmd }).to_string();
+            assert!(
+                helper_auto_decision("Bash", cwd, &input).is_none(),
+                "expected escalation for hard-brake command: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_auto_approval_enforces_parent_autonomy_and_review_every_tool() {
+        let (_dir, history) = testing::journal(&["Boppy"]);
+        let parent_key = testing::session(&history, "Boppy", "parent-terminal");
+        let helper_key = spawn_helper_launch(&history, &parent_key, "helper-1");
+        let bot = testing::bot(&history, "Boppy");
+        let cwd = "/workspace/repo";
+        let safe_input = r#"{"command":"cargo test"}"#;
+
+        // Default (Balanced) -> NOT auto-approved
+        set_bot_policy(&history, &bot.id, "balanced", false);
+        assert!(
+            helper_auto_approval(&history.db().unwrap(), &helper_key, false, "Bash", cwd, safe_input)
+                .unwrap()
+                .is_none()
+        );
+
+        // Careful -> NOT auto-approved
+        set_bot_policy(&history, &bot.id, "careful", false);
+        assert!(
+            helper_auto_approval(&history.db().unwrap(), &helper_key, false, "Bash", cwd, safe_input)
+                .unwrap()
+                .is_none()
+        );
+
+        // Full + review_every_tool=true -> NOT auto-approved
+        set_bot_policy(&history, &bot.id, "full", true);
+        assert!(
+            helper_auto_approval(&history.db().unwrap(), &helper_key, false, "Bash", cwd, safe_input)
+                .unwrap()
+                .is_none()
+        );
+
+        // Full + review_every_tool=false -> auto-approved for helper!
+        set_bot_policy(&history, &bot.id, "full", false);
+        let auto = helper_auto_approval(
+            &history.db().unwrap(),
+            &helper_key,
+            false,
+            "Bash",
+            cwd,
+            safe_input,
+        )
+        .unwrap()
+        .expect("safe helper command should auto-approve under Full autonomy");
+        assert_eq!(auto.reviewer_bot_id.as_deref(), Some(bot.id.as_str()));
+        assert!(auto.reviewer_name.contains("Boppy"));
+
+        // every_tool (Provider::ClaudeTool) -> NEVER auto-approved
+        assert!(
+            helper_auto_approval(&history.db().unwrap(), &helper_key, true, "Bash", cwd, safe_input)
+                .unwrap()
+                .is_none()
+        );
+
+        // Main bot itself (not a helper) -> NOT auto-approved by helper policy
+        assert!(
+            helper_auto_approval(&history.db().unwrap(), &parent_key, false, "Bash", cwd, safe_input)
+                .unwrap()
+                .is_none()
+        );
+
+        // Hard-brake command on helper even under Full autonomy -> NOT auto-approved
+        assert!(
+            helper_auto_approval(
+                &history.db().unwrap(),
+                &helper_key,
+                false,
+                "Bash",
+                cwd,
+                r#"{"command":"git push origin main"}"#
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parent_bot_cli_approval_is_scoped_to_own_child_helpers_and_full_autonomy() {
+        let (_dir, history) = testing::journal(&["Boppy", "Clara"]);
+        let boppy_key = testing::session(&history, "Boppy", "boppy-term");
+        let clara_key = testing::session(&history, "Clara", "clara-term");
+        let boppy_helper = spawn_helper_launch(&history, &boppy_key, "boppy-helper");
+        let clara_helper = spawn_helper_launch(&history, &clara_key, "clara-helper");
+        let boppy = testing::bot(&history, "Boppy");
+        let clara = testing::bot(&history, "Clara");
+
+        set_bot_policy(&history, &boppy.id, "full", false);
+        set_bot_policy(&history, &clara.id, "balanced", false);
+
+        let desk = Desk::default();
+        let mut rx_boppy_helper = insert_pending_approval(&desk, &history, 101, &boppy_helper, "Bash", false);
+        let mut rx_clara_helper = insert_pending_approval(&desk, &history, 102, &clara_helper, "Bash", false);
+        let mut rx_boppy_main = insert_pending_approval(&desk, &history, 103, &boppy_key, "Bash", false);
+        let mut rx_every_tool = insert_pending_approval(&desk, &history, 104, &boppy_helper, "Bash", true);
+
+        // child_pending only returns Boppy's non-every_tool child helper
+        let visible = desk.child_pending(&history, &boppy_key).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, 101);
+        assert_eq!(visible[0].helper_name, "boppy-helper");
+
+        // Clara (Balanced) cannot approve even her own helper
+        assert!(desk.decide_child_helper(&history, &clara_key, 102, true, None).is_err());
+        // Helper cannot approve anything
+        assert!(desk.decide_child_helper(&history, &boppy_helper, 101, true, None).is_err());
+        // Boppy cannot approve Clara's helper, its own main-bot prompt, or an every_tool prompt
+        assert!(desk.decide_child_helper(&history, &boppy_key, 102, true, None).is_err());
+        assert!(desk.decide_child_helper(&history, &boppy_key, 103, true, None).is_err());
+        assert!(desk.decide_child_helper(&history, &boppy_key, 104, true, None).is_err());
+        assert!(matches!(rx_clara_helper.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(matches!(rx_boppy_main.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(matches!(rx_every_tool.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+
+        // Boppy (Full, !review_every_tool) CAN approve its own child helper
+        let msg = desk
+            .decide_child_helper(&history, &boppy_key, 101, true, Some("checked diff"))
+            .unwrap();
+        assert!(msg.contains("Approved approval #101"));
+        assert!(matches!(rx_boppy_helper.try_recv(), Ok(Decision::Approve)));
+
+        // Verify reviewer audit columns were recorded in approvals
+        let db = history.db().unwrap();
+        let (rev_id, rev_name, rev_model, assessment): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = db
+            .query_row(
+                "SELECT reviewer_bot_id, reviewer_name, reviewer_model, assessment FROM approvals WHERE id=101",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(rev_id.as_deref(), Some(boppy.id.as_str()));
+        assert_eq!(rev_name.as_deref(), Some("Boppy"));
+        assert_eq!(rev_model.as_deref(), Some("parent-bot"));
+        assert!(assessment.unwrap().contains("checked diff"));
     }
 }
