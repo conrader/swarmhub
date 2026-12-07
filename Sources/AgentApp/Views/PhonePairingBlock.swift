@@ -104,7 +104,7 @@ enum PhonePairing {
                 self?.setupProgress = step
             }
             try Task.checkCancellation()
-            setupProgress = "Reloading pairing QR code…"
+            setupProgress = "Reloading phone pairing…"
             let workspace = try await loadWorkspace()
             try Task.checkCancellation()
             let updatedHosts = workspace.remoteHosts
@@ -113,8 +113,7 @@ enum PhonePairing {
             if let updatedHosts, !updatedHosts.isEmpty {
                 selectedHost = updatedHosts.first { $0.caseInsensitiveCompare(configuredHost) == .orderedSame }
                     ?? updatedHosts.first ?? ""
-                setupNote = "iPhone access is enabled at https://\(selectedHost)."
-                shown = true
+                setupNote = "iPhone access is enabled at https://\(selectedHost). Click Show QR code when ready to scan."
             } else {
                 selectedHost = ""
                 setupProblem = "Configured Tailscale Serve for \(configuredHost), but the server did not report it yet. Restart the workspace service and click Check again, or check the manual instructions below."

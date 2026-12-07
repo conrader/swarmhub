@@ -139,7 +139,7 @@ import Testing
     #expect(model.setupProblem == nil)
     #expect(model.hosts == ["vps.tail123.ts.net:8444"])
     #expect(model.selectedHost == "vps.tail123.ts.net:8444")
-    #expect(model.shown)
+    #expect(!model.shown)
     #expect(model.setupNote?.contains("https://vps.tail123.ts.net:8444") == true)
 }
 
@@ -172,7 +172,7 @@ import Testing
     #expect(model.setupProblem == nil)
     #expect(model.hosts == ["vps.tail123.ts.net:8444"])
     #expect(model.selectedHost == "vps.tail123.ts.net:8444")
-    #expect(model.shown)
+    #expect(!model.shown)
 }
 
 @Test @MainActor func phonePairingModelReportsWhenServerStillOmitsHostAfterSetup() async {
