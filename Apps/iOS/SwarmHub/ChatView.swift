@@ -3,13 +3,24 @@ import SwiftUI
 /// A bot's conversation: its newest session on the server, what the person wrote and what the bot answered, with
 /// the workspace's own lines between. Question cards answer with a tap.
 struct ChatView: View {
-    @EnvironmentObject private var store: MobileStore
+    @Environment(MobileStore.self) private var store
     let bot: Bot
     let connection: UUID
     @State private var showsMission = false
+    @State private var draft = ""
+    @State private var lastSyncedDraft = ""
+    @State private var draftSyncTask: Task<Void, Never>?
     @FocusState private var typing: Bool
 
     private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
+
+    private func syncDraftToStore(immediately: Bool) {
+        draftSyncTask?.cancel()
+        draftSyncTask = nil
+        guard draft != lastSyncedDraft else { return }
+        lastSyncedDraft = draft
+        store.setDraft(draft, for: bot, in: connection, immediately: immediately)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -27,9 +38,17 @@ struct ChatView: View {
                         ProgressView("Loading messages")
                     }
                 } else {
-                    ChatTranscriptView(chat: chat, loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
+                    ChatTranscriptView(chat: chat,
+                                       draftIsEmpty: draft.isEmpty,
+                                       loadOlder: { Task { await store.loadOlder(bot, in: connection) } },
                                        answer: { option, choices in Task { await store.answer(option, to: choices, from: bot, in: connection) } },
-                                       restore: { store.setDraft($0, for: bot, in: connection) },
+                                       restore: { restored in
+                                           draftSyncTask?.cancel()
+                                           draftSyncTask = nil
+                                           draft = restored
+                                           lastSyncedDraft = restored
+                                           store.setDraft(restored, for: bot, in: connection, immediately: false)
+                                       },
                                        allowAnotherSend: { store.allowAnotherSend($0, for: bot, in: connection) },
                                        dismissSendFailure: { store.dismissSendFailure($0, for: bot, in: connection) })
                         .id(chat.session)
@@ -37,6 +56,30 @@ struct ChatView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             composer
+        }
+        .onAppear {
+            draft = chat.draft
+            lastSyncedDraft = chat.draft
+        }
+        .onDisappear {
+            syncDraftToStore(immediately: false)
+        }
+        .onChange(of: draft) { _, next in
+            guard next != lastSyncedDraft else { return }
+            draftSyncTask?.cancel()
+            draftSyncTask = Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+                if draft == next {
+                    syncDraftToStore(immediately: false)
+                }
+            }
+        }
+        .onChange(of: chat.draftRevision) { _, _ in
+            if draft == lastSyncedDraft && chat.draft != draft {
+                draft = chat.draft
+                lastSyncedDraft = chat.draft
+            }
         }
         .safeAreaInset(edge: .top) {
             if connection == store.connectionID, let mission = store.missions[bot.id], mission.state != "stopped" {
@@ -89,17 +132,18 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Message \(bot.name)", text: Binding(get: { chat.draft }, set: { store.setDraft($0, for: bot, in: connection) }), axis: .vertical)
+                TextField("Message \(bot.name)", text: $draft, axis: .vertical)
                     .lineLimit(1...6).focused($typing)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18))
                     .accessibilityIdentifier("chat.input")
                 Button {
-                    store.submit(chat.draft, to: bot, in: connection)
+                    syncDraftToStore(immediately: false)
+                    store.submit(draft, to: bot, in: connection)
                 } label: {
                     Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
                 }
-                .disabled(!chat.canSend(chat.draft))
+                .disabled(!chat.canSend(draft))
                 .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
             }
         }
@@ -109,7 +153,7 @@ struct ChatView: View {
 }
 
 /// "Today", "Yesterday" or the date, where a chat's lines move to another day.
-struct DayLine: View {
+struct DayLine: View, Equatable {
     let title: String
     var body: some View {
         Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -120,16 +164,46 @@ struct DayLine: View {
     }
 }
 
-struct LineView: View {
+struct LineView: View, Equatable {
     let line: ChatLine
     /// The line's time ("14:05"), shown small under it.
-    var time: String = ""
-    var restore: ((String) -> Void)? = nil
-    var reviewed = false
-    var review: (() -> Void)? = nil
-    var dismissFailure: ((String) -> Void)? = nil
+    let time: String
+    let restoreText: String?
+    let canRestore: Bool
+    let restore: ((String) -> Void)?
+    let reviewed: Bool
+    let canReview: Bool
+    let review: (() -> Void)?
+    let canDismissFailure: Bool
+    let dismissFailure: ((String) -> Void)?
     @State private var showsReview = false
     let choose: (String, ChatLine.Choices) -> Void
+
+    init(line: ChatLine, time: String = "", restoreText: String? = nil, restore: ((String) -> Void)? = nil,
+         reviewed: Bool = false, review: (() -> Void)? = nil, dismissFailure: ((String) -> Void)? = nil,
+         choose: @escaping (String, ChatLine.Choices) -> Void) {
+        self.line = line
+        self.time = time
+        self.restoreText = restoreText
+        self.canRestore = restore != nil
+        self.restore = restore
+        self.reviewed = reviewed
+        self.canReview = review != nil
+        self.review = review
+        self.canDismissFailure = dismissFailure != nil
+        self.dismissFailure = dismissFailure
+        self.choose = choose
+    }
+
+    nonisolated static func == (lhs: LineView, rhs: LineView) -> Bool {
+        lhs.line == rhs.line
+            && lhs.time == rhs.time
+            && lhs.restoreText == rhs.restoreText
+            && lhs.canRestore == rhs.canRestore
+            && lhs.reviewed == rhs.reviewed
+            && lhs.canReview == rhs.canReview
+            && lhs.canDismissFailure == rhs.canDismissFailure
+    }
 
     private var stamp: some View {
         Text(time).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
@@ -165,7 +239,7 @@ struct LineView: View {
                             }
                     }
                     if let restore, reviewed || delivery.isFailure {
-                        Button("Edit message") { restore(line.text) }.font(.footnote)
+                        Button("Edit message") { restore(restoreText ?? line.text) }.font(.footnote)
                     }
                     if let dismissFailure {
                         Button("Dismiss failure badge") { dismissFailure(line.displayID) }.font(.footnote)
@@ -177,12 +251,13 @@ struct LineView: View {
         case .bot:
             VStack(alignment: .leading, spacing: 8) {
                 if !line.text.isEmpty {
+                    let blocks = TranscriptRenderCache.shared.renderedBlocks(lineID: line.id, text: line.text)
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(Transcript.blocks(line.text).enumerated()), id: \.offset) { _, block in
+                        ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                             switch block {
-                            case .heading(let text): Text(markdown(text)).font(.headline)
-                            case .item(let text): HStack(alignment: .firstTextBaseline, spacing: 6) { Text("•"); Text(markdown(text)) }
-                            case .text(let text): Text(markdown(text))
+                            case .heading(let text): Text(text).font(.headline)
+                            case .item(let text): HStack(alignment: .firstTextBaseline, spacing: 6) { Text("•"); Text(text) }
+                            case .text(let text): Text(text)
                             case .code(let text):
                                 Text(text).font(.system(.footnote, design: .monospaced))
                                     .padding(8).frame(maxWidth: .infinity, alignment: .leading)
@@ -208,9 +283,5 @@ struct LineView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 30)
         }
-    }
-
-    private func markdown(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
     }
 }
