@@ -530,13 +530,105 @@ pub(super) fn observe_handoff(
     Ok(())
 }
 
+const UNANSWERED_NUDGE_TTL_MS: i64 = 10 * 60 * 1_000;
+
+/// Formats a 1-line rider for unanswered user questions, or `None` when none exist.
+pub(crate) fn unanswered_rider(
+    questions: &[crate::history::UnansweredQuestion],
+) -> Option<String> {
+    if questions.is_empty() {
+        return None;
+    }
+    let summary = questions
+        .iter()
+        .map(|q| format!("#{} ({:?})", q.id, q.excerpt))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let first_id = questions[0].id;
+    Some(format!(
+        "[SwarmHub] Unanswered user message(s): {summary}. Include [reply-to:{first_id}] when you answer."
+    ))
+}
+
+/// When a bot finishes a helper wakeup (`session_active_task.is_user = 0` and the wakeup reply has
+/// `reply_to_id IS NULL`) and becomes `Turn::Ready` while an older unanswered user question exists,
+/// enqueue at most ONE reminder in `bot_outbox` (deduped via `bot_state` key `unanswered_nudge:<task_id>`).
+pub(crate) fn maybe_nudge_unanswered(
+    ctx: &super::Ctx<'_>,
+    bot: &str,
+    launch_key: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let Some(key) = launch_key else {
+        return Ok(false);
+    };
+    let active: Option<(i64, i64)> = ctx
+        .db
+        .query_row(
+            "SELECT task_id, is_user FROM session_active_task WHERE launch_key = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((active_task_id, 0)) = active else {
+        return Ok(false);
+    };
+    let finished_wakeup: bool = ctx.db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM journal r
+             WHERE r.reply_for = ?1 AND r.kind = 'reply'
+               AND r.id > ?2 AND r.reply_to_id IS NULL AND r.answers_task IS NULL
+         )",
+        params![key, active_task_id],
+        |row| row.get(0),
+    )?;
+    if !finished_wakeup {
+        return Ok(false);
+    }
+    let unanswered = crate::history::unanswered_user_questions(ctx.db, key)?;
+    let mut pending = Vec::new();
+    for q in unanswered {
+        if q.id >= active_task_id {
+            continue;
+        }
+        let nudge_key = format!("unanswered_nudge:{}", q.id);
+        let already: bool = ctx.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key = ?1)",
+            [&nudge_key],
+            |row| row.get(0),
+        )?;
+        if !already {
+            pending.push((q, nudge_key));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let questions: Vec<crate::history::UnansweredQuestion> =
+        pending.iter().map(|(q, _)| q.clone()).collect();
+    let Some(rider) = unanswered_rider(&questions) else {
+        return Ok(false);
+    };
+    for (_, nudge_key) in &pending {
+        ctx.db.execute(
+            "INSERT OR IGNORE INTO bot_state (key, value) VALUES (?1, ?2)",
+            params![nudge_key, ctx.now.to_string()],
+        )?;
+    }
+    ctx.db.execute(
+        "INSERT INTO bot_outbox (bot, text, cause, state, created_ms, give_up_ms)
+         VALUES (?1, ?2, 'note', 'pending', ?3, ?4)",
+        params![bot, rider, ctx.now, ctx.now + UNANSWERED_NUDGE_TTL_MS],
+    )?;
+    Ok(true)
+}
+
 /// Follow terminals holding queued outcomes or delivered handoffs. Core signals a change on subscription
 /// too, closing the gap between the status read and subscribing. The clock also polls
 /// for older Cores and lost connections. No database lock is held across a Core call.
 pub(crate) async fn observe_turns(
     w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::JoinHandle<()>>,
 ) -> Result<(), crate::StoreError> {
-    let targets: Vec<String> = w.history.db()?.prepare_cached(
+    let mut targets: Vec<String> = w.history.db()?.prepare_cached(
         "SELECT DISTINCT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot
          WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
            OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
@@ -545,6 +637,35 @@ pub(crate) async fn observe_turns(
          UNION SELECT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot JOIN bot_state s ON s.key='held_outcome:'||o.id
          WHERE o.state='deferred' AND NOT b.sleeping",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    {
+        let db = w.history.db()?;
+        let nudge_launches: Vec<String> = db
+            .prepare_cached(
+                "SELECT sat.launch_key
+                 FROM session_active_task sat
+                 JOIN journal l ON l.launch_key = sat.launch_key
+                 WHERE sat.is_user = 0
+                   AND EXISTS (
+                       SELECT 1 FROM journal t
+                       WHERE t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms
+                         AND t.kind = 'task' AND t.task_origin = 'user'
+                         AND t.state IN ('sent', 'unconfirmed') AND t.in_reply_to IS NULL
+                         AND t.id < sat.task_id
+                         AND NOT EXISTS (SELECT 1 FROM journal_reply_links rl WHERE rl.task_id = t.id)
+                         AND NOT EXISTS (SELECT 1 FROM bot_state bs WHERE bs.key = 'unanswered_nudge:' || t.id)
+                   )",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for key in nudge_launches {
+            if let Who::Bot(bot) = super::of_launch(&db, &key)?
+                && !bot.sleeping
+                && !targets.contains(&bot.id)
+            {
+                targets.push(bot.id);
+            }
+        }
+    }
     let mut watching = BTreeSet::new();
     if !targets.is_empty() {
         let (hello, agents) = tokio::join!(w.core.identify(), w.core.agents());
@@ -568,7 +689,11 @@ pub(crate) async fn observe_turns(
             };
             super::write(&w.history, |ctx| {
                 observe_handoff(ctx, &target, agent.filter(|_| turn == Turn::Working).and_then(Terminal::launch_key))?;
-                update_turn(ctx, &target, turn)
+                update_turn(ctx, &target, turn)?;
+                if turn == Turn::Ready {
+                    maybe_nudge_unanswered(ctx, &target, agent.and_then(Terminal::launch_key))?;
+                }
+                Ok(())
             })?;
             if matches!(turn, Turn::Working | Turn::Prompt) && hello.as_ref().is_ok_and(|h| h.supports("events.subscribe"))
                 && let Some(agent) = agent
@@ -689,6 +814,7 @@ fn sync_direct_followups(db: &rusqlite::Connection) -> rusqlite::Result<()> {
 struct Waiting {
     mission: Option<i64>,
     completion: bool,
+    outcome: bool,
     background_outcome: bool,
     recoverable: bool,
     id: i64,
@@ -895,7 +1021,7 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     let waiting: Vec<Waiting> = db
         .prepare_cached(&format!(
             "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
-                    o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES}
+                    o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES}
              FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
              WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
                AND NOT EXISTS (
@@ -912,10 +1038,11 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     text: row.get(2)?,
                     completion: row.get(3)?,
                     recoverable: row.get(4)?,
-                    background_outcome: row.get(5)?,
-                    mission: row.get(6)?,
+                    outcome: row.get(5)?,
+                    background_outcome: row.get(6)?,
+                    mission: row.get(7)?,
                     merged: Vec::new(),
-                }, row.get::<_, bool>(7)?))
+                }, row.get::<_, bool>(8)?))
             })?
             .map(|row| row.map(|(mut item, merges)| {
                 if merges && !item.completion {
@@ -1533,6 +1660,14 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         prefix = notes::instructed(&bot.instructions, &prefix);
     }
     let mut request = item.text.clone();
+    if item.outcome
+        && let Ok(db) = w.history.db()
+        && let Ok(questions) = crate::history::unanswered_user_questions(&db, &key)
+        && let Some(rider) = unanswered_rider(&questions)
+        && rider.len() + 2 + request.len() <= crate::core::MAX_TASK_BYTES
+    {
+        request = format!("{rider}\n\n{request}");
+    }
     let mut sent_full_notes = unread;
     if let Some(id) = item.mission
         && prefix.len() + request.len() > super::missions::REQUEST_BYTES
@@ -1646,6 +1781,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         );
         return Outcome::Typed;
     }
+    let _ = w.history.set_active_task(&key, record, false);
     let wait = if item.recoverable {
         warm::Wait::Outbox { id: item.id, task: record }
     } else {
@@ -2535,5 +2671,149 @@ mod tests {
         assert!(!merged.contains(&wake), "{merged:?}");
         // The run of mergeable rows stops at the wake, so the job behind it keeps its FIFO place.
         assert!(!merged.contains(&job));
+    }
+
+    #[tokio::test]
+    async fn helper_wakeup_rider_and_single_shot_unanswered_nudge() {
+        let (_scratch, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let (launch_id, key) = history
+            .start_launch("core", &bot.agent_name, "Boot", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        let agent: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live",
+            "address": "t-jarvis",
+            "created_ms": 500,
+            "name": bot.agent_name
+        }))
+        .unwrap();
+        history
+            .finish(launch_id, crate::history::State::Sent, None, Some(&agent))
+            .unwrap();
+
+        // User asks a question; it is delivered and currently unanswered.
+        let (user_q, _) = history
+            .start_message("core", &agent, "Did the release finish?", None, false, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        history
+            .finish(user_q, crate::history::State::Sent, None, None)
+            .unwrap();
+
+        let questions = crate::history::unanswered_user_questions(&history.db().unwrap(), &key).unwrap();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].id, user_q);
+        let rider = unanswered_rider(&questions).unwrap();
+        assert_eq!(
+            rider,
+            format!(
+                "[SwarmHub] Unanswered user message(s): #{user_q} (\"Did the release finish?\"). Include [reply-to:{user_q}] when you answer."
+            )
+        );
+
+        // A helper wakeup runs (system task, is_user = 0) and replies without answering user_q.
+        let (wakeup_task, _) = history
+            .start_task("core", &agent, "Helper finished check.", None, false, &[])
+            .unwrap();
+        history.set_active_task(&key, wakeup_task, false).unwrap();
+        history
+            .finish(wakeup_task, crate::history::State::Sent, None, None)
+            .unwrap();
+        assert!(
+            crate::history::publish_reply(
+                history.file(),
+                &key,
+                "Agent",
+                "Logged helper result.",
+                Some("wakeup-reply")
+            )
+            .unwrap()
+        );
+
+        // When the bot reaches Turn::Ready, maybe_nudge_unanswered enqueues exactly ONE reminder.
+        let first_nudge = super::super::write(&history, |ctx| {
+            maybe_nudge_unanswered(ctx, &bot.id, Some(&key))
+        })
+        .unwrap();
+        assert!(first_nudge);
+        let second_nudge = super::super::write(&history, |ctx| {
+            maybe_nudge_unanswered(ctx, &bot.id, Some(&key))
+        })
+        .unwrap();
+        assert!(!second_nudge);
+
+        let db = history.db().unwrap();
+        let nudge_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM bot_outbox WHERE bot=?1 AND cause='note' AND state='pending'",
+                [&bot.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nudge_count, 1);
+        let nudge_text: String = db
+            .query_row(
+                "SELECT text FROM bot_outbox WHERE bot=?1 AND cause='note' AND state='pending'",
+                [&bot.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(nudge_text.contains(&format!("#{user_q}")), "{nudge_text}");
+        assert!(nudge_text.contains(&format!("[reply-to:{user_q}]")), "{nudge_text}");
+        let dedup_set: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key=?1)",
+                [format!("unanswered_nudge:{user_q}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(dedup_set);
+        drop(db);
+
+        // Now the bot answers with [reply-to:<user_q>] and bot_history entries expose reply_to_id + excerpt.
+        assert!(
+            crate::history::publish_reply(
+                history.file(),
+                &key,
+                "Agent",
+                &format!("[reply-to:{user_q}]\nYes, the release finished."),
+                Some("final-answer")
+            )
+            .unwrap()
+        );
+        let db = history.db().unwrap();
+        let answer_journal_id: i64 = db
+            .query_row(
+                "SELECT id FROM journal WHERE event_key='final-answer'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "INSERT INTO bot_history (bot, kind, text, at_ms, unread, notify, code, journal)
+             VALUES (?1, 'said', 'Yes, the release finished.', ?2, 1, 0, 'direct_followup', ?3)",
+            params![bot.id, now(), answer_journal_id],
+        )
+        .unwrap();
+        let entries = rules::entries(
+            &db,
+            &rules::Lines {
+                bot: Some(&bot.id),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.journal == Some(answer_journal_id))
+            .unwrap();
+        assert_eq!(entry.reply_to_id, Some(user_q));
+        assert_eq!(
+            entry.reply_to_excerpt.as_deref(),
+            Some("Did the release finish?")
+        );
     }
 }

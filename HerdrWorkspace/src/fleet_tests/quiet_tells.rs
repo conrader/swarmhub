@@ -330,11 +330,11 @@ async fn a_persons_message_carries_waiting_tells() {
     let text = &typed[0];
     let tells = text.find("Messages from other bots (no reply needed):\n\n").expect("tells group");
     let notices = text.find("SwarmHub notices (no reply needed):\n\n").expect("notices group");
-    let task = text.find("\n\n---\n\nYour task:\n\nPlease deploy the site.").expect("separator, then the message");
+    let sent = f.newest_task();
+    let task = text.find(&format!("\n\n---\n\nYour task:\n\n[SwarmHub message #{sent}]\nPlease deploy the site.")).expect("separator, then the message");
     assert!(tells < text.find("build-2").unwrap() && text.find("build-2").unwrap() < notices && notices < task, "{text}");
     assert!(text.starts_with("Messages from other bots"), "{text}");
     // Both rows rode with the person's task, once it was sent.
-    let sent = f.newest_task();
     assert_eq!(f.outbox(first), ("typed".into(), Some(sent)));
     let db = f.w.history.db().unwrap();
     let rest: i64 = db.query_row("SELECT count(*) FROM bot_outbox WHERE bot=?1 AND state='deferred'", [INFRA], |r| r.get(0)).unwrap();
