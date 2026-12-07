@@ -423,7 +423,7 @@ async fn browser_box_files_round_trip_and_validation() {
         .await
         .unwrap();
     assert_eq!(upload.status(), 200);
-    let created: Value = upload.json().await.unwrap();
+    let created: Value = serde_json::from_slice(&upload.bytes().await.unwrap()).unwrap();
     assert_eq!(created["name"], "invoice 2026.pdf");
     assert_eq!(created["size"], payload.len());
 
