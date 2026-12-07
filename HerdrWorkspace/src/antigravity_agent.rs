@@ -1163,6 +1163,7 @@ fn capture_stop(
         }
     }
     tx.commit()?;
+    crate::live_reply::notify_reply(db, launch);
     Ok(())
 }
 
@@ -1536,6 +1537,80 @@ fn sync_live_steps_at(
     match latest_transcript_steps(&log) {
         Some(steps) => drafts.apply_steps(launch_key, steps),
         None => drafts.clear_steps(launch_key),
+    }
+}
+
+/// Re-checks unconfirmed Antigravity dispatches for `bot_outbox` rows stuck in
+/// `state='typing', delivery_receipt='uncertain'`. If the transcript now shows the
+/// dispatched prompt was accepted, marks the journal task `'sent'` so `rules::give_up`
+/// immediately settles the outbox row via `reconcile_delivery`.
+pub(crate) fn reconcile_dispatches(history: &crate::History) {
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    reconcile_dispatches_in(history, &home);
+}
+
+fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
+    let Ok(db) = history.db() else {
+        return;
+    };
+    let Ok(mut stmt) = db.prepare_cached(
+        "SELECT d.task, coalesce(d.conversation, s.conversation), d.dispatched_ms, d.after_step, d.prompt_hash
+         FROM bot_outbox o
+         JOIN journal j ON j.id=o.task
+         JOIN antigravity_dispatches d ON d.task=o.task
+         LEFT JOIN journal l ON l.launch_key=d.launch
+         LEFT JOIN antigravity_sessions s ON s.launch=l.id
+         WHERE o.state='typing' AND o.delivery_receipt='uncertain'
+           AND j.state IN ('start_not_observed','unconfirmed')",
+    ) else {
+        return;
+    };
+    let rows: Vec<(i64, Option<String>, i64, Option<i64>, String)> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .and_then(|iter| iter.collect())
+        .unwrap_or_default();
+    drop(stmt);
+    drop(db);
+    if rows.is_empty() {
+        return;
+    }
+    let now_ms = history::now();
+    let mut confirmed = Vec::new();
+    for (task, conversation, dispatched_ms, after_step, hash) in rows {
+        let Some(id) = conversation else {
+            continue;
+        };
+        let Some(path) = compact_path(home, &id) else {
+            continue;
+        };
+        let Some(log) = Transcript::read(&path, START_LIMIT).ok().flatten() else {
+            continue;
+        };
+        if !log.bytes.ends_with(b"\n") {
+            continue;
+        }
+        if turn_input(&log, i64::MAX, &path).is_some_and(|input| {
+            input.hash == hash
+                && input.at_ms <= now_ms
+                && input.at_ms >= dispatched_ms - 999
+                && after_step.map_or(input.at_ms >= dispatched_ms, |n| input.index > n)
+        }) {
+            confirmed.push(task);
+        }
+    }
+    if !confirmed.is_empty()
+        && let Ok(db) = history.db()
+    {
+        for task in confirmed {
+            let _ = db.execute(
+                "UPDATE journal SET state='sent' WHERE id=?1 AND state IN ('start_not_observed','unconfirmed')",
+                [task],
+            );
+        }
     }
 }
 

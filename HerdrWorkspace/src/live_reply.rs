@@ -219,6 +219,35 @@ impl Drafts {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+struct ReplyWake {
+    key: String,
+    reply_wake: bool,
+}
+
+/// Best-effort wake sent over `replies.sock` right after a reply/Stop hook commits to the journal,
+/// so the running workspace wakes `bots::desk::kick()` immediately instead of waiting on polling.
+pub(crate) fn notify_reply(journal: &std::path::Path, key: &str) {
+    use std::io::Write as _;
+    if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return;
+    }
+    let Ok(mut bytes) = serde_json::to_vec(&ReplyWake {
+        key: key.to_owned(),
+        reply_wake: true,
+    }) else {
+        return;
+    };
+    bytes.push(b'\n');
+    let Ok(mut stream) =
+        std::os::unix::net::UnixStream::connect(journal.with_file_name("replies.sock"))
+    else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+    let _ = stream.write_all(&bytes);
+}
+
 fn launch_exists(w: &Workspace, key: &str) -> bool {
     key.len() == 32
         && w.history.db().is_ok_and(|db| {
@@ -268,6 +297,16 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
             .read_until(b'\n', &mut frame)
             .await;
         if !matches!(got_frame, Ok(count) if count > 0) || frame.last() != Some(&b'\n') {
+            break;
+        }
+        if let Ok(wake) = serde_json::from_slice::<ReplyWake>(&frame) {
+            if wake.reply_wake
+                && launch.is_none()
+                && grouped.is_none()
+                && launch_exists(&w, &wake.key)
+            {
+                crate::bots::desk::kick();
+            }
             break;
         }
         if let Ok(mut update) = serde_json::from_slice::<crate::tool_activity::Frame>(&frame) {

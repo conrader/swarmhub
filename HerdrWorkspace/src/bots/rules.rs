@@ -1152,26 +1152,38 @@ pub(crate) fn expire(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     Ok(due.len())
 }
 
-/// A failed transport attempt ends any busy grace and retains its own retry clock.
+/// A transient transport failure retains its own retry clock without clobbering
+/// an active busy extension (`bot_outbox_busy`) or snapping `give_up_ms` into the past.
 pub(super) fn retry_unavailable(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<()> {
-    ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=?2+5000,
-        give_up_ms=coalesce((SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=?1),give_up_ms)
-        WHERE id=?1 AND state='pending'", params![id,ctx.now])?;
-    ctx.db.execute("DELETE FROM bot_outbox_busy WHERE outbox=?1 AND EXISTS
-        (SELECT 1 FROM bot_outbox WHERE id=?1 AND state='pending')", [id])?;
+    ctx.db.execute(
+        "UPDATE bot_outbox SET retry_after_ms=?2+5000 WHERE id=?1 AND state='pending'",
+        params![id, ctx.now],
+    )?;
     Ok(())
 }
 
 /// Resolve the same durable outbox ID from its exact journal attempt. Only proof of
 /// non-delivery allows a new attempt. A crash with no result is ambiguous.
 pub(crate) fn reconcile_delivery(ctx: &Ctx<'_>, id: i64) -> rusqlite::Result<bool> {
-    let result: Option<(Option<String>,i64)> = ctx.db.query_row(
-        "SELECT j.state,o.give_up_ms FROM bot_outbox o LEFT JOIN journal j ON j.id=o.task
+    let result: Option<(Option<String>, i64, bool, Option<i64>)> = ctx.db.query_row(
+        "SELECT j.state,o.give_up_ms,
+                EXISTS(SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task),
+                o.task
+         FROM bot_outbox o LEFT JOIN journal j ON j.id=o.task
          WHERE o.id=? AND o.cause IN ('message','outcome','checkin')
-           AND (o.state='typing' OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain' AND j.state='sent'))",
-        [id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-    let Some((state, deadline)) = result else { return Ok(false); };
-    match state.as_deref() {
+           AND (o.state='typing' OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain'
+             AND (j.state='sent' OR EXISTS(SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task))))",
+        [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+    let Some((state, deadline, has_receipt, task_id)) = result else { return Ok(false); };
+    if has_receipt && state.as_deref() != Some("sent")
+        && let Some(task_id) = task_id
+    {
+        ctx.db.execute(
+            "UPDATE journal SET state='sent' WHERE id=?1 AND state IN ('pending','start_not_observed','unconfirmed')",
+            [task_id],
+        )?;
+    }
+    match if has_receipt { Some("sent") } else { state.as_deref() } {
         Some("not_sent") => {
             let reachable: bool = ctx.db.query_row("SELECT EXISTS(SELECT 1 FROM bot_outbox_busy b
                 JOIN bot_outbox o ON o.id=b.outbox WHERE o.id=? AND b.refused_task=o.task)", [id], |r| r.get(0))?;
@@ -1342,8 +1354,10 @@ pub(crate) fn give_up(ctx: &Ctx<'_>) -> rusqlite::Result<usize> {
     let settled = ctx.db.prepare_cached(
         "SELECT o.id FROM bot_outbox o JOIN journal j ON j.id=o.task
          WHERE o.cause IN ('message','outcome','checkin')
-           AND ((o.state='typing' AND j.state IN ('sent','not_sent'))
-             OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain' AND j.state='sent'))
+           AND ((o.state='typing' AND (j.state IN ('sent','not_sent')
+                  OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task)))
+             OR (o.state IN ('typed','failed') AND o.delivery_receipt='uncertain'
+                  AND (j.state='sent' OR EXISTS (SELECT 1 FROM task_reply_receipts r WHERE r.task=o.task))))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries WHERE outbox=o.id)",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
     for id in settled { reconcile_delivery(ctx, id)?; }
@@ -2844,6 +2858,53 @@ mod tests {
         closed(&history,T0+3,&set,"Infra",ask,Closing::Reply("fixture ack")).unwrap();
         assert!(closed(&history,T0+4,&set,"Infra",ask,Closing::Reply("late duplicate")).is_err());
         assert_eq!(history.db().unwrap().query_row("SELECT delivery_receipt FROM bot_outbox WHERE id=?",[outbox],|r|r.get::<_,String>(0)).unwrap(),"acknowledged");
+    }
+
+    #[test]
+    fn unconfirmed_task_with_reply_receipt_reconciles_to_acknowledged() {
+        let (_dir, history) = testing::journal(&["Jarvis", "Infra"]);
+        let set = Settings::default();
+        let ask = sent(&history, T0, &set, "Jarvis", Kind::Ask, "Infra", "fixture").unwrap();
+        let db = crate::history::connection(history.file()).unwrap();
+        let outbox: i64 = db
+            .query_row("SELECT id FROM bot_outbox WHERE message=?", [ask], |r| r.get(0))
+            .unwrap();
+        let task: i64 = db
+            .query_row(
+                "INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+                 VALUES('fixture','infra','task','unconfirmed','fixture',?1) RETURNING id",
+                [T0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let reply: i64 = db
+            .query_row(
+                "INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+                 VALUES('fixture','infra','reply','received','done',?1) RETURNING id",
+                [T0 + 5],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt='uncertain' WHERE id=?1",
+            params![outbox, task],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO task_reply_receipts(task,reply) VALUES(?1,?2)",
+            params![task, reply],
+        )
+        .unwrap();
+        testing::at(&history, T0 + 10, &set, give_up);
+        let (o_state, receipt, j_state): (String, String, String) = db
+            .query_row(
+                "SELECT o.state, o.delivery_receipt, j.state
+                 FROM bot_outbox o JOIN journal j ON j.id=o.task WHERE o.id=?1",
+                [outbox],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((o_state.as_str(), receipt.as_str(), j_state.as_str()), ("typed", "acknowledged", "sent"));
     }
 
     #[test]
