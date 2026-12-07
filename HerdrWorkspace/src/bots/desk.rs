@@ -291,9 +291,13 @@ fn ended_agent(w: &Workspace, agent: &Terminal, why: rules::Why) {
 }
 
 /// SwarmHub ended or replaced this bot's session (a context rotation, a quota switch, a model change): the open
-/// hand-offs it received are given back to it on its next turn. Nothing else changes.
+/// hand-offs it received are given back to it on its next turn, and pending outbox rows get a fresh delivery
+/// window so the next tick's `Turn::Offline` observation cannot expire them immediately.
 pub(crate) fn replaced_session(w: &Workspace, bot: &Bot) {
-    let _ = super::write(&w.history, |ctx| rules::give_back_all(ctx, bot));
+    let _ = super::write(&w.history, |ctx| {
+        rules::give_back_all(ctx, bot)?;
+        rules::refresh_pending_on_session_replace(ctx, &bot.id)
+    });
 }
 
 /// Starts the clock and the watch.
@@ -487,9 +491,30 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
             // A missing launch is affirmative evidence. Allow one short recheck for
             // an inconclusive Core read after a recently observed healthy turn.
             let cutoff = if turn == Turn::Offline { i64::MAX } else { ctx.now - 5000 };
-            ctx.db.execute("UPDATE bot_outbox AS o SET give_up_ms=b.original_deadline_ms
-                FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
-                AND b.last_live_ms<=?2", params![target, cutoff])?;
+            let window = rules::seconds(ctx.set.deliver_seconds);
+            // If a background outcome (`cause='outcome' AND message IS NULL`) already waited through
+            // its original delivery window while the agent was live and busy, do not snap `give_up_ms`
+            // back into the past when the session goes offline: grant a fresh wake window instead so
+            // the outbox can start a fresh session and deliver it.
+            ctx.db.execute(
+                "INSERT INTO bot_outbox_wake(outbox,wake_ms)
+                 SELECT o.id,?3 FROM bot_outbox o JOIN bot_outbox_busy b ON b.outbox=o.id
+                 WHERE o.bot=?1 AND o.state='pending' AND o.cause='outcome' AND o.message IS NULL
+                   AND b.last_live_ms<=?2 AND b.original_deadline_ms<=?3
+                 ON CONFLICT(outbox) DO UPDATE SET wake_ms=excluded.wake_ms",
+                params![target, cutoff, ctx.now],
+            )?;
+            ctx.db.execute(
+                "UPDATE bot_outbox AS o
+                 SET give_up_ms=CASE
+                     WHEN o.cause='outcome' AND o.message IS NULL AND b.original_deadline_ms<=?3
+                     THEN max(o.give_up_ms,?3+?4)
+                     ELSE b.original_deadline_ms
+                 END
+                 FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
+                 AND b.last_live_ms<=?2",
+                params![target, cutoff, ctx.now, window],
+            )?;
             ctx.db.execute("DELETE FROM bot_outbox_busy WHERE last_live_ms<=?2 AND outbox IN
                 (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')", params![target, cutoff])?;
             ctx.db.execute("UPDATE bot_outbox SET retry_after_ms=?2+2000 WHERE bot=?1 AND state='pending'
@@ -2233,8 +2258,9 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     for id in &back {
         if let Ok(Some(bot)) = w.history.db().map(|db| super::one(&db, id)).unwrap_or(Ok(None))
             && let Some(index) = agent_of(&w.history, &hello.core.id, &agents, &bot)
+            && w.core.end(&agents[index]).await.is_ok()
         {
-            let _ = w.core.end(&agents[index]).await;
+            replaced_session(w, &bot);
         }
     }
     if !back.is_empty() {

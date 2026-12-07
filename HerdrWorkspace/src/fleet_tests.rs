@@ -1235,8 +1235,10 @@ mod job_delivery {
         assert!(window <= later + 7 * 24 * 3_600_000, "{window}");
         bots::testing::at(&w.history, later + 7 * 24 * 3_600_000, &settings, bots::rules::give_up);
         assert_eq!(state(stuck), "failed");
-        let notice: String = db.query_row("SELECT text FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
-        assert!(notice.contains("its agent was busy every time for 7 days"), "{notice}");
+        let detail: String = db.query_row("SELECT detail FROM bot_outbox WHERE id=?", [stuck], |r| r.get(0)).unwrap();
+        assert!(detail.contains("its agent was busy every time for 7 days"), "{detail}");
+        let notices: i64 = db.query_row("SELECT count(*) FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 0, "background outcome expiry should not flood chat");
     }
 
     /// Swarm Efficiency, 3 Dec (t181, turns 29 and 30): Antigravity CLI left its "Approve plan" status after a turn
@@ -1377,7 +1379,140 @@ mod job_delivery {
         }
         let count: i64 = db.query_row("SELECT count(*) FROM bot_history WHERE code='undelivered'
             AND text LIKE '%its agent could not be reached within 10 minutes.%'", [], |r| r.get(0)).unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 0, "background outcome expiry should not flood chat with undelivered notices");
+    }
+
+    #[tokio::test]
+    async fn busy_outcomes_survive_replaced_session_and_offline_tick() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let bot = bots::one(&db, OWNER).unwrap().unwrap();
+        let agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent]);
+        let created = history::now();
+        let first = queue_outcome(&db, OWNER, "helper follow-up 1", created);
+        let second = queue_outcome(&db, OWNER, "helper follow-up 2", created + 1);
+        observe(&w).await;
+        // Simulate a 20-minute busy turn so original_deadline_ms (+10m) is already in the past.
+        db.execute("UPDATE bot_outbox SET created_ms=created_ms-1200000,give_up_ms=give_up_ms-1200000", []).unwrap();
+        db.execute("UPDATE bot_outbox_busy SET original_deadline_ms=original_deadline_ms-1200000", []).unwrap();
+
+        // Context rotation / idle reaper ends the old session and calls replaced_session.
+        let replaced_at = history::now();
+        desk::replaced_session(&w, &bot);
+        for id in [first, second] {
+            let (state, give_up, retry): (String, i64, i64) = db.query_row(
+                "SELECT state, give_up_ms, retry_after_ms FROM bot_outbox WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(state, "pending");
+            assert_eq!(retry, 0);
+            assert!(give_up >= replaced_at + 10 * 60_000, "expected fresh window, got {give_up}");
+            let busy: i64 = db.query_row("SELECT count(*) FROM bot_outbox_busy WHERE outbox=?", [id], |r| r.get(0)).unwrap();
+            assert_eq!(busy, 0);
+        }
+
+        // Next tick sees the ended session as Turn::Offline, followed by rules::give_up.
+        core.agents(vec![]);
+        observe(&w).await;
+        assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
+        for id in [first, second] {
+            let (state, give_up): (String, i64) = db.query_row(
+                "SELECT state, give_up_ms FROM bot_outbox WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(state, "pending");
+            assert!(give_up >= replaced_at + 10 * 60_000);
+        }
+        let notices: i64 = db.query_row("SELECT count(*) FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 0);
+    }
+
+    #[tokio::test]
+    async fn offline_after_long_busy_turn_preserves_fresh_window_for_outcomes() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent]);
+        let created = history::now();
+        let outcome = queue_outcome(&db, OWNER, "helper result after long turn", created);
+        observe(&w).await;
+        // Shift timestamps back 20 minutes so original_deadline_ms is already in the past.
+        db.execute("UPDATE bot_outbox SET created_ms=created_ms-1200000,give_up_ms=give_up_ms-1200000", []).unwrap();
+        db.execute("UPDATE bot_outbox_busy SET original_deadline_ms=original_deadline_ms-1200000", []).unwrap();
+
+        // Session disappears (Turn::Offline) without replaced_session.
+        let offline_at = history::now();
+        core.agents(vec![]);
+        observe(&w).await;
+        assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
+        let (state, give_up): (String, i64) = db.query_row(
+            "SELECT state, give_up_ms FROM bot_outbox WHERE id=?",
+            [outcome],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, "pending");
+        assert!(give_up >= offline_at + 10 * 60_000, "expected fresh wake window, got {give_up}");
+        let busy: i64 = db.query_row("SELECT count(*) FROM bot_outbox_busy WHERE outbox=?", [outcome], |r| r.get(0)).unwrap();
+        assert_eq!(busy, 0);
+        let notices: i64 = db.query_row("SELECT count(*) FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 0);
+    }
+
+    #[tokio::test]
+    async fn multiple_untyped_background_outcomes_do_not_flood_chat() {
+        let (_temp, w, _core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let created = history::now();
+        let ids: Vec<i64> = (0..5)
+            .map(|i| queue_outcome(&db, OWNER, &format!("helper outcome #{i}"), created + i))
+            .collect();
+        bots::write(&w.history, |ctx| {
+            for &id in &ids {
+                bots::rules::untyped(ctx, id, "its agent could not be reached within 10 minutes.")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for id in ids {
+            let (state, detail, receipt): (String, String, Option<String>) = db.query_row(
+                "SELECT state, detail, delivery_receipt FROM bot_outbox WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(state, "failed");
+            assert_eq!(detail, "its agent could not be reached within 10 minutes.");
+            assert!(matches!(receipt.as_deref(), Some("unsent" | "expired")), "{receipt:?}");
+        }
+        let notices: i64 = db.query_row(
+            "SELECT count(*) FROM bot_history WHERE code='undelivered' AND text LIKE '%could not be typed into its agent%'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(notices, 0);
+
+        // An outcome linked to an ask/handoff (`message IS NOT NULL`) still leaves its notice.
+        let ask = queue_ask(&w);
+        let answer_outbox = bots::write(&w.history, |ctx| {
+            bots::rules::post(ctx, bots::rules::Post {
+                bot: OWNER,
+                cause: "outcome",
+                message: Some(ask),
+                text: "Answer to ask",
+                ..Default::default()
+            })
+        }).unwrap();
+        bots::write(&w.history, |ctx| {
+            bots::rules::untyped(ctx, answer_outbox, "its agent could not be reached within 10 minutes.")
+        }).unwrap();
+        let ask_notices: i64 = db.query_row(
+            "SELECT count(*) FROM bot_history WHERE code='undelivered' AND message=?",
+            [ask],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(ask_notices, 1);
     }
 
     fn queue_ask(w: &Workspace) -> i64 {

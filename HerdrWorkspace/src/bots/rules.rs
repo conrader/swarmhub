@@ -1299,17 +1299,21 @@ pub(crate) fn untyped(ctx: &Ctx<'_>, outbox: i64, why: &str) -> rusqlite::Result
             let about = About { code: Some("undelivered"), ..About::default() };
             entry(ctx, &bot, "notice", &line, about, true, true)?;
         }
-        ("outcome", about) => {
+        ("outcome", Some(about)) => {
             let line = format!(
                 "What came back for {name} could not be typed into its agent: {why} It is in this chat above."
             );
             let about = About {
                 code: Some("undelivered"),
-                message: about.map(|m| m.id),
+                message: Some(about.id),
                 ..About::default()
             };
             entry(ctx, &bot, "notice", &line, about, true, true)?;
         }
+        // Background helper/outcome deliveries (`cause='outcome' AND message IS NULL`) keep their
+        // `bot_outbox` audit trail (`state='failed'`, `detail`, `delivery_receipt`) without flooding
+        // the person's chat with one visible notice per expired row.
+        ("outcome", None) => {}
         // A check-in, a promise that is due and a note have their own clocks, which notice the silence.
         _ => {}
     }
@@ -1567,6 +1571,35 @@ pub(crate) fn give_back_all(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<()> {
     for work in works {
         give_back(ctx, bot, work)?;
     }
+    Ok(())
+}
+
+/// Grants pending outbox rows a fresh delivery window when SwarmHub intentionally ends or replaces
+/// `bot`'s session (context rotation, idle reaper, quota switch), and clears stale `bot_outbox_busy`
+/// rows afterwards so a `Turn::Offline` observation on the next tick cannot revert `give_up_ms` into
+/// the past.
+pub(crate) fn refresh_pending_on_session_replace(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
+    let window = seconds(ctx.set.deliver_seconds);
+    ctx.db.execute(
+        "INSERT INTO bot_outbox_wake(outbox,wake_ms)
+         SELECT id,?2 FROM bot_outbox WHERE bot=?1 AND state='pending'
+         ON CONFLICT(outbox) DO UPDATE SET wake_ms=excluded.wake_ms",
+        params![bot, ctx.now],
+    )?;
+    ctx.db.execute(
+        "UPDATE bot_outbox
+         SET give_up_ms=max(coalesce(
+             (SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=bot_outbox.id),
+             give_up_ms), ?2),
+             retry_after_ms=0
+         WHERE bot=?1 AND state='pending'",
+        params![bot, ctx.now.saturating_add(window)],
+    )?;
+    ctx.db.execute(
+        "DELETE FROM bot_outbox_busy WHERE outbox IN
+         (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')",
+        [bot],
+    )?;
     Ok(())
 }
 
