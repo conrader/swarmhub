@@ -12,11 +12,17 @@ import SwiftUI
     @Published private(set) var state = MessageSelectionState()
     /// The transcript content's view (`SelectionReader`): its window, and a click's point in `space`.
     let characters = TranscriptSelection()
-    weak var reader: NSView? { didSet { characters.reader = reader } }
+    weak var reader: NSView? {
+        didSet {
+            characters.reader = reader
+            windowDidChange(reader?.window)
+        }
+    }
     private var rows: [ChatMessage] = []
     private var describe: (ChatMessage) -> CopiedMessage = { CopiedMessage(author: "", date: $0.transcriptDate, text: MessageCopy.body($0.content)) }
     private var frames: [UUID: CGRect] = [:], inTranscript = false
     private var monitor: Any?, holders = 0
+    private var firstResponderObservation: NSKeyValueObservation?
     weak var viewport: ChatViewport?
     private let copyText: (String) -> Void
 
@@ -89,7 +95,37 @@ import SwiftUI
         holders = max(holders - 1, 0)
         guard holders == 0 else { return }
         if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil; inTranscript = false; clear()
+        monitor = nil
+        firstResponderObservation?.invalidate()
+        firstResponderObservation = nil
+        inTranscript = false
+        clear()
+    }
+
+    func windowDidChange(_ window: NSWindow?) {
+        firstResponderObservation?.invalidate()
+        firstResponderObservation = window?.observe(\.firstResponder, options: [.new]) { [weak self] window, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.reader?.window === window else { return }
+                let responder = window.firstResponder
+                let inOtherText = (responder is NSText || responder is NSTextInputClient || responder is NSTextField)
+                    && !(responder is TranscriptTextView)
+                    || (responder as? NSControl)?.currentEditor() != nil
+                if inOtherText {
+                    self.characters.clear()
+                }
+            }
+        }
+    }
+
+    private func isInsideTranscript(_ event: NSEvent, in window: NSWindow) -> Bool {
+        if inTranscript { return true }
+        guard let reader, let content = window.contentView else { return false }
+        let point = content.convert(event.locationInWindow, from: nil)
+        if let scroll = reader.enclosingScrollView {
+            return scroll.convert(scroll.bounds, to: content).contains(point)
+        }
+        return reader.convert(reader.bounds, to: content).contains(point)
     }
 
     /// The shown row under a click.
@@ -134,14 +170,18 @@ import SwiftUI
                 selectAll()
                 return nil
             }
+            if event.keyCode == 53, (!state.isEmpty || characters.hasText || characters.hasNativeSelection) {
+                clear()
+                return nil
+            } // Escape
             guard !state.isEmpty || characters.hasText else { return event }
-            if event.keyCode == 53 { clear(); return nil } // Escape
             if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "c", copyIfAllowed(in: window) { return nil }
             return event
         case .rightMouseDown: return menu(event, in: window)
         case .leftMouseDown:
-            if let reader, let content = window.contentView, let clip = reader.enclosingScrollView?.contentView,
-               let scroller = content.hitTest(content.convert(event.locationInWindow, from: nil)) as? NSScroller,
+            let hit = window.contentView.flatMap { $0.hitTest($0.convert(event.locationInWindow, from: nil)) }
+            if let reader, let clip = reader.enclosingScrollView?.contentView,
+               let scroller = hit as? NSScroller,
                scroller.enclosingScrollView === reader.enclosingScrollView, let viewport {
                 // The scroller tracks the drag in the event-tracking run loop mode; the default mode runs once it is
                 // let go. Only a drag that moved the view up counts as scrolling up.
@@ -156,20 +196,28 @@ import SwiftUI
             }
             if flags.contains(.control) { return menu(event, in: window) }
             guard flags.contains(.command) || flags.contains(.shift) else {
-                if inTranscript {
+                if !(hit is NSScroller) {
                     clear()
-                    // Whitespace in the transcript is a keyboard focus target too.
-                    // Text fields and button editors retain their normal click handling.
-                    if let content = window.contentView,
-                       let hit = content.hitTest(content.convert(event.locationInWindow, from: nil)),
-                       hit.enclosingScrollView === reader?.enclosingScrollView,
-                       !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller) {
-                        window.makeFirstResponder(reader)
-                    }
+                }
+                // Whitespace in the transcript is a keyboard focus target too.
+                // Text fields and button editors retain their normal click handling.
+                if let hit, let scroll = reader?.enclosingScrollView,
+                   hit.enclosingScrollView === scroll,
+                   !(hit is NSControl || hit is NSTextInputClient || hit is NSScroller) {
+                    window.makeFirstResponder(reader)
                 }
                 return event
             }
-            guard inTranscript, let id = row(at: event) else { return event }
+            if flags.contains(.shift), !flags.contains(.command), characters.hasText {
+                if hit is TranscriptTextView {
+                    return event
+                }
+                if isInsideTranscript(event, in: window) {
+                    characters.extend(at: event.locationInWindow)
+                    return nil
+                }
+            }
+            guard isInsideTranscript(event, in: window), let id = row(at: event) else { return event }
             characters.clear()
             if flags.contains(.shift) { extend(to: id) } else { toggle(id) }
             // A message-selection gesture moves keyboard focus out of the composer. The reader supplies native
@@ -217,6 +265,10 @@ final class MessageSelectionReader: NSView, NSUserInterfaceValidations {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        selection?.windowDidChange(window)
+    }
 
     @objc func copy(_ sender: Any?) {
         if let window { selection?.copyIfAllowed(in: window) }
