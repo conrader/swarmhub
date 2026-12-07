@@ -456,6 +456,10 @@ extension AppStore {
                                 changed = true
                             }
                         }
+                        if item.kind == "said",
+                           Self.applyHerdrReplyCorrelation(to: row, replyToId: item.replyToId, replyToExcerpt: item.replyToExcerpt, serverID: server.id, in: bot.messages) {
+                            changed = true
+                        }
                     } else {
                         var metadata = ["herdrTeamEntry": entry]
                         if let journal { metadata["herdrJournal"] = journal }
@@ -471,6 +475,9 @@ extension AppStore {
                         if let tone = Self.herdrTeamHistoryTone(kind: item.kind, code: item.code, text: item.text) { metadata[TurnKey.tone] = tone }
                         let row = ChatMessage(role: item.kind == "said" ? .assistant : .system, content: item.text,
                             createdAt: Date(timeIntervalSince1970: Double(item.atMs) / 1000), metadata: metadata)
+                        if item.kind == "said" {
+                            Self.applyHerdrReplyCorrelation(to: row, replyToId: item.replyToId, replyToExcerpt: item.replyToExcerpt, serverID: server.id, in: bot.messages)
+                        }
                         if let publication {
                             row.publishedResults = HerdrReplyResults(serverID: server.id, items: [publication])
                         }

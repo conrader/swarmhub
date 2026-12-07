@@ -23,20 +23,27 @@ struct MessageView: View {
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @ObservedObject var message: ChatMessage
     let repliedMessage: ChatMessage?
+    let answerMessage: ChatMessage?
+    let onJump: ((UUID) -> Void)?
+    var isHighlighted = false
     let reply: () -> Void
     /// Renders open the steps row.
     var stepsExpanded = false
     /// The chat its cards answer into.
     let actionTarget: ConversationActionTarget?
     @State private var showingReactions = false
+    @State private var hoveringQuote = false
+    @State private var hoveringJump = false
     static let tapbacks = ["👍", "❤️", "😂", "‼️", "?"]
     /// Set on the reply that opens a run of the bot's rows: its face and name go above it, in its colour.
     var author: Bot? = nil
     var showsRemovedAuthor = false
     var reviewBot: Bot?
     var proposals: [HerdrCreationProposal]
-    init(message: ChatMessage, repliedMessage: ChatMessage? = nil, actionTarget: ConversationActionTarget? = nil, reply: @escaping () -> Void = {}, author: Bot? = nil, showsRemovedAuthor: Bool = false, reviewBot: Bot? = nil, proposals: [HerdrCreationProposal] = []) {
-        self.actionTarget = actionTarget; self.message = message; self.repliedMessage = repliedMessage; self.reply = reply; self.author = author
+    init(message: ChatMessage, repliedMessage: ChatMessage? = nil, answerMessage: ChatMessage? = nil, onJump: ((UUID) -> Void)? = nil, isHighlighted: Bool = false, actionTarget: ConversationActionTarget? = nil, reply: @escaping () -> Void = {}, author: Bot? = nil, showsRemovedAuthor: Bool = false, reviewBot: Bot? = nil, proposals: [HerdrCreationProposal] = []) {
+        self.actionTarget = actionTarget; self.message = message; self.repliedMessage = repliedMessage
+        self.answerMessage = answerMessage; self.onJump = onJump; self.isHighlighted = isHighlighted
+        self.reply = reply; self.author = author
         self.showsRemovedAuthor = showsRemovedAuthor
         self.reviewBot = reviewBot; self.proposals = proposals
     }
@@ -62,11 +69,30 @@ struct MessageView: View {
         return HStack(alignment: .top, spacing: 0) {
             if mine { Spacer(minLength: 110) }
             VStack(alignment: mine ? .trailing : .leading, spacing: 7) {
-                if let quote = message.displayedChoiceQuote ?? repliedMessage.map(SidebarFragment.preview) {
-                    HStack(spacing: 5) {
-                        Rectangle().fill(.secondary.opacity(0.35)).frame(width: 2, height: 24)
-                        Text(quote).lineLimit(2)
-                    }.font(.caption).foregroundStyle(.secondary).help(quote)
+                let fallbackExcerpt = message.role == .assistant ? message.metadata[AppStore.herdrReplyToExcerptKey] : nil
+                if let quote = message.displayedChoiceQuote ?? repliedMessage.map(SidebarFragment.preview) ?? fallbackExcerpt {
+                    if let target = repliedMessage, let onJump {
+                        Button { onJump(target.id) } label: {
+                            HStack(spacing: 5) {
+                                Rectangle().fill(hoveringQuote ? Color.accentColor : Color.secondary.opacity(0.35)).frame(width: 2, height: 24)
+                                Text(quote).lineLimit(2).multilineTextAlignment(.leading)
+                            }
+                            .font(.caption)
+                            .foregroundStyle(hoveringQuote ? .primary : .secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(hoveringQuote ? 0.06 : 0)))
+                            .contentShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { hoveringQuote = $0 }
+                        .help(quote)
+                    } else {
+                        HStack(spacing: 5) {
+                            Rectangle().fill(.secondary.opacity(0.35)).frame(width: 2, height: 24)
+                            Text(quote).lineLimit(2)
+                        }.font(.caption).foregroundStyle(.secondary).help(quote)
+                    }
                 }
                 if let automatic = ChoiceReply.automaticCaption(message) {
                     Label(automatic, systemImage: "clock.arrow.circlepath").font(.caption2).foregroundStyle(.secondary)
@@ -123,6 +149,21 @@ struct MessageView: View {
                             .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
+                if mine, let answer = answerMessage, let onJump {
+                    Button { onJump(answer.id) } label: {
+                        Text("Jump to answer ↓")
+                            .font(.caption2)
+                            .foregroundStyle(hoveringJump ? .primary : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveringJump = $0 }
+                    .accessibilityIdentifier("message.jumpToAnswer")
+                } else if showsWaitingForAnswer && !showsLiveDelivery {
+                    Text("Waiting for answer")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .accessibilityIdentifier("message.waitingForAnswer")
+                }
                 if message.role == .system, let reviewer = message.commandReview { CommandReviewNote(reviewer: reviewer) }
                 if let bot = reviewBot, message.role == .assistant {
                     if let review = bot.sampleReview, review.belongs(to: message) {
@@ -161,6 +202,32 @@ struct MessageView: View {
             }
             if !mine { Spacer(minLength: 80) }
         }.padding(.horizontal, 28).padding(.vertical, showsQueue ? 3 : 10)
+            .background {
+                if isHighlighted {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color.accentColor.opacity(0.14))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 2)
+                        .transition(.opacity)
+                }
+            }
+    }
+
+    private var showsWaitingForAnswer: Bool {
+        mine
+        && answerMessage == nil
+        && message.metadata[AppStore.herdrTaskIDKey] != nil
+        && !message.isQueuedUserMessage
+        && !message.isHeldForBurst
+        && !message.isSteer
+        && !message.isCorrection
+        && message.failedSteerRecipient == nil
+        && UserBubbleStyle(message).outline != .failed
+        && message.turnState != .notSent
+        && message.turnState != .stopped
+        && message.metadata[TurnKey.why] == nil
+        && message.metadata[HelperGuidanceKey.helper] == nil
+        && reviewBot?.isReadOnlyArchive != true
     }
 
     private var showsHeading: Bool { message.role == .assistant && (author != nil || showsRemovedAuthor) }
