@@ -127,6 +127,10 @@ struct WorkspaceAPI: Sendable {
         return try await get(path)
     }
 
+    func draftPreview(_ session: SessionRef) async throws -> DraftPreview {
+        try await get("/api/history/\(Self.segment(session.core))/\(Self.segment(session.address))/\(session.createdMs)/draft", timeout: 8)
+    }
+
     func botHistory(bot: String, after: Int? = nil, limit: Int = 200) async throws -> BotHistory {
         var path = "/api/bots/history?limit=\(limit)"
         if !bot.isEmpty { path += "&bot=\(Self.segment(bot))" }
@@ -155,6 +159,7 @@ struct WorkspaceAPI: Sendable {
     /// Which bot holds the server's Browser Box (`GET /api/browser-box/bot`); a server without the route has none.
     func browserBot() async throws -> BrowserHolder { try await get("/api/browser-box/bot") }
     func approvals() async throws -> Approvals { try await get("/api/approvals?pending_only=true") }
+    func fleetTodos() async throws -> FleetTodosSnapshot { try await get("/api/fleet/todos") }
 
     // MARK: Acting
 
@@ -187,6 +192,10 @@ struct WorkspaceAPI: Sendable {
 
     func changeMission(bot: String, _ action: String) async throws {
         let _: Empty = try await post("/api/bots/\(Self.segment(bot))/mission/\(action)", json: [String: String]())
+    }
+
+    func closePromise(botID: String, promiseID: Int, state: String = "done") async throws {
+        let _: Empty = try await post("/api/bots/\(Self.segment(botID))/promises/\(promiseID)/close", json: ["state": state])
     }
 }
 

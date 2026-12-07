@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum RootTab: Hashable {
-    case bots, approvals, settings
+    case bots, todos, approvals, settings
 }
 
 @main
@@ -31,6 +31,17 @@ struct RootView: View {
                     Tab("Bots", systemImage: "bubble.left.and.bubble.right", value: RootTab.bots) {
                         BotListView(connection: connection)
                     }
+                    Tab("Todos", systemImage: "checklist", value: RootTab.todos) {
+                        FleetTodosView(
+                            connection: connection,
+                            isActive: phase == .active && selectedTab == .todos,
+                            openBot: { botID in
+                                store.pendingBotNavigation = botID
+                                selectedTab = .bots
+                            }
+                        )
+                    }
+                    .badge(store.fleetTodos.badgeCount)
                     Tab("Approvals", systemImage: "checkmark.shield", value: RootTab.approvals) {
                         ApprovalsView(connection: connection, isActive: phase == .active && selectedTab == .approvals)
                     }
