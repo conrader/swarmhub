@@ -85,6 +85,9 @@ import SwiftUI
     /// Counted: a transcript recreated for another conversation may appear before the old one disappears.
     func install() {
         holders += 1
+        if firstResponderObservation == nil, let window = reader?.window {
+            windowDidChange(window)
+        }
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .keyDown, .scrollWheel]) { [weak self] event in
             guard let self else { return event }
@@ -196,7 +199,7 @@ import SwiftUI
             }
             if flags.contains(.control) { return menu(event, in: window) }
             guard flags.contains(.command) || flags.contains(.shift) else {
-                if !(hit is NSScroller) {
+                if !(hit is NSScroller) && (isInsideTranscript(event, in: window) || !(hit is NSButton)) {
                     clear()
                 }
                 // Whitespace in the transcript is a keyboard focus target too.
