@@ -524,8 +524,12 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
     }
 }
 
-/// Refresh a short lease on the delivered handoff only while its own launch is working
-/// on that task. A missed poll or workspace restart cannot grant the whole grace period.
+const HANDOFF_BUSY_CAP_MS: i64 = 10 * 60 * 1_000;
+const ASK_BUSY_CAP_MS: i64 = 30 * 60 * 1_000;
+
+/// Refresh a short lease on delivered open hand-offs and asks while their launch is actively
+/// working. A missed poll or workspace restart cannot grant the whole grace period, and once
+/// the launch stops working (or hits its hard cap) expiry runs normally.
 pub(super) fn observe_handoff(
     ctx: &super::Ctx<'_>,
     bot: &str,
@@ -538,18 +542,16 @@ pub(super) fn observe_handoff(
     )?;
     if let Some(key) = working_launch {
         ctx.db.execute(
-            "INSERT INTO bot_handoff_busy(message,until_ms)
-             SELECT m.id,min(m.delivered_ms+600000,?3+10000)
-             FROM bot_messages m JOIN bot_outbox o ON o.message=m.id AND o.cause='message'
+            "INSERT OR REPLACE INTO bot_handoff_busy(message,until_ms)
+             SELECT m.id,min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE m.delivered_ms+?5 END,?3+10000)
+             FROM bot_messages m JOIN bot_outbox o ON o.message=m.id AND o.cause='message' AND o.state='typed'
              JOIN journal t ON t.id=o.task JOIN journal l ON l.launch_key=?2
-             WHERE m.receiver=?1 AND m.kind='handoff' AND m.state='open' AND m.delivered_ms<=?3
+             WHERE m.receiver=?1 AND m.kind IN ('handoff','ask') AND m.state='open'
+               AND m.delivered_ms<=?3 AND m.deadline_ms IS NOT NULL
                AND t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
-               AND min(m.delivered_ms+600000,?3+10000)>m.deadline_ms
-               AND NOT EXISTS (SELECT 1 FROM journal j WHERE j.core_id=t.core_id AND j.address=t.address
-                   AND j.created_ms=t.created_ms AND j.id>t.id AND
-                   ((j.kind='task' AND j.state!='not_sent') OR (j.kind='reply' AND j.answers_task IS NULL)))
+               AND min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE m.delivered_ms+?5 END,?3+10000)>m.deadline_ms
                AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND NOT sleeping)",
-            params![bot,key,ctx.now],
+            params![bot, key, ctx.now, ASK_BUSY_CAP_MS, HANDOFF_BUSY_CAP_MS],
         )?;
     }
     Ok(())
@@ -647,7 +649,7 @@ pub(crate) fn maybe_nudge_unanswered(
     Ok(true)
 }
 
-/// Follow terminals holding queued outcomes or delivered handoffs. Core signals a change on subscription
+/// Follow terminals holding queued outcomes or delivered handoffs and asks. Core signals a change on subscription
 /// too, closing the gap between the status read and subscribing. The clock also polls
 /// for older Cores and lost connections. No database lock is held across a Core call.
 pub(crate) async fn observe_turns(
@@ -658,7 +660,7 @@ pub(crate) async fn observe_turns(
          WHERE o.state='pending' AND NOT b.sleeping AND ((o.cause='outcome' AND o.message IS NULL)
            OR EXISTS (SELECT 1 FROM bot_outbox_busy WHERE outbox=o.id))
            AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id AND d.state='acknowledged')
-         UNION SELECT receiver FROM bot_messages WHERE kind='handoff' AND state='open' AND delivered_ms IS NOT NULL
+         UNION SELECT receiver FROM bot_messages WHERE kind IN ('handoff','ask') AND state='open' AND delivered_ms IS NOT NULL
          UNION SELECT o.bot FROM bot_outbox o JOIN bots b ON b.id=o.bot JOIN bot_state s ON s.key='held_outcome:'||o.id
          WHERE o.state='deferred' AND NOT b.sleeping
          UNION SELECT p.bot FROM person_pending p WHERE p.state='pending' AND p.bot IS NOT NULL",
@@ -1779,7 +1781,10 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         });
         return Outcome::Deferred;
     }
-    let working = agent.status.as_ref().is_some_and(|s| s.state == "working");
+    let working = agent
+        .status
+        .as_ref()
+        .is_some_and(|s| matches!(s.state.as_str(), "working" | "running"));
     if item.background_outcome && working {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
         return Outcome::Deferred;
