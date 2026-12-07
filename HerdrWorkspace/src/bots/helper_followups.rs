@@ -6,26 +6,70 @@ use std::collections::HashSet;
 
 const READY_SQL: &str = include_str!("helper-followups-ready.sql");
 
+pub(crate) fn validate_step(step: &str) -> Result<(), String> {
+    if step.len() > 2_048 || core::validate_task(step).is_err() {
+        return Err("Give the bot a next step of up to 2 KB of plain text.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_eligible(
+    db: &rusqlite::Connection,
+    parent: &str,
+) -> rusqlite::Result<Result<String, String>> {
+    let Who::Bot(bot) = super::of_launch(db, parent)? else {
+        return Ok(Err("A registered bot can schedule this follow-up in its direct chat.".to_owned()));
+    };
+    let group: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?1)",
+        [parent],
+        |row| row.get(0),
+    )?;
+    if group {
+        return Ok(Err("Helper follow-ups are available in a direct bot chat.".to_owned()));
+    }
+    Ok(Ok(bot.id))
+}
+
+pub(crate) fn insert_for_launch(
+    db: &rusqlite::Connection,
+    task: i64,
+    launch: i64,
+    bot_id: &str,
+    step: &str,
+) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO helper_followups(task, launch, bot, instruction) VALUES (?1,?2,?3,?4)
+         ON CONFLICT(task) DO NOTHING",
+        params![task, launch, bot_id, step],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn cancel_for_launch(db: &rusqlite::Connection, launch: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM helper_followups WHERE launch=?1 AND outbox IS NULL",
+        [launch],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn recorded_receipt(name: &str) -> String {
+    format!("Follow-up recorded for {name}. Finish your turn now and leave chat available.")
+}
+
 pub(crate) fn register(
     history: &History,
     parent: &str,
     name: &str,
     step: &str,
 ) -> Result<String, String> {
-    if step.len() > 2_048 || core::validate_task(step).is_err() {
-        return Err("Give the bot a next step of up to 2 KB of plain text.".into());
-    }
+    validate_step(step)?;
     super::attempt(history, |ctx| {
-        let Who::Bot(bot) = super::of_launch(ctx.db, parent)? else {
-            return Ok(Err("A registered bot can schedule this follow-up in its direct chat.".to_owned()));
+        let bot_id = match check_eligible(ctx.db, parent)? {
+            Ok(id) => id,
+            Err(why) => return Ok(Err(why)),
         };
-        let group: bool = ctx.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM group_members WHERE launch_key=?1)",
-            [parent], |row| row.get(0),
-        )?;
-        if group {
-            return Ok(Err("Helper follow-ups are available in a direct bot chat.".to_owned()));
-        }
 
         let owned: Option<(i64, i64)> = ctx.db.query_row(
             "SELECT h.launch, coalesce((SELECT max(t.id) FROM journal t WHERE t.kind='task'
@@ -45,11 +89,7 @@ pub(crate) fn register(
         if stopped {
             return Ok(Err("This assignment was stopped.".to_owned()));
         }
-        ctx.db.execute(
-            "INSERT INTO helper_followups(task, launch, bot, instruction) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(task) DO NOTHING",
-            params![task, launch, bot.id, step],
-        )?;
+        insert_for_launch(ctx.db, task, launch, &bot_id, step)?;
         let (existing, cancelled): (String, bool) = ctx.db.query_row(
             "SELECT instruction, cancelled FROM helper_followups WHERE task=?1",
             [task], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -483,6 +523,44 @@ mod tests {
                 && rows[3].contains("may cover it"),
             "{}", rows[3]
         );
+        assert!(pending(&history).unwrap().is_empty());
+    }
+
+    #[test]
+    fn shared_validation_insert_and_cancel_cleanup_work_for_atomic_after() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        history
+            .db()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO bots(id,name,agent_name,created_ms,updated_ms) VALUES('owner','Parent','parent',1,1);
+                 INSERT INTO journal(id,launch_key,core_id,address,created_ms,agent,kind,state,text,at_ms) VALUES
+                      (1,'parent-key','core','t1',1,'parent','task','sent','parent work',1),
+                      (2,'child-key','core',NULL,NULL,'helper','task','pending','pending assignment',2);
+                 INSERT INTO helpers(launch,parent_key,name,difficulty,template,model)
+                      VALUES(2,'parent-key','worker','easy','code','default');",
+            )
+            .unwrap();
+
+        assert!(validate_step("").is_err());
+        assert!(validate_step(&"x".repeat(2_049)).is_err());
+        assert!(validate_step("verify and merge").is_ok());
+
+        let db = history.db().unwrap();
+        assert_eq!(check_eligible(&db, "parent-key").unwrap(), Ok("owner".into()));
+        assert!(check_eligible(&db, "child-key").unwrap().is_err());
+        assert!(check_eligible(&db, "unknown-key").unwrap().is_err());
+
+        insert_for_launch(&db, 2, 2, "owner", "verify and merge").unwrap();
+        assert_eq!(recorded_receipt("worker"), "Follow-up recorded for worker. Finish your turn now and leave chat available.");
+        drop(db);
+        assert_eq!(pending(&history).unwrap(), vec![(2, None)]);
+
+        // Launch failure cleans up the pending follow-up row completely.
+        let db = history.db().unwrap();
+        cancel_for_launch(&db, 2).unwrap();
+        drop(db);
         assert!(pending(&history).unwrap().is_empty());
     }
 }

@@ -60,21 +60,74 @@ impl Plan {
     }
 }
 
-/// The top of the git repository `folder` is in: the nearest folder, `folder` included, with a `.git` entry. Found
-/// from file metadata alone, without following links; git is not run.
+fn has_git(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(".git"))
+        .is_ok_and(|meta| meta.is_dir() || meta.is_file())
+}
+
+fn is_workspace_boundary(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(".swarmhub-workspace"))
+        .is_ok_and(|meta| meta.is_file() || meta.is_dir())
+}
+
+/// The top of the git repository `folder` is in:
+/// 1. Walk `folder.ancestors()` for a `.git` entry, stopping at any `.swarmhub-workspace` boundary
+///    so a workspace never climbs out into an unrelated parent repository.
+/// 2. If no ancestor repository is found within the boundary, check immediate non-hidden,
+///    non-symlink child directories for `.git`: auto-select if exactly one exists, or error with
+///    `--dir <path>` suggestions if multiple exist.
+/// Found from file metadata alone, without following links; git is not run.
 pub(crate) fn repo(folder: &Path) -> Result<PathBuf, String> {
-    let refused = "This folder is not in a git repository, so a helper cannot get its own worktree here. Leave out --worktree, or run the command in the repository's folder.";
+    let refused = "This folder is not in a git repository, so a helper cannot get its own worktree here. Leave out --worktree, pass --dir <path>, or run the command in the repository's folder.";
     if !folder.is_absolute() {
         return Err(refused.into());
     }
-    folder
-        .ancestors()
-        .find(|candidate| {
-            std::fs::symlink_metadata(candidate.join(".git"))
-                .is_ok_and(|meta| meta.is_dir() || meta.is_file())
-        })
-        .map(Path::to_path_buf)
-        .ok_or_else(|| refused.into())
+    for candidate in folder.ancestors() {
+        if has_git(candidate) {
+            return Ok(candidate.to_path_buf());
+        }
+        if is_workspace_boundary(candidate) {
+            break;
+        }
+    }
+    let mut child_repos = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if has_git(&path) {
+                child_repos.push(path);
+            }
+        }
+    }
+    child_repos.sort();
+    match child_repos.len() {
+        1 => Ok(child_repos.remove(0)),
+        n if n > 1 => {
+            let choices = child_repos
+                .iter()
+                .map(|path| format!("  --dir {}", path.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(format!(
+                "Multiple git repositories found in {}. Choose one with `--dir <path>`:\n{choices}",
+                folder.display()
+            ))
+        }
+        _ => Err(refused.into()),
+    }
 }
 
 /// Whether git would take `branch` as a new branch name, kept to characters that need no shell quoting.
@@ -191,6 +244,61 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join(".git"), "gitdir: /elsewhere\n").unwrap();
         assert_eq!(repo(&other).unwrap(), other);
+    }
+
+    #[test]
+    fn workspace_boundary_stops_ancestor_climb_into_parent_git_repo() {
+        let scratch = tempfile::tempdir().unwrap();
+        let outer = scratch.path().join("swarmhub-agents");
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        let agent = outer.join("agent-123");
+        std::fs::create_dir_all(agent.join("sub/deep")).unwrap();
+        std::fs::write(agent.join(".swarmhub-workspace"), b"").unwrap();
+        // Neither the workspace root nor a subdirectory climbs past `.swarmhub-workspace`.
+        assert!(repo(&agent).is_err());
+        assert!(repo(&agent.join("sub/deep")).is_err());
+        // If the workspace root itself has a `.git`, it is still found before stopping.
+        let self_repo = outer.join("agent-self");
+        std::fs::create_dir_all(self_repo.join(".git")).unwrap();
+        std::fs::write(self_repo.join(".swarmhub-workspace"), b"").unwrap();
+        assert_eq!(repo(&self_repo).unwrap(), self_repo);
+    }
+
+    #[test]
+    fn single_child_git_repo_is_auto_selected_ignoring_hidden_and_symlinks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let outer = scratch.path().join("outer");
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        let workspace = outer.join("agent-ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        // Non-git sibling, hidden git repo, and symlinked git repo are all ignored.
+        std::fs::create_dir_all(workspace.join("notes")).unwrap();
+        std::fs::create_dir_all(workspace.join(".hidden-repo/.git")).unwrap();
+        let external = scratch.path().join("external-repo");
+        std::fs::create_dir_all(external.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&external, workspace.join("linked-repo")).unwrap();
+        // Still no valid child repo yet.
+        assert!(repo(&workspace).is_err());
+        // Add one real child git repo: auto-selected!
+        let app = workspace.join("swarmhub");
+        std::fs::create_dir_all(app.join(".git")).unwrap();
+        assert_eq!(repo(&workspace).unwrap(), app);
+    }
+
+    #[test]
+    fn multiple_child_git_repos_return_clear_error_with_dir_suggestions() {
+        let scratch = tempfile::tempdir().unwrap();
+        let workspace = scratch.path().join("agent-ws");
+        std::fs::create_dir_all(workspace.join("alpha/.git")).unwrap();
+        std::fs::create_dir_all(workspace.join("beta")).unwrap();
+        std::fs::write(workspace.join("beta/.git"), "gitdir: /elsewhere\n").unwrap();
+        std::fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+        let err = repo(&workspace).unwrap_err();
+        assert!(err.contains("Multiple git repositories"), "{err}");
+        assert!(err.contains("--dir <path>"), "{err}");
+        assert!(err.contains(&format!("--dir {}", workspace.join("alpha").display())), "{err}");
+        assert!(err.contains(&format!("--dir {}", workspace.join("beta").display())), "{err}");
     }
 
     #[test]

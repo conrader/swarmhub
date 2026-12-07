@@ -244,6 +244,16 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             }
             let helper_name = optional_str(args, "name");
             let here = args.get("here").and_then(Value::as_bool).unwrap_or(false);
+            let dir = match args.get("dir") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(path)) if !path.trim().is_empty() => Some(path.trim().to_owned()),
+                Some(_) => return Err("Argument `dir` must be a non-empty folder path.".into()),
+            };
+            let after = match args.get("after") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(step)) if !step.trim().is_empty() => Some(step.trim().to_owned()),
+                Some(_) => return Err("Argument `after` must be a non-empty string.".into()),
+            };
             let worktree = match args.get("worktree") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => None,
                 Some(Value::Bool(true)) => Some(crate::helpers::worktree::Wanted { branch: None }),
@@ -252,7 +262,25 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 }
                 Some(_) => return Err("Argument `worktree` must be true or a new branch name.".into()),
             };
-            let cwd = if here || worktree.is_some() {
+            let cwd = if let Some(dir) = dir {
+                if here {
+                    return Err("Specify either `dir` or `here: true`, not both.".into());
+                }
+                let path = std::path::Path::new(&dir);
+                if path.is_absolute() {
+                    Some(dir)
+                } else {
+                    let base = std::env::current_dir()
+                        .ok()
+                        .ok_or("Current folder cannot be used to resolve relative `dir`.")?;
+                    Some(
+                        base.join(path)
+                            .into_os_string()
+                            .into_string()
+                            .map_err(|_| "Folder path is not UTF-8.")?,
+                    )
+                }
+            } else if here || worktree.is_some() {
                 Some(
                     std::env::current_dir()
                         .ok()
@@ -271,6 +299,7 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
                 diff: None,
                 fingerprint: None,
                 worktree,
+                after,
             });
         }
         "helper_list" => return Ok(Action::List),
@@ -975,7 +1004,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "helper_start",
-            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Split independent work into tasks and start them together; for code changes give each `worktree: true` so it works in its own git worktree and branch (never use `git stash`). Pair with `helper_after` so you are woken automatically with its answer when done.",
+            "description": "Spawn a visible SwarmHub helper agent for parallel or background work (coding, research, fixes) instead of detached background scripts so live steps, terminal peek, and user steering appear under your bot in the sidebar. Split independent work into tasks and start them together; for code changes give each `worktree: true` so it works in its own git worktree and branch (never use `git stash`). Pass `after` to register your follow-up atomically in one call and end your turn immediately so main chat stays responsive.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -987,10 +1016,12 @@ fn tool_definitions() -> Value {
                     },
                     "name": { "type": "string", "description": "Optional short lowercase helper name (1-20 chars, e.g. 'log-probe')." },
                     "here": { "type": "boolean", "description": "If true, start the helper in your current working folder." },
+                    "dir": { "type": "string", "description": "Optional folder path to run the helper in (or the git repository folder for `worktree`). Do not combine with `here: true`." },
                     "worktree": {
                         "type": ["boolean", "string"],
-                        "description": "true, or a new branch name: start the helper in its own git worktree of your current folder's repository, on a new branch. The helper makes the worktree itself and removes it when it finishes cleanly without commits; after a stop or timeout, or when it kept commits, you remove it once you have checked the branch."
-                    }
+                        "description": "true, or a new branch name: start the helper in its own git worktree of your current folder's (or `dir`'s) repository, on a new branch. The helper makes the worktree itself and removes it when it finishes cleanly without commits; after a stop or timeout, or when it kept commits, you remove it once you have checked the branch."
+                    },
+                    "after": { "type": "string", "description": "Optional next step registered atomically on helper admission so you are woken automatically when done and can end your turn immediately." }
                 },
                 "required": ["task"],
                 "additionalProperties": false
@@ -1236,6 +1267,8 @@ mod tests {
         let tools = tool_definitions();
         let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == "helper_start").unwrap();
         assert!(tool["inputSchema"]["properties"]["worktree"].is_object());
+        assert!(tool["inputSchema"]["properties"]["dir"].is_object());
+        assert!(tool["inputSchema"]["properties"]["after"].is_object());
         assert!(tool["description"].as_str().unwrap().contains("worktree"));
         let cwd = std::env::current_dir().unwrap().into_os_string().into_string().unwrap();
         let wanted = |branch: Option<&str>| Action::Start {
@@ -1247,12 +1280,34 @@ mod tests {
             diff: None,
             fingerprint: None,
             worktree: Some(crate::helpers::worktree::Wanted { branch: branch.map(str::to_owned) }),
+            after: None,
         };
         assert_eq!(parse_tool_call("helper_start", &json!({"task":"x","worktree":true})).unwrap(), wanted(None));
         assert_eq!(
             parse_tool_call("helper_start", &json!({"task":"x","worktree":"fix/a"})).unwrap(),
             wanted(Some("fix/a"))
         );
+        assert_eq!(
+            parse_tool_call(
+                "helper_start",
+                &json!({"task":"x","dir":"/repos/app","worktree":true,"after":"verify and merge"})
+            )
+            .unwrap(),
+            Action::Start {
+                difficulty: "medium".into(),
+                name: None,
+                task: "x".into(),
+                cwd: Some("/repos/app".into()),
+                review: false,
+                diff: None,
+                fingerprint: None,
+                worktree: Some(crate::helpers::worktree::Wanted { branch: None }),
+                after: Some("verify and merge".into()),
+            }
+        );
+        assert!(parse_tool_call("helper_start", &json!({"task":"x","dir":"/repos/app","here":true})).is_err());
+        assert!(parse_tool_call("helper_start", &json!({"task":"x","after":""})).is_err());
+        assert!(parse_tool_call("helper_start", &json!({"task":"x","dir":""})).is_err());
         assert!(matches!(
             parse_tool_call("helper_start", &json!({"task":"x","worktree":false})).unwrap(),
             Action::Start { worktree: None, cwd: None, .. }
@@ -1524,6 +1579,7 @@ mod tests {
                 diff: None,
                 fingerprint: None,
                 worktree: None,
+                after: None,
             }
         );
         assert_eq!(

@@ -103,8 +103,8 @@ pub(crate) enum Action {
         difficulty: String,
         name: Option<String>,
         task: String,
-        /// With `--here` or `--worktree`, the folder the command ran in. Without it the helper starts where the
-        /// workspace starts every agent.
+        /// With `--here`, `--dir`, or `--worktree`, the folder the command runs in (or the target folder).
+        /// Without it the helper starts where the workspace starts every agent.
         cwd: Option<String>,
         /// `helper start --review`: the workspace starts it on another provider than its author's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -119,6 +119,9 @@ pub(crate) enum Action {
         /// With `--worktree`: the helper starts in a new git worktree of the repository `cwd` is in.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree: Option<worktree::Wanted>,
+        /// With `--after`: next step registered atomically on helper admission.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     After { name: String, step: String },
     List,
@@ -205,6 +208,9 @@ impl Deferred {
 
     /// The asking command never read its answer, so the agent does not know of this helper: it is not started.
     pub(super) fn cancel(self, w: &Workspace) {
+        if let Ok(db) = w.history.db() {
+            let _ = crate::bots::helper_followups::cancel_for_launch(&db, self.record);
+        }
         let _ = w.history.finish(
             self.record,
             DeliveryState::NotSent,
@@ -494,13 +500,14 @@ async fn perform(
             diff,
             fingerprint,
             worktree,
+            after,
         } => {
             let diff = match (review, diff, fingerprint) {
                 (true, Some(diff), Some(fingerprint)) if valid_fingerprint(&fingerprint) => Some((diff, fingerprint)),
                 (true, ..) => return Err(NO_DIFF.into()),
                 (false, ..) => None,
             };
-            let wanted = (difficulty.as_str(), name, task, cwd, worktree);
+            let wanted = (difficulty.as_str(), name, task, cwd, worktree, after);
             return start(w, request.launch, wanted, diff, defer).await;
         }
         Action::Project(ask) => {
@@ -1148,12 +1155,13 @@ fn author_provider(
 async fn start(
     w: &Workspace,
     key: String,
-    (difficulty, name, task, cwd, worktree): (
+    (difficulty, name, task, cwd, worktree, after): (
         &str,
         Option<String>,
         String,
         Option<String>,
         Option<worktree::Wanted>,
+        Option<String>,
     ),
     review: Option<(String, String)>,
     defer: bool,
@@ -1276,6 +1284,15 @@ async fn start(
                 .into(),
         );
     }
+    let followup = match after.map(|step| step.trim().to_owned()) {
+        Some(step) => {
+            crate::bots::helper_followups::validate_step(&step)?;
+            let bot_id = crate::bots::helper_followups::check_eligible(&*stored(w.history.db())?, &key)
+                .map_err(|_| STORAGE.to_owned())??;
+            Some((bot_id, step))
+        }
+        None => None,
+    };
     // `--worktree`: the repository and branch are checked before the helper takes a place. No git runs here.
     let worktree = match (worktree, cwd.as_deref()) {
         (None, _) => None,
@@ -1393,6 +1410,20 @@ async fn start(
             (Some(top.clone()), format!(" in {top}"), message, text)
         }
     };
+    let followup_recorded = match &followup {
+        Some((bot_id, step)) => {
+            let saved = stored(w.history.db()).and_then(|db| {
+                crate::bots::helper_followups::insert_for_launch(&db, record, record, bot_id, step)
+                    .map_err(|_| STORAGE.to_owned())
+            });
+            if let Err(why) = saved {
+                let _ = w.history.finish(record, DeliveryState::NotSent, Some(&why), None);
+                return Err(why);
+            }
+            true
+        }
+        None => false,
+    };
     let template_name = template.name.clone();
     crate::gemini_agent::startup::watch(&w.core, w.history.file(), &helper_key, template);
     let stays = format!(
@@ -1405,6 +1436,9 @@ async fn start(
             && let Err(reason) = file.write()
         {
             file.remove();
+            if let Ok(db) = w.history.db() {
+                let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
+            }
             let _ = w.history.finish(record, DeliveryState::NotSent, Some(&reason), None);
             return Err(reason);
         }
@@ -1460,6 +1494,9 @@ async fn start(
                 if let Some(file) = &review_file {
                     file.remove();
                 }
+                if let Ok(db) = w.history.db() {
+                    let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
+                }
                 let _ = crate::record_failure(&w.history, record, &error);
                 Err(format!(
                     "The helper could not be started: {}",
@@ -1468,7 +1505,11 @@ async fn start(
             }
         }
     };
-    let next = next_step(&name);
+    let next = if followup_recorded {
+        crate::bots::helper_followups::recorded_receipt(&name)
+    } else {
+        next_step(&name)
+    };
     if defer {
         let text = format!(
             "Starting helper {described}{folder}. It starts as soon as this command has returned.{worktree_text}\n{next}\n{stays}"
@@ -2031,12 +2072,16 @@ mod tests {
         .unwrap();
         assert!(matches!(request.action, Action::Start { worktree: None, .. }));
         let request: Request = serde_json::from_str(
-            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":"/w","worktree":{"branch":"fix/a"}}}"#,
+            r#"{"launch":"k","action":{"do":"start","difficulty":"easy","name":null,"task":"t","cwd":"/w","worktree":{"branch":"fix/a"},"after":"verify and merge"}}"#,
         )
         .unwrap();
         assert!(matches!(
             request.action,
-            Action::Start { worktree: Some(worktree::Wanted { branch: Some(ref branch) }), .. } if branch == "fix/a"
+            Action::Start {
+                worktree: Some(worktree::Wanted { branch: Some(ref branch) }),
+                after: Some(ref step),
+                ..
+            } if branch == "fix/a" && step == "verify and merge"
         ));
         // The request has no place for a template or a model.
         for refused in [
