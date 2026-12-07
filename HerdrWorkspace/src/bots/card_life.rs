@@ -4,8 +4,8 @@
 //!
 //! A card is open while all of these hold:
 //! - nobody clicked it ("Answered"; a default the server sent for the person counts as a click);
-//! - the person has not written to the bot after it and had an answer since ("Answered in chat": a written answer
-//!   or a change of topic, either way the conversation moved on);
+//! - the person has not written to the bot after it ("Answered in chat": a written answer or a change of topic,
+//!   either way the conversation moved on, even before the bot replies);
 //! - no newer card of the same bot asks the same question ("Replaced by a newer question"); a card the bot's
 //!   latest reply asks again is that newer card, so the question stays open;
 //! - it is younger than 24 hours ("Out of date"), unless the bot keeps it open (`bot card keep ID`, a week at most);
@@ -13,10 +13,11 @@
 //!   bot's card waits for it to wake).
 //!
 //! When unsure, a card stays open: a wrongly disabled approval is worse than a stale one. A card whose default still
-//! waits never closes on its own before its deadline and an hour; "answered in chat" needs a message the person
-//! typed (`typed`: never a card's button, never a row the app or the workspace sent for them) right after the
-//! card's reply, and the bot's reply to it; "answered" needs a click that quotes exactly the card's question;
-//! "replaced" needs the same question with the same options.
+//! waits never goes out of date before its deadline and an hour (a click or typed message from the person still
+//! closes it and cancels its waiting default); "answered in chat" needs a message the person typed (`typed`: never a
+//! card's button, never "Ask again", never a row the app or the workspace sent for them) right after the card's
+//! reply; "answered" needs a click that quotes exactly the card's question; "replaced" needs the same question with
+//! the same options.
 //!
 //! The bot may also withdraw its own card (`bot card withdraw ID WHY`). A card that closes takes its waiting
 //! default (`card_defaults`) with it. Nobody is told when a card closes: the app greys it out.
@@ -133,19 +134,21 @@ fn isolated(ctx: &Ctx<'_>, savepoint: &str, what: &str, work: impl FnOnce() -> r
     }
 }
 
-/// Closes card `id` as `state`, once, and drops its default if that still waits.
+/// Closes card `id` as `state`, once, and settles or drops its default if that still waits.
 fn close(ctx: &Ctx<'_>, id: i64, state: &str, note: Option<&str>) -> rusqlite::Result<bool> {
     let changed = ctx.db.execute(
         "UPDATE bot_cards SET state=?2,note=?3,closed_ms=?4 WHERE id=?1 AND state='open'",
         params![id, state, note, ctx.now],
     )?;
-    if changed == 1 && state != "answered" {
+    if changed == 1 {
+        let default_state = if matches!(state, "answered" | "answered_in_chat") { "answered" } else { "superseded" };
         ctx.db.execute(
-            "UPDATE bot_card_defaults SET state='superseded',settled_ms=?2
+            "UPDATE bot_card_defaults SET state=?2,settled_ms=?3
              WHERE state='waiting' AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1)",
-            params![id, ctx.now],
+            params![id, default_state, ctx.now],
         )?;
         // A default already queued is not typed any more (it then settles as expired and shows nothing).
+        // When the card closed because its own default already sent, no row is waiting or queued.
         ctx.db.execute(
             "UPDATE bot_outbox SET state='dropped' WHERE state='pending' AND id IN (
                SELECT outbox FROM bot_card_defaults WHERE state='queued'
@@ -220,7 +223,11 @@ pub(crate) fn typed(task: &str) -> bool {
     }
     let (quote, body) = quoted(task).map_or((None, task), |(quote, body)| (Some(quote), body));
     let body = body.trim();
-    if body == SEND_DRAFT || body.starts_with(SEND_EDITED) || PAGE_DECISIONS.contains(&body) {
+    if body.starts_with(ASK_AGAIN.trim_end())
+        || body == SEND_DRAFT
+        || body.starts_with(SEND_EDITED)
+        || PAGE_DECISIONS.contains(&body)
+    {
         return false;
     }
     // A draft or Page draft is quoted as its JSON fields; a card's question with the bot's name.
@@ -285,10 +292,6 @@ fn verdict(
     if defaulted && pending.is_none() {
         return Ok(Some("answered"));
     }
-    // Its default is still to come: nothing closes the card before that and an hour more.
-    if pending.is_some_and(|due| ctx.now < due + GRACE_MS) {
-        return Ok(None);
-    }
     // Only a removed bot's session truly ended: a sleeping bot's card waits for it to wake.
     let Some(bot) = super::one(ctx.db, bot_id)? else {
         return Ok(Some("session_ended"));
@@ -330,7 +333,7 @@ fn verdict(
                 wrote = true;
             }
         }
-        if wrote && next.is_some() {
+        if wrote {
             return Ok(Some("answered_in_chat"));
         }
     }
@@ -558,16 +561,40 @@ mod tests {
     }
 
     #[test]
-    fn a_written_message_the_bot_answered_closes_the_card_as_answered_in_chat() {
+    fn a_written_message_closes_the_card_immediately_as_answered_in_chat() {
         let f = Fixture::new();
         f.reply(CARD, NOON);
         f.person("Actually, let's look at the van first.");
-        // Not yet: the bot has not answered.
-        assert_eq!(f.evaluate(NOON + MINUTE), 0);
-        assert_eq!(f.states(), ["open"]);
-        f.reply("The van is booked for 9.", NOON + 2 * MINUTE);
-        assert_eq!(f.evaluate(NOON + 3 * MINUTE), 1);
+        // Closes immediately, without waiting for the bot to reply.
+        assert_eq!(f.evaluate(NOON + MINUTE), 1);
         assert_eq!(f.states(), ["answered_in_chat"]);
+        // Stays answered_in_chat once the bot does reply.
+        f.reply("The van is booked for 9.", NOON + 2 * MINUTE);
+        assert_eq!(f.evaluate(NOON + 3 * MINUTE), 0);
+        assert_eq!(f.states(), ["answered_in_chat"]);
+    }
+
+    #[test]
+    fn a_written_message_or_click_closes_a_card_with_a_waiting_default_and_cancels_the_default() {
+        // Plain-text reply closes immediately and settles the waiting default as answered so it never fires.
+        let f = Fixture::new();
+        f.reply(DEFAULTED, NOON);
+        f.person("Wait, let me check #382 myself.");
+        assert_eq!(f.evaluate(NOON + MINUTE), 1);
+        assert_eq!(f.states(), ["answered_in_chat"]);
+        let default: String = f.history.db().unwrap().query_row("SELECT state FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
+        assert_eq!(default, "answered");
+        assert_eq!(testing::at(&f.history, NOON + 50 * MINUTE, &f.set, super::super::card_defaults::fire_due), 0);
+
+        // A click before the deadline closes immediately as answered and cancels the waiting default too.
+        let f = Fixture::new();
+        f.reply(DEFAULTED, NOON);
+        f.person("In reply to “Jarvis: Push the image, or release without the Browser Box?”\nPush the image");
+        assert_eq!(f.evaluate(NOON + MINUTE), 1);
+        assert_eq!(f.states(), ["answered"]);
+        let default: String = f.history.db().unwrap().query_row("SELECT state FROM bot_card_defaults", [], |r| r.get(0)).unwrap();
+        assert_eq!(default, "answered");
+        assert_eq!(testing::at(&f.history, NOON + 50 * MINUTE, &f.set, super::super::card_defaults::fire_due), 0);
     }
 
     #[test]
@@ -658,10 +685,12 @@ mod tests {
         assert_eq!(f.states(), ["session_ended"]);
         assert_eq!(reason("session_ended", None, NOON, NOON), "The bot's session ended");
 
-        // A context rotation is not the end of the session: the card stays open.
+        // A context rotation (warm/idle next session without a person message) is not the end of the session:
+        // the card stays open.
         let f = Fixture::new();
         f.reply(CARD, NOON);
         let newer = testing::session(&f.history, "Jarvis", "t9");
+        f.history.db().unwrap().execute("UPDATE journal SET text='' WHERE launch_key=?1", [&newer]).unwrap();
         f.history.db().unwrap().execute("UPDATE bots SET noted_launch=?1 WHERE id='jarvis-id'", [&newer]).unwrap();
         assert_eq!(f.evaluate(NOON + 2 * MINUTE), 0);
         assert_eq!(f.states(), ["open"]);
@@ -836,6 +865,8 @@ mod tests {
             assert_eq!(f.evaluate(NOON + 3 * MINUTE), 0, "{action}");
             assert_eq!(f.states(), ["open"], "{action}");
         }
+        // Unquoted "Is this still relevant?" is also ignored.
+        assert!(!typed("Is this still relevant? Keep the old lease?"));
         assert!(typed("Thanks, archive it too."));
         assert!(typed("In reply to “Here is the email.”\nArchive it too."));
         assert!(!typed("In reply to “Jarvis: Also archive the thread?”\nYes"));
