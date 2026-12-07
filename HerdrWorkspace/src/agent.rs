@@ -477,7 +477,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         "type":"command","command":format!("{} scope-claude-stop", shell_quote(executable)), "timeout":TOOL_HOOK_SECONDS
     }]}));
     command.args(claude_permission_args(every_tool, review_helper, auto_mode));
-    if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
+    if !review_helper && env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
         let browser = crate::browser_box::browser_for(&journal, &launch_key);
         allow_claude_mcp(&mut settings, every_tool, browser);
         command.args(["--mcp-config", &claude_mcp_config(executable, browser)]);
@@ -631,7 +631,24 @@ fn configure_claude_review(settings: &mut serde_json::Value, review_helper: bool
     if !review_helper {
         return;
     }
-    settings["permissions"]["allow"] = json!(["Read", "Glob", "Grep"]);
+    let permissions = settings
+        .as_object_mut()
+        .expect("settings object")
+        .entry("permissions")
+        .or_insert_with(|| json!({}));
+    let allow = permissions
+        .as_object_mut()
+        .expect("permissions object")
+        .entry("allow")
+        .or_insert_with(|| json!([]));
+    if let Some(list) = allow.as_array_mut() {
+        for rule in ["Read", "Glob", "Grep"] {
+            let value = json!(rule);
+            if !list.contains(&value) {
+                list.push(value);
+            }
+        }
+    }
 }
 
 fn claude_permission_args(
@@ -642,7 +659,13 @@ fn claude_permission_args(
     if every_tool {
         vec!["--permission-mode", "default"]
     } else if review_helper {
-        vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"]
+        vec![
+            "--tools",
+            "Read,Glob,Grep",
+            "--permission-mode",
+            "dontAsk",
+            "--strict-mcp-config",
+        ]
     } else if auto_mode {
         vec!["--permission-mode", "auto"]
     } else {
@@ -838,19 +861,14 @@ mod auto_tests {
             settings["permissions"]["allow"],
             json!(["Read", "Glob", "Grep"])
         );
-        super::allow_claude_mcp(&mut settings, false, false);
-        assert_eq!(
-            settings["permissions"]["allow"],
-            json!(["Read", "Glob", "Grep", "mcp__swarmhub__*"])
-        );
 
         assert_eq!(
             super::claude_permission_args(false, true, false),
-            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"]
+            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk", "--strict-mcp-config"]
         );
         assert_eq!(
             super::claude_permission_args(false, true, true),
-            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"]
+            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk", "--strict-mcp-config"]
         );
         assert_eq!(
             super::claude_permission_args(true, true, true),

@@ -246,7 +246,9 @@ fn session_settings(
     if review_helper {
         settings["allowNonWorkspaceAccess"] = json!(false);
         settings["artifactReviewPolicy"] = json!("always-proceed");
-        settings["toolPermission"] = json!("always-proceed");
+        // Fail closed for any unknown/mutating tool while auto-allowing read_file and hard-denying
+        // shell, writes, network and MCP so an untrusted diff can neither execute nor stall on prompts.
+        settings["toolPermission"] = json!("request-review");
         settings["permissions"] = json!({
             "deny": [
                 "command(*)",
@@ -1596,7 +1598,7 @@ mod tests {
         let review_cfg: Value = serde_json::from_str(review[3].to_str().unwrap()).unwrap();
         assert_eq!(review_cfg["allowNonWorkspaceAccess"], false);
         assert_eq!(review_cfg["artifactReviewPolicy"], "always-proceed");
-        assert_eq!(review_cfg["toolPermission"], "always-proceed");
+        assert_eq!(review_cfg["toolPermission"], "request-review");
         assert_eq!(
             review_cfg["permissions"],
             json!({
