@@ -42,10 +42,13 @@ mod settings;
 mod spool;
 pub(crate) mod worktree;
 
-use record::{Admitted, RECENT_LAUNCHES, View, Wanted, admit, list_text, one_line, read_text, views};
+use record::{
+    Admitted, RECENT_LAUNCHES, View, Wanted, admit, list_text, one_line, read_text, views,
+    views_for_bot,
+};
 pub(crate) use record::{ParentRef, archived_parents, parents, session_parents};
 pub(crate) use spool::{ENV as SPOOL_ENV, directory as spool_directory};
-pub(crate) use salvage::SOURCE as STOPPED_SOURCE;
+pub(crate) use salvage::{SOURCE as STOPPED_SOURCE, SOURCE_CLOSED as CLOSED_SOURCE};
 
 #[cfg(test)]
 pub(crate) mod fixture {
@@ -316,6 +319,16 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         crate::history::now()
             .saturating_sub(i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX))
     };
+    match record::ended_unanswered(&w.history, &hello.core.id, &agents) {
+        Ok(ended) => {
+            for (helper, task) in ended {
+                save_closed_output(w, helper, task).await;
+            }
+        }
+        Err(error) => {
+            eprintln!("Could not check ended helpers for unsaved output: {error:?}");
+        }
+    }
     if let Err(error) = crate::bots::helper_followups::check(&w.history, &hello.core.id, &agents, followups) {
         eprintln!("Could not queue a helper follow-up: {error:?}");
     }
@@ -339,12 +352,17 @@ pub(crate) async fn stop_answered(w: &Workspace) {
     }
 }
 
-/// A helper about to be stopped for going `seconds` without an answer to `task`: what it did so far becomes its
-/// answer (`salvage`), so neither its work nor its saved follow-up is lost.
-async fn save_last_output(w: &Workspace, helper: &Terminal, task: i64, seconds: u64) {
-    let Some(key) = helper.launch_key() else { return };
+async fn collect_salvage(
+    w: &Workspace,
+    helper: &Terminal,
+    key: &str,
+    task: i64,
+) -> (Option<String>, Option<String>, Vec<String>, Vec<String>) {
     let preview = w.drafts.preview(key).ok();
-    let draft = preview.as_ref().and_then(|preview| preview.draft.as_ref()).map(|draft| draft.text.clone());
+    let draft = preview
+        .as_ref()
+        .and_then(|preview| preview.draft.as_ref())
+        .map(|draft| draft.text.clone());
     let edited: Vec<String> = preview
         .iter()
         .flat_map(|preview| preview.tools.iter())
@@ -359,10 +377,37 @@ async fn save_last_output(w: &Workspace, helper: &Terminal, task: i64, seconds: 
         });
     let screen = w.core.output(helper).await.ok().map(|output| output.text);
     let saved = salvage::saved_files(&w.history, key, task).unwrap_or_default();
+    (draft, screen, saved, edited)
+}
+
+/// A helper about to be stopped for going `seconds` without an answer to `task`: what it did so far becomes its
+/// answer (`salvage`), so neither its work nor its saved follow-up is lost.
+async fn save_last_output(w: &Workspace, helper: &Terminal, task: i64, seconds: u64) {
+    let Some(key) = helper.launch_key() else { return };
+    let (draft, screen, saved, edited) = collect_salvage(w, helper, key, task).await;
     // A helper's screen and draft may show a token it used; the saved answer never keeps it.
     let text = crate::secret_mask::mask(&salvage::text(seconds, draft.as_deref(), screen.as_deref(), &saved, &edited));
     if let Err(error) = salvage::save(&w.history, key, task, &text) {
         eprintln!("Could not save a stopped helper's last output: {error:?}");
+    }
+}
+
+/// A helper whose terminal closed unexpectedly without a saved answer to `task`: preserve its exit reason/code
+/// and last draft/screen so `helper read` and `helper_followups` receive the real failure output.
+async fn save_closed_output(w: &Workspace, helper: &Terminal, task: i64) {
+    let Some(key) = helper.launch_key() else { return };
+    let (draft, screen, saved, edited) = collect_salvage(w, helper, key, task).await;
+    // A helper's screen and draft may show a token it used; the saved answer never keeps it.
+    let text = crate::secret_mask::mask(&salvage::closed_text(
+        helper.reason.as_deref(),
+        helper.exit_code,
+        draft.as_deref(),
+        screen.as_deref(),
+        &saved,
+        &edited,
+    ));
+    if let Err(error) = salvage::save_with_source(&w.history, key, task, &text, salvage::SOURCE_CLOSED) {
+        eprintln!("Could not save a closed helper's last output: {error:?}");
     }
 }
 
@@ -509,7 +554,34 @@ async fn registered_for(w: &Workspace, key: &str, own_delivery: bool) -> Result<
 async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, String> {
     let core_id = registered(w, &key).await?;
     let agents = w.core.agents().await.map_err(explain)?;
-    let mut helpers = stored(views(&w.history, &core_id, &key, &agents, READ_REPLY_CHARS, RECENT_LAUNCHES))?;
+    let bot_agent = if matches!(action, Action::List | Action::Read { .. }) {
+        let db = stored(w.history.db())?;
+        match crate::bots::of_launch(&db, &key).map_err(|_| STORAGE)? {
+            crate::bots::Who::Bot(bot) => Some(bot.agent_name),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut helpers = match bot_agent.as_deref() {
+        Some(agent) => stored(views_for_bot(
+            &w.history,
+            &core_id,
+            &key,
+            agent,
+            &agents,
+            READ_REPLY_CHARS,
+            RECENT_LAUNCHES,
+        ))?,
+        None => stored(views(
+            &w.history,
+            &core_id,
+            &key,
+            &agents,
+            READ_REPLY_CHARS,
+            RECENT_LAUNCHES,
+        ))?,
+    };
     for helper in &mut helpers { stored(helper.refresh_activity(&w.drafts))?; }
     let find = |helpers: &[View], name: &str| {
         helpers

@@ -155,10 +155,14 @@ fn stage(ctx: &Ctx<'_>, core: &str, ended_tasks: &str) -> rusqlite::Result<()> {
                     .chars()
                     .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
                     .collect();
-                let opening = if item.source.as_deref() == Some(crate::helpers::STOPPED_SOURCE) {
-                    format!("Your helper {name} was stopped before it gave a final answer. Its last output is below: check it before you go on.")
-                } else {
-                    format!("Your helper {name} finished its assignment.")
+                let opening = match item.source.as_deref() {
+                    Some(crate::helpers::STOPPED_SOURCE) => {
+                        format!("Your helper {name} was stopped before it gave a final answer. Its last output is below: check it before you go on.")
+                    }
+                    Some(crate::helpers::CLOSED_SOURCE) => {
+                        format!("Your helper {name} closed without a final answer. Its last output is below: check it before you go on.")
+                    }
+                    _ => format!("Your helper {name} finished its assignment."),
                 };
                 let unverified = if is_review(ctx.db, item.launch) {
                     format!("\n\nThis review verdict is UNVERIFIED: run `swarmhub-herdr helper read {name}` in your repo before merging; trust only what that prints.")
