@@ -2050,9 +2050,50 @@ pub(crate) struct MessageView {
     delivered_ms: Option<i64>,
     deadline_ms: Option<i64>,
     ended_ms: Option<i64>,
+    wakes: bool,
+}
+
+fn wakes_receiver(db: &Connection, message: &Message) -> bool {
+    if message.kind == "accept" {
+        return false;
+    }
+    let outbox: Option<(String, bool)> = db
+        .prepare_cached(
+            "SELECT o.state, EXISTS(SELECT 1 FROM bot_outbox_rides r WHERE r.outbox = o.id)
+             FROM bot_outbox o
+             WHERE o.message = ?1 AND o.cause IN ('message', 'outcome')
+             ORDER BY o.id ASC LIMIT 1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row([message.id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+        })
+        .ok()
+        .flatten();
+    if let Some((state, rode)) = outbox {
+        if state == "deferred" || rode {
+            return false;
+        }
+        if state != "dropped" {
+            return true;
+        }
+    }
+    match message.kind.as_str() {
+        "ask" | "handoff" | "reply" | "decline" => true,
+        "tell" => db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM bot_history WHERE message=?1 AND bot=?2 AND kind='message' AND notify=1)",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_row(params![message.id, message.receiver], |row| row.get(0))
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 fn view(db: &Connection, message: Message) -> MessageView {
+    let wakes = wakes_receiver(db, &message);
     MessageView {
         from: Party {
             name: super::name_of(db, &message.sender),
@@ -2073,6 +2114,7 @@ fn view(db: &Connection, message: Message) -> MessageView {
         delivered_ms: message.delivered_ms,
         deadline_ms: message.deadline_ms,
         ended_ms: message.ended_ms,
+        wakes,
     }
 }
 
@@ -5012,5 +5054,108 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn message_view_marks_whether_each_exchange_wakes_the_bot() {
+        use crate::bots::cli::TellOptions;
+
+        let (_scratch, history) = testing::journal(&["Jarvis", "Infra", "Shop"]);
+        let set = Settings::default();
+
+        // 1. Ask + reply: both wake their receiver.
+        let ask = sent(&history, T0, &set, "Jarvis", Kind::Ask, "Infra", "Which port?").unwrap();
+        closed(&history, T0 + 1_000, &set, "Infra", ask, Closing::Reply("8080.")).unwrap();
+
+        // 2. Hand-off + accept: hand-off wakes Infra, accept does NOT wake Jarvis.
+        let handoff_accept = sent(&history, T0 + 2_000, &set, "Jarvis", Kind::Handoff, "Infra", "Restart nginx.").unwrap();
+        closed(&history, T0 + 3_000, &set, "Infra", handoff_accept, Closing::Accept).unwrap();
+
+        // 3. Hand-off + decline (from Shop to Infra): hand-off wakes Infra, decline wakes Shop.
+        let handoff_decline = sent(&history, T0 + 4_000, &set, "Shop", Kind::Handoff, "Infra", "Refund order 9.").unwrap();
+        closed(&history, T0 + 5_000, &set, "Infra", handoff_decline, Closing::Decline("Order already shipped.")).unwrap();
+
+        // 4. Quiet tell (default): deferred, does NOT wake Infra.
+        let quiet_tell = sent(&history, T0 + 6_000, &set, "Jarvis", Kind::Tell, "Infra", "Deploy finished.").unwrap();
+
+        // 5. Alert tell: immediate, wakes Infra.
+        let jarvis = testing::bot(&history, "Jarvis");
+        let alert_tell = testing::at(&history, T0 + 7_000, &set, |ctx| {
+            send_with_options(
+                ctx,
+                &jarvis,
+                None,
+                Kind::Tell,
+                "Infra",
+                "Disk at 99%.",
+                "cli",
+                &TellOptions { alert: true, ..Default::default() },
+            )
+        })
+        .unwrap()
+        .id;
+
+        let db = history.db().unwrap();
+        let all_entries = entries(&db, &Lines { limit: 100, ..Lines::default() }).unwrap();
+        let wakes_in_history = |msg_id: i64| -> bool {
+            let view = all_entries
+                .iter()
+                .filter_map(|e| e.message.as_ref())
+                .find(|m| m.id == msg_id)
+                .expect("message should appear in history");
+            let json = serde_json::to_value(view).unwrap();
+            assert_eq!(json["wakes"].as_bool(), Some(view.wakes));
+            view.wakes
+        };
+
+        let reply_id: i64 = db
+            .query_row("SELECT id FROM bot_messages WHERE about=?1 AND kind='reply'", [ask], |r| r.get(0))
+            .unwrap();
+        let accept_id: i64 = db
+            .query_row("SELECT id FROM bot_messages WHERE about=?1 AND kind='accept'", [handoff_accept], |r| r.get(0))
+            .unwrap();
+        let decline_id: i64 = db
+            .query_row("SELECT id FROM bot_messages WHERE about=?1 AND kind='decline'", [handoff_decline], |r| r.get(0))
+            .unwrap();
+
+        assert!(wakes_in_history(ask), "ask should wake receiver");
+        assert!(wakes_in_history(reply_id), "reply should wake receiver");
+        assert!(wakes_in_history(handoff_accept), "handoff should wake receiver");
+        assert!(!wakes_in_history(accept_id), "accept should not wake receiver");
+        assert!(wakes_in_history(handoff_decline), "handoff should wake receiver");
+        assert!(wakes_in_history(decline_id), "decline should wake receiver");
+        assert!(!wakes_in_history(quiet_tell), "quiet tell should not wake receiver");
+        assert!(wakes_in_history(alert_tell), "alert tell should wake receiver");
+
+        // Also check /exchanges view for Infra: ask, handoff, alert tell wake; quiet tell does not.
+        let infra_exchanges = exchanges(&db, "infra-id", false).unwrap();
+        let exchange_wakes = |msg_id: i64| -> bool {
+            infra_exchanges.iter().find(|m| m.id == msg_id).expect("exchange present").wakes
+        };
+        assert!(exchange_wakes(ask));
+        assert!(exchange_wakes(handoff_accept));
+        assert!(!exchange_wakes(quiet_tell));
+        assert!(exchange_wakes(alert_tell));
+
+        // Even after a quiet tell rides with another task, it still did not wake the bot.
+        let quiet_outbox: i64 = db
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [quiet_tell], |r| r.get(0))
+            .unwrap();
+        let task: i64 = db
+            .query_row(
+                "INSERT INTO journal (core_id,address,created_ms,kind,state,text,at_ms) VALUES ('c','a',1,'task','sent','hi',1) RETURNING id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(db);
+        testing::at(&history, T0 + 8_000, &set, |ctx| rode(ctx, &[quiet_outbox], None, task));
+        let db = history.db().unwrap();
+        let rode_view = exchanges(&db, "infra-id", false)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.id == quiet_tell)
+            .unwrap();
+        assert!(!rode_view.wakes, "quiet tell that rode on another task still does not wake");
     }
 }

@@ -98,8 +98,8 @@ struct MessageView: View {
                     }
                 }
                 if !message.attachments.isEmpty { AttachmentThumbnails(attachments: message.attachments) }
-                if let title = message.metadata["herdrExchangeTitle"] {
-                    DisclosureGroup(title) { Text(message.content).textSelection(.enabled) }.font(.callout)
+                if let exchange = BotExchangeInfo(message: message) {
+                    BotExchangeCard(info: exchange)
                 } else if showsQueue {
                     HStack(alignment: .center, spacing: 6) {
                         Image(systemName: "clock").font(.caption2).foregroundStyle(.secondary)

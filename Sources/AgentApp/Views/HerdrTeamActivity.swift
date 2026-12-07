@@ -91,7 +91,18 @@ struct HerdrTeamActivity: View {
     }
 
     private func exchangeRow(_ exchange: HerdrClient.TeamPage.Exchange) -> some View {
-        DisclosureGroup("\(exchange.title) · \(exchange.state)") { Text(verbatim: exchange.text).textSelection(.enabled) }
+        DisclosureGroup {
+            Text(verbatim: exchange.text)
+                .textSelection(.enabled)
+                .padding(.top, 2)
+        } label: {
+            HStack(alignment: .center, spacing: 6) {
+                Text("\(exchange.title) · \(exchange.state)")
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                BotExchangeDeliveryBadge(wakes: exchange.resolvedWakes(), recipient: exchange.to.name)
+            }
+        }
     }
 
     private func date(_ ms: Int64) -> String {

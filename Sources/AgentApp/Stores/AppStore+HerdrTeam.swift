@@ -459,7 +459,15 @@ extension AppStore {
                     } else {
                         var metadata = ["herdrTeamEntry": entry]
                         if let journal { metadata["herdrJournal"] = journal }
-                        if item.kind == "message", let exchange = item.message { metadata["herdrExchangeTitle"] = exchange.title }
+                        if item.kind == "message", let exchange = item.message {
+                            metadata["herdrExchangeTitle"] = exchange.title
+                            metadata["herdrExchangeFrom"] = exchange.from.name
+                            metadata["herdrExchangeTo"] = exchange.to.name
+                            metadata["herdrExchangeKind"] = exchange.kind
+                            metadata["herdrExchangeState"] = exchange.state
+                            metadata["herdrExchangeWakes"] = exchange.resolvedWakes(notify: item.notify) ? "true" : "false"
+                            metadata["herdrExchangeID"] = String(exchange.id)
+                        }
                         if let tone = Self.herdrTeamHistoryTone(kind: item.kind, code: item.code, text: item.text) { metadata[TurnKey.tone] = tone }
                         let row = ChatMessage(role: item.kind == "said" ? .assistant : .system, content: item.text,
                             createdAt: Date(timeIntervalSince1970: Double(item.atMs) / 1000), metadata: metadata)

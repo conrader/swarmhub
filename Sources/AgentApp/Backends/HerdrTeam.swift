@@ -27,7 +27,24 @@ extension HerdrClient {
             let id: Int
             let from, to: Party
             let kind, state, text: String
+            var wakes: Bool? = nil
             var title: String { "\(from.name) → \(to.name) · \(kind.capitalized)" }
+
+            /// Whether this inter-bot message wakes the receiving bot vs is passive/informational.
+            /// Uses the server's `wakes` field when present and falls back cleanly for older servers.
+            func resolvedWakes(notify: Bool = false) -> Bool {
+                if let wakes { return wakes }
+                return Self.inferredWakes(kind: kind, notify: notify)
+            }
+
+            static func inferredWakes(kind: String, notify: Bool = false) -> Bool {
+                switch kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                case "ask", "handoff", "hand-off", "reply", "decline": true
+                case "tell": notify
+                case "accept": false
+                default: false
+                }
+            }
         }
         struct Entry: Decodable {
             let id: Int
