@@ -162,7 +162,7 @@ pub(super) async fn request_claude_stop(
     if claimed == 1 {
         let message = crate::Message {
             text: crate::agent::claude_control::message(&thread, &request.turn),
-            expected_core: Some(core), turn_reference: None, reply_to: None,
+            expected_core: Some(core), turn_reference: None, reply_to: None, queue_if_busy: false,
         };
         if let Err(error) = crate::send_message(w.clone(), address, created, message, vec![]).await {
             if !matches!(error, ApiError::Core(Failure::Uncertain) | ApiError::Storage(_)) {

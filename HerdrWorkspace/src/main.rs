@@ -1877,6 +1877,8 @@ struct Message {
     turn_reference: Option<String>,
     reply_to: Option<ReplyTarget>,
     expected_core: Option<String>,
+    #[serde(default)]
+    queue_if_busy: bool,
 }
 
 #[derive(Deserialize)]
@@ -2044,6 +2046,9 @@ fn scoped_turn_keeps_the_journal_text_separate_from_the_runtime_input() {
     assert_eq!(runtime_task(task, None).unwrap(), task);
     assert!(runtime_task(task, Some("invalid")).is_err());
     assert!(runtime_task(&"a".repeat(16_384), Some(reference)).is_err());
+    assert!(!message.queue_if_busy);
+    let queued: Message = serde_json::from_value(json!({"text": task, "queue_if_busy": true})).unwrap();
+    assert!(queued.queue_if_busy);
 }
 
 const STEER_OUTBOX_PREFIX: &str =
@@ -2155,6 +2160,9 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
             return Err(err.into());
         }
         set_steer_task_state(&w.history, record, "sent")?;
+        if let Ok(db) = w.history.db() {
+            let _ = bots::rules::note_person_steer(&db, key);
+        }
         return Ok(Json(json!({"delivered":true,"task_id":record})).into_response());
     }
     let templates = w.core.templates().await.unwrap_or_default();
@@ -2185,6 +2193,9 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         return Err(err);
     }
     set_steer_task_state(&w.history, record, "sent")?;
+    if let Ok(db) = w.history.db() {
+        let _ = bots::rules::note_person_steer(&db, key);
+    }
     Ok(Json(json!({"delivered":true,"task_id":record})).into_response())
 }
 
@@ -2265,7 +2276,56 @@ async fn send_message(
     if let (Some(instruction), Some(token)) = (instruction, token) {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
-    // The journal keeps the person's own words; a bot's agent is typed its waiting quiet tells in front of them.
+    if body.queue_if_busy {
+        let bot_id = w.history.db().ok().and_then(|db| {
+            let key = agent.launch_key()?;
+            match bots::of_launch(&db, key).ok()? {
+                bots::Who::Bot(bot) => Some(bot.id),
+                _ => None,
+            }
+        });
+        let agent_busy = agent
+            .status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state.as_str(), "working" | "running" | "blocked"))
+            || agent
+                .launch_key()
+                .is_some_and(|key| w.approvals.waits_on(key).unwrap_or(false));
+        let has_pending = w.history.db().is_ok_and(|db| {
+            History::has_person_pending_for_session(
+                &db,
+                bot_id.as_deref(),
+                &hello.core.id,
+                &agent.address,
+                agent.created_ms,
+            )
+            .unwrap_or(false)
+        });
+        if agent_busy || has_pending {
+            if let Err(err) = w.history.enqueue_person_pending(
+                bot_id.as_deref(),
+                &hello.core.id,
+                &agent,
+                record,
+                &prompt,
+            ) {
+                let _ = w.history.finish(
+                    record,
+                    DeliveryState::NotSent,
+                    Some("The workspace could not queue the message."),
+                    None,
+                );
+                return Err(ApiError::Storage(err).recorded(record));
+            }
+            bots::desk::kick();
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({"task_id": record, "queued": true, "priority": "person"})),
+            )
+                .into_response());
+        }
+    }
+    // The journal keeps the person's own words; a bot's agent is typed the person's message first with any waiting quiet tells below a separator.
     let (prompt, riding) = bots::desk::with_person_riders(&w.history, &agent, prompt);
     let queued = warm::starting(&w.history, &agent);
     let action = tokio::spawn(async move {

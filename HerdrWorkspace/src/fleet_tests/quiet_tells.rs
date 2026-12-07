@@ -328,11 +328,12 @@ async fn a_persons_message_carries_waiting_tells() {
     let typed = f.typed();
     assert_eq!(typed.len(), 1);
     let text = &typed[0];
+    let person = text.find("Please deploy the site.").expect("person message first");
+    let sep = text.find("\n\n---\n\n").expect("separator before background notices");
     let tells = text.find("Messages from other bots (no reply needed):\n\n").expect("tells group");
     let notices = text.find("SwarmHub notices (no reply needed):\n\n").expect("notices group");
-    let task = text.find("\n\n---\n\nYour task:\n\nPlease deploy the site.").expect("separator, then the message");
-    assert!(tells < text.find("build-2").unwrap() && text.find("build-2").unwrap() < notices && notices < task, "{text}");
-    assert!(text.starts_with("Messages from other bots"), "{text}");
+    assert!(text.starts_with("Please deploy the site."), "{text}");
+    assert!(person < sep && sep < tells && tells < text.find("build-2").unwrap() && text.find("build-2").unwrap() < notices, "{text}");
     // Both rows rode with the person's task, once it was sent.
     let sent = f.newest_task();
     assert_eq!(f.outbox(first), ("typed".into(), Some(sent)));
