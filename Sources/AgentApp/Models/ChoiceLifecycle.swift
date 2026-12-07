@@ -246,7 +246,14 @@ enum ChoiceLifecycle {
         if source.metadata[key] != nil { return .answered }
         switch serverVerdict(source, key: key, now: now) {
         case .closed(let closure): return closure
-        case .open, .staleOpen:
+        case .open:
+            switch local(source, key: key, messages: messages, position: position, now: now) {
+            case .answered, .answeredInChat:
+                return local(source, key: key, messages: messages, position: position, now: now)
+            default:
+                return nil
+            }
+        case .staleOpen:
             let local = local(source, key: key, messages: messages, position: position, now: now)
             if case .outOfDate = local { return nil }
             return local

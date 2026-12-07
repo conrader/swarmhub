@@ -140,8 +140,8 @@ fn close(ctx: &Ctx<'_>, id: i64, state: &str, note: Option<&str>) -> rusqlite::R
         "UPDATE bot_cards SET state=?2,note=?3,closed_ms=?4 WHERE id=?1 AND state='open'",
         params![id, state, note, ctx.now],
     )?;
-    if changed == 1 {
-        let default_state = if matches!(state, "answered" | "answered_in_chat") { "answered" } else { "superseded" };
+    if changed == 1 && state != "answered" {
+        let default_state = if state == "answered_in_chat" { "answered" } else { "superseded" };
         ctx.db.execute(
             "UPDATE bot_card_defaults SET state=?2,settled_ms=?3
              WHERE state='waiting' AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1)",
