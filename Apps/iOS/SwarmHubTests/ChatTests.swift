@@ -705,6 +705,7 @@ private struct TranscriptFixtureView: View {
     try await f.next("/api/bots/history").finish(f.emptyFeed)
     try await f.next("/api/app/layout").finish("{}", status: 404)
     try await f.next("/api/browser-box/bot").finish("{}")
+    try await f.next("/api/fleet/todos").finish("{}")
     await list.value
     let open = Task { await f.store.loadChat(chatBot, in: f.connection) }
     try await f.next("/api/history/c/t1/1").finish(f.oldPage)
@@ -730,6 +731,7 @@ private struct TranscriptFixtureView: View {
         try await fixture.next("/api/bots/history").finish(fixture.emptyFeed)
         try await fixture.next("/api/app/layout").finish(#"{"layout":{"pinned":["a"]}}"#)
         try await fixture.next("/api/browser-box/bot").finish(#"{"bot":"a"}"#)
+        try await fixture.next("/api/fleet/todos").finish("{}")
         return (refresh, held)
     }
 
