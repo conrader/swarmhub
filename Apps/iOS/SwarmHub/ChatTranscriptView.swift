@@ -3,11 +3,14 @@ import SwiftUI
 struct ChatTranscriptView: View {
     let chat: MobileStore.Chat
     var draftIsEmpty: Bool? = nil
+    var heldBurst: MobileStore.HeldBurst? = nil
     let loadOlder: () -> Void
     let answer: (String, ChatLine.Choices) -> Void
     var restore: ((String) -> Void)? = nil
     var allowAnotherSend: ((String) -> Void)? = nil
     var dismissSendFailure: ((String) -> Void)? = nil
+    var sendHeldNow: (() -> Void)? = nil
+    var cancelHeld: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var focusedLine: String?
     @State private var viewport = ChatViewport()
@@ -125,6 +128,11 @@ struct ChatTranscriptView: View {
                     }
                     .id(entry.id)
                 }
+                if let heldBurst {
+                    HeldBurstView(burst: heldBurst, sendNow: sendHeldNow, cancel: cancelHeld)
+                        .equatable()
+                        .id("held-\(heldBurst.id.uuidString)")
+                }
             }
             .scrollTargetLayout()
             .padding(.horizontal, 14).padding(.vertical, 10)
@@ -181,6 +189,10 @@ struct ChatTranscriptView: View {
         }
         .onChange(of: chat.lines.last) {
             guard viewport.following, !viewport.interacting else { return }
+            position.scrollTo(edge: .bottom)
+        }
+        .onChange(of: heldBurst) { _, next in
+            guard next != nil, viewport.following, !viewport.interacting else { return }
             position.scrollTo(edge: .bottom)
         }
         .overlay(alignment: .bottomTrailing) {
