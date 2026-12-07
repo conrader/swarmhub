@@ -2281,26 +2281,29 @@ async fn send_message(
     if let (Some(instruction), Some(token)) = (instruction, token) {
         prompt.insert_str(INTRO.len(), &format!("{instruction}{token}"));
     }
-    let tag = format!("[SwarmHub message #{record}]\n");
-    if prompt.len() + tag.len() <= core::MAX_TASK_BYTES {
-        prompt.insert_str(0, &tag);
+    let bot_id = w.history.db().ok().and_then(|db| {
+        let key = agent.launch_key()?;
+        match bots::of_launch(&db, key).ok()? {
+            bots::Who::Bot(bot) => Some(bot.id),
+            _ => None,
+        }
+    });
+    if bot_id.is_some() {
+        let tag = format!("[SwarmHub message #{record}]\n");
+        if prompt.len() + tag.len() <= core::MAX_TASK_BYTES {
+            prompt.insert_str(0, &tag);
+        }
     }
     if body.queue_if_busy {
-        let bot_id = w.history.db().ok().and_then(|db| {
-            let key = agent.launch_key()?;
-            match bots::of_launch(&db, key).ok()? {
-                bots::Who::Bot(bot) => Some(bot.id),
-                _ => None,
-            }
-        });
         let agent_busy = agent
             .status
             .as_ref()
             .is_some_and(|s| matches!(s.state.as_str(), "working" | "running" | "blocked"))
             || agent
                 .launch_key()
-                .is_some_and(|key| w.approvals.waits_on(key).unwrap_or(false));
+                .is_some_and(|key| w.approvals.waits_on(key).unwrap_or(true));
         let has_pending = w.history.db().is_ok_and(|db| {
+            let _ = History::expire_stale_person_pending(&db);
             History::has_person_pending_for_session(
                 &db,
                 bot_id.as_deref(),

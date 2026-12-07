@@ -917,8 +917,15 @@ private struct TranscriptFixtureView: View {
 
     await track.value
     #expect(f.store.outstandingReceipts.isEmpty)
-    #expect(f.store.chats["a"]?.outbox.isEmpty == true)
-    #expect(MobileStore(api: api, journalDirectory: f.directory).chats["a"]?.outbox.isEmpty == true)
+    #expect(f.store.chats["a"]?.outbox.count == 1)
+    #expect(f.store.chats["a"]?.outbox.first?.delivery.isFailure == true)
+    #expect(f.store.chats["a"]?.outbox.first?.tracksReceipt == false)
+    #expect(f.store.chats["a"]?.lines.contains(where: { $0.text == "queued on old core" && $0.delivery?.isFailure == true }) == true)
+    let reloaded = MobileStore(api: api, journalDirectory: f.directory)
+    #expect(reloaded.outstandingReceipts.isEmpty)
+    #expect(reloaded.chats["a"]?.outbox.count == 1)
+    #expect(reloaded.chats["a"]?.outbox.first?.delivery.isFailure == true)
+    #expect(reloaded.chats["a"]?.lines.contains(where: { $0.text == "queued on old core" && $0.delivery?.isFailure == true }) == true)
 }
 
 @MainActor @Test func deadSessionReceiptSettlesIfFinalHistoryCheckReturnsSent() async throws {
@@ -945,5 +952,21 @@ private struct TranscriptFixtureView: View {
     #expect(!keepTracking)
     #expect(f.store.outstandingReceipts.isEmpty)
     #expect(f.store.chats["a"]?.outbox.isEmpty == true)
-    #expect(f.store.chats["a"]?.lines.contains(where: { $0.journalID == 31 && $0.text == "last gasp" }) == true)
+    #expect(f.store.chats["a"]?.lines.contains(where: { $0.journalID == 31 && $0.text == "last gasp" && $0.delivery == nil }) == true)
+}
+
+@Test func awaitingAnswerExcludesPreMigrationUserMessagesBeforeLatestBotReply() throws {
+    var chat = MobileStore.Chat()
+    chat.select(chatSession)
+    let page = try WorkspaceAPI.decoder.decode(HistoryPage.self, from: Data(#"""
+    {"items":[
+        {"id":1,"kind":"task","state":"sent","text":"Old pre-migration question","at_ms":1000},
+        {"id":2,"kind":"reply","state":"saved","text":"Old pre-migration reply without reply_to","at_ms":2000},
+        {"id":3,"kind":"task","state":"sent","text":"New unanswered question","at_ms":3000}
+    ],"before":null}
+    """#.utf8))
+    chat.apply(page)
+    let awaiting = chat.awaitingAnswerEntryIDs()
+    #expect(!awaiting.contains("h1"))
+    #expect(awaiting.contains("h3"))
 }

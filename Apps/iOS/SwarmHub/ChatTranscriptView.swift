@@ -94,6 +94,7 @@ struct ChatTranscriptView: View {
                 }
                 let isDraftEmpty = draftIsEmpty ?? chat.draft.isEmpty
                 let outboxByID = chat.outbox.isEmpty ? [:] : Dictionary(chat.outbox.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let awaitingAnswerIDs = chat.awaitingAnswerEntryIDs()
                 ForEach(chat.entries) { entry in
                     VStack(alignment: .leading, spacing: 0) {
                         if let day = entry.dayTitle {
@@ -107,6 +108,7 @@ struct ChatTranscriptView: View {
                                      review: item?.needsReview == true ? { allowAnotherSend?(line.displayID) } : nil,
                                      dismissFailure: chat.showsSendFailureBadge(for: line) ? dismissSendFailure : nil,
                                      isHighlighted: highlightedEntryID == entry.id,
+                                     isAwaitingAnswer: awaitingAnswerIDs.contains(entry.id),
                                      onJump: { jumpToJournalID($0) },
                                      choose: answer)
                                 .equatable()

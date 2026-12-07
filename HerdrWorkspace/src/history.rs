@@ -996,6 +996,48 @@ impl History {
         )?;
         Ok(())
     }
+
+    /// TTL (10 minutes) for queued `person_pending` rows so a permanently hung agent never starves
+    /// the bot's outbox forever.
+    pub(crate) const PERSON_PENDING_TTL_MS: i64 = 600_000;
+
+    /// Expires `person_pending` rows older than `PERSON_PENDING_TTL_MS`, marking them `failed` and
+    /// settling their still-pending journal rows as `unconfirmed`.
+    pub(crate) fn expire_stale_person_pending(db: &Connection) -> rusqlite::Result<usize> {
+        Self::expire_stale_person_pending_at(db, now())
+    }
+
+    pub(crate) fn expire_stale_person_pending_at(db: &Connection, now_ms: i64) -> rusqlite::Result<usize> {
+        let cutoff = now_ms.saturating_sub(Self::PERSON_PENDING_TTL_MS);
+        let mut stmt = db.prepare_cached(
+            "SELECT id, task FROM person_pending
+             WHERE state IN ('pending', 'delivering') AND created_at_ms <= ?1",
+        )?;
+        let expired: Vec<(i64, i64)> = stmt
+            .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        let mut count = 0;
+        for (id, task) in expired {
+            let changed = db.execute(
+                "UPDATE person_pending SET state = 'failed', finished_ms = ?2, prompt = ''
+                 WHERE id = ?1 AND state IN ('pending', 'delivering')",
+                params![id, now_ms],
+            )?;
+            if changed == 1 {
+                count += 1;
+                let _ = db.execute(
+                    "UPDATE journal SET state = 'unconfirmed', detail = COALESCE(detail, ?2)
+                     WHERE id = ?1 AND state = 'pending'",
+                    params![task, "The queued message timed out waiting for the agent to finish its turn."],
+                );
+            }
+        }
+        Ok(count)
+    }
 }
 
 pub(crate) fn connection(path: &Path) -> rusqlite::Result<Connection> {
@@ -1211,10 +1253,21 @@ pub(crate) fn migrate(
                 [],
                 |row| row.get(0),
             )?;
-            if has_reply_to {
-                db.execute_batch(
-                    "BEGIN IMMEDIATE;
-                     CREATE INDEX IF NOT EXISTS journal_reply_to ON journal(reply_to_id, id) WHERE reply_to_id IS NOT NULL;
+            let has_task_origin: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('journal') WHERE name = 'task_origin')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_reply_to || has_task_origin {
+                let mut sql = String::from("BEGIN IMMEDIATE;\n");
+                if !has_reply_to {
+                    sql.push_str("ALTER TABLE journal ADD COLUMN reply_to_id INTEGER REFERENCES journal(id);\n");
+                }
+                if !has_task_origin {
+                    sql.push_str("ALTER TABLE journal ADD COLUMN task_origin TEXT;\n");
+                }
+                sql.push_str(
+                    "CREATE INDEX IF NOT EXISTS journal_reply_to ON journal(reply_to_id, id) WHERE reply_to_id IS NOT NULL;
                      CREATE TABLE IF NOT EXISTS journal_reply_links (
                        reply_id INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE,
                        task_id INTEGER NOT NULL REFERENCES journal(id) ON DELETE CASCADE,
@@ -1229,7 +1282,8 @@ pub(crate) fn migrate(
                      );
                      PRAGMA user_version = 120;
                      COMMIT;",
-                )?;
+                );
+                db.execute_batch(&sql)?;
             } else {
                 db.execute_batch(script)?;
             }
@@ -2041,6 +2095,46 @@ mod tests {
         assert_eq!(state_of("journal", task3), "unconfirmed");
         assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
         assert!(!History::has_person_pending_for_session(&db, None, "core", "t2", 20).unwrap());
+    }
+
+    #[test]
+    fn person_pending_expires_after_ten_minute_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("workspace");
+        let history = History::open_at(&data).unwrap();
+        let agent: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t1","created_ms":10}))
+                .unwrap();
+        let (task, _) = history.start_task("core", &agent, "Queued msg", None, false, &[]).unwrap();
+        let id = history
+            .enqueue_person_pending(Some("comms-id"), "core", &agent, task, "Queued msg")
+            .unwrap();
+        let db = history.db().unwrap();
+        let created_at_ms: i64 = db
+            .query_row("SELECT created_at_ms FROM person_pending WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+
+        // Still fresh before 10 minutes.
+        assert_eq!(
+            History::expire_stale_person_pending_at(&db, created_at_ms + History::PERSON_PENDING_TTL_MS - 1).unwrap(),
+            0
+        );
+        assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+
+        // At 10 minutes, row expires: person_pending -> failed, journal -> unconfirmed, bot unblocked.
+        assert_eq!(
+            History::expire_stale_person_pending_at(&db, created_at_ms + History::PERSON_PENDING_TTL_MS).unwrap(),
+            1
+        );
+        assert!(!History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+        let p_state: String = db
+            .query_row("SELECT state FROM person_pending WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap();
+        let j_state: String = db
+            .query_row("SELECT state FROM journal WHERE id = ?1", [task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p_state, "failed");
+        assert_eq!(j_state, "unconfirmed");
     }
 
     #[test]

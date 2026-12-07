@@ -515,30 +515,52 @@ fn browser_plugin_is_ours(dir: &Path) -> bool {
     manifest_ok && config_ok
 }
 
+static GLOBAL_MCP_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
     if !home.is_absolute() {
         return Err("Missing home directory.".into());
     }
+    let _guard = GLOBAL_MCP_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gemini = home.join(".gemini");
     ensure_private_dir(&gemini, "Expected a ~/.gemini directory.")?;
     let config_dir = gemini.join("config");
     ensure_private_dir(&config_dir, "Expected a ~/.gemini/config directory.")?;
     let path = config_dir.join("mcp_config.json");
+    let existing_perms = fs::metadata(&path).ok().map(|m| m.permissions());
     let mut root = match fs::read(&path) {
         Ok(bytes) if bytes.iter().all(|b| b.is_ascii_whitespace()) => json!({}),
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
-            .map_err(|_| "Unable to read ~/.gemini/config/mcp_config.json.")?,
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(val) => val,
+            Err(err) => {
+                eprintln!(
+                    "Antigravity: {} contains malformed JSON ({err}); skipping browser MCP registration.",
+                    path.display(),
+                );
+                return Ok(());
+            }
+        },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(err) => return Err(err.into()),
     };
-    let root_obj = root
-        .as_object_mut()
-        .ok_or("Expected a JSON object in ~/.gemini/config/mcp_config.json.")?;
-    let servers = root_obj
+    let Some(root_obj) = root.as_object_mut() else {
+        eprintln!(
+            "Antigravity: {} is not a JSON object; skipping browser MCP registration.",
+            path.display(),
+        );
+        return Ok(());
+    };
+    let Some(servers) = root_obj
         .entry("mcpServers")
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .ok_or("Expected mcpServers to be a JSON object in ~/.gemini/config/mcp_config.json.")?;
+    else {
+        eprintln!(
+            "Antigravity: mcpServers in {} is not a JSON object; skipping browser MCP registration.",
+            path.display(),
+        );
+        return Ok(());
+    };
     let desired = json!({"command": exe, "args": ["mcp-browser"]});
     if let Some(existing) = servers.get(crate::browser_box::SERVER) {
         if existing == &desired {
@@ -558,6 +580,9 @@ fn install_global_browser_mcp(home: &Path, exe: &str) -> Result<(), Error> {
     let mut tmp = tempfile::NamedTempFile::new_in(&config_dir)?;
     serde_json::to_writer_pretty(&mut tmp, &root)?;
     tmp.flush()?;
+    if let Some(perms) = existing_perms {
+        tmp.as_file().set_permissions(perms)?;
+    }
     tmp.persist(path)?;
     Ok(())
 }
@@ -1994,6 +2019,29 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("plugin.json")).unwrap(), own);
         assert!(dir.join("skills.md").exists());
         assert_eq!(fs::read_to_string(&global_cfg).unwrap(), custom_mcp);
+    }
+
+    #[test]
+    fn malformed_global_mcp_config_is_skipped_and_existing_permissions_are_preserved() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("bot");
+        let home = scratch.path().join("home");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        let global_cfg = home.join(".gemini/config/mcp_config.json");
+
+        // Malformed JSON skips gracefully without failing launch or overwriting the file.
+        let malformed = "{ not valid json";
+        fs::write(&global_cfg, malformed).unwrap();
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        assert_eq!(fs::read_to_string(&global_cfg).unwrap(), malformed);
+
+        // Existing permissions are preserved when updating a valid config.
+        fs::write(&global_cfg, r#"{"mcpServers":{}}"#).unwrap();
+        fs::set_permissions(&global_cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        super::install_browser(&folder, Some(&home), "/opt/bin/swarmhub-herdr", true).unwrap();
+        let mode = fs::metadata(&global_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
     }
 
     #[test]

@@ -167,4 +167,19 @@ import Testing
         #expect(map[q3.id] == nil)
         #expect(map[a1First.id] == nil)
     }
+
+    @MainActor
+    @Test func awaitingAnswerIDsExcludesPreMigrationMessagesBeforeLatestReply() {
+        let oldUser = ChatMessage(role: .user, content: "Old pre-migration question")
+        let oldReply = ChatMessage(role: .assistant, content: "Old reply without replyToID")
+        let tailUser1 = ChatMessage(role: .user, content: "Recent question 1")
+        let tailUser2 = ChatMessage(role: .user, content: "Recent question 2")
+
+        let awaiting = ChatView.awaitingAnswerIDs([oldUser, oldReply, tailUser1, tailUser2])
+        #expect(!awaiting.contains(oldUser.id))
+        #expect(awaiting.contains(tailUser1.id))
+        #expect(awaiting.contains(tailUser2.id))
+        #expect(ChatView.awaitingAnswerIDs([oldUser, oldReply]).isEmpty)
+        #expect(ChatView.awaitingAnswerIDs([tailUser1]) == [tailUser1.id])
+    }
 }

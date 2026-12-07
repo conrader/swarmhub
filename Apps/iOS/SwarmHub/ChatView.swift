@@ -183,6 +183,7 @@ struct LineView: View, Equatable {
     let canDismissFailure: Bool
     let dismissFailure: ((String) -> Void)?
     let isHighlighted: Bool
+    let isAwaitingAnswer: Bool
     let canJump: Bool
     let onJump: ((Int) -> Void)?
     @State private var showsReview = false
@@ -190,7 +191,7 @@ struct LineView: View, Equatable {
 
     init(line: ChatLine, time: String = "", restoreText: String? = nil, restore: ((String) -> Void)? = nil,
          reviewed: Bool = false, review: (() -> Void)? = nil, dismissFailure: ((String) -> Void)? = nil,
-         isHighlighted: Bool = false, onJump: ((Int) -> Void)? = nil,
+         isHighlighted: Bool = false, isAwaitingAnswer: Bool = false, onJump: ((Int) -> Void)? = nil,
          choose: @escaping (String, ChatLine.Choices) -> Void) {
         self.line = line
         self.time = time
@@ -203,6 +204,7 @@ struct LineView: View, Equatable {
         self.canDismissFailure = dismissFailure != nil
         self.dismissFailure = dismissFailure
         self.isHighlighted = isHighlighted
+        self.isAwaitingAnswer = isAwaitingAnswer
         self.canJump = onJump != nil
         self.onJump = onJump
         self.choose = choose
@@ -217,6 +219,7 @@ struct LineView: View, Equatable {
             && lhs.canReview == rhs.canReview
             && lhs.canDismissFailure == rhs.canDismissFailure
             && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.isAwaitingAnswer == rhs.isAwaitingAnswer
             && lhs.canJump == rhs.canJump
     }
 
@@ -287,7 +290,7 @@ struct LineView: View, Equatable {
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("line.jumpToAnswer")
                         }
-                    } else if !line.pending && line.delivery == nil {
+                    } else if isAwaitingAnswer && !line.pending && line.delivery == nil {
                         Text("Waiting for answer")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)

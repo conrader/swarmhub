@@ -1049,6 +1049,7 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
         };
         db = reopened;
     }
+    let _ = crate::history::History::expire_stale_person_pending(&db);
     let person_waiting = crate::history::History::pending_person_messages(&db).unwrap_or_default();
     let waiting: Vec<Waiting> = ready_outbox(&db);
     drop(db);
@@ -1122,6 +1123,7 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
 /// Outbox items eligible to be typed now. Any bot with a waiting or delivering `person_pending`
 /// message is excluded so the person's message always preempts background/bot traffic.
 fn ready_outbox(db: &rusqlite::Connection) -> Vec<Waiting> {
+    let _ = crate::history::History::expire_stale_person_pending(db);
     db.prepare_cached(&format!(
         "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
                 o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES}
@@ -1164,6 +1166,7 @@ fn ready_outbox(db: &rusqlite::Connection) -> Vec<Waiting> {
 /// Returns `true` when the row settled (delivered or failed) and the desk should wake immediately.
 async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> bool {
     let claimed = w.history.db().is_ok_and(|db| {
+        let _ = crate::history::History::expire_stale_person_pending(&db);
         crate::history::History::claim_person_pending(&db, item.id).unwrap_or(false)
     });
     if !claimed {
@@ -1207,7 +1210,7 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         matches!(s.state.as_str(), "working" | "running" | "blocked")
     }) || agent
         .launch_key()
-        .is_some_and(|key| w.approvals.waits_on(key).unwrap_or(false));
+        .is_some_and(|key| w.approvals.waits_on(key).unwrap_or(true));
     if busy {
         release();
         return false;
@@ -1375,6 +1378,7 @@ async fn completion_command(
 
 async fn deliver_completion(w: &Workspace, item: &Waiting) {
     if w.history.db().is_ok_and(|db| {
+        let _ = crate::history::History::expire_stale_person_pending(&db);
         crate::history::History::has_person_pending_for_bot(&db, &item.bot).unwrap_or(false)
     }) {
         return;
@@ -1692,6 +1696,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if bot.sleeping { return Outcome::Later; }
     // A waiting person-priority message always preempts background/bot outbox delivery.
     if w.history.db().is_ok_and(|db| {
+        let _ = crate::history::History::expire_stale_person_pending(&db);
         crate::history::History::has_person_pending_for_bot(&db, &item.bot).unwrap_or(false)
     }) {
         return Outcome::Preempted;
