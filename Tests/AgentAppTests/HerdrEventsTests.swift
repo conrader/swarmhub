@@ -74,7 +74,7 @@ private let turn = HerdrClient.Turn(core: "c", address: "t1", createdMs: 5, afte
     var steered = HerdrTurnFollower(after: 0)
     steered.take(rows: [row(1, "task", "a"), row(2, "task", "b"), row(3, "reply", "first")])
     #expect(steered.judgeSaved(now: start) == .waiting && steered.drain() == [.partial("first")] && steered.wantsAgentNow)
-    #expect(steered.judgeSaved(now: start + .seconds(4)) == .waiting && steered.judgeSaved(now: start + .seconds(6)) == .reply("first"), "a steered message with no reply of its own ends the turn after a short wait")
+    #expect(steered.judgeSaved(now: start + .seconds(14)) == .waiting && steered.judgeSaved(now: start + .seconds(16)) == .reply("first"), "a steered message with no reply of its own ends the turn after the settle window")
     let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
     func agent(_ state: String) throws -> HerdrClient.Agent { try decoder.decode(HerdrClient.Agent.self, from: Data(#"{"address":"t1","created_ms":5,"name":"x","state":"live","template":"one","status":{"state":"\#(state)"}}"#.utf8)) }
     var twice = HerdrTurnFollower(after: 0)
@@ -191,6 +191,47 @@ private let turn = HerdrClient.Turn(core: "c", address: "t1", createdMs: 5, afte
         follower.take(rows: [row(12, "reply", "Done.")])
         #expect(follower.judgeSaved(now: now) == .reply("Done."))
         #expect(follower.judgeAgent(now: now + .seconds(1)) == .waiting)
+    }
+
+    @Test func aSteeredJournalTaskCountsTowardExpectedRepliesAndUsesFifteenSecondSettle() throws {
+        let start = ContinuousClock.now
+        var follower = HerdrTurnFollower(after: 10)
+        follower.take(rows: [
+            HerdrClient.Item(id: 11, kind: "task", text: "original", state: "sent"),
+            HerdrClient.Item(id: 12, kind: "task", text: "steered question", state: "sent", detail: "steer"),
+            HerdrClient.Item(id: 13, kind: "reply", text: "first answer", state: "received"),
+        ])
+        #expect(follower.judgeSaved(now: start) == .waiting)
+        #expect(follower.drain() == [.partial("first answer")])
+        #expect(follower.wantsAgentNow)
+        #expect(follower.judgeSaved(now: start + .seconds(14)) == .waiting)
+        // Agent resumes working for the steered turn: keeps waiting past 15s.
+        follower.take(agent: try agent("working"))
+        #expect(follower.judgeAgent(now: start + .seconds(14)) == .waiting)
+        #expect(follower.judgeSaved(now: start + .seconds(25)) == .waiting)
+        // Second reply arrives answering the steer: completes with both replies.
+        follower.take(rows: [HerdrClient.Item(id: 14, kind: "reply", text: "steered answer", state: "received")])
+        #expect(follower.judgeSaved(now: start + .seconds(26)) == .reply("first answer\n\nsteered answer"))
+    }
+
+    @Test func aSteeredTaskDoesNotClosePrematurelyWhileAgentIsStillWorking() throws {
+        let start = ContinuousClock.now
+        var follower = HerdrTurnFollower(after: 10)
+        follower.take(agent: try agent("working"))
+        follower.take(rows: [
+            HerdrClient.Item(id: 11, kind: "task", text: "steered into background turn", state: "sent", detail: "steer"),
+            HerdrClient.Item(id: 12, kind: "reply", text: "background wrap-up", state: "received"),
+        ])
+        #expect(follower.judgeSaved(now: start) == .waiting)
+        #expect(follower.judgeAgent(now: start + .seconds(10)) == .waiting)
+        #expect(follower.judgeSaved(now: start + .seconds(14)) == .waiting)
+        // Either a second reply arrives...
+        var withSecondReply = follower
+        withSecondReply.take(rows: [HerdrClient.Item(id: 13, kind: "reply", text: "direct answer", state: "received")])
+        #expect(withSecondReply.judgeSaved(now: start + .seconds(15)) == .reply("background wrap-up\n\ndirect answer"))
+        // ...or the agent finishes without a second reply.
+        follower.take(agent: try agent("done"))
+        #expect(follower.judgeSaved(now: start + .seconds(15)) == .reply("background wrap-up"))
     }
 }
 
