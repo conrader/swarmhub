@@ -244,7 +244,7 @@ struct MenuBarLabelView: View {
         AttentionObserving(cache: store.attentionCache) {
             let summary = MenuBarSummary.build(from: store)
             HStack(spacing: 3) {
-                Image(nsImage: MenuBarIcon.templateImage(hasAttention: summary.hasAttention && summary.attentionCount == 0))
+                Image(nsImage: MenuBarIcon.templateImage(hasAttention: false))
                     .renderingMode(.template)
                 if summary.attentionCount > 0 {
                     Text("\(summary.attentionCount)")
@@ -314,7 +314,9 @@ struct MenuBarMenuView: View {
 
     private func openMainWindow() {
         let existing = NSApp.orderedWindows.first { window in
-            window.title == AppConstants.name && (window.isVisible || window.isMiniaturized)
+            let isMain = window.identifier?.rawValue.hasPrefix(ContentView.windowID) == true
+                || window.title == AppConstants.name
+            return isMain && (window.isVisible || window.isMiniaturized)
         }
         if let existing {
             if existing.isMiniaturized { existing.deminiaturize(nil) }

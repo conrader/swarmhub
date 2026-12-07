@@ -162,7 +162,10 @@ struct WorkspaceApprovalReader: ViewModifier {
                         .task(id: target) { await refreshAttention(target) }
                         .onDisappear {
                             inboxes[target.id] = nil
-                            store.workspaceApprovalInboxes[target.id] = nil
+                            let configuredIDs = Set(store.herdrServers.map(\.id))
+                            if !configuredIDs.contains(target.id) {
+                                store.workspaceApprovalInboxes[target.id] = nil
+                            }
                             attention[target.id] = nil
                             readNames[target.id] = nil
                             checkingApprovals.remove(target.id)
@@ -215,6 +218,8 @@ struct WorkspaceApprovalReader: ViewModifier {
             }
             if inboxes[target.id] != inbox {
                 inboxes[target.id] = inbox
+            }
+            if store.workspaceApprovalInboxes[target.id] != inbox {
                 store.workspaceApprovalInboxes[target.id] = inbox
             }
             let busy = target.frequent || !inbox.requests.isEmpty

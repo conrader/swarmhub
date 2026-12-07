@@ -86,6 +86,7 @@ extension DockWindowDescriptor {
     private let reapplyIcon: @MainActor () -> Void
     private let shouldApply: @MainActor () -> Bool
     private var observers: [NSObjectProtocol] = []
+    private var lastObservedMode: DockIconMode?
     private(set) var appliedPolicy: NSApplication.ActivationPolicy?
 
     convenience init(defaults: UserDefaults = .standard, reapplyIcon: @escaping @MainActor () -> Void = {}) {
@@ -135,8 +136,15 @@ extension DockWindowDescriptor {
     func start() {
         guard observers.isEmpty else { return }
         let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: UserDefaults.didChangeNotification, object: defaults, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let mode = DockIconMode.current(defaults: self.defaults)
+                guard mode != self.lastObservedMode else { return }
+                self.refreshPolicy()
+            }
+        })
         let refreshNames: [Notification.Name] = [
-            UserDefaults.didChangeNotification,
             NSWindow.didBecomeKeyNotification,
             NSWindow.didBecomeMainNotification,
             NSWindow.didDeminiaturizeNotification,
@@ -163,6 +171,7 @@ extension DockWindowDescriptor {
     func refreshPolicy(excluding closingWindow: NSWindow? = nil) {
         guard shouldApply() else { return }
         let mode = DockIconMode.current(defaults: defaults)
+        lastObservedMode = mode
         let hasWindow = windowDescriptors(closingWindow).contains(where: \.isWorkspaceWindow)
         let desired = mode.activationPolicy(hasVisibleWorkspaceWindow: hasWindow)
         guard appliedPolicy != desired else { return }
