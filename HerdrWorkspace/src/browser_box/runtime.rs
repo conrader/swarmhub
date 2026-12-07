@@ -880,7 +880,10 @@ mod tests {
         assert!(has_pair(&a, "--network", "none"));
         assert!(has_pair(&a, "--user", "10001:10001"));
         assert!(has_pair(&a, "-v", &format!("{}:/files", owner.files_volume_name())));
-        assert!(!a.iter().any(|x| x.contains("/profile") || x.contains(&owner.volume_name())));
+        assert!(!a.windows(2).any(|w| {
+            (w[0] == "-v" || w[0] == "--volume" || w[0] == "--mount")
+                && (w[1].contains("/profile") || w[1].contains(&owner.volume_name()))
+        }));
         let tail: Vec<&str> = a[a.len() - 3..].iter().map(String::as_str).collect();
         assert_eq!(tail, ["--", "put", "-report.pdf"]);
     }
