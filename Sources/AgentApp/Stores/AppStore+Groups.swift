@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import UserNotifications
 
 /// One group send in progress. Stop sets `stopped`, so the members still waiting are skipped.
 @MainActor final class GroupRun {
@@ -301,11 +300,5 @@ extension AppStore {
             await self?.runGroupRound(group: group, run: run, token: token, recipients: recipients, images: images, trigger: message)
         }
         return true
-    }
-
-    func notifyIfNeeded(group: GroupChat, bot: Bot, message: String) {
-        guard !SilentReply.isSilent(message), Bundle.main.bundleIdentifier != nil, !group.isMuted, UserDefaults.standard.bool(forKey: "notifications"), let app = NSApp, !app.isActive else { return }
-        let content = UNMutableNotificationContent(); content.title = "\(bot.name) in \(group.name)"; content.body = String(message.prefix(140)); content.sound = .default
-        UNUserNotificationCenter.current().add(.init(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 }

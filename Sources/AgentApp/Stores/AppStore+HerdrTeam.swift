@@ -483,9 +483,20 @@ extension AppStore {
                            turns.scheduledGoals.insert(goal.id).inserted { goalCheck = true }
                         if checkReportedCompletion(in: bot, reply: row) { goalCheck = true }
                         if item.unread, !row.isSilent, !showsDirectChat(bot) { bot.unreadCount += 1 }
+                        let warningTone = metadata[TurnKey.tone] == "warning"
                         if item.kind == "said", item.unread || item.notify, ChoiceFallback.blocksWork(row.content) {
                             notifyBlockingCard(bot: bot, reply: row)
-                        } else if item.notify { notifyIfNeeded(bot: bot, message: row.content) }
+                        } else if let kind = NotificationClassifier.classifyTeamHistoryItem(
+                            kind: item.kind,
+                            code: item.code,
+                            text: item.text,
+                            notify: item.notify,
+                            isWarningTone: warningTone,
+                            isHelper: bot.promotedHelper != nil
+                        ) {
+                            let body = kind == .decision ? NotificationClassifier.decisionBody(from: row.content) : row.content
+                            notify(bot: bot, kind: kind, body: body)
+                        }
                         if item.kind == "said", !followup, createsHerdrBots(bot) { herdrReplyEnded(row, from: bot, finished: true) }
                         changed = true
                     }

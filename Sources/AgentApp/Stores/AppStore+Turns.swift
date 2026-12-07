@@ -257,8 +257,12 @@ extension AppStore {
             showSignIn(for: bot, in: conversation as? GroupChat, agent: agent, program: program)
         // A turn's failure belongs to its row: the footer (with Retry when it never left the Mac) and the warning line
         // below say it. It is kept in the recent errors list, never shown as an alert.
-        case .failedByAgent where alert: recordError(reason: .agent, bot: bot)
-        case .error(let error) where alert && !TransientNetwork.isTransient(error): recordError(reason: .send, bot: bot)
+        case .failedByAgent where alert:
+            recordError(reason: .agent, bot: bot)
+            notify(bot: bot, group: conversation as? GroupChat, kind: .failure, body: outcome.reason ?? "The agent reported a failure.")
+        case .error(let error) where alert && !TransientNetwork.isTransient(error):
+            recordError(reason: .send, bot: bot)
+            notify(bot: bot, group: conversation as? GroupChat, kind: .failure, body: error.localizedDescription)
         default: break
         }
         if warn, let reason = outcome.reason {
@@ -397,8 +401,13 @@ extension AppStore {
         // A new browser bot (the person chose it, or a new main bot holds it by default) comes with a notice the bot answers.
         if bot.backend == .herdr { Task { await refreshBrowserBoxBot(for: bot) } }
         // A question that blocks work alerts the person even where this bot's notifications are off.
-        if ChoiceFallback.blocksWork(reply.content) { notifyBlockingCard(bot: bot, reply: reply) }
-        else { notifyIfNeeded(bot: bot, message: displayLine(reply)) }
+        if ChoiceFallback.blocksWork(reply.content) {
+            notifyBlockingCard(bot: bot, reply: reply)
+        } else {
+            let kind = NotificationClassifier.classifyReply(reply.content, isHelper: bot.promotedHelper != nil)
+            let body = kind == .decision ? NotificationClassifier.decisionBody(from: reply.content) : displayLine(reply)
+            notify(bot: bot, kind: kind, body: body)
+        }
     }
 
     /// One attempt of a turn: the stream, and how it ended.
