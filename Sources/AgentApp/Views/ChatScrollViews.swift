@@ -5,6 +5,7 @@ import SwiftUI
 /// A chat opens in place: its page is mounted and scrolled to its destination before the first frame is drawn.
 @MainActor final class ChatViewport: ObservableObject {
     static let pageSize = 24
+    nonisolated static let bottomTolerance: CGFloat = 12
     enum Destination: Equatable { case latest, row(UUID, UnitPoint), archive(String) }
     private(set) var archivePage: GrokHistoryPage?
     private(set) var revision = 0
@@ -12,14 +13,12 @@ import SwiftUI
     private(set) var range = 0..<0
     private var conversation: UUID?
     private var walkthroughStart: UUID?
-    private var restoringArchive: String?
     private var order: [UUID] = []
     private var needsOpen = true
     /// The opening page is sized from estimated row heights; if the rows turn out shorter, it grows (rarely).
     private var fitting = false
     private var settled = false
     private var waitingForRow: UUID?
-    private var unreadOpening: UUID?
     /// The revision whose destination is already scrolled to, in the layout that measured it.
     private var placed: Int?
     private var proxy: (any ChatScrolling)?
@@ -35,28 +34,13 @@ import SwiftUI
             walkthroughStart = nil
             self.model = model
             conversation = id
-            // Unread replies open at the first of them; else the saved position, else the newest. Both are found by
-            // walking back from the newest row: unread replies and recent positions sit near the end of long chats.
-            // An unread reply that is not shown opens at the nearest earlier row.
-            // A pending send (e.g. answering an approval from Needs Attention) takes precedence over an unread
-            // opening anchor or saved scroll position: open directly at the newest page.
-            let pendingSend = model.hasPendingSend(id)
-            let takenUnread = model.takeUnreadOpening(id)
-            let unread = pendingSend ? nil : takenUnread.flatMap { opening in
-                order.lastIndex(of: opening.id)
-                    ?? (rows.count == order.count ? rows.lastIndex { $0.transcriptDate <= opening.date } : nil)
-            }
-            unreadOpening = unread.map { order[$0] }
-            restoringArchive = pendingSend ? nil : (unread == nil ? model.archivePositions[id] : nil)
-            let saved = pendingSend ? nil : (unread ?? model.positions[id].flatMap { order.lastIndex(of: $0) })
-            destination = saved.map { .row(order[$0], .top) } ?? .latest
+            _ = model.takeUnreadOpening(id)
+            destination = .latest
             placed = nil
             needsOpen = true
-            // The rows that fill the view, laid out once and scrolled to in that same layout (placeInLayout): the
-            // first frame is in place. A row opens at the top, so its page starts with it; the newest ends the page.
-            fitting = restoringArchive == nil
-            range = fitting ? openingPage(at: saved, rows: rows, viewport: model.viewportHeight)
-                : page(around: saved ?? order.count)
+            // Always mount the tail page ending at `order.count` (`hasLater == false`) and scroll to the newest.
+            fitting = true
+            range = openingPage(at: nil, rows: rows, viewport: model.viewportHeight)
         } else if self.order != order {
             let oldCount = range.count
             let first = range.first.map { self.order[$0] }
@@ -133,10 +117,15 @@ import SwiftUI
             move(to: .row(order[edge], .top), range: start..<min(order.count, start + Self.pageSize))
             return true
         }
-        if delta < 0, hasLater, let bottom = visible.bottom, bottom <= visible.height + 2 {
+        if delta < 0, hasLater, let bottom = visible.bottom, bottom <= visible.height + Self.bottomTolerance {
             let edge = range.upperBound - 1
-            let next = page(around: edge + 1)
-            move(to: .row(order[edge], .bottom), range: next)
+            let upper = min(order.count, edge + Self.pageSize)
+            if upper == order.count {
+                latest()
+            } else {
+                let start = max(0, edge - 4)
+                move(to: .row(order[edge], .bottom), range: start..<upper)
+            }
             return true
         }
         return false
@@ -144,7 +133,7 @@ import SwiftUI
 
     func reveal(_ request: ChatMessageLocation?, in store: AppStore) async {
         guard let conversation,
-              let target = request ?? restoringArchive.map({ ChatMessageLocation(conversation: conversation, imported: $0) }),
+              let target = request,
               target.conversation == conversation else { return }
         switch target.row {
         case .walkthrough(let id):
@@ -156,15 +145,14 @@ import SwiftUI
         case .imported(let key):
             let archive = store.grokHistory
             let page = await GrokHistoryPage.containing(key, cached: archive.loaded[target.conversation], url: archive.fileURL(for: target.conversation))
-            guard !Task.isCancelled, request == store.scrollTarget, target.conversation == self.conversation,
-                  request != nil || restoringArchive == key else { return }
+            guard !Task.isCancelled, request == store.scrollTarget, target.conversation == self.conversation else { return }
             if let page { showArchive(page) }
             else {
                 latest()
-                if request != nil { store.errorMessage = "This message is no longer in the imported history." }
+                store.errorMessage = "This message is no longer in the imported history."
             }
         }
-        if request != nil { store.scrollTarget = nil }
+        store.scrollTarget = nil
     }
 
     func showArchive(_ page: GrokHistoryPage) {
@@ -207,7 +195,6 @@ import SwiftUI
 
     private func move(to target: Destination, range: Range<Int>, archive: GrokHistoryPage? = nil) {
         objectWillChange.send()
-        restoringArchive = nil
         needsOpen = false
         fitting = false
         settled = false
@@ -222,7 +209,7 @@ import SwiftUI
     func position(proxy: any ChatScrolling) async {
         let request = revision
         await Task.yield()
-        guard !Task.isCancelled, request == revision, restoringArchive == nil else { return }
+        guard !Task.isCancelled, request == revision else { return }
         if beginOpening() { return }
         // Placed in the layout that measured it: scrolling again would only repeat it a frame later.
         if placed != request { switch destination {
@@ -253,7 +240,7 @@ import SwiftUI
     private func beginOpening() -> Bool {
         guard needsOpen, let conversation else { return false }
         needsOpen = false
-        if case .newest = model?.open(conversation, shown: order, unread: unreadOpening), destination != .latest {
+        if case .newest = model?.open(conversation, shown: order), destination != .latest {
             let tail = page(around: order.count)
             if range == tail {
                 destination = .latest
@@ -281,10 +268,14 @@ import SwiftUI
             self.waitingForRow = nil
             objectWillChange.send()
             revision += 1
-        } else if settled, follow, destination == .latest, !hasLater,
+        } else if follow, destination == .latest, !hasLater,
                   let conversation, model?.follows(conversation) == true,
                   frames.tailMovedOutOfView(since: previous) {
-            latest()
+            if let proxy {
+                proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
+            } else if settled {
+                latest()
+            }
         } else if settled { report() }
     }
 
@@ -318,7 +309,7 @@ import SwiftUI
     /// Scrolls to the destination in the layout that first measured its row, before that layout is drawn. The
     /// opening task would otherwise scroll a frame later: the chat drew at the top of its page first, then moved.
     private func placeInLayout(_ frames: ChatVisibleRows) -> Bool {
-        guard !settled, placed != revision, restoringArchive == nil, frames.height > 0, let proxy else { return false }
+        guard !settled, placed != revision, frames.height > 0, let proxy else { return false }
         switch destination {
         case .latest:
             guard frames.bottom != nil else { return false }
@@ -353,7 +344,7 @@ import SwiftUI
             guard let frame = visible.rows[id] else { return false }
             return frame.maxY > 0 && frame.minY < visible.height
         }
-        let bottom = !hasLater && visible.bottom.map { $0 <= visible.height + 2 && $0 >= 0 } == true
+        let bottom = !hasLater && visible.bottom.map { $0 <= visible.height + Self.bottomTolerance && $0 >= 0 } == true
         // Back at the newest by hand, after a found message or a page crossing: the chat follows its newest again.
         if bottom, destination != .latest { destination = .latest }
         guard let model else { return }
@@ -402,7 +393,7 @@ struct ChatVisibleRows: Equatable {
 
     func tailMovedOutOfView(since old: Self) -> Bool {
         guard height > 0, old.height > 0, let bottom, let start, let oldStart = old.start, let oldBottom = old.bottom,
-              bottom > height + 2 else { return false }
+              bottom > height + ChatViewport.bottomTolerance else { return false }
         // A wheel or scrollbar move translates both markers together. Text, media and
         // tool rows change their separation; opening composer controls shrinks the viewport.
         return bottom - start > oldBottom - oldStart + 0.5 || height < old.height - 0.5
@@ -474,9 +465,10 @@ struct HistoryPageButton: View {
 struct JumpToLatestButton: View {
     @ObservedObject var scroll: ChatScrollModel
     let conversationID: UUID
+    var hasLater: Bool = false
     let action: () -> Void
     var body: some View {
-        if let label = scroll.jumpLabel(conversationID) {
+        if let label = scroll.jumpLabel(conversationID) ?? (hasLater ? "Jump to latest" : nil) {
             Button(action: action) {
                 ViewThatFits(in: .horizontal) {
                     Label(label, systemImage: "arrow.down").fixedSize()

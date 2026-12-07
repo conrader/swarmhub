@@ -37,8 +37,8 @@ func mountedRichChatSwitch() async throws {
     }
     store.bots = bots
     store.showInfo = true
-    let destinations = [bots[0].messages.last!.id, bots[1].messages[16].id]
-    store.chatScroll.saw(bots[1].id, top: destinations[1], atBottom: false)
+    let destinations = [bots[0].messages.last!.id, bots[1].messages.last!.id]
+    store.chatScroll.saw(bots[1].id, top: bots[1].messages[16].id, atBottom: false)
     store.open(bots[0], remember: false)
     let size = CGSize(width: 1280, height: 760)
     let host = NSHostingView(rootView: ContentView().environmentObject(store)
