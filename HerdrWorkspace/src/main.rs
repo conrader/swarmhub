@@ -34,6 +34,7 @@ mod file_preview;
 mod first_time;
 mod gemini_agent;
 mod antigravity_agent;
+mod antigravity_reaper;
 mod github_project;
 mod grok_import;
 mod group_forms;
@@ -312,6 +313,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("SwarmHub agent access to GitHub is unavailable: {error}");
     }
     helpers::start_serving(workspace.clone());
+    let startup_metrics = workspace.clone();
+    tokio::spawn(async move {
+        session_metrics::reconcile_startup(&startup_metrics).await;
+    });
     browser_box::start_serving(workspace.clone());
     tokio::spawn(ci_push::deliver(workspace.history.clone()));
     tokio::spawn(alerts::deliver(workspace.history.clone()));

@@ -86,7 +86,7 @@ pub(crate) const UNREGISTERED: &str =
     "This terminal is not a SwarmHub agent session, so it has no helpers. Do the task yourself.";
 const NESTED: &str = "Helpers cannot start helpers. Do the task yourself, or say in your answer that it should be split.";
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
-const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. Never end a turn with an interim status or \"waiting\" message while background commands or async tasks are still running; wait for them to finish first, and answer only when the whole task is done and nothing is left running in the background (you are stopped soon after you answer).";
+const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. Never end a turn with an interim status or \"waiting\" message while background commands or async tasks are still running; wait for them to finish first, and answer only when the whole task is done and nothing is left running in the background (you are stopped soon after you answer).\nNever poll `manage_task` in a loop on running commands.\nInstead, set `NotificationTimeoutSeconds` / `WaitMsBeforeAsync` (or run synchronously in one command) and wait for completion.";
 
 /// One line from `swarmhub-herdr helper …` to the workspace. The launch key says which agent is asking.
 #[derive(Serialize, Deserialize)]
@@ -2096,5 +2096,13 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn helper_brief_includes_anti_polling_directive() {
+        assert!(core::validate_task(BRIEF).is_ok());
+        assert!(BRIEF.contains("manage_task"));
+        assert!(BRIEF.contains("NotificationTimeoutSeconds"));
+        assert!(BRIEF.contains("WaitMsBeforeAsync"));
     }
 }

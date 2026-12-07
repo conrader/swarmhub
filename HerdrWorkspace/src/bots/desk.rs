@@ -826,11 +826,11 @@ struct Waiting {
 }
 
 /// A notice typed as a section of another's task.
-struct Merged {
-    id: i64,
-    text: String,
+pub(super) struct Merged {
+    pub(super) id: i64,
+    pub(super) text: String,
     /// A job or helper outcome: it needs a turn of its own and is not typed into a working agent.
-    outcome: bool,
+    pub(super) outcome: bool,
 }
 
 /// Which waiting rows are notices that share one task: job wakes, helper follow-ups and SwarmHub notes. Messages,
@@ -845,6 +845,15 @@ const SECTION: &str = "\n\n---\n\n";
 /// The notices queued right behind `carrier` that can share its task: the run of mergeable rows that are ready
 /// to type, up to the first row that is not (FIFO order stays as it was).
 fn mergeable_behind(db: &rusqlite::Connection, bot: &str, carrier: i64) -> rusqlite::Result<Vec<Merged>> {
+    mergeable_behind_at(db, bot, carrier, now())
+}
+
+pub(super) fn mergeable_behind_at(
+    db: &rusqlite::Connection,
+    bot: &str,
+    carrier: i64,
+    at: i64,
+) -> rusqlite::Result<Vec<Merged>> {
     let rows = db
         .prepare_cached(&format!(
             "SELECT o.id,o.text,o.cause='outcome',
@@ -854,7 +863,7 @@ fn mergeable_behind(db: &rusqlite::Connection, bot: &str, carrier: i64) -> rusql
              LEFT JOIN helper_followups f ON f.outbox=o.id
              WHERE u.bot=?1 AND u.id>?2 ORDER BY u.id LIMIT 64"
         ))?
-        .query_map(params![bot, carrier, now()], |row| {
+        .query_map(params![bot, carrier, at], |row| {
             Ok((Merged { id: row.get(0)?, text: row.get(1)?, outcome: row.get(2)? }, row.get::<_, bool>(3)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2242,8 +2251,18 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
         }
     }
 
-    // Project servers, every third look.
+    // Project servers, idle Antigravity reaping, and stale session_metrics reconciliation, every third look.
     if seen.round.is_multiple_of(3) {
+        crate::antigravity_reaper::reap_idle(w, &hello.core.id, &agents).await;
+        if let Err(error) = crate::session_metrics::reconcile_stale_rows(
+            &w.history,
+            Some(hello.core.id.as_str()),
+            Some(agents.as_slice()),
+            Some(&w.drafts),
+            at,
+        ) {
+            eprintln!("Could not reconcile stale session_metrics: {error:?}");
+        }
         let with_projects = crate::projects::names_by_machine(&w.history).unwrap_or_default();
         if !with_projects.is_empty()
             && let Ok(machines) = w.core.machines().await
