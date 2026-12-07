@@ -116,16 +116,45 @@ extension AppStore {
                 sendQueuedNextMessage()
             }
         }
-        let outcome: HerdrDeliveryReceipt.Outcome
+        let client = herdrClient(for: server)
+        var outcome: HerdrDeliveryReceipt.Outcome
         guard current() else { return false }
         do {
-            outcome = try await receipt.read(from: herdrClient(for: server))
+            outcome = try await receipt.read(from: client)
         } catch HerdrClient.Failure.http(let code, _) where code == 404 || code == 410 {
             outcome = .unresolved
         } catch {
             return !Task.isCancelled && current()
         }
         guard current() else { return false }
+        if case .waiting = outcome {
+            let workspace: HerdrClient.Workspace
+            do {
+                workspace = try await client.workspace()
+            } catch {
+                return !Task.isCancelled && current()
+            }
+            guard current() else { return false }
+            let sessionDead = workspace.core.map { core in
+                core != receipt.core || !workspace.agents.contains {
+                    $0.address == receipt.address && $0.createdMs == receipt.createdMs && $0.isLive
+                }
+            } ?? false
+            if sessionDead {
+                // Re-read history once to avoid a race where the reply landed right as the session exited.
+                do {
+                    outcome = try await receipt.read(from: client)
+                } catch HerdrClient.Failure.http(let code, _) where code == 404 || code == 410 {
+                    outcome = .unresolved
+                } catch {
+                    return !Task.isCancelled && current()
+                }
+                guard current() else { return false }
+                if case .waiting = outcome {
+                    outcome = .unresolved
+                }
+            }
+        }
         switch outcome {
         case .waiting: return true
         case .unresolved: break
