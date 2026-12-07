@@ -41,6 +41,7 @@ pub(crate) mod retired;
 mod routes;
 pub(crate) mod rules;
 pub(crate) mod subtasks;
+pub(crate) mod turn_guard;
 
 pub(crate) use cli::Ask;
 pub(crate) use desk::{answer, ended_at_prompt, session_ended, start_serving, stopped_agent};
