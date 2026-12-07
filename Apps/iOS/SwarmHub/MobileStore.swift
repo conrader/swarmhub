@@ -12,8 +12,12 @@ import SwiftUI
     var browserBot: String?
     var missions: [String: Mission] = [:]
     var approvals: [Approvals.Pending] = []
+    private(set) var liveSteps: [String: [TodoStep]] = [:]
+    private(set) var fleetTodos = FleetTodosSnapshot()
     var problem: String?
     var approvalsProblem: String?
+    var fleetTodosProblem: String?
+    var pendingBotNavigation: String?
     var refreshing = false
     private(set) var serverVersion: String?
     struct HeldBurst: Identifiable, Equatable, Sendable {
@@ -89,8 +93,12 @@ import SwiftUI
         browserBot = nil
         missions = [:]
         approvals = []
+        liveSteps = [:]
+        fleetTodos = FleetTodosSnapshot()
         problem = nil
         approvalsProblem = nil
+        fleetTodosProblem = nil
+        pendingBotNavigation = nil
         serverVersion = nil
         layout = nil
         avatars = [:]
@@ -327,6 +335,7 @@ import SwiftUI
             async let agents = api.workspace(codejobs: true)
             async let arrangement = api.layout()
             async let holder = api.browserBot()
+            async let todos = api.fleetTodos()
 
             let found = try await directory
             guard current() else { return }
@@ -370,6 +379,7 @@ import SwiftUI
 
             // An older server without the route: nobody wears the globe.
             let nextBrowserBot = (try? await holder)?.bot
+            let nextFleetTodos = try? await todos
 
             let nextWorkspace = try? await agents
             let nextHelperLists: [String: HelperList]?
@@ -392,6 +402,10 @@ import SwiftUI
             if let nextMissions, missions != nextMissions { missions = nextMissions }
             if layoutUpdated, layout != nextLayout { layout = nextLayout }
             if browserBot != nextBrowserBot { browserBot = nextBrowserBot }
+            if let nextFleetTodos {
+                if fleetTodos != nextFleetTodos { fleetTodos = nextFleetTodos }
+                if fleetTodosProblem != nil { fleetTodosProblem = nil }
+            }
             if let nextWorkspace, workspace != nextWorkspace { workspace = nextWorkspace }
             if let nextHelperLists, helperLists != nextHelperLists { helperLists = nextHelperLists }
             rebuildListSnapshot(now: .now)
@@ -1078,5 +1092,56 @@ import SwiftUI
             _ = await missionPage(bot, in: connection)
             return nil
         } catch { return error.localizedDescription }
+    }
+
+    // MARK: Todos
+
+    func refreshLiveSteps(for bot: Bot, in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
+        guard let session = chats[bot.id]?.session ?? liveSession(of: bot, in: workspace) else {
+            if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
+            return
+        }
+        do {
+            let preview = try await api.draftPreview(session)
+            guard !Task.isCancelled, connection == connectionID else { return }
+            if preview.steps.isEmpty {
+                if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
+            } else if liveSteps[bot.id] != preview.steps {
+                liveSteps[bot.id] = preview.steps
+            }
+        } catch WorkspaceAPI.Failure.http(404, _) {
+            guard !Task.isCancelled, connection == connectionID else { return }
+            if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
+        } catch {
+            // Keep last known steps on transient poll failure.
+        }
+    }
+
+    func refreshFleetTodos(in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
+        do {
+            let next = try await api.fleetTodos()
+            guard !Task.isCancelled, connection == connectionID else { return }
+            if fleetTodos != next { fleetTodos = next }
+            if fleetTodosProblem != nil { fleetTodosProblem = nil }
+        } catch {
+            guard !Task.isCancelled, connection == connectionID else { return }
+            let message = error.localizedDescription
+            if fleetTodosProblem != message { fleetTodosProblem = message }
+        }
+    }
+
+    func closePromise(_ promise: FleetTodosSnapshot.Promise, in connection: UUID) async {
+        guard let api = api(for: connection) else { return }
+        do {
+            try await api.closePromise(botID: promise.botId, promiseID: promise.id, state: "done")
+            guard connection == connectionID else { return }
+            fleetTodos.promises.removeAll { $0.id == promise.id && $0.botId == promise.botId }
+            if fleetTodosProblem != nil { fleetTodosProblem = nil }
+        } catch {
+            guard connection == connectionID else { return }
+            fleetTodosProblem = error.localizedDescription
+        }
     }
 }

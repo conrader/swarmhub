@@ -70,6 +70,9 @@ struct ChatView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if connection == store.connectionID, let steps = store.liveSteps[bot.id], !steps.isEmpty {
+                LiveChecklistView(steps: steps)
+            }
             composer
         }
         .onAppear {
@@ -142,6 +145,12 @@ struct ChatView: View {
             while !Task.isCancelled {
                 await store.loadChat(bot, in: connection)
                 try? await Task.sleep(for: .seconds(chat.sending ? 2 : 4))
+            }
+        }
+        .task(id: chat.session) {
+            while !Task.isCancelled {
+                await store.refreshLiveSteps(for: bot, in: connection)
+                try? await Task.sleep(for: .seconds(3))
             }
         }
     }
