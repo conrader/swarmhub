@@ -242,6 +242,114 @@ empty,https://empty.test/,someone,,
     #expect(rows.count == 1)
 }
 
+// MARK: Browser Box files
+
+@Test func browserBoxFilesClientRoundTripAndEncoding() async throws {
+    let payload = Data([0x25, 0x50, 0x44, 0x46, 0x00, 0xFF, 0x10])
+    let fileName = "faktura #1 + zażółć.pdf"
+    let encoded = HerdrClient.encodedBoxFileName(fileName)
+    #expect(!encoded.contains("#") && !encoded.contains("+") && !encoded.contains(" ") && encoded.allSatisfy(\.isASCII))
+
+    let (c, host) = client { request -> (Int, Any) in
+        let urlString = request.url?.absoluteString ?? ""
+        if request.httpMethod == "GET", request.url?.path == botPath + "/files" {
+            return (200, [
+                "files": [["name": fileName, "size": payload.count, "modified_ms": 1_700_000_000_000]],
+                "total_bytes": payload.count,
+                "max_file_bytes": 52_428_800,
+                "max_total_bytes": 536_870_912,
+            ])
+        }
+        if request.httpMethod == "POST", urlString.contains("/files?name=\(encoded)") {
+            return (200, ["name": fileName, "size": request.bodyData?.count ?? 0, "modified_ms": 1_700_000_000_000])
+        }
+        if request.httpMethod == "GET", urlString.hasSuffix("/files/\(encoded)") {
+            return (200, payload)
+        }
+        if request.httpMethod == "DELETE", urlString.hasSuffix("/files/\(encoded)") {
+            return (200, ["deleted": true])
+        }
+        return (404, Data())
+    }
+
+    let uploaded = try await c.uploadBrowserBoxFile(bot: bot, name: fileName, data: payload)
+    #expect(uploaded.name == fileName && uploaded.size == Int64(payload.count))
+    let listed = try await c.browserBoxFiles(bot: bot)
+    #expect(listed.files.map(\.name) == [fileName] && listed.totalBytes == Int64(payload.count))
+    let downloaded = try await c.downloadBrowserBoxFile(bot: bot, name: fileName)
+    #expect(downloaded == payload)
+    try await c.deleteBrowserBoxFile(bot: bot, name: fileName)
+
+    let uploadReq = try #require(MockHTTPProtocol.recorded(host).first)
+    #expect(uploadReq.value(forHTTPHeaderField: "Content-Type") == "application/octet-stream")
+    #expect(uploadReq.bodyData == payload)
+
+    let (older, _) = client { _ in (404, Data()) }
+    await #expect(throws: BrowserBox.Failure.filesUnsupported) { try await older.browserBoxFiles(bot: bot) }
+}
+
+@MainActor @Test func browserBoxModelHandlesFilesAndDegradesOnOlderServers() async throws {
+    let (olderClient, _) = client { _ in (404, Data()) }
+    let olderModel = BrowserBoxModel(bot: bot)
+    olderModel.client = { olderClient }
+    await olderModel.refreshFiles()
+    #expect(!olderModel.filesSupported && olderModel.filesProblem == nil)
+
+    let payload = Data("hello-box".utf8)
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let source = tmpDir.appendingPathComponent("note.txt")
+    let destination = tmpDir.appendingPathComponent("saved.txt")
+    try payload.write(to: source)
+
+    let box = LockBox<[String: Data]>([:])
+    let (c, _) = client { request -> (Int, Any) in
+        if request.httpMethod == "GET", request.url?.path == botPath + "/files" {
+            let items = box.withLock { store in
+                store.map { ["name": $0.key, "size": $0.value.count, "modified_ms": 1_700_000_000_000] as [String: Any] }
+            }
+            let total = box.withLock { $0.values.reduce(0) { $0 + $1.count } }
+            return (200, ["files": items, "total_bytes": total, "max_file_bytes": 52_428_800, "max_total_bytes": 536_870_912])
+        }
+        if request.httpMethod == "POST", request.url?.path == botPath + "/files",
+           let name = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "name" })?.value {
+            let data = request.bodyData ?? Data()
+            box.withLock { $0[name] = data }
+            return (200, ["name": name, "size": data.count, "modified_ms": 1_700_000_000_000])
+        }
+        if request.httpMethod == "GET", let name = request.url?.lastPathComponent,
+           let data = box.withLock({ $0[name] }) {
+            return (200, data)
+        }
+        if request.httpMethod == "DELETE", let name = request.url?.lastPathComponent {
+            box.withLock { _ = $0.removeValue(forKey: name) }
+            return (200, ["deleted": true])
+        }
+        return (404, ["error": "That file is not in the Browser Box."])
+    }
+
+    let model = BrowserBoxModel(bot: bot)
+    model.client = { c }
+    await model.uploadFiles([source])
+    #expect(model.files.map(\.name) == ["note.txt"])
+    let file = try #require(model.files.first)
+    await model.downloadFile(file, to: destination)
+    #expect(try Data(contentsOf: destination) == payload)
+    await model.deleteFile(file)
+    #expect(model.files.isEmpty)
+}
+
+private final class LockBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ value: T) { self.value = value }
+    func withLock<R>(_ body: (inout T) -> R) -> R {
+        lock.lock(); defer { lock.unlock() }
+        return body(&value)
+    }
+}
+
 // MARK: The viewer in WebKit
 
 /// The bundled page and noVNC load in a real web view: a ticket to a port nobody listens on ends as a closed

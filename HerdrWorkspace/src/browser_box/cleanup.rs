@@ -80,6 +80,35 @@ pub(super) fn begin(
     Ok(())
 }
 
+/// Record which Docker daemon owns a bot's persistent files volume without marking a container cleanup pending.
+pub(super) fn record_volume_daemon(data: &Path, bot: &str, daemon: &str) -> Result<(), String> {
+    let conn = db(data)?;
+    if let Some(existing) = conn
+        .query_row(
+            "SELECT daemon FROM browser_box_cleanup WHERE bot=?1",
+            [bot],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(error)?
+    {
+        if existing != daemon {
+            return Err(
+                "This bot has browser resources on another Docker daemon. Reconnect that daemon to use its files."
+                    .into(),
+            );
+        }
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO browser_box_cleanup(bot,daemon,active,pending,remove_network,remove_profile)
+         VALUES(?1,?2,0,0,0,0)",
+        params![bot, daemon],
+    )
+    .map_err(error)?;
+    Ok(())
+}
+
 pub(super) fn started(data: &Path, bot: &str) -> Result<(), String> {
     let changed = db(data)?
         .execute(

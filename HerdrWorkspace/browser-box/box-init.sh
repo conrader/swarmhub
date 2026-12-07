@@ -38,6 +38,9 @@ LANGUAGE="${LANGUAGE//,/:}"
 export LANG="${SWARMHUB_LANG//-/_}.UTF-8"
 
 mkdir -p /tmp/.X11-unix "$HOME" 2>/dev/null || true
+if [ -d /files ]; then
+  ln -sfn /files "$HOME/Downloads" 2>/dev/null || true
+fi
 cookie="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 rm -f "$XAUTHORITY"
 xauth -f "$XAUTHORITY" add :1 . "$cookie"
@@ -96,15 +99,20 @@ CHROME_FLAGS=(
   --lang="$SWARMHUB_LANG"
   --accept-lang="$SWARMHUB_ACCEPT_LANGUAGES"
 )
-# The languages pages are told (navigator.languages, Accept-Language) live in the profile once it
-# exists, so they are written there before each start; Chrome keeps the rest of the file.
+# The languages pages are told (navigator.languages, Accept-Language) and the persistent /files
+# download/upload folder live in the profile once it exists, so they are written there before each start.
 set_languages() {
-  node - "$SWARMHUB_ACCEPT_LANGUAGES" <<'JS' || echo "box-init: could not set the profile's languages" >&2
+  node - "$SWARMHUB_ACCEPT_LANGUAGES" <<'JS' || echo "box-init: could not set the profile's preferences" >&2
 const fs = require("fs");
 const file = "/profile/Default/Preferences";
 let prefs = {};
 try { prefs = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { if (e.code !== "ENOENT") process.exit(1); }
 prefs.intl = { ...(prefs.intl || {}), accept_languages: process.argv[2], selected_languages: process.argv[2] };
+if (fs.existsSync("/files")) {
+  prefs.download = { ...(prefs.download || {}), default_directory: "/files", prompt_for_download: false };
+  prefs.savefile = { ...(prefs.savefile || {}), default_directory: "/files" };
+  prefs.selectfile = { ...(prefs.selectfile || {}), last_directory: "/files" };
+}
 fs.mkdirSync("/profile/Default", { recursive: true });
 fs.writeFileSync(file + ".swarmhub", JSON.stringify(prefs));
 fs.renameSync(file + ".swarmhub", file);

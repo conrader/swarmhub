@@ -401,3 +401,102 @@ async fn the_person_gives_the_browser_to_another_bot_and_back() {
     assert_eq!((code, back["bot"].clone()), (200, json!(rig.bot)));
     assert_eq!(crate::browser_box::settings(&data).bot, None);
 }
+
+#[tokio::test]
+async fn browser_box_files_round_trip_and_validation() {
+    let r = rig("files-bot", true).await;
+    let base = format!("http://127.0.0.1:{}/api/browser-boxes/{}/files", r.port, r.bot);
+
+    // Empty initially (no files volume yet).
+    let (status, empty) = r.get(&format!("/api/browser-boxes/{}/files", r.bot)).await;
+    assert_eq!(status, 200);
+    assert_eq!(empty["files"], json!([]));
+
+    // Upload binary content (non-UTF-8 bytes must survive intact).
+    let origin = format!("http://127.0.0.1:{}", r.port);
+    let payload: Vec<u8> = vec![0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0xfe, 0x10, 0x89];
+    let upload = r
+        .http
+        .post(format!("{base}?name=invoice%202026.pdf"))
+        .bearer_auth(TOKEN)
+        .header("Origin", &origin)
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), 200);
+    let created: Value = serde_json::from_slice(&upload.bytes().await.unwrap()).unwrap();
+    assert_eq!(created["name"], "invoice 2026.pdf");
+    assert_eq!(created["size"], payload.len());
+
+    // List now shows the uploaded file.
+    let (status, listed) = r.get(&format!("/api/browser-boxes/{}/files", r.bot)).await;
+    assert_eq!(status, 200);
+    assert_eq!(listed["files"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["files"][0]["name"], "invoice 2026.pdf");
+    assert_eq!(listed["total_bytes"], payload.len());
+
+    // Download returns exact binary bytes with safe headers.
+    let download = r
+        .http
+        .get(format!("{base}/invoice%202026.pdf"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), 200);
+    assert_eq!(
+        download.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(
+        download
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("attachment;"))
+    );
+    assert_eq!(download.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Invalid file names are rejected with 400.
+    for bad in ["..", ".swarmhub-tmp-abc", "a/b.txt"] {
+        let resp = r
+            .http
+            .post(format!("{base}?name={bad}"))
+            .bearer_auth(TOKEN)
+            .header("Origin", &origin)
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "expected 400 for {bad}");
+    }
+
+    // Delete removes the file, and downloading it afterwards returns 404.
+    let del = r
+        .http
+        .delete(format!("{base}/invoice%202026.pdf"))
+        .bearer_auth(TOKEN)
+        .header("Origin", &origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200);
+    let missing = r
+        .http
+        .get(format!("{base}/invoice%202026.pdf"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    // Unknown bot returns 404; disabled server returns 409.
+    assert_eq!(
+        r.get("/api/browser-boxes/00000000-0000-0000-0000-000000000000/files").await.0,
+        404
+    );
+    let off = rig("files-off", false).await;
+    let (status, answer) = off.get(&format!("/api/browser-boxes/{}/files", off.bot)).await;
+    assert_eq!((status, answer["error"].as_str()), (409, Some("The browser box is off on this server.")));
+}

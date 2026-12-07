@@ -10,6 +10,8 @@ use std::{
 
 /// The password import, run by `node -e` in a one-off container (`Runtime::import_logins`).
 const IMPORT_LOGINS: &str = include_str!("import_logins.js");
+/// Persistent `/files` volume operations, run by `node -e` in a one-off container (`Runtime::files_op`).
+const FILES_OP: &str = include_str!("files_op.js");
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 pub(crate) enum Kind {
@@ -454,6 +456,13 @@ impl Runtime {
         args
     }
 
+    pub(super) fn files_volume_create(&self, owner: &Owner) -> Vec<OsString> {
+        let mut args = os(&["volume", "create", "--driver", "local"]);
+        args.extend(owner.labels("files"));
+        args.push(owner.files_volume_name().into());
+        args
+    }
+
     /// Step 1 of a start: the door on the default network, publishing only loopback.
     pub(crate) fn create_door(&self, owner: &Owner, image: &str, deny: &[String]) -> Vec<OsString> {
         let mut args = os(&["create", "--name"]);
@@ -535,6 +544,8 @@ impl Runtime {
             "-v",
         ]));
         args.push(format!("{}:/profile", owner.volume_name()).into());
+        args.push("-v".into());
+        args.push(format!("{}:/files", owner.files_volume_name()).into());
         for item in locale.env() {
             args.push("-e".into());
             args.push(item.into());
@@ -566,6 +577,40 @@ impl Runtime {
         ]);
         args.push(format!("{}:/profile", owner.volume_name()).into());
         args.extend(os(&["--entrypoint", "node", image, "--no-warnings", "-e", IMPORT_LOGINS]));
+        args
+    }
+
+    /// A one-off container from the box image that manages files in the bot's `/files` volume
+    /// (`files_op.js`): ONLY the files volume (never `/profile`), no network, the box's user.
+    pub(crate) fn files_op(
+        &self,
+        owner: &Owner,
+        image: &str,
+        op: &str,
+        name: Option<&str>,
+    ) -> Vec<OsString> {
+        let mut args = os(&[
+            "run",
+            "--rm",
+            "-i",
+            "--network",
+            "none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:size=16m",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "10001:10001",
+            "-v",
+        ]);
+        args.push(format!("{}:/files", owner.files_volume_name()).into());
+        args.extend(os(&["--entrypoint", "node", image, "--no-warnings", "-e", FILES_OP, "--", op]));
+        if let Some(name) = name {
+            args.push(name.into());
+        }
         args
     }
 
@@ -633,6 +678,15 @@ impl Runtime {
         self.exec_full(args, Vec::new(), Some(input)).await
     }
 
+    /// Like `exec_with_input`, preserving raw binary stdout bytes (used for Browser Box file downloads).
+    pub(crate) async fn exec_bytes(
+        &self,
+        args: Vec<OsString>,
+        input: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, String> {
+        self.exec_bytes_full(args, Vec::new(), input).await
+    }
+
     /// Starts a long-running command (`run_chrome_tool`) with its stdin and stdout piped and stderr dropped,
     /// on the same Docker endpoint as `exec`. Dropping the child kills the CLI; a `run -i` container outlives
     /// that, so the caller removes it too.
@@ -657,6 +711,16 @@ impl Runtime {
         env: Vec<(OsString, OsString)>,
         input: Option<Vec<u8>>,
     ) -> Result<String, String> {
+        let bytes = self.exec_bytes_full(args, env, input).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn exec_bytes_full(
+        &self,
+        args: Vec<OsString>,
+        env: Vec<(OsString, OsString)>,
+        input: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, String> {
         let action = args.first().and_then(|a| a.to_str()).unwrap_or("");
         let limit = Duration::from_secs(match action {
             "pull" => 15 * 60,
@@ -679,23 +743,33 @@ impl Runtime {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = spawn_retrying(command).await.map_err(|e| e.to_string())?;
-        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-            use tokio::io::AsyncWriteExt;
-            // Written before waiting: the import reads all of stdin before it writes anything back.
-            tokio::time::timeout(limit, async {
-                stdin.write_all(&input).await?;
-                stdin.shutdown().await
-            })
-            .await
-            .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?
-            .map_err(|e| e.to_string())?;
-        }
-        let out = tokio::time::timeout(limit, child.wait_with_output())
-            .await
-            .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?
-            .map_err(|e| e.to_string())?;
+        let stdin = child.stdin.take();
+        let out = tokio::time::timeout(limit, async {
+            let write_fut = async {
+                if let (Some(input), Some(mut stdin)) = (input, stdin) {
+                    use tokio::io::AsyncWriteExt;
+                    // Ignore BrokenPipe so an early-exiting helper's stderr error is still collected.
+                    if let Err(e) = stdin.write_all(&input).await
+                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(e);
+                    }
+                    let _ = stdin.shutdown().await;
+                }
+                Ok::<(), std::io::Error>(())
+            };
+            let (write_res, out_res) = tokio::join!(write_fut, child.wait_with_output());
+            let out = out_res?;
+            if out.status.success() {
+                write_res?;
+            }
+            Ok::<_, std::io::Error>(out)
+        })
+        .await
+        .map_err(|_| format!("Docker command timed out after {} seconds.", limit.as_secs()))?
+        .map_err(|e| e.to_string())?;
         if out.status.success() {
-            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            return Ok(out.stdout);
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         Err(match stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
@@ -791,10 +865,27 @@ mod tests {
             "--tmpfs",
             "/home/browser:uid=10001,gid=10001,mode=0700,size=64m"
         ));
+        assert!(has_pair(&a, "-v", &format!("{}:/profile", owner.volume_name())));
+        assert!(has_pair(&a, "-v", &format!("{}:/files", owner.files_volume_name())));
         assert!(!a.iter().any(|x| x == "-p" || x == "--publish" || x == "--privileged"));
         assert!(!a.iter().any(|x| x.contains("/var/run")));
         assert_eq!(a.last().unwrap(), IMG);
         assert_eq!(a.iter().filter(|x| *x == "--network").count(), 1);
+    }
+
+    #[test]
+    fn files_op_mounts_only_files_volume_and_never_profile() {
+        let owner = owner();
+        let a = strs(&rt(Kind::Docker).files_op(&owner, IMG, "put", Some("-report.pdf")));
+        assert!(has_pair(&a, "--network", "none"));
+        assert!(has_pair(&a, "--user", "10001:10001"));
+        assert!(has_pair(&a, "-v", &format!("{}:/files", owner.files_volume_name())));
+        assert!(!a.windows(2).any(|w| {
+            (w[0] == "-v" || w[0] == "--volume" || w[0] == "--mount")
+                && (w[1].contains("/profile") || w[1].contains(&owner.volume_name()))
+        }));
+        let tail: Vec<&str> = a[a.len() - 3..].iter().map(String::as_str).collect();
+        assert_eq!(tail, ["--", "put", "-report.pdf"]);
     }
 
     #[test]

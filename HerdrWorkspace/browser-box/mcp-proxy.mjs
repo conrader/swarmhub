@@ -10,9 +10,12 @@
 // narration is active.
 
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+const TEMP_PREFIX = ".swarmhub-tmp-";
 
 export const EXTRA_TOOLS = [
   {
@@ -62,7 +65,115 @@ export const EXTRA_TOOLS = [
       openWorldHint: false,
     },
   },
+  {
+    name: "browser_list_files",
+    description:
+      "List files stored in the Browser Box (/files), including files uploaded by the person and files downloaded by Chrome. Returns each file's name, absolute /files/... path (ready for browser_file_upload or browser_drop), size in bytes, and modified timestamp.",
+    inputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "List Browser Box files",
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
+  },
 ];
+
+export function listBoxFiles(filesDir = process.env.SWARMHUB_FILES_DIR || "/files") {
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(filesDir);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return [];
+    throw err;
+  }
+  const entries = fs.readdirSync(realRoot, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    const name = entry.name;
+    if (name.startsWith(TEMP_PREFIX)) continue;
+    const full = path.join(realRoot, name);
+    let stat;
+    try {
+      stat = fs.lstatSync(full);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    files.push({
+      name,
+      path: path.posix.join("/files", name),
+      size: stat.size,
+      modified_ms: Math.floor(stat.mtimeMs),
+    });
+  }
+  files.sort((a, b) => b.modified_ms - a.modified_ms || a.name.localeCompare(b.name));
+  return files;
+}
+
+export function resolveBoxFilePaths(filesDir, rawPaths) {
+  if (rawPaths === undefined || rawPaths === null) return { ok: true, paths: rawPaths };
+  if (!Array.isArray(rawPaths)) {
+    return { ok: false, error: "paths must be an array of file paths inside /files." };
+  }
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(filesDir);
+  } catch {
+    return { ok: false, error: "Browser Box files directory is not available." };
+  }
+  const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
+  const resolved = [];
+  for (const raw of rawPaths) {
+    if (typeof raw !== "string" || !raw.trim()) {
+      return { ok: false, error: "Each upload path must be a non-empty file name or /files/<name> path." };
+    }
+    const candidate = raw.includes("/")
+      ? (raw.startsWith("/files/") ? path.join(realRoot, raw.slice("/files/".length)) : path.resolve(realRoot, raw))
+      : path.join(realRoot, raw);
+    const rel = path.relative(realRoot, candidate);
+    if (!rel || rel === "." || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+      return {
+        ok: false,
+        error: "Files for upload must be inside /files. Use browser_list_files to see available files.",
+      };
+    }
+    let stat;
+    try {
+      stat = fs.lstatSync(candidate);
+    } catch {
+      return {
+        ok: false,
+        error: `File not found in /files: ${raw}. Use browser_list_files to see available files.`,
+      };
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return {
+        ok: false,
+        error: "Only regular files inside /files can be uploaded.",
+      };
+    }
+    let realTarget;
+    try {
+      realTarget = fs.realpathSync(candidate);
+    } catch {
+      return { ok: false, error: `Could not access file in /files: ${raw}.` };
+    }
+    if (!realTarget.startsWith(rootPrefix)) {
+      return {
+        ok: false,
+        error: "Files for upload must be inside /files. Use browser_list_files to see available files.",
+      };
+    }
+    resolved.push(realTarget);
+  }
+  return { ok: true, paths: resolved };
+}
 
 function shortHost(urlString) {
   try {
@@ -219,18 +330,30 @@ function attachLineReader(stream, onLine) {
 
 export function startMcpProxy(options = {}) {
   const command = options.command || process.env.PLAYWRIGHT_MCP || "/usr/local/bin/playwright-mcp";
+  const filesDir = options.filesDir || process.env.SWARMHUB_FILES_DIR || "/files";
+  let hasFilesDir = false;
+  try {
+    fs.accessSync(filesDir, fs.constants.R_OK | fs.constants.W_OK);
+    hasFilesDir = true;
+  } catch {
+    hasFilesDir = false;
+  }
   const args = options.args || [
     "--caps",
     "vision",
     "--cdp-endpoint",
     process.env.CDP_ENDPOINT || "http://127.0.0.1:9223",
+    ...(hasFilesDir ? ["--output-dir", filesDir] : []),
   ];
   const controlPort = Number(options.controlPort || process.env.CONTROL_PORT || 9224);
   const input = options.stdin || process.stdin;
   const output = options.stdout || process.stdout;
   const errOut = options.stderr || process.stderr;
 
-  const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(command, args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    ...(hasFilesDir ? { cwd: filesDir } : {}),
+  });
   child.stderr.on("data", (chunk) => errOut.write(chunk));
 
   const toolsListIds = new Set();
@@ -323,6 +446,45 @@ export function startMcpProxy(options = {}) {
           sendToolResult(msg.id, `Could not fill saved login: ${err.message}`, true);
         }
         return;
+      }
+
+      if (name === "browser_list_files") {
+        try {
+          const files = listBoxFiles(filesDir);
+          if (files.length === 0) {
+            sendToolResult(msg.id, "No files are currently stored in /files.", false);
+          } else {
+            const lines = files.map(
+              (f) => `- ${f.name} (${f.size} bytes, path: ${f.path})`,
+            );
+            sendToolResult(
+              msg.id,
+              `Browser Box files in /files (${files.length}):\n${lines.join("\n")}\n\nPass the /files/... path to browser_file_upload or browser_drop to upload a file to a page.`,
+              false,
+            );
+          }
+        } catch (err) {
+          sendToolResult(msg.id, `Could not list Browser Box files: ${err.message}`, true);
+        }
+        return;
+      }
+
+      if ((name === "browser_file_upload" || name === "browser_drop") && toolArgs.paths !== undefined) {
+        const checked = resolveBoxFilePaths(filesDir, toolArgs.paths);
+        if (!checked.ok) {
+          sendToolResult(msg.id, checked.error, true);
+          return;
+        }
+        msg = {
+          ...msg,
+          params: {
+            ...msg.params,
+            arguments: {
+              ...toolArgs,
+              paths: checked.paths,
+            },
+          },
+        };
       }
 
       const fallback = describeToolCall(name, toolArgs);

@@ -147,6 +147,9 @@ impl Owner {
     pub(crate) fn volume_name(&self) -> String {
         self.name("profile")
     }
+    pub(crate) fn files_volume_name(&self) -> String {
+        self.name("files")
+    }
 
     pub(super) fn labels(&self, role: &str) -> Vec<OsString> {
         os(&[
@@ -197,7 +200,7 @@ impl Owner {
 fn kind_for(role: &str) -> &'static str {
     match role {
         "net" => "network",
-        "profile" => "volume",
+        "profile" | "files" => "volume",
         "door" | "box" | "chrome" => "container",
         _ => unreachable!("unsupported Browser Box role"),
     }
@@ -285,15 +288,42 @@ impl Runtime {
         Ok(true)
     }
 
+    pub(crate) async fn files_volume_exists(&self, owner: &Owner) -> Result<bool, String> {
+        let Some((_, volume)) = self.inspect_owned(owner, "files").await? else {
+            return Ok(false);
+        };
+        check_volume(&volume)?;
+        Ok(true)
+    }
+
+    pub(crate) async fn ensure_files_volume(&self, owner: &Owner) -> Result<(), String> {
+        let resource = match self.inspect_owned(owner, "files").await? {
+            Some((_, object)) => object,
+            None => {
+                if let Err(why) = self.exec(self.files_volume_create(owner)).await
+                    && !why.to_ascii_lowercase().contains("already exists")
+                {
+                    return Err(format!("Could not create browser files volume: {why}"));
+                }
+                self.inspect_owned(owner, "files")
+                    .await?
+                    .ok_or_else(|| "Created browser files volume disappeared.".to_string())?
+                    .1
+            }
+        };
+        check_volume(&resource)
+    }
+
     pub(crate) async fn prepare_resources(&self, owner: &Owner) -> Result<(), String> {
-        for role in ["net", "profile"] {
+        for role in ["net", "profile", "files"] {
             let resource = match self.inspect_owned(owner, role).await? {
                 Some((_, object)) => object,
                 None => {
-                    let args = if role == "net" {
-                        self.network_create(owner)
-                    } else {
-                        self.volume_create(owner)
+                    let args = match role {
+                        "net" => self.network_create(owner),
+                        "profile" => self.volume_create(owner),
+                        "files" => self.files_volume_create(owner),
+                        _ => unreachable!(),
                     };
                     if let Err(why) = self.exec(args).await
                         && !why.to_ascii_lowercase().contains("already exists")
@@ -345,7 +375,7 @@ impl Runtime {
                 check_network(&object)?;
                 os(&["network", "rm", &id])
             }
-            "profile" => {
+            "profile" | "files" => {
                 check_volume(&object)?;
                 os(&["volume", "rm", &id])
             }
@@ -407,6 +437,7 @@ impl Runtime {
         }
         if remove_volume {
             self.remove_owned(owner, "profile", true).await?;
+            self.remove_owned(owner, "files", true).await?;
         }
         Ok(removed)
     }
@@ -573,7 +604,7 @@ mod tests {
         let rt = super::super::find(&[bin]).await.unwrap();
         let owner = Owner::new(&dir.path().join("data"), "ana").unwrap();
         pair(&rt, &owner).await;
-        for role in ["box", "door", "net", "profile"] {
+        for role in ["box", "door", "net", "profile", "files"] {
             let path = fake_object(dir.path(), kind_for(role), &owner.name(role));
             let original = fs::read(&path).unwrap();
             let mut foreign: Value = serde_json::from_slice(&original).unwrap();
@@ -591,7 +622,7 @@ mod tests {
                     .contains("owner")
             );
             assert!(path.exists());
-            if matches!(role, "net" | "profile") {
+            if matches!(role, "net" | "profile" | "files") {
                 assert!(
                     rt.prepare_resources(&owner)
                         .await
@@ -622,6 +653,8 @@ mod tests {
             ),
             ("profile", json!({"Driver":"remote"})),
             ("profile", json!({"Options":{"type":"custom"}})),
+            ("files", json!({"Driver":"remote"})),
+            ("files", json!({"Options":{"type":"custom"}})),
         ] {
             let path = fake_object(dir.path(), kind_for(role), &owner.name(role));
             let original = fs::read(&path).unwrap();
