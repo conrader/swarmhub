@@ -1163,7 +1163,7 @@ struct HerdrClient: Sendable {
         do {
             let (data, response) = try await session.data(for: preparedRequest)
             return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
-        } catch where Self.isIdempotent(preparedRequest) && Self.isRetryableConnectionDrop(error) {
+        } catch where recover != nil && Self.isIdempotent(preparedRequest) && Self.isRetryableConnectionDrop(error) {
             try Task.checkCancellation()
             var retryRequest = preparedRequest
             if let recover {

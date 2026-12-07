@@ -610,6 +610,7 @@ struct BrowserBoxContent: View {
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
     @State private var importProblem: String?
+    @State private var retrying = false
 
     init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
         self.botName = botName; self.server = server; self.compact = compact; self.floating = floating; self.openWindow = openWindow
@@ -887,12 +888,18 @@ struct BrowserBoxContent: View {
                     .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                 Button {
-                    Task { await model.poll() }
+                    guard !retrying else { return }
+                    retrying = true
+                    Task {
+                        defer { retrying = false }
+                        await model.poll()
+                    }
                 } label: {
-                    Label("Retry", systemImage: "arrow.clockwise")
+                    Label(retrying ? "Retrying…" : "Retry", systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.appleSecondary)
                 .controlSize(.small)
+                .disabled(retrying)
                 .padding(.top, 2)
             }
             .frame(maxWidth: .infinity)
