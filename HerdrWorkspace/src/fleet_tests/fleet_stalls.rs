@@ -1,7 +1,7 @@
 use super::job_delivery::{AUTH, FakeCore, ORIGIN, TestApi, session, terminal, workspace};
 use crate::{
     Workspace,
-    bots::{rotation, testing},
+    bots::{desk, rotation, testing},
     core::Terminal,
     history,
 };
@@ -71,14 +71,14 @@ impl Fixture {
 
 #[tokio::test]
 async fn awake_below_context_limit_keeps_session() {
-    let f = Fixture::new(199_999, "done", history::now());
+    let f = Fixture::new(149_999, "done", history::now());
     f.rotate().await;
     f.assert_rotations(0);
 }
 
 #[tokio::test]
 async fn idle_at_context_limit_rotates_once_with_handoff() {
-    let f = Fixture::new(200_000, "idle", history::now());
+    let f = Fixture::new(150_000, "idle", history::now());
     f.rotate().await;
     f.rotate().await;
     f.assert_rotations(1);
@@ -86,9 +86,179 @@ async fn idle_at_context_limit_rotates_once_with_handoff() {
 
 #[tokio::test]
 async fn idle_ttl_rotates_at_lower_context_limit() {
-    let f = Fixture::new(150_000, "done", history::now() - 7_200_000);
+    let f = Fixture::new(120_000, "done", history::now() - 7_200_000);
     f.rotate().await;
     f.assert_rotations(1);
+}
+
+#[tokio::test]
+async fn busy_pending_outbox_rotates_at_150k_turn_boundary_before_delivering() {
+    let f = Fixture::new(150_000, "done", history::now());
+    let now = history::now();
+    let outbox_id: i64 = f
+        .w
+        .history
+        .db()
+        .unwrap()
+        .query_row(
+            "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms,retry_after_ms)
+             VALUES('infra-id','message','Next queued task at turn boundary','pending',?1,?2,0)
+             RETURNING id",
+            params![now, now + 600_000],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for task in desk::drain(&f.w) {
+        task.await.unwrap();
+    }
+    f.assert_rotations(1);
+    let (state, retry_after_ms): (String, i64) = f
+        .w
+        .history
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT state, retry_after_ms FROM bot_outbox WHERE id=?1",
+            [outbox_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        state, "pending",
+        "queued message stays pending for the fresh session instead of typing into the 150k session"
+    );
+    assert_eq!(
+        retry_after_ms, 0,
+        "turn-boundary rotation should not add retry_unavailable backoff"
+    );
+}
+
+#[tokio::test]
+async fn typing_outbox_defers_rotation_until_pending() {
+    let f = Fixture::new(160_000, "done", history::now());
+    let now = history::now();
+    let outbox_id: i64 = f
+        .w
+        .history
+        .db()
+        .unwrap()
+        .query_row(
+            "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms,retry_after_ms)
+             VALUES('infra-id','message','In-flight delivery','typing',?1,?2,0)
+             RETURNING id",
+            params![now, now + 600_000],
+            |r| r.get(0),
+        )
+        .unwrap();
+    f.rotate().await;
+    f.assert_rotations(0);
+    f.w.history
+        .db()
+        .unwrap()
+        .execute(
+            "UPDATE bot_outbox SET state='pending' WHERE id=?1",
+            [outbox_id],
+        )
+        .unwrap();
+    f.rotate().await;
+    f.assert_rotations(1);
+}
+
+#[tokio::test]
+async fn rotation_handoff_strips_swarmhub_boilerplate_and_caps_size() {
+    let f = Fixture::new(150_000, "done", history::now());
+    let key = f.agent["labels"]["swarmhub.launch"].as_str().unwrap();
+    let standing: String = (0..60)
+        .map(|i| format!("- Standing SwarmHub rule {i} duplicated into every launch.\n"))
+        .collect();
+    let db = f.w.history.db().unwrap();
+    db.execute(
+        "UPDATE journal SET text=?1 WHERE launch_key=?2",
+        params![
+            format!(
+                "[SwarmHub notes for the bot \"Infra\"] These hold for this whole conversation.\n{standing}\n\
+                 [SwarmHub person profile] Time zone Asia/Bangkok. [/SwarmHub person profile]\n\n\
+                 Merging and releasing: before merging into main, run preflight.\n\n\
+                 Fixture first task: bootstrap cluster."
+            ),
+            key
+        ],
+    )
+    .unwrap();
+    let mut ts = history::now();
+    for n in 1..=10 {
+        ts += 10;
+        db.execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+             VALUES('core','t7',42,'infra-agent','task','sent',?1,?2)",
+            params![
+                format!("Turn #{n}: deploy PR #{n}10 {}", "x".repeat(800)),
+                ts
+            ],
+        )
+        .unwrap();
+        ts += 10;
+        db.execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,reply_for)
+             VALUES('core','t7',42,'infra-agent','reply','sent',?1,?2,?3)",
+            params![
+                format!("Reply #{n}: verified PR #{n}10 {}", "y".repeat(800)),
+                ts,
+                key
+            ],
+        )
+        .unwrap();
+    }
+    ts += 10;
+    db.execute(
+        "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+         VALUES('core','t7',42,'infra-agent','task','sent','[Planned check-in #99, from SwarmHub] Audit.',?1)",
+        params![ts],
+    )
+    .unwrap();
+    ts += 10;
+    db.execute(
+        "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,reply_for)
+         VALUES('core','t7',42,'infra-agent','reply','sent','NOTHING TO REPORT',?1,?2)",
+        params![ts, key],
+    )
+    .unwrap();
+    ts += 10;
+    db.execute(
+        "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+         VALUES('core','t7',42,'infra-agent','task','sent','Active hand-off #3093: finish PR #544 and verify.',?1)",
+        params![ts],
+    )
+    .unwrap();
+    ts += 10;
+    db.execute(
+        "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms,reply_for)
+         VALUES('core','t7',42,'infra-agent','reply','sent','Decided: rotate at 150k; active IDs: #3093, PR #544; next step: ship.',?1,?2)",
+        params![ts, key],
+    )
+    .unwrap();
+    drop(db);
+
+    f.rotate().await;
+    assert_eq!(f.core.writes().len(), 1);
+    let db = f.w.history.db().unwrap();
+    let (dir, _hint) = rotation::stage_handoff(&db, "infra-id", f.tmp.path())
+        .unwrap()
+        .expect("staged handoff");
+    let saved = std::fs::read_to_string(dir.path().join("1-conversation-so-far.md")).unwrap();
+    assert!(
+        saved.len() <= 6 * 1024,
+        "handoff should be capped at <= 6 KB, got {} bytes",
+        saved.len()
+    );
+    assert!(!saved.contains("[SwarmHub notes"));
+    assert!(!saved.contains("Standing SwarmHub rule"));
+    assert!(!saved.contains("SwarmHub person profile"));
+    assert!(!saved.contains("Merging and releasing:"));
+    assert!(!saved.contains("NOTHING TO REPORT"));
+    assert!(saved.contains("hand-off #3093"));
+    assert!(saved.contains("PR #544"));
+    assert!(saved.contains("next step: ship."));
 }
 
 #[tokio::test]

@@ -966,6 +966,8 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
 
 enum Outcome {
     Typed,
+    /// Session rotated at a turn boundary before typing; wake immediately to launch fresh with handoff.
+    Rotated,
     /// This attempt already recorded its reason and retry clock.
     Deferred,
     /// Not now: the agent shows a prompt, or Core is away. The row stays, and its own time limit ends the wait.
@@ -1461,6 +1463,14 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     if item.background_outcome && working {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
         return Outcome::Deferred;
+    }
+    if super::rotation::ready(&agent)
+        && matches!(
+            super::rotation::rotate_if_due(w, &hello.core.id, &agent).await,
+            Ok(true)
+        )
+    {
+        return Outcome::Rotated;
     }
     let key = launch.to_owned();
     // An agent that started before its bot was registered has not read the notes: they go in front, once.
