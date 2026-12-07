@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import UserNotifications
 
 extension ChoiceReply {
     /// On the person's answer row: the workspace server sent the card's default for them, this many minutes after
@@ -109,13 +108,13 @@ extension AppStore {
     /// A notification for a reply whose card blocks work, even when this bot's (or group's) notifications are off:
     /// the person's global switch still decides, and nothing is shown while the app is in front.
     func notifyBlockingCard(bot: Bot, group: GroupChat? = nil, reply: ChatMessage) {
-        guard Bundle.main.bundleIdentifier != nil, UserDefaults.standard.bool(forKey: "notifications"),
-              let app = NSApp, !app.isActive else { return }
-        let content = UNMutableNotificationContent()
-        content.title = group.map { "\(bot.name) in \($0.name) is waiting for you" } ?? "\(bot.name) is waiting for you"
-        content.body = String(Self.blockingCardLine(reply.content).prefix(180))
-        content.sound = .default
-        UNUserNotificationCenter.current().add(.init(identifier: UUID().uuidString, content: content, trigger: nil))
+        notify(
+            bot: bot,
+            group: group,
+            kind: .decision,
+            body: Self.blockingCardLine(reply.content),
+            bypassesConversationMute: true
+        )
     }
 
     /// The question of the reply's first card with a default, and what happens without an answer.
