@@ -51,13 +51,14 @@ const PATH_ENV: &str = "SWARMHUB_SERVICE_PATH";
 pub(crate) const AGENT_PATH_ENV: &str = "SWARMHUB_AGENT_PATH";
 const DEFAULT_PORT: u16 = 8787;
 /// Settings the job keeps from the command that installed it, so a server set up with them starts with them.
-const CARRIED: [&str; 13] = [
+const CARRIED: [&str; 14] = [
     PATH_ENV,
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
     "SWARMHUB_DATA_DIR",
     "SWARMHUB_AGENT_CWD",
     "SWARMHUB_UPDATE_FEED",
+    "SWARMHUB_REMOTE_HOSTS",
     "HC_SESSION",
     "HC_SOCKET",
     "HERDR_RELEASES_URL",
@@ -1247,18 +1248,22 @@ fn asked(arguments: impl Iterator<Item = OsString>) -> Result<Asked, Stop> {
     Ok(asked)
 }
 
-/// The port the installed job starts the server on, read back from its file.
-fn job_port(job: &Path) -> Option<u16> {
+/// One environment value read back from the installed launchd job's plist.
+fn job_env(job: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(job).ok()?;
-    let after = text.split("<key>SWARMHUB_PORT</key>").nth(1)?;
-    after
+    let after = text.split(&format!("<key>{key}</key>")).nth(1)?;
+    let value = after
         .split("<string>")
         .nth(1)?
         .split("</string>")
         .next()?
-        .trim()
-        .parse()
-        .ok()
+        .trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// The port the installed job starts the server on, read back from its file.
+fn job_port(job: &Path) -> Option<u16> {
+    job_env(job, "SWARMHUB_PORT")?.parse().ok()
 }
 
 /// What is on this computer. Reads only.
@@ -1390,6 +1395,11 @@ async fn install(places: &Places, asked: &Asked) -> Result<Value, Stop> {
         );
     }
     let job = places.job(&asked.label);
+    if !settings.contains_key("SWARMHUB_REMOTE_HOSTS")
+        && let Some(existing) = job_env(&job, "SWARMHUB_REMOTE_HOSTS")
+    {
+        settings.insert("SWARMHUB_REMOTE_HOSTS".to_owned(), existing);
+    }
     fs::create_dir_all(job.parent().unwrap_or(Path::new("/")))
         .and_then(|_| {
             write_private(
@@ -2505,6 +2515,31 @@ mod tests {
         assert!(!owned_launch(&db, "managed", "core-b", "t7", 11));
         assert!(!owned_launch(&db, "managed", "core-a", "t7", 12));
         assert!(!owned_launch(&db, "managed", "core-a", "t8", 11));
+    }
+
+    #[test]
+    fn carried_settings_and_job_env_preserve_remote_hosts() {
+        assert!(CARRIED.contains(&"SWARMHUB_REMOTE_HOSTS"));
+        let scratch = tempfile::tempdir().unwrap();
+        let job = scratch.path().join("com.konrad.agentapp.service.plist");
+        let settings = BTreeMap::from([
+            ("SWARMHUB_PORT".to_owned(), "8787".to_owned()),
+            (
+                "SWARMHUB_REMOTE_HOSTS".to_owned(),
+                "myserver.tail123.ts.net:8444".to_owned(),
+            ),
+        ]);
+        fs::write(
+            &job,
+            job_text(LABEL, Path::new("/tmp/swarmhub-herdr"), Path::new("/tmp/s.log"), &settings),
+        )
+        .unwrap();
+        assert_eq!(job_port(&job), Some(8787));
+        assert_eq!(
+            job_env(&job, "SWARMHUB_REMOTE_HOSTS").as_deref(),
+            Some("myserver.tail123.ts.net:8444")
+        );
+        assert_eq!(job_env(&job, "MISSING_KEY"), None);
     }
 
     #[tokio::test]
