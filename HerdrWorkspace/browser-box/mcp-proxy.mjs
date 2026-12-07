@@ -1,21 +1,31 @@
 #!/usr/bin/env node
 // Stdio JSON-RPC MCP wrapper around Playwright MCP inside the Browser Box container.
 //
-// Adds two native SwarmHub browser tools on top of Playwright MCP:
+// Adds native SwarmHub browser tools on top of Playwright MCP:
 //   - browser_fill_saved_login: origin-locked + visible-password-field-locked blind password fill
 //     via cdp-visual.mjs (127.0.0.1:9224), never revealing the password to the bot.
 //   - browser_narrate: updates the bottom-left atomic narration pill inside the Browser Box so the
 //     person watching knows what goal/form step the bot is performing right now.
+//   - browser_list_files: lists files stored in /files for upload/download workflows.
+//   - browser_screen_snapshot: captures the full X11 desktop (1280x800) via scrot so the bot can
+//     see Chrome's native UI bubbles (Save password, permissions, translate, autofill, OAuth).
+//   - browser_chrome_ui_action: dismisses or clicks Chrome native UI popups on X11 via xdotool.
 // Also emits lightweight fallback narrations for Playwright actions when no recent explicit
 // narration is active.
 
-import { spawn } from "node:child_process";
+import { execFile as execFileCb, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
+const execFileAsync = promisify(execFileCb);
 const TEMP_PREFIX = ".swarmhub-tmp-";
+export const SCREEN_WIDTH = 1280;
+export const SCREEN_HEIGHT = 800;
 
 export const EXTRA_TOOLS = [
   {
@@ -84,6 +94,62 @@ export const EXTRA_TOOLS = [
     annotations: {
       title: "List Browser Box files",
       readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "browser_screen_snapshot",
+    description:
+      "Capture a screenshot of the full Browser Box X11 desktop (1280x800), including Chrome's address bar, tabs, and native Chrome UI popups (such as 'Save password?', 'Update password', permission prompts, translate, autofill, or OAuth dialogs) that browser_take_screenshot cannot see. Returns a PNG image and a summary of any open Chrome popup/dialog windows.",
+    inputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Capture full Browser Box screen",
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "browser_chrome_ui_action",
+    description:
+      "Interact with Chrome's native UI popups and dialogs on the Browser Box X11 screen (1280x800), such as 'Save password?', 'Update password', permission prompts, translate, autofill, or OAuth dialogs. Use action='dismiss_popup' to focus any open Chrome popup and press Escape, or action='click' with integer x (0..1279) and y (0..799) coordinates from browser_screen_snapshot to click a specific button (e.g. Save, Never, Not now, Allow, Block, or close X).",
+    inputSchema: {
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["dismiss_popup", "click"],
+          description:
+            "Action to perform on Chrome native UI: 'dismiss_popup' focuses an open popup bubble if present and sends Escape; 'click' moves the X11 pointer and left-clicks at (x, y).",
+        },
+        x: {
+          type: "integer",
+          minimum: 0,
+          maximum: 1279,
+          description:
+            "X coordinate on the 1280x800 X11 screen (0..1279). Required when action is 'click'.",
+        },
+        y: {
+          type: "integer",
+          minimum: 0,
+          maximum: 799,
+          description:
+            "Y coordinate on the 1280x800 X11 screen (0..799). Required when action is 'click'.",
+        },
+      },
+      required: ["action"],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: "Interact with Chrome native UI",
+      readOnlyHint: false,
       destructiveHint: false,
       openWorldHint: false,
     },
@@ -334,6 +400,265 @@ function attachLineReader(stream, onLine) {
   });
 }
 
+export function validateScreenCoords(x, y) {
+  if (
+    typeof x !== "number" ||
+    typeof y !== "number" ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isInteger(x) ||
+    !Number.isInteger(y) ||
+    x < 0 ||
+    x >= SCREEN_WIDTH ||
+    y < 0 ||
+    y >= SCREEN_HEIGHT
+  ) {
+    return {
+      ok: false,
+      error: `Invalid coordinates: x must be an integer in 0..${SCREEN_WIDTH - 1} and y must be an integer in 0..${SCREEN_HEIGHT - 1}.`,
+    };
+  }
+  return { ok: true, x, y };
+}
+
+function parseXdotoolGeometry(stdout) {
+  if (typeof stdout !== "string") return null;
+  const geom = {};
+  for (const line of stdout.split(/\r?\n/)) {
+    const m = /^(X|Y|WIDTH|HEIGHT)=(-?\d+)$/.exec(line.trim());
+    if (m) geom[m[1].toLowerCase()] = Number(m[2]);
+  }
+  if (
+    Number.isFinite(geom.x) &&
+    Number.isFinite(geom.y) &&
+    Number.isFinite(geom.width) &&
+    Number.isFinite(geom.height)
+  ) {
+    return geom;
+  }
+  return null;
+}
+
+export async function listChromeUiWindows(options = {}) {
+  const execFile = options.execFile || execFileAsync;
+  const display = options.display !== undefined ? options.display : process.env.DISPLAY;
+  if (!display) return [];
+  const xEnv = { ...(options.env || process.env), DISPLAY: display };
+
+  let searchOut;
+  try {
+    const res = await execFile("xdotool", ["search", "--onlyvisible", "--class", "google-chrome"], {
+      env: xEnv,
+      timeout: 4000,
+    });
+    searchOut = typeof res === "string" ? res : res?.stdout || "";
+  } catch {
+    return [];
+  }
+
+  const ids = [
+    ...new Set(
+      searchOut
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter((s) => /^\d+$/.test(s)),
+    ),
+  ].slice(0, 20);
+
+  const windows = [];
+  for (const id of ids) {
+    let title = "";
+    let geom = null;
+    let props = "";
+    try {
+      const r = await execFile("xdotool", ["getwindowname", id], { env: xEnv, timeout: 2000 });
+      title = (typeof r === "string" ? r : r?.stdout || "").trim();
+    } catch {}
+    try {
+      const r = await execFile("xdotool", ["getwindowgeometry", "--shell", id], { env: xEnv, timeout: 2000 });
+      geom = parseXdotoolGeometry(typeof r === "string" ? r : r?.stdout || "");
+    } catch {}
+    try {
+      const r = await execFile(
+        "xprop",
+        ["-id", id, "_NET_WM_WINDOW_TYPE", "WM_WINDOW_ROLE", "WM_TRANSIENT_FOR"],
+        { env: xEnv, timeout: 2000 },
+      );
+      props = typeof r === "string" ? r : r?.stdout || "";
+    } catch {}
+
+    const hasTransient = /WM_TRANSIENT_FOR\([^)]*\)\s*=/.test(props);
+    const isPopupRole = /WM_WINDOW_ROLE\([^)]*\)\s*=\s*"pop-up"/.test(props);
+    const isBrowserRole = /WM_WINDOW_ROLE\([^)]*\)\s*=\s*"browser"/.test(props);
+    const isDialogType = /_NET_WM_WINDOW_TYPE\([^)]*\)\s*=.*(?:DIALOG|UTILITY|POPUP_MENU|MENU|TOOLTIP|NOTIFICATION)/.test(
+      props,
+    );
+    const isSmallWindow = Boolean(
+      geom && (geom.width < SCREEN_WIDTH - 80 || geom.height < SCREEN_HEIGHT - 80) && !isBrowserRole,
+    );
+    const isPopup = Boolean(hasTransient || isPopupRole || isDialogType || isSmallWindow);
+
+    windows.push({
+      id,
+      title,
+      ...(geom || {}),
+      isPopup,
+    });
+  }
+  return windows;
+}
+
+export async function captureScreenSnapshot(options = {}) {
+  const execFile = options.execFile || execFileAsync;
+  const display = options.display !== undefined ? options.display : process.env.DISPLAY;
+  const env = options.env || process.env;
+  const tmpDir = options.tmpDir || os.tmpdir();
+
+  if (!display) {
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: "Screen snapshot is unavailable: no X11 DISPLAY is configured (remote-chrome mode does not have a Browser Box X11 desktop).",
+        },
+      ],
+    };
+  }
+
+  const tmpPath = path.join(tmpDir, `swarmhub-screen-${process.pid}-${crypto.randomUUID()}.png`);
+  const xEnv = { ...env, DISPLAY: display };
+
+  try {
+    await execFile("scrot", ["-z", "-o", tmpPath], { env: xEnv, timeout: 10000 });
+    const pngBytes = fs.readFileSync(tmpPath);
+    if (!pngBytes || pngBytes.length === 0) {
+      throw new Error("scrot produced an empty screenshot");
+    }
+    const base64 = pngBytes.toString("base64");
+    const windows = await listChromeUiWindows({ execFile, display, env });
+    const popups = windows.filter((w) => w.isPopup);
+
+    let summary = `Captured full Browser Box X11 screen (${SCREEN_WIDTH}x${SCREEN_HEIGHT}, DISPLAY=${display}).`;
+    if (popups.length > 0) {
+      const lines = popups.map((w) => {
+        const label = w.title ? `"${w.title}"` : "(untitled)";
+        const geo =
+          Number.isFinite(w.x) && Number.isFinite(w.y) && Number.isFinite(w.width) && Number.isFinite(w.height)
+            ? `, x=${w.x}, y=${w.y}, ${w.width}x${w.height}`
+            : "";
+        return `- ${label} (id=${w.id}${geo})`;
+      });
+      summary += `\nOpen Chrome popup/dialog windows (${popups.length}):\n${lines.join("\n")}\nUse browser_chrome_ui_action with action="dismiss_popup" or action="click" at (x, y) to interact with these popups.`;
+    } else {
+      summary += `\nNo separate Chrome popup/dialog X11 windows detected. If a Chrome bubble or prompt is visible in the image, use browser_chrome_ui_action with action="dismiss_popup" or action="click" at (x, y).`;
+    }
+
+    return {
+      isError: false,
+      content: [
+        { type: "image", data: base64, mimeType: "image/png" },
+        { type: "text", text: summary },
+      ],
+    };
+  } catch (err) {
+    const text =
+      err && err.code === "ENOENT"
+        ? "Screen snapshot is unavailable: scrot is not installed in this environment."
+        : `Could not capture Browser Box screen: ${err?.message || String(err)}`;
+    return {
+      isError: true,
+      content: [{ type: "text", text }],
+    };
+  } finally {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {}
+  }
+}
+
+export async function performChromeUiAction(args = {}, options = {}) {
+  const execFile = options.execFile || execFileAsync;
+  const display = options.display !== undefined ? options.display : process.env.DISPLAY;
+  const env = options.env || process.env;
+
+  const action = args?.action;
+  if (action !== "dismiss_popup" && action !== "click") {
+    return {
+      isError: true,
+      text: 'Invalid action: expected "dismiss_popup" or "click".',
+    };
+  }
+
+  if (!display) {
+    return {
+      isError: true,
+      text: "Chrome UI action is unavailable: no X11 DISPLAY is configured (remote-chrome mode does not have a Browser Box X11 desktop).",
+    };
+  }
+
+  const xEnv = { ...env, DISPLAY: display };
+
+  if (action === "click") {
+    const coords = validateScreenCoords(args?.x, args?.y);
+    if (!coords.ok) {
+      return { isError: true, text: coords.error };
+    }
+    try {
+      await execFile("xdotool", ["mousemove", "--sync", String(coords.x), String(coords.y), "click", "1"], {
+        env: xEnv,
+        timeout: 10000,
+      });
+      return {
+        isError: false,
+        text: `Clicked Chrome UI at (${coords.x}, ${coords.y}) on X11 ${display}.`,
+      };
+    } catch (err) {
+      const text =
+        err && err.code === "ENOENT"
+          ? "Chrome UI action is unavailable: xdotool is not installed in this environment."
+          : `Could not click Chrome UI at (${coords.x}, ${coords.y}): ${err?.message || String(err)}`;
+      return { isError: true, text };
+    }
+  }
+
+  // action === "dismiss_popup"
+  try {
+    const windows = await listChromeUiWindows({ execFile, display, env });
+    const popups = windows.filter((w) => w.isPopup);
+    let focusedPopup = null;
+    if (popups.length > 0) {
+      const target = popups[popups.length - 1];
+      try {
+        await execFile("xdotool", ["windowactivate", "--sync", target.id], { env: xEnv, timeout: 4000 });
+      } catch {
+        try {
+          await execFile("xdotool", ["windowfocus", "--sync", target.id], { env: xEnv, timeout: 4000 });
+        } catch {}
+      }
+      focusedPopup = target;
+    }
+    await execFile("xdotool", ["key", "--clearmodifiers", "Escape"], { env: xEnv, timeout: 5000 });
+    if (focusedPopup) {
+      const label = focusedPopup.title ? `"${focusedPopup.title}"` : "(untitled)";
+      return {
+        isError: false,
+        text: `Focused Chrome popup ${label} (id=${focusedPopup.id}) and sent Escape to dismiss it.`,
+      };
+    }
+    return {
+      isError: false,
+      text: `Sent Escape to the active X11 window on ${display} to dismiss any open Chrome popup.`,
+    };
+  } catch (err) {
+    const text =
+      err && err.code === "ENOENT"
+        ? "Chrome UI action is unavailable: xdotool is not installed in this environment."
+        : `Could not dismiss Chrome popup: ${err?.message || String(err)}`;
+    return { isError: true, text };
+  }
+}
+
 export function startMcpProxy(options = {}) {
   const command = options.command || process.env.PLAYWRIGHT_MCP || "/usr/local/bin/playwright-mcp";
   const filesDir = options.filesDir || process.env.SWARMHUB_FILES_DIR || "/files";
@@ -355,6 +680,12 @@ export function startMcpProxy(options = {}) {
   const input = options.stdin || process.stdin;
   const output = options.stdout || process.stdout;
   const errOut = options.stderr || process.stderr;
+  const x11Options = {
+    execFile: options.execFile,
+    display: options.display,
+    env: options.env,
+    tmpDir: options.tmpDir,
+  };
 
   const child = spawn(command, args, {
     stdio: ["pipe", "pipe", "pipe"],
@@ -374,16 +705,20 @@ export function startMcpProxy(options = {}) {
     child.stdin.write(line + "\n");
   }
 
-  function sendToolResult(id, text, isError = false) {
+  function sendToolContent(id, content, isError = false) {
     if (id === undefined || id === null) return;
     writeClient({
       jsonrpc: "2.0",
       id,
       result: {
-        content: [{ type: "text", text }],
+        content,
         ...(isError ? { isError: true } : {}),
       },
     });
+  }
+
+  function sendToolResult(id, text, isError = false) {
+    sendToolContent(id, [{ type: "text", text }], isError);
   }
 
   attachLineReader(child.stdout, (line) => {
@@ -476,6 +811,18 @@ export function startMcpProxy(options = {}) {
         } catch (err) {
           sendToolResult(msg.id, `Could not list Browser Box files: ${err.message}`, true);
         }
+        return;
+      }
+
+      if (name === "browser_screen_snapshot") {
+        const snap = await captureScreenSnapshot(x11Options);
+        sendToolContent(msg.id, snap.content, snap.isError);
+        return;
+      }
+
+      if (name === "browser_chrome_ui_action") {
+        const res = await performChromeUiAction(toolArgs, x11Options);
+        sendToolResult(msg.id, res.text, res.isError);
         return;
       }
 
