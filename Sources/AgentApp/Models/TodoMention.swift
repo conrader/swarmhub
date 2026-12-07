@@ -6,7 +6,6 @@ struct TodoMentionItem: Identifiable, Equatable, Hashable, Sendable {
     enum Kind: String, CaseIterable, Equatable, Hashable, Sendable {
         case step
         case promise
-        case handoff
         case goal
         case checkin
 
@@ -14,7 +13,6 @@ struct TodoMentionItem: Identifiable, Equatable, Hashable, Sendable {
             switch self {
             case .step: "Step"
             case .promise: "Promise"
-            case .handoff: "Hand-off"
             case .goal: "Goal"
             case .checkin: "Check-in"
             }
@@ -24,7 +22,6 @@ struct TodoMentionItem: Identifiable, Equatable, Hashable, Sendable {
             switch self {
             case .step: "checklist"
             case .promise: "checkmark.circle"
-            case .handoff: "arrow.left.arrow.right"
             case .goal: "flag"
             case .checkin: "clock"
             }

@@ -117,27 +117,15 @@ extension AppStore {
         let ownPromises = fleet.promises.filter { todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
         let otherPromises = fleet.promises.filter { !todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
 
-        let ownHandoffs = fleet.handoffs.filter {
-            todoMatchesBot(bot, botID: $0.senderID, botName: $0.senderName)
-                || todoMatchesBot(bot, botID: $0.receiverID, botName: $0.receiverName)
-        }
-        let otherHandoffs = fleet.handoffs.filter {
-            !todoMatchesBot(bot, botID: $0.senderID, botName: $0.senderName)
-                && !todoMatchesBot(bot, botID: $0.receiverID, botName: $0.receiverName)
-        }
-
         let ownGoals = fleet.goals.filter { todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
         let otherGoals = fleet.goals.filter { !todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
 
         let ownCheckins = fleet.checkins.filter { todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
         let otherCheckins = fleet.checkins.filter { !todoMatchesBot(bot, botID: $0.botID, botName: $0.botName) }
 
-        // 2. Current bot's promises, handoffs, goals, check-ins
+        // 2. Current bot's promises, goals, check-ins (hand-offs are excluded from todos)
         for promise in Self.sortedPromises(ownPromises) {
             appendUnique(Self.makePromiseMention(promise, serverID: server.id, includeBotName: false, isCurrentBot: true))
-        }
-        for handoff in ownHandoffs.sorted(by: { $0.createdMs > $1.createdMs }) {
-            appendUnique(Self.makeHandoffMention(handoff, serverID: server.id, isCurrentBot: true))
         }
         for goal in ownGoals.sorted(by: { $0.updatedMs > $1.updatedMs }) {
             appendUnique(Self.makeGoalMention(goal, serverID: server.id, includeBotName: false, isCurrentBot: true))
@@ -146,7 +134,7 @@ extension AppStore {
             appendUnique(Self.makeCheckinMention(checkin, serverID: server.id, includeBotName: false, isCurrentBot: true))
         }
 
-        // 3. Other bots' items on the same server (tagged with their bot name)
+        // 3. Other bots' todo items on the same server (tagged with their bot name; hand-offs excluded)
         for checklist in fleet.liveChecklists where !checklist.steps.isEmpty && !todoMatchesBot(bot, botID: checklist.botID, botName: checklist.botName) {
             for (index, step) in checklist.steps.enumerated() {
                 appendUnique(Self.makeStepMention(
@@ -160,9 +148,6 @@ extension AppStore {
         }
         for promise in Self.sortedPromises(otherPromises) {
             appendUnique(Self.makePromiseMention(promise, serverID: server.id, includeBotName: true, isCurrentBot: false))
-        }
-        for handoff in otherHandoffs.sorted(by: { $0.createdMs > $1.createdMs }) {
-            appendUnique(Self.makeHandoffMention(handoff, serverID: server.id, isCurrentBot: false))
         }
         for goal in otherGoals.sorted(by: { $0.updatedMs > $1.updatedMs }) {
             appendUnique(Self.makeGoalMention(goal, serverID: server.id, includeBotName: true, isCurrentBot: false))
@@ -209,17 +194,11 @@ extension AppStore {
             .map { herdrServer(for: $0) }
             .filter { seenServers.insert($0.id).inserted }
 
-        // Member bots' promises, handoffs, goals, check-ins
+        // Member bots' promises, goals, check-ins (hand-offs are excluded from todos)
         for server in servers {
             guard let fleet = fleetTodosByServer[server.id] else { continue }
             for promise in Self.sortedPromises(fleet.promises.filter { matchesAnyMember(botID: $0.botID, botName: $0.botName) }) {
                 appendUnique(Self.makePromiseMention(promise, serverID: server.id, includeBotName: true, isCurrentBot: true))
-            }
-            for handoff in fleet.handoffs.filter({
-                matchesAnyMember(botID: $0.senderID, botName: $0.senderName)
-                    || matchesAnyMember(botID: $0.receiverID, botName: $0.receiverName)
-            }).sorted(by: { $0.createdMs > $1.createdMs }) {
-                appendUnique(Self.makeHandoffMention(handoff, serverID: server.id, isCurrentBot: true))
             }
             for goal in fleet.goals.filter({ matchesAnyMember(botID: $0.botID, botName: $0.botName) }).sorted(by: { $0.updatedMs > $1.updatedMs }) {
                 appendUnique(Self.makeGoalMention(goal, serverID: server.id, includeBotName: true, isCurrentBot: true))
@@ -229,7 +208,7 @@ extension AppStore {
             }
         }
 
-        // Other fleet items on the same servers
+        // Other fleet todo items on the same servers (hand-offs excluded)
         for server in servers {
             guard let fleet = fleetTodosByServer[server.id] else { continue }
             for checklist in fleet.liveChecklists where !checklist.steps.isEmpty && !matchesAnyMember(botID: checklist.botID, botName: checklist.botName) {
@@ -245,12 +224,6 @@ extension AppStore {
             }
             for promise in Self.sortedPromises(fleet.promises.filter { !matchesAnyMember(botID: $0.botID, botName: $0.botName) }) {
                 appendUnique(Self.makePromiseMention(promise, serverID: server.id, includeBotName: true, isCurrentBot: false))
-            }
-            for handoff in fleet.handoffs.filter({
-                !matchesAnyMember(botID: $0.senderID, botName: $0.senderName)
-                    && !matchesAnyMember(botID: $0.receiverID, botName: $0.receiverName)
-            }).sorted(by: { $0.createdMs > $1.createdMs }) {
-                appendUnique(Self.makeHandoffMention(handoff, serverID: server.id, isCurrentBot: false))
             }
             for goal in fleet.goals.filter({ !matchesAnyMember(botID: $0.botID, botName: $0.botName) }).sorted(by: { $0.updatedMs > $1.updatedMs }) {
                 appendUnique(Self.makeGoalMention(goal, serverID: server.id, includeBotName: true, isCurrentBot: false))
@@ -337,25 +310,6 @@ extension AppStore {
             title: promise.text,
             subtitle: subtitle,
             symbol: promise.overdue ? "exclamationmark.circle.fill" : "checkmark.circle",
-            isCurrentBot: isCurrentBot
-        )
-    }
-
-    static func makeHandoffMention(
-        _ handoff: FleetHandoffTodo,
-        serverID: String,
-        isCurrentBot: Bool
-    ) -> TodoMentionItem {
-        let route = "\(handoff.senderName) → \(handoff.receiverName)"
-        let state = handoff.state.trimmingCharacters(in: .whitespacesAndNewlines)
-        let subtitle = state.isEmpty ? route : "\(route) · \(state.capitalized)"
-        return TodoMentionItem(
-            id: "handoff:\(serverID):\(handoff.id)",
-            kind: .handoff,
-            token: "#handoff-\(handoff.id)",
-            title: handoff.text,
-            subtitle: subtitle,
-            symbol: "arrow.left.arrow.right",
             isCurrentBot: isCurrentBot
         )
     }

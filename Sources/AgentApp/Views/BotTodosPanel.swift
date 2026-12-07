@@ -173,19 +173,6 @@ private struct InspectorTodosContent: View {
         }
     }
 
-    private var handoffs: [ScopedItem<FleetHandoffTodo>] {
-        activeServers.flatMap { server in
-            (store.fleetTodosByServer[server.id]?.handoffs ?? [])
-                .filter {
-                    scope == .allFleet
-                        || matchesTarget(botID: $0.senderID, botName: $0.senderName)
-                        || matchesTarget(botID: $0.receiverID, botName: $0.receiverName)
-                }
-                .map { ScopedItem(server: server, item: $0) }
-        }
-        .sorted { $0.item.createdMs > $1.item.createdMs }
-    }
-
     private var goals: [ScopedItem<FleetGoalTodo>] {
         activeServers.flatMap { server in
             (store.fleetTodosByServer[server.id]?.goals ?? [])
@@ -208,11 +195,33 @@ private struct InspectorTodosContent: View {
         let openSteps = checklists.reduce(0) { sum, list in
             sum + list.steps.filter { !$0.isDone && !$0.isSkipped }.count
         }
-        return openSteps + promises.count + handoffs.count + goals.count
+        return openSteps + promises.count + goals.count
+    }
+
+    /// Fleet-wide actual todo open count (excluding hand-offs) for the empty-state switch link.
+    private var fleetActualTodoCount: Int {
+        let servers = store.herdrServers.isEmpty ? primaryServers : store.herdrServers
+        var coveredBotIDs: Set<UUID> = []
+        var total = 0
+        for bot in store.bots where !bot.isHidden {
+            if let steps = store.liveSteps[bot.id], !steps.isEmpty {
+                coveredBotIDs.insert(bot.id)
+                total += steps.filter { !$0.isDone && !$0.isSkipped }.count
+            }
+        }
+        for server in servers {
+            guard let fleet = store.fleetTodosByServer[server.id] else { continue }
+            for checklist in fleet.liveChecklists where !checklist.steps.isEmpty {
+                if let uuid = UUID(uuidString: checklist.botID), coveredBotIDs.contains(uuid) { continue }
+                total += checklist.steps.filter { !$0.isDone && !$0.isSkipped }.count
+            }
+            total += fleet.promises.count + fleet.goals.count
+        }
+        return total
     }
 
     private var isEmpty: Bool {
-        checklists.isEmpty && promises.isEmpty && handoffs.isEmpty && goals.isEmpty && checkins.isEmpty
+        checklists.isEmpty && promises.isEmpty && goals.isEmpty && checkins.isEmpty
     }
 
     private var showsBotTag: Bool {
@@ -265,12 +274,6 @@ private struct InspectorTodosContent: View {
                     sectionHeader("Open Promises", count: promises.count, symbol: "checkmark.circle")
                     ForEach(promises) { scoped in
                         promiseCard(scoped.item, on: scoped.server)
-                    }
-                }
-                if !handoffs.isEmpty {
-                    sectionHeader("Hand-offs & Asks", count: handoffs.count, symbol: "arrow.left.arrow.right")
-                    ForEach(handoffs) { scoped in
-                        handoffCard(scoped.item, on: scoped.server)
                     }
                 }
                 if !goals.isEmpty {
@@ -357,8 +360,8 @@ private struct InspectorTodosContent: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if scope == .currentBot, store.fleetTodoOpenCount > 0 {
-                Button("Show all fleet todos (\(store.fleetTodoOpenCount))") {
+            if scope == .currentBot, fleetActualTodoCount > 0 {
+                Button("Show all fleet todos (\(fleetActualTodoCount))") {
                     store.inspectorTodosScope = .allFleet
                 }
                 .buttonStyle(.link)
@@ -506,39 +509,6 @@ private struct InspectorTodosContent: View {
                     .font(.caption2)
                     .disabled(isClosing)
                 }
-            }
-        }
-        .inspectorCard(padding: 10)
-    }
-
-    private func handoffCard(_ handoff: FleetHandoffTodo, on server: HerdrServer) -> some View {
-        let senderBot = findBot(id: handoff.senderID, name: handoff.senderName, on: server)
-        let receiverBot = findBot(id: handoff.receiverID, name: handoff.receiverName, on: server)
-        let mention = AppStore.makeHandoffMention(
-            handoff,
-            serverID: server.id,
-            isCurrentBot: matchesTarget(botID: handoff.senderID, botName: handoff.senderName)
-                || matchesTarget(botID: handoff.receiverID, botName: handoff.receiverName)
-        )
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                botLink(name: handoff.senderName, bot: senderBot)
-                Image(systemName: "arrow.right")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                botLink(name: handoff.receiverName, bot: receiverBot)
-                Spacer(minLength: 2)
-                badge(handoff.state.capitalized, color: handoff.state == "accepted" ? AppColor.good : Color.accentColor)
-                mentionButton(mention)
-            }
-            Text(verbatim: handoff.text)
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-            if let deadline = handoff.deadlineMs {
-                Text("Due \(formatDate(deadline))")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
         }
         .inspectorCard(padding: 10)

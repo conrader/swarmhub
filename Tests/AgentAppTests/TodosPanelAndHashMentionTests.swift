@@ -165,20 +165,21 @@ import Testing
     }
 
     @Test func todoMentionFilteringRankingCompletionAndTruncation() {
+        #expect(TodoMentionItem.Kind.allCases == [.step, .promise, .goal, .checkin])
+
         let longTitle = "Investigate intermittent timeout when syncing build cache to mini-m4 runner overnight"
         let ownStep1 = TodoMentionItem(id: "step:1", kind: .step, token: "#1", title: "Run tests on mini-m4", subtitle: "In progress", isCurrentBot: true)
         let ownPromise = TodoMentionItem(id: "promise:14", kind: .promise, token: "#promise-14", title: "Send invoice to client", subtitle: "Overdue", isCurrentBot: true)
-        let ownHandoff = TodoMentionItem(id: "handoff:8", kind: .handoff, token: "#handoff-8", title: "Deploy staging build", subtitle: "Jarvis → Ops · Open", isCurrentBot: true)
         let ownGoal = TodoMentionItem(id: "goal:5", kind: .goal, token: "#goal-5", title: longTitle, subtitle: "Running", isCurrentBot: true)
         let otherPromise = TodoMentionItem(id: "promise:22", kind: .promise, token: "#promise-22", title: "Send invoice summary", subtitle: "Finance · Overdue", isCurrentBot: false)
         let otherCheckin = TodoMentionItem(id: "checkin:3", kind: .checkin, token: "#checkin-3", title: "Daily health check", subtitle: "Watcher · daily", isCurrentBot: false)
 
-        let all = [otherPromise, ownStep1, otherCheckin, ownPromise, ownHandoff, ownGoal]
+        let all = [otherPromise, ownStep1, otherCheckin, ownPromise, ownGoal]
 
         // Current-bot items always rank ahead of other bots even when input order puts another bot first.
         let bare = TodoMention.suggestions(for: "", in: all)
-        #expect(bare.prefix(4).allSatisfy { $0.isCurrentBot })
-        #expect(bare.dropFirst(4).allSatisfy { !$0.isCurrentBot })
+        #expect(bare.prefix(3).allSatisfy { $0.isCurrentBot })
+        #expect(bare.dropFirst(3).allSatisfy { !$0.isCurrentBot })
 
         // Match by number/token (with or without #), title substring, kind, and subtitle.
         #expect(TodoMention.suggestions(for: "1", in: all).first == ownStep1)
@@ -316,25 +317,32 @@ import Testing
         #expect(refreshed)
         #expect(store.fleetTodosByServer[fixture.server.id]?.promises.count == 2)
 
-        // Direct bot items: botA's live steps, promise, handoff, goal, checkin come first (isCurrentBot == true),
+        // Direct bot items: botA's live steps, promise, goal, checkin come first (isCurrentBot == true),
         // followed by Builder's checklist and Watcher's promise (isCurrentBot == false).
+        // Bot-to-bot hand-offs must NEVER be mixed into todos or '#' autocomplete.
         let botItems = store.todoMentionItems(for: botA)
         let own = botItems.filter(\.isCurrentBot)
         let others = botItems.filter { !$0.isCurrentBot }
-        #expect(own.map(\.token) == ["#1", "#2", "#promise-14", "#handoff-8", "#goal-5", "#checkin-3"])
+        #expect(own.map(\.token) == ["#1", "#2", "#promise-14", "#goal-5", "#checkin-3"])
         #expect(others.map(\.token) == ["#1", "#promise-22"])
         #expect(others.first?.subtitle?.contains("Builder") == true)
         #expect(others.last?.subtitle?.contains("Watcher") == true)
+        #expect(!botItems.contains { $0.token.contains("handoff") || $0.title.contains("Run release tests") })
+        #expect(TodoMention.suggestions(for: "handoff", in: botItems).isEmpty)
+        #expect(TodoMention.suggestions(for: "Run release tests", in: botItems).isEmpty)
 
         // Effective live steps falls back to server checklist for botB.
         #expect(store.effectiveLiveSteps(for: botB).map(\.title) == ["Compile release"])
+        let botBItems = store.todoMentionItems(for: botB)
+        #expect(!botBItems.contains { $0.token.contains("handoff") || $0.title.contains("Run release tests") })
 
-        // Group items: botA + botB items first, Watcher's promise after.
+        // Group items: botA + botB actual todos first, Watcher's promise after; handoffs still excluded.
         let groupItems = store.todoMentionItems(for: group)
         let groupOwn = groupItems.filter { $0.isCurrentBot }
         let groupOthers = groupItems.filter { !$0.isCurrentBot }
         #expect(groupOwn.contains { $0.token == "#1" && $0.title == "Compile release" })
         #expect(groupOthers.map(\.token) == ["#promise-22"])
+        #expect(!groupItems.contains { $0.token.contains("handoff") || $0.title.contains("Run release tests") })
 
         // Inserting from the right panel populates pendingComposerInsertion and requests composer focus.
         let chosen = try #require(own.first)
@@ -342,6 +350,50 @@ import Testing
         #expect(store.pendingComposerInsertion?.conversationID == botA.id)
         #expect(store.pendingComposerInsertion?.text == "#1 (Review PR)")
         #expect(store.composerFocus == botA.id)
+    }
+
+    @Test func botTodosPanelExcludesHandoffsFromRenderingAndCounts() async throws {
+        let botA = Bot(name: "Jarvis", backend: .herdr)
+        let botB = Bot(name: "Builder", backend: .herdr)
+        let fixture = ServerFixture { _ in (404, [:]) }
+        let store = fixture.store
+        store.launchWorkEnabled = false
+        store.saveHerdrServers([fixture.server])
+        store.bots = [botA, botB]
+
+        // Populate server snapshot containing ONLY a handoff (plus one promise on botB).
+        store.fleetTodosByServer[fixture.server.id] = FleetTodosResponse(
+            generatedMs: 1_745_000_000_000,
+            promises: [
+                FleetPromiseTodo(id: 22, botID: botB.id.uuidString.lowercased(), botName: "Builder", text: "Cut release tag", dueMs: nil, createdMs: 100, overdue: false)
+            ],
+            handoffs: [
+                FleetHandoffTodo(id: 8, kind: "handoff", state: "open", senderID: botA.id.uuidString.lowercased(), senderName: "Jarvis", receiverID: botB.id.uuidString.lowercased(), receiverName: "Builder", text: "Secret handoff ask", createdMs: 200, deadlineMs: nil)
+            ],
+            goals: [],
+            checkins: [],
+            liveChecklists: []
+        )
+
+        // In "This bot" scope for botA, handoffs are excluded so botA has no todos (and fleet switch link counts 1, not 2).
+        store.inspectorTodosScope = .currentBot
+        try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 280), fixture: fixture, size: .init(width: 280, height: 320)) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("No open todos for Jarvis"))
+            #expect(text.contains("Show all fleet todos (1)"))
+            #expect(!text.contains("Hand-offs"))
+            #expect(!text.contains("Secret handoff ask"))
+        }
+
+        // In "All fleet" scope, only the actual promise is shown and counted (1 open), never the handoff.
+        store.inspectorTodosScope = .allFleet
+        try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 280), fixture: fixture, size: .init(width: 280, height: 320)) { host in
+            let text = try await mountedText(host)
+            #expect(text.contains("1 open"))
+            #expect(text.contains("Cut release tag"))
+            #expect(!text.contains("Hand-offs"))
+            #expect(!text.contains("Secret handoff ask"))
+        }
     }
 
     @Test func refreshFleetTodosMarks404ServersUnsupported() async {
