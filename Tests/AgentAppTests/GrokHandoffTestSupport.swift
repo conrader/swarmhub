@@ -188,11 +188,13 @@ final class HandoffBridge: @unchecked Sendable {
                 return (true, ackDelay, ackStatus, ackSentence)
             }
             if ackConfig.route {
+                let payload: [String: Any] = ackConfig.status != 200
+                    ? ["error": "failed"]
+                    : ["sentence": ackConfig.sentence ?? NSNull()]
                 if ackConfig.delay > .zero {
-                    Thread.sleep(forTimeInterval: Double(ackConfig.delay.components.seconds) + Double(ackConfig.delay.components.attoseconds) / 1e18)
+                    return (ackConfig.status, MockHTTPProtocol.Delayed(after: ackConfig.delay, status: ackConfig.status, body: payload))
                 }
-                if ackConfig.status != 200 { return (ackConfig.status, ["error": "failed"]) }
-                return (200, ["sentence": ackConfig.sentence as Any? ?? NSNull()])
+                return (ackConfig.status, payload)
             }
             return (404, ["error": "not found"])
         }
