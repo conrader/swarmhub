@@ -14,7 +14,7 @@ struct HerdrTurnFollower: Sendable {
     let submittedText: String?
     var quietLimit: Duration = .seconds(45)
     /// After a reply with a steered message still unanswered: how long the agent may stay idle before the turn is over.
-    var settle: Duration = .seconds(5)
+    var settle: Duration = .seconds(15)
     /// How long an agent that was starting when the turn began may sit idle before it shows work (`judgeAgent`).
     var startQuietLimit: Duration = .seconds(150)
     /// A new reply was just seen while a task is still unanswered: the agent's status is worth reading at once.
@@ -150,7 +150,10 @@ struct HerdrTurnFollower: Sendable {
             }
         }
         if !replies.isEmpty {
-            if replies.count >= max(tasks, 1) { return .reply(answered) }
+            let hasUnansweredSteer = rows.values.contains { $0.reachedAgent && $0.detail == "steer" && $0.id > (replies.last?.id ?? 0) }
+            let steerStillWorking = agentState == "working" && tasks == 1 && replies.count == 1
+                && rows.values.contains { $0.reachedAgent && $0.detail == "steer" }
+            if replies.count >= max(tasks, 1) && !hasUnansweredSteer && !steerStillWorking { return .reply(answered) }
             if replies.count != repliesSeen { repliesSeen = replies.count; settleSince = now; steps.append(.partial(answered)); wantsAgentNow = true }
             let since = settleSince ?? now
             settleSince = since
