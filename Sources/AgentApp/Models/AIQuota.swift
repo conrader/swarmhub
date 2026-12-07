@@ -94,11 +94,12 @@ struct AIQuota: Decodable, Sendable, Equatable {
         let row: Row
     }
 
-    /// The quota row for a bot's active server, agent program/template and model, if that provider reports limits.
+    /// The quota row for a bot's active server, agent program/runtime/template and model, if that provider reports limits.
     static func matching(
         in rows: [Row],
         serverID: String,
         program: String?,
+        harness: String? = nil,
         template: String?,
         modelID: String?,
         modelLabel: String?
@@ -106,26 +107,38 @@ struct AIQuota: Decodable, Sendable, Equatable {
         let scoped = rows.filter { $0.id.server == serverID }
         guard !scoped.isEmpty else { return nil }
 
-        let prog = (program ?? "").lowercased()
+        let prog = [program, harness].compactMap { $0 }.joined(separator: " ").lowercased()
         let tmpl = (template ?? "").lowercased()
         let model = [modelID, modelLabel].compactMap { $0 }.joined(separator: " ").lowercased()
+        let modelWords = Set(model.split { !($0.isLetter || $0.isNumber) }.map(String.init))
 
         func pick(_ candidates: [Row]) -> Row? {
+            // Prefer the most recently updated reading so switching off an exhausted account doesn't pin a stale 100% row.
             candidates.max { lhs, rhs in
                 let lp = lhs.quota.weekly?.usedPercent ?? lhs.quota.shortWindow?.usedPercent ?? -1
                 let rp = rhs.quota.weekly?.usedPercent ?? rhs.quota.shortWindow?.usedPercent ?? -1
-                return (lp, lhs.quota.updatedMs) < (rp, rhs.quota.updatedMs)
+                return (lhs.quota.updatedMs, lp) < (rhs.quota.updatedMs, rp)
             }
         }
 
-        if prog.contains("antigravity") || tmpl.contains("antigravity") {
+        // OpenCode reports no usage limits; short-circuit before template-name checks (e.g. "opencode-claude").
+        if prog.contains("opencode") || tmpl.contains("opencode") {
+            return nil
+        }
+
+        // Antigravity CLI advertises display_name "Gemini" on up-to-date servers.
+        let isAntigravity = prog.contains("antigravity") || prog.contains("gemini")
+            || tmpl.contains("antigravity") || tmpl.contains("gemini")
+        if isAntigravity {
             let agRows = scoped.filter {
                 let p = $0.id.provider.lowercased()
                 return p == "antigravity" || p.hasPrefix("antigravity ")
             }
             guard !agRows.isEmpty else { return nil }
-            let isClaudeOrGPT = ["claude", "sonnet", "opus", "haiku", "gpt", "o1", "o3", "o4", "codex"].contains { model.contains($0) }
-            let isGemini = ["gemini", "neon", "flash", "veo", "imagen"].contains { model.contains($0) }
+            let claudeOrGPTTokens: Set<String> = ["claude", "sonnet", "opus", "haiku", "gpt", "o1", "o3", "o4", "codex"]
+            let geminiTokens: Set<String> = ["gemini", "neon", "flash", "veo", "imagen"]
+            let isClaudeOrGPT = !modelWords.isDisjoint(with: claudeOrGPTTokens)
+            let isGemini = !modelWords.isDisjoint(with: geminiTokens)
             if isClaudeOrGPT {
                 if let matched = pick(agRows.filter {
                     let p = $0.id.provider.lowercased()
@@ -137,12 +150,22 @@ struct AIQuota: Decodable, Sendable, Equatable {
                     return p.contains("gemini") || p.contains("neon")
                 }) { return matched }
             }
-            let modelWords = Set(model.split { !($0.isLetter || $0.isNumber) }.map(String.init))
-            if let matched = pick(agRows.filter { row in
-                let suffix = row.id.provider.lowercased().replacingOccurrences(of: "antigravity ", with: "")
-                return suffix.split { !($0.isLetter || $0.isNumber) }.contains { modelWords.contains(String($0)) }
-            }) { return matched }
-            return agRows.count == 1 ? agRows[0] : nil
+            let stopWords: Set<String> = ["antigravity", "and", "or", "the", "models", "model"]
+            if !isClaudeOrGPT && !isGemini {
+                if let matched = pick(agRows.filter { row in
+                    let tokens = row.id.provider.lowercased()
+                        .split { !($0.isLetter || $0.isNumber) }
+                        .map(String.init)
+                        .filter { !stopWords.contains($0) }
+                    return tokens.contains { modelWords.contains($0) }
+                }) { return matched }
+            }
+            if agRows.count == 1,
+               agRows[0].id.provider.caseInsensitiveCompare("Antigravity") == .orderedSame
+                || (!isClaudeOrGPT && !isGemini) {
+                return agRows[0]
+            }
+            return nil
         }
 
         if prog.contains("codex") || tmpl.contains("codex") {
@@ -154,7 +177,7 @@ struct AIQuota: Decodable, Sendable, Equatable {
         }
 
         // Before a server reading arrives, Neon / Gemini models map cleanly to Antigravity Gemini.
-        if prog.isEmpty && tmpl.isEmpty && (model.contains("neon") || model.contains("gemini")) {
+        if prog.isEmpty && tmpl.isEmpty && !modelWords.isDisjoint(with: ["neon", "gemini"]) {
             return pick(scoped.filter {
                 let p = $0.id.provider.lowercased()
                 return p.hasPrefix("antigravity ") && (p.contains("gemini") || p.contains("neon"))

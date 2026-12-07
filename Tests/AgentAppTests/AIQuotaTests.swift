@@ -133,9 +133,42 @@ import Testing
     ))
     #expect(claude.id.provider == "Claude" && claude.quota.weekly?.usedPercent == 48)
 
-    // OpenCode reports no limits -> nil (falls back to "AI usage limits (N)")
+    // Antigravity CLI with server display_name "Gemini" and custom/default template still matches Antigravity Gemini
+    let displayGemini = try #require(AIQuota.matching(
+        in: rows, serverID: "ovh", program: "Gemini", harness: "Antigravity CLI", template: nil,
+        modelID: "gemini-4-neon-high", modelLabel: nil
+    ))
+    #expect(displayGemini.id.provider == "Antigravity Gemini" && displayGemini.quota.weekly?.usedPercent == 36)
+
+    // Substrings like "pro1" / "pro3" must not trigger word-boundary "o1"/"o3" Claude/GPT match
+    let pro1 = try #require(AIQuota.matching(
+        in: rows, serverID: "ovh", program: "Gemini", template: "swarmhub-antigravity",
+        modelID: "gemini-pro1-preview", modelLabel: nil
+    ))
+    #expect(pro1.id.provider == "Antigravity Gemini")
+
+    // Single Antigravity Gemini row must not cross-match an Antigravity Claude/GPT bot
+    let geminiOnly = AIQuota.rows([
+        AIQuota(provider: "Antigravity Gemini", secondary: .init(usedPercent: 36, windowMins: 10080), updatedMs: 10),
+    ], server: ovh, core: "core")
     #expect(AIQuota.matching(
-        in: rows, serverID: "ovh", program: "OpenCode", template: "swarmhub-opencode", modelID: "gpt-5", modelLabel: nil
+        in: geminiOnly, serverID: "ovh", program: "Gemini", template: "swarmhub-antigravity",
+        modelID: "claude-sonnet-5-5-medium", modelLabel: nil
+    ) == nil)
+
+    // Multi-account tie-breaker prefers fresher reading over stale exhausted account
+    let multiCodex = AIQuota.rows([
+        AIQuota(provider: "Codex", accountId: "old", secondary: .init(usedPercent: 100, windowMins: 10080), updatedMs: 10),
+        AIQuota(provider: "Codex", accountId: "fresh", secondary: .init(usedPercent: 12, windowMins: 10080), updatedMs: 20),
+    ], server: ovh, core: "core")
+    let freshCodex = try #require(AIQuota.matching(
+        in: multiCodex, serverID: "ovh", program: "Codex", template: "swarmhub-codex", modelID: "gpt-6.2-sol", modelLabel: nil
+    ))
+    #expect(freshCodex.id.account == "fresh" && freshCodex.quota.weekly?.usedPercent == 12)
+
+    // OpenCode reports no limits even with a custom template name containing "claude"
+    #expect(AIQuota.matching(
+        in: rows, serverID: "ovh", program: "OpenCode", template: "opencode-claude", modelID: "claude-sonnet-5-5", modelLabel: nil
     ) == nil)
 }
 
@@ -145,6 +178,7 @@ import Testing
     let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
     let server = store.theHerdrServer
     let bot = Bot(name: "SwarmHub")
+    bot.backend = .herdr
     store.bots = [bot]
     store.setHerdrTemplate("swarmhub-antigravity", for: bot)
     store.setHerdrModel("gemini-4-neon-high", for: bot)
@@ -159,6 +193,13 @@ import Testing
     store.showOnlyAttention = false
     let selected = try #require(store.selectedBotQuota(in: rows))
     #expect(selected.label == "Neon" && selected.row.id.provider == "Antigravity Gemini" && selected.row.quota.weekly?.usedPercent == 36)
+
+    // Non-herdr bots return nil
+    let mockBot = Bot(name: "Mock")
+    mockBot.backend = .mock
+    store.selectedBot = mockBot
+    #expect(store.selectedBotQuota(in: rows) == nil)
+    store.selectedBot = bot
 
     // Needs Attention hides bot-specific match so footer falls back to all-quotas summary
     store.showOnlyAttention = true

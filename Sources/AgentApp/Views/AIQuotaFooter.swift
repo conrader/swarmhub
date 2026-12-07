@@ -39,9 +39,20 @@ struct AIQuotaFooter: View {
 
     private var helpText: String {
         if let selected, let window = selected.row.quota.weekly ?? selected.row.quota.shortWindow {
-            return "\(selected.row.quota.provider) (\(AIQuota.name(of: window))): \(window.usedPercent)% used — Click for all AI usage limits"
+            return "\(selected.row.quota.provider) (\(selected.row.sourceLabel), \(AIQuota.name(of: window))): \(window.usedPercent)% used — Click for all AI usage limits"
         }
         return "AI usage limits"
+    }
+
+    private var accessibilityValueText: String {
+        let all = quotas.compactMap { entry in
+            (entry.quota.weekly ?? entry.quota.shortWindow).map { "\(entry.quota.provider), \(entry.sourceLabel), \($0.usedPercent)%" }
+        }
+        if let selected, let window = selected.row.quota.weekly ?? selected.row.quota.shortWindow {
+            let active = "Selected \(selected.label): \(selected.row.quota.provider), \(selected.row.sourceLabel), \(window.usedPercent)%"
+            return ([active] + all).joined(separator: "; ")
+        }
+        return all.joined(separator: ", ")
     }
 
     var body: some View {
@@ -50,16 +61,18 @@ struct AIQuotaFooter: View {
                 if let selected, let window = selected.row.quota.weekly ?? selected.row.quota.shortWindow {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 4) {
-                            Text(selected.label).lineLimit(1)
-                            AIQuotaMeter(percent: window.usedPercent).frame(width: 28)
+                            Text(selected.label).lineLimit(1).truncationMode(.tail)
+                            AIQuotaMeter(percent: window.usedPercent).frame(width: 28).fixedSize().layoutPriority(1)
                             Text("\(window.usedPercent)%").monospacedDigit()
                                 .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
-                        }.fixedSize()
+                                .fixedSize().layoutPriority(1)
+                        }
                         HStack(spacing: 4) {
-                            Text(selected.label).lineLimit(1)
+                            Text(selected.label).lineLimit(1).truncationMode(.tail)
                             Text("\(window.usedPercent)%").monospacedDigit()
                                 .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
-                        }.fixedSize()
+                                .fixedSize().layoutPriority(1)
+                        }
                         Text("\(window.usedPercent)%").monospacedDigit()
                             .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
                             .fixedSize()
@@ -90,9 +103,7 @@ struct AIQuotaFooter: View {
         .buttonStyle(.plain)
         .help(helpText)
         .accessibilityLabel("AI usage limits")
-        .accessibilityValue(quotas.compactMap { entry in
-            (entry.quota.weekly ?? entry.quota.shortWindow).map { "\(entry.quota.provider), \(entry.sourceLabel), \($0.usedPercent)%" }
-        }.joined(separator: ", "))
+        .accessibilityValue(accessibilityValueText)
         .popover(isPresented: $showing, arrowEdge: .top) { AIQuotaDetails(quotas: quotas) }
     }
 }

@@ -94,37 +94,60 @@ extension AppStore {
     }
 
     /// The quota reading matching the currently selected bot (its live session model/template when running,
-    /// else its configured template/model). Nil on Needs Attention, groups, demos, or unmetered providers.
+    /// else its configured template/model). Nil on Needs Attention, groups, helpers, demos, or unmetered providers.
     func selectedBotQuota(in quotas: [AIQuota.Row]) -> AIQuota.Selected? {
-        guard !showOnlyAttention, selectedGroup == nil, let bot = selectedBot, !bot.isDemo, !bot.isReadOnlyArchive else { return nil }
+        guard !showOnlyAttention,
+              selectedGroup == nil,
+              openHerdrHelper == nil,
+              let bot = selectedBot,
+              bot.backend == .herdr,
+              !bot.isDemo,
+              !bot.isReadOnlyArchive else { return nil }
         let server = herdrServer(for: bot)
         let reading = herdrAgentReadings[bot.id]
         let presence = herdrPresence(for: bot)
-        let sameSession = presence?.session == nil || reading?.session == presence?.session
+        let hasLiveSession = presence?.session != nil
+        let readingMatchesLive = hasLiveSession && reading?.session == presence?.session
         let program = sidebarProgramName(for: bot)
-        let template: String? = (presence?.session != nil ? presence?.template : nil) ?? herdrTemplate(for: bot)
+        let harness = (readingMatchesLive ? nil : reading?.runtime?.runtime?.harness ?? reading?.runtime?.modelAgent)
+            ?? (reading?.changesProgram == false ? reading?.runtime?.runtime?.harness ?? reading?.runtime?.modelAgent : nil)
+        let template: String? = (hasLiveSession ? presence?.template : nil)
+            ?? (herdrTemplate(for: bot) ?? reading?.runtime?.name)
+        let hasOwnTemplate = defaults.string(forKey: HerdrBackend.botTemplateKey(bot.id))?.isEmpty == false
         let ownModel = herdrModel(for: bot)
-        let configuredModel = (!ownModel.isEmpty && !ownModel.hasPrefix("@")) ? ownModel : nil
+        let configuredModel = (!ownModel.isEmpty && !ownModel.hasPrefix("@") && hasOwnTemplate) ? ownModel : nil
         let modelID: String?
         let modelLabel: String?
-        if let reading, sameSession {
-            switch reading.running {
-            case .model(let id, let label):
-                modelID = id; modelLabel = label
-            case .none, .unstated:
-                modelID = reading.model?.id ?? configuredModel; modelLabel = reading.model?.label
-            case .unknown:
-                modelID = nil; modelLabel = nil
+        if hasLiveSession {
+            if let reading, readingMatchesLive {
+                switch reading.running {
+                case .model(let id, let label):
+                    modelID = id; modelLabel = label.isEmpty ? HerdrModelNames.label(id) : label
+                case .none, .unstated:
+                    if reading.changesProgram {
+                        modelID = nil; modelLabel = nil
+                    } else {
+                        let id = reading.model?.id ?? (presence?.template == herdrTemplate(for: bot) ? configuredModel : nil)
+                        modelID = id; modelLabel = reading.model?.label ?? id.flatMap(HerdrModelNames.label)
+                    }
+                case .unknown:
+                    modelID = nil; modelLabel = nil
+                }
+            } else {
+                let onOwnTemplate = presence?.template == herdrTemplate(for: bot)
+                modelID = onOwnTemplate ? configuredModel : nil
+                modelLabel = modelID.flatMap(HerdrModelNames.label)
             }
         } else {
-            let onOwnTemplate = presence?.session == nil || presence?.template == herdrTemplate(for: bot)
-            modelID = onOwnTemplate ? configuredModel : nil
-            modelLabel = nil
+            let id = reading?.model?.id ?? configuredModel
+            modelID = id
+            modelLabel = reading?.model?.label ?? id.flatMap(HerdrModelNames.label)
         }
         guard let row = AIQuota.matching(
             in: quotas,
             serverID: server.id,
             program: program,
+            harness: harness,
             template: template,
             modelID: modelID,
             modelLabel: modelLabel
