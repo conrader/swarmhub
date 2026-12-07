@@ -973,12 +973,21 @@ fn author_provider(
     let parsed_runtime: Option<crate::runtimes::Runtime> = saved_runtime_json
         .as_deref()
         .and_then(|json| serde_json::from_str(json).ok());
-    let runtime_model = parsed_runtime.as_ref().and_then(|rt| rt.model_id.as_deref());
-    let runtime_harness_is_agy = saved_runtime_json
+    let raw_runtime: Option<serde_json::Value> = saved_runtime_json
         .as_deref()
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|v| v.get("harness").and_then(|h| h.as_str()).map(|s| s.eq_ignore_ascii_case("Antigravity CLI")))
-        .unwrap_or(false);
+        .and_then(|json| serde_json::from_str(json).ok());
+    let runtime_model = parsed_runtime
+        .as_ref()
+        .and_then(|rt| rt.model_id.as_deref())
+        .or_else(|| {
+            raw_runtime
+                .as_ref()
+                .and_then(|v| v.get("model_id").and_then(|m| m.as_str()))
+        });
+    let runtime_harness_is_agy = raw_runtime
+        .as_ref()
+        .and_then(|v| v.get("harness").and_then(|h| h.as_str()))
+        .is_some_and(|s| s.eq_ignore_ascii_case("Antigravity CLI"));
     let is_antigravity_runtime = runtime_harness_is_agy
         || saved_template.as_deref().is_some_and(|name| {
             templates.iter().any(|t| {
@@ -992,6 +1001,10 @@ fn author_provider(
             })
         });
     if is_antigravity_runtime {
+        // If launch_runtime was recorded but could not be parsed at all, fail closed.
+        if saved_runtime_json.as_deref().is_some_and(|s| !s.trim().is_empty()) && raw_runtime.is_none() {
+            return Ok(None);
+        }
         let model = runtime_model
             .map(str::trim)
             .filter(|m| !m.is_empty() && *m != "@provider-default");
