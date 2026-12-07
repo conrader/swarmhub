@@ -138,7 +138,10 @@ pub(crate) fn artifact_footer(agent: &crate::core::Terminal) -> bool {
 
 fn idle_artifacts(screen: &str) -> bool {
     let mut lines = screen.lines().rev().map(str::trim).filter(|s| !s.is_empty())
-        .skip_while(|line| crate::core::is_composer_footer(line));
+        .skip_while(|line| {
+            !line.to_ascii_lowercase().contains("/artifact")
+                && crate::core::is_composer_footer(line)
+        });
     if lines.next() != Some(">") { return false; }
     let mut lines = lines.skip_while(|line| crate::core::is_horizontal_rule(line));
     lines.next().and_then(|line| line.split_once(" · ")).is_some_and(|(count, action)| {

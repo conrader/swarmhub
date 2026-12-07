@@ -2230,6 +2230,49 @@ mod tests {
     }
 
     #[test]
+    fn steered_ordinary_turn_does_not_duplicate_first_reply_into_bot_history() {
+        let (_scratch, history) = testing::journal(&["GameDev"]);
+        let key = testing::session(&history, "GameDev", "t8");
+        let db = crate::history::connection(history.file()).unwrap();
+        let chat = || -> Vec<String> {
+            db.prepare("SELECT text FROM bot_history WHERE bot='gamedev-id' AND code='direct_followup' ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+
+        // Start an ordinary (non-bot_outbox) direct turn.
+        db.execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,at_ms)
+             SELECT core_id,address,created_ms,agent,'task','sent','Run the test suite',10
+             FROM journal WHERE launch_key=?1",
+            [&key],
+        )
+        .unwrap();
+
+        // Person steers into that ordinary live turn.
+        db.execute(
+            "INSERT INTO journal(core_id,address,created_ms,agent,kind,state,text,detail,at_ms)
+             SELECT core_id,address,created_ms,agent,'task','sent','Also check lint','steer',15
+             FROM journal WHERE launch_key=?1",
+            [&key],
+        )
+        .unwrap();
+
+        // First reply reaches the app through its live direct turn and must NOT be duplicated in bot_history.
+        assert!(crate::history::publish_reply(history.file(), &key, "Agent", "Tests and lint passed.", None).unwrap());
+        sync_direct_followups(&db).unwrap();
+        assert!(chat().is_empty());
+
+        // A later second reply on the same steered turn still enters bot_history as a direct followup.
+        assert!(crate::history::publish_reply(history.file(), &key, "Agent", "Follow-up summary.", None).unwrap());
+        sync_direct_followups(&db).unwrap();
+        assert_eq!(chat(), ["Follow-up summary."]);
+    }
+
+    #[test]
     fn unread_message_and_checkin_fit() {
         let (_dir, history) = testing::journal(&["A", "B"]);
         let key = testing::session(&history, "A", "t1");

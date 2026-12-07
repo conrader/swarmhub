@@ -1133,14 +1133,14 @@ pub(crate) fn is_composer_footer(line: &str) -> bool {
     lower.contains("? for shortcuts")
         || lower.contains("shift+tab")
         || lower.contains("ctrl+")
-        || lower.contains("/artifact")
+        || lower.contains("esc to cancel")
+        || lower.contains("/tasks")
         || (line.contains(" · ")
-            && [
-                "auto", "plan", "ask", "gemini", "claude", "codex", "gpt", "opus", "sonnet",
-                "haiku", "high", "medium", "low", "ctx", "%",
-            ]
-            .iter()
-            .any(|token| lower.contains(token)))
+            && (lower.contains("auto · ")
+                || lower.contains("task(s)")
+                || lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| matches!(word, "gemini" | "claude" | "codex"))))
 }
 
 fn is_composer_placeholder(rest: &str) -> bool {
@@ -1150,11 +1150,9 @@ fn is_composer_placeholder(rest: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     lower.contains("(shift+tab to cycle)")
-        || lower.starts_with("auto mode:")
+        || lower.starts_with("auto mode: edits & safe commands auto-approved")
         || lower.starts_with("ask mode:")
         || lower.starts_with("plan mode:")
-        || lower.starts_with("type a message")
-        || lower.starts_with("ask anything")
 }
 
 /// `Some(true)` means the composer shows input, `Some(false)` means a bare prompt, and `None` means unknown.
@@ -1206,7 +1204,7 @@ fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
 impl Terminal {
     fn retry_state(&self) -> Option<&str> {
         let state = self.status.as_ref()?.state.as_str();
-        matches!(state, "idle" | "done").then_some(state)
+        (state == "idle").then_some(state)
     }
 
     pub(crate) fn uses_opencode_api(&self) -> bool {
@@ -1651,7 +1649,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_composer_is_retried_only_when_the_agent_stays_in_the_same_ready_state() {
+    async fn an_empty_composer_is_retried_only_when_the_agent_stays_idle() {
         // A state change from idle to done mid-recovery aborts the retry.
         let (delivery, calls) = terminal_send(Some(false), vec![
             ("terminal.get", terminal("idle", 3)),
@@ -1661,15 +1659,13 @@ mod tests {
         assert_eq!(delivery.started, Some(false));
         assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
 
-        // Staying in done with unchanged turn retries once guarded with if="done".
+        // Staying in done is NOT blindly re-pasted; only idle is retried.
         let (delivery, calls) = terminal_send(Some(false), vec![
             ("terminal.get", terminal("done", 3)),
             ("terminal.read", json!({"text":"❯"})),
-            ("terminal.get", terminal("done", 3)),
-            ("terminal.send", json!({"status":"working","started":true,"turn":3})),
         ]).await;
-        assert_eq!(calls[4]["params"]["if"], "done");
-        assert_eq!(delivery.started, Some(true));
+        assert_eq!(delivery.started, Some(false));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
     }
 
     #[test]
@@ -1705,35 +1701,19 @@ Completed the previous turn.\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
         assert_eq!(composer_input(agy_typed, PROMPT), Some(true));
 
-        let agy_artifact_footer = "\
-────────────────────────────────────────────────────────────────────────────────\n\
->\n\
-────────────────────────────────────────────────────────────────────────────────\n\
-  1 artifact · /artifact to view\n\
-  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        assert_eq!(composer_input(agy_artifact_footer, PROMPT), Some(false));
+        // User-typed generic phrases must NOT be treated as empty placeholders.
+        assert_eq!(composer_input("> ask anything about the build\n", PROMPT), Some(true));
+        assert_eq!(composer_input("> type a message to the user\n", PROMPT), Some(true));
+
+        // Prose containing words like "below" or "follow" with middle dots must NOT be treated as footer.
+        assert_eq!(composer_input(">\nSee details below · follow the steps\n", PROMPT), None);
 
         // Unrecognized text below a bare prompt still yields None.
         assert_eq!(composer_input(">\nUnrecognized content below the prompt\n", PROMPT), None);
     }
 
     #[tokio::test]
-    async fn swallowed_agy_paste_in_done_or_fresh_placeholder_state_retries_once() {
-        let agy_bare = "\
-Done.\n\
-────────────────────────────────────────────────────────────────────────────────\n\
->\n\
-────────────────────────────────────────────────────────────────────────────────\n\
-  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
-        let (delivery, calls) = terminal_send(Some(false), vec![
-            ("terminal.get", terminal("done", 3)),
-            ("terminal.read", json!({"text":agy_bare})),
-            ("terminal.get", terminal("done", 3)),
-            ("terminal.send", json!({"status":"working","started":true,"turn":3})),
-        ]).await;
-        assert_eq!(calls[4]["params"]["if"], "done");
-        assert_eq!(delivery.started, Some(true));
-
+    async fn swallowed_agy_paste_in_idle_placeholder_state_retries_once() {
         let agy_placeholder = "\
 ────────────────────────────────────────────────────────────────────────────────\n\
 > Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\

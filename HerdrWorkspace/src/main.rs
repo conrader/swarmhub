@@ -2099,7 +2099,7 @@ fn record_steer_task(
     let tx = db.transaction()?;
     let id: i64 = tx.query_row(
         "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
-         VALUES (?1, ?2, ?3, ?4, 'task', 'sent', ?5, 'steer', ?6)
+         VALUES (?1, ?2, ?3, ?4, 'task', 'pending', ?5, 'steer', ?6)
          RETURNING id",
         rusqlite::params![
             core_id,
@@ -2121,6 +2121,15 @@ fn record_steer_task(
     Ok(id)
 }
 
+fn set_steer_task_state(history: &History, id: i64, state: &str) -> Result<(), StoreError> {
+    let db = history.db()?;
+    db.execute(
+        "UPDATE journal SET state = ?1 WHERE id = ?2",
+        rusqlite::params![state, id],
+    )?;
+    Ok(())
+}
+
 async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer, files: Vec<groups::Upload>) -> Result<Response, ApiError> {
     core::validate_task(&body.text)?;
     validate_turn_reference(&body.reference)?;
@@ -2136,32 +2145,46 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     core::validate_task(&text)?;
     let on_outbox_turn = steering_bot_outbox_turn(&w.history, key, &hello.core.id, &agent)?;
     let prompt = steer_runtime_text(&text, on_outbox_turn);
+    let masked = secret_mask::mask(&body.text);
     if let Some(role) = reviewed {
         let _turn = task_turn(&w, &address, created).await;
         bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), Some(&role.bot))?;
-        w.core.send_reviewed(&role, &agent, &prompt, Some("working")).await?;
-    } else {
-        let templates = w.core.templates().await.unwrap_or_default();
-        let catalog = runtimes::Catalog::load(w.history.file());
-        let is_codex = codex_agent::stream::has_socket(w.history.file(), key)
-            || agent.template.as_deref()
-                .and_then(|name| templates.iter().find(|t| t.name == name))
-                .is_some_and(|t| catalog.is_codex(t));
-        if is_codex {
-            codex_agent::stream::steer(w.history.file(), key, &body.reference, &prompt).await?;
-        } else if agent.uses_opencode_api() {
+        let record = record_steer_task(&w.history, &hello.core.id, &agent, &masked, &files)?;
+        if let Err(err) = w.core.send_reviewed(&role, &agent, &prompt, Some("working")).await {
+            let _ = set_steer_task_state(&w.history, record, "not_sent");
+            return Err(err.into());
+        }
+        set_steer_task_state(&w.history, record, "sent")?;
+        return Ok(Json(json!({"delivered":true,"task_id":record})).into_response());
+    }
+    let templates = w.core.templates().await.unwrap_or_default();
+    let catalog = runtimes::Catalog::load(w.history.file());
+    let is_codex = codex_agent::stream::has_socket(w.history.file(), key)
+        || agent.template.as_deref()
+            .and_then(|name| templates.iter().find(|t| t.name == name))
+            .is_some_and(|t| catalog.is_codex(t));
+    if !is_codex {
+        if agent.uses_opencode_api() {
             return Err(ApiError::Conflict("No steerable session."));
-        } else {
-            if agent.status.as_ref().map(|s| s.state.as_str()) != Some("working") {
-                return Err(ApiError::Conflict("The intended turn is no longer available."));
-            }
-            w.core.send_if_working(&agent, &prompt).await.map_err(|err| match err {
-                Failure::Rejected(_, _) => ApiError::Conflict("The intended turn is no longer available."),
-                other => other.into(),
-            })?;
+        }
+        if agent.status.as_ref().map(|s| s.state.as_str()) != Some("working") {
+            return Err(ApiError::Conflict("The intended turn is no longer available."));
         }
     }
-    let record = record_steer_task(&w.history, &hello.core.id, &agent, &secret_mask::mask(&body.text), &files)?;
+    let record = record_steer_task(&w.history, &hello.core.id, &agent, &masked, &files)?;
+    let delivered: Result<(), ApiError> = if is_codex {
+        codex_agent::stream::steer(w.history.file(), key, &body.reference, &prompt).await.map_err(Into::into)
+    } else {
+        w.core.send_if_working(&agent, &prompt).await.map(|_| ()).map_err(|err| match err {
+            Failure::Rejected(_, _) => ApiError::Conflict("The intended turn is no longer available."),
+            other => other.into(),
+        })
+    };
+    if let Err(err) = delivered {
+        let _ = set_steer_task_state(&w.history, record, "not_sent");
+        return Err(err);
+    }
+    set_steer_task_state(&w.history, record, "sent")?;
     Ok(Json(json!({"delivered":true,"task_id":record})).into_response())
 }
 

@@ -17,19 +17,22 @@ WHERE r.id>?1 AND r.id<=?2 AND r.kind='reply' AND r.answers_task IS NULL AND tri
   AND (
     EXISTS (SELECT 1 FROM journal p WHERE p.reply_for=r.reply_for AND p.kind='reply'
               AND p.answers_task IS NULL AND p.id>task.id AND p.id<r.id)
-    OR task.detail='steer'
-    OR EXISTS (SELECT 1 FROM journal s
-               WHERE (s.id=launch.id OR (s.core_id=launch.core_id AND s.address=launch.address AND s.created_ms=launch.created_ms))
-                 AND s.kind='task' AND s.state!='not_sent' AND s.detail='steer'
-                 AND s.id>task.id)
+    OR (
+      task.detail='steer'
+      AND EXISTS (
+        SELECT 1 FROM bot_outbox o
+        WHERE o.task=(
+          SELECT a.id FROM journal a
+          WHERE (a.id=launch.id OR (a.core_id=launch.core_id AND a.address=launch.address AND a.created_ms=launch.created_ms))
+            AND a.kind='task' AND a.state!='not_sent' AND a.text!=''
+            AND a.in_reply_to IS NULL AND a.thread_reply_token IS NULL
+            AND coalesce(a.detail,'')!='steer' AND a.id<task.id
+          ORDER BY a.id DESC LIMIT 1
+        )
+      )
+    )
   )
   AND NOT EXISTS (SELECT 1 FROM group_members WHERE launch_key=r.reply_for)
-  AND (
-    NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.task=task.id)
-    OR EXISTS (SELECT 1 FROM journal s
-               WHERE (s.id=launch.id OR (s.core_id=launch.core_id AND s.address=launch.address AND s.created_ms=launch.created_ms))
-                 AND s.kind='task' AND s.state!='not_sent' AND s.detail='steer'
-                 AND s.id>task.id)
-  )
+  AND NOT EXISTS (SELECT 1 FROM bot_outbox o WHERE o.task=task.id)
   AND NOT EXISTS (SELECT 1 FROM bot_history h WHERE h.journal=r.id)
 ORDER BY r.id;
