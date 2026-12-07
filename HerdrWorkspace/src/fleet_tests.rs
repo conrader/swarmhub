@@ -734,6 +734,7 @@ mod job_delivery {
         hold_reply: Option<Arc<Notify>>,
         before_guarded_write: Option<Value>,
         reject_next_send: Option<&'static str>,
+        reject_next_kill: Option<&'static str>,
         /// Accept the first paste without observing a start, then change status and refuse the guarded retry.
         unobserved_send: Option<(&'static str, &'static str)>,
         unsupported: bool,
@@ -812,6 +813,10 @@ mod job_delivery {
             self.state.lock().unwrap().reject_next_send = Some(kind);
         }
 
+        pub(super) fn reject_next_kill(&self, kind: &'static str) {
+            self.state.lock().unwrap().reject_next_kill = Some(kind);
+        }
+
         pub(super) fn stages_files(&self) {
             self.state.lock().unwrap().stages_files = true;
         }
@@ -835,6 +840,9 @@ mod job_delivery {
                 "terminal.list" => json!({"terminals":self.agents}),
                 "terminal.read" => json!({"text":self.screen, "complete":true}),
                 "terminal.kill" => {
+                    if let Some(kind) = self.reject_next_kill.take() {
+                        return (Err(kind), None);
+                    }
                     let agent = self.agents.iter_mut().find(|a| a["address"] == p["terminal"]).unwrap();
                     assert!(matches!(agent["status"]["state"].as_str(), Some("idle" | "done")));
                     agent["state"] = json!("finished");

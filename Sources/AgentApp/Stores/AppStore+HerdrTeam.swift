@@ -407,10 +407,10 @@ extension AppStore {
             var changed = false, held = false, goalCheck = false
             let before = cursor
             // Lines the server no longer writes and the chats no longer show: cached ones go once per server.
-            let purgeKey = "herdrHiddenHistoryPurged.\(server.id)"
-            if !defaults.bool(forKey: purgeKey) {
+            let purgeKey = "herdrHiddenHistoryPurgedVersion.\(server.id)"
+            if defaults.integer(forKey: purgeKey) < Self.herdrHiddenHistoryVersion {
                 for bot in bots where bot.backend == .herdr && herdrServer(for: bot) == server { if Self.purgeHiddenHistory(from: bot) { changed = true } }
-                defaults.set(true, forKey: purgeKey)
+                defaults.set(Self.herdrHiddenHistoryVersion, forKey: purgeKey)
             }
             // One lookup per page: the server's bots by id, and each chat's rows by entry and journal id.
             var rowIndex = TeamHistoryRows()
@@ -424,7 +424,7 @@ extension AppStore {
                     }
                     indexedBots = bots.count
                 }
-                if Self.herdrHiddenHistoryCodes.contains(item.code ?? "") {
+                if Self.isHiddenTeamHistory(kind: item.kind, code: item.code, text: item.text) {
                     if !held { cursor = item.id }
                     continue
                 }
@@ -503,14 +503,32 @@ extension AppStore {
         }
     }
 
-    /// History lines that are never shown: a remediated trigger event is a routine success, not a message.
-    static let herdrHiddenHistoryCodes: Set<String> = ["trigger_remediated"]
-    private static let remediationNoticeLead = "Autonomous remediation succeeded for trigger"
+    /// History lines that are never shown: routine remediation and session rotation successes are not chat messages.
+    static let herdrHiddenHistoryCodes: Set<String> = ["trigger_remediated", "context_rotation"]
+    private static let herdrHiddenHistoryVersion = 2
+    private static let herdrHiddenNoticeLeads = [
+        "Autonomous remediation succeeded for trigger",
+        "Prepared a session handoff at ",
+        "Prepared an idle session handoff at "
+    ]
+    private static let herdrHiddenNoticeTexts: Set<String> = [
+        "Session rotated. Its next launch will receive the conversation handoff.",
+        "Idle session rotated. Its next launch will receive the conversation handoff."
+    ]
 
-    /// Drops the cached team-history rows of hidden codes (the cache keeps the text, not the code). True when any went.
+    static func isHiddenTeamHistoryText(_ text: String) -> Bool {
+        herdrHiddenNoticeTexts.contains(text) || herdrHiddenNoticeLeads.contains { text.hasPrefix($0) }
+    }
+
+    static func isHiddenTeamHistory(kind: String, code: String?, text: String) -> Bool {
+        if let code, herdrHiddenHistoryCodes.contains(code) { return true }
+        return kind != "said" && isHiddenTeamHistoryText(text)
+    }
+
+    /// Drops the cached team-history rows of hidden notices (the cache keeps the text, not the code). True when any went.
     @discardableResult
     static func purgeHiddenHistory(from bot: Bot) -> Bool {
-        let hidden = bot.messages.filter { $0.role == .system && $0.metadata["herdrTeamEntry"] != nil && $0.content.hasPrefix(remediationNoticeLead) }
+        let hidden = bot.messages.filter { $0.role == .system && $0.metadata["herdrTeamEntry"] != nil && isHiddenTeamHistoryText($0.content) }
         guard !hidden.isEmpty else { return false }
         bot.messages.removeAll { row in hidden.contains { $0 === row } }
         return true
@@ -518,7 +536,7 @@ extension AppStore {
 
     private static let herdrWarningHistoryCodes: Set<String> = [
         "limit_rate", "limit_pair", "not_sent", "undelivered", "expired", "stopped",
-        "job_completion_blocked", "checkin_unanswered", "promise_overdue"
+        "job_completion_blocked", "checkin_unanswered", "promise_overdue", "context_rotation_result"
     ]
 
     /// Warning tone for server-emitted team history notices that report a refusal, limit, timeout, or failure

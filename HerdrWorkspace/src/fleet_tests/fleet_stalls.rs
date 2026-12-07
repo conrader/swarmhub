@@ -48,14 +48,20 @@ impl Fixture {
     fn assert_rotations(&self, count: usize) {
         assert_eq!(self.core.writes().len(), count);
         let db = self.w.history.db().unwrap();
+        let rotations: usize = db
+            .query_row("SELECT count(*) FROM bot_context_rotations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rotations, count);
         let notices: usize = db
             .query_row(
-                "SELECT count(*) FROM bot_history WHERE code='context_rotation'",
+                "SELECT count(*) FROM bot_history WHERE code IN ('context_rotation', 'context_rotation_result')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(notices, count);
+        assert_eq!(notices, 0, "routine rotation should not write chat notices");
         let staged = rotation::stage_handoff(&db, "infra-id", self.tmp.path()).unwrap();
         assert_eq!(staged.is_some(), count == 1);
         if let Some((dir, hint)) = staged {
@@ -82,6 +88,37 @@ async fn idle_at_context_limit_rotates_once_with_handoff() {
     f.rotate().await;
     f.rotate().await;
     f.assert_rotations(1);
+}
+
+#[tokio::test]
+async fn failed_rotation_records_only_failure_notice() {
+    let f = Fixture::new(150_000, "idle", history::now());
+    f.core.reject_next_kill("kill_failed");
+    let agent: Terminal = serde_json::from_value(f.agent.clone()).unwrap();
+    assert!(rotation::rotate_if_due(&f.w, "core", &agent).await.is_err());
+    assert!(f.core.writes().is_empty());
+    let db = f.w.history.db().unwrap();
+    let rotations: usize = db
+        .query_row("SELECT count(*) FROM bot_context_rotations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rotations, 1);
+    let mut stmt = db
+        .prepare("SELECT code, text FROM bot_history ORDER BY id")
+        .unwrap();
+    let rows: Vec<(Option<String>, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![(
+            Some("context_rotation_result".to_owned()),
+            "Automatic session rotation did not finish. Check the session before retrying manually.".to_owned(),
+        )]
+    );
 }
 
 #[tokio::test]

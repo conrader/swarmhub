@@ -386,28 +386,47 @@ private final class SlowClock: @unchecked Sendable {
     try await waitUntil { script.heard("Legal").count == limit + 1 && relayed(boppy, HerdrBotRelay.answer).count == limit + 1 && store.isIdle(boppy) && store.isIdle(legal) }
 }
 
-/// A remediated trigger event is not a chat line: its code is hidden and cached lines of it are dropped.
+/// Routine remediation and session rotation notices are not chat lines: they are hidden and purged from the cache,
+/// while rotation failure notices stay visible.
 @MainActor @Test func herdrRemediationNoticesAreHiddenAndPurgedFromTheCache() {
     #expect(AppStore.herdrHiddenHistoryCodes.contains("trigger_remediated"))
+    #expect(AppStore.herdrHiddenHistoryCodes.contains("context_rotation"))
+    #expect(!AppStore.herdrHiddenHistoryCodes.contains("context_rotation_result"))
     #expect(!AppStore.herdrHiddenHistoryCodes.contains("limit_rate"))
+
+    let failureText = "Automatic session rotation did not finish. Check the session before retrying manually."
+    #expect(AppStore.isHiddenTeamHistory(kind: "notice", code: "context_rotation", text: "Prepared a session handoff at 150000 context tokens."))
+    #expect(AppStore.isHiddenTeamHistory(kind: "notice", code: "context_rotation_result", text: "Session rotated. Its next launch will receive the conversation handoff."))
+    #expect(AppStore.isHiddenTeamHistory(kind: "notice", code: "context_rotation_result", text: "Idle session rotated. Its next launch will receive the conversation handoff."))
+    #expect(!AppStore.isHiddenTeamHistory(kind: "notice", code: "context_rotation_result", text: failureText))
+    #expect(!AppStore.isHiddenTeamHistory(kind: "said", code: nil, text: "Session rotated. Its next launch will receive the conversation handoff."))
+
     let bot = Bot(name: "Comms", backend: .herdr)
-    let cached = ChatMessage(role: .system, content: "Autonomous remediation succeeded for trigger \"SB intake\" (event #339): Logged.", metadata: ["herdrTeamEntry": "s:1"])
-    let kept = ChatMessage(role: .system, content: "Infra's message was not sent.", metadata: ["herdrTeamEntry": "s:2"])
+    let cachedRemediation = ChatMessage(role: .system, content: "Autonomous remediation succeeded for trigger \"SB intake\" (event #339): Logged.", metadata: ["herdrTeamEntry": "s:1"])
+    let cachedPrep = ChatMessage(role: .system, content: "Prepared a session handoff at 150000 context tokens.", metadata: ["herdrTeamEntry": "s:2"])
+    let cachedIdlePrep = ChatMessage(role: .system, content: "Prepared an idle session handoff at 120000 context tokens.", metadata: ["herdrTeamEntry": "s:3"])
+    let cachedRotated = ChatMessage(role: .system, content: "Session rotated. Its next launch will receive the conversation handoff.", metadata: ["herdrTeamEntry": "s:4"])
+    let cachedIdleRotated = ChatMessage(role: .system, content: "Idle session rotated. Its next launch will receive the conversation handoff.", metadata: ["herdrTeamEntry": "s:5"])
+    let keptFailure = ChatMessage(role: .system, content: failureText, metadata: ["herdrTeamEntry": "s:6"])
+    let kept = ChatMessage(role: .system, content: "Infra's message was not sent.", metadata: ["herdrTeamEntry": "s:7"])
     let own = ChatMessage(role: .system, content: "Autonomous remediation succeeded for trigger typed by hand")
-    bot.messages = [cached, kept, own]
+    let ownRotation = ChatMessage(role: .system, content: "Session rotated. Its next launch will receive the conversation handoff.")
+    bot.messages = [cachedRemediation, cachedPrep, cachedIdlePrep, cachedRotated, cachedIdleRotated, keptFailure, kept, own, ownRotation]
     #expect(AppStore.purgeHiddenHistory(from: bot))
-    #expect(bot.messages.map(\.id) == [kept.id, own.id])
+    #expect(bot.messages.map(\.id) == [keptFailure.id, kept.id, own.id, ownRotation.id])
     #expect(!AppStore.purgeHiddenHistory(from: bot))
 }
 
 /// Refused, rate-limited, undelivered, or timed-out server team history notices get a warning tone, not a checkmark.
 @MainActor @Test func herdrTeamHistoryWarningToneMatchesBlockedAndFailedNotices() {
-    for code in ["limit_rate", "limit_pair", "not_sent", "undelivered", "expired", "stopped", "job_completion_blocked", "checkin_unanswered", "promise_overdue"] {
+    for code in ["limit_rate", "limit_pair", "not_sent", "undelivered", "expired", "stopped", "job_completion_blocked", "checkin_unanswered", "promise_overdue", "context_rotation_result"] {
         #expect(AppStore.herdrTeamHistoryTone(kind: "notice", code: code, text: "Notice") == "warning")
     }
+    #expect(AppStore.herdrTeamHistoryTone(kind: "notice", code: "context_rotation_result", text: "Automatic session rotation did not finish. Check the session before retrying manually.") == "warning")
     #expect(AppStore.herdrTeamHistoryTone(kind: "notice", code: nil, text: "Infra's message to Admin was not sent: it has written to other bots 20 times in the last 10 minutes, which is the limit.") == "warning")
     #expect(AppStore.herdrTeamHistoryTone(kind: "notice", code: "routine_result", text: "Routine completed.") == nil)
     #expect(AppStore.herdrTeamHistoryTone(kind: "said", code: "limit_rate", text: "Infra's message was not sent:") == nil)
+    #expect(AppStore.herdrTeamHistoryTone(kind: "said", code: "context_rotation_result", text: "Automatic session rotation did not finish.") == nil)
 }
 
 /// A name no bot has, or two bots have, is refused back to the sender with the names it can write to.

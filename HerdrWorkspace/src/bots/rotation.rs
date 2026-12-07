@@ -31,7 +31,7 @@ fn due(
     key: &str,
     set: &Settings,
     now: i64,
-) -> rusqlite::Result<Option<(Bot, i64)>> {
+) -> rusqlite::Result<Option<Bot>> {
     if !ready(agent) {
         return Ok(None);
     }
@@ -62,7 +62,7 @@ fn due(
         WHERE j.launch_key=?1 AND json_extract(n.summary,'$.state') IN ('working','running','blocked','starting'))
         OR EXISTS(SELECT 1 FROM bot_outbox WHERE bot=?2 AND state='typing')",
         params![key, bot.id], |r| r.get(0))?;
-    Ok((!busy).then_some((*bot, tokens)))
+    Ok((!busy).then_some(*bot))
 }
 
 fn handoff(db: &Connection, bot: &str) -> rusqlite::Result<Option<String>> {
@@ -331,7 +331,7 @@ pub(crate) async fn rotate_if_due(
     let Some(key) = old.launch_key() else {
         return Ok(false);
     };
-    let eligible = |agent: &Terminal| -> Result<Option<(Bot, i64)>, StoreError> {
+    let eligible = |agent: &Terminal| -> Result<Option<Bot>, StoreError> {
         let db = w.history.db()?;
         Ok(due(
             &db,
@@ -362,7 +362,7 @@ pub(crate) async fn rotate_if_due(
     }) else {
         return Ok(false);
     };
-    let Some((bot, tokens)) = eligible(agent)? else {
+    let Some(bot) = eligible(agent)? else {
         return Ok(false);
     };
     crate::check_rollover(w, core, &agents, agent, key)?;
@@ -384,15 +384,6 @@ pub(crate) async fn rotate_if_due(
             SELECT id,?2,?3,?4 FROM journal WHERE launch_key=?1",
             params![key, bot.id, note, ctx.now],
         )?;
-        if claimed != 0 {
-            record(
-                ctx,
-                &bot,
-                key,
-                "context_rotation",
-                &format!("Prepared a session handoff at {tokens} context tokens."),
-            )?;
-        }
         Ok(claimed != 0)
     })?;
     if !claimed {
@@ -403,15 +394,17 @@ pub(crate) async fn rotate_if_due(
         // The open hand-offs that went into the old session are given back with the next one's first task.
         super::desk::replaced_session(w, &bot);
         super::desk::kick();
-    }
-    let message = if result.is_ok() {
-        "Session rotated. Its next launch will receive the conversation handoff."
     } else {
-        "Automatic session rotation did not finish. Check the session before retrying manually."
-    };
-    super::write(&w.history, |ctx| {
-        record(ctx, &bot, key, "context_rotation_result", message)
-    })?;
+        super::write(&w.history, |ctx| {
+            record(
+                ctx,
+                &bot,
+                key,
+                "context_rotation_result",
+                "Automatic session rotation did not finish. Check the session before retrying manually.",
+            )
+        })?;
+    }
     result.map(|_| true).map_err(ApiError::from)
 }
 
