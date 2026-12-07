@@ -14,6 +14,10 @@ extension AppStore {
 
     func members(of group: GroupChat) -> [Bot] { group.memberIDs.compactMap { id in bots.first { $0.id == id } } }
     func routingMembers(of group: GroupChat) -> [GroupRouting.Member] { members(of: group).filter { !$0.isReadOnlyArchive }.map { .init(id: $0.id, name: $0.name) } }
+    /// Visible, active bots offered for `@` autocomplete in direct chats, with duplicate names disambiguated.
+    var directMentionMembers: [GroupRouting.Member] {
+        GroupRouting.mentionable(bots.filter { !$0.isHidden && !$0.isReadOnlyArchive }.map { .init(id: $0.id, name: $0.name) })
+    }
     /// A sample-only workspace can try group chats. Once real bots are available, prefer them.
     func groupCandidates(including selected: Set<UUID> = []) -> [Bot] {
         let writable = bots.filter { !$0.isReadOnlyArchive }

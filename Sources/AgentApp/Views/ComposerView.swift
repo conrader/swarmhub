@@ -13,8 +13,9 @@ struct ComposerView: View {
     /// P19: files still being read ("Reading PDF…" chips; Send waits for them) and chip removal.
     var reading: [AttachmentIntake.Reading] = []; var cancelReading: (UUID) -> Void = { _ in }
     var removeAttachment: ((ChatAttachment) -> Void)? = nil
-    /// Group chats: members offered when the user types `@`.
+    /// Bots offered when the user types `@`.
     var mentionMembers: [GroupRouting.Member] = []
+    var isGroupChat = false
     @State var mentionMenu = MentionMenu()
     /// P22: the manager bot's chat offers the Manage bots menu (each item fills this composer with a plain request).
     var manageActions: [ManageBotsAction] = []; var manage: (ManageBotsAction) -> Void = { _ in }
@@ -35,18 +36,18 @@ struct ComposerView: View {
     @State private var imagePicker = false
     @State private var importing = false; @State private var editorMonitor: Any?; @FocusState private var focused: Bool
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
-    private var placeholder: String {
+    var placeholder: String {
         if isStreaming && canSteer { return SteerCopy.placeholder }
         if isStreaming && awaitingSteer { return "Add a follow-up…" }
-        if isStreaming && mentionMembers.isEmpty { return "Queue the next message…" }
+        if isStreaming && !isGroupChat { return "Queue the next message…" }
         return "Message " + (recipient ?? AppConstants.name) + "…"
     }
-    private var followUpHelp: String {
-        if !mentionMembers.isEmpty { return "Send follow-up to the selected group members" }
+    var followUpHelp: String {
+        if isGroupChat { return "Send follow-up to the selected group members" }
         if awaitingSteer { return "Send follow-up when the bot starts" }
         return canSteer ? "Send into the current answer" : "Queue as the next message"
     }
-    private var suggestions: [GroupRouting.Member] {
+    var suggestions: [GroupRouting.Member] {
         guard !mentionMembers.isEmpty, mentionMenu.dismissed != text,
               let partial = GroupRouting.typedMention(in: text) else { return [] }
         return Array(mentionMembers.lazy.filter {
