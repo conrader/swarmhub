@@ -210,6 +210,9 @@ pub(crate) type Asked = Arc<dyn Fn(&str, i64) -> (String, bool) + Send + Sync>;
 pub(crate) type Zone = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 /// Starts a Chrome-mode tool given the path of `cdp.sock`, with its stdin and stdout piped (tests).
 pub(crate) type ChromeSpawn = Arc<dyn Fn(&Path) -> io::Result<tokio::process::Child> + Send + Sync>;
+/// Resolves a bot's host workspace folder (tests).
+#[cfg(test)]
+pub(crate) type WorkspaceOf = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 /// A Chrome-mode tool session: its stdin (the secret already written), its stdout, and the tool.
 pub(crate) type ChromeSession = (
     tokio::process::ChildStdin,
@@ -298,6 +301,9 @@ pub(crate) struct Boxes {
     pub(crate) mode_of: std::sync::OnceLock<chrome::ModeOf>,
     /// Starts a Chrome-mode tool in place of the container runtime (tests).
     pub(crate) chrome_spawn: std::sync::OnceLock<ChromeSpawn>,
+    /// Resolves a bot's host workspace folder in tests; unset uses `core::bot_workspace_root()/<bot>`.
+    #[cfg(test)]
+    pub(crate) workspace_of: std::sync::OnceLock<WorkspaceOf>,
     /// Which start each bot's current Chrome-mode tool is (`ChromeTool`); changed under the bot's start lock.
     chrome_tools: Mutex<HashMap<String, u64>>,
 }
@@ -319,6 +325,8 @@ impl Default for Boxes {
             chrome: Arc::default(),
             mode_of: std::sync::OnceLock::new(),
             chrome_spawn: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            workspace_of: std::sync::OnceLock::new(),
             chrome_tools: Mutex::default(),
         }
     }
@@ -526,6 +534,17 @@ impl Boxes {
         self.mode_of
             .get()
             .map_or(Ok(chrome::Mode::Box), |mode_of| mode_of(bot))
+    }
+
+    /// The bot's workspace folder on the host (`core::bot_workspace_root()/<bot_id>`), if known.
+    pub(crate) fn bot_workspace(&self, bot: &str) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(workspace_of) = self.workspace_of.get() {
+            return workspace_of(bot);
+        }
+        let folder = crate::core::bot_folder_name(bot)?;
+        let root = crate::core::bot_workspace_root().ok().flatten()?;
+        Some(root.join(folder))
     }
 
     fn check_present(&self, bot: &str) -> Result<(), String> {

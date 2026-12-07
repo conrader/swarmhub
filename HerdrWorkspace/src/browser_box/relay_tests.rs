@@ -211,6 +211,12 @@ async fn fake_box(stream: tokio::net::TcpStream, seen: Arc<StdMutex<Vec<String>>
                 json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"x".repeat(LINE_LIMIT + 10)}]}})
             }
             "tools/list" => json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"fake_tool"}]}}),
+            "tools/call"
+                if message["params"]["name"] == "browser_file_upload"
+                    && message["params"]["arguments"].get("paths").is_some() =>
+            {
+                json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["paths"].to_string()}]}})
+            }
             "tools/call" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":message["params"]["arguments"]["text"]}]}}),
             _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
         };
@@ -789,7 +795,7 @@ async fn a_call_after_the_bot_was_removed_starts_nothing() {
     assert_eq!(c.recv().await, tool_error(&json!(3), "This bot was removed."));
     assert_eq!(r.runs("relay-removed"), 1);
     let log = fs::read_to_string(r.dir.path().join("log")).unwrap();
-    assert_eq!(log.lines().filter(|l| l.starts_with("volume create")).count(), 1, "{log}");
+    assert_eq!(log.lines().filter(|l| l.starts_with("volume create")).count(), 2, "{log}");
 }
 
 /// One side of a hand-made bridge connection for the client tests.
@@ -1453,4 +1459,261 @@ fn only_a_session_path_is_masked() {
     ] {
         assert_eq!(mask_session(line.as_bytes()), line.as_bytes());
     }
+}
+
+fn upload_call(id: u64, paths: &[&str]) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_file_upload",
+            "arguments": { "paths": paths }
+        }
+    })
+}
+
+fn set_test_workspace(r: &Rig, bot: &str) -> PathBuf {
+    let ws_root = r.dir.path().join("workspaces");
+    let bot_ws = ws_root.join(bot);
+    fs::create_dir_all(&bot_ws).unwrap();
+    assert!(
+        r.boxes
+            .workspace_of
+            .set(Arc::new(move |id: &str| Some(ws_root.join(id))))
+            .is_ok()
+    );
+    bot_ws
+}
+
+#[tokio::test]
+async fn upload_files_volume_path_passes_through_without_staging() {
+    let r = rig("relay-upload-vol").await;
+    let _bot_ws = set_test_workspace(&r, "relay-upload-vol");
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(upload_call(2, &["/files/report.pdf"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    assert_eq!(text_of(&reply), r#"["/files/report.pdf"]"#);
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "expected no files_op put when path is already in /files/: {log}"
+    );
+}
+
+#[tokio::test]
+async fn upload_stages_workspace_files_for_absolute_and_relative_paths() {
+    let r = rig("relay-upload-ws").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-ws");
+    let abs_file = bot_ws.join("ceidg.pdf");
+    fs::write(&abs_file, b"%PDF-1.7-abs").unwrap();
+    let sub_dir = bot_ws.join("docs");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(sub_dir.join("invoice.txt"), b"invoice-body").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+    let abs_str = abs_file.to_str().unwrap();
+    c.send(upload_call(2, &[abs_str, "docs/invoice.txt", "/files/already.png"]))
+        .await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    assert_eq!(
+        text_of(&reply),
+        r#"["/files/ceidg.pdf","/files/invoice.txt","/files/already.png"]"#
+    );
+
+    assert_eq!(
+        r.boxes
+            .read_file(&r.data(), "relay-upload-ws", "ceidg.pdf")
+            .await
+            .unwrap(),
+        b"%PDF-1.7-abs"
+    );
+    assert_eq!(
+        r.boxes
+            .read_file(&r.data(), "relay-upload-ws", "invoice.txt")
+            .await
+            .unwrap(),
+        b"invoice-body"
+    );
+}
+
+#[tokio::test]
+async fn upload_rejects_paths_outside_bot_workspace() {
+    let r = rig("relay-upload-outside").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-outside");
+    let other_ws = r.dir.path().join("workspaces").join("other-bot");
+    fs::create_dir_all(&other_ws).unwrap();
+    let other_file = other_ws.join("secret.txt");
+    fs::write(&other_file, b"other-bot-secret").unwrap();
+    // Valid file in own workspace to confirm mixed call stages nothing on failure.
+    fs::write(bot_ws.join("good.txt"), b"ok").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    let cases = vec![
+        other_file.to_str().unwrap().to_string(),
+        "../other-bot/secret.txt".to_string(),
+        "/etc/passwd".to_string(),
+    ];
+    for (idx, bad_path) in cases.iter().enumerate() {
+        let id = 10 + idx as u64;
+        c.send(upload_call(id, &["good.txt", bad_path])).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{bad_path}: {reply}");
+    }
+    assert!(
+        !r.seen().contains(&"tools/call".to_string()),
+        "rejected upload must never reach the box: {:?}",
+        r.seen()
+    );
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "rejected upload must never stage any file: {log}"
+    );
+}
+
+#[tokio::test]
+async fn upload_rejects_symlink_escaping_bot_workspace() {
+    let r = rig("relay-upload-symlink").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-symlink");
+    let outside = r.dir.path().join("outside-secret.txt");
+    fs::write(&outside, b"top-secret").unwrap();
+    let link = bot_ws.join("escape.txt");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+    c.send(upload_call(2, &["escape.txt"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("inside your own workspace"), "{reply}");
+
+    c.send(upload_call(3, &[link.to_str().unwrap()])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+}
+
+#[tokio::test]
+async fn upload_rejects_oversized_file_directory_and_invalid_name() {
+    let r = rig("relay-upload-limits").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-limits");
+
+    let big = bot_ws.join("huge.bin");
+    let big_file = fs::File::create(&big).unwrap();
+    big_file
+        .set_len(crate::browser_box::MAX_FILE_BYTES as u64 + 1)
+        .unwrap();
+
+    let subdir = bot_ws.join("folder");
+    fs::create_dir_all(&subdir).unwrap();
+
+    let bad_name = bot_ws.join(".swarmhub-tmp-123");
+    fs::write(&bad_name, b"tmp").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    c.send(upload_call(2, &["huge.bin"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("50 MB"), "{reply}");
+
+    c.send(upload_call(3, &["folder"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("regular file"), "{reply}");
+
+    c.send(upload_call(4, &["."])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("regular file"), "{reply}");
+
+    c.send(upload_call(5, &[".swarmhub-tmp-123"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("not valid"), "{reply}");
+
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+}
+
+#[tokio::test]
+async fn upload_rejects_traversal_in_files_path_non_strings_and_duplicate_basenames() {
+    let r = rig("relay-upload-strict").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-strict");
+    let dir_a = bot_ws.join("a");
+    let dir_b = bot_ws.join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("dup.pdf"), b"first").unwrap();
+    fs::write(dir_b.join("dup.pdf"), b"second").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Traversal under /files/ is rejected on the host before reaching the box.
+    for (idx, bad) in [
+        "/files/../etc/passwd",
+        "/files/sub/file.pdf",
+        "/files/",
+        "/files/.swarmhub-tmp-1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = 10 + idx as u64;
+        c.send(upload_call(id, &[bad])).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{bad}: {reply}");
+        assert!(text_of(&reply).contains("invalid /files/ path"), "{reply}");
+    }
+
+    // Non-string entries in paths are rejected rather than forwarded verbatim.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_file_upload",
+            "arguments": { "paths": [123] }
+        }
+    }))
+    .await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 20);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("must be a string"), "{reply}");
+
+    // Two host files with the same basename in one call are rejected rather than overwriting each other.
+    c.send(upload_call(21, &["a/dup.pdf", "b/dup.pdf"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 21);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("same file name"), "{reply}");
+
+    // Collision between a /files/ path and a staged host file with the same basename is also rejected.
+    c.send(upload_call(22, &["/files/dup.pdf", "a/dup.pdf"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 22);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("same file name"), "{reply}");
+
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "rejected uploads must not stage anything: {log}"
+    );
 }

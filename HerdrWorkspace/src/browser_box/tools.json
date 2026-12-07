@@ -242,13 +242,13 @@
   },
   {
    "name": "browser_file_upload",
-   "description": "Upload one or multiple files",
+   "description": "Upload one or multiple files. Pass either /files/<name> paths already in the Browser Box or file paths inside your own workspace folder (absolute or relative).",
    "inputSchema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",
     "properties": {
      "paths": {
-      "description": "The absolute paths to the files to upload. Can be single file or multiple files. If omitted, file chooser is cancelled.",
+      "description": "Paths to the files to upload: either /files/<name> paths in the Browser Box or paths inside your own workspace folder (absolute or relative). Can be single file or multiple files. If omitted, file chooser is cancelled.",
       "type": "array",
       "items": {
        "type": "string"
