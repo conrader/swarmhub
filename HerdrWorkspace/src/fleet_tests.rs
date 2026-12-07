@@ -1646,6 +1646,101 @@ mod job_delivery {
     }
 
     #[tokio::test]
+    async fn open_ask_observes_working_bot_past_ten_minutes_and_expires_when_idle() {
+        for offline in [false, true] {
+            let (_temp, w, core) = new_fixture();
+            let db = history::connection(w.history.file()).unwrap();
+            let mut agent = session(&w.history, OWNER, "t1", 1, "idle");
+            core.agents(vec![agent.clone()]);
+            let (sender, _) = bots::register(
+                &db,
+                &bots::Registration {
+                    id: "sender".into(),
+                    name: Some("Sender".into()),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap()
+            .unwrap();
+            let ask = bots::write(&w.history, |ctx| {
+                bots::rules::send(
+                    ctx,
+                    &sender,
+                    None,
+                    bots::rules::Kind::Ask,
+                    OWNER,
+                    "Diagnose timeout",
+                    "test",
+                )
+            })
+            .unwrap()
+            .unwrap()
+            .id;
+            drain(&w).await;
+            let second = bots::write(&w.history, |ctx| {
+                bots::rules::send(
+                    ctx,
+                    &sender,
+                    None,
+                    bots::rules::Kind::Ask,
+                    OWNER,
+                    "Queued follow-up ask",
+                    "test",
+                )
+            })
+            .unwrap()
+            .unwrap()
+            .id;
+            drain(&w).await;
+            assert_eq!(core.writes().len(), 2);
+            let now = history::now();
+            db.execute(
+                "UPDATE bot_messages SET delivered_ms=?2-600000,deadline_ms=?2 WHERE id=?1",
+                rusqlite::params![ask, now],
+            )
+            .unwrap();
+            for busy_state in ["working", "running"] {
+                agent["status"]["state"] = json!(busy_state);
+                core.agents(vec![agent.clone()]);
+                observe(&w).await;
+                assert_eq!(bots::write(&w.history, bots::rules::expire).unwrap(), 0);
+            }
+            agent["status"]["state"] = json!("idle");
+            core.agents(if offline { vec![] } else { vec![agent] });
+            observe(&w).await;
+            assert_eq!(bots::write(&w.history, bots::rules::expire).unwrap(), 1);
+            let ask_state: String = db
+                .query_row("SELECT state FROM bot_messages WHERE id=?", [ask], |r| r.get(0))
+                .unwrap();
+            let second_state: String = db
+                .query_row("SELECT state FROM bot_messages WHERE id=?", [second], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ask_state, "expired");
+            assert_eq!(second_state, "open");
+        }
+    }
+
+    #[tokio::test]
+    async fn running_agent_defers_background_outcome_to_busy_hold() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let agent = session(&w.history, OWNER, "t1", 1, "running");
+        core.agents(vec![agent]);
+        let outcome = queue_outcome(&db, OWNER, "helper result while running", history::now());
+        drain(&w).await;
+        assert!(core.writes().is_empty());
+        let reason: String = db
+            .query_row(
+                "SELECT reason FROM bot_outbox_busy WHERE outbox=?",
+                [outcome],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "working");
+    }
+
+    #[tokio::test]
     async fn stalled_completion_releases_fifo_at_cutoff_and_remains_recoverable() {
         let (_temp, w, core) = new_fixture();
         let mut db = history::connection(w.history.file()).unwrap();

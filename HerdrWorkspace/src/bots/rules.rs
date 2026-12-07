@@ -1077,10 +1077,17 @@ fn end_unanswered(ctx: &Ctx<'_>, about: &Message, why: Option<&str>) -> rusqlite
     );
     let kind = word(&about.kind);
     let limit = if about.kind == "ask" {
-        ctx.set.ask_seconds
+        about
+            .deadline_ms
+            .zip(about.delivered_ms)
+            .filter(|&(end, start)| end > start)
+            .map_or(ctx.set.ask_seconds, |(end, start)| ((end - start) as u64 / 1000).max(1))
     } else {
-        about.deadline_ms.zip(about.delivered_ms)
-            .map_or(ctx.set.handoff_accept_seconds, |(end, start)| (end - start).max(0) as u64 / 1000)
+        about
+            .deadline_ms
+            .zip(about.delivered_ms)
+            .filter(|&(end, start)| end > start)
+            .map_or(ctx.set.handoff_accept_seconds, |(end, start)| ((end - start) as u64 / 1000).max(1))
     };
     let line = match (why, about.kind.as_str()) {
         (Some(why), _) => format!("{from}'s {kind} #{} did not reach {to}: {why}", about.id),
@@ -3189,11 +3196,16 @@ mod tests {
     #[test]
     fn handoff_grace_requires_current_work_and_ends_at_ten_minutes() {
         for (observed, until) in [(true, 600_000), (false, 300_000)] {
-            let (_dir, history) = testing::journal(&["A", "B"]);
+            let (_dir, history) = testing::journal(&["A", "B", "C"]);
             let set = Settings::default();
             let key = testing::session(&history, "B", "t1");
             let id = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Audit").unwrap();
             type_into(&history, "B", &key, "t1", T0, &set);
+            // A queued follow-up task and an earlier turn's reply do not cancel the hand-off's busy lease,
+            // while the 10-minute cap (or going idle) still expires it normally.
+            let _behind = sent(&history, T0 + 30_000, &set, "C", Kind::Ask, "B", "Follow-up").unwrap();
+            type_into(&history, "B", &key, "t1", T0 + 30_000, &set);
+            replied(&history, "B", &key, "Earlier turn done", T0 + 60_000, &set);
             for age in [299_999, 300_000, 599_999, 600_000] {
                 testing::at(&history, T0 + age, &set, |ctx| {
                     super::super::desk::observe_handoff(ctx, "b-id", observed.then_some(key.as_str()))?;
@@ -3204,6 +3216,85 @@ mod tests {
                     if age < until { "open" } else { "expired" }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ask_busy_grace_survives_ten_minutes_queued_tasks_and_earlier_replies_and_caps_at_thirty() {
+        // Working bot keeps open ask alive past 10m even when newer tasks arrive behind it
+        // and an earlier turn replies, up to the 30m hard cap.
+        for (observed, until) in [(true, 1_800_000), (false, 600_000)] {
+            let (_dir, history) = testing::journal(&["A", "B", "C"]);
+            let set = Settings::default();
+            let key = testing::session(&history, "B", "t1");
+            let id = sent(&history, T0, &set, "A", Kind::Ask, "B", "Diagnose issue").unwrap();
+            type_into(&history, "B", &key, "t1", T0, &set);
+            // Another task arrives behind the ask on the same launch, and an earlier turn finishes.
+            let _behind = sent(&history, T0 + 60_000, &set, "C", Kind::Ask, "B", "Follow-up task").unwrap();
+            type_into(&history, "B", &key, "t1", T0 + 60_000, &set);
+            replied(&history, "B", &key, "Finished earlier handoff", T0 + 120_000, &set);
+            for age in [599_999, 600_000, 1_200_000, 1_799_999, 1_800_000] {
+                testing::at(&history, T0 + age, &set, |ctx| {
+                    super::super::desk::observe_handoff(ctx, "b-id", observed.then_some(key.as_str()))?;
+                    expire(ctx)
+                });
+                assert_eq!(
+                    state(&history, id),
+                    if age < until { "open" } else { "expired" },
+                    "observed={observed} age={age}"
+                );
+            }
+        }
+
+        // Going idle past the 10m deadline immediately expires the open ask.
+        {
+            let (_dir, history) = testing::journal(&["A", "B"]);
+            let set = Settings::default();
+            let key = testing::session(&history, "B", "t1");
+            let id = sent(&history, T0, &set, "A", Kind::Ask, "B", "Diagnose issue").unwrap();
+            type_into(&history, "B", &key, "t1", T0, &set);
+            testing::at(&history, T0 + 600_000, &set, |ctx| {
+                super::super::desk::observe_handoff(ctx, "b-id", Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "open");
+            testing::at(&history, T0 + 600_001, &set, |ctx| {
+                super::super::desk::observe_handoff(ctx, "b-id", None)?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "expired");
+        }
+
+        // Replying past 10m while still actively working succeeds.
+        {
+            let (_dir, history) = testing::journal(&["A", "B"]);
+            let set = Settings::default();
+            let key = testing::session(&history, "B", "t1");
+            let id = sent(&history, T0, &set, "A", Kind::Ask, "B", "Diagnose issue").unwrap();
+            type_into(&history, "B", &key, "t1", T0, &set);
+            testing::at(&history, T0 + 700_000, &set, |ctx| {
+                super::super::desk::observe_handoff(ctx, "b-id", Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "open");
+            assert!(closed(&history, T0 + 700_001, &set, "B", id, Closing::Reply("Root cause found")).is_ok());
+            assert_eq!(state(&history, id), "answered");
+        }
+
+        // A sleeping bot receives no busy grace.
+        {
+            let (_dir, history) = testing::journal(&["A", "B"]);
+            let set = Settings::default();
+            let key = testing::session(&history, "B", "t1");
+            let id = sent(&history, T0, &set, "A", Kind::Ask, "B", "Diagnose issue").unwrap();
+            type_into(&history, "B", &key, "t1", T0, &set);
+            let bot = testing::bot(&history, "B");
+            testing::set_sleeping(&history.db().unwrap(), &bot, true, T0 + 1000).unwrap();
+            testing::at(&history, T0 + 600_000, &set, |ctx| {
+                super::super::desk::observe_handoff(ctx, "b-id", Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "expired");
         }
     }
 
