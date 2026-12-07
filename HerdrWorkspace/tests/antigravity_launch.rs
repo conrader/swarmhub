@@ -51,6 +51,7 @@ fn journal_with_launch(root: &Path, helper: bool) {
         );
         CREATE UNIQUE INDEX journal_reply_event ON journal(reply_for, event_key) WHERE event_key IS NOT NULL;
         CREATE TABLE helpers(launch INTEGER);
+        CREATE TABLE bot_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE antigravity_terminals(launch INTEGER PRIMARY KEY, tty TEXT);
         CREATE TABLE antigravity_sessions(launch INTEGER PRIMARY KEY, conversation TEXT);
         CREATE TABLE antigravity_dispatches(
@@ -223,6 +224,21 @@ fn review_helper_runs_in_sanitized_dir_without_auto_permissions() {
     assert!(launched.settings.get("allowNonWorkspaceAccess").is_none());
     assert!(!launched.args.iter().any(|a| a == "--dangerously-skip-permissions"));
     assert!(!review_dir.join(".agents").exists());
+
+    // When registered as a --review helper in bot_state, launch fail-closed read-only without prompts.
+    let db = rusqlite::Connection::open(root.path().join("journal")).unwrap();
+    db.execute("INSERT INTO bot_state(key,value) VALUES (?1,'1')", [format!("review_helper:{KEY}")]).unwrap();
+    db.execute("INSERT INTO bot_state(key,value) VALUES (?1,'fp')", [format!("review_check:{KEY}")]).unwrap();
+    db.execute("INSERT INTO bot_state(key,value) VALUES (?1,?2)", [format!("review_dir:{KEY}"), review_dir.to_string_lossy().into_owned()]).unwrap();
+    let mut review_cmd = run_antigravity(root.path(), &review_dir);
+    review_cmd.env("SWARMHUB_PROJECT_AUTO", "");
+    let review_launched = parse_launch(review_cmd.output().unwrap());
+    assert_eq!(review_launched.settings["allowNonWorkspaceAccess"], false);
+    assert_eq!(review_launched.settings["artifactReviewPolicy"], "always-proceed");
+    assert_eq!(review_launched.settings["toolPermission"], "request-review");
+    assert_eq!(review_launched.settings["permissions"]["allow"], json!(["read_file(*)"]));
+    assert!(review_launched.settings["permissions"]["deny"].as_array().unwrap().iter().any(|v| v == "command(*)"));
+    assert!(!review_launched.args.iter().any(|a| a == "--dangerously-skip-permissions"));
 }
 
 #[test]

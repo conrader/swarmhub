@@ -426,8 +426,16 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         return Err("run-claude reserves --settings for its reply hook. Use Claude's normal config files for other settings.".into());
     }
     let plain = args.is_empty();
+    let is_helper = history::connection(&journal).is_ok_and(|db| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1)",
+            [&launch_key],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    });
     let review_helper =
-        !every_tool && plain && crate::codex_agent::is_review_launch(&journal, &launch_key);
+        !every_tool && is_helper && plain && crate::codex_agent::is_review_launch(&journal, &launch_key);
     // Custom templates can supply their own launch and permission arguments.
     let auto_mode = configure_claude_auto(
         &mut settings,

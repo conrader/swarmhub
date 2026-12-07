@@ -107,7 +107,7 @@ pub fn launch() -> Result<(), Error> {
     }
     let mut args: Vec<_> = env::args_os().skip(2).collect();
     let plain = args.is_empty();
-    let review_helper = plain && crate::codex_agent::is_review_launch(&journal, &key);
+    let review_helper = is_helper && plain && crate::codex_agent::is_review_launch(&journal, &key);
     crate::runtimes::ModelAgent::Antigravity.add_model_arg(&mut args)?;
     apply_session_args(
         &mut args,
