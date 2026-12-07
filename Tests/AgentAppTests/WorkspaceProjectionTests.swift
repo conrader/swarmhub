@@ -72,8 +72,8 @@ import Testing
         let cache = bot.transcriptCache
         let queue = cache.projection(bot.messages, revision: bot.historyRevision)
         let viewport = ChatViewport(), scroll = ChatScrollModel()
-        scroll.restore([bot.id.uuidString: rows[500].id.uuidString])
         viewport.show(bot.id, order: queue.order, model: scroll)
+        viewport.jump(to: rows[500].id)
         #expect(viewport.range.contains(500))
         let selection = TranscriptSelection()
         selection.show(bot.id, rows: queue.order) { queue.transcript[$0].content }

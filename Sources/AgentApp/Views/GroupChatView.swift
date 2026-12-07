@@ -17,7 +17,7 @@ struct GroupChatView: View {
     }
 
     private var jumpToLatest: JumpToLatestButton {
-        JumpToLatestButton(scroll: store.chatScroll, conversationID: group.id, action: viewport.latest)
+        JumpToLatestButton(scroll: store.chatScroll, conversationID: group.id, hasLater: viewport.hasLater, action: viewport.latest)
     }
 
     var body: some View {

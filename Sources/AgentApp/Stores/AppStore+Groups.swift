@@ -85,7 +85,7 @@ extension AppStore {
         if showOnlyAttention { showOnlyAttention = false }
         openHerdrHelper = nil
         if wasAway || selectedGroup?.id != group.id {
-            chatScroll.opensUnread(group.id, at: group.earliestUnread(group.unreadCount).map(ChatScrollModel.UnreadOpening.init))
+            chatScroll.toBottom(group.id)
         }
         selectedGroup = group
         if remember { rememberSelection(group: group) }

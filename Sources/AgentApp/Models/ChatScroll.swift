@@ -57,18 +57,12 @@ struct ChatMessageLocation: Equatable, Sendable {
     /// True while the person recently sent into `id` from outside its composer and the viewport has not yet jumped.
     func hasPendingSend(_ id: UUID) -> Bool { sent.contains(id) }
 
-    /// Where `id` opens: a pending send takes precedence over unread/saved positions so answering from Needs Attention
-    /// lands at the newest messages; otherwise its earliest unread, its saved message, or the newest.
+    /// Chats always open at the newest message: clear any stale mid-chat position, archive anchor, unread anchor, or away count.
     func open(_ id: UUID, shown: [UUID], unread: UUID? = nil) -> Opening {
         opening.insert(id)
-        if sent.remove(id) != nil {
-            positions[id] = nil; pins[id] = nil; setAway(id, nil)
-            return .newest
-        }
-        if let unread, unread != shown.last { setAway(id, away[id] ?? 0); return .message(unread) }
-        guard let saved = positions[id], shown.contains(saved) else { positions[id] = nil; pins[id] = nil; setAway(id, nil); return .newest }
-        setAway(id, away[id] ?? 0)
-        return .message(saved)
+        sent.remove(id)
+        toBottom(id)
+        return .newest
     }
 
     /// The opening scroll settled; what the view shows now is the user's position.
@@ -118,8 +112,14 @@ struct ChatMessageLocation: Equatable, Sendable {
         setAway(id, away[id] ?? 0)
     }
 
-    /// Sending a message or Jump to latest: back at the newest.
-    func toBottom(_ id: UUID) { positions[id] = nil; archivePositions[id] = nil; pins[id] = nil; setAway(id, nil) }
+    /// Sending a message, opening a chat, or Jump to latest: back at the newest.
+    func toBottom(_ id: UUID) {
+        positions[id] = nil
+        archivePositions[id] = nil
+        unreadOpenings[id] = nil
+        pins[id] = nil
+        setAway(id, nil)
+    }
 
     /// The person sent into `id` from anywhere (composer, choice card, Retry, steering, an approval): the chat is back at
     /// its newest and follows, and its view goes there at its next arrival or layout, as the composer's `latest()` does.

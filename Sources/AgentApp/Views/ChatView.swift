@@ -22,7 +22,7 @@ struct ChatView: View {
         _folds = StateObject(wrappedValue: ChatFolds(open: unfolded))
     }
     private var jumpToLatest: JumpToLatestButton {
-        JumpToLatestButton(scroll: store.chatScroll, conversationID: bot.id, action: viewport.latest)
+        JumpToLatestButton(scroll: store.chatScroll, conversationID: bot.id, hasLater: viewport.hasLater, action: viewport.latest)
     }
 
     var body: some View {
