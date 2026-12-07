@@ -425,13 +425,17 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     }) {
         return Err("run-claude reserves --settings for its reply hook. Use Claude's normal config files for other settings.".into());
     }
+    let plain = args.is_empty();
+    let review_helper =
+        !every_tool && plain && crate::codex_agent::is_review_launch(&journal, &launch_key);
     // Custom templates can supply their own launch and permission arguments.
     let auto_mode = configure_claude_auto(
         &mut settings,
-        !every_tool && crate::bot_agent_settings::project_auto(),
-        args.is_empty(),
+        !every_tool && !review_helper && crate::bot_agent_settings::project_auto(),
+        plain,
         &crate::bot_agent_settings::auto_writable_dirs(),
     );
+    configure_claude_review(&mut settings, review_helper);
     // Both deny settings interpret glob characters. Skip paths that can't be used literally in both.
     if let Some(files) = crate::service::core_files_directory()
         && let Some(path) = files.to_str()
@@ -444,7 +448,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
         settings["permissions"]["deny"] = json!([format!("Edit(/{path}/**)")]);
         settings["sandbox"]["filesystem"]["denyWrite"] = json!([path]);
     }
-    if approvals && !auto_mode && !every_tool {
+    if approvals && !auto_mode && !every_tool && !review_helper {
         let command = format!("{} review-claude-permission", shell_quote(executable));
         settings["hooks"]["PermissionRequest"] =
             json!([{"hooks":[{"type":"command","command":command,"timeout":55}]}]);
@@ -472,11 +476,7 @@ fn launch_claude() -> Result<(), Box<dyn std::error::Error>> {
     prompt_hooks.as_array_mut().unwrap().push(json!({"hooks":[{
         "type":"command","command":format!("{} scope-claude-stop", shell_quote(executable)), "timeout":TOOL_HOOK_SECONDS
     }]}));
-    if every_tool {
-        command.args(["--permission-mode", "default"]);
-    } else if auto_mode {
-        command.args(["--permission-mode", "auto"]);
-    }
+    command.args(claude_permission_args(every_tool, review_helper, auto_mode));
     if env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1") {
         let browser = crate::browser_box::browser_for(&journal, &launch_key);
         allow_claude_mcp(&mut settings, every_tool, browser);
@@ -625,6 +625,29 @@ fn configure_claude_auto(
     }
     settings["sandbox"] = sandbox;
     true
+}
+
+fn configure_claude_review(settings: &mut serde_json::Value, review_helper: bool) {
+    if !review_helper {
+        return;
+    }
+    settings["permissions"]["allow"] = json!(["Read", "Glob", "Grep"]);
+}
+
+fn claude_permission_args(
+    every_tool: bool,
+    review_helper: bool,
+    auto_mode: bool,
+) -> Vec<&'static str> {
+    if every_tool {
+        vec!["--permission-mode", "default"]
+    } else if review_helper {
+        vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"]
+    } else if auto_mode {
+        vec!["--permission-mode", "auto"]
+    } else {
+        Vec::new()
+    }
 }
 
 fn capture_claude() -> Result<(), Box<dyn std::error::Error>> {
@@ -801,6 +824,43 @@ mod auto_tests {
         super::allow_claude_mcp(&mut settings, false, true);
         super::allow_claude_mcp(&mut settings, false, true);
         assert_eq!(settings["permissions"]["allow"], json!(["mcp__swarmhub__*", "mcp__swarmhub_browser__*"]));
+    }
+
+    #[test]
+    fn claude_review_helper_uses_read_only_tools_and_dont_ask_mode() {
+        let mut off = json!({});
+        super::configure_claude_review(&mut off, false);
+        assert_eq!(off, json!({}));
+
+        let mut settings = json!({});
+        super::configure_claude_review(&mut settings, true);
+        assert_eq!(
+            settings["permissions"]["allow"],
+            json!(["Read", "Glob", "Grep"])
+        );
+        super::allow_claude_mcp(&mut settings, false, false);
+        assert_eq!(
+            settings["permissions"]["allow"],
+            json!(["Read", "Glob", "Grep", "mcp__swarmhub__*"])
+        );
+
+        assert_eq!(
+            super::claude_permission_args(false, true, false),
+            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"]
+        );
+        assert_eq!(
+            super::claude_permission_args(false, true, true),
+            vec!["--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk"]
+        );
+        assert_eq!(
+            super::claude_permission_args(true, true, true),
+            vec!["--permission-mode", "default"]
+        );
+        assert_eq!(
+            super::claude_permission_args(false, false, true),
+            vec!["--permission-mode", "auto"]
+        );
+        assert!(super::claude_permission_args(false, false, false).is_empty());
     }
 }
 

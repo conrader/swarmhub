@@ -107,6 +107,7 @@ pub fn launch() -> Result<(), Error> {
     }
     let mut args: Vec<_> = env::args_os().skip(2).collect();
     let plain = args.is_empty();
+    let review_helper = plain && crate::codex_agent::is_review_launch(&journal, &key);
     crate::runtimes::ModelAgent::Antigravity.add_model_arg(&mut args)?;
     apply_session_args(
         &mut args,
@@ -114,6 +115,7 @@ pub fn launch() -> Result<(), Error> {
         home.as_deref(),
         plain,
         crate::bot_agent_settings::project_auto(),
+        review_helper,
     );
     let mut cmd = agy_command(home.as_deref());
     cmd.args(args)
@@ -226,19 +228,40 @@ fn push_unique_path(paths: &mut Vec<String>, path: &Path) {
     }
 }
 
-fn session_settings(folder: &Path, home: Option<&Path>, auto_mode: bool) -> Option<String> {
+fn session_settings(
+    folder: &Path,
+    home: Option<&Path>,
+    auto_mode: bool,
+    review_helper: bool,
+) -> Option<String> {
     let mut trusted = existing_trusted_workspaces(home);
     push_unique_path(&mut trusted, folder);
     if let Ok(real) = folder.canonicalize() {
         push_unique_path(&mut trusted, &real);
     }
-    if trusted.is_empty() && !auto_mode {
+    if trusted.is_empty() && !auto_mode && !review_helper {
         return None;
     }
     let mut settings = json!({ "trustedWorkspaces": trusted });
-    if auto_mode {
+    if review_helper {
+        settings["allowNonWorkspaceAccess"] = json!(false);
+        settings["artifactReviewPolicy"] = json!("always-proceed");
+        settings["toolPermission"] = json!("always-proceed");
+        settings["permissions"] = json!({
+            "deny": [
+                "command(*)",
+                "write_file(*)",
+                "read_url(*)",
+                "execute_url(*)",
+                "download_url(*)",
+                "mcp(*)"
+            ],
+            "allow": ["read_file(*)"]
+        });
+    } else if auto_mode {
         settings["allowNonWorkspaceAccess"] = json!(true);
         settings["artifactReviewPolicy"] = json!("always-proceed");
+        settings["toolPermission"] = json!("always-proceed");
     }
     Some(settings.to_string())
 }
@@ -249,10 +272,12 @@ fn apply_session_args(
     home: Option<&Path>,
     plain: bool,
     auto: bool,
+    review: bool,
 ) {
-    let auto_mode = plain && auto;
+    let review_helper = plain && review;
+    let auto_mode = plain && auto && !review_helper;
     if !has_settings_arg(args)
-        && let Some(settings) = session_settings(folder, home, auto_mode)
+        && let Some(settings) = session_settings(folder, home, auto_mode, review_helper)
     {
         args.extend(["--settings".into(), settings.into()]);
     }
@@ -1527,7 +1552,7 @@ mod tests {
         fs::create_dir_all(&bot_ws).unwrap();
 
         let mut normal = Vec::new();
-        super::apply_session_args(&mut normal, &bot_ws, Some(&home), true, false);
+        super::apply_session_args(&mut normal, &bot_ws, Some(&home), true, false, false);
         assert_eq!(normal.len(), 2);
         assert_eq!(normal[0], "--settings");
         let normal_cfg: Value = serde_json::from_str(normal[1].to_str().unwrap()).unwrap();
@@ -1535,19 +1560,21 @@ mod tests {
         assert!(trusted.iter().any(|v| v == "/existing/path"));
         assert!(trusted.iter().any(|v| v == bot_ws.to_str().unwrap()));
         assert!(normal_cfg.get("allowNonWorkspaceAccess").is_none());
+        assert!(normal_cfg.get("toolPermission").is_none());
 
         let mut custom = vec!["--mode".into(), "plan".into(), "--settings".into(), "{}".into()];
-        super::apply_session_args(&mut custom, &bot_ws, Some(&home), false, true);
+        super::apply_session_args(&mut custom, &bot_ws, Some(&home), false, true, true);
         assert_eq!(custom, vec!["--mode", "plan", "--settings", "{}"]);
 
         let mut auto = vec!["--model".into(), "gemini-4-neon-high".into()];
-        super::apply_session_args(&mut auto, &bot_ws, Some(&home), true, true);
+        super::apply_session_args(&mut auto, &bot_ws, Some(&home), true, true, false);
         assert_eq!(auto[0], "--model");
         assert_eq!(auto[1], "gemini-4-neon-high");
         assert_eq!(auto[2], "--settings");
         let auto_cfg: Value = serde_json::from_str(auto[3].to_str().unwrap()).unwrap();
         assert_eq!(auto_cfg["allowNonWorkspaceAccess"], true);
         assert_eq!(auto_cfg["artifactReviewPolicy"], "always-proceed");
+        assert_eq!(auto_cfg["toolPermission"], "always-proceed");
         assert!(
             auto_cfg["trustedWorkspaces"]
                 .as_array()
@@ -1559,6 +1586,40 @@ mod tests {
             &auto[4..],
             &["--mode", "auto", "--dangerously-skip-permissions"]
         );
+
+        let mut review = vec!["--model".into(), "gemini-4-neon-high".into()];
+        super::apply_session_args(&mut review, &bot_ws, Some(&home), true, true, true);
+        assert_eq!(review.len(), 4);
+        assert_eq!(review[0], "--model");
+        assert_eq!(review[1], "gemini-4-neon-high");
+        assert_eq!(review[2], "--settings");
+        let review_cfg: Value = serde_json::from_str(review[3].to_str().unwrap()).unwrap();
+        assert_eq!(review_cfg["allowNonWorkspaceAccess"], false);
+        assert_eq!(review_cfg["artifactReviewPolicy"], "always-proceed");
+        assert_eq!(review_cfg["toolPermission"], "always-proceed");
+        assert_eq!(
+            review_cfg["permissions"],
+            json!({
+                "deny": [
+                    "command(*)",
+                    "write_file(*)",
+                    "read_url(*)",
+                    "execute_url(*)",
+                    "download_url(*)",
+                    "mcp(*)"
+                ],
+                "allow": ["read_file(*)"]
+            })
+        );
+        assert!(
+            review_cfg["trustedWorkspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == bot_ws.to_str().unwrap())
+        );
+        assert!(!review.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+        assert!(!review.iter().any(|arg| arg == "--mode"));
 
         let local_bin = home.join(".local/bin");
         fs::create_dir_all(&local_bin).unwrap();
