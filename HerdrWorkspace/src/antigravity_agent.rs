@@ -278,6 +278,25 @@ fn ensure_private_dir(path: &Path, error: &str) -> Result<(), Error> {
     }
 }
 
+const HOOKS_MAX_BYTES: usize = 256 * 1024;
+const HOOKS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn lock_hooks_file(file: &fs::File, timeout: std::time::Duration) -> Result<(), Error> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err("Timed out waiting for Antigravity hooks.json lock.".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
 fn install_hook_in(
     dir: &Path,
     name: &str,
@@ -293,7 +312,7 @@ fn install_hook_in(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(dir.join(".swarmhub-hooks.lock"))?;
-    lock_file.lock()?;
+    lock_hooks_file(&lock_file, HOOKS_LOCK_TIMEOUT)?;
     let path = dir.join("hooks.json");
     let mut hooks: serde_json::Map<String, Value> = match fs::OpenOptions::new()
         .read(true)
@@ -302,12 +321,13 @@ fn install_hook_in(
     {
         Ok(file) => {
             let meta = file.metadata()?;
-            if !meta.is_file() || meta.len() > 256 * 1024 {
+            if !meta.is_file() || meta.len() > HOOKS_MAX_BYTES as u64 {
                 return Err(file_error.into());
             }
             let mut text = String::new();
-            file.take(256 * 1024 + 1).read_to_string(&mut text)?;
-            if text.len() > 256 * 1024 {
+            file.take(HOOKS_MAX_BYTES as u64 + 1)
+                .read_to_string(&mut text)?;
+            if text.len() > HOOKS_MAX_BYTES {
                 return Err(file_error.into());
             }
             if text.trim().is_empty() {
@@ -323,8 +343,12 @@ fn install_hook_in(
         return Ok(());
     }
     hooks.insert(name.to_owned(), definition);
+    let serialized = serde_json::to_vec_pretty(&hooks)?;
+    if serialized.len() > HOOKS_MAX_BYTES {
+        return Err(file_error.into());
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&mut tmp, &hooks)?;
+    tmp.write_all(&serialized)?;
     tmp.flush()?;
     tmp.persist(path)?;
     Ok(())
@@ -1691,7 +1715,7 @@ mod tests {
         .unwrap();
         assert!(super::install_helper_hook(&dangling_home).is_err());
 
-        // Oversized (>256 KiB) and non-object JSON files are rejected cleanly.
+        // Oversized (>256 KiB), near-limit (serialized output >256 KiB), and non-object JSON files are rejected cleanly.
         let bad_home = scratch.path().join("bad-home");
         fs::create_dir_all(bad_home.join(".gemini/config")).unwrap();
         let bad_hooks = bad_home.join(".gemini/config/hooks.json");
@@ -1699,6 +1723,32 @@ mod tests {
         assert!(super::install_helper_hook(&bad_home).is_err());
         fs::write(&bad_hooks, " ".repeat(256 * 1024 + 1)).unwrap();
         assert!(super::install_helper_hook(&bad_home).is_err());
+        let near_limit = format!(
+            r#"{{"big":{{"Stop":[{{"type":"command","command":"{}"}}]}}}}"#,
+            "a".repeat(super::HOOKS_MAX_BYTES - 128)
+        );
+        assert!(near_limit.len() <= super::HOOKS_MAX_BYTES);
+        fs::write(&bad_hooks, &near_limit).unwrap();
+        assert!(super::install_helper_hook(&bad_home).is_err());
+        assert_eq!(fs::read_to_string(&bad_hooks).unwrap(), near_limit);
+
+        // Lock acquisition times out cleanly when another handle holds the lock.
+        let lock_path = bad_home.join(".gemini/config/.swarmhub-hooks.lock");
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.lock().unwrap();
+        let contender = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(super::lock_hooks_file(&contender, std::time::Duration::from_millis(60)).is_err());
+        drop(holder);
+        super::lock_hooks_file(&contender, std::time::Duration::from_millis(60)).unwrap();
 
         // Empty or relative HOME is rejected so hooks are never written relative to cwd.
         assert!(super::install_helper_hook(Path::new("")).is_err());
