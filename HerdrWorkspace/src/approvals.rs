@@ -211,23 +211,6 @@ impl Desk {
         let Some(helper_name) = helper_name else {
             return Err("You can only resolve approvals for your own helpers.".into());
         };
-        let verb = if approve { "Approved" } else { "Denied" };
-        let assessment = match reason.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(note) => format!("{verb} by parent bot {bot_name}: {note}"),
-            None => format!("{verb} by parent bot {bot_name} (Full Autonomy)"),
-        };
-        let updated = db
-            .execute(
-                "UPDATE approvals SET reviewer_bot_id=?2,reviewer_name=?3,reviewer_model=?4,assessment=?5 WHERE id=?1 AND state='pending'",
-                params![id, bot_id, bot_name, "parent-bot", assessment],
-            )
-            .map_err(|err| {
-                eprintln!("SwarmHub could not record parent-bot approval audit for #{id}: {err}");
-                "The workspace could not record this approval decision.".to_owned()
-            })?;
-        if updated != 1 {
-            return Err("This approval request is no longer waiting for a decision.".into());
-        }
         let answer = self
             .pending
             .lock()
@@ -240,12 +223,43 @@ impl Desk {
                     None
                 }
             });
+        let Some(sender) = answer else {
+            return Err("This approval request is no longer waiting for a decision.".into());
+        };
+        let verb = if approve { "Approved" } else { "Denied" };
+        let assessment = match reason.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(note) => format!("{verb} by parent bot {bot_name}: {note}"),
+            None => format!("{verb} by parent bot {bot_name} (Full Autonomy)"),
+        };
+        let updated = match db.execute(
+            "UPDATE approvals SET reviewer_bot_id=?2,reviewer_name=?3,reviewer_model=?4,assessment=?5 WHERE id=?1 AND state='pending'",
+            params![id, bot_id, bot_name, "parent-bot", assessment],
+        ) {
+            Ok(updated) => updated,
+            Err(err) => {
+                eprintln!("SwarmHub could not record parent-bot approval audit for #{id}: {err}");
+                if let Ok(mut pending) = self.pending.lock()
+                    && let Some(item) = pending.get_mut(&id)
+                    && item.answer.is_none()
+                {
+                    item.answer = Some(sender);
+                }
+                return Err("The workspace could not record this approval decision.".to_owned());
+            }
+        };
+        if updated != 1 {
+            return Err("This approval request is no longer waiting for a decision.".into());
+        }
         let decision = if approve {
             Decision::Approve
         } else {
             Decision::Deny
         };
-        if !answer.is_some_and(|sender| sender.send(decision).is_ok()) {
+        if sender.send(decision).is_err() {
+            let _ = db.execute(
+                "UPDATE approvals SET reviewer_bot_id=NULL,reviewer_name=NULL,reviewer_model=NULL,assessment=NULL WHERE id=?1 AND state='pending'",
+                params![id],
+            );
             return Err("This approval request is no longer waiting for a decision.".into());
         }
         Ok(format!(
@@ -1048,6 +1062,7 @@ pub(crate) fn helper_auto_decision(tool: &str, cwd: &str, input_json: &str) -> O
     let map = parsed.as_object()?;
     match tool {
         "Read" | "Glob" | "Grep" | "LS" | "read" | "list" | "glob" | "grep" => {
+            let require_file = matches!(tool, "Grep" | "grep");
             let mut has_explicit_path = false;
             for field in ["file_path", "path", "file", "dir", "directory"] {
                 if let Some(value) = map.get(field) {
@@ -1055,10 +1070,11 @@ pub(crate) fn helper_auto_decision(tool: &str, cwd: &str, input_json: &str) -> O
                         continue;
                     }
                     let text = value.as_str()?;
-                    if text.is_empty()
-                        || is_sensitive_path(text)
-                        || path_within_cwd(cwd, text).is_none()
-                    {
+                    if text.is_empty() || is_sensitive_path(text) {
+                        return None;
+                    }
+                    let resolved = path_within_cwd(cwd, text)?;
+                    if require_file && !resolved.is_file() {
                         return None;
                     }
                     has_explicit_path = true;
@@ -1073,10 +1089,11 @@ pub(crate) fn helper_auto_decision(tool: &str, cwd: &str, input_json: &str) -> O
                 }
                 for item in items {
                     let text = item.as_str()?;
-                    if text.is_empty()
-                        || is_sensitive_path(text)
-                        || path_within_cwd(cwd, text).is_none()
-                    {
+                    if text.is_empty() || is_sensitive_path(text) {
+                        return None;
+                    }
+                    let resolved = path_within_cwd(cwd, text)?;
+                    if require_file && !resolved.is_file() {
                         return None;
                     }
                 }
@@ -1101,7 +1118,7 @@ pub(crate) fn helper_auto_decision(tool: &str, cwd: &str, input_json: &str) -> O
                     }
                 }
             }
-            if matches!(tool, "Read" | "read") && !has_explicit_path {
+            if matches!(tool, "Read" | "read" | "Grep" | "grep") && !has_explicit_path {
                 return None;
             }
             Some("Safe read-only workspace inspection")
@@ -1214,9 +1231,9 @@ fn is_sensitive_path(raw: &str) -> bool {
         }
     }
     for seg in lower.split(['/', '\\']) {
-        if seg == ".env"
-            || seg.starts_with(".env.")
+        if seg.starts_with(".env")
             || seg.ends_with(".env")
+            || seg.contains(".env.")
             || seg.ends_with(".pem")
             || seg.ends_with(".key")
             || seg.ends_with(".p12")
@@ -1351,11 +1368,11 @@ mod helper_auto_tests {
         assert!(helper_auto_decision("Read", cwd, r#"{"file_path":"src/main.rs"}"#).is_some());
         assert!(helper_auto_decision("Glob", cwd, r#"{"pattern":"**/*.rs","path":"src"}"#).is_some());
         assert!(helper_auto_decision("Glob", cwd, r#"{"pattern":"**/*.rs"}"#).is_some());
-        assert!(helper_auto_decision("Grep", cwd, r#"{"pattern":"fn main","path":"src"}"#).is_some());
+        assert!(helper_auto_decision("Grep", cwd, r#"{"pattern":"fn main","path":"src/main.rs"}"#).is_some());
         assert!(helper_auto_decision("LS", cwd, r#"{"path":"src"}"#).is_some());
         assert!(helper_auto_decision("LS", cwd, r#"{}"#).is_some());
         assert!(helper_auto_decision("read", cwd, r#"{"resources":["src/main.rs"]}"#).is_some());
-        assert!(helper_auto_decision("grep", cwd, r#"{"resources":["src"]}"#).is_some());
+        assert!(helper_auto_decision("grep", cwd, r#"{"resources":["src/main.rs"]}"#).is_some());
         assert!(helper_auto_decision("list", cwd, r#"{"dir":"src"}"#).is_some());
     }
 
@@ -1457,6 +1474,9 @@ mod helper_auto_tests {
         }
         assert!(helper_auto_decision("Glob", cwd, r#"{"pattern":"**/.env*"}"#).is_none());
         assert!(helper_auto_decision("Glob", cwd, r#"{"pattern":"../*.rs"}"#).is_none());
+        assert!(helper_auto_decision("Grep", cwd, r#"{"pattern":"fn main"}"#).is_none());
+        assert!(helper_auto_decision("Grep", cwd, r#"{"pattern":"fn main","path":"src"}"#).is_none());
+        assert!(helper_auto_decision("grep", cwd, r#"{"resources":["src"]}"#).is_none());
     }
 
     #[test]
