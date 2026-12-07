@@ -1191,7 +1191,7 @@
   },
   {
    "name": "browser_stage_file",
-   "description": "Copy a regular file from your own workspace folder into persistent Browser Box storage (/files/<name>) with proper ownership and quota enforcement. Returns JSON with name, /files/<name> path, size in bytes, and modified_ms so the file can be reused by browser_file_upload, browser_drop, or across multiple forms without raw docker cp.",
+   "description": "Copy a regular file from your own workspace folder into persistent Browser Box storage (/files/<name>) with proper ownership and quota enforcement (overwrites any existing /files/<name>). Returns JSON with name, /files/<name> path, size in bytes, and modified_ms so the file can be reused by browser_file_upload, browser_drop, or across multiple forms without raw docker cp.",
    "inputSchema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object",

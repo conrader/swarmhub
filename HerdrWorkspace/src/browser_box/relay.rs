@@ -63,7 +63,7 @@ const REFUSED_TOOL: &str = "This browser tool is not offered here.";
 const FILE_UPLOAD: &str = "browser_file_upload";
 const STAGE_FILE: &str = "browser_stage_file";
 const NO_STAGE_CHROME: &str =
-    "browser_stage_file is only available in Browser Box (staging into /files does not apply to Konrad's Chrome).";
+    "browser_stage_file is only available in Browser Box (staging into /files does not apply to the person's Chrome).";
 
 /// The extra tool every tool list carries: ending the person's take-over when they ask the bot to go on.
 fn take_back_tool() -> Value {
@@ -77,7 +77,7 @@ fn take_back_tool() -> Value {
 fn stage_file_tool() -> Value {
     json!({
         "name": STAGE_FILE,
-        "description": "Copy a regular file from your own workspace folder into persistent Browser Box storage (/files/<name>) with proper ownership and quota enforcement. Returns JSON with name, /files/<name> path, size in bytes, and modified_ms so the file can be reused by browser_file_upload, browser_drop, or across multiple forms without raw docker cp.",
+        "description": "Copy a regular file from your own workspace folder into persistent Browser Box storage (/files/<name>) with proper ownership and quota enforcement (overwrites any existing /files/<name>). Returns JSON with name, /files/<name> path, size in bytes, and modified_ms so the file can be reused by browser_file_upload, browser_drop, or across multiple forms without raw docker cp.",
         "inputSchema": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
