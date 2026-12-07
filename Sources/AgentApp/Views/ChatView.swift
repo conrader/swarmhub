@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct ChatView: View {
@@ -198,7 +199,24 @@ struct ChatView: View {
             }
             .onChange(of: draft) { _, value in
                 store.drafts.set(value, for: bot.id)
-                if !value.isEmpty { store.noteComposerTyping(bot) }
+                if store.turns.bursts[bot.id] != nil {
+                    let hasInput = !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !intake.items.isEmpty || intake.isReading
+                    store.noteComposerTyping(bot, hasDraft: hasInput)
+                }
+            }
+            .onReceive(store.drafts.$texts.dropFirst()) { texts in
+                let stored = texts[bot.id] ?? ""
+                if draft != stored { draft = stored }
+            }
+            .onReceive(intake.$items.dropFirst()) { items in
+                guard store.turns.bursts[bot.id] != nil else { return }
+                let hasInput = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !items.isEmpty || intake.isReading
+                store.noteComposerTyping(bot, hasDraft: hasInput)
+            }
+            .onReceive(intake.$reading.dropFirst()) { reading in
+                guard store.turns.bursts[bot.id] != nil else { return }
+                let hasInput = !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !intake.items.isEmpty || !reading.isEmpty
+                store.noteComposerTyping(bot, hasDraft: hasInput)
             }
             .onChange(of: store.pendingComposerAttachment) { _, _ in takePendingAttachment() }
     }

@@ -8,6 +8,7 @@ struct HeldBurst {
     var rows: [ChatMessage]
     var deadline: Date
     var timer: Task<Void, Never>?
+    var isComposingFollowUp: Bool = false
 }
 
 /// How a flushed burst went; the status line under it and the acknowledgement follow from it.
@@ -52,22 +53,62 @@ extension AppStore {
         let row = ChatMessage(role: .user, content: text, createdAt: now(), metadata: [QuickAckKey.held: burst.id.uuidString], replyToID: replyToID, attachments: attachments)
         bot.messages.append(row)
         burst.rows.append(row)
+        burst.isComposingFollowUp = false
         turns.bursts[bot.id] = burst
         objectWillChange.send(); save()
         restartBurstTimer(for: bot)
         return true
     }
 
-    /// The person is still typing: the burst waits another `burstQuiet`.
-    func noteComposerTyping(_ bot: Bot) {
-        guard turns.bursts[bot.id] != nil else { return }
+    /// The person's composer changed while a burst is held: while they have text or attachments in progress the burst
+    /// waits `max(burstTypingQuiet, burstQuiet)`; once cleared back to empty it returns to the normal `burstQuiet`.
+    func noteComposerTyping(_ bot: Bot, hasDraft: Bool = true) {
+        guard var burst = turns.bursts[bot.id] else { return }
+        let changed = burst.isComposingFollowUp != hasDraft
+        burst.isComposingFollowUp = hasDraft
+        turns.bursts[bot.id] = burst
+        if changed { objectWillChange.send() }
         restartBurstTimer(for: bot)
+    }
+
+    /// Cancels the currently held burst before it is sent to the bot, removing its held bubbles from the transcript
+    /// and optionally restoring its text (and attachments) into the composer so the person can edit or discard it.
+    @discardableResult
+    func cancelHeldBurst(for bot: Bot, restoreDraft: Bool = true) -> String? {
+        guard let burst = turns.bursts.removeValue(forKey: bot.id) else { return nil }
+        burst.timer?.cancel()
+        let heldIDs = Set(burst.rows.map(\.id))
+        bot.messages.removeAll { heldIDs.contains($0.id) }
+        let cancelledText = burst.rows.map(\.content).filter { !$0.isEmpty }.joined(separator: "\n")
+        let attachments = burst.rows.flatMap(\.attachments)
+        if restoreDraft {
+            if !cancelledText.isEmpty {
+                let existing = drafts.text(for: bot.id)
+                let merged = existing.isEmpty ? cancelledText : cancelledText + "\n" + existing
+                drafts.set(merged, for: bot.id)
+                composerFocus = bot.id
+            }
+            if !attachments.isEmpty {
+                attachmentIntake(for: bot.id).items.insert(contentsOf: attachments, at: 0)
+            }
+        } else if !attachments.isEmpty {
+            discardAttachments(attachments)
+        }
+        objectWillChange.send(); save()
+        return cancelledText
+    }
+
+    /// The bot whose active held burst ends with `message`, when inline Send now / Cancel controls should show on it.
+    func heldBurstBot(forLastRow message: ChatMessage) -> Bot? {
+        guard message.isHeldForBurst, let bot = recentBot(holding: message),
+              turns.bursts[bot.id]?.rows.last === message else { return nil }
+        return bot
     }
 
     private func restartBurstTimer(for bot: Bot) {
         guard var burst = turns.bursts[bot.id] else { return }
         burst.timer?.cancel()
-        let quiet = burstQuiet
+        let quiet = burst.isComposingFollowUp ? max(burstTypingQuiet, burstQuiet) : burstQuiet
         burst.deadline = now().addingTimeInterval(Double(quiet.components.seconds) + Double(quiet.components.attoseconds) / 1e18)
         burst.timer = Task { [weak self, weak bot] in
             try? await Task.sleep(for: quiet)
@@ -303,7 +344,10 @@ extension AppStore {
               !message.isDraftApproval, message.metadata[GoalKey.attempt] == nil, message.metadata[HerdrBotRelay.Key.kind] == nil,
               let bot = recentBot(holding: message), bot.backend == .herdr, bot.sampleProfile == nil else { return nil }
         let elapsed = " · " + ActivityCopy.duration(now.timeIntervalSince(message.createdAt))
-        if held { return "Preparing to send" + elapsed }
+        if held {
+            let label = turns.bursts[bot.id]?.isComposingFollowUp == true ? "Waiting while you type…" : "Preparing to send"
+            return label + elapsed
+        }
         if waiting { return "Queued · starts after its current step" + elapsed }
         guard let reply = turn(in: bot)?.assistant, reply.metadata[TurnKey.forUser] == message.id.uuidString,
               reply.isStreaming, reply.content.isEmpty else { return nil }
