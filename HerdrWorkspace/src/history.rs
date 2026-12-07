@@ -257,8 +257,13 @@ impl History {
         migrate(&db, crate::bots::configured_server_timezone().as_deref())?;
         recover_interrupted_parks(&db)?;
         db.execute(
-            "UPDATE journal SET state = 'unconfirmed' WHERE state = 'pending'",
+            "UPDATE journal SET state = 'unconfirmed' WHERE state = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM person_pending WHERE task = journal.id AND state = 'pending')",
             [],
+        )?;
+        db.execute(
+            "UPDATE person_pending SET state = 'failed', finished_ms = ?1, prompt = '' WHERE state = 'delivering'",
+            [now()],
         )?;
         db.execute(
             "UPDATE group_deliveries SET state = 'unconfirmed' WHERE state = 'pending'",
@@ -821,6 +826,132 @@ impl History {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PersonPending {
+    pub id: i64,
+    pub bot: Option<String>,
+    pub core_id: String,
+    pub address: String,
+    pub created_ms: u64,
+    pub task: i64,
+    pub prompt: String,
+}
+
+impl History {
+    /// Durably enqueues a person's direct message to be delivered immediately when the agent's
+    /// active turn ends, ahead of any queued `bot_outbox` items for that bot.
+    pub(crate) fn enqueue_person_pending(
+        &self,
+        bot: Option<&str>,
+        core_id: &str,
+        agent: &Terminal,
+        task: i64,
+        prompt: &str,
+    ) -> Result<i64, StoreError> {
+        let db = self.db()?;
+        Ok(db.query_row(
+            "INSERT INTO person_pending (bot, core_id, address, created_ms, task, prompt, state, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)
+             RETURNING id",
+            params![bot, core_id, agent.address, agent.created_ms, task, prompt, now()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// True while a bot has any person-priority message waiting or currently being delivered.
+    pub(crate) fn has_person_pending_for_bot(db: &Connection, bot: &str) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM person_pending WHERE bot = ?1 AND state IN ('pending', 'delivering'))",
+            [bot],
+            |row| row.get(0),
+        )
+    }
+
+    /// True while a bot or plain agent session has any person-priority message waiting or delivering.
+    pub(crate) fn has_person_pending_for_session(
+        db: &Connection,
+        bot: Option<&str>,
+        core_id: &str,
+        address: &str,
+        created_ms: u64,
+    ) -> rusqlite::Result<bool> {
+        match bot {
+            Some(bot) => Self::has_person_pending_for_bot(db, bot),
+            None => db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM person_pending
+                    WHERE bot IS NULL AND core_id = ?1 AND address = ?2 AND created_ms = ?3
+                      AND state IN ('pending', 'delivering')
+                 )",
+                params![core_id, address, created_ms],
+                |row| row.get(0),
+            ),
+        }
+    }
+
+    /// The oldest waiting person-priority message for each bot (or non-bot session), oldest first.
+    /// A bot/session that already has a row in `delivering` is skipped until that delivery settles.
+    pub(crate) fn pending_person_messages(db: &Connection) -> rusqlite::Result<Vec<PersonPending>> {
+        let mut stmt = db.prepare_cached(
+            "SELECT p.id, p.bot, p.core_id, p.address, p.created_ms, p.task, p.prompt
+             FROM person_pending p
+             WHERE p.state = 'pending'
+               AND NOT EXISTS (
+                   SELECT 1 FROM person_pending older
+                   WHERE older.state IN ('pending', 'delivering')
+                     AND older.id < p.id
+                     AND ((p.bot IS NOT NULL AND older.bot = p.bot)
+                          OR (p.bot IS NULL AND older.bot IS NULL
+                              AND older.core_id = p.core_id
+                              AND older.address = p.address
+                              AND older.created_ms = p.created_ms))
+               )
+             ORDER BY p.id ASC
+             LIMIT 200",
+        )?;
+        stmt.query_map([], |row| {
+            Ok(PersonPending {
+                id: row.get(0)?,
+                bot: row.get(1)?,
+                core_id: row.get(2)?,
+                address: row.get(3)?,
+                created_ms: row.get(4)?,
+                task: row.get(5)?,
+                prompt: row.get(6)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Atomically claims a pending person message for delivery (`pending` -> `delivering`).
+    pub(crate) fn claim_person_pending(db: &Connection, id: i64) -> rusqlite::Result<bool> {
+        let changed = db.execute(
+            "UPDATE person_pending SET state = 'delivering' WHERE id = ?1 AND state = 'pending'",
+            [id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Returns a claimed person message back to `pending` when the agent is still busy or unreachable.
+    pub(crate) fn release_person_pending(db: &Connection, id: i64) -> rusqlite::Result<()> {
+        db.execute(
+            "UPDATE person_pending SET state = 'pending' WHERE id = ?1 AND state = 'delivering'",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// Settles a person-priority queue row as `delivered`, `failed`, or `cancelled`, clearing the stored prompt.
+    pub(crate) fn finish_person_pending(db: &Connection, id: i64, state: &str) -> rusqlite::Result<()> {
+        db.execute(
+            "UPDATE person_pending SET state = ?2, finished_ms = ?3, prompt = ''
+             WHERE id = ?1 AND state IN ('pending', 'delivering')",
+            params![id, state, now()],
+        )?;
+        Ok(())
+    }
+}
+
 pub(crate) fn connection(path: &Path) -> rusqlite::Result<Connection> {
     connect(path, Duration::from_secs(3))
 }
@@ -984,6 +1115,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-codejob-windows.sql"),
         include_str!("migrate-project-notes.sql"),
         include_str!("migrate-project-identities.sql"),
+        include_str!("migrate-person-queue.sql"),
     ]
 }
 
@@ -1440,5 +1572,85 @@ mod tests {
             let permissions = fs::metadata(data.join(name)).unwrap().permissions();
             assert_eq!(permissions.mode() & 0o077, 0, "{name} must remain private");
         }
+    }
+
+    #[test]
+    fn person_pending_fifo_lifecycle_and_restart_recovery() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("workspace");
+        let agent_a: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t1","created_ms":10}))
+                .unwrap();
+        let agent_b: Terminal =
+            serde_json::from_value(serde_json::json!({"state":"live","address":"t2","created_ms":20}))
+                .unwrap();
+        let (task1, task2, task3, q1, q2, q3);
+        {
+            let history = History::open_at(&data).unwrap();
+            (task1, _) = history.start_task("core", &agent_a, "First", None, false, &[]).unwrap();
+            (task2, _) = history.start_task("core", &agent_a, "Second", None, false, &[]).unwrap();
+            (task3, _) = history.start_task("core", &agent_b, "Plain", None, false, &[]).unwrap();
+
+            q1 = history
+                .enqueue_person_pending(Some("comms-id"), "core", &agent_a, task1, "First prompt")
+                .unwrap();
+            q2 = history
+                .enqueue_person_pending(Some("comms-id"), "core", &agent_a, task2, "Second prompt")
+                .unwrap();
+            q3 = history
+                .enqueue_person_pending(None, "core", &agent_b, task3, "Plain prompt")
+                .unwrap();
+
+            let db = history.db().unwrap();
+            assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+            assert!(!History::has_person_pending_for_bot(&db, "other-id").unwrap());
+            assert!(History::has_person_pending_for_session(&db, None, "core", "t2", 20).unwrap());
+
+            // Strict FIFO: only the oldest pending row per bot / plain session is returned.
+            let waiting = History::pending_person_messages(&db).unwrap();
+            assert_eq!(waiting.len(), 2);
+            assert_eq!(waiting[0].id, q1);
+            assert_eq!(waiting[0].prompt, "First prompt");
+            assert_eq!(waiting[1].id, q3);
+
+            // Claiming q1 blocks q2 from being selected while q1 is delivering.
+            assert!(History::claim_person_pending(&db, q1).unwrap());
+            assert!(!History::claim_person_pending(&db, q1).unwrap());
+            let waiting = History::pending_person_messages(&db).unwrap();
+            assert_eq!(waiting.iter().map(|p| p.id).collect::<Vec<_>>(), vec![q3]);
+
+            // Releasing q1 puts it back at the head of comms-id's queue.
+            History::release_person_pending(&db, q1).unwrap();
+            let waiting = History::pending_person_messages(&db).unwrap();
+            assert_eq!(waiting.iter().map(|p| p.id).collect::<Vec<_>>(), vec![q1, q3]);
+
+            // Delivering q1 clears its prompt and advances comms-id to q2.
+            assert!(History::claim_person_pending(&db, q1).unwrap());
+            History::finish_person_pending(&db, q1, "delivered").unwrap();
+            let waiting = History::pending_person_messages(&db).unwrap();
+            assert_eq!(waiting.iter().map(|p| p.id).collect::<Vec<_>>(), vec![q2, q3]);
+            let cleared: String = db
+                .query_row("SELECT prompt FROM person_pending WHERE id = ?1", [q1], |r| r.get(0))
+                .unwrap();
+            assert!(cleared.is_empty());
+
+            // Leave q2 in 'pending' and q3 in 'delivering' across a simulated crash/restart.
+            assert!(History::claim_person_pending(&db, q3).unwrap());
+        }
+
+        // Reopen: pending person message (q2) preserves journal.state='pending', while
+        // in-flight delivering message (q3) becomes unconfirmed/failed so it is not double-typed.
+        let reopened = History::open_at(&data).unwrap();
+        let db = reopened.db().unwrap();
+        let state_of = |table: &str, id: i64| -> String {
+            db.query_row(&format!("SELECT state FROM {table} WHERE id = ?1"), [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(state_of("person_pending", q2), "pending");
+        assert_eq!(state_of("journal", task2), "pending");
+        assert_eq!(state_of("person_pending", q3), "failed");
+        assert_eq!(state_of("journal", task3), "unconfirmed");
+        assert!(History::has_person_pending_for_bot(&db, "comms-id").unwrap());
+        assert!(!History::has_person_pending_for_session(&db, None, "core", "t2", 20).unwrap());
     }
 }
