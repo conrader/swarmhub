@@ -378,7 +378,11 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
     if super::any(&w.history) {
         let _ = read_replies(w);
         let _ = observe_turns(w, subscriptions).await;
-        crate::antigravity_agent::reconcile_dispatches(&w.history);
+        let history = w.history.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::antigravity_agent::reconcile_dispatches(&history);
+        })
+        .await;
         let _ = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
@@ -1180,7 +1184,9 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
 
 /// How long an unconfirmed (`state='typing'`, `delivery_receipt='uncertain'`) attempt holds its
 /// lane before being quarantined out of the blocking FIFO path while reconciliation continues
-/// until `give_up_ms`.
+/// until `give_up_ms`. Trade-off: if a quarantined row is later proven `not_sent`, `reconcile_delivery`
+/// may retry it after newer same-lane rows rather than holding a 600s blackout; uncertain rows are
+/// never resent.
 pub(super) const UNCERTAIN_QUARANTINE_MS: i64 = 25_000;
 
 /// Priority lane for outbox row `alias`:

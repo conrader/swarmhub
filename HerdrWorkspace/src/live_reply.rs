@@ -219,6 +219,8 @@ impl Drafts {
     }
 }
 
+/// Local-only wake signal sent over `replies.sock` (0600); knowing a valid launch key only
+/// triggers an idempotent `bots::desk::kick()` early wake without mutating state.
 #[derive(Deserialize, Serialize)]
 struct ReplyWake {
     key: String,
@@ -307,7 +309,7 @@ async fn read_updates(w: Workspace, socket: UnixStream, source: u64) {
             {
                 crate::bots::desk::kick();
             }
-            break;
+            continue;
         }
         if let Ok(mut update) = serde_json::from_slice::<crate::tool_activity::Frame>(&frame) {
             if launch.is_none()

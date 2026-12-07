@@ -1563,7 +1563,8 @@ fn reconcile_dispatches_in(history: &crate::History, home: &Path) {
          LEFT JOIN journal l ON l.launch_key=d.launch
          LEFT JOIN antigravity_sessions s ON s.launch=l.id
          WHERE o.state='typing' AND o.delivery_receipt='uncertain'
-           AND j.state IN ('start_not_observed','unconfirmed')",
+           AND j.state IN ('start_not_observed','unconfirmed')
+         ORDER BY o.id LIMIT 25",
     ) else {
         return;
     };
