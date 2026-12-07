@@ -384,10 +384,6 @@ fn usual_folders(home: &Path) -> Vec<PathBuf> {
     .iter()
     .map(|folder| home.join(folder))
     .collect();
-    #[cfg(target_os = "macos")]
-    folders.push(PathBuf::from(
-        "/Applications/Docker.app/Contents/Resources/bin",
-    ));
     folders.extend(
         [
             "/opt/homebrew/bin",
@@ -401,6 +397,10 @@ fn usual_folders(home: &Path) -> Vec<PathBuf> {
         .iter()
         .map(PathBuf::from),
     );
+    #[cfg(target_os = "macos")]
+    folders.push(PathBuf::from(
+        "/Applications/Docker.app/Contents/Resources/bin",
+    ));
     folders
 }
 
