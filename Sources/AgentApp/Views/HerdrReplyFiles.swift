@@ -71,11 +71,10 @@ private struct HerdrMemoryProposalCard: View {
                         Text(draft.isEmpty ? "Standing instruction to remember" : draft + "\n")
                             .font(.callout)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 8)
-                            .hidden()
-                            .frame(minHeight: 72, maxHeight: 180, alignment: .topLeading)
                             .fixedSize(horizontal: false, vertical: true)
+                            .hidden()
                         TextEditor(text: $draft)
                             .focused($editorFocused)
                             .font(.callout)
@@ -83,6 +82,7 @@ private struct HerdrMemoryProposalCard: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 6)
                             .disabled(acting)
+                            .opacity(acting ? 0.55 : 1)
                             .accessibilityLabel("Standing instruction to remember")
                         if draft.isEmpty {
                             Text("Standing instruction to remember")
@@ -93,6 +93,7 @@ private struct HerdrMemoryProposalCard: View {
                                 .allowsHitTesting(false)
                         }
                     }
+                    .frame(minHeight: 72, maxHeight: 180, alignment: .topLeading)
                     .background(AppColor.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .editorOutline(focused: editorFocused, corner: 8)
                     if let error {
