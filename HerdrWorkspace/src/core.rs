@@ -1106,7 +1106,7 @@ fn prompt_probe(line: &str) -> String {
     probe.trim_end().to_owned()
 }
 
-fn is_horizontal_rule(line: &str) -> bool {
+pub(crate) fn is_horizontal_rule(line: &str) -> bool {
     let mut count = 0usize;
     for ch in line.chars().filter(|c| !c.is_whitespace()) {
         if !matches!(
@@ -1122,7 +1122,7 @@ fn is_horizontal_rule(line: &str) -> bool {
     count >= 3
 }
 
-fn is_composer_footer(line: &str) -> bool {
+pub(crate) fn is_composer_footer(line: &str) -> bool {
     if line.starts_with(['>', '❯', '$']) {
         return false;
     }

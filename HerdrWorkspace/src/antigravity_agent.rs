@@ -137,8 +137,10 @@ pub(crate) fn artifact_footer(agent: &crate::core::Terminal) -> bool {
 }
 
 fn idle_artifacts(screen: &str) -> bool {
-    let mut lines = screen.lines().rev().map(str::trim).filter(|s| !s.is_empty());
+    let mut lines = screen.lines().rev().map(str::trim).filter(|s| !s.is_empty())
+        .skip_while(|line| crate::core::is_composer_footer(line));
     if lines.next() != Some(">") { return false; }
+    let mut lines = lines.skip_while(|line| crate::core::is_horizontal_rule(line));
     lines.next().and_then(|line| line.split_once(" · ")).is_some_and(|(count, action)| {
         action == "/artifact to review" && count.split_once(' ').is_some_and(|(n, word)|
             n.parse::<u32>().is_ok_and(|n| n > 0) && matches!(word, "artifact" | "artifacts"))
@@ -2464,5 +2466,26 @@ mod tests {
         ] {
             assert!(!has_running_tasks_footer(inactive), "expected no active footer for {inactive:?}");
         }
+    }
+
+    #[test]
+    fn idle_artifacts_skips_composer_borders_and_shortcuts_footer() {
+        assert!(idle_artifacts("1 artifact · /artifact to review\n>"));
+        assert!(idle_artifacts("\
+1 artifact · /artifact to review\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n"));
+        assert!(idle_artifacts("\
+2 artifacts · /artifact to review\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n"));
+        assert!(!idle_artifacts("\
+1 artifact · /artifact to review\n\
+> hello\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n"));
     }
 }
