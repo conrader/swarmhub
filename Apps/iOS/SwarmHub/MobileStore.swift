@@ -1,32 +1,39 @@
 import Foundation
+import Observation
 import SwiftUI
 
 /// The phone's view of one workspace server: its bots, their chats, missions and the approvals waiting.
-@MainActor final class MobileStore: ObservableObject {
-    @Published private(set) var api: WorkspaceAPI?
-    @Published private(set) var address = ""
-    @Published var bots: [Bot] = []
-    @Published var mainBot: String?
+@Observable @MainActor final class MobileStore {
+    private(set) var api: WorkspaceAPI?
+    private(set) var address = ""
+    var bots: [Bot] = []
+    var mainBot: String?
     /// The bot that holds the server's Browser Box: it wears the globe in the list.
-    @Published var browserBot: String?
-    @Published var missions: [String: Mission] = [:]
-    @Published var approvals: [Approvals.Pending] = []
-    @Published var problem: String?
-    @Published var approvalsProblem: String?
-    @Published var refreshing = false
-    @Published private(set) var serverVersion: String?
-    @Published private(set) var chats: [String: Chat] = [:]
+    var browserBot: String?
+    var missions: [String: Mission] = [:]
+    var approvals: [Approvals.Pending] = []
+    var problem: String?
+    var approvalsProblem: String?
+    var refreshing = false
+    private(set) var serverVersion: String?
+    private(set) var chats: [String: Chat] = [:]
     /// The Mac's arrangement of the list, from a workspace that keeps it.
-    @Published private(set) var layout: PhoneLayout? { didSet { if layout != oldValue { avatars = [:] } } }
+    private(set) var layout: PhoneLayout? { didSet { if layout != oldValue { avatars = [:] } } }
     /// Each bot's resolved avatar, by bot id, until the layout changes: rows read it, never recompute it.
-    private var avatars: [String: BotListModel.Avatar] = [:]
+    @ObservationIgnored private var avatars: [String: BotListModel.Avatar] = [:]
     /// The server's agents, for each bot's working state.
-    @Published private(set) var workspace: Workspace?
+    private(set) var workspace: Workspace?
     /// The helpers of each bot's running agent, by bot id.
-    @Published private(set) var helperLists: [String: HelperList] = [:]
-    @Published private(set) var health = ConnectionHealth()
+    private(set) var helperLists: [String: HelperList] = [:]
+    private(set) var health = ConnectionHealth()
     /// Sections folded or opened on this phone, by section id; the Mac's folds otherwise.
-    @Published var folds: [String: Bool] = [:]
+    var folds: [String: Bool] = [:] {
+        didSet {
+            if folds != oldValue { rebuildListSnapshot() }
+        }
+    }
+    /// Precomputed bot list sections, rows, activities, and helper rows derived once per store update.
+    private(set) var listSnapshot = BotListModel.Snapshot()
 
     private struct SendResult {
         var session: SessionRef?
@@ -35,11 +42,13 @@ import SwiftUI
         let delivery: MessageDelivery
     }
 
-    private var chatReads: [String: UUID] = [:]
-    private var identityReads: [String: UUID] = [:]
-    private var noticeReads: [String: UUID] = [:]
-    private var writes: [String: Task<Void, Never>] = [:]
-    @Published private(set) var connectionID = UUID()
+    @ObservationIgnored private var chatReads: [String: UUID] = [:]
+    @ObservationIgnored private var identityReads: [String: UUID] = [:]
+    @ObservationIgnored private var noticeReads: [String: UUID] = [:]
+    @ObservationIgnored private var writes: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var activeRefresh: (connection: UUID, task: Task<Void, Never>)?
+    @ObservationIgnored private var failedSendBots: Set<String> = []
+    private(set) var connectionID = UUID()
 
     private func api(for connection: UUID) -> WorkspaceAPI? {
         connection == connectionID ? api : nil
@@ -47,11 +56,13 @@ import SwiftUI
 
     private func resetPairing() {
         connectionID = UUID()
+        activeRefresh = nil
         chatReads.removeAll()
         identityReads.removeAll()
         noticeReads.removeAll()
         writes.removeAll()
         chats.removeAll()
+        failedSendBots.removeAll()
         journal = nil
         journalProblem = nil
         bots = []
@@ -68,18 +79,28 @@ import SwiftUI
         helperLists = [:]
         folds = [:]
         health = ConnectionHealth()
+        listSnapshot = BotListModel.Snapshot()
         openAtLaunch = nil
         refreshing = false
     }
 
-    private let journalDirectory: URL
-    private var journal: ChatJournal?
-    private var journals: [URL: ChatJournal] = [:]
-    @Published private(set) var journalProblem: String?
+    @ObservationIgnored private let journalDirectory: URL
+    @ObservationIgnored private var journal: ChatJournal?
+    @ObservationIgnored private var journals: [URL: ChatJournal] = [:]
+    private(set) var journalProblem: String?
 
     private func openJournal(for api: WorkspaceAPI) {
         let file = ChatJournal.file(for: api, directory: journalDirectory)
         let selected = journals[file] ?? ChatJournal(file: file)
+        selected.onAsyncFlushResult = { [weak self, weak selected] result in
+            guard let self, let selected, self.journal === selected else { return }
+            switch result {
+            case .success:
+                if self.journalProblem != nil { self.journalProblem = nil }
+            case .failure:
+                if self.journalProblem != Self.storageProblem { self.journalProblem = Self.storageProblem }
+            }
+        }
         journals[file] = selected
         journal = selected
         restore(selected)
@@ -89,7 +110,7 @@ import SwiftUI
         do {
             try journal.read()
             try journal.flush()
-            journalProblem = nil
+            if journalProblem != nil { journalProblem = nil }
         } catch { journalProblem = Self.storageProblem }
         for (id, saved) in journal.saved {
             var chat = chats[id] ?? Chat()
@@ -102,6 +123,7 @@ import SwiftUI
             chat.rebuild()
             chats[id] = chat
         }
+        syncFailedSendBots()
     }
 
     private static let storageProblem = "Chat storage is unavailable. Keep this app open to preserve unsaved text."
@@ -116,20 +138,56 @@ import SwiftUI
     }
 
     @discardableResult
-    private func save(_ chat: Chat, for id: String) -> Bool {
+    private func save(_ chat: Chat, for id: String, immediately: Bool = true) -> Bool {
         guard let journal else { return false }
-        do { try journal.save(chat, for: id); journalProblem = nil; return true }
-        catch { journalProblem = Self.storageProblem; return false }
+        do {
+            try journal.save(chat, for: id, immediately: immediately)
+            if immediately && journalProblem != nil { journalProblem = nil }
+            return true
+        } catch {
+            journalProblem = Self.storageProblem
+            return false
+        }
     }
 
-    private let keychain = KeychainCredentials()
-    private let defaults: UserDefaults
+    private func syncFailedSendBots() {
+        var next = Set<String>()
+        for (id, chat) in chats where chat.hasConfirmedSendFailure {
+            next.insert(id)
+        }
+        guard next != failedSendBots else { return }
+        failedSendBots = next
+        rebuildListSnapshot()
+    }
+
+    private func rebuildListSnapshot(now: Date = .now) {
+        let next = BotListModel.snapshot(
+            bots: bots,
+            mainBot: mainBot,
+            browserBot: browserBot,
+            missions: missions,
+            layout: layout,
+            folds: folds,
+            workspace: workspace,
+            helperLists: helperLists,
+            approvals: approvals,
+            failedSendBots: failedSendBots,
+            avatarProvider: { [self] in self.avatar(of: $0) },
+            now: now
+        )
+        if listSnapshot != next {
+            listSnapshot = next
+        }
+    }
+
+    @ObservationIgnored private let keychain = KeychainCredentials()
+    @ObservationIgnored private let defaults: UserDefaults
     private static let addressKey = "workspaceAddress", tokenAccount = "workspace-token"
 
     /// Debug builds only: a bot chat to open at launch, for screenshots (`-OpenBot NAME`).
-    @Published var openAtLaunch: String?
+    var openAtLaunch: String?
     /// A pairing link opened from the Camera app, waiting for the setup screen (or for confirmation to switch).
-    @Published var pendingPairing: Pairing?
+    var pendingPairing: Pairing?
 
     /// `api`: a server to use as it is, without the saved one (tests).
     init(defaults: UserDefaults = .standard, api given: WorkspaceAPI? = nil, journalDirectory: URL? = nil) {
@@ -207,12 +265,31 @@ import SwiftUI
     // MARK: Reading
 
     func refresh(in connection: UUID) async {
+        guard !Task.isCancelled, api(for: connection) != nil else { return }
+        if let active = activeRefresh, active.connection == connection {
+            await active.task.value
+            return
+        }
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.performRefresh(in: connection)
+        }
+        activeRefresh = (connection, task)
+        await task.value
+        if activeRefresh?.task == task {
+            activeRefresh = nil
+        }
+    }
+
+    private func performRefresh(in connection: UUID) async {
         guard !Task.isCancelled, let api = api(for: connection) else { return }
         retryChatStorage(in: connection)
         func current() -> Bool { connection == connectionID && !Task.isCancelled }
-        refreshing = true
-        defer { if connection == connectionID { refreshing = false } }
-        health.began(at: .now)
+        if !refreshing { refreshing = true }
+        defer { if connection == connectionID && refreshing { refreshing = false } }
+        var startedHealth = health
+        startedHealth.began(at: .now)
+        if health != startedHealth { health = startedHealth }
         do {
             async let directory = api.bots()
             async let pending = api.approvals()
@@ -220,62 +297,104 @@ import SwiftUI
             async let agents = api.workspace(codejobs: true)
             async let arrangement = api.layout()
             async let holder = api.browserBot()
+
             let found = try await directory
             guard current() else { return }
-            bots = Self.ordered(found.bots, main: found.main)
-            mainBot = found.main
+            let orderedBots = Self.ordered(found.bots, main: found.main)
             // The server answered: that is what the banner is about. The reads below fill in the list; one that is
             // slow or fails (a bot's helpers above all) does not make the server unreachable.
-            problem = nil
-            health.succeeded(at: .now)
-            // Approvals are read on their own: a reading that fails must not stop the bots and missions.
+            var okHealth = health
+            okHealth.succeeded(at: .now)
+            if health != okHealth { health = okHealth }
+
+            // Collect remaining responses into local values before mutating store state in a single turn.
+            var nextApprovals: [Approvals.Pending]?
+            var nextApprovalsProblem: String?
             do {
-                let list = try await pending.pending
-                guard current() else { return }
-                approvals = list
-                approvalsProblem = nil
+                nextApprovals = try await pending.pending
             } catch {
-                guard current() else { return }
-                approvalsProblem = error.localizedDescription
+                nextApprovalsProblem = error.localizedDescription
             }
-            if let all = (try? await feed)?.missions {
-                guard current() else { return }
-                missions = Dictionary(all.map { ($0.bot, $0) }, uniquingKeysWith: { $1 })
+
+            let nextMissions: [String: Mission]? = (try? await feed)?.missions.map {
+                Dictionary($0.map { ($0.bot, $0) }, uniquingKeysWith: { $1 })
             }
+
             // An older workspace has no layout: the list is then newest first, as the Mac shows it unarranged.
             // A layout that can't be read this time keeps the one on screen.
+            var layoutUpdated = false
+            var nextLayout: PhoneLayout?
             do {
-                let value = try await arrangement
-                guard current() else { return }
-                layout = value
+                nextLayout = try await arrangement
+                layoutUpdated = true
             } catch {}
+
             // An older server without the route: nobody wears the globe.
-            let holds = (try? await holder)?.bot
-            guard current() else { return }
-            if browserBot != holds { browserBot = holds }
-            if let read = try? await agents {
-                guard current() else { return }
-                workspace = read
-                let lists = await Self.helpers(of: bots, in: read, api: api)
-                guard current() else { return }
-                helperLists = lists
+            let nextBrowserBot = (try? await holder)?.bot
+
+            let nextWorkspace = try? await agents
+            let nextHelperLists: [String: HelperList]?
+            if let nextWorkspace {
+                nextHelperLists = await Self.helpers(of: orderedBots, in: nextWorkspace, api: api)
+            } else {
+                nextHelperLists = nil
             }
+
+            guard current() else { return }
+            if bots != orderedBots { bots = orderedBots }
+            if mainBot != found.main { mainBot = found.main }
+            if problem != nil { problem = nil }
+            if let nextApprovals {
+                if approvals != nextApprovals { approvals = nextApprovals }
+                if approvalsProblem != nil { approvalsProblem = nil }
+            } else if let nextApprovalsProblem {
+                if approvalsProblem != nextApprovalsProblem { approvalsProblem = nextApprovalsProblem }
+            }
+            if let nextMissions, missions != nextMissions { missions = nextMissions }
+            if layoutUpdated, layout != nextLayout { layout = nextLayout }
+            if browserBot != nextBrowserBot { browserBot = nextBrowserBot }
+            if let nextWorkspace, workspace != nextWorkspace { workspace = nextWorkspace }
+            if let nextHelperLists, helperLists != nextHelperLists { helperLists = nextHelperLists }
+            rebuildListSnapshot(now: .now)
         } catch WorkspaceAPI.Failure.unreachable(_) {
             guard current() else { return }
             // Shown by the banner only once it lasts (`ConnectionHealth`): one dropped request does not flash it.
-            health.failed(at: .now)
+            var failedHealth = health
+            failedHealth.failed(at: .now)
+            if health != failedHealth { health = failedHealth }
         } catch {
             guard current() else { return }
-            problem = error.localizedDescription
-            health.failed(at: .now)
+            let message = error.localizedDescription
+            if problem != message { problem = message }
+            var failedHealth = health
+            failedHealth.failed(at: .now)
+            if health != failedHealth { health = failedHealth }
+        }
+    }
+
+    /// Lightweight approvals-only poll for the Approvals tab, avoiding duplicate full refresh storms.
+    func refreshApprovals(in connection: UUID) async {
+        guard !Task.isCancelled, let api = api(for: connection) else { return }
+        do {
+            let list = try await api.approvals().pending
+            guard !Task.isCancelled, connection == connectionID else { return }
+            var changed = false
+            if approvals != list { approvals = list; changed = true }
+            if approvalsProblem != nil { approvalsProblem = nil }
+            if changed { rebuildListSnapshot(now: .now) }
+        } catch {
+            guard !Task.isCancelled, connection == connectionID else { return }
+            let message = error.localizedDescription
+            if approvalsProblem != message { approvalsProblem = message }
         }
     }
 
     /// Each running bot's helpers, read side by side. A bot whose list can't be read shows none this time.
     nonisolated static func helpers(of bots: [Bot], in workspace: Workspace, api: WorkspaceAPI) async -> [String: HelperList] {
-        await withTaskGroup(of: (String, HelperList?).self) { group in
+        let index = BotListModel.AgentIndex(workspace: workspace)
+        return await withTaskGroup(of: (String, HelperList?).self) { group in
             for bot in bots {
-                guard let agent = liveAgent(of: bot, in: workspace) else { continue }
+                guard let agent = index.liveAgent(of: bot) else { continue }
                 group.addTask { (bot.id, try? await api.helpers(of: agent)) }
             }
             var lists: [String: HelperList] = [:]
@@ -287,10 +406,15 @@ import SwiftUI
     var serverName: String { api?.base.host ?? "the server" }
 
     func activity(of bot: Bot) -> BotActivity {
-        BotListModel.activity(bot, workspace: workspace, helpers: helperLists[bot.id], approvals: approvals)
+        listSnapshot.activitiesByBot[bot.id]
+            ?? BotListModel.activity(bot, workspace: workspace, helpers: helperLists[bot.id], approvals: approvals)
     }
 
-    func helperRows(of bot: Bot, now: Date = .now) -> [HelperRow] {
+    func helperRows(of bot: Bot) -> [HelperRow] {
+        listSnapshot.helperRowsByBot[bot.id] ?? []
+    }
+
+    func helperRows(of bot: Bot, now: Date) -> [HelperRow] {
         helperLists[bot.id].map { BotListModel.helperRows($0, now: now) } ?? []
     }
 
@@ -369,7 +493,11 @@ import SwiftUI
             if let page { chat.apply(page) }
             chat.loaded = true
             chat.problem = nil
-            if chats[bot.id] != chat { chats[bot.id] = chat; save(chat, for: bot.id) }
+            if chats[bot.id] != chat {
+                chats[bot.id] = chat
+                syncFailedSendBots()
+                save(chat, for: bot.id, immediately: false)
+            }
         } catch {
             guard current() else { return }
             chats[bot.id, default: Chat()].problem = error.localizedDescription
@@ -391,7 +519,8 @@ import SwiftUI
             chat.loaded = session == nil
             chat.problem = nil
             chats[bot.id] = chat
-            save(chat, for: bot.id)
+            syncFailedSendBots()
+            save(chat, for: bot.id, immediately: false)
             if session != nil { await loadChat(bot, in: connection) }
         } catch { /* Continue reading the last known session. */ }
     }
@@ -441,9 +570,13 @@ import SwiftUI
         if connection != connectionID && row.state != "sent" && row.state != "not_sent" { return }
         if self.journal === journal {
             guard !Task.isCancelled || connection != connectionID, var chat = chats[botID], chat.settle(item, with: row) else { return }
-            if chats[botID] != chat { chats[botID] = chat; save(chat, for: botID) }
+            if chats[botID] != chat {
+                chats[botID] = chat
+                syncFailedSendBots()
+                save(chat, for: botID, immediately: false)
+            }
         } else if var chat = journal.saved[botID]?.restored(interrupted: false), chat.settle(item, with: row) {
-            try? journal.save(chat, for: botID)
+            try? journal.save(chat, for: botID, immediately: false)
         }
     }
 
@@ -456,7 +589,8 @@ import SwiftUI
             chat.draftRevision += 1
         }
         chats[bot.id] = chat
-        save(chat, for: bot.id)
+        syncFailedSendBots()
+        save(chat, for: bot.id, immediately: false)
     }
 
     func hasConfirmedSendFailure(for bot: Bot, in connection: UUID) -> Bool {
@@ -466,7 +600,8 @@ import SwiftUI
     func dismissSendFailure(_ id: String, for bot: Bot, in connection: UUID) {
         guard connection == connectionID, var chat = chats[bot.id], chat.dismissSendFailure(id) else { return }
         chats[bot.id] = chat
-        save(chat, for: bot.id)
+        syncFailedSendBots()
+        save(chat, for: bot.id, immediately: false)
     }
 
     /// Runs in the visible chat's task. Leaving it or advancing its target cancels
@@ -522,7 +657,10 @@ import SwiftUI
         let newest = try await api.botHistory(bot: bot.id, limit: 1).items.last?.id
         guard connection == connectionID else { return }
         try await api.markRead(bot: bot.id, through: Self.readMark(newest: newest, of: bot))
-        if connection == connectionID, let index = bots.firstIndex(where: { $0.id == bot.id }) { bots[index].unread = 0 }
+        if connection == connectionID, let index = bots.firstIndex(where: { $0.id == bot.id }), bots[index].unread != 0 {
+            bots[index].unread = 0
+            rebuildListSnapshot()
+        }
     }
 
     func loadOlder(_ bot: Bot, in connection: UUID) async {
@@ -540,7 +678,8 @@ import SwiftUI
             updated.apply(page, before: cursor)
             updated.lastOlderPage = requestID
             chats[bot.id] = updated
-            save(updated, for: bot.id)
+            syncFailedSendBots()
+            save(updated, for: bot.id, immediately: false)
         } catch {
             if current(), !Task.isCancelled { chats[bot.id]?.problem = error.localizedDescription }
         }
@@ -548,13 +687,14 @@ import SwiftUI
 
     // MARK: Sending
 
-    func setDraft(_ draft: String, for bot: Bot, in connection: UUID) {
+    func setDraft(_ draft: String, for bot: Bot, in connection: UUID, immediately: Bool = true) {
         guard connection == connectionID else { return }
         var chat = chats[bot.id] ?? Chat()
+        if chat.draft == draft && chat.draftRevision > 0 && !immediately { return }
         chat.draft = draft
         chat.draftRevision += 1
         chats[bot.id] = chat
-        save(chat, for: bot.id)
+        save(chat, for: bot.id, immediately: immediately)
     }
 
     /// Keep a copy and register the write synchronously in tap order. The next draft may be
@@ -575,6 +715,7 @@ import SwiftUI
             chat.outbox[chat.outbox.count - 1].delivery = .failed("The iPhone could not save this send.")
             chat.rebuild()
             chats[bot.id] = chat
+            syncFailedSendBots()
             save(chat, for: bot.id)
             return nil
         }
@@ -602,11 +743,12 @@ import SwiftUI
             latest.rebuild()
             if active {
                 chats[bot.id] = latest
-                save(latest, for: bot.id)
+                syncFailedSendBots()
+                save(latest, for: bot.id, immediately: false)
                 if connection == connectionID && !latest.sending { writes[bot.id] = nil }
             } else {
                 // A response can arrive after switching accounts. Keep it with its original pairing.
-                try? journal.save(latest, for: bot.id)
+                try? journal.save(latest, for: bot.id, immediately: false)
             }
         }
         writes[bot.id] = write
@@ -730,10 +872,16 @@ import SwiftUI
             try await api.decide(approval: approval.id, decision)
             guard connection == connectionID else { return }
             approvals.removeAll { $0.id == approval.id }
+            rebuildListSnapshot()
         } catch {
             guard connection == connectionID else { return }
             problem = error.localizedDescription
-            if let fresh = try? await api.approvals(), connection == connectionID { approvals = fresh.pending }
+            if let fresh = try? await api.approvals(), connection == connectionID {
+                if approvals != fresh.pending {
+                    approvals = fresh.pending
+                    rebuildListSnapshot()
+                }
+            }
         }
     }
 
@@ -741,7 +889,10 @@ import SwiftUI
         guard let api = api(for: connection) else { return nil }
         let page = try? await api.mission(bot: bot.id)
         guard connection == connectionID else { return nil }
-        if let mission = page?.mission { missions[bot.id] = mission }
+        if let mission = page?.mission, missions[bot.id] != mission {
+            missions[bot.id] = mission
+            rebuildListSnapshot()
+        }
         return page
     }
 

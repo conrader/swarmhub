@@ -615,7 +615,8 @@ private struct TranscriptFixtureView: View {
     #expect(chat.lines.first?.delivery?.label == "Message wasn’t sent. The agent never started.")
     chat.apply(.init(items: [stale], before: nil))
     #expect(chat.hasConfirmedSendFailure)
-    #expect(chat.dismissSendFailure("h16"))
+    let dismissed = chat.dismissSendFailure("h16")
+    #expect(dismissed)
     #expect(!chat.hasConfirmedSendFailure && chat.lines.first?.delivery?.isConfirmedFailure == true)
 
     let saved = try JSONEncoder().encode(ChatJournal.Saved(chat))

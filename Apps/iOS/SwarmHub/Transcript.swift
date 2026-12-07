@@ -222,3 +222,77 @@ enum Transcript {
         }
     }
 }
+
+/// Pre-parsed markdown blocks for a bot reply, cached by `(lineID, text)` so SwiftUI re-renders
+/// never re-parse blocks or inline `AttributedString(markdown:)` on every keystroke or poll.
+enum RenderedBlock: Equatable, Sendable {
+    case heading(AttributedString)
+    case item(AttributedString)
+    case text(AttributedString)
+    case code(String)
+}
+
+final class TranscriptRenderCache: @unchecked Sendable {
+    static let shared = TranscriptRenderCache()
+
+    struct Key: Hashable, Sendable {
+        let lineID: String
+        let text: String
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: [RenderedBlock]] = [:]
+    private var order: [Key] = []
+    private let capacity: Int
+    private var misses = 0
+
+    init(capacity: Int = 512) {
+        self.capacity = max(16, capacity)
+    }
+
+    func renderedBlocks(lineID: String, text: String) -> [RenderedBlock] {
+        let key = Key(lineID: lineID, text: text)
+        if let cached = lock.withLock({ entries[key] }) {
+            return cached
+        }
+        let rendered = Self.render(text)
+        lock.withLock {
+            misses += 1
+            if entries[key] == nil {
+                order.append(key)
+                if order.count > capacity {
+                    let evicted = order.removeFirst()
+                    entries.removeValue(forKey: evicted)
+                }
+            }
+            entries[key] = rendered
+        }
+        return rendered
+    }
+
+    static func render(_ text: String) -> [RenderedBlock] {
+        Transcript.blocks(text).map { block in
+            switch block {
+            case .heading(let s): .heading(inlineMarkdown(s))
+            case .item(let s): .item(inlineMarkdown(s))
+            case .text(let s): .text(inlineMarkdown(s))
+            case .code(let s): .code(s)
+            }
+        }
+    }
+
+    static func inlineMarkdown(_ text: String) -> AttributedString {
+        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    }
+
+    func removeAll() {
+        lock.withLock {
+            entries.removeAll()
+            order.removeAll()
+            misses = 0
+        }
+    }
+
+    var count: Int { lock.withLock { entries.count } }
+    var missCount: Int { lock.withLock { misses } }
+}
