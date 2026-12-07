@@ -6,6 +6,7 @@ struct SettingsSimplePane: View {
     @EnvironmentObject private var store: AppStore
     @AppStorage("appearance") private var appearance = AppTheme.defaultPreference; @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @AppStorage(AppIconAppearance.preferenceKey) private var appIcon = AppIconAppearance.defaultPreference
+    @AppStorage(DockIconMode.preferenceKey) private var dockIconModeRaw = DockIconMode.defaultMode.rawValue
     @AppStorage("notifications") private var notifications = false
     @AppStorage(AnonymousUsageStats.enabledKey) private var anonymousUsageStats = false
     @AppStorage(UserIdentity.key) private var accountName = ""
@@ -161,6 +162,18 @@ struct SettingsSimplePane: View {
             }
             SettingBlock(title: "Avatar motion", detail: motion.preference.caption) {
                 SegmentedChoice(title: "Avatar motion", options: AvatarMotionPreference.allCases.map { ($0, $0.title) }, selection: $motion.preference).frame(maxWidth: 320)
+            }
+            let selectedDockMode = DockIconMode.from(rawValue: dockIconModeRaw)
+            SettingBlock(title: "Dock icon", detail: selectedDockMode.detail) {
+                Picker("Dock icon", selection: $dockIconModeRaw) {
+                    ForEach(DockIconMode.allCases) { mode in
+                        Text(mode.label).tag(mode.rawValue)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: 320, alignment: .leading)
+                .accessibilityLabel("Dock icon")
             }
         }
     }

@@ -152,6 +152,8 @@ import UserNotifications
     var herdrMovesCleaning: Set<UUID> = []
     @Published var checkingHerdrModelChoices: Set<UUID> = []
     @Published var herdrAgentPresence: [UUID: HerdrAgentPresence] = [:]
+    /// Latest workspace approval inboxes mirrored from `WorkspaceApprovalReader` so scenes outside `ContentView` (like the menu bar) can inspect pending approvals.
+    @Published var workspaceApprovalInboxes: [String: WorkspaceApprovalInbox] = [:]
     /// What each Herdr bot's agent runs on, as last read from its server (`refreshHerdrAgentReading`): the Details
     /// panel and the chat header show it by name.
     var herdrReadingUpdated: [UUID: ContinuousClock.Instant] = [:]
