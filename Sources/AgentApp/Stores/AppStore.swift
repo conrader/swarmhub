@@ -254,7 +254,9 @@ import AppKit
     /// Tests that do not look at bursts run with `.zero`, so their sends go out at once.
     /// The last 200 flushed bursts (rows and how each went), for tests; the same facts go to the unified log.
     var burstLog: [(rows: Int, outcome: BurstOutcome)] = []
-    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .milliseconds(1200)
+    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(5)
+    /// How long a held burst waits while the person is actively typing or attaching a follow-up in the composer.
+    var burstTypingQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(8)
     /// How long a message about to start waits for its acknowledgement sentence (`AppStore+QuickAck.swift`).
     var forwardWait: Duration = QuickAck.forwardWait
     /// Queued prompt-server claims that have already run their immediate first check and now poll on a 2s interval.
