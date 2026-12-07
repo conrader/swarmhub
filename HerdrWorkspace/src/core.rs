@@ -1689,6 +1689,15 @@ Completed the previous turn.\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
         assert_eq!(composer_input(agy_placeholder, PROMPT), Some(false));
 
+        let agy_fresh_launch_1_5_25 = "\
+┃ Auto is now the default agent mode\n\
+┃ esc to dismiss\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_fresh_launch_1_5_25, PROMPT), Some(false));
+
         let agy_typed = "\
 ────────────────────────────────────────────────────────────────────────────────\n\
 > hello\n\
