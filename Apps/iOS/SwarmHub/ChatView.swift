@@ -182,11 +182,15 @@ struct LineView: View, Equatable {
     let review: (() -> Void)?
     let canDismissFailure: Bool
     let dismissFailure: ((String) -> Void)?
+    let isHighlighted: Bool
+    let canJump: Bool
+    let onJump: ((Int) -> Void)?
     @State private var showsReview = false
     let choose: (String, ChatLine.Choices) -> Void
 
     init(line: ChatLine, time: String = "", restoreText: String? = nil, restore: ((String) -> Void)? = nil,
          reviewed: Bool = false, review: (() -> Void)? = nil, dismissFailure: ((String) -> Void)? = nil,
+         isHighlighted: Bool = false, onJump: ((Int) -> Void)? = nil,
          choose: @escaping (String, ChatLine.Choices) -> Void) {
         self.line = line
         self.time = time
@@ -198,6 +202,9 @@ struct LineView: View, Equatable {
         self.review = review
         self.canDismissFailure = dismissFailure != nil
         self.dismissFailure = dismissFailure
+        self.isHighlighted = isHighlighted
+        self.canJump = onJump != nil
+        self.onJump = onJump
         self.choose = choose
     }
 
@@ -209,85 +216,142 @@ struct LineView: View, Equatable {
             && lhs.reviewed == rhs.reviewed
             && lhs.canReview == rhs.canReview
             && lhs.canDismissFailure == rhs.canDismissFailure
+            && lhs.isHighlighted == rhs.isHighlighted
+            && lhs.canJump == rhs.canJump
     }
 
     private var stamp: some View {
         Text(time).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
     }
 
+    private func replyToHeader(quote: String) -> some View {
+        HStack(spacing: 6) {
+            Rectangle()
+                .fill(Color.accentColor)
+                .frame(width: 2, height: 24)
+            Text(quote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+
     var body: some View {
-        switch line.role {
-        case .system:
-            Text(time.isEmpty ? line.text : "\(line.text) · \(time)").font(.caption).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 2)
-        case .person:
-            VStack(alignment: .trailing, spacing: 3) {
-                if let answering = line.answering {
-                    Text("In reply to “\(answering)”").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                }
-                Text(line.text).textSelection(.enabled)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
-                    .foregroundStyle(.white)
-                if let delivery = line.delivery {
-                    if delivery.isConfirmedFailure {
-                        Label(delivery.label, systemImage: "exclamationmark.circle.fill")
-                            .font(.caption).foregroundStyle(.red)
-                    } else {
-                        Text(delivery.label).font(.caption).foregroundStyle(.secondary)
+        Group {
+            switch line.role {
+            case .system:
+                Text(time.isEmpty ? line.text : "\(line.text) · \(time)").font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 2)
+            case .person:
+                VStack(alignment: .trailing, spacing: 3) {
+                    if let answering = line.answering {
+                        Text("In reply to “\(answering)”").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                     }
-                    if let review {
-                        Button("Review delivery") { showsReview = true }
-                            .font(.footnote)
-                            .confirmationDialog("This message may already have arrived. Allow sending it again?", isPresented: $showsReview) {
-                                Button("Allow another send", action: review)
-                                Button("Cancel", role: .cancel) {}
-                            }
-                    }
-                    if let restore, reviewed || delivery.isFailure {
-                        Button("Edit message") { restore(restoreText ?? line.text) }.font(.footnote)
-                    }
-                    if let dismissFailure {
-                        Button("Dismiss failure badge") { dismissFailure(line.displayID) }.font(.footnote)
-                    }
-                }
-                if !time.isEmpty { stamp }
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 40)
-        case .bot:
-            VStack(alignment: .leading, spacing: 8) {
-                if !line.text.isEmpty {
-                    let blocks = TranscriptRenderCache.shared.renderedBlocks(lineID: line.id, text: line.text)
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                            switch block {
-                            case .heading(let text): Text(text).font(.headline)
-                            case .item(let text): HStack(alignment: .firstTextBaseline, spacing: 6) { Text("•"); Text(text) }
-                            case .text(let text): Text(text)
-                            case .code(let text):
-                                Text(text).font(.system(.footnote, design: .monospaced))
-                                    .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
-                            }
+                    Text(line.text).textSelection(.enabled)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(Color.accentColor.opacity(line.pending ? 0.45 : 0.9), in: RoundedRectangle(cornerRadius: 16))
+                        .foregroundStyle(.white)
+                    if let delivery = line.delivery {
+                        if delivery.isConfirmedFailure {
+                            Label(delivery.label, systemImage: "exclamationmark.circle.fill")
+                                .font(.caption).foregroundStyle(.red)
+                        } else {
+                            Text(delivery.label).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let review {
+                            Button("Review delivery") { showsReview = true }
+                                .font(.footnote)
+                                .confirmationDialog("This message may already have arrived. Allow sending it again?", isPresented: $showsReview) {
+                                    Button("Allow another send", action: review)
+                                    Button("Cancel", role: .cancel) {}
+                                }
+                        }
+                        if let restore, reviewed || delivery.isFailure {
+                            Button("Edit message") { restore(restoreText ?? line.text) }.font(.footnote)
+                        }
+                        if let dismissFailure {
+                            Button("Dismiss failure badge") { dismissFailure(line.displayID) }.font(.footnote)
                         }
                     }
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
+                    if let answerID = line.answerID {
+                        if let onJump {
+                            Button { onJump(answerID) } label: {
+                                Text("Jump to answer ↓")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("line.jumpToAnswer")
+                        }
+                    } else if !line.pending && line.delivery == nil {
+                        Text("Waiting for answer")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .accessibilityIdentifier("line.waitingForAnswer")
+                    }
+                    if !time.isEmpty { stamp }
                 }
-                if let choices = line.choices {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if !choices.prompt.isEmpty { Text(choices.prompt).font(.subheadline.weight(.semibold)) }
-                        ForEach(choices.options, id: \.self) { option in
-                            Button(option) { choose(option, choices) }
-                                .buttonStyle(.bordered).frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .trailing).padding(.leading, 40)
+            case .bot:
+                VStack(alignment: .leading, spacing: 8) {
+                    if let replyToID = line.replyToID {
+                        let excerpt = line.replyToExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let quoteText = (excerpt?.isEmpty == false ? excerpt : nil) ?? "Earlier message"
+                        if let onJump {
+                            Button { onJump(replyToID) } label: { replyToHeader(quote: quoteText) }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Jump to quoted message: \(quoteText)")
+                                .accessibilityIdentifier("line.replyToHeader")
+                        } else {
+                            replyToHeader(quote: quoteText)
                         }
                     }
-                    .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+                    if !line.text.isEmpty {
+                        let blocks = TranscriptRenderCache.shared.renderedBlocks(lineID: line.id, text: line.text)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                                switch block {
+                                case .heading(let text): Text(text).font(.headline)
+                                case .item(let text): HStack(alignment: .firstTextBaseline, spacing: 6) { Text("•"); Text(text) }
+                                case .text(let text): Text(text)
+                                case .code(let text):
+                                    Text(text).font(.system(.footnote, design: .monospaced))
+                                        .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                                }
+                            }
+                        }
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 16))
+                    }
+                    if let choices = line.choices {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if !choices.prompt.isEmpty { Text(choices.prompt).font(.subheadline.weight(.semibold)) }
+                            ForEach(choices.options, id: \.self) { option in
+                                Button(option) { choose(option, choices) }
+                                    .buttonStyle(.bordered).frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(12).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    if !time.isEmpty { stamp.padding(.leading, 4) }
                 }
-                if !time.isEmpty { stamp.padding(.leading, 4) }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 30)
             }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 30)
+        }
+        .background {
+            if isHighlighted {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.accentColor.opacity(0.14))
+                    .padding(.horizontal, -6)
+                    .padding(.vertical, -4)
+                    .transition(.opacity)
+            }
         }
     }
 }

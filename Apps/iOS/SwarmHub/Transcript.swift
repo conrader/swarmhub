@@ -16,6 +16,14 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var delivery: MessageDelivery? = nil
     /// Retain the identity of a local bubble when its journal row arrives.
     var localID: String? = nil
+    /// The server's journal row ID when this line came from session history.
+    var journalID: Int? = nil
+    /// The journal row ID of the user message this bot reply answers, when reported.
+    var replyToID: Int? = nil
+    /// A short excerpt of the user message this bot reply answers, when reported.
+    var replyToExcerpt: String? = nil
+    /// The journal row ID of the bot reply that answered this user message, when reported.
+    var answerID: Int? = nil
     var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
@@ -50,12 +58,18 @@ enum Transcript {
         switch item.kind {
         case "task":
             var line = task(item.text, id: id, at: item.atMs, state: item.state)
-            if line?.role == .person { line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail) }
+            line?.journalID = item.id
+            if line?.role == .person {
+                line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail)
+                line?.answerID = item.answerId
+            }
             return line
         case "reply":
             let (text, choices) = reply(item.text)
             guard !text.isEmpty || choices != nil else { return nil }
-            return ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices)
+            let replyToID = item.replyToId ?? item.replyToIds?.first
+            return ChatLine(id: id, role: .bot, text: text, atMs: item.atMs, choices: choices,
+                            journalID: item.id, replyToID: replyToID, replyToExcerpt: item.replyToExcerpt)
         default:
             return nil
         }

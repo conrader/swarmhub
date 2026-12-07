@@ -563,6 +563,20 @@ import SwiftUI
         }
     }
 
+    /// True when the latest known workspace snapshot proves this receipt's session can no longer advance
+    /// (the workspace core changed or the session's agent is no longer live).
+    nonisolated static func isSessionDead(_ session: SessionRef, in workspace: Workspace?) -> Bool {
+        guard let workspace else { return false }
+        if workspace.core != session.core { return true }
+        return !workspace.agents.contains {
+            $0.state == "live" && $0.address == session.address && $0.createdMs == session.createdMs
+        }
+    }
+
+    private nonisolated static func isTerminalReceiptState(_ state: String) -> Bool {
+        state == "sent" || state == "not_sent"
+    }
+
     func trackReceipts(in connection: UUID) async {
         guard connection == connectionID else { return }
         await withTaskGroup(of: Void.self) { group in
@@ -570,7 +584,8 @@ import SwiftUI
                 for item in items {
                     group.addTask {
                         while !Task.isCancelled {
-                            await self.refreshReceipt(item, for: botID, in: connection)
+                            let keepTracking = await self.refreshReceipt(item, for: botID, in: connection)
+                            if !keepTracking { break }
                             try? await Task.sleep(for: .seconds(4))
                         }
                     }
@@ -581,23 +596,52 @@ import SwiftUI
 
     /// The exclusive before cursor fetches the page ending at the receipt, even
     /// after the task has left the latest page or the bot has switched sessions.
-    func refreshReceipt(_ item: Chat.Outgoing, for botID: String, in connection: UUID) async {
+    /// Returns `true` when polling should continue, `false` when the receipt settled, was cleared, or is no longer tracked.
+    @discardableResult
+    func refreshReceipt(_ item: Chat.Outgoing, for botID: String, in connection: UUID) async -> Bool {
         guard !Task.isCancelled, let api = api(for: connection), let journal, let session = item.session, let id = item.taskID, id > 0,
-              chats[botID]?.outbox.contains(where: { $0.id == item.id && $0.tracksReceipt }) == true else { return }
-        let page = try? await api.history(session, before: id == Int.max ? nil : id + 1)
-        guard let row = page?.items.first(where: { $0.id == id && $0.kind == "task" }) else { return }
+              chats[botID]?.outbox.contains(where: { $0.id == item.id && $0.tracksReceipt }) == true else { return false }
+        let beforeCursor = id == Int.max ? nil : id + 1
+        guard let page = try? await api.history(session, before: beforeCursor) else { return true }
+        var row = page.items.first(where: { $0.id == id && $0.kind == "task" })
+
+        // If the receipt is still waiting (missing or non-terminal) and the workspace snapshot proves
+        // its core or session is dead, perform one final history check before clearing the stale receipt.
+        let stillWaiting = row.map { !Self.isTerminalReceiptState($0.state) } ?? true
+        if stillWaiting, connection == connectionID, self.journal === journal, Self.isSessionDead(session, in: workspace) {
+            guard !Task.isCancelled else { return false }
+            guard let finalPage = try? await api.history(session, before: beforeCursor) else { return true }
+            guard connection == connectionID, self.journal === journal, !Task.isCancelled else { return false }
+            let finalRow = finalPage.items.first(where: { $0.id == id && $0.kind == "task" })
+            if let finalRow, Self.isTerminalReceiptState(finalRow.state) {
+                row = finalRow
+            } else {
+                if var chat = chats[botID], chat.clearStaleReceipt(item) {
+                    chats[botID] = chat
+                    syncFailedSendBots()
+                    save(chat, for: botID, immediately: false)
+                }
+                return false
+            }
+        }
+
+        guard let row else { return true }
+        let terminal = Self.isTerminalReceiptState(row.state)
         // Once the view's epoch ends, only a terminal receipt can improve its journal.
-        if connection != connectionID && row.state != "sent" && row.state != "not_sent" { return }
+        if connection != connectionID && !terminal { return false }
         if self.journal === journal {
-            guard !Task.isCancelled || connection != connectionID, var chat = chats[botID], chat.settle(item, with: row) else { return }
+            guard !Task.isCancelled || connection != connectionID, var chat = chats[botID], chat.settle(item, with: row) else { return false }
             if chats[botID] != chat {
                 chats[botID] = chat
                 syncFailedSendBots()
                 save(chat, for: botID, immediately: false)
             }
+            return !terminal && chat.outbox.contains(where: { $0.id == item.id && $0.tracksReceipt })
         } else if var chat = journal.saved[botID]?.restored(interrupted: false), chat.settle(item, with: row) {
             try? journal.save(chat, for: botID, immediately: false)
+            return false
         }
+        return false
     }
 
     func allowAnotherSend(_ id: String, for bot: Bot, in connection: UUID) {
