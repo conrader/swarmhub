@@ -423,6 +423,25 @@ private func promptRequestBody(_ request: URLRequest) -> [String: Any] {
         #expect(bridge.steered.all == ["First"])
     }
 
+    @Test func firstPromptQueueCheckRunsImmediatelyWithoutTwoSecondSleep() async throws {
+        let backend = ScriptedTurnBackend(steerless: true)
+        let (store, bot) = steerStore(backend)
+        let bridge = PromptBridge(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id)) { _ in
+            (200, ["delivered": true])
+        }
+        let served = bridge.session()
+        store.saveHerdrServer(.init(id: HerdrServer.defaultID, name: "Studio", kind: .address, address: served.address), token: "t")
+        store.herdrClientSetup = { $0.session = served.session }
+        bridge.takesCurrentSteer()
+        bridge.move()
+        #expect(store.send(text: "First"))
+        try await backend.calls.wait { $0 == ["send:First"] }
+        let started = ContinuousClock.now
+        await backend.fail(HerdrClient.BusySession(core: "c", ref: .init(address: "t7", createdMs: 9)))
+        try await bridge.steered.wait(ceiling: .seconds(5)) { $0 == ["First"] }
+        #expect(ContinuousClock.now - started < .seconds(1), "first checkPromptQueue must not sleep 2s")
+    }
+
     @Test func promptReadyAfterQueuedSendIsCancelledDoesNotDispatch() async throws {
         let backend = ScriptedTurnBackend(steerless: true), (store, bot) = steerStore(backend)
         let bridge = PromptBridge(agentName: HerdrBackend.agentName(botName: bot.name, botID: bot.id))

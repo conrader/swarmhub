@@ -93,13 +93,17 @@ private func eyeY(_ face: BotAvatarFace) -> Double { face == .eyes ? 1 : -3.5 }
 private final class Palette {
     let base: BotColor, far: BotColor, near: BotColor, light: BotColor, dark: BotColor, capTop: BotColor, capBottom: BotColor
     let baseS: GraphicsContext.Shading, nearS: GraphicsContext.Shading
+    // TORVLI: (f) precomputed 2-band depth shades for compact small-size .flat avatars (box <= 56).
+    let flatFarS: GraphicsContext.Shading, flatMidS: GraphicsContext.Shading
     /** the slice colours by draw order (far → near), crisp and smooth */
     let crispMix: [GraphicsContext.Shading?]
     let smoothMix: [GraphicsContext.Shading]
     /** crisp: the lit side and cap gradients, for a light direction */
-    var gradLx = Double.nan, gradLy = Double.nan
-    var lit: GraphicsContext.Shading? = nil
-    var cap: GraphicsContext.Shading? = nil
+    // TORVLI: (h) lock-protected for rendersAsynchronously: true on Canvas.
+    private let gradLock = NSLock()
+    private var gradLx = Double.nan, gradLy = Double.nan
+    private var lit: GraphicsContext.Shading? = nil
+    private var cap: GraphicsContext.Shading? = nil
     init(color: BotColor, shadow: Double, highlight: Double) {
         base = color
         far = color.shade(-0.3 * shadow, 0.05 * shadow)
@@ -116,16 +120,34 @@ private final class Palette {
         capTop = color.shade(0.035 * highlight)
         capBottom = color.shade(-0.035 * shadow)
         baseS = .color(color.color); nearS = .color(near.color)
+        flatFarS = .color(far.mix(near, 0.25).color)
+        flatMidS = .color(far.mix(near, 0.8).color)
+    }
+    func crispShading(lx: Double, ly: Double) -> (lit: GraphicsContext.Shading, cap: GraphicsContext.Shading) {
+        gradLock.lock()
+        defer { gradLock.unlock() }
+        if lit == nil || gradLx != lx || gradLy != ly {
+            lit = .linearGradient(Gradient(stops: [.init(color: light.color, location: 0), .init(color: near.color, location: 0.45), .init(color: dark.color, location: 1)]), startPoint: CGPoint(x: lx * 56, y: ly * 56), endPoint: CGPoint(x: -lx * 56, y: -ly * 56))
+            cap = .linearGradient(Gradient(stops: [.init(color: capTop.color, location: 0), .init(color: capBottom.color, location: 1)]), startPoint: CGPoint(x: lx * 46, y: ly * 46), endPoint: CGPoint(x: -lx * 46, y: -ly * 46))
+            gradLx = lx; gradLy = ly
+        }
+        return (lit!, cap!)
     }
 }
 private struct PaletteKey: Hashable { var color: BotColor; var shadow: Double; var highlight: Double }
+// TORVLI: (h) lock-protected for rendersAsynchronously: true on Canvas.
+private let paletteLock = NSLock()
 private var paletteCache: [PaletteKey: Palette] = [:]
 private func palette(_ color: BotColor, _ shadow: Double, _ highlight: Double) -> Palette {
     let key = PaletteKey(color: color, shadow: shadow, highlight: highlight)
-    if let p = paletteCache[key] { return p }
+    paletteLock.lock()
+    if let p = paletteCache[key] { paletteLock.unlock(); return p }
+    paletteLock.unlock()
     let p = Palette(color: color, shadow: shadow, highlight: highlight)
+    paletteLock.lock()
     if paletteCache.count > 200 { paletteCache.removeAll() }
     paletteCache[key] = p
+    paletteLock.unlock()
     return p
 }
 
@@ -137,12 +159,18 @@ private let WHIRL_RX = 57.0
 private let WHIRL_RATIO = 0.4
 private let WHIRL_TILT = -0.28
 private struct WhirlInk { var base: BotColor, light: BotColor, dark: BotColor, halo: BotColor }
+// TORVLI: (h) lock-protected for rendersAsynchronously: true on Canvas.
+private let whirlInkLock = NSLock()
 private var whirlInkCache: [BotColor: WhirlInk] = [:]
 private func whirlInk(_ color: BotColor) -> WhirlInk {
-    if let w = whirlInkCache[color] { return w }
+    whirlInkLock.lock()
+    if let w = whirlInkCache[color] { whirlInkLock.unlock(); return w }
+    whirlInkLock.unlock()
     let w = WhirlInk(base: color.shade(0.1, 0.02), light: color.shade(0.3, 0.04), dark: color.shade(-0.22, 0.08), halo: color.shade(0.2))
+    whirlInkLock.lock()
     if whirlInkCache.count > 200 { whirlInkCache.removeAll() }
     whirlInkCache[color] = w
+    whirlInkLock.unlock()
     return w
 }
 
@@ -260,13 +288,15 @@ private func drawWhirl(_ ctx: inout GraphicsContext, _ pose: BotAvatarPose, _ co
 /// The per-avatar state the renderer keeps between frames: the plastic
 /// material's matcap, texels and gradients for the body and the parts.
 public final class BotAvatarRenderState {
+    // TORVLI: (h) serialize plastic material state mutations across async Canvas frames.
+    let lock = NSLock()
     var body = PlasticState()
     var parts = PlasticState()
     var bodyKey = "", partsKey = ""
     public init() {}
     /// the demo's counters
-    public var matcapBuilds: Int { body.matcapBuilds + parts.matcapBuilds }
-    public var texelUpdates: Int { body.texelUpdates + parts.texelUpdates }
+    public var matcapBuilds: Int { lock.lock(); defer { lock.unlock() }; return body.matcapBuilds + parts.matcapBuilds }
+    public var texelUpdates: Int { lock.lock(); defer { lock.unlock() }; return body.texelUpdates + parts.texelUpdates }
 }
 
 /// Draw one frame into a canvas `box × OVERSCAN` square, the body's centre
@@ -311,29 +341,30 @@ public func drawBotAvatarFrame(_ ctx: inout GraphicsContext, box: Double, pose: 
         var lit: GraphicsContext.Shading = pal.nearS
         var capFill: GraphicsContext.Shading = pal.baseS
         if mode == .crisp {
-            if pal.lit == nil || pal.gradLx != lx || pal.gradLy != ly {
-                pal.lit = .linearGradient(Gradient(stops: [.init(color: pal.light.color, location: 0), .init(color: pal.near.color, location: 0.45), .init(color: pal.dark.color, location: 1)]), startPoint: CGPoint(x: lx * 56, y: ly * 56), endPoint: CGPoint(x: -lx * 56, y: -ly * 56))
-                pal.cap = .linearGradient(Gradient(stops: [.init(color: pal.capTop.color, location: 0), .init(color: pal.capBottom.color, location: 1)]), startPoint: CGPoint(x: lx * 46, y: ly * 46), endPoint: CGPoint(x: -lx * 46, y: -ly * 46))
-                pal.gradLx = lx; pal.gradLy = ly
-            }
-            lit = pal.lit!
-            capFill = pal.cap!
+            let crisp = pal.crispShading(lx: lx, ly: ly)
+            lit = crisp.lit
+            capFill = crisp.cap
         }
 
         var plasticDone = false
         if mode == .plastic {
             let rig = PlasticRig(cy: cy, sy: sy, cp: cp, sp: sp, facing: facing, roll: pose.roll, halfDepth: halfDepth, cap: cap, lx: lx, ly: ly, dev: dev, ctm: body, still: cfg.still)
+            state.lock.lock()
             plasticDone = drawPlasticCap(&ctx, path: path, cgPath: cgPath, key: key, rig: rig, st: st, base: pal.base, mat: BotAvatarMaterial(shadow: shadow, highlight: highlight, spread: spread, rim: cfg.rim), merged: cfg.sides.merged)
+            state.lock.unlock()
         }
         if plasticDone { return true }
         let mode2: BotAvatarShading = mode == .plastic ? .smooth : mode
         let soft = mode2 == .smooth
+        // TORVLI: (f) compact small-size .flat rendering (box <= 56: 5 slices / 4 fills instead of 17 slices / 12 fills).
+        let compactFlat = mode2 == .flat && box <= 56
+        let sliceCount = compactFlat ? 5 : SLICES
         var union: Path? = soft ? Path() : nil
         /* slices, far to near */
         let order: Double = facing >= 0 ? 1 : -1
         func slice(_ j: Int) -> CGAffineTransform {
-            let k = order > 0 ? j : SLICES - 1 - j
-            let z = -1 + (2 * Double(k)) / Double(SLICES - 1)
+            let k = order > 0 ? j : sliceCount - 1 - j
+            let z = -1 + (2 * Double(k)) / Double(sliceCount - 1)
             let s = pillowProfile(z, cap)
             let m0 = cy * s, m1 = sy * sp * s, m3 = cp * s
             let e = z * sy * halfDepth - 50 * m0, fo = -z * cy * sp * halfDepth - 50 * m1 - 50 * m3
@@ -342,18 +373,24 @@ public func drawBotAvatarFrame(_ ctx: inout GraphicsContext, box: Double, pose: 
         /* a slice's fill, and the run it belongs to: slices whose fill is
            the same are merged into one path (see `sides`) */
         func style(_ j: Int) -> (GraphicsContext.Shading, run: Int) {
-            let near = Double(j) / Double(SLICES - 1)
+            if compactFlat {
+                if j == sliceCount - 1 { return (capFill, 300) }
+                if j == sliceCount - 2 { return (lit, 200) }
+                if j == sliceCount - 3 { return (pal.flatMidS, 150) }
+                return (pal.flatFarS, 100)
+            }
+            let near = Double(j) / Double(sliceCount - 1)
             /* smooth: one colour ramp through the depth to the front, no edge at the cap */
             if soft { return (pal.smoothMix[j], near >= 0.5 ? 100 : j) }
-            if j == SLICES - 1 { return (capFill, j) }
+            if j == sliceCount - 1 { return (capFill, j) }
             if near > 0.6 { return (lit, 200) }
             return (pal.crispMix[j] ?? lit, j)
         }
         var j = 0
-        while j < SLICES {
+        while j < sliceCount {
             let (fill, run) = style(j)
             var end = j
-            if cfg.sides.merged { while end + 1 < SLICES && style(end + 1).run == run { end += 1 } }
+            if cfg.sides.merged { while end + 1 < sliceCount && style(end + 1).run == run { end += 1 } }
             if end == j {
                 let t = slice(j)
                 ctx.transform = t.concatenating(body)
@@ -427,12 +464,18 @@ private func onSphere(_ x: Double, _ y: Double, _ yaw: Double, _ pitch: Double) 
 
 /* An eye's curve as a short polyline with round joins, cached by its numbers. */
 private let EYE_STEPS = 8
+// TORVLI: (f), (h) coarser quantization (* 16), higher cap (2048), and NSLock for async Canvas safety.
+private let EYE_QUANT = 16.0
+private let EYE_CACHE_LIMIT = 2048
+private let eyePathLock = NSLock()
 private var eyePaths: [Int: Path] = [:]
 private func eyePath(_ x0: Double, _ y0: Double, _ cy: Double) -> Path {
-    let qx = Int((x0 * 50).rounded()), qy = Int((y0 * 50).rounded()), qc = Int((cy * 50).rounded())
+    let qx = Int((x0 * EYE_QUANT).rounded()), qy = Int((y0 * EYE_QUANT).rounded()), qc = Int((cy * EYE_QUANT).rounded())
     let key = qx + 2000 * qy + 4_000_000 * qc
-    if let p = eyePaths[key] { return p }
-    let ax = Double(qx) / 50, ay = Double(qy) / 50, ac = Double(qc) / 50
+    eyePathLock.lock()
+    if let p = eyePaths[key] { eyePathLock.unlock(); return p }
+    eyePathLock.unlock()
+    let ax = Double(qx) / EYE_QUANT, ay = Double(qy) / EYE_QUANT, ac = Double(qc) / EYE_QUANT
     var p = Path()
     p.move(to: CGPoint(x: -ax, y: ay))
     for i in 1...EYE_STEPS {
@@ -441,8 +484,10 @@ private func eyePath(_ x0: Double, _ y0: Double, _ cy: Double) -> Path {
         let py = (((mt * mt + t * t) * ay + 2 * mt * t * ac) * 1000).rounded() / 1000
         p.addLine(to: CGPoint(x: px, y: py))
     }
-    if eyePaths.count > 256 { eyePaths.removeAll() }
+    eyePathLock.lock()
+    if eyePaths.count >= EYE_CACHE_LIMIT { eyePaths.removeAll(keepingCapacity: true) }
     eyePaths[key] = p
+    eyePathLock.unlock()
     return p
 }
 
@@ -452,11 +497,16 @@ private func eyePath(_ x0: Double, _ y0: Double, _ cy: Double) -> Path {
    with controls ab·hw in, and round caps of radius t0 round each corner. */
 private struct Mouth: Hashable { var hw: Double, t0: Double, a: Double, yt: Double, ab: Double, yb: Double }
 private let MOUTH_SIN = sin(0.684), MOUTH_COS = cos(0.684)
+// TORVLI: (f), (h) higher cap (2048) and NSLock for async Canvas safety.
+private let MOUTH_CACHE_LIMIT = 2048
+private let mouthPathLock = NSLock()
 private var mouthPaths: [Mouth: Path] = [:]
 private func mouthPath(_ m0: Mouth) -> Path {
     func q(_ v: Double) -> Double { (v * 50).rounded() / 50 }
     let m = Mouth(hw: q(m0.hw), t0: q(m0.t0), a: q(m0.a), yt: q(m0.yt), ab: q(m0.ab), yb: q(m0.yb))
-    if let p = mouthPaths[m] { return p }
+    mouthPathLock.lock()
+    if let p = mouthPaths[m] { mouthPathLock.unlock(); return p }
+    mouthPathLock.unlock()
     let hw = m.hw, t0 = m.t0, a = m.a, yt = m.yt, ab = m.ab, yb = m.yb
     func f(_ v: Double) -> Double { (v * 1000).rounded() / 1000 }
     /* the corners, offset along the end normal for the caps */
@@ -472,8 +522,10 @@ private func mouthPath(_ m0: Mouth) -> Path {
     p.addCurve(to: CGPoint(x: f(lbx), y: f(lby)), control1: CGPoint(x: f(hw - ab * hw), y: f(yb + t0)), control2: CGPoint(x: f(-hw + ab * hw), y: f(yb + t0)))
     p.addCurve(to: CGPoint(x: f(ltx), y: f(lty)), control1: CGPoint(x: f(lbx - cx), y: f(lby - cy)), control2: CGPoint(x: f(ltx - cx), y: f(lty - cy)))
     p.closeSubpath()
-    if mouthPaths.count > 256 { mouthPaths.removeAll() }
+    mouthPathLock.lock()
+    if mouthPaths.count >= MOUTH_CACHE_LIMIT { mouthPaths.removeAll(keepingCapacity: true) }
     mouthPaths[m] = p
+    mouthPathLock.unlock()
     return p
 }
 

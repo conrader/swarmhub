@@ -254,9 +254,11 @@ import UserNotifications
     /// Tests that do not look at bursts run with `.zero`, so their sends go out at once.
     /// The last 200 flushed bursts (rows and how each went), for tests; the same facts go to the unified log.
     var burstLog: [(rows: Int, outcome: BurstOutcome)] = []
-    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .seconds(2)
+    var burstQuiet: Duration = TestRunGuard.isTestRun ? .zero : .milliseconds(1200)
     /// How long a message about to start waits for its acknowledgement sentence (`AppStore+QuickAck.swift`).
     var forwardWait: Duration = QuickAck.forwardWait
+    /// Queued prompt-server claims that have already run their immediate first check and now poll on a 2s interval.
+    var promptQueueChecked: Set<UUID> = []
     let turns = TurnBook(); var autosaveInterval: Duration = .seconds(2); var connectivity: (any ConnectivitySource)?
     /// The summaries being made for imported bots' handoffs (`AppStore+GrokHandoff.swift`).
     let grokHandoffs = GrokHandoffBook()

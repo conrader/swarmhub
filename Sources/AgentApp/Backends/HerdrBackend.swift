@@ -37,7 +37,13 @@ struct HerdrBackend: AgentBackend {
         let turn: HerdrClient.Turn
         var target: StopTarget { .serverRun("\(turn.core)/\(turn.address)/\(turn.createdMs)") }
     }
+    struct ReplyCorrelation: Sendable, Equatable {
+        let serverID: String
+        let replyToId: Int?
+        let replyToExcerpt: String?
+    }
     private let accepted = LockedValue<AcceptedRun?>(nil)
+    private let replyCorrelations = ReplyCorrelationBox()
     /// While a new send is reading the roster, Stop must leave an earlier workspace task alone.
     private let preparingSession = LockedValue<String?>(nil)
     private let groupSends = GroupSendTasks()
@@ -252,6 +258,7 @@ struct HerdrBackend: AgentBackend {
         try HerdrClient.TaskFile.validate(files)
         _ = preparingSession.swap(sessionID)
         _ = accepted.swap(nil)
+        replyCorrelations.clear(sessionID: sessionID)
         var configured = self
         if name == agentName, try await coordinate?() == true {
             configured.roster = nil
@@ -352,6 +359,12 @@ struct HerdrBackend: AgentBackend {
                     if let server = backend.serverID, !reply.ids.isEmpty {
                         continuation.yield(.journal(server, reply.ids))
                     }
+                    if let server = backend.serverID, reply.replyToId != nil || reply.replyToExcerpt != nil {
+                        backend.replyCorrelations.set(
+                            ReplyCorrelation(serverID: server, replyToId: reply.replyToId, replyToExcerpt: reply.replyToExcerpt),
+                            sessionID: sessionID
+                        )
+                    }
                     if let (model, source) = reply.model { continuation.yield(.sessionModel(model, source)) }
                     continuation.yield(.replace(reply.text))
                     continuation.yield(.runActivity(seconds: Int(started.duration(to: .now).components.seconds), tools: reply.tools))
@@ -427,6 +440,10 @@ struct HerdrBackend: AgentBackend {
         try await client.steer(accepted.turn, text: text, files: files)
     }
 
+    func takeReplyCorrelation(sessionID: String) -> ReplyCorrelation? {
+        replyCorrelations.take(sessionID: sessionID)
+    }
+
     func cancelGroupSend(sessionID: String) { groupSends.cancel(sessionID: sessionID) }
 
     func cancel(sessionID: String) async throws -> StopOutcome {
@@ -490,5 +507,22 @@ private final class GroupSendTasks: @unchecked Sendable {
         lock.withLock {
             if tasks[sessionID] == task { tasks[sessionID] = nil }
         }
+    }
+}
+
+private final class ReplyCorrelationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: HerdrBackend.ReplyCorrelation] = [:]
+
+    func set(_ value: HerdrBackend.ReplyCorrelation, sessionID: String) {
+        lock.withLock { values[sessionID] = value }
+    }
+
+    func take(sessionID: String) -> HerdrBackend.ReplyCorrelation? {
+        lock.withLock { values.removeValue(forKey: sessionID) }
+    }
+
+    func clear(sessionID: String) {
+        lock.withLock { values[sessionID] = nil }
     }
 }

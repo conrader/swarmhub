@@ -192,8 +192,8 @@ struct WorkspaceAPI: Sendable {
 
 // MARK: - What the server sends
 
-struct Workspace: Decodable, Sendable {
-    struct Bridge: Decodable, Sendable { let version: String }
+struct Workspace: Decodable, Sendable, Equatable {
+    struct Bridge: Decodable, Sendable, Equatable { let version: String }
     struct Template: Decodable, Sendable, Equatable {
         let name: String
         var error: String? = nil
@@ -211,8 +211,8 @@ struct Workspace: Decodable, Sendable {
 
     var codejobs: [CodejobActivity.Job] { codejobActivity?.hosts?.flatMap(\.jobs) ?? [] }
 
-    struct CodejobActivity: Decodable, Sendable {
-        struct Host: Decodable, Sendable { let host: String; var jobs: [Job] = [] }
+    struct CodejobActivity: Decodable, Sendable, Equatable {
+        struct Host: Decodable, Sendable, Equatable { let host: String; var jobs: [Job] = [] }
         struct Job: Decodable, Sendable, Equatable {
             let owner: String
             let job: String

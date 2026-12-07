@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ChatTranscriptView: View {
     let chat: MobileStore.Chat
+    var draftIsEmpty: Bool? = nil
     let loadOlder: () -> Void
     let answer: (String, ChatLine.Choices) -> Void
     var restore: ((String) -> Void)? = nil
@@ -42,16 +43,22 @@ struct ChatTranscriptView: View {
                     .disabled(chat.loadingOlder != nil)
                     .font(.footnote).frame(maxWidth: .infinity)
                 }
+                let isDraftEmpty = draftIsEmpty ?? chat.draft.isEmpty
+                let outboxByID = chat.outbox.isEmpty ? [:] : Dictionary(chat.outbox.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 ForEach(chat.entries) { entry in
                     VStack(alignment: .leading, spacing: 0) {
                         if let day = entry.dayTitle {
-                            DayLine(title: day)
+                            DayLine(title: day).equatable()
                         } else if let line = entry.line {
-                            let item = chat.outbox.first { $0.id == line.displayID }
-                            LineView(line: line, time: entry.time, restore: chat.draft.isEmpty ? { restore?(item?.text ?? $0) } : nil,
-                                     reviewed: item?.reviewed == true, review: item?.needsReview == true ? { allowAnotherSend?(line.displayID) } : nil,
+                            let item = outboxByID[line.displayID]
+                            LineView(line: line, time: entry.time,
+                                     restoreText: item?.text,
+                                     restore: isDraftEmpty ? restore : nil,
+                                     reviewed: item?.reviewed == true,
+                                     review: item?.needsReview == true ? { allowAnotherSend?(line.displayID) } : nil,
                                      dismissFailure: chat.showsSendFailureBadge(for: line) ? dismissSendFailure : nil,
                                      choose: answer)
+                                .equatable()
                                 .accessibilityFocused($focusedLine, equals: line.displayID)
                                 .onGeometryChange(for: Anchor?.self) { proxy in
                                     guard chat.before != nil, let bounds = proxy.bounds(of: .named("chatTranscript")),

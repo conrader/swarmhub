@@ -2046,6 +2046,90 @@ fn scoped_turn_keeps_the_journal_text_separate_from_the_runtime_input() {
     assert!(runtime_task(&"a".repeat(16_384), Some(reference)).is_err());
 }
 
+const STEER_OUTBOX_PREFIX: &str =
+    "[URGENT MESSAGE FROM THE PERSON — pause/wrap up your current background step and answer this directly:]\n";
+
+fn steering_bot_outbox_turn(
+    history: &History,
+    key: &str,
+    core_id: &str,
+    agent: &core::Terminal,
+) -> Result<bool, StoreError> {
+    let db = history.db()?;
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM bot_outbox o
+             WHERE o.task = (
+                 SELECT t.id FROM journal t
+                 WHERE (t.launch_key = ?1 OR (t.core_id = ?2 AND t.address = ?3 AND t.created_ms = ?4))
+                   AND t.kind = 'task' AND t.state != 'not_sent' AND t.text != ''
+                   AND t.in_reply_to IS NULL AND t.thread_reply_token IS NULL
+                 ORDER BY t.id DESC LIMIT 1
+             )
+         )",
+        rusqlite::params![key, core_id, agent.address, agent.created_ms],
+        |row| row.get(0),
+    )?)
+}
+
+fn steer_runtime_text(text: &str, on_outbox_turn: bool) -> String {
+    if !on_outbox_turn {
+        return text.to_owned();
+    }
+    let prefixed = format!("{STEER_OUTBOX_PREFIX}{text}");
+    if core::validate_task(&prefixed).is_ok() {
+        prefixed
+    } else {
+        text.to_owned()
+    }
+}
+
+fn record_steer_task(
+    history: &History,
+    core_id: &str,
+    agent: &core::Terminal,
+    text: &str,
+    files: &[groups::Upload],
+) -> Result<i64, StoreError> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let mut db = history.db()?;
+    let tx = db.transaction()?;
+    let id: i64 = tx.query_row(
+        "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, detail, at_ms)
+         VALUES (?1, ?2, ?3, ?4, 'task', 'pending', ?5, 'steer', ?6)
+         RETURNING id",
+        rusqlite::params![
+            core_id,
+            agent.address,
+            agent.created_ms,
+            agent.display_name(),
+            text,
+            now_ms,
+        ],
+        |row| row.get(0),
+    )?;
+    for file in files {
+        tx.execute(
+            "INSERT INTO direct_task_files (task_id, name, data) VALUES (?1, ?2, ?3)",
+            rusqlite::params![id, file.name, file.data.as_ref()],
+        )?;
+    }
+    tx.commit()?;
+    Ok(id)
+}
+
+fn set_steer_task_state(history: &History, id: i64, state: &str) -> Result<(), StoreError> {
+    let db = history.db()?;
+    db.execute(
+        "UPDATE journal SET state = ?1 WHERE id = ?2",
+        rusqlite::params![state, id],
+    )?;
+    Ok(())
+}
+
 async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer, files: Vec<groups::Upload>) -> Result<Response, ApiError> {
     core::validate_task(&body.text)?;
     validate_turn_reference(&body.reference)?;
@@ -2059,11 +2143,19 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
     let reviewed = bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), None)?;
     let text = stage_message(&w, &agent, &hello.core.id, &body.text, &files).await?;
     core::validate_task(&text)?;
+    let on_outbox_turn = steering_bot_outbox_turn(&w.history, key, &hello.core.id, &agent)?;
+    let prompt = steer_runtime_text(&text, on_outbox_turn);
+    let masked = secret_mask::mask(&body.text);
     if let Some(role) = reviewed {
         let _turn = task_turn(&w, &address, created).await;
         bot_agent_settings::delivery(&w, &agent, Some(&hello.core.id), Some(&role.bot))?;
-        w.core.send_reviewed(&role, &agent, &text, Some("working")).await?;
-        return Ok(Json(json!({"delivered":true})).into_response());
+        let record = record_steer_task(&w.history, &hello.core.id, &agent, &masked, &files)?;
+        if let Err(err) = w.core.send_reviewed(&role, &agent, &prompt, Some("working")).await {
+            let _ = set_steer_task_state(&w.history, record, "not_sent");
+            return Err(err.into());
+        }
+        set_steer_task_state(&w.history, record, "sent")?;
+        return Ok(Json(json!({"delivered":true,"task_id":record})).into_response());
     }
     let templates = w.core.templates().await.unwrap_or_default();
     let catalog = runtimes::Catalog::load(w.history.file());
@@ -2071,20 +2163,29 @@ async fn steer_turn(w: Workspace, (address, created): (String, u64), body: Steer
         || agent.template.as_deref()
             .and_then(|name| templates.iter().find(|t| t.name == name))
             .is_some_and(|t| catalog.is_codex(t));
-    if is_codex {
-        codex_agent::stream::steer(w.history.file(), key, &body.reference, &text).await?;
-    } else if agent.uses_opencode_api() {
-        return Err(ApiError::Conflict("No steerable session."));
-    } else {
+    if !is_codex {
+        if agent.uses_opencode_api() {
+            return Err(ApiError::Conflict("No steerable session."));
+        }
         if agent.status.as_ref().map(|s| s.state.as_str()) != Some("working") {
             return Err(ApiError::Conflict("The intended turn is no longer available."));
         }
-        w.core.send_if_working(&agent, &text).await.map_err(|err| match err {
+    }
+    let record = record_steer_task(&w.history, &hello.core.id, &agent, &masked, &files)?;
+    let delivered: Result<(), ApiError> = if is_codex {
+        codex_agent::stream::steer(w.history.file(), key, &body.reference, &prompt).await.map_err(Into::into)
+    } else {
+        w.core.send_if_working(&agent, &prompt).await.map(|_| ()).map_err(|err| match err {
             Failure::Rejected(_, _) => ApiError::Conflict("The intended turn is no longer available."),
             other => other.into(),
-        })?;
+        })
+    };
+    if let Err(err) = delivered {
+        let _ = set_steer_task_state(&w.history, record, "not_sent");
+        return Err(err);
     }
-    Ok(Json(json!({"delivered":true})).into_response())
+    set_steer_task_state(&w.history, record, "sent")?;
+    Ok(Json(json!({"delivered":true,"task_id":record})).into_response())
 }
 
 async fn send_message(
@@ -2759,5 +2860,240 @@ mod launch_owner_tests {
             resolve_launch_owner(&db, None, None, "group-abcdef123456").unwrap(),
             Some("11111111-2222-3333-4444-555555555555".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod steer_turn_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+    };
+
+    fn test_workspace(socket: PathBuf, history: History) -> Workspace {
+        Workspace {
+            core: Core(socket),
+            worker_core: None,
+            history,
+            fleet_policy: Ok(None),
+            parks: parks::Service::default(),
+            approvals: approvals::Desk::default(),
+            drafts: live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        }
+    }
+
+    fn spawn_mock_core(
+        socket: &std::path::Path,
+        agent: serde_json::Value,
+    ) -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = UnixListener::bind(socket).unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sent_copy = sent.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let agent = agent.clone();
+                let sent = sent_copy.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let p = &req["params"];
+                        let result = match method {
+                            "hello" => json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill"
+                                ]
+                            }),
+                            "terminal.get" => agent.clone(),
+                            "templates.list" => json!({"templates":[{"name":"fixture","description":"test"}]}),
+                            "terminal.send" => {
+                                sent.lock().unwrap().push(p["text"].as_str().unwrap().to_owned());
+                                json!({"status":"working","started":true})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+        (sent, task)
+    }
+
+    #[tokio::test]
+    async fn steer_turn_records_journal_task_and_prefixes_bot_outbox_turns() {
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let agent_name = bots::testing::bot(&history, "Main").agent_name;
+        let agent_json = json!({
+            "address": "t1",
+            "created_ms": 1,
+            "name": agent_name,
+            "state": "live",
+            "template": "fixture",
+            "status": {"state": "working"},
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let socket = root.path().join("core.sock");
+        let (sent, server) = spawn_mock_core(&socket, agent_json);
+        let w = test_workspace(socket, history.clone());
+
+        // 1. Steering into a person turn sends clean text and records a journal task with detail='steer'.
+        let resp = steer_turn(
+            w.clone(),
+            ("t1".into(), 1),
+            Steer {
+                expected_core: "core".into(),
+                reference: CURRENT_TURN.into(),
+                text: "Quick question".into(),
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["delivered"], json!(true));
+        let task_id = body["task_id"].as_i64().unwrap();
+        assert_eq!(sent.lock().unwrap().as_slice(), ["Quick question"]);
+        {
+            let db = history.db().unwrap();
+            let row: (String, String, String, Option<String>) = db
+                .query_row(
+                    "SELECT kind, state, text, detail FROM journal WHERE id=?1",
+                    [task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(row, ("task".into(), "sent".into(), "Quick question".into(), Some("steer".into())));
+        }
+
+        // 2. Steering into a bot_outbox turn prefixes the runtime prompt while storing clean text in journal.
+        {
+            let db = history.db().unwrap();
+            let outbox_task: i64 = db
+                .query_row(
+                    "INSERT INTO journal (core_id, address, created_ms, agent, kind, state, text, at_ms)
+                     VALUES ('core', 't1', 1, ?1, 'task', 'sent', 'Background helper follow-up', 50)
+                     RETURNING id",
+                    [&agent_name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            db.execute(
+                "INSERT INTO bot_outbox(bot, text, cause, created_ms, give_up_ms, task)
+                 VALUES ('main-id', 'Background helper follow-up', 'outcome', 50, 100, ?1)",
+                [outbox_task],
+            )
+            .unwrap();
+        }
+        let resp = steer_turn(
+            w.clone(),
+            ("t1".into(), 1),
+            Steer {
+                expected_core: "core".into(),
+                reference: CURRENT_TURN.into(),
+                text: "Did the build pass?".into(),
+            },
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(body["delivered"], json!(true));
+        let outbox_steer_id = body["task_id"].as_i64().unwrap();
+        assert_eq!(
+            sent.lock().unwrap().last().unwrap(),
+            &format!("{STEER_OUTBOX_PREFIX}Did the build pass?")
+        );
+        {
+            let db = history.db().unwrap();
+            let row: (String, String, String, Option<String>) = db
+                .query_row(
+                    "SELECT kind, state, text, detail FROM journal WHERE id=?1",
+                    [outbox_steer_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                row,
+                ("task".into(), "sent".into(), "Did the build pass?".into(), Some("steer".into()))
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejected_steer_does_not_insert_journal_row() {
+        let (root, history) = bots::testing::journal(&["Main"]);
+        let key = bots::testing::session(&history, "Main", "t1");
+        let agent_name = bots::testing::bot(&history, "Main").agent_name;
+        let agent_json = json!({
+            "address": "t1",
+            "created_ms": 1,
+            "name": agent_name,
+            "state": "live",
+            "template": "fixture",
+            "status": {"state": "idle"},
+            "turn": 0,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+        let socket = root.path().join("core-idle.sock");
+        let (sent, server) = spawn_mock_core(&socket, agent_json);
+        let w = test_workspace(socket, history.clone());
+
+        let before: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM journal WHERE detail='steer'", [], |r| r.get(0))
+            .unwrap();
+        let err = steer_turn(
+            w,
+            ("t1".into(), 1),
+            Steer {
+                expected_core: "core".into(),
+                reference: CURRENT_TURN.into(),
+                text: "Too late".into(),
+            },
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ApiError::Conflict(_)));
+        assert!(sent.lock().unwrap().is_empty());
+        let after: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM journal WHERE detail='steer'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, after);
+
+        server.abort();
     }
 }

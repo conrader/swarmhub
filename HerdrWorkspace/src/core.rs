@@ -861,7 +861,7 @@ impl Core {
     }
 
     pub(crate) async fn send(&self, agent: &Terminal, task: &str) -> Result<TerminalSend, Failure> {
-        self.send_terminal(agent, task, false).await
+        self.send_terminal(agent, task, None).await
     }
 
     pub(crate) async fn send_reviewed(
@@ -904,13 +904,13 @@ impl Core {
         &self,
         agent: &Terminal,
         task: &str,
-        idle_only: bool,
+        if_state: Option<&str>,
     ) -> Result<TerminalSend, Failure> {
         crate::person_profile::validate_prompt(task)?;
         agent.require_live()?;
         let mut params = json!({"terminal":agent.address,"text":task});
-        if idle_only {
-            params["if"] = json!("idle");
+        if let Some(state) = if_state {
+            params["if"] = json!(state);
         }
         self.rpc("terminal.send", params, 135, true).await
     }
@@ -949,7 +949,8 @@ impl Core {
         let Some(has_input) = composer_input(&screen.text, probe) else {
             return Ok(delivery);
         };
-        if !has_input && !current.is_idle() {
+        let initial_state = current.retry_state().map(str::to_owned);
+        if !has_input && initial_state.is_none() {
             return Ok(delivery);
         }
         if has_input
@@ -988,11 +989,14 @@ impl Core {
             return Ok(delivery);
         }
 
-        if !current.is_idle() {
+        let Some(state) = current.retry_state() else {
+            return Ok(delivery);
+        };
+        if initial_state.as_deref() != Some(state) {
             return Ok(delivery);
         }
         // Core guards the retry at the write boundary. The send keeps its own RPC deadline.
-        match self.send_terminal(&current, prompt, true).await {
+        match self.send_terminal(&current, prompt, Some(state)).await {
             Ok(retry) if retry.delivery.started == Some(true) => Ok(retry.delivery),
             // A status change can refuse the retry after the first send went through.
             Err(Failure::Rejected(kind, _)) if matches!(kind.as_str(), "blocked" | "status_mismatch") => {
@@ -1102,6 +1106,55 @@ fn prompt_probe(line: &str) -> String {
     probe.trim_end().to_owned()
 }
 
+pub(crate) fn is_horizontal_rule(line: &str) -> bool {
+    let mut count = 0usize;
+    for ch in line.chars().filter(|c| !c.is_whitespace()) {
+        if !matches!(
+            ch,
+            '─' | '━' | '═' | '┄' | '┅' | '┈' | '┉' | '╌' | '╍'
+                | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘'
+                | '-' | '—' | '–' | '_' | '⎯'
+        ) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+pub(crate) fn is_composer_footer(line: &str) -> bool {
+    if line.starts_with(['>', '❯', '$']) {
+        return false;
+    }
+    if is_horizontal_rule(line) {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("? for shortcuts")
+        || lower.contains("shift+tab")
+        || lower.contains("ctrl+")
+        || lower.contains("esc to cancel")
+        || lower.contains("/tasks")
+        || (line.contains(" · ")
+            && (lower.contains("auto · ")
+                || lower.contains("task(s)")
+                || lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| matches!(word, "gemini" | "claude" | "codex"))))
+}
+
+fn is_composer_placeholder(rest: &str) -> bool {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("(shift+tab to cycle)")
+        || lower.starts_with("auto mode: edits & safe commands auto-approved")
+        || lower.starts_with("ask mode:")
+        || lower.starts_with("plan mode:")
+}
+
 /// `Some(true)` means the composer shows input, `Some(false)` means a bare prompt, and `None` means unknown.
 fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
     let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
@@ -1123,15 +1176,25 @@ fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
         return Some(true);
     }
 
-    for (index, line) in tail.iter().rev().enumerate() {
+    let mut bottom = tail.len();
+    while bottom > 0 {
+        let line = tail[bottom - 1].trim();
+        if line.is_empty() || is_composer_footer(line) {
+            bottom -= 1;
+        } else {
+            break;
+        }
+    }
+
+    for (index, line) in tail[..bottom].iter().rev().enumerate() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix(['>', '❯', '$']) {
+            if is_composer_placeholder(rest) {
+                // Require the bare composer to be the last non-chrome line before retrying a paste.
+                return (index == 0).then_some(false);
+            }
             if rest.starts_with(char::is_whitespace) {
                 return Some(true);
-            }
-            if rest.is_empty() {
-                // Require the bare composer to be the last nonblank line before retrying a paste.
-                return (index == 0).then_some(false);
             }
         }
     }
@@ -1139,8 +1202,9 @@ fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
 }
 
 impl Terminal {
-    fn is_idle(&self) -> bool {
-        self.status.as_ref().is_some_and(|status| status.state == "idle")
+    fn retry_state(&self) -> Option<&str> {
+        let state = self.status.as_ref()?.state.as_str();
+        (state == "idle").then_some(state)
     }
 
     pub(crate) fn uses_opencode_api(&self) -> bool {
@@ -1471,7 +1535,7 @@ mod tests {
                 let mut line = String::new();
                 stream.read_line(&mut line).await.unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
-                if request["method"] == "terminal.send" && request["params"]["if"] == "idle" {
+                if request["method"] == "terminal.send" && request["params"]["if"].is_string() {
                     sleep(retry_delay).await;
                 }
                 let result = script.next().map_or(Value::Null, |(_, reply)| reply);
@@ -1585,18 +1649,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_composer_is_only_retried_when_the_agent_stays_idle() {
-        for state in ["idle", "done"] {
-            let mut steps = vec![
-                ("terminal.get", terminal(state, 3)),
-                ("terminal.read", json!({"text":"❯"})),
-            ];
-            if state == "idle" {
-                steps.push(("terminal.get", terminal("done", 3)));
-            }
-            let (delivery, _) = terminal_send(Some(false), steps).await;
-            assert_eq!(delivery.started, Some(false));
-        }
+    async fn an_empty_composer_is_retried_only_when_the_agent_stays_idle() {
+        // A state change from idle to done mid-recovery aborts the retry.
+        let (delivery, calls) = terminal_send(Some(false), vec![
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text":"❯"})),
+            ("terminal.get", terminal("done", 3)),
+        ]).await;
+        assert_eq!(delivery.started, Some(false));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+
+        // Staying in done is NOT blindly re-pasted; only idle is retried.
+        let (delivery, calls) = terminal_send(Some(false), vec![
+            ("terminal.get", terminal("done", 3)),
+            ("terminal.read", json!({"text":"❯"})),
+        ]).await;
+        assert_eq!(delivery.started, Some(false));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "terminal.send").count(), 1);
+    }
+
+    #[test]
+    fn composer_input_handles_live_agy_tui_chrome_and_placeholders() {
+        let agy_bare = "\
+Completed the previous turn.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_bare, PROMPT), Some(false));
+
+        let agy_placeholder = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_placeholder, PROMPT), Some(false));
+
+        let agy_fresh_launch_1_5_25 = "\
+┃ Auto is now the default agent mode\n\
+┃ esc to dismiss\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_fresh_launch_1_5_25, PROMPT), Some(false));
+
+        let agy_typed = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> hello\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(agy_typed, PROMPT), Some(true));
+
+        // User-typed generic phrases must NOT be treated as empty placeholders.
+        assert_eq!(composer_input("> ask anything about the build\n", PROMPT), Some(true));
+        assert_eq!(composer_input("> type a message to the user\n", PROMPT), Some(true));
+
+        // Prose containing words like "below" or "follow" with middle dots must NOT be treated as footer.
+        assert_eq!(composer_input(">\nSee details below · follow the steps\n", PROMPT), None);
+
+        // Unrecognized text below a bare prompt still yields None.
+        assert_eq!(composer_input(">\nUnrecognized content below the prompt\n", PROMPT), None);
+    }
+
+    #[tokio::test]
+    async fn swallowed_agy_paste_in_idle_placeholder_state_retries_once() {
+        let agy_placeholder = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        let (delivery, calls) = terminal_send(Some(false), vec![
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.read", json!({"text":agy_placeholder})),
+            ("terminal.get", terminal("idle", 3)),
+            ("terminal.send", json!({"status":"working","started":true,"turn":3})),
+        ]).await;
+        assert_eq!(calls[4]["params"]["if"], "idle");
+        assert_eq!(delivery.started, Some(true));
     }
 
     #[tokio::test]

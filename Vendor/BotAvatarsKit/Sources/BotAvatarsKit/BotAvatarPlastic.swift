@@ -375,12 +375,18 @@ private let toneLut: [Float] = (0..<TONE_N).map { i in
 
 /* x^e over x ∈ [0, 1], as a table, cached by exponent */
 private let POW_N = 1024
+// TORVLI: (h) lock-protected for rendersAsynchronously: true on Canvas.
+private let powLock = NSLock()
 private var powLuts: [Int: [Double]] = [:]
 private func powLut(_ e: Int) -> [Double] {
-    if let t = powLuts[e] { return t }
+    powLock.lock()
+    if let t = powLuts[e] { powLock.unlock(); return t }
+    powLock.unlock()
     let t = (0...POW_N).map { pow(Double($0) / Double(POW_N), Double(e)) }
+    powLock.lock()
     if powLuts.count > 16 { powLuts.removeAll() }
     powLuts[e] = t
+    powLock.unlock()
     return t
 }
 

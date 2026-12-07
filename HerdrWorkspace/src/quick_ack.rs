@@ -31,6 +31,7 @@ mod suggest;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Runner {
+    #[cfg_attr(not(test), allow(dead_code))]
     Claude,
     Codex,
     Antigravity,
@@ -43,7 +44,8 @@ impl Runner {
     }
     pub(crate) fn for_target(target: Option<ModelTarget>) -> Option<Self> {
         match target? {
-            ModelTarget::Builtin(ModelAgent::Claude) => Some(Self::Claude),
+            // Standalone Claude CLI is retired; quick-ack uses only Antigravity (`agy`) or Codex (`codex`).
+            ModelTarget::Builtin(ModelAgent::Claude) => None,
             ModelTarget::Builtin(ModelAgent::Antigravity) => Some(Self::Antigravity),
             // Codex has no tool-less mode. Residual risk, accepted: `--disable shell_tool` turns one shell off but
             // `unified_exec` stays on (`--disable unified_exec` is accepted yet not applied), so a prompt-injected
@@ -543,7 +545,80 @@ pub(crate) async fn answer(
         .await
 }
 
-fn resolve(w: &Workspace, templates: &[crate::core::Template], id: &str) -> Result<Option<Resolved>, ApiError> {
+const FAST_ANTIGRAVITY_MODEL: &str = "gemini-4-neon-low";
+
+fn is_heavy_antigravity_model(model: Option<&str>) -> bool {
+    let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.ends_with("-low")
+        || lower.ends_with("-mini")
+        || lower.contains("-mini-")
+        || lower.contains("flash")
+        || lower.contains("lite")
+    {
+        return false;
+    }
+    lower.ends_with("-high") || lower.ends_with("-medium") || lower.contains("opus")
+}
+
+fn fast_antigravity_model(model: Option<&str>) -> String {
+    if let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("gemini-") {
+            for suffix in ["-high", "-medium"] {
+                if let Some(prefix) = raw.strip_suffix(suffix) {
+                    return format!("{prefix}-low");
+                }
+            }
+        }
+    }
+    FAST_ANTIGRAVITY_MODEL.to_owned()
+}
+
+/// For the display-only 25-word quick-ack, if the bot runs a heavy Antigravity model (high/medium/opus/default),
+/// prefer the workspace's lightweight `easy` helper tier (Antigravity low or Codex, never standalone Claude CLI)
+/// when configured and not out of quota; otherwise downgrade to a lightweight Antigravity model on the bot's own
+/// template, falling back cleanly to the bot's runner/model.
+fn prefer_fast_target(
+    bot_runner: Runner,
+    bot_model: Option<String>,
+    bot_env: BTreeMap<String, String>,
+    easy_tier: Option<&crate::helpers::policy::Tier>,
+    templates: &[crate::core::Template],
+    catalog: &Catalog,
+    out_of_quota: &[(String, i64)],
+) -> (Runner, Option<String>, BTreeMap<String, String>) {
+    if bot_runner != Runner::Antigravity || !is_heavy_antigravity_model(bot_model.as_deref()) {
+        return (bot_runner, bot_model, bot_env);
+    }
+    if let Some(tier) = easy_tier
+        && !bots::quota_fallback::is_out(out_of_quota, &tier.template)
+        && let Some(template) = templates.iter().find(|t| t.name == tier.template)
+        && let Some(runner) = Runner::for_target(catalog.model_target(template))
+        && (runner == Runner::Codex || !is_heavy_antigravity_model(Some(&tier.model)))
+    {
+        let agent = match runner {
+            Runner::Codex => ModelAgent::Codex,
+            Runner::Antigravity => ModelAgent::Antigravity,
+            Runner::Claude => unreachable!("Runner::for_target never returns Claude"),
+        };
+        if let Some(probe) = Probe::literal(template, agent) {
+            let env = probe.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            let model = (!tier.model.trim().is_empty()).then(|| tier.model.clone());
+            return (runner, model, env);
+        }
+    }
+    (bot_runner, Some(fast_antigravity_model(bot_model.as_deref())), bot_env)
+}
+
+fn resolve(
+    w: &Workspace,
+    templates: &[crate::core::Template],
+    id: &str,
+    prefer_fast: bool,
+) -> Result<Option<Resolved>, ApiError> {
     let db = w.history.db()?;
     let Some(bot) = bots::one(&db, id).map_err(crate::history::StoreError::from)? else {
         return Err(ApiError::NotFound);
@@ -559,19 +634,35 @@ fn resolve(w: &Workspace, templates: &[crate::core::Template], id: &str) -> Resu
     };
     let Some(runner) = Runner::for_target(catalog.model_target(template)) else { return Ok(None) };
     let agent = match runner {
-        Runner::Claude => ModelAgent::Claude,
+        Runner::Claude => return Ok(None),
         Runner::Codex => ModelAgent::Codex,
         Runner::Antigravity => ModelAgent::Antigravity,
     };
     let Some(probe) = Probe::literal(template, agent) else { return Ok(None) };
     let env = probe.env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    let (runner, model, env) = if prefer_fast {
+        let policy = crate::helpers::policy::Policy::load(w.history.file()).ok();
+        let easy_tier = policy.as_ref().and_then(|p| p.tier(crate::helpers::policy::Difficulty::Easy).ok());
+        let out = bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
+        prefer_fast_target(runner, model, env, easy_tier, templates, &catalog, &out)
+    } else {
+        (runner, model, env)
+    };
     Ok(Some(Resolved { bot_id: bot.id.clone(), bot_name: bot.name.clone(), runner, model, env, instructions: bot.instructions.clone() }))
 }
 
 /// A bot that exists but cannot be resolved (no template, a runtime without a runner) simply has no answer.
 async fn resolve_bot(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiError> {
+    resolve_bot_with_mode(w, id, false).await
+}
+
+async fn resolve_bot_for_ack(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiError> {
+    resolve_bot_with_mode(w, id, true).await
+}
+
+async fn resolve_bot_with_mode(w: &Workspace, id: &str, prefer_fast: bool) -> Result<Option<Resolved>, ApiError> {
     match w.core.templates().await {
-        Ok(templates) => resolve(w, &templates, id),
+        Ok(templates) => resolve(w, &templates, id, prefer_fast),
         Err(_) => {
             let db = w.history.db()?;
             if bots::one(&db, id).map_err(crate::history::StoreError::from)?.is_none() {
@@ -585,7 +676,8 @@ async fn resolve_bot(w: &Workspace, id: &str) -> Result<Option<Resolved>, ApiErr
 /// Runs the bot's own program once with the prompt.
 async fn spawn(r: Resolved, system: String, stdin: String) -> Option<String> {
     let program = match r.runner {
-        Runner::Claude => crate::service::agent_command("claude", "SWARMHUB_CLAUDE_BIN"),
+        // Standalone Claude CLI is retired; never spawn `claude`.
+        Runner::Claude => return None,
         Runner::Codex => crate::service::agent_command("codex", "SWARMHUB_CODEX_BIN"),
         Runner::Antigravity => crate::service::agent_command("agy", "SWARMHUB_AGY_BIN"),
     };
@@ -603,7 +695,7 @@ async fn acknowledge(
     if let Err(message) = request.validate() {
         return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response());
     }
-    let resolved = resolve_bot(&w, &id).await?;
+    let resolved = resolve_bot_for_ack(&w, &id).await?;
     let sentence = answer(resolved, &request, &CACHE, async |r, system, stdin| spawn(r, system, stdin).await).await;
     Ok(Json(json!({ "sentence": sentence })).into_response())
 }
@@ -1004,5 +1096,135 @@ mod tests {
         assert_eq!(a.unwrap().as_deref(), Some("Shared answer."));
         assert_eq!(b.unwrap().as_deref(), Some("Shared answer."));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn standalone_claude_cli_is_never_selected_by_for_target() {
+        assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Claude))), None);
+        assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Antigravity))), Some(Runner::Antigravity));
+        assert_eq!(Runner::for_target(Some(ModelTarget::Builtin(ModelAgent::Codex))), Some(Runner::Codex));
+    }
+
+    #[tokio::test]
+    async fn spawn_refuses_standalone_claude_runner() {
+        let mut r = resolved();
+        r.runner = Runner::Claude;
+        assert_eq!(spawn(r, "SYS".into(), "hi".into()).await, None);
+    }
+
+    #[test]
+    fn heavy_antigravity_models_prefer_fast_tier_or_downgrade_never_claude() {
+        let tpl = |name: &str, command: &str| -> crate::core::Template {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "description": "", "error": null, "command": command
+            }))
+            .unwrap()
+        };
+        let templates = vec![
+            tpl("swarmhub-antigravity", "swarmhub-herdr run-antigravity"),
+            tpl("swarmhub-codex", "CODEX_HOME=/c swarmhub-herdr run-codex"),
+            tpl("swarmhub-claude", "swarmhub-herdr run-claude"),
+        ];
+        let catalog = Catalog::default();
+
+        // Heavy classification.
+        for heavy in [None, Some("gemini-4-neon-high"), Some("gemini-4-neon-medium"), Some("claude-opus-5-5-high"), Some("claude-sonnet-5-5-medium")] {
+            assert!(is_heavy_antigravity_model(heavy), "{heavy:?}");
+        }
+        for light in [Some("gemini-4-neon-low"), Some("gemini-flash"), Some("gemini-lite"), Some("gpt-mini")] {
+            assert!(!is_heavy_antigravity_model(light), "{light:?}");
+        }
+
+        // Heavy Antigravity bot with Codex easy tier (in quota) -> uses Codex easy tier.
+        let codex_easy = crate::helpers::policy::Tier {
+            template: "swarmhub-codex".into(),
+            model: "gpt-5.4-mini".into(),
+        };
+        let (runner, model, env) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("gemini-4-neon-high".into()),
+            BTreeMap::new(),
+            Some(&codex_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Codex);
+        assert_eq!(model.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(env.get("CODEX_HOME").map(String::as_str), Some("/c"));
+
+        // Same, but Codex is out of quota -> downgrades on Antigravity to gemini-4-neon-low.
+        let codex_out = vec![("Codex".to_owned(), i64::MAX)];
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("gemini-4-neon-high".into()),
+            BTreeMap::new(),
+            Some(&codex_easy),
+            &templates,
+            &catalog,
+            &codex_out,
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(model.as_deref(), Some("gemini-4-neon-low"));
+
+        // Standalone Claude easy tier is NEVER chosen (retired) -> downgrades on Antigravity.
+        let claude_easy = crate::helpers::policy::Tier {
+            template: "swarmhub-claude".into(),
+            model: "claude-haiku-4".into(),
+        };
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("claude-opus-5-5-high".into()),
+            BTreeMap::new(),
+            Some(&claude_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(model.as_deref(), Some("gemini-4-neon-low"));
+
+        // Antigravity low easy tier is preferred when configured and in quota.
+        let agy_easy = crate::helpers::policy::Tier {
+            template: "swarmhub-antigravity".into(),
+            model: "gemini-4-neon-low".into(),
+        };
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("gemini-4-neon-medium".into()),
+            BTreeMap::new(),
+            Some(&agy_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(model.as_deref(), Some("gemini-4-neon-low"));
+
+        // Already-light Antigravity bot keeps its own model untouched.
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Antigravity,
+            Some("gemini-4-neon-low".into()),
+            BTreeMap::new(),
+            Some(&codex_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Antigravity);
+        assert_eq!(model.as_deref(), Some("gemini-4-neon-low"));
+
+        // Codex bot keeps its own runner/model untouched.
+        let (runner, model, _) = prefer_fast_target(
+            Runner::Codex,
+            Some("gpt-6.2-sol".into()),
+            BTreeMap::new(),
+            Some(&agy_easy),
+            &templates,
+            &catalog,
+            &[],
+        );
+        assert_eq!(runner, Runner::Codex);
+        assert_eq!(model.as_deref(), Some("gpt-6.2-sol"));
     }
 }
