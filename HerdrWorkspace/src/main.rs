@@ -620,6 +620,7 @@ fn same_origin(headers: &HeaderMap, port: u16) -> bool {
 }
 
 const REMOTE_HOSTS_STATE_KEY: &str = "remote_hosts";
+const MAX_SAVED_REMOTE_HOSTS: usize = 16;
 
 /// Addresses a native client may use to reach this API through a private network that forwards to the
 /// loopback listener, such as `tailscale serve` (which keeps its own name in Host). From
@@ -639,7 +640,7 @@ fn merge_remote_hosts(primary: &[String], extra: &[String]) -> Vec<String> {
     merged
 }
 
-fn saved_remote_hosts(db: &rusqlite::Connection) -> Vec<String> {
+fn saved_remote_hosts_strict(db: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
     use rusqlite::OptionalExtension;
     let raw: Option<String> = db
         .query_row(
@@ -647,10 +648,12 @@ fn saved_remote_hosts(db: &rusqlite::Connection) -> Vec<String> {
             [REMOTE_HOSTS_STATE_KEY],
             |row| row.get(0),
         )
-        .optional()
-        .ok()
-        .flatten();
-    raw.map(|text| parse_remote_hosts(&text)).unwrap_or_default()
+        .optional()?;
+    Ok(raw.map(|text| parse_remote_hosts(&text)).unwrap_or_default())
+}
+
+fn saved_remote_hosts(db: &rusqlite::Connection) -> Vec<String> {
+    saved_remote_hosts_strict(db).unwrap_or_default()
 }
 
 pub(crate) fn effective_remote_hosts_with_db(db: &rusqlite::Connection) -> Vec<String> {
@@ -665,13 +668,30 @@ fn effective_remote_hosts(history: &History) -> Vec<String> {
 }
 
 fn save_remote_host(db: &rusqlite::Connection, host: &str) -> Result<Vec<String>, rusqlite::Error> {
-    let saved = merge_remote_hosts(&saved_remote_hosts(db), &[host.to_owned()]);
-    let serialized = saved.join(",");
-    db.execute(
-        "INSERT INTO bot_state (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        rusqlite::params![REMOTE_HOSTS_STATE_KEY, serialized],
-    )?;
-    Ok(merge_remote_hosts(env_remote_hosts(), &saved))
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let res = (|| {
+        let existing = saved_remote_hosts_strict(db)?;
+        let saved = merge_remote_hosts(&existing, &[host.to_owned()]);
+        if saved.len() > MAX_SAVED_REMOTE_HOSTS {
+            return Err(rusqlite::Error::InvalidParameterCount(saved.len(), MAX_SAVED_REMOTE_HOSTS));
+        }
+        let serialized = saved.join(",");
+        db.execute(
+            "INSERT INTO bot_state (key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![REMOTE_HOSTS_STATE_KEY, serialized],
+        )?;
+        Ok(merge_remote_hosts(env_remote_hosts(), &saved))
+    })();
+    match res {
+        Ok(hosts) => {
+            db.execute_batch("COMMIT")?;
+            Ok(hosts)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -681,21 +701,34 @@ struct AddRemoteHost {
 }
 
 fn valid_remote_host(raw: &str) -> Option<String> {
-    if raw.contains(',') {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 || trimmed.contains(',') {
         return None;
     }
-    let mut parsed = parse_remote_hosts(raw);
-    if parsed.len() != 1 {
+    let (name, port) = match trimmed.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed.as_str(), None),
+    };
+    if let Some(p) = port {
+        let num: u16 = p.parse().ok()?;
+        if num == 0 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    if name.is_empty() || name == "localhost" || !name.contains('.') {
         return None;
     }
-    let host = parsed.pop()?;
-    if host.starts_with(['.', '-', ':'])
-        || host.ends_with(['.', '-', ':'])
-        || !host.bytes().any(|b| b.is_ascii_alphanumeric())
-    {
+    let labels: Vec<&str> = name.split('.').collect();
+    if labels.iter().any(|l| {
+        l.is_empty()
+            || l.len() > 63
+            || l.starts_with('-')
+            || l.ends_with('-')
+            || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
         return None;
     }
-    Some(host)
+    Some(trimmed)
 }
 
 async fn add_remote_host(
