@@ -294,11 +294,9 @@ extension HerdrClient {
         let maxTotalBytes: Int64
     }
 
-    private static let boxFileSegmentAllowed: CharacterSet = {
-        var set = CharacterSet.alphanumerics
-        set.insert(charactersIn: "._-")
-        return set
-    }()
+    private static let boxFileSegmentAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+    )
 
     static func encodedBoxFileName(_ name: String) -> String {
         name.addingPercentEncoding(withAllowedCharacters: boxFileSegmentAllowed) ?? name

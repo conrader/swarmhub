@@ -331,7 +331,13 @@ function attachLineReader(stream, onLine) {
 export function startMcpProxy(options = {}) {
   const command = options.command || process.env.PLAYWRIGHT_MCP || "/usr/local/bin/playwright-mcp";
   const filesDir = options.filesDir || process.env.SWARMHUB_FILES_DIR || "/files";
-  const hasFilesDir = fs.existsSync(filesDir);
+  let hasFilesDir = false;
+  try {
+    fs.accessSync(filesDir, fs.constants.R_OK | fs.constants.W_OK);
+    hasFilesDir = true;
+  } catch {
+    hasFilesDir = false;
+  }
   const args = options.args || [
     "--caps",
     "vision",

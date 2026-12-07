@@ -1161,28 +1161,28 @@
     ],
     "additionalProperties": false
    },
-    "annotations": {
-     "title": "Show live status in Browser Box",
-     "readOnlyHint": false,
-     "destructiveHint": false,
-     "openWorldHint": false
-    }
-   },
-   {
-    "name": "browser_list_files",
-    "description": "List files stored in the Browser Box (/files), including files uploaded by the person and files downloaded by Chrome. Returns each file's name, absolute /files/... path (ready for browser_file_upload or browser_drop), size in bytes, and modified timestamp.",
-    "inputSchema": {
-     "$schema": "https://json-schema.org/draft/2020-12/schema",
-     "type": "object",
-     "properties": {},
-     "additionalProperties": false
-    },
-    "annotations": {
-     "title": "List Browser Box files",
-     "readOnlyHint": true,
-     "destructiveHint": false,
-     "openWorldHint": false
-    }
+   "annotations": {
+    "title": "Show live status in Browser Box",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
    }
-  ]
- }
+  },
+  {
+   "name": "browser_list_files",
+   "description": "List files stored in the Browser Box (/files), including files uploaded by the person and files downloaded by Chrome. Returns each file's name, absolute /files/... path (ready for browser_file_upload or browser_drop), size in bytes, and modified timestamp.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "List Browser Box files",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  }
+ ]
+}

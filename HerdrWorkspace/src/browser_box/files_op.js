@@ -25,7 +25,7 @@ function fail(code, message) {
 function validName(name) {
   if (typeof name !== "string" || !name.trim()) return false;
   if (name === "." || name === ".." || name.startsWith(TEMP_PREFIX)) return false;
-  if (Buffer.byteLength(name, "utf8") > 180) return false;
+  if (Buffer.byteLength(name, "utf8") > 255) return false;
   for (let i = 0; i < name.length; i++) {
     const c = name.charCodeAt(i);
     if (c < 0x20 || c === 0x7f || c === 0x2f || c === 0x5c) return false;
@@ -44,7 +44,7 @@ function scan() {
   const files = [];
   let total = 0;
   for (const name of entries) {
-    if (name.startsWith(TEMP_PREFIX)) continue;
+    if (!validName(name)) continue;
     let stat;
     try {
       stat = fs.lstatSync(path.join(ROOT, name));

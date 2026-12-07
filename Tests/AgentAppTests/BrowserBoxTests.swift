@@ -246,9 +246,9 @@ empty,https://empty.test/,someone,,
 
 @Test func browserBoxFilesClientRoundTripAndEncoding() async throws {
     let payload = Data([0x25, 0x50, 0x44, 0x46, 0x00, 0xFF, 0x10])
-    let fileName = "invoice #1 + tax.pdf"
+    let fileName = "faktura #1 + zażółć.pdf"
     let encoded = HerdrClient.encodedBoxFileName(fileName)
-    #expect(!encoded.contains("#") && !encoded.contains("+") && !encoded.contains(" "))
+    #expect(!encoded.contains("#") && !encoded.contains("+") && !encoded.contains(" ") && encoded.allSatisfy(\.isASCII))
 
     let (c, host) = client { request -> (Int, Any) in
         let urlString = request.url?.absoluteString ?? ""

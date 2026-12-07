@@ -239,6 +239,7 @@ private struct BrowserBoxWindowStyle: NSViewRepresentable {
     @Published var filesProblem: String?
     @Published var filesNotice: String?
     private var filesLoadedOnce = false
+    private var filesRefreshQueued = false
     /// The holder bot's browser mode and Konrad's Chrome (`BrowserChromeSection`), read with the box's state.
     let chrome = BrowserChromeModel()
     /// Chrome mode: this bot holds the browser and works in Konrad's Chrome, so the box's screen is not opened.
@@ -398,25 +399,32 @@ private struct BrowserBoxWindowStyle: NSViewRepresentable {
     }
 
     func refreshFiles() async {
-        guard !filesLoading else { return }
+        if filesLoading {
+            filesRefreshQueued = true
+            return
+        }
         filesLoading = true
         defer { filesLoading = false }
-        do {
-            let list = try await client().browserBoxFiles(bot: bot)
-            files = list.files
-            filesTotalBytes = list.totalBytes
-            filesMaxFileBytes = list.maxFileBytes
-            filesMaxTotalBytes = list.maxTotalBytes
-            filesSupported = true
-            filesProblem = nil
-            filesLoadedOnce = true
-        } catch BrowserBox.Failure.filesUnsupported {
-            filesSupported = false
-            filesProblem = nil
-            filesLoadedOnce = true
-        } catch {
-            filesProblem = error.localizedDescription
-        }
+        repeat {
+            filesRefreshQueued = false
+            do {
+                let list = try await client().browserBoxFiles(bot: bot)
+                files = list.files
+                filesTotalBytes = list.totalBytes
+                filesMaxFileBytes = list.maxFileBytes
+                filesMaxTotalBytes = list.maxTotalBytes
+                filesSupported = true
+                filesProblem = nil
+                filesLoadedOnce = true
+            } catch BrowserBox.Failure.filesUnsupported {
+                filesSupported = false
+                filesProblem = nil
+                filesLoadedOnce = true
+                filesRefreshQueued = false
+            } catch {
+                filesProblem = error.localizedDescription
+            }
+        } while filesRefreshQueued
     }
 
     func uploadFiles(_ urls: [URL]) async {

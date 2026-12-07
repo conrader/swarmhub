@@ -1447,7 +1447,12 @@ pub(crate) const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_FILES_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn valid_box_filename(name: &str) -> bool {
-    crate::core::valid_filename(name) && !name.starts_with(".swarmhub-tmp-")
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with(".swarmhub-tmp-")
+        && name.len() <= 255
+        && !name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\'))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
