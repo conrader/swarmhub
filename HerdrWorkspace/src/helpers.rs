@@ -770,6 +770,33 @@ fn normalize_provider(raw: &str) -> Option<String> {
     })
 }
 
+/// Infers the underlying AI vendor for an Antigravity CLI model ID so cross-AI review checks
+/// compare real model vendors (e.g., Gemini Neon = google vs Claude Opus 5.5 = anthropic).
+fn antigravity_model_provider(model: &str) -> Option<String> {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "@provider-default" {
+        return None;
+    }
+    if lower.starts_with("claude-") || lower.starts_with("anthropic/") {
+        return Some("anthropic".into());
+    }
+    if lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("openai/")
+    {
+        return Some("openai".into());
+    }
+    if lower.starts_with("gemini-") || lower.starts_with("google/") {
+        return Some("google".into());
+    }
+    if let Some((prefix, _)) = lower.split_once('/') {
+        return normalize_provider(prefix);
+    }
+    None
+}
+
 /// Resolves the actual AI provider behind `(template_name, model_id)`.
 /// OpenCode templates require a determinable model provider (e.g. `anthropic/...` -> `anthropic`),
 /// so two Anthropic runtimes (Claude Code + OpenCode running Claude) are never treated as independent.
@@ -789,10 +816,13 @@ fn effective_provider(
                 crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Codex) => {
                     return Some("openai".into());
                 }
-                crate::runtimes::ModelTarget::Builtin(
-                    crate::runtimes::ModelAgent::Gemini | crate::runtimes::ModelAgent::Antigravity,
-                ) => {
+                crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Gemini) => {
                     return Some("google".into());
+                }
+                crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity) => {
+                    return model
+                        .and_then(antigravity_model_provider)
+                        .or_else(|| Some("google".into()));
                 }
                 crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::OpenCode) => {
                     if let Some(m) = model {
@@ -939,6 +969,29 @@ fn author_provider(
     let parsed_runtime: Option<crate::runtimes::Runtime> = saved_runtime_json
         .as_deref()
         .and_then(|json| serde_json::from_str(json).ok());
+    let runtime_model = parsed_runtime.as_ref().and_then(|rt| rt.model_id.as_deref());
+    let runtime_harness_is_agy = saved_runtime_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|v| v.get("harness").and_then(|h| h.as_str()).map(|s| s.eq_ignore_ascii_case("Antigravity CLI")))
+        .unwrap_or(false);
+    let is_antigravity_runtime = runtime_harness_is_agy
+        || saved_template.as_deref().is_some_and(|name| {
+            templates.iter().any(|t| {
+                t.name == name
+                    && matches!(
+                        catalog.model_target(t),
+                        Some(crate::runtimes::ModelTarget::Builtin(
+                            crate::runtimes::ModelAgent::Antigravity
+                        ))
+                    )
+            })
+        });
+    if is_antigravity_runtime
+        && let Some(provider) = runtime_model.and_then(antigravity_model_provider)
+    {
+        return Ok(Some(provider));
+    }
     if let Some(provider) = parsed_runtime
         .as_ref()
         .and_then(|rt| rt.provider.as_deref())
@@ -946,7 +999,6 @@ fn author_provider(
     {
         return Ok(Some(provider));
     }
-    let runtime_model = parsed_runtime.as_ref().and_then(|rt| rt.model_id.as_deref());
     // When the journal recorded a launch template, establish the provider solely from that saved launch
     // (never falling back to the bot's mutable current model, which may have changed since launch).
     if let Some(template_name) = saved_template.as_deref() {
@@ -1552,6 +1604,112 @@ mod tests {
             review_tier(Some("anthropic"), &[opencode_anthropic, opencode_openai.clone()], &templates, &catalog, &[], false),
             Some(opencode_openai)
         );
+    }
+
+    #[test]
+    fn antigravity_provider_inferred_from_model_for_cross_ai_review() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let (codex, catalog) = crate::bots::testing::codex_catalog(&history);
+        let agy: core::Template = serde_json::from_value(serde_json::json!({
+            "name": "swarmhub-antigravity",
+            "description": "",
+            "error": null,
+            "command": "/usr/bin/swarmhub-herdr run-antigravity"
+        }))
+        .unwrap();
+        let templates = [agy, codex];
+
+        assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("gemini-4-neon-high"), &templates, &catalog).as_deref(),
+            Some("google")
+        );
+        assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("claude-opus-5-5-high"), &templates, &catalog).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("anthropic/claude-opus-5-5"), &templates, &catalog).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("gpt-5.4"), &templates, &catalog).as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("o3-mini"), &templates, &catalog).as_deref(),
+            Some("openai")
+        );
+        assert_eq!(
+            effective_provider("swarmhub-antigravity", None, &templates, &catalog).as_deref(),
+            Some("google")
+        );
+
+        let agy_neon = Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-high".into() };
+        let agy_opus = Tier { template: "swarmhub-antigravity".into(), model: "claude-opus-5-5-high".into() };
+        let codex_sol = Tier { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() };
+
+        // Neon (google) author picks Antigravity Opus 5.5 (anthropic) ahead of Codex/Sol.
+        assert_eq!(
+            review_tier(
+                Some("google"),
+                &[agy_neon.clone(), agy_opus.clone(), codex_sol.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false
+            ),
+            Some(agy_opus.clone())
+        );
+
+        // Antigravity Claude (anthropic) author skips Opus 5.5 and picks a non-anthropic reviewer.
+        assert_eq!(
+            review_tier(
+                Some("anthropic"),
+                &[agy_opus.clone(), codex_sol.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false
+            ),
+            Some(codex_sol.clone())
+        );
+        assert_eq!(
+            review_tier(
+                Some("anthropic"),
+                &[agy_opus.clone(), agy_neon.clone(), codex_sol.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false
+            ),
+            Some(agy_neon)
+        );
+
+        // author_provider infers vendor from Antigravity model_id even when provider is null or "Google".
+        let k1 = crate::bots::testing::session(&history, "Main", "t9a");
+        let k2 = crate::bots::testing::session(&history, "Main", "t9b");
+        let k3 = crate::bots::testing::session(&history, "Main", "t9c");
+        let db = history.db().unwrap();
+        db.execute(
+            "UPDATE journal SET launch_template='swarmhub-antigravity', launch_runtime=?1 WHERE launch_key=?2",
+            params![r#"{"harness":"Antigravity CLI","provider":null,"model":"gemini-4-neon-high","model_id":"gemini-4-neon-high"}"#, &k1],
+        )
+        .unwrap();
+        assert_eq!(author_provider(&db, &k1, &templates, &catalog).unwrap().as_deref(), Some("google"));
+
+        db.execute(
+            "UPDATE journal SET launch_template='swarmhub-antigravity', launch_runtime=?1 WHERE launch_key=?2",
+            params![r#"{"harness":"Antigravity CLI","provider":null,"model":"claude-opus-5-5-high","model_id":"claude-opus-5-5-high"}"#, &k2],
+        )
+        .unwrap();
+        assert_eq!(author_provider(&db, &k2, &templates, &catalog).unwrap().as_deref(), Some("anthropic"));
+
+        db.execute(
+            "UPDATE journal SET launch_template='swarmhub-antigravity', launch_runtime=?1 WHERE launch_key=?2",
+            params![r#"{"harness":"Antigravity CLI","provider":"Google","model":"claude-opus-5-5-high","model_id":"claude-opus-5-5-high"}"#, &k3],
+        )
+        .unwrap();
+        assert_eq!(author_provider(&db, &k3, &templates, &catalog).unwrap().as_deref(), Some("anthropic"));
     }
 
     #[test]
