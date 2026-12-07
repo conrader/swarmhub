@@ -145,6 +145,39 @@ fn idle_artifacts(screen: &str) -> bool {
     })
 }
 
+/// Detects Antigravity CLI's live background-task status footer (e.g. `1 task(s)`, `2 task(s)`)
+/// in the bottom lines of the terminal screen.
+pub(crate) fn has_running_tasks_footer(screen: &str) -> bool {
+    screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(6)
+        .any(line_has_running_tasks)
+}
+
+fn line_has_running_tasks(line: &str) -> bool {
+    let mut prev: Option<&str> = None;
+    for token in line.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let is_tasks_word = lower
+            .strip_prefix("task(s)")
+            .is_some_and(|rest| rest.chars().all(|c| !c.is_ascii_alphanumeric()));
+        if is_tasks_word
+            && let Some(count) = prev
+            && count
+                .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+                .parse::<u32>()
+                .is_ok_and(|n| n > 0)
+        {
+            return true;
+        }
+        prev = Some(token);
+    }
+    false
+}
+
 /// Polls and outbox preflight must not correct an old status across an in-flight send.
 pub(crate) async fn recover_footer_if_free(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
     let _turn = crate::terminal_gate(w, &agent.address, agent.created_ms, crate::TerminalAccess::Task)
@@ -995,6 +1028,31 @@ fn capture_stop(
         compact.as_ref()
     };
     let (session, turn) = usage_log.map(|log| log.usage(found.index)).unwrap_or_default();
+    if is_helper_launch(db, launch)?
+        && has_active_background_tasks(usage_log.unwrap_or(&transcript), found.index)
+    {
+        let mut conn = history::connection(db)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prefix = format!("agy:{id}:");
+        let newer_reply: bool = tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM journal WHERE reply_for=?1 AND event_key GLOB ?2||'*'
+                   AND CAST(substr(event_key,length(?2)+1) AS INTEGER)>?3
+             )",
+            rusqlite::params![launch, prefix, found.index],
+            |r| r.get(0),
+        )?;
+        if !newer_reply {
+            Change::Start(id.clone(), None).save_to(&tx, launch)?;
+            if let Some(report) = session {
+                Change::Report(id, report).save_to(&tx, launch)?;
+            } else {
+                tx.execute("UPDATE journal SET session_usage=NULL WHERE launch_key=?", [launch])?;
+            }
+        }
+        tx.commit()?;
+        return Ok(());
+    }
     let input = usage_log.and_then(|log| turn_input(log, i64::try_from(found.index).ok()?, &expected_real));
     let mut conn = history::connection(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1116,6 +1174,184 @@ impl Transcript {
         if last != Some(end) { return (None, None); }
         ((!self.partial).then_some(session), complete_turn.then_some(turn))
     }
+}
+
+fn is_terminal_step_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "DONE" | "ERROR" | "FAILED" | "CANCELLED" | "CANCELED" | "KILLED" | "COMPLETED" | "EXITED"
+    )
+}
+
+fn is_running_step_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_uppercase().as_str(),
+        "RUNNING" | "PENDING" | "IN_PROGRESS" | "WAITING" | "QUEUED"
+    )
+}
+
+/// Extracts `<task_id>` from Antigravity's background task launch output:
+/// `Tool is running as a background task with task id: <task_id>`
+fn extract_started_background_task_id(content: &str) -> Option<&str> {
+    const MARKER: &str = "Tool is running as a background task with task id:";
+    let (_, rest) = content.split_once(MARKER)?;
+    let id = rest.trim_start().split_whitespace().next()?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// Extracts `(task_id, status)` from `manage_task` status output:
+/// `Task: <task_id>\nStatus: <STATUS>`
+fn extract_manage_task_status(content: &str) -> Option<(&str, &str)> {
+    let mut task_id = None;
+    let mut status = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Task:") {
+            let id = rest.trim().split_whitespace().next();
+            if id.is_some_and(|s| !s.is_empty()) {
+                task_id = id;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Status:") {
+            let st = rest.trim().split_whitespace().next();
+            if st.is_some_and(|s| !s.is_empty()) {
+                status = st;
+            }
+        }
+    }
+    task_id.zip(status)
+}
+
+/// Extracts completed task IDs from a `SYSTEM_MESSAGE` step (ignoring "is still running" progress alerts).
+fn extract_completed_system_task_ids(content: &str) -> Vec<&str> {
+    let mut completed = Vec::new();
+    for line in content.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("is still running") {
+            continue;
+        }
+        let mut cursor = line;
+        while let Some((_, after)) = cursor.split_once("Task id \"") {
+            if let Some((id, rest)) = after.split_once('"') {
+                let rest_lower = rest.to_ascii_lowercase();
+                if !id.is_empty()
+                    && (rest_lower.contains("finished")
+                        || rest_lower.contains("completed")
+                        || rest_lower.contains("failed")
+                        || rest_lower.contains("cancelled")
+                        || rest_lower.contains("canceled")
+                        || rest_lower.contains("killed")
+                        || rest_lower.contains("exited")
+                        || rest_lower.contains("stopped")
+                        || rest_lower.contains("error"))
+                {
+                    completed.push(id);
+                }
+                cursor = rest;
+            } else {
+                break;
+            }
+        }
+        if completed.is_empty()
+            && let Some((_, after_sender)) = line.split_once("sender=")
+            && let Some(id) = after_sender.split_whitespace().next()
+            && !id.is_empty()
+            && (lower.contains("finished")
+                || lower.contains("completed")
+                || lower.contains("failed")
+                || lower.contains("cancelled")
+                || lower.contains("canceled")
+                || lower.contains("killed")
+                || lower.contains("exited"))
+        {
+            completed.push(id);
+        }
+    }
+    completed
+}
+
+fn task_step_index_suffix(task_id: &str) -> Option<u64> {
+    task_id.rsplit_once("/task-")?.1.parse::<u64>().ok()
+}
+
+/// Inspects transcript steps since the last `USER_INPUT` (up to `end`) for backgrounded
+/// `RUN_COMMAND` / async task tool calls or non-`DONE` command steps without a subsequent
+/// completion notification.
+fn has_active_background_tasks(log: &Transcript, end: u64) -> bool {
+    let mut active_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut active_unnamed: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for line in log.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(step) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let step_index = step["step_index"].as_u64();
+        if step_index.is_some_and(|i| i > end) {
+            break;
+        }
+        let step_type = step["type"].as_str().unwrap_or("");
+        if step_type == "USER_INPUT" {
+            active_tasks.clear();
+            active_unnamed.clear();
+            continue;
+        }
+        let status = step["status"].as_str().unwrap_or("");
+        let content = step["content"].as_str().unwrap_or("");
+        if step_type == "SYSTEM_MESSAGE" {
+            let done_ids = extract_completed_system_task_ids(content);
+            for id in &done_ids {
+                active_tasks.remove(*id);
+                if let Some(idx) = task_step_index_suffix(id) {
+                    active_unnamed.remove(&idx);
+                }
+            }
+            if !done_ids.is_empty()
+                && active_tasks.is_empty()
+                && done_ids.iter().all(|id| task_step_index_suffix(id).is_none())
+            {
+                active_unnamed.clear();
+            }
+            continue;
+        }
+        if let Some(id) = extract_started_background_task_id(content) {
+            active_tasks.insert(id.to_owned());
+            continue;
+        }
+        if matches!(step_type, "GENERIC" | "RUN_COMMAND" | "TOOL_CALL") {
+            if let Some((id, task_status)) = extract_manage_task_status(content) {
+                if is_running_step_status(task_status) {
+                    active_tasks.insert(id.to_owned());
+                } else if is_terminal_step_status(task_status) {
+                    active_tasks.remove(id);
+                    if let Some(idx) = task_step_index_suffix(id) {
+                        active_unnamed.remove(&idx);
+                    }
+                }
+            }
+            if is_terminal_step_status(status) {
+                if let Some(idx) = step_index {
+                    active_unnamed.remove(&idx);
+                }
+                if let Some(id) = step["task_id"].as_str() {
+                    active_tasks.remove(id);
+                }
+                let lower = content.to_ascii_lowercase();
+                if lower.contains("killed") || lower.contains("cancelled") || lower.contains("canceled") {
+                    active_tasks.retain(|id| !content.contains(id.as_str()));
+                }
+            } else if is_running_step_status(status)
+                || (step_type == "RUN_COMMAND" && !status.is_empty() && !is_terminal_step_status(status))
+            {
+                if let Some(id) = step["task_id"].as_str().filter(|s| !s.is_empty()) {
+                    active_tasks.insert(id.to_owned());
+                } else if let Some(idx) = step_index {
+                    active_unnamed.insert(idx);
+                }
+            }
+        }
+    }
+    !active_tasks.is_empty() || !active_unnamed.is_empty()
 }
 
 fn final_step<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Option<FinalStep> {
@@ -1881,5 +2117,274 @@ mod tests {
         assert_eq!(saved, "Helper answer.");
         assert!(!plain_dir.join(".agents").exists(), "helper must not pollute working dir");
         assert!(!plain_dir.join(".swarmhub-workspace").exists());
+    }
+
+    #[test]
+    fn has_active_background_tasks_tracks_background_commands_and_completions() {
+        let make_log = |lines: &[Value]| Transcript {
+            bytes: lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes(),
+            partial: false,
+        };
+
+        let user0 = json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Run tests"});
+        let sync_cmd = json!({"step_index":2,"type":"GENERIC","source":"MODEL","status":"DONE","content":"Command exited with code 0."});
+        let bg1 = json!({
+            "step_index": 4,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "content": "Created At: 2026-12-07T08:07:12+01:00\nTool is running as a background task with task id: conv-1/task-4\nTask Description: cargo test"
+        });
+        let still_running = json!({
+            "step_index": 5,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] sender=conv-1/task-4 content=Background command is still running after 120s: cargo test\n</SYSTEM_MESSAGE>"
+        });
+        let status_running = json!({
+            "step_index": 6,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "Task: conv-1/task-4\nStatus: RUNNING\nLog: /tmp/task-4.log"
+        });
+        let interim = json!({"step_index":7,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Waiting for build..."});
+        let done1 = json!({
+            "step_index": 8,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] sender=conv-1/task-4 content=Task id \"conv-1/task-4\" finished with result:\nok\n</SYSTEM_MESSAGE>"
+        });
+        let final_reply = json!({"step_index":9,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"All tests passed."});
+
+        // Synchronous command only -> no active background tasks.
+        assert!(!has_active_background_tasks(&make_log(&[user0.clone(), sync_cmd.clone()]), 9));
+
+        // Background task running + "still running" alert + manage_task RUNNING -> active at step 7.
+        let full = make_log(&[
+            user0.clone(),
+            sync_cmd.clone(),
+            bg1.clone(),
+            still_running.clone(),
+            status_running.clone(),
+            interim.clone(),
+            done1.clone(),
+            final_reply.clone(),
+        ]);
+        assert!(has_active_background_tasks(&full, 7));
+        // After completion notification at step 8 -> inactive at step 9.
+        assert!(!has_active_background_tasks(&full, 9));
+
+        // Multiple concurrent background tasks stay active until every task finishes.
+        let bg2 = json!({
+            "step_index": 10,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "content": "Tool is running as a background task with task id: conv-1/task-10"
+        });
+        let bg3 = json!({
+            "step_index": 11,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "RUNNING",
+            "content": "Tool is running as a background task with task id: conv-1/task-11"
+        });
+        let done2_via_manage = json!({
+            "step_index": 12,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "Task: conv-1/task-10\nStatus: DONE\n"
+        });
+        let done3 = json!({
+            "step_index": 13,
+            "type": "SYSTEM_MESSAGE",
+            "source": "SYSTEM",
+            "status": "DONE",
+            "content": "[Message] sender=conv-1/task-11 content=Task id \"conv-1/task-11\" finished with result: ok"
+        });
+        let multi = make_log(&[user0.clone(), bg2, bg3, done2_via_manage, done3]);
+        assert!(has_active_background_tasks(&multi, 12));
+        assert!(!has_active_background_tasks(&multi, 13));
+
+        // Non-DONE RUN_COMMAND step without a task id is detected until a DONE step for the same index.
+        let run_running = json!({"step_index":20,"type":"RUN_COMMAND","source":"MODEL","status":"RUNNING","content":"cargo build"});
+        let run_done = json!({"step_index":20,"type":"RUN_COMMAND","source":"MODEL","status":"DONE","content":"ok"});
+        let unnamed = make_log(&[user0.clone(), run_running.clone()]);
+        assert!(has_active_background_tasks(&unnamed, 25));
+        let unnamed_finished = make_log(&[user0.clone(), run_running, run_done]);
+        assert!(!has_active_background_tasks(&unnamed_finished, 25));
+
+        // A new USER_INPUT resets unresolved background tasks from an earlier turn.
+        let user_next = json!({"step_index":30,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"Next task"});
+        let next_turn = make_log(&[user0, bg1, user_next, sync_cmd]);
+        assert!(!has_active_background_tasks(&next_turn, 35));
+    }
+
+    #[test]
+    fn capture_stop_skips_helper_reply_while_background_tasks_are_active_but_updates_usage_and_publishes_after_completion() {
+        let (tmp, db, _task, probe, file) = dispatch_fixture();
+        let workspace = tmp.path().join("project");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(".swarmhub-workspace"), b"").unwrap();
+
+        // Register `probe.launch` as a helper.
+        let (_, parent_key) = db
+            .start_launch("core", "parent-bot", "Parent", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+                 SELECT id,?2,'build-1','medium','swarmhub-antigravity','gemini-4-neon-medium'
+                 FROM journal WHERE launch_key=?1",
+                params![&probe.launch, &parent_key],
+            )
+            .unwrap();
+
+        // Also create a regular non-helper bot launch to verify non-helpers still publish replies.
+        let (_, bot_key) = db
+            .start_launch("core", "regular-bot", "Ask", None, "{}", "")
+            .unwrap()
+            .unwrap();
+
+        let interim_transcript = [
+            input_line("Run cargo test", 5, probe.at_ms).trim_end().to_owned(),
+            json!({
+                "step_index": 6,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "RUNNING",
+                "content": format!("Tool is running as a background task with task id: {CONVERSATION}/task-6")
+            })
+            .to_string(),
+            json!({
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "Waiting for cargo test to finish...",
+                "input_tokens": 100,
+                "cache_read_tokens": 50,
+                "output_tokens": 20,
+                "model": "gemini-4-neon-medium"
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&file, &interim_transcript).unwrap();
+
+        let stop_payload = json!({
+            "workspacePaths": [&workspace],
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+
+        // Helper Stop while background task is running: no reply saved, session usage updated.
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &stop_payload).unwrap();
+        {
+            let conn = db.db().unwrap();
+            let reply_count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'",
+                    [&probe.launch],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(reply_count, 0, "interim waiting turn must not be saved as a helper reply");
+            let usage_json: String = conn
+                .query_row(
+                    "SELECT session_usage FROM journal WHERE launch_key=?1",
+                    [&probe.launch],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let usage: SessionUsage = serde_json::from_str(&usage_json).unwrap();
+            assert_eq!(usage.total_tokens, 170);
+        }
+
+        // Regular (non-helper) bot with the same transcript still publishes its reply.
+        capture_stop(db.file(), &bot_key, &workspace, tmp.path(), &stop_payload).unwrap();
+        {
+            let conn = db.db().unwrap();
+            let bot_reply: String = conn
+                .query_row(
+                    "SELECT text FROM journal WHERE reply_for=?1 AND kind='reply'",
+                    [&bot_key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(bot_reply, "Waiting for cargo test to finish...");
+        }
+
+        // Once the background task completes and the helper writes its final answer, capture_stop publishes it.
+        let completed_transcript = format!(
+            "{interim_transcript}{}\n{}\n",
+            json!({
+                "step_index": 8,
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={CONVERSATION}/task-6 content=Task id \"{CONVERSATION}/task-6\" finished with result:\ntest result: ok.\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 9,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": "All tests passed.",
+                "input_tokens": 120,
+                "cache_read_tokens": 80,
+                "output_tokens": 30,
+                "model": "gemini-4-neon-medium"
+            })
+        );
+        fs::write(&file, completed_transcript).unwrap();
+        capture_stop(db.file(), &probe.launch, &workspace, tmp.path(), &stop_payload).unwrap();
+        let conn = db.db().unwrap();
+        let helper_reply: String = conn
+            .query_row(
+                "SELECT text FROM journal WHERE reply_for=?1 AND kind='reply'",
+                [&probe.launch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(helper_reply, "All tests passed.");
+    }
+
+    #[test]
+    fn has_running_tasks_footer_detects_live_task_counts_in_footer_only() {
+        for active in [
+            "1 task(s)",
+            "2 task(s)",
+            "⏵ 1 task(s) · esc to interrupt\n>",
+            "Done waiting\nrunning · 12 task(s)\n>",
+            "status (3 task(s))\n>",
+        ] {
+            assert!(has_running_tasks_footer(active), "expected active footer for {active:?}");
+        }
+        for inactive in [
+            "",
+            "0 task(s)",
+            "no task(s)",
+            "1 artifact · /artifact to review\n>",
+            "1 task(s)foo",
+            "foo1 task(s)",
+            "1 task(s)\nline1\nline2\nline3\nline4\nline5\nline6\n>",
+        ] {
+            assert!(!has_running_tasks_footer(inactive), "expected no active footer for {inactive:?}");
+        }
     }
 }

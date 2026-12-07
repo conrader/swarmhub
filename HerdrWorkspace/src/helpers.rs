@@ -86,7 +86,7 @@ pub(crate) const UNREGISTERED: &str =
     "This terminal is not a SwarmHub agent session, so it has no helpers. Do the task yourself.";
 const NESTED: &str = "Helpers cannot start helpers. Do the task yourself, or say in your answer that it should be split.";
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
-const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. Answer only when the whole task is done and nothing is left running in the background: you are stopped soon after you answer.";
+const BRIEF: &str = "You are a helper agent, started by another agent for one task. Do only that task, do not start other agents, and end with one complete final answer: the agent that started you reads only that answer. Never end a turn with an interim status or \"waiting\" message while background commands or async tasks are still running; wait for them to finish first, and answer only when the whole task is done and nothing is left running in the background (you are stopped soon after you answer).";
 
 /// One line from `swarmhub-herdr helper …` to the workspace. The launch key says which agent is asking.
 #[derive(Serialize, Deserialize)]
@@ -339,16 +339,23 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         &w.history,
         &hello.core.id,
         &agents,
+        &w.drafts,
         before(answered),
         (before(unanswered), before(unanswered_hard)),
     ) else {
         return;
     };
-    for (helper, unanswered_task) in due {
-        if let Some((task, hard)) = unanswered_task {
-            save_last_output(w, helper, task, if hard { unanswered_hard } else { unanswered }).await;
+    for item in due {
+        if let Some((task, hard)) = item.unanswered_task {
+            save_last_output(w, item.terminal, task, if hard { unanswered_hard } else { unanswered }).await;
+        } else if item.antigravity
+            && !item.past_unanswered_limit
+            && let Ok(screen) = w.core.output(item.terminal).await
+            && crate::antigravity_agent::has_running_tasks_footer(&screen.text)
+        {
+            continue;
         }
-        let _ = w.core.end(helper).await;
+        let _ = w.core.end(item.terminal).await;
     }
 }
 

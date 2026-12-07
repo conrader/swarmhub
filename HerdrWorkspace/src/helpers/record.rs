@@ -629,21 +629,38 @@ pub(super) fn ended_unanswered<'a>(
     Ok(ended)
 }
 
+/// A live helper selected by `overdue` as ready to stop.
+pub(super) struct Overdue<'a> {
+    pub(super) terminal: &'a Terminal,
+    /// When the helper went unanswered past its limit: `(task_id, is_hard)`.
+    /// `None` when it answered past `stop_after_seconds`.
+    pub(super) unanswered_task: Option<(i64, bool)>,
+    /// Whether this helper is an Antigravity CLI launch.
+    pub(super) antigravity: bool,
+    /// Whether the latest task has already exceeded the unanswered time limit
+    /// (`stop_unanswered_after_seconds` / `stop_unanswered_hard_after_seconds`).
+    pub(super) past_unanswered_limit: bool,
+}
+
 /// The running helpers among `agents` whose time is up: the ones to stop. One that answered its latest task
-/// before `answered_before_ms` and is not working again; or one that was given its latest task before
-/// `asked_before_ms` (the second time for a hard helper) and has not answered it, whether it is stuck at a prompt or still working. A follow-up is a
-/// new task, so both times count again from it. With each, the task it went unanswered on and whether it is a hard
-/// helper, if that is why.
+/// before `answered_before_ms` and is not working again (including active tool activity in `drafts`); or one that
+/// was given its latest task before `asked_before_ms` (the second time for a hard helper) and has not answered it,
+/// whether it is stuck at a prompt or still working. A follow-up is a new task, so both times count again from it.
 pub(super) fn overdue<'a>(
     history: &History,
     core_id: &str,
     agents: &'a [Terminal],
+    drafts: &crate::live_reply::Drafts,
     answered_before_ms: i64,
     asked_before_ms: (i64, i64),
-) -> Result<Vec<(&'a Terminal, Option<(i64, bool)>)>, StoreError> {
+) -> Result<Vec<Overdue<'a>>, StoreError> {
     let db = history.db()?;
     let mut helper = db.prepare_cached(
-        "SELECT j.id,h.difficulty='hard' FROM helpers h JOIN journal j ON j.id=h.launch
+        "SELECT j.id,
+                h.difficulty='hard',
+                coalesce(json_extract(CASE WHEN json_valid(j.launch_runtime) THEN j.launch_runtime END, '$.harness')='Antigravity CLI', 0)
+                    OR lower(h.template) LIKE '%antigravity%'
+         FROM helpers h JOIN journal j ON j.id=h.launch
          WHERE j.launch_key=?1 AND j.core_id=?2",
     )?;
     let mut latest_task = db.prepare_cached(
@@ -660,12 +677,18 @@ pub(super) fn overdue<'a>(
         let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else {
             continue;
         };
-        let launch: Option<(i64, bool)> = helper
-            .query_row(params![key, core_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        let launch: Option<(i64, bool, bool)> = helper
+            .query_row(params![key, core_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()?;
-        let Some((launch, hard)) = launch else {
+        let Some((launch, hard, db_antigravity)) = launch else {
             continue;
         };
+        let antigravity = db_antigravity
+            || agent.status.as_ref().is_some_and(|s| s.app == "antigravity")
+            || agent
+                .template
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("antigravity"));
         let asked_before_ms = if hard { asked_before_ms.1 } else { asked_before_ms.0 };
         let (task, asked_ms): (i64, i64) = latest_task.query_row(
             params![launch, core_id, agent.address, agent.created_ms],
@@ -674,13 +697,34 @@ pub(super) fn overdue<'a>(
         let answered_ms: Option<i64> = answer
             .query_row(params![key, task], |row| row.get(0))
             .optional()?;
+        let past_unanswered_limit = asked_ms <= asked_before_ms;
+        let active_tool = drafts
+            .helper_activity(key, asked_ms)?
+            .is_some_and(|activity| activity.running);
         let working = agent
             .status
             .as_ref()
-            .is_some_and(|status| status.state == "working");
+            .is_some_and(|status| status.state == "working")
+            || active_tool;
         match answered_ms {
-            Some(answered_ms) if !working && answered_ms <= answered_before_ms => due.push((agent, None)),
-            None if asked_ms <= asked_before_ms => due.push((agent, Some((task, hard)))),
+            Some(answered_ms) if !working && answered_ms <= answered_before_ms => due.push(Overdue {
+                terminal: agent,
+                unanswered_task: None,
+                antigravity,
+                past_unanswered_limit,
+            }),
+            Some(_) if active_tool && past_unanswered_limit => due.push(Overdue {
+                terminal: agent,
+                unanswered_task: None,
+                antigravity,
+                past_unanswered_limit,
+            }),
+            None if past_unanswered_limit => due.push(Overdue {
+                terminal: agent,
+                unanswered_task: Some((task, hard)),
+                antigravity,
+                past_unanswered_limit,
+            }),
             _ => {}
         }
     }
@@ -1032,11 +1076,12 @@ mod tests {
         // An answered, idle helper is due once its answer is old enough. The parent and an ended helper never are.
         assert!(any(&history).unwrap());
         let answered_at = listed[0].reply.as_ref().unwrap().at_ms;
+        let drafts = crate::live_reply::Drafts::default();
         let due = |agents: &[Terminal], answered_before: i64, asked_before: i64| -> Vec<String> {
-            overdue(&history, "core", agents, answered_before, (asked_before, asked_before))
+            overdue(&history, "core", agents, &drafts, answered_before, (asked_before, asked_before))
                 .unwrap()
                 .iter()
-                .map(|(agent, _)| agent.address.clone())
+                .map(|item| item.terminal.address.clone())
                 .collect()
         };
         const NEVER: i64 = i64::MIN;
@@ -1117,8 +1162,9 @@ mod tests {
         let live = terminal("t8", &admitted.key, "live", Some("working"));
         history.finish(admitted.record, DeliveryState::Sent, None, Some(&live)).unwrap();
         let agents = [live];
+        let drafts = crate::live_reply::Drafts::default();
         let due = |others: i64, hard: i64| {
-            overdue(&history, "core", &agents, i64::MIN, (others, hard)).unwrap().len()
+            overdue(&history, "core", &agents, &drafts, i64::MIN, (others, hard)).unwrap().len()
         };
         let later = now() + 1_000;
         assert_eq!(due(later, i64::MIN), 0);
@@ -1318,5 +1364,96 @@ mod tests {
         let easy3 = cli_views.iter().find(|v| v.name == "easy-3").unwrap();
         let read = read_text(easy3, None, 1800);
         assert!(read.contains("Old helper result"), "{read}");
+    }
+
+    #[test]
+    fn overdue_defers_answered_helper_with_running_draft_activity_until_finished_or_unanswered_limit() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        let (_, parent) = history.start_launch("core", "lead", "Lead", None, "{}", "").unwrap().unwrap();
+        let admitted = admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &wanted(&parent, Some("bg")))
+            .unwrap()
+            .unwrap();
+        let idle = terminal("t8", &admitted.key, "live", Some("done"));
+        history.finish(admitted.record, DeliveryState::Sent, None, Some(&idle)).unwrap();
+        assert!(crate::history::publish_reply(history.file(), &admitted.key, "Agent", "Waiting...", None).unwrap());
+
+        let drafts = crate::live_reply::Drafts::default();
+        let running_frame = crate::tool_activity::Frame::codex_command(
+            &admitted.key,
+            &serde_json::json!({"type": "commandExecution", "id": "cmd-1", "command": "cargo test"}),
+            false,
+        )
+        .unwrap();
+        drafts.apply_tool(running_frame);
+
+        let agents = [idle];
+        let future = now() + 1_000;
+        // Answered + Core status "done", but draft activity is running: NOT killed by stop_after_seconds.
+        assert!(
+            overdue(&history, "core", &agents, &drafts, future, (i64::MIN, i64::MIN))
+                .unwrap()
+                .is_empty()
+        );
+        // Still bounded by stop_unanswered_after_seconds.
+        let bounded = overdue(&history, "core", &agents, &drafts, future, (future, future)).unwrap();
+        assert_eq!(bounded.len(), 1);
+        assert!(bounded[0].unanswered_task.is_none());
+        assert!(bounded[0].past_unanswered_limit);
+
+        // Once draft activity finishes, the normal stop_after_seconds timer applies again.
+        let finished_frame = crate::tool_activity::Frame::codex_command(
+            &admitted.key,
+            &serde_json::json!({"type": "commandExecution", "id": "cmd-1", "command": "cargo test", "status": "completed", "exitCode": 0}),
+            true,
+        )
+        .unwrap();
+        drafts.apply_tool(finished_frame);
+        let due = overdue(&history, "core", &agents, &drafts, future, (i64::MIN, i64::MIN)).unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(due[0].unanswered_task.is_none());
+        assert!(!due[0].past_unanswered_limit);
+    }
+
+    #[test]
+    fn overdue_marks_antigravity_helpers_and_unanswered_limit_for_footer_deferral() {
+        let scratch = tempfile::tempdir().unwrap();
+        let history = History::open_at(&scratch.path().join("workspace")).unwrap();
+        let policy = Policy::parse(POLICY.as_bytes()).unwrap();
+        let (_, parent) = history.start_launch("core", "lead", "Lead", None, "{}", "").unwrap().unwrap();
+
+        let mut agy_wanted = wanted(&parent, Some("agy-1"));
+        agy_wanted.template = "swarmhub-antigravity";
+        agy_wanted.runtime = r#"{"harness":"Antigravity CLI"}"#;
+        let agy = admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &agy_wanted)
+            .unwrap()
+            .unwrap();
+        let other = admit(&mut history.db().unwrap(), &policy, &HashSet::new(), &wanted(&parent, Some("other-1")))
+            .unwrap()
+            .unwrap();
+
+        let agy_term = terminal("t8", &agy.key, "live", Some("done"));
+        let other_term = terminal("t9", &other.key, "live", Some("done"));
+        history.finish(agy.record, DeliveryState::Sent, None, Some(&agy_term)).unwrap();
+        history.finish(other.record, DeliveryState::Sent, None, Some(&other_term)).unwrap();
+        assert!(crate::history::publish_reply(history.file(), &agy.key, "Antigravity CLI", "Waiting", None).unwrap());
+        assert!(crate::history::publish_reply(history.file(), &other.key, "Codex", "Done", None).unwrap());
+
+        let drafts = crate::live_reply::Drafts::default();
+        let agents = [agy_term, other_term];
+        let future = now() + 1_000;
+
+        let due = overdue(&history, "core", &agents, &drafts, future, (i64::MIN, i64::MIN)).unwrap();
+        assert_eq!(due.len(), 2);
+        let agy_due = due.iter().find(|item| item.terminal.address == "t8").unwrap();
+        let other_due = due.iter().find(|item| item.terminal.address == "t9").unwrap();
+        assert!(agy_due.antigravity && agy_due.unanswered_task.is_none() && !agy_due.past_unanswered_limit);
+        assert!(!other_due.antigravity && other_due.unanswered_task.is_none() && !other_due.past_unanswered_limit);
+
+        // Past the unanswered limit, past_unanswered_limit is true so footer deferral stops.
+        let bounded = overdue(&history, "core", &agents, &drafts, future, (future, future)).unwrap();
+        let agy_bounded = bounded.iter().find(|item| item.terminal.address == "t8").unwrap();
+        assert!(agy_bounded.antigravity && agy_bounded.past_unanswered_limit);
     }
 }
