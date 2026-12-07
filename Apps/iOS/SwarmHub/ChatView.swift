@@ -4,6 +4,7 @@ import SwiftUI
 /// the workspace's own lines between. Question cards answer with a tap.
 struct ChatView: View {
     @Environment(MobileStore.self) private var store
+    @Environment(\.scenePhase) private var phase
     let bot: Bot
     let connection: UUID
     @State private var showsMission = false
@@ -17,7 +18,7 @@ struct ChatView: View {
     private func syncDraftToStore(immediately: Bool) {
         draftSyncTask?.cancel()
         draftSyncTask = nil
-        guard draft != lastSyncedDraft else { return }
+        guard connection == store.connectionID, draft != lastSyncedDraft else { return }
         lastSyncedDraft = draft
         store.setDraft(draft, for: bot, in: connection, immediately: immediately)
     }
@@ -63,6 +64,11 @@ struct ChatView: View {
         }
         .onDisappear {
             syncDraftToStore(immediately: false)
+        }
+        .onChange(of: phase) { _, next in
+            if next != .active {
+                syncDraftToStore(immediately: true)
+            }
         }
         .onChange(of: draft) { _, next in
             guard next != lastSyncedDraft else { return }

@@ -55,6 +55,6 @@
   snapshots, `BotAvatarStageModel.members`, and `BotAvatarClock.stats` so asynchronous `Canvas` rasterization is
   thread-safe alongside main-thread ticks and concurrent canvases.
 
-No further compile fixes were needed (Apple Swift 6.4, macOS 27 SDK, both `swift build` and the swiftc fallback).
+No other patches were needed beyond (a)–(h) above (verified with `swift build` and Xcode iOS builds).
 
 To re-check: `git hash-object Vendor/BotAvatarsKit/Sources/BotAvatarsKit/*.swift Vendor/BotAvatarsKit/LICENSE`.

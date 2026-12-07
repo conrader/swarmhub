@@ -217,8 +217,19 @@ final class BotAvatarModel {
     private var drawCfg: BotAvatarDrawConfig
     private var drawRunning = false
     /// CPU seconds of the last tick and the last draw, for the demo.
-    private(set) var lastTick = 0.0
-    private(set) var lastDraw = 0.0
+    // TORVLI: (h) protect timing fields under drawLock so async Canvas draws have zero unsynchronized reads/writes.
+    private var _lastTick = 0.0
+    private var _lastDraw = 0.0
+    var lastTick: Double {
+        drawLock.lock()
+        defer { drawLock.unlock() }
+        return _lastTick
+    }
+    var lastDraw: Double {
+        drawLock.lock()
+        defer { drawLock.unlock() }
+        return _lastDraw
+    }
 
     init() {
         sim = BotAvatarSim(seed: Double.random(in: 0..<1))
@@ -323,7 +334,9 @@ final class BotAvatarModel {
             drawLock.unlock()
         }
         let cost = CFAbsoluteTimeGetCurrent() - t0
-        lastTick = cost
+        drawLock.lock()
+        _lastTick = cost
+        drawLock.unlock()
         BotAvatarClock.shared.recordTick(cost)
     }
 
@@ -340,7 +353,7 @@ final class BotAvatarModel {
         drawBotAvatarFrame(&ctx, box: box, pose: pose, cfg: cfg, state: render)
         let cost = CFAbsoluteTimeGetCurrent() - t0
         drawLock.lock()
-        lastDraw = cost
+        _lastDraw = cost
         drawLock.unlock()
         if countDraw {
             BotAvatarClock.shared.recordDraw(cost)

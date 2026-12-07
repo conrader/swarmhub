@@ -137,6 +137,17 @@ import SwiftUI
         }
     }
 
+    /// Synchronously flushes any dirty state and drains in-flight background journal writes (e.g. on backgrounding).
+    func flushJournal() {
+        guard let journal else { return }
+        do {
+            try journal.flush()
+            if journalProblem != nil { journalProblem = nil }
+        } catch {
+            journalProblem = Self.storageProblem
+        }
+    }
+
     @discardableResult
     private func save(_ chat: Chat, for id: String, immediately: Bool = true) -> Bool {
         guard let journal else { return false }
@@ -306,6 +317,15 @@ import SwiftUI
             var okHealth = health
             okHealth.succeeded(at: .now)
             if health != okHealth { health = okHealth }
+
+            // On initial cold load, publish the bot list as soon as /bots returns so the user doesn't wait
+            // for approvals, missions, or per-bot helper requests; subsequent refreshes commit in one batch.
+            if bots.isEmpty && !orderedBots.isEmpty {
+                bots = orderedBots
+                if mainBot != found.main { mainBot = found.main }
+                if problem != nil { problem = nil }
+                rebuildListSnapshot(now: .now)
+            }
 
             // Collect remaining responses into local values before mutating store state in a single turn.
             var nextApprovals: [Approvals.Pending]?

@@ -49,6 +49,9 @@ struct RootView: View {
         }
         .onChange(of: phase, initial: true) { _, next in
             PhoneAvatarActivity.shared.update(sceneActive: next == .active)
+            if next != .active {
+                store.flushJournal()
+            }
         }
         .onChange(of: selectedTab, initial: true) { _, next in
             PhoneAvatarActivity.shared.update(botsTabSelected: next == .bots)

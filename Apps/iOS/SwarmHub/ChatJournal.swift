@@ -16,6 +16,7 @@ final class ChatJournalWriter: @unchecked Sendable {
     private var scheduledFiles: Set<URL> = []
     private var writeCountByFile: [URL: Int] = [:]
     private var lastWriteOnMainThread = false
+    var onBeforeWrite: (@Sendable () -> Void)?
 
     func writeCount(for file: URL) -> Int {
         lock.withLock { writeCountByFile[file.standardizedFileURL] ?? 0 }
@@ -53,6 +54,7 @@ final class ChatJournalWriter: @unchecked Sendable {
             }
             guard let next else { return }
             do {
+                onBeforeWrite?()
                 let onMain = Thread.isMainThread
                 try Self.writeAtomically(next.snapshot, to: key)
                 lock.withLock {
@@ -230,7 +232,10 @@ final class ChatJournalWriter: @unchecked Sendable {
 
     /// Durable synchronous flush serialized with background writes.
     func flush() throws {
-        guard dirty else { return }
+        guard dirty else {
+            writer.drainSynchronously()
+            return
+        }
         flushGeneration &+= 1
         try writer.writeSynchronously(saved, to: file)
         dirty = false

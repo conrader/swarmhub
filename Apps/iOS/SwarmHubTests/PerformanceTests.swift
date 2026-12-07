@@ -264,27 +264,131 @@ private final class StaticPollProtocol: URLProtocol, @unchecked Sendable {
     defer { try? FileManager.default.removeItem(at: dir) }
     let file = dir.appendingPathComponent("test.json")
     let writer = ChatJournalWriter()
+
+    // Deterministically hold the first background write so the remaining 19 enqueues are guaranteed to coalesce.
+    final class OnceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fired = false
+        private var started = false
+        private var startedContinuation: CheckedContinuation<Void, Never>?
+        let release = DispatchSemaphore(value: 0)
+
+        func blockFirst() {
+            let shouldBlock: Bool = lock.withLock {
+                if !fired { fired = true; return true }
+                return false
+            }
+            if shouldBlock {
+                let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                    started = true
+                    defer { startedContinuation = nil }
+                    return startedContinuation
+                }
+                cont?.resume()
+                release.wait()
+            }
+        }
+
+        func waitUntilStarted() async {
+            await withCheckedContinuation { continuation in
+                let alreadyStarted: Bool = lock.withLock {
+                    if started { return true }
+                    startedContinuation = continuation
+                    return false
+                }
+                if alreadyStarted { continuation.resume() }
+            }
+        }
+    }
+    let gate = OnceGate()
+    writer.onBeforeWrite = { gate.blockFirst() }
+
     let journal = ChatJournal(file: file, writer: writer)
     try journal.read()
 
-    // Burst of 20 rapid coalesced saves should run off-main-thread and coalesce into far fewer disk writes.
+    // Burst of 20 rapid coalesced saves: first write holds the serial queue, remaining 19 coalesce into 1 write.
     var chat = MobileStore.Chat()
-    for i in 1...20 {
+    chat.draft = "Draft 1"
+    chat.draftRevision = 1
+    try journal.save(chat, for: "bot-1", immediately: false)
+    await gate.waitUntilStarted()
+
+    for i in 2...20 {
         chat.draft = "Draft \(i)"
         chat.draftRevision = i
         try journal.save(chat, for: "bot-1", immediately: false)
     }
+    gate.release.signal()
 
     await journal.waitForPendingWrites()
     #expect(!writer.wroteOnMainThread, "Coalesced journal writes must execute off the main thread")
-    #expect(writer.writeCount(for: file) >= 1)
-    #expect(writer.writeCount(for: file) < 20, "Rapid writes should coalesce instead of writing 20 times")
+    #expect(writer.writeCount(for: file) == 2, "First write + 19 coalesced updates should produce exactly 2 disk writes")
 
     // Reopening from disk restores the exact final draft and revision.
     let reopened = ChatJournal(file: file, writer: writer)
     try reopened.read()
     #expect(reopened.saved["bot-1"]?.draft == "Draft 20")
     #expect(reopened.saved["bot-1"]?.draftRevision == 20)
+}
+
+@MainActor @Test func chatJournalFlushWaitsForInFlightAsyncWrite() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("journal-flush-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let file = dir.appendingPathComponent("test.json")
+    let writer = ChatJournalWriter()
+
+    final class WriteGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var started = false
+        private var startedContinuation: CheckedContinuation<Void, Never>?
+        let release = DispatchSemaphore(value: 0)
+
+        func blockWrite() {
+            let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                started = true
+                defer { startedContinuation = nil }
+                return startedContinuation
+            }
+            cont?.resume()
+            release.wait()
+        }
+
+        func waitUntilStarted() async {
+            await withCheckedContinuation { continuation in
+                let alreadyStarted: Bool = lock.withLock {
+                    if started { return true }
+                    startedContinuation = continuation
+                    return false
+                }
+                if alreadyStarted { continuation.resume() }
+            }
+        }
+    }
+    let gate = WriteGate()
+    writer.onBeforeWrite = { gate.blockWrite() }
+
+    let journal = ChatJournal(file: file, writer: writer)
+    try journal.read()
+
+    var chat = MobileStore.Chat()
+    chat.draft = "Pending durable flush"
+    chat.draftRevision = 1
+    // Async save clears dirty and enqueues on the background writer.
+    try journal.save(chat, for: "bot-1", immediately: false)
+    await gate.waitUntilStarted()
+
+    // Release the in-flight async write shortly after flush() begins waiting.
+    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(40)) {
+        gate.release.signal()
+    }
+
+    // Even though dirty == false, flush() must barrier-drain the in-flight async write before returning.
+    try journal.flush()
+    #expect(writer.writeCount(for: file) == 1)
+
+    let reopened = ChatJournal(file: file, writer: ChatJournalWriter())
+    try reopened.read()
+    #expect(reopened.saved["bot-1"]?.draft == "Pending durable flush")
 }
 
 @MainActor @Test func mobileStoreDebouncedDraftPersistsOffMainThreadAndRestores() async throws {
