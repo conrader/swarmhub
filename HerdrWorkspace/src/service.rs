@@ -379,10 +379,15 @@ fn usual_folders(home: &Path) -> Vec<PathBuf> {
         ".cargo/bin",
         ".claude/local",
         ".opencode/bin",
+        ".orbstack/bin",
     ]
     .iter()
     .map(|folder| home.join(folder))
     .collect();
+    #[cfg(target_os = "macos")]
+    folders.push(PathBuf::from(
+        "/Applications/Docker.app/Contents/Resources/bin",
+    ));
     folders.extend(
         [
             "/opt/homebrew/bin",
@@ -2028,6 +2033,17 @@ mod tests {
             usual_folders(Path::new("/Users/ada"))
                 .contains(&PathBuf::from("/Users/ada/.local/bin"))
         );
+    }
+
+    #[test]
+    fn usual_folders_includes_container_runtime_bins() {
+        let home = Path::new("/Users/ada");
+        let folders = usual_folders(home);
+        assert!(folders.contains(&home.join(".orbstack/bin")));
+        #[cfg(target_os = "macos")]
+        assert!(folders.contains(&PathBuf::from(
+            "/Applications/Docker.app/Contents/Resources/bin"
+        )));
     }
 
     #[test]
