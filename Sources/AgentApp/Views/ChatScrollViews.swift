@@ -123,7 +123,8 @@ import SwiftUI
             if upper == order.count {
                 latest()
             } else {
-                move(to: .row(order[edge], .top), range: edge..<upper)
+                let start = max(0, edge - 4)
+                move(to: .row(order[edge], .bottom), range: start..<upper)
             }
             return true
         }
@@ -269,10 +270,10 @@ import SwiftUI
             revision += 1
         } else if follow, destination == .latest, !hasLater,
                   let conversation, model?.follows(conversation) == true,
-                  frames.height > 0, let bottom = frames.bottom, bottom > frames.height + Self.bottomTolerance {
+                  frames.tailMovedOutOfView(since: previous) {
             if let proxy {
                 proxy.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
-            } else if settled, frames.tailMovedOutOfView(since: previous) {
+            } else if settled {
                 latest()
             }
         } else if settled { report() }

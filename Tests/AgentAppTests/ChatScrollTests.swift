@@ -481,8 +481,8 @@ import SwiftUI
     await viewport.position(proxy: scroller)
     #expect(store.chatScroll.jumpLabel(bot.id) == "Jump to latest")
     #expect(viewport.scrollPastEdge(delta: -4))
-    #expect(viewport.range == edge..<(edge + ChatViewport.pageSize))
-    #expect(viewport.destination == .row(order[edge], .top) && viewport.hasLater)
+    #expect(viewport.range == max(0, edge - 4)..<(edge + ChatViewport.pageSize))
+    #expect(viewport.destination == .row(order[edge], .bottom) && viewport.hasLater)
 
     // Next forward page reaches order.count and snaps straight to .latest.
     viewport.measured(ChatVisibleRows(rows: [order[edge]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -200, bottom: 608, height: 600))
@@ -516,4 +516,11 @@ import SwiftUI
     viewport.measured(ChatVisibleRows(rows: [ids[39]: CGRect(x: 0, y: 530, width: 400, height: 220)], start: -1000, bottom: 750, height: 600))
     #expect(scroller.toBottom == beforeGrowth + 1)
     #expect(model.positions[chat] == nil && model.jumpLabel(chat) == nil && model.follows(chat))
+
+    // Manual scroll up translates start and bottom together: must NOT yank back down and must show Jump to latest.
+    let beforeManualUp = scroller.toBottom
+    viewport.personScrolled(delta: 4)
+    viewport.measured(ChatVisibleRows(rows: [ids[30]: CGRect(x: 0, y: 100, width: 400, height: 80)], start: -700, bottom: 1050, height: 600))
+    #expect(scroller.toBottom == beforeManualUp)
+    #expect(model.jumpLabel(chat) == "Jump to latest" && !model.follows(chat))
 }
