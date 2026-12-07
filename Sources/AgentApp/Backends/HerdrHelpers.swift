@@ -363,7 +363,7 @@ extension HerdrClient {
 struct HerdrHelperPolicyDraft: Equatable, Sendable {
     /// Per difficulty; a difficulty with no template is not allowed.
     var tiers: [String: HerdrHelperPolicy.Tier] = [:]
-    var maxRunning = 3
+    var maxRunning = 6
     var stopAfterSeconds = 60
     /// How long a helper may go without answering; nil when the server has no such setting (an older workspace).
     var stopUnansweredSeconds: Int? = nil
