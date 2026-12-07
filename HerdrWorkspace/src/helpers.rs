@@ -842,8 +842,11 @@ fn normalize_provider(raw: &str) -> Option<String> {
     })
 }
 
+/// Default Anthropic model for Antigravity cross-AI `--review` passes (lean Sonnet tier).
+const ANTIGRAVITY_REVIEW_ANTHROPIC_MODEL: &str = "claude-sonnet-5-5-medium";
+
 /// Infers the underlying AI vendor for an Antigravity CLI model ID or display name so cross-AI
-/// review checks compare real model vendors (e.g. Gemini Neon = google vs Claude Opus 5.5 = anthropic).
+/// review checks compare real model vendors (e.g. Gemini Neon = google vs Claude Sonnet 5.5 = anthropic).
 /// Returns `None` (fail-closed) for unrecognized explicit model IDs.
 fn antigravity_model_provider(model: &str) -> Option<String> {
     let lower = model.trim().to_ascii_lowercase();
@@ -947,6 +950,35 @@ fn effective_provider(
     crate::bots::quota_fallback::provider(template_name).and_then(normalize_provider)
 }
 
+/// Routes Antigravity Claude Opus tiers (e.g. `claude-opus-5-5-high`) to the leaner
+/// `claude-sonnet-5-5-medium` model for `--review` passes while keeping Anthropic vendor separation.
+fn antigravity_review_tier(
+    tier: &Tier,
+    templates: &[core::Template],
+    catalog: &crate::runtimes::Catalog,
+) -> Tier {
+    let is_antigravity = templates
+        .iter()
+        .find(|t| t.name == tier.template)
+        .and_then(|t| catalog.model_target(t))
+        .is_some_and(|target| {
+            matches!(
+                target,
+                crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity)
+            )
+        });
+    if is_antigravity && tier.model.trim().to_ascii_lowercase().contains("claude-opus") {
+        let sonnet = Tier {
+            template: tier.template.clone(),
+            model: ANTIGRAVITY_REVIEW_ANTHROPIC_MODEL.into(),
+        };
+        if fit(templates, catalog, &sonnet).is_ok() {
+            return sonnet;
+        }
+    }
+    tier.clone()
+}
+
 /// The tier for a review helper: the first of `allowed` (the policy's tiers, easy first, then the fleet's
 /// fallback models: what the person let helpers use) on another actual AI provider than the author's (`author`, when
 /// known) that has quota and that Herdr can start. A provider that is only installed is never used: the code
@@ -960,7 +992,7 @@ fn review_tier(
     tool_review: bool,
 ) -> Option<Tier> {
     let author_provider = author.and_then(normalize_provider)?;
-    allowed.iter().find(|tier| {
+    let chosen = allowed.iter().find(|tier| {
         let provider = effective_provider(&tier.template, Some(&tier.model), templates, catalog);
         provider.as_deref().is_some_and(|p| p != author_provider)
             && !crate::bots::quota_fallback::is_out(out, &tier.template)
@@ -968,7 +1000,8 @@ fn review_tier(
             // A bot that reviews every tool call can only have a helper whose runtime supports that.
             && (!tool_review
                 || templates.iter().any(|t| t.name == tier.template && crate::runtimes::supports_tool_review(&t.command)))
-    }).cloned()
+    })?;
+    Some(antigravity_review_tier(chosen, templates, catalog))
 }
 
 fn check_key(helper_key: &str) -> String {
@@ -1717,6 +1750,10 @@ mod tests {
             Some("google")
         );
         assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("claude-sonnet-5-5-medium"), &templates, &catalog).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
             effective_provider("swarmhub-antigravity", Some("claude-opus-5-5-high"), &templates, &catalog).as_deref(),
             Some("anthropic")
         );
@@ -1727,6 +1764,10 @@ mod tests {
         assert_eq!(
             effective_provider("swarmhub-antigravity", Some("gpt-5.4"), &templates, &catalog).as_deref(),
             Some("openai")
+        );
+        assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("Claude Sonnet 5.5 (Medium)"), &templates, &catalog).as_deref(),
+            Some("anthropic")
         );
         assert_eq!(
             effective_provider("swarmhub-antigravity", Some("Claude Opus 5.5 (High)"), &templates, &catalog).as_deref(),
@@ -1750,10 +1791,24 @@ mod tests {
         );
 
         let agy_neon = Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-high".into() };
+        let agy_sonnet = Tier { template: "swarmhub-antigravity".into(), model: "claude-sonnet-5-5-medium".into() };
         let agy_opus = Tier { template: "swarmhub-antigravity".into(), model: "claude-opus-5-5-high".into() };
         let codex_sol = Tier { template: "swarmhub-codex".into(), model: "gpt-6.2-sol".into() };
 
-        // Neon (google) author picks Antigravity Opus 5.5 (anthropic) ahead of Codex/Sol.
+        // Neon (google) author picks Antigravity Sonnet 5.5 (anthropic) ahead of Codex/Sol.
+        assert_eq!(
+            review_tier(
+                Some("google"),
+                &[agy_neon.clone(), agy_sonnet.clone(), codex_sol.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false
+            ),
+            Some(agy_sonnet.clone())
+        );
+
+        // When only Antigravity Opus 5.5 is in the allowed list, --review routes it to Sonnet 5.5 Medium.
         assert_eq!(
             review_tier(
                 Some("google"),
@@ -1763,14 +1818,14 @@ mod tests {
                 &[],
                 false
             ),
-            Some(agy_opus.clone())
+            Some(agy_sonnet.clone())
         );
 
-        // Antigravity Claude (anthropic) author skips Opus 5.5 and picks a non-anthropic reviewer.
+        // Antigravity Claude (anthropic) author skips Sonnet/Opus and picks a non-anthropic reviewer.
         assert_eq!(
             review_tier(
                 Some("anthropic"),
-                &[agy_opus.clone(), codex_sol.clone()],
+                &[agy_sonnet.clone(), agy_opus.clone(), codex_sol.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -1781,7 +1836,7 @@ mod tests {
         assert_eq!(
             review_tier(
                 Some("anthropic"),
-                &[agy_opus.clone(), agy_neon.clone(), codex_sol.clone()],
+                &[agy_sonnet.clone(), agy_neon.clone(), codex_sol.clone()],
                 &templates,
                 &catalog,
                 &[],
@@ -1794,6 +1849,7 @@ mod tests {
         let k1 = crate::bots::testing::session(&history, "Main", "t9a");
         let k2 = crate::bots::testing::session(&history, "Main", "t9b");
         let k3 = crate::bots::testing::session(&history, "Main", "t9c");
+        let k4 = crate::bots::testing::session(&history, "Main", "t9d");
         let db = history.db().unwrap();
         db.execute(
             "UPDATE journal SET launch_template='swarmhub-antigravity', launch_runtime=?1 WHERE launch_key=?2",
@@ -1804,17 +1860,24 @@ mod tests {
 
         db.execute(
             "UPDATE journal SET launch_template='swarmhub-antigravity', launch_runtime=?1 WHERE launch_key=?2",
-            params![r#"{"harness":"Antigravity CLI","provider":null,"model":"claude-opus-5-5-high","model_id":"claude-opus-5-5-high"}"#, &k2],
+            params![r#"{"harness":"Antigravity CLI","provider":null,"model":"claude-sonnet-5-5-medium","model_id":"claude-sonnet-5-5-medium"}"#, &k2],
         )
         .unwrap();
         assert_eq!(author_provider(&db, &k2, &templates, &catalog).unwrap().as_deref(), Some("anthropic"));
 
         db.execute(
             "UPDATE journal SET launch_template='swarmhub-antigravity', launch_runtime=?1 WHERE launch_key=?2",
-            params![r#"{"harness":"Antigravity CLI","provider":"Google","model":"claude-opus-5-5-high","model_id":"claude-opus-5-5-high"}"#, &k3],
+            params![r#"{"harness":"Antigravity CLI","provider":"Google","model":"claude-sonnet-5-5-medium","model_id":"claude-sonnet-5-5-medium"}"#, &k3],
         )
         .unwrap();
         assert_eq!(author_provider(&db, &k3, &templates, &catalog).unwrap().as_deref(), Some("anthropic"));
+
+        db.execute(
+            "UPDATE journal SET launch_template='swarmhub-antigravity', launch_runtime=?1 WHERE launch_key=?2",
+            params![r#"{"harness":"Antigravity CLI","provider":"Google","model":"claude-opus-5-5-high","model_id":"claude-opus-5-5-high"}"#, &k4],
+        )
+        .unwrap();
+        assert_eq!(author_provider(&db, &k4, &templates, &catalog).unwrap().as_deref(), Some("anthropic"));
     }
 
     #[test]

@@ -146,8 +146,8 @@ impl Default for Settings {
             promise_grace_seconds: 600,
             initiative_seconds: 300,
             completion_fallback_to_main: false,
-            auto_rotate_context_tokens: 150_000,
-            auto_rotate_idle_context_tokens: 120_000,
+            auto_rotate_context_tokens: 100_000,
+            auto_rotate_idle_context_tokens: 90_000,
             auto_rotate_idle_seconds: 7200,
             stuck_waiting_goal_seconds: 7200,
             timezone: configured_server_timezone().unwrap_or_else(|| "UTC".to_owned()),
@@ -1392,6 +1392,13 @@ mod tests {
                 set.checkins_per_bot
             ),
             (20, 600, 300, 10)
+        );
+        assert_eq!(
+            (
+                set.auto_rotate_context_tokens,
+                set.auto_rotate_idle_context_tokens
+            ),
+            (100_000, 90_000)
         );
         assert!(set.problem().is_none());
         let short = Settings {

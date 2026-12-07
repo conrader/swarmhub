@@ -31,7 +31,7 @@ pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record 
 /// Fan-out, folded into the helper line: split, start together, a worktree each, no stash, a build cap.
 const FAN_OUT: &str = "Split work, start helpers at once, --worktree for code, no git stash, ≤2 release builds/host.";
 
-pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review`, fix FAIL/CONCERNS and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
+pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
 - Every `choices` card names `recommended: OPTION`; a blocking one ends with `default: SAFE OPTION` + `deadline: 45m`; unanswered, SwarmHub sends it only if exactly hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z). When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; they close after 24 h unless `bot card keep ID`.\n";
 
 /// A reply that holds a `choices` card with both a `default:` and a `deadline:` line: by the standing note, a
@@ -850,6 +850,12 @@ mod tests {
         for level in [Autonomy::Careful, Autonomy::Balanced, Autonomy::Full] {
             let note = standing(&bot, &[bot.clone()], "swarmhub-herdr", false, level, &[], "");
             assert!(note.contains("helper start --review") && note.contains("fix FAIL/CONCERNS"), "{note}");
+            assert!(
+                note.contains("max 1/PR")
+                    && note.contains("no re-review on CONCERNS")
+                    && note.contains("re-review only FAIL"),
+                "{note}"
+            );
             assert!(note.contains("still follows your autonomy rules") && note.contains("PASS is not permission to merge"));
             // Only a verdict read through the CLI, which checks the checkout, is trusted.
             assert!(note.contains("trust only a verdict read with `helper read NAME`"), "{note}");
