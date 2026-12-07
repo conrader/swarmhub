@@ -61,6 +61,9 @@ const HIDDEN: &str = "[answer hidden: could not check it for passwords]";
 const NOT_OFFERED: [&str; 1] = ["browser_run_code_unsafe"];
 const REFUSED_TOOL: &str = "This browser tool is not offered here.";
 const FILE_UPLOAD: &str = "browser_file_upload";
+const STAGE_FILE: &str = "browser_stage_file";
+const NO_STAGE_CHROME: &str =
+    "browser_stage_file is only available in Browser Box (staging into /files does not apply to Konrad's Chrome).";
 
 /// The extra tool every tool list carries: ending the person's take-over when they ask the bot to go on.
 fn take_back_tool() -> Value {
@@ -68,6 +71,36 @@ fn take_back_tool() -> Value {
         "description": "End the person's take-over of your browser (Desktop tab), when they asked you to carry on. A browser action after the person wrote to you does this by itself.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
         "annotations": {"title": "Take the browser back", "readOnlyHint": false}})
+}
+
+/// The extra relay-local tool for copying a file from the bot's workspace into persistent Browser Box `/files`.
+fn stage_file_tool() -> Value {
+    json!({
+        "name": STAGE_FILE,
+        "description": "Copy a regular file from your own workspace folder into persistent Browser Box storage (/files/<name>) with proper ownership and quota enforcement. Returns JSON with name, /files/<name> path, size in bytes, and modified_ms so the file can be reused by browser_file_upload, browser_drop, or across multiple forms without raw docker cp.",
+        "inputSchema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to a regular file inside your own workspace folder (absolute or relative to your workspace root)."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional destination filename inside /files (defaults to the source file's basename; must be a plain filename with no path separators)."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        },
+        "annotations": {
+            "title": "Stage file into Browser Box",
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "openWorldHint": false
+        }
+    })
 }
 
 fn totp_code_tool() -> Value {
@@ -86,13 +119,16 @@ fn totp_code_tool() -> Value {
         "annotations": {"title": "Get 2FA (TOTP) code", "readOnlyHint": true}})
 }
 
-/// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`
-/// and `browser_totp_code` (once each).
+/// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`,
+/// `browser_stage_file`, and `browser_totp_code` (once each).
 fn with_take_back(mut result: Value) -> Value {
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
         if !tools.iter().any(|tool| tool["name"] == TAKE_BACK) {
             tools.push(take_back_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == STAGE_FILE) {
+            tools.push(stage_file_tool());
         }
         if !tools.iter().any(|tool| tool["name"] == TOTP_CODE) {
             tools.push(totp_code_tool());
@@ -858,11 +894,14 @@ impl Relay {
         }
     }
 
-    /// The answer to a call that does not reach Chrome: no uploads, no fallback to the box while Chrome is
-    /// offline, and Konrad's Pause.
+    /// The answer to a call that does not reach Chrome: no uploads, no `/files` staging, no fallback to the box
+    /// while Chrome is offline, and Konrad's Pause.
     fn chrome_gate(&self, tool: &str) -> Option<Answer> {
         if tool == FILE_UPLOAD {
             return refuse_with(chrome::NO_UPLOAD);
+        }
+        if tool == STAGE_FILE {
+            return refuse_with(NO_STAGE_CHROME);
         }
         if tool == TOTP_CODE {
             return refuse_with("2FA (TOTP) keys are configured per Browser Box.");
@@ -871,6 +910,51 @@ impl Relay {
             return refuse_with(chrome::NOT_CONNECTED);
         }
         self.take_over_chrome(tool)
+    }
+
+    /// Copies one regular file from the bot's own host workspace into persistent Browser Box `/files`
+    /// with proper `10001:10001` ownership and quota enforcement via `Boxes::write_file`.
+    async fn stage_workspace_file(&self, message: &Value) -> Result<Value, String> {
+        let args = message
+            .get("params")
+            .and_then(|p| p.get("arguments"))
+            .and_then(Value::as_object)
+            .ok_or_else(|| "Cannot stage file: missing arguments object.".to_string())?;
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Cannot stage file: 'path' must be a string.".to_string())?;
+        let custom_name = match args.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) => {
+                if !super::valid_box_filename(name) {
+                    return Err(format!(
+                        "Cannot stage file: destination file name '{name}' is not valid for the Browser Box."
+                    ));
+                }
+                Some(name.clone())
+            }
+            Some(_) => {
+                return Err("Cannot stage file: 'name' must be a string.".to_string());
+            }
+        };
+        let root = self.boxes.bot_workspace(&self.bot).ok_or_else(|| {
+            "Cannot stage file from host workspace: bot workspace folder could not be resolved."
+                .to_string()
+        })?;
+        let (dest_name, bytes) = read_workspace_upload(&root, raw_path, custom_name).await?;
+        let stored = self
+            .boxes
+            .write_file(&self.data, &self.bot, &dest_name, bytes)
+            .await
+            .map_err(files_error_message)?;
+        let path = format!("/files/{}", stored.name);
+        Ok(json!({
+            "name": stored.name,
+            "path": path,
+            "size": stored.size,
+            "modified_ms": stored.modified_ms,
+        }))
     }
 
     /// Stages any host-workspace paths in a `browser_file_upload` call into the bot's isolated
@@ -911,7 +995,7 @@ impl Relay {
                     workspace_root.insert(resolved)
                 }
             };
-            let (name, bytes) = read_workspace_upload(root, raw).await?;
+            let (name, bytes) = read_workspace_upload(root, raw, None).await?;
             if !seen_names.insert(name.clone()) {
                 return Err(format!(
                     "Cannot upload multiple files with the same file name '{name}' in one call."
@@ -923,21 +1007,7 @@ impl Relay {
             self.boxes
                 .write_file(&self.data, &self.bot, &name, bytes)
                 .await
-                .map_err(|err| match err {
-                    super::FilesError::NotFound => "That file is not in the Browser Box.".into(),
-                    super::FilesError::TooLarge => format!(
-                        "Files in the Browser Box can be at most {} MB.",
-                        super::MAX_FILE_BYTES / (1024 * 1024)
-                    ),
-                    super::FilesError::QuotaExceeded => format!(
-                        "The Browser Box files folder is full (limit {} MB). Delete old files and try again.",
-                        super::MAX_TOTAL_FILES_BYTES / (1024 * 1024)
-                    ),
-                    super::FilesError::InvalidFile => {
-                        "That file name cannot be stored in the Browser Box.".into()
-                    }
-                    super::FilesError::Unavailable(why) => why,
-                })?;
+                .map_err(files_error_message)?;
             paths[idx] = Value::String(format!("/files/{name}"));
         }
         Ok(())
@@ -1033,6 +1103,17 @@ impl Relay {
             if let Some(answer) = answer {
                 return self.to_client(&answer(id)).await;
             }
+            if mode == Mode::Box && tool == STAGE_FILE {
+                let reply = match self.stage_workspace_file(&message).await {
+                    Ok(staged) => {
+                        self.boxes.touch(&self.bot);
+                        let text = serde_json::to_string(&staged).unwrap_or_default();
+                        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
+                    }
+                    Err(why) => tool_error(id, &why),
+                };
+                return self.to_client(&reply).await;
+            }
             if mode == Mode::Box
                 && tool == TOTP_CODE
             {
@@ -1065,6 +1146,9 @@ impl Relay {
             };
             if held || self.upstream.as_ref().is_some_and(|up| up.mode != mode) {
                 return true; // Nobody would hear why it was refused: dropped.
+            }
+            if message["params"]["name"] == STAGE_FILE {
+                return true;
             }
             if mode == Mode::Box
                 && message["params"]["name"] == FILE_UPLOAD
@@ -1257,22 +1341,44 @@ impl Relay {
     }
 }
 
+fn files_error_message(err: super::FilesError) -> String {
+    match err {
+        super::FilesError::NotFound => "That file is not in the Browser Box.".into(),
+        super::FilesError::TooLarge => format!(
+            "Files in the Browser Box can be at most {} MB.",
+            super::MAX_FILE_BYTES / (1024 * 1024)
+        ),
+        super::FilesError::QuotaExceeded => format!(
+            "The Browser Box files folder is full (limit {} MB). Delete old files and try again.",
+            super::MAX_TOTAL_FILES_BYTES / (1024 * 1024)
+        ),
+        super::FilesError::InvalidFile => {
+            "That file name cannot be stored in the Browser Box.".into()
+        }
+        super::FilesError::Unavailable(why) => why,
+    }
+}
+
 /// Validates and reads a host file inside `workspace_root` for staging into Browser Box `/files`.
 /// Returns `(safe_filename, bytes)` on success, or a clear user-facing error message.
 async fn read_workspace_upload(
     workspace_root: &Path,
     raw_path: &str,
+    dest_name: Option<String>,
 ) -> Result<(String, Vec<u8>), String> {
     let workspace_root = workspace_root.to_path_buf();
     let raw_path = raw_path.to_string();
-    tokio::task::spawn_blocking(move || read_workspace_upload_blocking(&workspace_root, &raw_path))
-        .await
-        .map_err(|_| "Cannot upload file: host file reader task failed.".to_string())?
+    tokio::task::spawn_blocking(move || {
+        read_workspace_upload_blocking(&workspace_root, &raw_path, dest_name.as_deref())
+    })
+    .await
+    .map_err(|_| "Cannot upload file: host file reader task failed.".to_string())?
 }
 
 fn read_workspace_upload_blocking(
     workspace_root: &Path,
     raw_path: &str,
+    dest_name: Option<&str>,
 ) -> Result<(String, Vec<u8>), String> {
     if raw_path.is_empty() || raw_path.as_bytes().contains(&0) {
         return Err("Cannot upload file: path is empty or invalid.".into());
@@ -1313,14 +1419,24 @@ fn read_workspace_upload_blocking(
             super::MAX_FILE_BYTES / (1024 * 1024)
         ));
     }
-    let name = canonical_file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| super::valid_box_filename(n))
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            format!("Cannot upload '{raw_path}': file name is not valid for the Browser Box.")
-        })?;
+    let name = match dest_name {
+        Some(custom) => {
+            if !super::valid_box_filename(custom) {
+                return Err(format!(
+                    "Cannot stage '{raw_path}': destination file name '{custom}' is not valid for the Browser Box."
+                ));
+            }
+            custom.to_owned()
+        }
+        None => canonical_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| super::valid_box_filename(n))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                format!("Cannot upload '{raw_path}': file name is not valid for the Browser Box.")
+            })?,
+    };
 
     let mut file = fs::File::open(&canonical_file).map_err(|_| {
         format!("Cannot upload '{raw_path}': could not open file.")

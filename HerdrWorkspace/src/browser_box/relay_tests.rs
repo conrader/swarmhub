@@ -1769,6 +1769,204 @@ async fn upload_rejects_traversal_in_files_path_non_strings_and_duplicate_basena
     );
 }
 
+fn stage_call(id: u64, path: &str, name: Option<&str>) -> Value {
+    let mut args = json!({ "path": path });
+    if let Some(name) = name {
+        args["name"] = json!(name);
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_stage_file",
+            "arguments": args
+        }
+    })
+}
+
+#[tokio::test]
+async fn stage_file_copies_workspace_file_with_default_and_custom_name() {
+    let r = rig("relay-stage-ok").await;
+    let bot_ws = set_test_workspace(&r, "relay-stage-ok");
+    let sub_dir = bot_ws.join("exports");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let default_src = sub_dir.join("report.pdf");
+    fs::write(&default_src, b"%PDF-1.7-stage-default").unwrap();
+    let custom_src = bot_ws.join("raw-data.txt");
+    fs::write(&custom_src, b"custom-payload-bytes").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Default destination filename (relative path).
+    c.send(stage_call(2, "exports/report.pdf", None)).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 2);
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    let body: Value = serde_json::from_str(text_of(&reply)).unwrap();
+    assert_eq!(body["name"], "report.pdf");
+    assert_eq!(body["path"], "/files/report.pdf");
+    assert_eq!(body["size"].as_u64(), Some(b"%PDF-1.7-stage-default".len() as u64));
+    assert!(body["modified_ms"].as_i64().is_some(), "{body}");
+    assert_eq!(
+        r.boxes
+            .read_file(&r.data(), "relay-stage-ok", "report.pdf")
+            .await
+            .unwrap(),
+        b"%PDF-1.7-stage-default"
+    );
+
+    // Custom destination filename (absolute path inside bot workspace).
+    c.send(stage_call(
+        3,
+        custom_src.to_str().unwrap(),
+        Some("invoice-2026.txt"),
+    ))
+    .await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 3);
+    assert!(reply["result"].get("isError").is_none(), "{reply}");
+    let body: Value = serde_json::from_str(text_of(&reply)).unwrap();
+    assert_eq!(body["name"], "invoice-2026.txt");
+    assert_eq!(body["path"], "/files/invoice-2026.txt");
+    assert_eq!(body["size"].as_u64(), Some(b"custom-payload-bytes".len() as u64));
+    assert!(body["modified_ms"].as_i64().is_some(), "{body}");
+    assert_eq!(
+        r.boxes
+            .read_file(&r.data(), "relay-stage-ok", "invoice-2026.txt")
+            .await
+            .unwrap(),
+        b"custom-payload-bytes"
+    );
+
+    // Handled locally in the relay: never forwards tools/call or starts the browser container.
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+    assert_eq!(r.runs("relay-stage-ok"), 0);
+}
+
+#[tokio::test]
+async fn stage_file_rejects_paths_outside_workspace_and_escaping_symlinks() {
+    let r = rig("relay-stage-outside").await;
+    let bot_ws = set_test_workspace(&r, "relay-stage-outside");
+    let other_ws = r.dir.path().join("workspaces").join("other-bot");
+    fs::create_dir_all(&other_ws).unwrap();
+    let other_file = other_ws.join("escape.txt");
+    fs::write(&other_file, b"other-secret").unwrap();
+
+    let outside = r.dir.path().join("outside-secret.txt");
+    fs::write(&outside, b"top-secret").unwrap();
+    let symlink_escape = bot_ws.join("escape-link.txt");
+    std::os::unix::fs::symlink(&outside, &symlink_escape).unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    let cases = vec![
+        "../other-bot/escape.txt".to_string(),
+        other_file.to_str().unwrap().to_string(),
+        "/etc/passwd".to_string(),
+        "escape-link.txt".to_string(),
+        symlink_escape.to_str().unwrap().to_string(),
+    ];
+    for (idx, bad_path) in cases.iter().enumerate() {
+        let id = 10 + idx as u64;
+        c.send(stage_call(id, bad_path, None)).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{bad_path}: {reply}");
+        assert!(
+            text_of(&reply).contains("inside your own workspace"),
+            "{bad_path}: {reply}"
+        );
+    }
+
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "rejected stage calls must never write to /files: {log}"
+    );
+}
+
+#[tokio::test]
+async fn stage_file_rejects_invalid_destination_filenames() {
+    let r = rig("relay-stage-badname").await;
+    let bot_ws = set_test_workspace(&r, "relay-stage-badname");
+    fs::write(bot_ws.join("good.txt"), b"ok").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    for (idx, bad_name) in [
+        "../bad",
+        "",
+        "   ",
+        "sub/file.txt",
+        r"sub\file.txt",
+        ".",
+        "..",
+        ".swarmhub-tmp-123",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = 20 + idx as u64;
+        c.send(stage_call(id, "good.txt", Some(bad_name))).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{bad_name:?}: {reply}");
+        assert!(text_of(&reply).contains("not valid"), "{bad_name:?}: {reply}");
+    }
+
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "rejected destination names must never write to /files: {log}"
+    );
+}
+
+#[tokio::test]
+async fn stage_file_is_refused_in_chrome_mode_and_listed_in_tools() {
+    let r = rig("relay-stage-chrome").await;
+    let bot_ws = set_test_workspace(&r, "relay-stage-chrome");
+    fs::write(bot_ws.join("doc.txt"), b"hello").unwrap();
+
+    r.set_mode(Mode::Chrome);
+    let _chrome = r.chrome_connects();
+    let mut c = r.open().await;
+    c.start().await;
+
+    c.send(stage_call(2, "doc.txt", None)).await;
+    assert_eq!(c.recv().await, tool_error(&json!(2), NO_STAGE_CHROME));
+    assert_eq!(r.chrome_spawns(), 0);
+    assert_eq!(r.runs("relay-stage-chrome"), 0);
+
+    // Confirm browser_stage_file appears in tools/list from both KNOWN_TOOLS and live responses.
+    let known = with_take_back(serde_json::from_str(KNOWN_TOOLS).unwrap());
+    let known_names: Vec<&str> = known["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        known_names.iter().filter(|&&n| n == STAGE_FILE).count(),
+        1,
+        "{known_names:?}"
+    );
+    let live = with_take_back(json!({"tools":[{"name":"fake_tool"}]}));
+    assert!(
+        live["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == STAGE_FILE),
+        "{live}"
+    );
+}
+
 /// Inserts a helper launch row linked to `parent_key`, optionally marking it as a `--review` helper.
 fn insert_helper(
     history: &crate::history::History,

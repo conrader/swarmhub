@@ -1190,6 +1190,34 @@
    }
   },
   {
+   "name": "browser_stage_file",
+   "description": "Copy a regular file from your own workspace folder into persistent Browser Box storage (/files/<name>) with proper ownership and quota enforcement. Returns JSON with name, /files/<name> path, size in bytes, and modified_ms so the file can be reused by browser_file_upload, browser_drop, or across multiple forms without raw docker cp.",
+   "inputSchema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string",
+      "description": "Path to a regular file inside your own workspace folder (absolute or relative to your workspace root)."
+     },
+     "name": {
+      "type": "string",
+      "description": "Optional destination filename inside /files (defaults to the source file's basename; must be a plain filename with no path separators)."
+     }
+    },
+    "required": [
+     "path"
+    ],
+    "additionalProperties": false
+   },
+   "annotations": {
+    "title": "Stage file into Browser Box",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "openWorldHint": false
+   }
+  },
+  {
    "name": "browser_screen_snapshot",
    "description": "Capture a screenshot of the full Browser Box X11 desktop (1280x800), including Chrome's address bar, tabs, and native Chrome UI popups (such as 'Save password?', 'Update password', permission prompts, translate, autofill, or OAuth dialogs) that browser_take_screenshot cannot see. Returns a PNG image and a summary of any open Chrome popup/dialog windows.",
    "inputSchema": {
