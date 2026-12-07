@@ -1077,11 +1077,17 @@ fn end_unanswered(ctx: &Ctx<'_>, about: &Message, why: Option<&str>) -> rusqlite
     );
     let kind = word(&about.kind);
     let limit = if about.kind == "ask" {
-        about.deadline_ms.zip(about.delivered_ms)
-            .map_or(ctx.set.ask_seconds, |(end, start)| (end - start).max(0) as u64 / 1000)
+        about
+            .deadline_ms
+            .zip(about.delivered_ms)
+            .filter(|&(end, start)| end > start)
+            .map_or(ctx.set.ask_seconds, |(end, start)| ((end - start) as u64 / 1000).max(1))
     } else {
-        about.deadline_ms.zip(about.delivered_ms)
-            .map_or(ctx.set.handoff_accept_seconds, |(end, start)| (end - start).max(0) as u64 / 1000)
+        about
+            .deadline_ms
+            .zip(about.delivered_ms)
+            .filter(|&(end, start)| end > start)
+            .map_or(ctx.set.handoff_accept_seconds, |(end, start)| ((end - start) as u64 / 1000).max(1))
     };
     let line = match (why, about.kind.as_str()) {
         (Some(why), _) => format!("{from}'s {kind} #{} did not reach {to}: {why}", about.id),
@@ -3190,11 +3196,16 @@ mod tests {
     #[test]
     fn handoff_grace_requires_current_work_and_ends_at_ten_minutes() {
         for (observed, until) in [(true, 600_000), (false, 300_000)] {
-            let (_dir, history) = testing::journal(&["A", "B"]);
+            let (_dir, history) = testing::journal(&["A", "B", "C"]);
             let set = Settings::default();
             let key = testing::session(&history, "B", "t1");
             let id = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Audit").unwrap();
             type_into(&history, "B", &key, "t1", T0, &set);
+            // A queued follow-up task and an earlier turn's reply do not cancel the hand-off's busy lease,
+            // while the 10-minute cap (or going idle) still expires it normally.
+            let _behind = sent(&history, T0 + 30_000, &set, "C", Kind::Ask, "B", "Follow-up").unwrap();
+            type_into(&history, "B", &key, "t1", T0 + 30_000, &set);
+            replied(&history, "B", &key, "Earlier turn done", T0 + 60_000, &set);
             for age in [299_999, 300_000, 599_999, 600_000] {
                 testing::at(&history, T0 + age, &set, |ctx| {
                     super::super::desk::observe_handoff(ctx, "b-id", observed.then_some(key.as_str()))?;

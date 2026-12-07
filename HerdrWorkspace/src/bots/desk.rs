@@ -542,7 +542,7 @@ pub(super) fn observe_handoff(
     )?;
     if let Some(key) = working_launch {
         ctx.db.execute(
-            "INSERT OR REPLACE INTO bot_handoff_busy(message,until_ms)
+            "INSERT INTO bot_handoff_busy(message,until_ms)
              SELECT m.id,min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE m.delivered_ms+?5 END,?3+10000)
              FROM bot_messages m JOIN bot_outbox o ON o.message=m.id AND o.cause='message' AND o.state='typed'
              JOIN journal t ON t.id=o.task JOIN journal l ON l.launch_key=?2
@@ -550,7 +550,8 @@ pub(super) fn observe_handoff(
                AND m.delivered_ms<=?3 AND m.deadline_ms IS NOT NULL
                AND t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
                AND min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE m.delivered_ms+?5 END,?3+10000)>m.deadline_ms
-               AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND NOT sleeping)",
+               AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND NOT sleeping)
+             ON CONFLICT(message) DO UPDATE SET until_ms=excluded.until_ms",
             params![bot, key, ctx.now, ASK_BUSY_CAP_MS, HANDOFF_BUSY_CAP_MS],
         )?;
     }
