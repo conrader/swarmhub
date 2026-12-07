@@ -609,11 +609,19 @@ pub(super) fn ended_unanswered<'a>(
         else {
             continue;
         };
-        let task: i64 = latest_task.query_row(
-            params![launch, core_id, agent.address, agent.created_ms],
-            |row| row.get(0),
-        )?;
-        let has_reply: bool = answered.query_row(params![key, task], |row| row.get(0))?;
+        let Some(task): Option<i64> = latest_task
+            .query_row(
+                params![launch, core_id, agent.address, agent.created_ms],
+                |row| row.get(0),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        let has_reply: bool = answered
+            .query_row(params![key, task], |row| row.get(0))
+            .optional()?
+            .unwrap_or(false);
         if !has_reply {
             ended.push((agent, task));
         }

@@ -319,9 +319,14 @@ pub(crate) async fn stop_answered(w: &Workspace) {
         crate::history::now()
             .saturating_sub(i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX))
     };
-    if let Ok(ended) = record::ended_unanswered(&w.history, &hello.core.id, &agents) {
-        for (helper, task) in ended {
-            save_closed_output(w, helper, task).await;
+    match record::ended_unanswered(&w.history, &hello.core.id, &agents) {
+        Ok(ended) => {
+            for (helper, task) in ended {
+                save_closed_output(w, helper, task).await;
+            }
+        }
+        Err(error) => {
+            eprintln!("Could not check ended helpers for unsaved output: {error:?}");
         }
     }
     if let Err(error) = crate::bots::helper_followups::check(&w.history, &hello.core.id, &agents, followups) {
