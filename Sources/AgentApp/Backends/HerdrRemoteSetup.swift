@@ -703,18 +703,15 @@ enum HerdrRemoteSetup {
             fi
             if [ -z "$existing" ]; then
                 env_line=$(systemctl --user show "$unit_name" -p Environment --value 2>/dev/null || true)
-                existing=$(
-                    set -f
-                    val=""
-                    for token in $env_line; do
-                        case "$token" in
-                            SWARMHUB_REMOTE_HOSTS=*)
-                                val="${token#SWARMHUB_REMOTE_HOSTS=}"
-                                ;;
-                        esac
-                    done
-                    printf '%s' "$val"
-                )
+                set -f
+                for token in $env_line; do
+                    case "$token" in
+                        SWARMHUB_REMOTE_HOSTS=*)
+                            existing="${token#SWARMHUB_REMOTE_HOSTS=}"
+                            ;;
+                    esac
+                done
+                set +f
             fi
             merged=$(merge_hosts "$existing" "$host")
             mkdir -p "$dropin_dir"
