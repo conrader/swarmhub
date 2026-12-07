@@ -67,6 +67,7 @@ struct InfoPanel: View {
     @ViewBuilder private var panelContent: some View {
         switch store.visibleInfoTab(for: bot) {
         case .overview: overview.id(bot.id)
+        case .todos: BotTodosPanel(bot: bot).id(bot.id)
         case .approvals:
             let server = store.herdrServer(for: bot)
             VStack(alignment: .leading, spacing: 12) {

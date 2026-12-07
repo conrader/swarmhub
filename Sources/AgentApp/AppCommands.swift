@@ -4,14 +4,14 @@ import SwiftUI
 /// The agent panel's tabs in bar order. Members are at the bottom of Overview; `AppCommand.members` (⌘5) opens
 /// Overview so the old shortcut still lands on them.
 enum AgentInfoTab: String, CaseIterable {
-    case overview = "Overview", approvals = "Approvals", routines = "Routines", model = "Model", team = "Team", skills = "Skills", media = "Media", desktop = "Desktop"
+    case overview = "Overview", todos = "Todos", approvals = "Approvals", routines = "Routines", model = "Model", team = "Team", skills = "Skills", media = "Media", desktop = "Desktop"
 }
 
 /// Menu items, the quick switcher and the shortcut reference share the same actions and bindings.
 enum AppCommand: String, CaseIterable, Identifiable {
     case settings, newAgent, newGroup, importTemplate, quickSwitcher, activity
     case toggleSidebar, toggleInfo, hiddenChats
-    case overview, media, members, model, team, routines, skills
+    case overview, todos, media, members, model, team, routines, skills
     case previousChat, nextChat, agentSettings, stopResponse, keyboardShortcuts
 
     var id: Self { self }
@@ -27,6 +27,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .toggleInfo: "Show or Hide Details"
         case .hiddenChats: "Show or Hide Hidden Chats"
         case .overview: "Overview"
+        case .todos: "Todos"
         case .media: "Media"
         case .members: "Members"
         case .team: "Team"
@@ -50,6 +51,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .activity: "list.bullet.rectangle"
         case .toggleSidebar: "sidebar.left"
         case .toggleInfo, .overview: "info.circle"
+        case .todos: AgentInfoTab.todos.symbol
         case .hiddenChats: "eye.slash"
         case .media: "photo.on.rectangle"
         case .team: AgentInfoTab.team.symbol
@@ -66,7 +68,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         switch self {
         case .settings, .keyboardShortcuts: "App"
         case .newAgent, .newGroup, .importTemplate: "File"
-        case .toggleSidebar, .toggleInfo, .hiddenChats, .overview, .media, .members, .model, .team, .routines, .skills: "View"
+        case .toggleSidebar, .toggleInfo, .hiddenChats, .overview, .todos, .media, .members, .model, .team, .routines, .skills: "View"
         case .quickSwitcher, .activity, .previousChat, .nextChat: "Navigate"
         case .agentSettings, .stopResponse: "Chat"
         }
@@ -82,6 +84,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
         case .toggleInfo: "i"
         case .hiddenChats: "h"
         case .overview: "1"
+        case .todos: "4"
         case .media: "3"
         case .members: "5"
         case .team: "2"
@@ -115,6 +118,7 @@ enum AppCommand: String, CaseIterable, Identifiable {
     var infoTab: AgentInfoTab? {
         switch self {
         case .overview: .overview
+        case .todos: .todos
         case .media: .media
         case .members: .overview
         case .team: .team
@@ -131,6 +135,12 @@ enum AppCommand: String, CaseIterable, Identifiable {
               store.editingBot == nil, store.modalErrorMessage == nil else { return false }
         switch self {
         case .agentSettings: return store.selectedGroup == nil && store.selectedBot != nil
+        case .todos:
+            if let group = store.selectedGroup {
+                return store.members(of: group).contains { $0.backend == .herdr }
+            }
+            guard let bot = store.selectedBot else { return false }
+            return store.infoTabs(for: bot).contains(.todos)
         case .overview, .media, .model, .team, .routines, .skills:
             guard store.selectedGroup == nil, let bot = store.selectedBot, let tab = infoTab else { return false }
             return store.infoTabs(for: bot).contains(tab)
@@ -219,6 +229,7 @@ struct AppCommands: Commands {
             command(.hiddenChats)
             Menu("Details") {
                 command(.overview)
+                command(.todos)
                 command(.model)
                 command(.team)
                 command(.routines)

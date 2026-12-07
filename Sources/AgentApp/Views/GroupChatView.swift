@@ -91,7 +91,10 @@ struct GroupChatView: View {
                                      send: { send() }, stop: { store.stop(group) }, attach: { intake.attach($0, store: store) },
                                      pasteImage: { data, name in if let item = store.prepareAttachment(imageData: data, name: name) { intake.items.append(item) } },
                                      reading: intake.reading, cancelReading: intake.cancel, removeAttachment: { intake.remove($0, store: store) },
-                                     mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)), isGroupChat: true, wantsFocus: store.composerFocus == group.id, tookFocus: { store.composerFocus = nil }, recipient: group.name,
+                                     mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)),
+                                     todoMentionItems: store.todoMentionItems(for: group),
+                                     onTodoMentionTrigger: { refreshMissingGroupTodos() },
+                                     isGroupChat: true, wantsFocus: store.composerFocus == group.id, tookFocus: { store.composerFocus = nil }, recipient: group.name,
                                      goalCommand: { store.handleGoalCommand($0, in: group) })
                         }
                     }
@@ -111,6 +114,30 @@ struct GroupChatView: View {
                 intake.attach(files, store: store); return true
             }
             .onChange(of: draft) { _, value in store.drafts.set(value, for: group.id) }
+            .onChange(of: store.pendingComposerInsertion) { _, _ in takePendingInsertion() }
+            .onAppear { takePendingInsertion() }
+            .task(id: group.id) {
+                guard store.launchWorkEnabled else { return }
+                refreshMissingGroupTodos()
+            }
+    }
+
+    private func refreshMissingGroupTodos() {
+        var seen: Set<String> = []
+        let servers = store.members(of: group)
+            .filter { $0.backend == .herdr }
+            .map { store.herdrServer(for: $0) }
+            .filter { seen.insert($0.id).inserted }
+        for server in servers where store.fleetTodosByServer[server.id] == nil {
+            Task { await store.refreshFleetTodos(for: server) }
+        }
+    }
+
+    private func takePendingInsertion() {
+        guard let pending = store.pendingComposerInsertion, pending.conversationID == group.id else { return }
+        draft = TodoMention.insert(pending.text, into: draft)
+        store.pendingComposerInsertion = nil
+        store.composerFocus = group.id
     }
 
     @ViewBuilder private func reviewTray(_ members: [Bot]) -> some View {

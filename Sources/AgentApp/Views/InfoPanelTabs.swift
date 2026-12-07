@@ -5,6 +5,7 @@ extension AgentInfoTab {
         switch self {
         case .approvals: "checkmark.shield"
         case .overview: "info.circle"
+        case .todos: "checklist"
         case .team: "person.2"
         case .model: "cpu"
         case .routines: "clock.arrow.2.circlepath"
@@ -175,7 +176,7 @@ struct MoreInfoSections: View {
             }
             .buttonStyle(.appleSecondary)
             .controlSize(.mini).fixedSize()
-            .help("Model, team, skills and media")
+            .help("Routines, model, team, skills and media")
             .accessibilityLabel(tabs.contains(.overview) ? "Details section" : "More Details sections")
             .accessibilityAddTraits(tabs.contains(selection) ? .isSelected : [])
             .accessibilityValue(tabs.contains(selection) ? selection.rawValue : "")

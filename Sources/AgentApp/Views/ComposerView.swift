@@ -15,8 +15,12 @@ struct ComposerView: View {
     var removeAttachment: ((ChatAttachment) -> Void)? = nil
     /// Bots offered when the user types `@`.
     var mentionMembers: [GroupRouting.Member] = []
+    /// Todo items offered when the user types `#`.
+    var todoMentionItems: [TodoMentionItem] = []
+    var onTodoMentionTrigger: (() -> Void)? = nil
     var isGroupChat = false
     @State var mentionMenu = MentionMenu()
+    @State var todoMentionMenu = TodoMentionMenu()
     /// P22: the manager bot's chat offers the Manage bots menu (each item fills this composer with a plain request).
     var manageActions: [ManageBotsAction] = []; var manage: (ManageBotsAction) -> Void = { _ in }
     /// Request keyboard focus for the editor when the destination opens or its sidebar row is selected again.
@@ -61,6 +65,19 @@ struct ComposerView: View {
         text = GroupRouting.complete(text, with: member.name)
         focused = true
     }
+    var todoSuggestions: [TodoMentionItem] {
+        guard !todoMentionItems.isEmpty, todoMentionMenu.dismissed != text,
+              let query = TodoMention.typedQuery(in: text) else { return [] }
+        return TodoMention.suggestions(for: query, in: todoMentionItems)
+    }
+    private var selectedTodoItem: TodoMentionItem? {
+        todoSuggestions.first { $0.id == todoMentionMenu.active } ?? todoSuggestions.first
+    }
+    private func completeTodo(_ item: TodoMentionItem) {
+        text = TodoMention.complete(text, with: item)
+        todoMentionMenu.reset()
+        focused = true
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !slashMenu.choices(for: text).isEmpty {
@@ -91,6 +108,50 @@ struct ComposerView: View {
                             .background(selected ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
                     }
                 }.padding(4).background(AppColor.card, in: RoundedRectangle(cornerRadius: 9)).overlay(RoundedRectangle(cornerRadius: 9).stroke(AppColor.separator, lineWidth: 0.5)).frame(maxWidth: 260)
+            } else if !todoSuggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(todoSuggestions) { item in
+                        let selected = item.id == selectedTodoItem?.id
+                        Button { completeTodo(item) } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: item.symbol)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(selected ? AnyShapeStyle(AppColor.onAccent) : AnyShapeStyle(.secondary))
+                                    .frame(width: 14, alignment: .center)
+                                    .accessibilityHidden(true)
+                                Text(verbatim: item.token)
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .fixedSize()
+                                Text(verbatim: item.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                if let subtitle = item.subtitle, !subtitle.isEmpty {
+                                    Text(verbatim: subtitle)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(selected ? AnyShapeStyle(AppColor.onAccent.opacity(0.85)) : AnyShapeStyle(.secondary))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("\(item.token) \(item.title)")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .buttonStyle(.plain)
+                        .foregroundStyle(selected ? AnyShapeStyle(AppColor.onAccent) : AnyShapeStyle(.primary))
+                        .background(selected ? AnyShapeStyle(TintShapeStyle()) : AnyShapeStyle(.clear), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(4)
+                .background(AppColor.card, in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(AppColor.separator, lineWidth: 0.5))
+                .frame(maxWidth: 380)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Todo mentions")
+                .accessibilityIdentifier("composer.todoMentions")
             }
             if !attachments.isEmpty || !reading.isEmpty {
                 ScrollView(.horizontal) {
@@ -167,10 +228,13 @@ struct ComposerView: View {
             }
             .onAppear(perform: installEditorMonitor).onDisappear { removeEditorMonitor() }
             .onChange(of: mentionMembers) { removeEditorMonitor(); installEditorMonitor() }
+            .onChange(of: todoMentionItems) { removeEditorMonitor(); installEditorMonitor() }
             .onChange(of: text) { _, draft in
                 mentionMenu.reset()
+                todoMentionMenu.reset()
                 slashMenu.reset()
                 if draft != noticeDraft { commandNotice = nil }
+                if TodoMention.typedQuery(in: draft) != nil { onTodoMentionTrigger?() }
             }
     }
 
@@ -218,13 +282,17 @@ struct ComposerView: View {
                     .accessibilityHint(slashMenu.selection(for: text).map { "Selected " + $0.rawValue + ". Use the arrows to choose, then Tab or Return to insert." } ?? "Type / to list chat commands.")
                     .onKeyPress(.return, phases: .down) { press in
                         if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true || press.modifiers.contains(.shift) { return .ignored }
+                        if let choice = slashMenu.selection(for: text) { insert(choice); return .handled }
                         if let member = selectedMember { complete(member); return .handled }
+                        if let todo = selectedTodoItem { completeTodo(todo); return .handled }
                         if reading.isEmpty { submit() }; return .handled
                     }
                     .onKeyPress(.tab, phases: .down) { press in
                         guard press.modifiers.isEmpty, (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
+                        if let choice = slashMenu.selection(for: text) { insert(choice); return .handled }
                         if let member = selectedMember { complete(member); return .handled }
-                        guard !isStreaming, let line = ComposerSuggestion.tabInsertion(text: text, suggestion: suggestion, menuOpen: !slashMenu.choices(for: text).isEmpty) else { return .ignored }
+                        if let todo = selectedTodoItem { completeTodo(todo); return .handled }
+                        guard !isStreaming, let line = ComposerSuggestion.tabInsertion(text: text, suggestion: suggestion, menuOpen: !slashMenu.choices(for: text).isEmpty || !suggestions.isEmpty || !todoSuggestions.isEmpty) else { return .ignored }
                         text = line
                         return .handled
                     }
@@ -285,6 +353,18 @@ struct ComposerView: View {
                     NSAccessibility.post(element: editor, notification: .announcementRequested,
                                          userInfo: [.announcement: next.name, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
                 case .insert(let selection): if !event.isARepeat { complete(selection) }
+                case .dismiss: break
+                case .unhandled: return event
+                }
+                return nil
+            }
+            if modifiers.isEmpty, let todo = selectedTodoItem {
+                switch todoMentionMenu.handle(key: event.keyCode, choices: todoSuggestions, selected: todo, draft: text) {
+                case .highlight(let next):
+                    NSAccessibility.post(element: editor, notification: .announcementRequested,
+                                         userInfo: [.announcement: "\(next.token) \(next.title)",
+                                                    .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+                case .insert(let selection): if !event.isARepeat { completeTodo(selection) }
                 case .dismiss: break
                 case .unhandled: return event
                 }
