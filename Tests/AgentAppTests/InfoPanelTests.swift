@@ -82,3 +82,30 @@ private func expectSameViewport(_ actual: NSRect, _ expected: NSRect, sourceLoca
     let text = try await recognizedLines(in: image).joined(separator: " ")
     #expect(text.contains("Sonnet") && text.contains("Sol"), "Both model names should fit the minimum chat width: \(text)")
 }
+
+@MainActor @Test func zeroHistoryGrokBotHidesHistoryBannerAndLegacySigns() async throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, backendFactory: { _ in MockBackend() },
+                         keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "CleanBot", title: "Imported from Grok Bot", description: "", backend: .herdr)
+    bot.grokSourceID = "legacy-grok-id"
+    bot.grokHistoryCount = 0
+    store.bots = [bot]
+    store.open(bot)
+    UISmokeProbe.historyHeaders.removeValue(forKey: bot.id)
+    let updater = AppUpdater(environment: ["SWARMHUB_DISABLE_UPDATES": "1"])
+
+    let chatData = try #require(await HeadlessSetup.png(ChatView(bot: bot), store: store, updater: updater,
+                                                        size: NSSize(width: 600, height: 420)))
+    let chatImage = try #require(NSBitmapImageRep(data: chatData)?.cgImage)
+    let chatText = try await recognizedLines(in: chatImage).joined(separator: " ")
+    #expect(UISmokeProbe.historyHeaders[bot.id] == nil, "Zero-history bot should not mount GrokHistoryView")
+    #expect(!chatText.localizedCaseInsensitiveContains("Grok history"), "Unexpected Grok history banner: \(chatText)")
+    #expect(!chatText.localizedCaseInsensitiveContains("Imported from Grok Bot"), "Unexpected legacy subtitle: \(chatText)")
+
+    let infoData = try #require(await HeadlessSetup.png(InfoPanel(bot: bot), store: store, updater: updater,
+                                                        size: NSSize(width: 340, height: 420)))
+    let infoImage = try #require(NSBitmapImageRep(data: infoData)?.cgImage)
+    let infoText = try await recognizedLines(in: infoImage).joined(separator: " ")
+    #expect(!infoText.localizedCaseInsensitiveContains("Imported from Grok Bot"), "Unexpected legacy subtitle in InfoPanel: \(infoText)")
+    #expect(!infoText.localizedCaseInsensitiveContains("No specific description in Grok"), "Unexpected Grok description prompt: \(infoText)")
+}

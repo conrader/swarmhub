@@ -40,7 +40,6 @@ struct GrokHistoryView: View {
                     Text("Grok history").font(.system(size: 12, weight: .semibold))
                     Text("\(count) messages").font(.system(size: 12)).foregroundStyle(.secondary)
                     Spacer()
-                    Text("Imported from Grok Bot").font(.system(size: 11)).foregroundStyle(.tertiary)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             if let bot = store.bots.first(where: { $0.id == handoffBotID }), store.grokHandoffApplies(to: bot) { GrokHandoffLine(bot: bot) }

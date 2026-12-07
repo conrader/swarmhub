@@ -49,7 +49,7 @@ struct ChatView: View {
                 Button { if compact { store.compactPane = store.compactPane == .details ? nil : .details } else { store.showInfo = !(windowVisibility ?? store.showInfo) } } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(bot.name).font(.system(size: 14, weight: .semibold))
-                        if !bot.title.isEmpty, bot.title != Bot.placeholderTitle {
+                        if !Bot.isHiddenTitle(bot.title) {
                             Text(verbatim: bot.title).font(.caption).foregroundStyle(.secondary)
                         }
                     }.lineLimit(1)
@@ -127,11 +127,11 @@ struct ChatView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         ChatTopMarker()
-                        if !viewport.hasEarlier, bot.grokSourceID != nil {
+                        if !viewport.hasEarlier, bot.grokHistoryCount > 0 || viewport.archivePage != nil {
                             GrokHistoryView(bot: bot, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
                                 .id(viewport.archivePage == nil ? 0 : viewport.revision)
                         }
-                        if bot.messages.isEmpty && bot.grokSourceID == nil { ChatWelcome(bot: bot) }
+                        if bot.messages.isEmpty && bot.grokHistoryCount == 0 { ChatWelcome(bot: bot) }
                         if bot.showsReleaseNotesExample, draft.isEmpty {
                             Button("Draft release notes") {
                                 draft = ReleaseNotesExample.prompt

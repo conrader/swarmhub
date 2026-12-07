@@ -55,7 +55,7 @@ extension Bot {
 
         /// `fresh`: ignore the messages' cached snapshots (tests compare the two).
         init(_ b: Bot, fresh: Bool = false) {
-            id = b.id; name = b.name; title = b.title; herdrAgentName = b.herdrAgentName; botDescription = b.botDescription
+            id = b.id; name = b.name; title = Bot.cleanedTitle(b.title); herdrAgentName = b.herdrAgentName; botDescription = b.botDescription
             persona = b.persona; backend = b.backend; avatarName = b.avatarName; unreadCount = b.unreadCount; createdAt = b.createdAt
             messages = fresh ? b.messages.map(ChatMessage.Saved.init) : b.messages.map(\.saved); isHidden = b.isHidden; notificationsEnabled = b.notificationsEnabled
             sessionID = b.sessionID; isDemo = b.isDemo; accentColor = b.accentColor; grokSourceID = b.grokSourceID

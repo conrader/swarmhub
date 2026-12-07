@@ -195,6 +195,17 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
     static let defaultPersona = "You are a thoughtful, capable assistant."
     /// What older versions put under a new bot's name; it says nothing, so it is not shown.
     static let placeholderTitle = "Personal agent"
+    /// Legacy subtitle stamped by older Grok Bot imports; scrubbed on load and never shown.
+    private static let legacyImportedGrokTitle = "Imported from Grok Bot"
+    /// Returns `""` for empty or legacy placeholder titles ("Personal agent", "Imported from Grok Bot"); otherwise returns `title`.
+    static func cleanedTitle(_ title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lowered = trimmed.lowercased()
+        if lowered == placeholderTitle.lowercased() || lowered == legacyImportedGrokTitle.lowercased() { return "" }
+        return title
+    }
+    static func isHiddenTitle(_ title: String) -> Bool { cleanedTitle(title).isEmpty }
     /// The persona as it leaves for the agent. An imported bot's persona came from Grok Bot data and may predate the
     /// current filter, so it goes through `SecretFilter` once more; a persona typed here is sent as written (a
     /// deliberate `token: …` line in it stays).
@@ -211,7 +222,7 @@ final class Bot: ObservableObject, Identifiable, Codable, Hashable {
         let decodedName = try c.decodeIfPresent(String.self, forKey: .name) ?? fallbackName ?? "Bot"
         herdrAgentName = try c.decodeIfPresent(String.self, forKey: .herdrAgentName) ?? HerdrBackend.agentName(botName: decodedName, botID: botID)
         name = decodedName
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "Personal agent"; botDescription = try c.decodeIfPresent(String.self, forKey: .botDescription) ?? ""
+        title = Bot.cleanedTitle(try c.decodeIfPresent(String.self, forKey: .title) ?? ""); botDescription = try c.decodeIfPresent(String.self, forKey: .botDescription) ?? ""
         persona = try c.decodeIfPresent(String.self, forKey: .persona) ?? Bot.defaultPersona
         if savedBackend == "Hermes Agent" || savedBackend == "OpenClaw" {
             needsRetiredBackendMigration = true

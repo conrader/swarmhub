@@ -193,7 +193,7 @@ struct BotEditorFields {
         return fields
     }
     @MainActor init(bot: Bot, store: AppStore) {
-        name = bot.name; title = bot.title; details = bot.botDescription; persona = bot.persona; backend = bot.backend
+        name = bot.name; title = Bot.cleanedTitle(bot.title); details = bot.botDescription; persona = bot.persona; backend = bot.backend
         avatar = AvatarChoice(bot: bot); notifications = bot.notificationsEnabled
         canManage = store.createsHerdrBots(bot)
         originalCanManage = canManage
