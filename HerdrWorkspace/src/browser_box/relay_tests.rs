@@ -1647,3 +1647,73 @@ async fn upload_rejects_oversized_file_directory_and_invalid_name() {
 
     assert!(!r.seen().contains(&"tools/call".to_string()));
 }
+
+#[tokio::test]
+async fn upload_rejects_traversal_in_files_path_non_strings_and_duplicate_basenames() {
+    let r = rig("relay-upload-strict").await;
+    let bot_ws = set_test_workspace(&r, "relay-upload-strict");
+    let dir_a = bot_ws.join("a");
+    let dir_b = bot_ws.join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("dup.pdf"), b"first").unwrap();
+    fs::write(dir_b.join("dup.pdf"), b"second").unwrap();
+
+    let mut c = r.open().await;
+    c.start().await;
+
+    // Traversal under /files/ is rejected on the host before reaching the box.
+    for (idx, bad) in [
+        "/files/../etc/passwd",
+        "/files/sub/file.pdf",
+        "/files/",
+        "/files/.swarmhub-tmp-1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = 10 + idx as u64;
+        c.send(upload_call(id, &[bad])).await;
+        let reply = c.recv().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"]["isError"], true, "{bad}: {reply}");
+        assert!(text_of(&reply).contains("invalid /files/ path"), "{reply}");
+    }
+
+    // Non-string entries in paths are rejected rather than forwarded verbatim.
+    c.send(json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+            "name": "browser_file_upload",
+            "arguments": { "paths": [123] }
+        }
+    }))
+    .await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 20);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("must be a string"), "{reply}");
+
+    // Two host files with the same basename in one call are rejected rather than overwriting each other.
+    c.send(upload_call(21, &["a/dup.pdf", "b/dup.pdf"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 21);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("same file name"), "{reply}");
+
+    // Collision between a /files/ path and a staged host file with the same basename is also rejected.
+    c.send(upload_call(22, &["/files/dup.pdf", "a/dup.pdf"])).await;
+    let reply = c.recv().await;
+    assert_eq!(reply["id"], 22);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(text_of(&reply).contains("same file name"), "{reply}");
+
+    assert!(!r.seen().contains(&"tools/call".to_string()));
+    let log = fs::read_to_string(r.dir.path().join("log")).unwrap_or_default();
+    assert!(
+        !log.lines().any(|l| l.contains(" -- put ")),
+        "rejected uploads must not stage anything: {log}"
+    );
+}

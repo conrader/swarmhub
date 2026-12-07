@@ -9,7 +9,7 @@ use crate::{Workspace, bots::Who};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     fs,
     io::{self, BufRead as _, Read as _, Write as _},
@@ -854,12 +854,21 @@ impl Relay {
             return Ok(());
         };
         let mut staged: Vec<(usize, String, Vec<u8>)> = Vec::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
         let mut workspace_root: Option<PathBuf> = None;
         for (idx, entry) in paths.iter().enumerate() {
             let Some(raw) = entry.as_str() else {
-                continue;
+                return Err("Cannot upload file: each path must be a string.".into());
             };
-            if raw.starts_with("/files/") {
+            if let Some(rest) = raw.strip_prefix("/files/") {
+                if !super::valid_box_filename(rest) {
+                    return Err(format!("Cannot upload '{raw}': invalid /files/ path."));
+                }
+                if !seen_names.insert(rest.to_owned()) {
+                    return Err(format!(
+                        "Cannot upload multiple files with the same file name '{rest}' in one call."
+                    ));
+                }
                 continue;
             }
             let root = match &workspace_root {
@@ -872,6 +881,11 @@ impl Relay {
                 }
             };
             let (name, bytes) = read_workspace_upload(root, raw).await?;
+            if !seen_names.insert(name.clone()) {
+                return Err(format!(
+                    "Cannot upload multiple files with the same file name '{name}' in one call."
+                ));
+            }
             staged.push((idx, name, bytes));
         }
         for (idx, name, bytes) in staged {
