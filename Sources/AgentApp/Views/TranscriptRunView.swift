@@ -148,7 +148,12 @@ final class TranscriptTextView: NSTextView {
     /// selected ranges available to accessibility and paint the same range in every run.
     func highlight(_ selection: NSRange?) {
         let next = selection.flatMap { $0.length > 0 ? $0 : nil }
-        guard next != painted else { return }
+        if next == painted {
+            if next == nil, selectedRange().length > 0 {
+                setSelectedRange(NSRange(location: 0, length: 0))
+            }
+            return
+        }
         if let painted { layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: painted) }
         painted = next
         if let next {
@@ -158,9 +163,16 @@ final class TranscriptTextView: NSTextView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        let modified = !event.modifierFlags.intersection([.command, .shift, .control]).isEmpty
-        guard let selection, let window, selection.reader?.window === window, event.clickCount == 1, !modified else {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard let selection, let window, selection.reader?.window === window,
+              !flags.contains(.command), !flags.contains(.control) else {
             super.mouseDown(with: event)
+            return
+        }
+        if flags.contains(.shift) {
+            if selection.hasText {
+                selection.extend(self, event: event)
+            }
             return
         }
         selection.begin(self, event: event)
