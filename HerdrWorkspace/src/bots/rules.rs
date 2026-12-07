@@ -2061,7 +2061,7 @@ fn wakes_receiver(db: &Connection, message: &Message) -> bool {
         .prepare_cached(
             "SELECT o.state, EXISTS(SELECT 1 FROM bot_outbox_rides r WHERE r.outbox = o.id)
              FROM bot_outbox o
-             WHERE o.message = ?1 AND o.cause IN ('message', 'outcome')
+             WHERE o.message = ?1 AND o.cause IN ('message', 'outcome') AND o.state != 'dropped'
              ORDER BY o.id ASC LIMIT 1",
         )
         .and_then(|mut stmt| {
@@ -2071,12 +2071,7 @@ fn wakes_receiver(db: &Connection, message: &Message) -> bool {
         .ok()
         .flatten();
     if let Some((state, rode)) = outbox {
-        if state == "deferred" || rode {
-            return false;
-        }
-        if state != "dropped" {
-            return true;
-        }
+        return state != "deferred" && !rode;
     }
     match message.kind.as_str() {
         "ask" | "handoff" | "reply" | "decline" => true,
@@ -5095,6 +5090,7 @@ mod tests {
         .unwrap()
         .id;
 
+        let infra_id = testing::bot(&history, "Infra").id;
         let db = history.db().unwrap();
         let all_entries = entries(&db, &Lines { limit: 100, ..Lines::default() }).unwrap();
         let wakes_in_history = |msg_id: i64| -> bool {
@@ -5128,7 +5124,7 @@ mod tests {
         assert!(wakes_in_history(alert_tell), "alert tell should wake receiver");
 
         // Also check /exchanges view for Infra: ask, handoff, alert tell wake; quiet tell does not.
-        let infra_exchanges = exchanges(&db, "infra-id", false).unwrap();
+        let infra_exchanges = exchanges(&db, &infra_id, false).unwrap();
         let exchange_wakes = |msg_id: i64| -> bool {
             infra_exchanges.iter().find(|m| m.id == msg_id).expect("exchange present").wakes
         };
@@ -5143,7 +5139,7 @@ mod tests {
             .unwrap();
         let task: i64 = db
             .query_row(
-                "INSERT INTO journal (core_id,address,created_ms,kind,state,text,at_ms) VALUES ('c','a',1,'task','sent','hi',1) RETURNING id",
+                "INSERT INTO journal (core_id,agent,address,created_ms,kind,state,text,at_ms) VALUES ('c','Infra','a',1,'task','sent','hi',1) RETURNING id",
                 [],
                 |r| r.get(0),
             )
@@ -5151,7 +5147,7 @@ mod tests {
         drop(db);
         testing::at(&history, T0 + 8_000, &set, |ctx| rode(ctx, &[quiet_outbox], None, task));
         let db = history.db().unwrap();
-        let rode_view = exchanges(&db, "infra-id", false)
+        let rode_view = exchanges(&db, &infra_id, false)
             .unwrap()
             .into_iter()
             .find(|m| m.id == quiet_tell)
