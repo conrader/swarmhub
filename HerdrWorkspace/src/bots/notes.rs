@@ -28,8 +28,8 @@ pub(crate) const STILL_WAITING: &str = "If a `choices` card of yours that blocks
 /// is routine, leave a one-line record of it, ask only about the four kinds of thing that need the person, and name a
 /// recommendation on every card (`card_defaults` makes a safe one the default when a deadline has no `default:`).
 pub(crate) const RULINGS: &str = "- Decide routine ambiguities yourself; record each in one line (reply or `mission_note`): \"Decided: WHAT, because WHY; if wrong: COST\". Beyond the yeses above, ask only about the irreversible, security, sending for the person, outward acts (push to main, publish, live servers) or a broken plan.\n";
-/// Fan-out, folded into the helper line: parallelize aggressively up to the bot's helper limit, a worktree each, no stash, a build cap.
-const FAN_OUT: &str = "Parallelize aggressively: split independent tasks across multiple helpers at once (up to your running helper limit), --worktree for code, no git stash, ≤2 release builds/host.";
+/// Fan-out, folded into the helper line: parallelize across multiple helpers, a worktree each, no stash, a build cap.
+const FAN_OUT: &str = "Parallelize: start multiple helpers at once, --worktree for code, no git stash, ≤2 release builds/host.";
 
 pub(crate) const MERGING: &str = "- Before merging to main, run `scripts/release-preflight.sh` if present; if it fails, do not merge: report the failing line, offer a fix. Also run `helper start --review` (max 1/PR: fix FAIL/CONCERNS, no re-review on CONCERNS, re-review only FAIL) and trust only a verdict read with `helper read NAME` (it checks your checkout). The merge still follows your autonomy rules; PASS is not permission to merge.\n\
 - Every `choices` card names `recommended: OPTION`; a blocking one ends with `default: SAFE OPTION` + `deadline: 45m`; unanswered, SwarmHub sends it only if exactly hold|wait|postpone|do nothing|not now [REF], revert|roll back REF, or don't merge|release|publish|deploy|push|send [REF] (REF: #N|vX.Y.Z). When your situation changes (new version, decision made elsewhere), withdraw cards that no longer apply: `bot card withdraw ID WHY`; they close after 24 h unless `bot card keep ID`.\n";
