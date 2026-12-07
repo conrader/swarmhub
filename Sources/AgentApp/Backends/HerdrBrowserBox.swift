@@ -46,13 +46,14 @@ enum BrowserBoxState: Equatable, Sendable {
 
 enum BrowserBox {
     enum Failure: LocalizedError, Equatable {
-        case notOnServer, unknownBot, invalidTicket, importUnsupported
+        case notOnServer, unknownBot, invalidTicket, importUnsupported, filesUnsupported
         var errorDescription: String? {
             switch self {
             case .notOnServer: BrowserBoxState.unavailable.label
             case .unknownBot: BrowserBoxState.unknownBot.label
             case .invalidTicket: "The server sent an invalid screen link."
             case .importUnsupported: "This server’s SwarmHub is too old to import passwords."
+            case .filesUnsupported: "This server’s SwarmHub is too old for Browser Box files."
             }
         }
     }
@@ -274,6 +275,74 @@ extension HerdrClient {
             total += answer.imported ?? part.count
         }
         return total
+    }
+
+    // MARK: Files
+
+    struct BrowserBoxFile: Identifiable, Decodable, Equatable, Sendable {
+        var id: String { name }
+        let name: String
+        let size: Int64
+        let modifiedMs: Int64
+        var modifiedAt: Date { Date(timeIntervalSince1970: Double(modifiedMs) / 1000) }
+    }
+
+    struct BrowserBoxFileList: Decodable, Equatable, Sendable {
+        let files: [BrowserBoxFile]
+        let totalBytes: Int64
+        let maxFileBytes: Int64
+        let maxTotalBytes: Int64
+    }
+
+    private static let boxFileSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "._-")
+        return set
+    }()
+
+    static func encodedBoxFileName(_ name: String) -> String {
+        name.addingPercentEncoding(withAllowedCharacters: boxFileSegmentAllowed) ?? name
+    }
+
+    func browserBoxFiles(bot: UUID) async throws -> BrowserBoxFileList {
+        try await boxCall(
+            request(boxPath(bot, "/files"), method: "GET", body: nil, timeout: 60),
+            missing: .filesUnsupported
+        )
+    }
+
+    func uploadBrowserBoxFile(bot: UUID, name: String, data: Data) async throws -> BrowserBoxFile {
+        let encoded = Self.encodedBoxFileName(name)
+        var req = try request(boxPath(bot, "/files?name=\(encoded)"), method: "POST", body: data, timeout: 180)
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        return try await boxCall(req, missing: .filesUnsupported)
+    }
+
+    func downloadBrowserBoxFile(bot: UUID, name: String) async throws -> Data {
+        let encoded = Self.encodedBoxFileName(name)
+        let (data, status) = try await raw(request(boxPath(bot, "/files/\(encoded)"), method: "GET", body: nil, timeout: 180))
+        if status == 404 {
+            if let problem = try? JSONDecoder().decode(BoxProblem.self, from: data) {
+                throw Failure.http(404, problem.error)
+            }
+            throw BrowserBox.Failure.filesUnsupported
+        }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        return data
+    }
+
+    func deleteBrowserBoxFile(bot: UUID, name: String) async throws {
+        struct Deleted: Decodable { let deleted: Bool? }
+        let encoded = Self.encodedBoxFileName(name)
+        let (data, status) = try await raw(request(boxPath(bot, "/files/\(encoded)"), method: "DELETE", body: nil, timeout: 60))
+        if status == 404 {
+            if let problem = try? JSONDecoder().decode(BoxProblem.self, from: data) {
+                throw Failure.http(404, problem.error)
+            }
+            throw BrowserBox.Failure.filesUnsupported
+        }
+        guard (200..<300).contains(status) else { throw Self.failure(status: status, body: data) }
+        _ = try? JSONDecoder().decode(Deleted.self, from: data)
     }
 }
 

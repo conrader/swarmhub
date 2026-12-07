@@ -228,6 +228,17 @@ private struct BrowserBoxWindowStyle: NSViewRepresentable {
     @Published private(set) var inWindow = false
     /// "Jarvis took the browser back.": the bot ended the person's take-over (`desktop::take_back` on the server).
     @Published private(set) var note: String?
+    /// Persistent files stored in the box's `/files` volume (uploads and Chrome downloads).
+    @Published private(set) var files: [HerdrClient.BrowserBoxFile] = []
+    @Published private(set) var filesTotalBytes: Int64 = 0
+    @Published private(set) var filesMaxFileBytes: Int64 = 50 * 1024 * 1024
+    @Published private(set) var filesMaxTotalBytes: Int64 = 512 * 1024 * 1024
+    @Published private(set) var filesSupported = true
+    @Published private(set) var filesLoading = false
+    @Published private(set) var filesBusy: String?
+    @Published var filesProblem: String?
+    @Published var filesNotice: String?
+    private var filesLoadedOnce = false
     /// The holder bot's browser mode and Konrad's Chrome (`BrowserChromeSection`), read with the box's state.
     let chrome = BrowserChromeModel()
     /// Chrome mode: this bot holds the browser and works in Konrad's Chrome, so the box's screen is not opened.
@@ -380,6 +391,98 @@ private struct BrowserBoxWindowStyle: NSViewRepresentable {
         defer { Task { await refreshQuietly() } }
         return try await client().importBrowserPasswords(bot: bot, logins: rows)
     }
+
+    func refreshFilesIfNeeded() async {
+        guard !filesLoadedOnce else { return }
+        await refreshFiles()
+    }
+
+    func refreshFiles() async {
+        guard !filesLoading else { return }
+        filesLoading = true
+        defer { filesLoading = false }
+        do {
+            let list = try await client().browserBoxFiles(bot: bot)
+            files = list.files
+            filesTotalBytes = list.totalBytes
+            filesMaxFileBytes = list.maxFileBytes
+            filesMaxTotalBytes = list.maxTotalBytes
+            filesSupported = true
+            filesProblem = nil
+            filesLoadedOnce = true
+        } catch BrowserBox.Failure.filesUnsupported {
+            filesSupported = false
+            filesProblem = nil
+            filesLoadedOnce = true
+        } catch {
+            filesProblem = error.localizedDescription
+        }
+    }
+
+    func uploadFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        filesProblem = nil
+        filesNotice = nil
+        var uploaded = 0
+        defer { filesBusy = nil }
+        do {
+            let c = try client()
+            for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values.isRegularFile != false else {
+                    filesProblem = "Folders cannot be uploaded directly; choose individual files."
+                    continue
+                }
+                if let size = values.fileSize, Int64(size) > filesMaxFileBytes {
+                    let mb = max(1, filesMaxFileBytes / (1024 * 1024))
+                    filesProblem = "\(url.lastPathComponent) is over the \(mb) MB per-file limit."
+                    continue
+                }
+                let name = url.lastPathComponent
+                filesBusy = "Uploading \(name)…"
+                let data = try Data(contentsOf: url)
+                _ = try await c.uploadBrowserBoxFile(bot: bot, name: name, data: data)
+                uploaded += 1
+            }
+            if uploaded > 0 {
+                filesNotice = uploaded == 1 ? "Uploaded 1 file to /files." : "Uploaded \(uploaded) files to /files."
+            }
+        } catch {
+            filesProblem = error.localizedDescription
+        }
+        await refreshFiles()
+    }
+
+    func downloadFile(_ file: HerdrClient.BrowserBoxFile, to destination: URL) async {
+        filesProblem = nil
+        filesNotice = nil
+        filesBusy = "Downloading \(file.name)…"
+        defer { filesBusy = nil }
+        do {
+            let data = try await client().downloadBrowserBoxFile(bot: bot, name: file.name)
+            try data.write(to: destination, options: .atomic)
+            filesNotice = "Saved \(file.name)."
+        } catch {
+            filesProblem = error.localizedDescription
+        }
+    }
+
+    func deleteFile(_ file: HerdrClient.BrowserBoxFile) async {
+        filesProblem = nil
+        filesNotice = nil
+        filesBusy = "Deleting \(file.name)…"
+        defer { filesBusy = nil }
+        do {
+            try await client().deleteBrowserBoxFile(bot: bot, name: file.name)
+            files.removeAll { $0.name == file.name }
+            filesNotice = "Deleted \(file.name)."
+        } catch {
+            filesProblem = error.localizedDescription
+        }
+        await refreshFiles()
+    }
 }
 
 // MARK: Desktop tab and window
@@ -522,6 +625,9 @@ struct BrowserBoxContent: View {
                 if model.holdsBrowser { BrowserChromeSection(model: chrome) }
                 if !chromeMode { screen }
                 controls
+                if !chromeMode, model.filesSupported {
+                    BrowserBoxFilesCard(model: model, compact: compact)
+                }
                 if let importProblem {
                     Label(importProblem, systemImage: "exclamationmark.circle.fill")
                         .font(.caption).foregroundStyle(.red)
@@ -663,7 +769,7 @@ struct BrowserBoxContent: View {
             }
         }
         if !model.screenReachable, !chromeMode {
-            Text("The screen is shown only when this server is on this Mac or reached over SSH. Start, Stop and passwords still work.")
+            Text("The screen is shown only when this server is on this Mac or reached over SSH. Start, Stop, files and passwords still work.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -806,6 +912,226 @@ struct BrowserBoxContent: View {
             importing = PasswordImport(file: url, rows: rows)
         } catch {
             importProblem = error.localizedDescription
+        }
+    }
+}
+
+// MARK: Browser Box files
+
+struct BrowserBoxFilesCard: View {
+    @ObservedObject var model: BrowserBoxModel
+    let compact: Bool
+    @State private var expanded: Bool
+    @State private var dropTargeted = false
+
+    init(model: BrowserBoxModel, compact: Bool) {
+        self.model = model
+        self.compact = compact
+        _expanded = State(initialValue: !compact)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    if expanded { Task { await model.refreshFiles() } }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Label("Files", systemImage: "folder")
+                            .font(.callout.weight(.medium))
+                        if !model.files.isEmpty {
+                            Text("\(model.files.count)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(AppColor.raised, in: Capsule())
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    chooseFilesToUpload()
+                } label: {
+                    Label("Upload…", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.appleSecondary)
+                .controlSize(.small)
+                .disabled(model.state == nil || model.filesBusy != nil)
+
+                Button {
+                    Task { await model.refreshFiles() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.appleGhost)
+                .controlSize(.small)
+                .disabled(model.filesLoading || model.filesBusy != nil)
+                .help("Refresh Browser Box files")
+                .accessibilityLabel("Refresh Browser Box files")
+            }
+
+            if expanded {
+                if let busy = model.filesBusy {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(busy).font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if model.filesLoading && model.files.isEmpty {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading files…").font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if model.files.isEmpty {
+                    Text("No files yet. Upload files here (or drop them on this box) to use them in Chrome, and Chrome downloads will appear here automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 6) {
+                            ForEach(model.files) { file in
+                                HStack(spacing: 8) {
+                                    Image(systemName: Self.icon(for: file.name))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 16)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(file.name)
+                                            .font(.callout)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text("\(Self.formatBytes(file.size)) · \(file.modifiedAt.formatted(date: .abbreviated, time: .shortened))")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        saveFile(file)
+                                    } label: {
+                                        Image(systemName: "arrow.down.circle")
+                                    }
+                                    .buttonStyle(.appleGhost)
+                                    .controlSize(.small)
+                                    .disabled(model.filesBusy != nil)
+                                    .help("Download \(file.name)")
+                                    .accessibilityLabel("Download \(file.name)")
+
+                                    Button {
+                                        Task { await model.deleteFile(file) }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.appleGhost)
+                                    .controlSize(.small)
+                                    .disabled(model.filesBusy != nil)
+                                    .help("Delete \(file.name)")
+                                    .accessibilityLabel("Delete \(file.name)")
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: compact ? 180 : 150)
+                    Text("Stored in /files (\(Self.formatBytes(model.filesTotalBytes)) of \(Self.formatBytes(model.filesMaxTotalBytes))).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let notice = model.filesNotice {
+                    Text(notice).font(.caption).foregroundStyle(.secondary)
+                }
+                if let problem = model.filesProblem {
+                    Label(problem, systemImage: "exclamationmark.circle.fill")
+                        .font(.caption).foregroundStyle(.red)
+                }
+            }
+        }
+        .appleCard(padding: 10)
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+            handleDrop(providers)
+        }
+        .task(id: model.state) {
+            guard let state = model.state, state != .off, state != .unavailable, state != .unknownBot else { return }
+            await model.refreshFilesIfNeeded()
+        }
+    }
+
+    private func chooseFilesToUpload() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose files to store in this Browser Box (/files)."
+        panel.prompt = "Upload"
+        guard panel.runModal() == .OK else { return }
+        let urls = panel.urls
+        expanded = true
+        Task { await model.uploadFiles(urls) }
+    }
+
+    private func saveFile(_ file: HerdrClient.BrowserBoxFile) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = file.name
+        panel.prompt = "Save"
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        Task { await model.downloadFile(file, to: destination) }
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+        expanded = true
+        Task {
+            var urls: [URL] = []
+            for provider in matching {
+                if let url = await Self.loadFileURL(from: provider) {
+                    urls.append(url)
+                }
+            }
+            if !urls.isEmpty {
+                await model.uploadFiles(urls)
+            }
+        }
+        return true
+    }
+
+    private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private static func icon(for name: String) -> String {
+        switch URL(fileURLWithPath: name).pathExtension.lowercased() {
+        case "pdf": return "doc.richtext"
+        case "png", "jpg", "jpeg", "gif", "webp", "heic", "svg": return "photo"
+        case "csv", "xls", "xlsx": return "tablecells"
+        case "zip", "gz", "tar", "tgz": return "doc.zipper"
+        case "txt", "md", "json", "xml", "log": return "doc.text"
+        default: return "doc"
         }
     }
 }

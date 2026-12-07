@@ -1,13 +1,13 @@
 //! Watching a bot's browser box and taking it over from the workspace. The socket itself is the
 //! desktop relay's (`desktop::upgrade` with a box ticket).
 
-use super::{runtime::Kind, settings};
+use super::{FilesError, runtime::Kind, settings};
 use crate::{ApiError, Workspace, desktop};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -27,6 +27,16 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route(
             "/api/browser-boxes/{bot}/passwords",
             post(import_passwords).layer(DefaultBodyLimit::max(PASSWORDS_BODY)),
+        )
+        .route(
+            "/api/browser-boxes/{bot}/files",
+            get(list_files)
+                .post(upload_file)
+                .layer(DefaultBodyLimit::max(super::MAX_FILE_BYTES)),
+        )
+        .route(
+            "/api/browser-boxes/{bot}/files/{name}",
+            get(download_file).delete(delete_file),
         )
         .route("/api/browser-box", get(server_status).post(server_set))
         .route("/api/browser-box/bot", get(holder).post(give))
@@ -231,6 +241,97 @@ async fn import_passwords(
         }))
         .into_response(),
         Err(why) => (StatusCode::CONFLICT, Json(json!({"error":why}))).into_response(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileUploadQuery {
+    name: String,
+}
+
+fn files_error_response(err: FilesError) -> Response {
+    let (status, message) = match err {
+        FilesError::NotFound => (StatusCode::NOT_FOUND, "That file is not in the Browser Box.".into()),
+        FilesError::TooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Files in the Browser Box can be at most {} MB.",
+                super::MAX_FILE_BYTES / (1024 * 1024)
+            ),
+        ),
+        FilesError::QuotaExceeded => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "The Browser Box files folder is full (limit {} MB). Delete old files and try again.",
+                super::MAX_TOTAL_FILES_BYTES / (1024 * 1024)
+            ),
+        ),
+        FilesError::InvalidFile => (
+            StatusCode::BAD_REQUEST,
+            "That file name cannot be stored in the Browser Box.".into(),
+        ),
+        FilesError::Unavailable(why) => (StatusCode::CONFLICT, why),
+    };
+    (status, Json(json!({"error": message}))).into_response()
+}
+
+async fn list_files(State(w): State<Workspace>, Path(bot): Path<String>) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match super::list_files(&w, &bot).await {
+        Ok(list) => Json(list).into_response(),
+        Err(err) => files_error_response(err),
+    })
+}
+
+async fn upload_file(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+    Query(query): Query<FileUploadQuery>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    if !super::valid_box_filename(&query.name) {
+        return Ok(files_error_response(FilesError::InvalidFile));
+    }
+    Ok(match super::write_file(&w, &bot, &query.name, body.to_vec()).await {
+        Ok(file) => Json(file).into_response(),
+        Err(err) => files_error_response(err),
+    })
+}
+
+async fn download_file(
+    State(w): State<Workspace>,
+    Path((bot, name)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    if !super::valid_box_filename(&name) {
+        return Ok(files_error_response(FilesError::InvalidFile));
+    }
+    Ok(match super::read_file(&w, &bot, &name).await {
+        Ok(data) => {
+            let mut resp = crate::file_download_response(&name, data);
+            resp.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
+        Err(err) => files_error_response(err),
+    })
+}
+
+async fn delete_file(
+    State(w): State<Workspace>,
+    Path((bot, name)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    if !super::valid_box_filename(&name) {
+        return Ok(files_error_response(FilesError::InvalidFile));
+    }
+    Ok(match super::delete_file(&w, &bot, &name).await {
+        Ok(()) => Json(json!({"deleted": true})).into_response(),
+        Err(err) => files_error_response(err),
     })
 }
 

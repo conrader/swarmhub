@@ -19,7 +19,7 @@ RUN npm install -g @playwright/mcp@0.0.86 && npm cache clean --force \
 RUN mkdir -p /etc/opt/chrome/policies/managed /opt/swarmhub \
  && groupadd -g 10001 browser \
  && useradd -u 10001 -g 10001 -m -d /home/browser -s /usr/sbin/nologin browser \
- && install -d -o 10001 -g 10001 -m 0700 /profile
+ && install -d -o 10001 -g 10001 -m 0700 /profile /files
 
 COPY policy.json /etc/opt/chrome/policies/managed/swarmhub.json
 COPY box-init.sh door.mjs cdp-visual.mjs mcp-proxy.mjs /opt/swarmhub/

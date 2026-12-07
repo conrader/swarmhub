@@ -960,6 +960,173 @@ impl Boxes {
         Err("Chrome has not made its password database yet. Open the bot's Desktop once, then import again.".into())
     }
 
+    async fn files_context(
+        &self,
+        data: &Path,
+        bot: &str,
+        record_daemon: bool,
+    ) -> Result<(Runtime, runtime::Owner), FilesError> {
+        runtime::valid_bot(bot).map_err(FilesError::Unavailable)?;
+        if !enabled(data) {
+            return Err(FilesError::Unavailable(OFF.into()));
+        }
+        self.check_present(bot).map_err(FilesError::Unavailable)?;
+        let set = settings(data);
+        let mut runtime = configured_runtime(&self.folders(), &set)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        if record_daemon && (set.runtime.is_none() || set.daemon.is_none()) {
+            let saved = update_settings(data, |latest| {
+                if latest.runtime.is_some() && latest.daemon.is_some() {
+                    return false;
+                }
+                latest.runtime = Some(runtime.kind);
+                latest.daemon = runtime.daemon.clone();
+                true
+            })
+            .map_err(|why| {
+                FilesError::Unavailable(format!("Could not record the browser box daemon: {why}"))
+            })?;
+            if saved.runtime != Some(runtime.kind) || saved.daemon != runtime.daemon {
+                runtime = configured_runtime(&self.folders(), &saved)
+                    .await
+                    .map_err(FilesError::Unavailable)?;
+            }
+        }
+        let owner = runtime::Owner::new(data, bot).map_err(FilesError::Unavailable)?;
+        Ok((runtime, owner))
+    }
+
+    /// Lists regular files stored in the bot's Browser Box `/files` volume.
+    pub(crate) async fn list_files(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+    ) -> Result<BoxFileList, FilesError> {
+        let _setup = setup::lifecycle_guard(data, false)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let (runtime, owner) = self.files_context(data, bot, false).await?;
+        if !runtime
+            .files_volume_exists(&owner)
+            .await
+            .map_err(FilesError::Unavailable)?
+        {
+            return Ok(BoxFileList::empty());
+        }
+        self.image_ready(&runtime)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let out = runtime
+            .exec(runtime.files_op(&owner, &self.image, "list", None))
+            .await
+            .map_err(FilesError::from_helper)?;
+        serde_json::from_str(out.trim())
+            .map_err(|_| FilesError::Unavailable("Could not read the Browser Box file list.".into()))
+    }
+
+    /// Reads one file from the bot's Browser Box `/files` volume as raw bytes.
+    pub(crate) async fn read_file(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        name: &str,
+    ) -> Result<Vec<u8>, FilesError> {
+        if !valid_box_filename(name) {
+            return Err(FilesError::InvalidFile);
+        }
+        let _setup = setup::lifecycle_guard(data, false)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let (runtime, owner) = self.files_context(data, bot, false).await?;
+        if !runtime
+            .files_volume_exists(&owner)
+            .await
+            .map_err(FilesError::Unavailable)?
+        {
+            return Err(FilesError::NotFound);
+        }
+        self.image_ready(&runtime)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        runtime
+            .exec_bytes(runtime.files_op(&owner, &self.image, "get", Some(name)), None)
+            .await
+            .map_err(FilesError::from_helper)
+    }
+
+    /// Uploads (creates or replaces) one file inside the bot's Browser Box `/files` volume.
+    pub(crate) async fn write_file(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<BoxFile, FilesError> {
+        if !valid_box_filename(name) {
+            return Err(FilesError::InvalidFile);
+        }
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(FilesError::TooLarge);
+        }
+        let _setup = setup::lifecycle_guard(data, false)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let (runtime, owner) = self.files_context(data, bot, true).await?;
+        let daemon = runtime
+            .daemon
+            .as_deref()
+            .ok_or_else(|| FilesError::Unavailable(runtime::DAEMON_HINT.into()))?;
+        cleanup::record_volume_daemon(data, bot, daemon).map_err(FilesError::Unavailable)?;
+        self.image_ready(&runtime)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        runtime
+            .ensure_files_volume(&owner)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let out = runtime
+            .exec_with_input(
+                runtime.files_op(&owner, &self.image, "put", Some(name)),
+                bytes,
+            )
+            .await
+            .map_err(FilesError::from_helper)?;
+        serde_json::from_str(out.trim())
+            .map_err(|_| FilesError::Unavailable("Could not save the file in the Browser Box.".into()))
+    }
+
+    /// Deletes one file from the bot's Browser Box `/files` volume.
+    pub(crate) async fn delete_file(
+        self: &Arc<Self>,
+        data: &Path,
+        bot: &str,
+        name: &str,
+    ) -> Result<(), FilesError> {
+        if !valid_box_filename(name) {
+            return Err(FilesError::InvalidFile);
+        }
+        let _setup = setup::lifecycle_guard(data, false)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        let (runtime, owner) = self.files_context(data, bot, false).await?;
+        if !runtime
+            .files_volume_exists(&owner)
+            .await
+            .map_err(FilesError::Unavailable)?
+        {
+            return Err(FilesError::NotFound);
+        }
+        self.image_ready(&runtime)
+            .await
+            .map_err(FilesError::Unavailable)?;
+        runtime
+            .exec(runtime.files_op(&owner, &self.image, "delete", Some(name)))
+            .await
+            .map_err(FilesError::from_helper)?;
+        Ok(())
+    }
+
     pub(crate) async fn stop(&self, data: &Path, bot: &str, remove_volume: bool) -> Result<(), String> {
         runtime::valid_bot(bot)?;
         let lock = self.start_lock(bot);
@@ -1276,6 +1443,60 @@ pub(crate) struct Imported {
     pub updated: usize,
 }
 
+pub(crate) const MAX_FILE_BYTES: usize = 50 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_FILES_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(crate) fn valid_box_filename(name: &str) -> bool {
+    crate::core::valid_filename(name) && !name.starts_with(".swarmhub-tmp-")
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoxFile {
+    pub name: String,
+    pub size: u64,
+    pub modified_ms: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoxFileList {
+    pub files: Vec<BoxFile>,
+    pub total_bytes: u64,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl BoxFileList {
+    pub(crate) fn empty() -> Self {
+        Self {
+            files: Vec::new(),
+            total_bytes: 0,
+            max_file_bytes: MAX_FILE_BYTES as u64,
+            max_total_bytes: MAX_TOTAL_FILES_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FilesError {
+    NotFound,
+    TooLarge,
+    QuotaExceeded,
+    InvalidFile,
+    Unavailable(String),
+}
+
+impl FilesError {
+    fn from_helper(why: String) -> Self {
+        match why.trim() {
+            "NOT_FOUND" => Self::NotFound,
+            "TOO_LARGE" => Self::TooLarge,
+            "QUOTA_EXCEEDED" => Self::QuotaExceeded,
+            "INVALID_FILE" => Self::InvalidFile,
+            _ => Self::Unavailable(why),
+        }
+    }
+}
+
 /// Kept only for its `Drop`, which counts the watcher down.
 pub(crate) struct ViewerHeld(#[allow(dead_code)] Held);
 /// Kept only for its `Drop`, which counts the connection down.
@@ -1297,6 +1518,27 @@ pub(crate) async fn connect(w: &Workspace, bot: &str, service: Service) -> Resul
 
 pub(crate) async fn import_logins(w: &Workspace, bot: &str, logins: &[Login]) -> Result<Imported, String> {
     w.browser_boxes.import_logins(data(w), bot, logins).await
+}
+
+pub(crate) async fn list_files(w: &Workspace, bot: &str) -> Result<BoxFileList, FilesError> {
+    w.browser_boxes.list_files(data(w), bot).await
+}
+
+pub(crate) async fn read_file(w: &Workspace, bot: &str, name: &str) -> Result<Vec<u8>, FilesError> {
+    w.browser_boxes.read_file(data(w), bot, name).await
+}
+
+pub(crate) async fn write_file(
+    w: &Workspace,
+    bot: &str,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<BoxFile, FilesError> {
+    w.browser_boxes.write_file(data(w), bot, name, bytes).await
+}
+
+pub(crate) async fn delete_file(w: &Workspace, bot: &str, name: &str) -> Result<(), FilesError> {
+    w.browser_boxes.delete_file(data(w), bot, name).await
 }
 
 pub(crate) async fn stop(w: &Workspace, bot: &str, remove_volume: bool) -> Result<(), String> {
