@@ -313,7 +313,7 @@ enum HerdrHelperNote {
         Choose easy for small mechanical edits, medium for normal features and fixes, hard for design-heavy or risky work. \
         The server uses the person's helper model choice for this bot or its default for the difficulty. It limits concurrent helpers \
         and stops a helper a short while after it has answered. Check the saved answer before relying on it.
-        Run parallel or background tasks via SwarmHub helpers (not detached shell scripts) so live steps and steering show in the sidebar.
+        Run parallel, background, or longer tasks (coding, builds/tests, deep research, audits) via SwarmHub helpers (not detached shell scripts) so live steps and steering show in the sidebar and your main session stays fast and responsive for chat.
         If an optional helper is unavailable, continue authorized work directly. Ask for a decision only when it blocks the user’s objective.
         """
 }
@@ -363,7 +363,7 @@ extension HerdrClient {
 struct HerdrHelperPolicyDraft: Equatable, Sendable {
     /// Per difficulty; a difficulty with no template is not allowed.
     var tiers: [String: HerdrHelperPolicy.Tier] = [:]
-    var maxRunning = 3
+    var maxRunning = 6
     var stopAfterSeconds = 60
     /// How long a helper may go without answering; nil when the server has no such setting (an older workspace).
     var stopUnansweredSeconds: Int? = nil
