@@ -57,6 +57,7 @@ const HIDDEN: &str = "[answer hidden: could not check it for passwords]";
 /// Tools the box has but the agent is not offered: raw Playwright code could read and pass on anything.
 const NOT_OFFERED: [&str; 1] = ["browser_run_code_unsafe"];
 const REFUSED_TOOL: &str = "This browser tool is not offered here.";
+const FILE_UPLOAD: &str = "browser_file_upload";
 
 /// The extra tool every tool list carries: ending the person's take-over when they ask the bot to go on.
 fn take_back_tool() -> Value {
@@ -832,13 +833,69 @@ impl Relay {
     /// The answer to a call that does not reach Chrome: no uploads, no fallback to the box while Chrome is
     /// offline, and Konrad's Pause.
     fn chrome_gate(&self, tool: &str) -> Option<Answer> {
-        if tool == "browser_file_upload" {
+        if tool == FILE_UPLOAD {
             return refuse_with(chrome::NO_UPLOAD);
         }
         if !self.boxes.chrome.status().connected {
             return refuse_with(chrome::NOT_CONNECTED);
         }
         self.take_over_chrome(tool)
+    }
+
+    /// Stages any host-workspace paths in a `browser_file_upload` call into the bot's isolated
+    /// `/files` volume and rewrites them to `/files/<name>` before forwarding to the Browser Box.
+    async fn stage_upload_paths(&self, message: &mut Value) -> Result<(), String> {
+        let Some(paths) = message
+            .get_mut("params")
+            .and_then(|p| p.get_mut("arguments"))
+            .and_then(|a| a.get_mut("paths"))
+            .and_then(Value::as_array_mut)
+        else {
+            return Ok(());
+        };
+        let mut staged: Vec<(usize, String, Vec<u8>)> = Vec::new();
+        let mut workspace_root: Option<PathBuf> = None;
+        for (idx, entry) in paths.iter().enumerate() {
+            let Some(raw) = entry.as_str() else {
+                continue;
+            };
+            if raw.starts_with("/files/") {
+                continue;
+            }
+            let root = match &workspace_root {
+                Some(root) => root,
+                None => {
+                    let resolved = self.boxes.bot_workspace(&self.bot).ok_or_else(|| {
+                        "Cannot upload from host workspace: bot workspace folder could not be resolved.".to_string()
+                    })?;
+                    workspace_root.insert(resolved)
+                }
+            };
+            let (name, bytes) = read_workspace_upload(root, raw).await?;
+            staged.push((idx, name, bytes));
+        }
+        for (idx, name, bytes) in staged {
+            self.boxes
+                .write_file(&self.data, &self.bot, &name, bytes)
+                .await
+                .map_err(|err| match err {
+                    super::FilesError::NotFound => "That file is not in the Browser Box.".into(),
+                    super::FilesError::TooLarge => format!(
+                        "Files in the Browser Box can be at most {} MB.",
+                        super::MAX_FILE_BYTES / (1024 * 1024)
+                    ),
+                    super::FilesError::QuotaExceeded => format!(
+                        "The Browser Box files folder is full (limit {} MB). Delete old files and try again.",
+                        super::MAX_TOTAL_FILES_BYTES / (1024 * 1024)
+                    ),
+                    super::FilesError::InvalidFile => {
+                        "That file name cannot be stored in the Browser Box.".into()
+                    }
+                    super::FilesError::Unavailable(why) => why,
+                })?;
+            paths[idx] = Value::String(format!("/files/{name}"));
+        }
+        Ok(())
     }
 
     /// Whether the upstream is a Chrome session that no longer holds the endpoint (`ChromeTool::current`).
@@ -851,7 +908,7 @@ impl Relay {
     /// Handles one line from the agent; false ends the session. Only a single JSON object is
     /// relayed, and it goes out re-serialized, so the box sees exactly what was checked here.
     async fn from_client(&mut self, line: &[u8], box_lines: &mut mpsc::Receiver<(u64, Line)>) -> bool {
-        let message: Value = match serde_json::from_slice(line) {
+        let mut message: Value = match serde_json::from_slice(line) {
             Ok(Value::Object(object)) => Value::Object(object),
             Ok(Value::Array(_)) => return self.to_client(&rpc_error(&Value::Null, -32600, "Batches are not supported")).await,
             Ok(_) => return self.to_client(&rpc_error(&Value::Null, -32600, "Invalid Request")).await,
@@ -931,6 +988,12 @@ impl Relay {
             if let Some(answer) = answer {
                 return self.to_client(&answer(id)).await;
             }
+            if mode == Mode::Box
+                && tool == FILE_UPLOAD
+                && let Err(why) = self.stage_upload_paths(&mut message).await
+            {
+                return self.to_client(&tool_error(id, &why)).await;
+            }
             // Its session was ended from outside (a switch away and back, an unpair, a new holder): a new one.
             if self.chrome_session_ended() && !self.drop_upstream(chrome::DISCONNECTED, None).await
             {
@@ -949,6 +1012,12 @@ impl Relay {
             };
             if held || self.upstream.as_ref().is_some_and(|up| up.mode != mode) {
                 return true; // Nobody would hear why it was refused: dropped.
+            }
+            if mode == Mode::Box
+                && message["params"]["name"] == FILE_UPLOAD
+                && self.stage_upload_paths(&mut message).await.is_err()
+            {
+                return true;
             }
         }
         match method.as_str() {
@@ -1120,6 +1189,101 @@ impl Relay {
         }
         Ok(())
     }
+}
+
+/// Validates and reads a host file inside `workspace_root` for staging into Browser Box `/files`.
+/// Returns `(safe_filename, bytes)` on success, or a clear user-facing error message.
+async fn read_workspace_upload(
+    workspace_root: &Path,
+    raw_path: &str,
+) -> Result<(String, Vec<u8>), String> {
+    let workspace_root = workspace_root.to_path_buf();
+    let raw_path = raw_path.to_string();
+    tokio::task::spawn_blocking(move || read_workspace_upload_blocking(&workspace_root, &raw_path))
+        .await
+        .map_err(|_| "Cannot upload file: host file reader task failed.".to_string())?
+}
+
+fn read_workspace_upload_blocking(
+    workspace_root: &Path,
+    raw_path: &str,
+) -> Result<(String, Vec<u8>), String> {
+    if raw_path.is_empty() || raw_path.as_bytes().contains(&0) {
+        return Err("Cannot upload file: path is empty or invalid.".into());
+    }
+    let canonical_root = fs::canonicalize(workspace_root).map_err(|_| {
+        "Cannot upload from host workspace: your workspace folder does not exist.".to_string()
+    })?;
+    let root_meta = fs::metadata(&canonical_root).map_err(|_| {
+        "Cannot upload from host workspace: your workspace folder is not accessible.".to_string()
+    })?;
+    if !root_meta.is_dir() {
+        return Err("Cannot upload from host workspace: your workspace path is not a directory.".into());
+    }
+
+    let candidate = Path::new(raw_path);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canonical_root.join(candidate)
+    };
+    let canonical_file = fs::canonicalize(&resolved).map_err(|_| {
+        format!("Cannot upload '{raw_path}': file not found in your workspace.")
+    })?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err(format!(
+            "Cannot upload '{raw_path}': path must be inside your own workspace folder or /files/."
+        ));
+    }
+    let meta = fs::metadata(&canonical_file).map_err(|_| {
+        format!("Cannot upload '{raw_path}': could not read file metadata.")
+    })?;
+    if !meta.is_file() {
+        return Err(format!("Cannot upload '{raw_path}': path is not a regular file."));
+    }
+    if meta.len() > super::MAX_FILE_BYTES as u64 {
+        return Err(format!(
+            "Cannot upload '{raw_path}': file exceeds the {} MB Browser Box limit.",
+            super::MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let name = canonical_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| super::valid_box_filename(n))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            format!("Cannot upload '{raw_path}': file name is not valid for the Browser Box.")
+        })?;
+
+    let mut file = fs::File::open(&canonical_file).map_err(|_| {
+        format!("Cannot upload '{raw_path}': could not open file.")
+    })?;
+    let opened_meta = file.metadata().map_err(|_| {
+        format!("Cannot upload '{raw_path}': could not read file metadata.")
+    })?;
+    if !opened_meta.is_file() {
+        return Err(format!("Cannot upload '{raw_path}': path is not a regular file."));
+    }
+    if opened_meta.len() > super::MAX_FILE_BYTES as u64 {
+        return Err(format!(
+            "Cannot upload '{raw_path}': file exceeds the {} MB Browser Box limit.",
+            super::MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let limit = super::MAX_FILE_BYTES as u64 + 1;
+    let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(super::MAX_FILE_BYTES));
+    (&mut file)
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("Cannot upload '{raw_path}': could not read file."))?;
+    if bytes.len() > super::MAX_FILE_BYTES {
+        return Err(format!(
+            "Cannot upload '{raw_path}': file exceeds the {} MB Browser Box limit.",
+            super::MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok((name, bytes))
 }
 
 #[cfg(test)]
