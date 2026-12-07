@@ -770,29 +770,32 @@ fn normalize_provider(raw: &str) -> Option<String> {
     })
 }
 
-/// Infers the underlying AI vendor for an Antigravity CLI model ID so cross-AI review checks
-/// compare real model vendors (e.g., Gemini Neon = google vs Claude Opus 5.5 = anthropic).
+/// Infers the underlying AI vendor for an Antigravity CLI model ID or display name so cross-AI
+/// review checks compare real model vendors (e.g. Gemini Neon = google vs Claude Opus 5.5 = anthropic).
+/// Returns `None` (fail-closed) for unrecognized explicit model IDs.
 fn antigravity_model_provider(model: &str) -> Option<String> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.is_empty() || lower == "@provider-default" {
         return None;
     }
-    if lower.starts_with("claude-") || lower.starts_with("anthropic/") {
+    if let Some((prefix, _)) = lower.split_once('/')
+        && let Some(prov) = normalize_provider(prefix)
+    {
+        return Some(prov);
+    }
+    let has_o_series = ["o1", "o3", "o4"].iter().any(|p| {
+        lower.strip_prefix(p).is_some_and(|rest| {
+            rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric()
+        })
+    });
+    if lower.contains("claude") || lower.contains("anthropic") {
         return Some("anthropic".into());
     }
-    if lower.starts_with("gpt-")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-        || lower.starts_with("openai/")
-    {
+    if lower.contains("gpt") || lower.contains("openai") || has_o_series {
         return Some("openai".into());
     }
-    if lower.starts_with("gemini-") || lower.starts_with("google/") {
+    if lower.contains("gemini") || lower.contains("google") {
         return Some("google".into());
-    }
-    if let Some((prefix, _)) = lower.split_once('/') {
-        return normalize_provider(prefix);
     }
     None
 }
@@ -820,9 +823,10 @@ fn effective_provider(
                     return Some("google".into());
                 }
                 crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity) => {
-                    return model
-                        .and_then(antigravity_model_provider)
-                        .or_else(|| Some("google".into()));
+                    return match model {
+                        Some(m) => antigravity_model_provider(m),
+                        None => Some("google".into()),
+                    };
                 }
                 crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::OpenCode) => {
                     if let Some(m) = model {
@@ -987,10 +991,14 @@ fn author_provider(
                     )
             })
         });
-    if is_antigravity_runtime
-        && let Some(provider) = runtime_model.and_then(antigravity_model_provider)
-    {
-        return Ok(Some(provider));
+    if is_antigravity_runtime {
+        let model = runtime_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "@provider-default");
+        return Ok(match model {
+            Some(m) => antigravity_model_provider(m),
+            None => Some("google".into()),
+        });
     }
     if let Some(provider) = parsed_runtime
         .as_ref()
@@ -1636,8 +1644,20 @@ mod tests {
             Some("openai")
         );
         assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("Claude Opus 5.5 (High)"), &templates, &catalog).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
             effective_provider("swarmhub-antigravity", Some("o3-mini"), &templates, &catalog).as_deref(),
             Some("openai")
+        );
+        assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("o3foo"), &templates, &catalog),
+            None
+        );
+        assert_eq!(
+            effective_provider("swarmhub-antigravity", Some("unknown-custom-model"), &templates, &catalog),
+            None
         );
         assert_eq!(
             effective_provider("swarmhub-antigravity", None, &templates, &catalog).as_deref(),
