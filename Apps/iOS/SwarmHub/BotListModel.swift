@@ -152,8 +152,8 @@ enum BotActivity: Equatable, Sendable {
     }
 }
 
-struct BotListSection: Identifiable, Equatable {
-    enum Kind: Equatable { case pinned, section, rest }
+struct BotListSection: Identifiable, Equatable, Sendable {
+    enum Kind: Equatable, Sendable { case pinned, section, rest }
     let id: String
     /// nil: one list with no headers, as the Mac shows while nothing is arranged.
     let title: String?
@@ -211,48 +211,175 @@ enum BotListModel {
 
     // MARK: State
 
+    /// Pre-indexed live agents and active codejob owners from a workspace snapshot: O(B + A) across the list
+    /// instead of scanning every agent for every bot.
+    struct AgentIndex: Sendable {
+        private let byName: [String: Agent]
+        private let bySuffix: [String: Agent]
+        private let workingCodejobOwners: Set<String>
+
+        init(workspace: Workspace?) {
+            guard let workspace else {
+                byName = [:]
+                bySuffix = [:]
+                workingCodejobOwners = []
+                return
+            }
+            var names: [String: Agent] = [:]
+            var suffixes: [String: Agent] = [:]
+            for agent in workspace.agents where agent.state == "live" && agent.parent == nil {
+                if names[agent.name] == nil { names[agent.name] = agent }
+                if let sfx = MobileStore.suffix(agent.name), suffixes[sfx] == nil { suffixes[sfx] = agent }
+            }
+            byName = names
+            bySuffix = suffixes
+            var owners = Set<String>()
+            for job in workspace.codejobs where job.isWorking {
+                owners.insert(job.owner.lowercased())
+            }
+            workingCodejobOwners = owners
+        }
+
+        func liveAgent(of bot: Bot) -> Agent? {
+            if let exact = byName[bot.agentName] { return exact }
+            if let sfx = MobileStore.suffix(bot.agentName) { return bySuffix[sfx] }
+            return nil
+        }
+
+        func hasWorkingCodejob(for botID: String) -> Bool {
+            workingCodejobOwners.contains(botID.lowercased())
+        }
+    }
+
+    /// Precomputed display data for one bot row, so `BotRow.body` never recomputes previews, dates, or activity.
+    struct Row: Identifiable, Equatable, Sendable {
+        let bot: Bot
+        let main: Bool
+        let mission: Mission?
+        let avatar: Avatar
+        let activity: BotActivity
+        let browserBot: Bool
+        let failedSend: Bool
+        let preview: String?
+        let timeText: String?
+
+        var id: String { bot.id }
+    }
+
+    /// Precomputed bot list snapshot derived once per store update.
+    struct Snapshot: Equatable, Sendable {
+        var sections: [BotListSection] = []
+        var rowsByBot: [String: Row] = [:]
+        var activitiesByBot: [String: BotActivity] = [:]
+        var helperRowsByBot: [String: [HelperRow]] = [:]
+        var hasUnread: Bool = false
+    }
+
+    static func snapshot(bots: [Bot], mainBot: String?, browserBot: String?, missions: [String: Mission],
+                         layout: PhoneLayout?, folds: [String: Bool], workspace: Workspace?,
+                         helperLists: [String: HelperList], approvals: [Approvals.Pending],
+                         failedSendBots: Set<String>, avatarProvider: (Bot) -> Avatar,
+                         now: Date = .now, calendar: Calendar = .current) -> Snapshot {
+        let sections = Self.sections(bots, layout: layout, folds: folds)
+        let agentIndex = AgentIndex(workspace: workspace)
+        let approvalAgents = Set(approvals.map(\.agent))
+
+        var rowsByBot: [String: Row] = Dictionary(minimumCapacity: bots.count)
+        var activitiesByBot: [String: BotActivity] = Dictionary(minimumCapacity: bots.count)
+        var helperRowsByBot: [String: [HelperRow]] = [:]
+        var hasUnread = false
+
+        for bot in bots {
+            if bot.unread > 0 { hasUnread = true }
+            let helperList = helperLists[bot.id]
+            let activity = Self.activity(bot, agentIndex: agentIndex, helpers: helperList, approvalAgents: approvalAgents)
+            activitiesByBot[bot.id] = activity
+            if let helperList {
+                let rows = Self.helperRows(helperList, now: now)
+                if !rows.isEmpty { helperRowsByBot[bot.id] = rows }
+            }
+            rowsByBot[bot.id] = Row(
+                bot: bot,
+                main: bot.main || bot.id == mainBot,
+                mission: missions[bot.id],
+                avatar: avatarProvider(bot),
+                activity: activity,
+                browserBot: Self.isBrowserBot(bot, holder: browserBot),
+                failedSend: failedSendBots.contains(bot.id),
+                preview: Self.preview(bot.last),
+                timeText: bot.last.map { Self.listTime($0.atMs, now: now, calendar: calendar) }
+            )
+        }
+
+        return Snapshot(
+            sections: sections,
+            rowsByBot: rowsByBot,
+            activitiesByBot: activitiesByBot,
+            helperRowsByBot: helperRowsByBot,
+            hasUnread: hasUnread
+        )
+    }
+
     /// From the same signals the Mac reads (`isWorking`, `hasActiveCodingAgent`): the agent's status on the server
     /// (working, or starting; blocked is waiting at a question), a tool action waiting for approval, helpers that are
     /// working or owe an answer, and the bot's code jobs that are working.
     static func activity(_ bot: Bot, workspace: Workspace?, helpers: HelperList?, approvals: [Approvals.Pending]) -> BotActivity {
-        let agent = workspace.flatMap { MobileStore.liveAgent(of: bot, in: $0) }
+        activity(bot, agentIndex: AgentIndex(workspace: workspace), helpers: helpers, approvalAgents: Set(approvals.map(\.agent)))
+    }
+
+    static func activity(_ bot: Bot, agentIndex: AgentIndex, helpers: HelperList?, approvalAgents: Set<String>) -> BotActivity {
+        let agent = agentIndex.liveAgent(of: bot)
         if agent?.status?.state == "blocked" { return .waiting }
-        if let agent, approvals.contains(where: { $0.agent == agent.name }) { return .waiting }
+        if let agent, approvalAgents.contains(agent.name) { return .waiting }
         if agent?.status?.state == "working" || (agent?.ready == false) { return .working }
         if let helpers, helpers.helpers.contains(where: { $0.isWorking || ($0.isLive && $0.answered != true) })
             || helpers.threads.contains(where: { $0.state == "working" }) { return .working }
-        if let workspace, workspace.codejobs.contains(where: { $0.isWorking && $0.owner.lowercased() == bot.id.lowercased() }) { return .working }
+        if agentIndex.hasWorkingCodejob(for: bot.id) { return .working }
         return .idle
     }
 
     /// Running helpers and those that finished within `hideAfter` (the Mac sidebar's default five minutes), its
-    /// programs' own sessions first, nested under their parent.
+    /// programs' own sessions first, nested under their parent. O(T) via indexed children and memoized visibility.
     static func helperRows(_ list: HelperList, now: Date, hideAfter: TimeInterval = 300) -> [HelperRow] {
+        let nowMs = now.timeIntervalSince1970 * 1000
+        let hideWindowMs = hideAfter * 1000
         func shown(finished: Bool, at ms: Int64?) -> Bool {
             guard finished else { return true }
             guard let ms, ms > 0 else { return false }
-            return now.timeIntervalSince1970 * 1000 < Double(ms) + hideAfter * 1000
+            return nowMs < Double(ms) + hideWindowMs
         }
         var rows: [HelperRow] = []
         let threads = list.threads
         let ids = Set(threads.map(\.id))
+        var childrenByParent: [String: [HelperList.Thread]] = [:]
+        for thread in threads {
+            childrenByParent[thread.parent, default: []].append(thread)
+        }
+        var visibilityCache: [String: Bool] = Dictionary(minimumCapacity: threads.count)
+        var visiting = Set<String>()
+        func visible(_ thread: HelperList.Thread) -> Bool {
+            if let cached = visibilityCache[thread.id] { return cached }
+            guard visiting.insert(thread.id).inserted else { return false }
+            defer { visiting.remove(thread.id) }
+            let finished = thread.state == "answered" || thread.state == "stopped" || thread.state == "finished"
+            let selfShown = shown(finished: finished, at: thread.completedMs ?? thread.createdMs)
+            let result = selfShown || (childrenByParent[thread.id] ?? []).contains(where: visible)
+            visibilityCache[thread.id] = result
+            return result
+        }
+        var emitted = Set<String>()
         func add(_ thread: HelperList.Thread, depth: Int) {
-            let finished = ["answered", "stopped", "finished"].contains(thread.state)
-            let children = threads.filter { $0.parent == thread.id }
-            let visibleChildren = children.contains { visible($0) }
-            if shown(finished: finished, at: thread.completedMs ?? thread.createdMs) || visibleChildren {
+            guard emitted.insert(thread.id).inserted else { return }
+            let children = childrenByParent[thread.id] ?? []
+            if visible(thread) {
                 rows.append(HelperRow(id: "thread/\(thread.id)", name: thread.taskName ?? thread.name, state: threadLabel(thread.state),
                                       model: thread.model ?? "", working: thread.state == "working", depth: depth, transcript: nil))
             }
             for child in children { add(child, depth: depth + 1) }
         }
-        func visible(_ thread: HelperList.Thread) -> Bool {
-            let finished = ["answered", "stopped", "finished"].contains(thread.state)
-            return shown(finished: finished, at: thread.completedMs ?? thread.createdMs) || threads.contains { $0.parent == thread.id && visible($0) }
-        }
         for root in threads where !ids.contains(root.parent) { add(root, depth: 0) }
         for helper in list.sessions {
-            let finished = helper.showingAnswer || ["finished", "gone"].contains(helper.state)
+            let finished = helper.showingAnswer || helper.state == "finished" || helper.state == "gone"
             guard shown(finished: finished, at: helper.reply?.atMs ?? helper.createdMs) else { continue }
             rows.append(HelperRow(id: "helper/\(helper.address)/\(helper.createdMs)", name: helper.name, state: helper.statusLine,
                                   model: helper.modelLabel ?? helper.model ?? "", working: helper.isWorking, depth: 0,

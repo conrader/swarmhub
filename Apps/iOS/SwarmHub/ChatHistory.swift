@@ -38,7 +38,7 @@ enum MessageDelivery: Codable, Equatable, Sendable {
 
 extension MobileStore {
     struct Chat: Equatable {
-        struct Outgoing: Codable, Equatable {
+        struct Outgoing: Codable, Equatable, Sendable {
             let id: String
             let text: String
             let atMs: Int64

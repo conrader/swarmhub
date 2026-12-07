@@ -45,20 +45,31 @@ final class BotAvatarStageModel {
     /// how far the canvas reaches beyond the container: a hop needs room
     /// above the box; the overscan takes a quarter of the size each side
     private(set) var pad: Double = 32
+    @ObservationIgnored private let membersLock = NSLock()
     @ObservationIgnored private(set) var members: [(model: BotAvatarModel, frame: CGRect)] = []
 
     func register(_ model: BotAvatarModel, frame: CGRect) {
+        // TORVLI: (h) lock-protected for rendersAsynchronously: true on StageCanvas.
+        membersLock.lock()
         if let i = members.firstIndex(where: { $0.model === model }) {
             members[i].frame = frame
         } else {
             members.append((model, frame))
         }
+        membersLock.unlock()
         let w = Double(frame.width)
         let want = max(32.0, (w * (BOT_AVATAR_OVERSCAN - 1) / 2 + BOT_AVATAR_RISE * w + 8).rounded(.up))
         if want > pad { pad = want }
     }
     func unregister(_ model: BotAvatarModel) {
+        membersLock.lock()
         members.removeAll { $0.model === model }
+        membersLock.unlock()
+    }
+    func membersSnapshot() -> [(model: BotAvatarModel, frame: CGRect)] {
+        membersLock.lock()
+        defer { membersLock.unlock() }
+        return members
     }
 }
 
@@ -67,8 +78,9 @@ private struct StageCanvas: View {
     let pad: Double
     var body: some View {
         let frame = BotAvatarClock.shared.frame
-        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { ctx, _ in
-            for m in stage.members {
+        // TORVLI: (g) rasterize off the main thread; stage members and draw state are lock-protected.
+        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: true) { ctx, _ in
+            for m in stage.membersSnapshot() {
                 let size = Double(m.frame.width)
                 let side = size * (BOT_AVATAR_OVERSCAN - 1) / 2
                 var c = ctx

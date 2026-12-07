@@ -14,14 +14,14 @@
 | File | Upstream blob | Here |
 |------|---------------|------|
 | `LICENSE` | `0e9405a2ee75ce720c665c04568fedda3c07906a` | unchanged |
-| `BotAvatar.swift` | `c8f70c4fb2d8b2571dcb0736002acc200f69436a` | patched (d) |
-| `BotAvatarClock.swift` | `45efd1c37d2f33f78f7fd462cf6af460e2d256f8` | patched (a), (c), (e) |
+| `BotAvatar.swift` | `c8f70c4fb2d8b2571dcb0736002acc200f69436a` | patched (d), (g), (h) |
+| `BotAvatarClock.swift` | `45efd1c37d2f33f78f7fd462cf6af460e2d256f8` | patched (a), (c), (e), (h) |
 | `BotAvatarColor.swift` | `864d02443302953928da395c4e578c81b790e3d9` | patched (b) |
-| `BotAvatarDraw.swift` | `91feb934bf84e67cc0cc59781916b6826dce3bc6` | unchanged |
+| `BotAvatarDraw.swift` | `91feb934bf84e67cc0cc59781916b6826dce3bc6` | patched (f), (h) |
 | `BotAvatarEngine.swift` | `2c36ab42cceee37a81c8ea3391486b496369858a` | unchanged |
-| `BotAvatarPlastic.swift` | `8816c12be75ee87aa14cc57fc3a5ce3106e34a5b` | unchanged |
+| `BotAvatarPlastic.swift` | `8816c12be75ee87aa14cc57fc3a5ce3106e34a5b` | patched (h) |
 | `BotAvatarShapes.swift` | `bd02cd6f8eb6d100d6b63de241b80f8ad3f86930` | unchanged |
-| `BotAvatarStage.swift` | `522f2b093104ea666634e015c696728e853442bc` | unchanged |
+| `BotAvatarStage.swift` | `522f2b093104ea666634e015c696728e853442bc` | patched (g), (h) |
 | `BotAvatarTypes.swift` | `475875a4a63fffedc3e6ae12d9b4996b304c0e55` | unchanged |
 
 ## Patches (each marked `// TORVLI:`)
@@ -36,9 +36,25 @@
   at the conversation without a mouse. A changed nonzero `reaction` signal calls the existing `sim.poke()` tap gesture.
   Reduce Motion uses the same gaze's rest pose. The live renderer draws `sim.pose` directly; the engine, motion curves,
   state transitions and renderer are unchanged. Omitting the new props retains upstream behaviour.
-- (e) `BotAvatarClock.swift`: on iOS the `CADisplayLink` gets the same `preferredFrameRateRange` as macOS (24–60,
-  preferred 30), so SwarmHub for iPhone animates its bot list at the Mac's rate instead of up to 120 Hz.
+- (e) `BotAvatarClock.swift`: on iOS the `CADisplayLink` caps `preferredFrameRateRange` to 20–30 Hz (preferred 30), so
+  120 Hz ProMotion iPhones do not promote 40pt list avatars to 60 Hz during scrolling or UI animations.
+- (f) `BotAvatarDraw.swift`: compact `.flat` slice path for small avatars (`box <= 56`, covering 40pt iPhone and Mac
+  sidebar marks): reduces the slice stack from 17 slices / 12 fills (24 with parts) to 5 slices / 4 fills (8 with parts:
+  one 2-slice shadow-back union, mid band, lit edge, and front cap) while keeping full 17-slice fidelity for `box > 56`
+  and `.plastic`/`.crisp`/`.smooth`. Also quantizes `eyePaths` at `* 16` (instead of `* 50`) and raises both `eyePaths`
+  and `mouthPaths` cache caps from 256 to 2048 (`removeAll(keepingCapacity: true)`) to avoid thrashing when multiple
+  bots animate simultaneously.
+- (g) `BotAvatar.swift` and `BotAvatarStage.swift`: attach `.background(GeometryReader { ... })` only when
+  `stage != nil || (props.interactive && props.gaze == nil)`, attach `.contentShape` / `.onTapGesture` /
+  `.simultaneousGesture(DragGesture(...))` only when `props.interactive` is true (avoiding per-row scroll geometry
+  updates and gesture arbitration on List rows), and enable `rendersAsynchronously: true` on `BotAvatarCanvas` and
+  `StageCanvas`.
+- (h) `BotAvatarDraw.swift`, `BotAvatarPlastic.swift`, `BotAvatar.swift`, `BotAvatarStage.swift`, and
+  `BotAvatarClock.swift`: `NSLock` synchronization for global caches (`paletteCache`, `Palette` crisp gradients,
+  `whirlInkCache`, `eyePaths`, `mouthPaths`, `powLuts`), per-avatar `BotAvatarRenderState` and `BotAvatarModel` draw
+  snapshots, `BotAvatarStageModel.members`, and `BotAvatarClock.stats` so asynchronous `Canvas` rasterization is
+  thread-safe alongside main-thread ticks and concurrent canvases.
 
-No further compile fixes were needed (Apple Swift 6.4, macOS 27 SDK, both `swift build` and the swiftc fallback).
+No other patches were needed beyond (a)–(h) above (verified with `swift build` and Xcode iOS builds).
 
 To re-check: `git hash-object Vendor/BotAvatarsKit/Sources/BotAvatarsKit/*.swift Vendor/BotAvatarsKit/LICENSE`.
