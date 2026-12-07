@@ -112,6 +112,7 @@ struct HerdrClient: Sendable {
         /// has. `warm` stays true until a task has reached the agent, and until then the bridge ends it at
         /// `warmEndsMs` for being idle. An older bridge sends none of them.
         var ready: Bool? = nil, warm: Bool? = nil, warmEndsMs: UInt64? = nil
+        var taskId: Int? = nil
         var isLive: Bool { state == "live" }
         var ref: AgentRef { AgentRef(address: address, createdMs: createdMs) }
         /// Running, but its program is not ready for a task yet.
@@ -197,13 +198,19 @@ struct HerdrClient: Sendable {
         var state: String? = nil, detail: String? = nil
         struct Quote: Decodable, Sendable, Equatable { let id: Int }
         var answerTo: Quote?, replyTo: Quote?
+        var replyToId: Int? = nil
+        var replyToExcerpt: String? = nil
+        var replyToIds: [Int]? = nil
+        var answerId: Int? = nil
         var atMs: Int64?
         var codexModel: String?, codexRerouted: Bool?
         var pageId: Int?, pageRevision: Int?
         var memoryProposal: String?
-        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, answerTo, replyTo, atMs, codexModel, codexRerouted }
-        init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil, memoryProposal: String? = nil) {
+        enum CodingKeys: CodingKey { case id, kind, text, state, detail, pageId, pageRevision, memoryProposal, answerTo, replyTo, replyToId, replyToExcerpt, replyToIds, answerId, atMs, codexModel, codexRerouted }
+        init(id: Int, kind: String, text: String, state: String? = nil, detail: String? = nil, memoryProposal: String? = nil,
+             replyToId: Int? = nil, replyToExcerpt: String? = nil, replyToIds: [Int]? = nil, answerId: Int? = nil) {
             self.id = id; self.kind = kind; self.text = text; self.state = state; self.detail = detail; self.memoryProposal = memoryProposal
+            self.replyToId = replyToId; self.replyToExcerpt = replyToExcerpt; self.replyToIds = replyToIds; self.answerId = answerId
         }
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -211,6 +218,10 @@ struct HerdrClient: Sendable {
             text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
             answerTo = try c.decodeIfPresent(Quote.self, forKey: .answerTo)
             replyTo = try c.decodeIfPresent(Quote.self, forKey: .replyTo)
+            replyToId = try? c.decodeIfPresent(Int.self, forKey: .replyToId)
+            replyToExcerpt = try? c.decodeIfPresent(String.self, forKey: .replyToExcerpt)
+            replyToIds = try? c.decodeIfPresent([Int].self, forKey: .replyToIds)
+            answerId = try? c.decodeIfPresent(Int.self, forKey: .answerId)
             atMs = try c.decodeIfPresent(Int64.self, forKey: .atMs)
             codexModel = try c.decodeIfPresent(String.self, forKey: .codexModel)
             codexRerouted = try c.decodeIfPresent(Bool.self, forKey: .codexRerouted)
@@ -253,6 +264,8 @@ struct HerdrClient: Sendable {
         var program: String? = nil
         /// The bridge keeps the message for an agent that is still starting, and types it when the agent is ready.
         var queued = false
+        /// The server's journal task id for the user message that started this turn, when reported.
+        var taskID: Int? = nil
         /// The agent program is still starting when the turn begins: it was launched for it, or is not ready yet.
         var starting: Bool { launched || queued }
     }
@@ -551,12 +564,16 @@ struct HerdrClient: Sendable {
     /// Types `text` into the agent. True when the bridge kept it instead, for an agent that was started ahead of
     /// time and is not ready yet: it is saved there, typed as soon as the agent is ready, and never typed twice.
     @discardableResult func message(_ text: String, to agent: Agent, expectedCore: String? = nil, turnReference: String? = nil) async throws -> Bool {
-        struct Delivery: Decodable { let status: String?; let queued: Bool? }
+        try await sendMessage(text, to: agent, expectedCore: expectedCore, turnReference: turnReference).queued
+    }
+
+    func sendMessage(_ text: String, to agent: Agent, expectedCore: String? = nil, turnReference: String? = nil) async throws -> (queued: Bool, taskID: Int?) {
+        struct Delivery: Decodable { let status: String?; let queued: Bool?; let taskId: Int? }
         var body = ["text": text]
         body["expected_core"] = expectedCore
         body["turn_reference"] = turnReference
         let delivery: Delivery = try await post("/api/agents/\(agent.address)/\(agent.createdMs)/messages", body, sendingTask: true)
-        return delivery.queued == true
+        return (delivery.queued == true, delivery.taskId)
     }
 
     func interrupt(_ agent: Agent) async throws -> StopOutcome {
@@ -700,13 +717,17 @@ struct HerdrClient: Sendable {
     }
 
     func message(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil) async throws -> Bool {
-        guard !files.isEmpty else { return try await message(text, to: agent, expectedCore: core, turnReference: turnReference) }
-        struct Delivery: Decodable { let queued: Bool? }
+        try await sendMessage(text, files: files, to: agent, core: core, turnReference: turnReference).queued
+    }
+
+    func sendMessage(_ text: String, files: [TaskFile], to agent: Agent, core: String, turnReference: String? = nil) async throws -> (queued: Bool, taskID: Int?) {
+        guard !files.isEmpty else { return try await sendMessage(text, to: agent, expectedCore: core, turnReference: turnReference) }
+        struct Delivery: Decodable { let queued: Bool?; let taskId: Int? }
         let path = "/api/agents/\(agent.address)/\(agent.createdMs)/messages/with-files"
         var body = ["text": text, "expected_core": core]
         body["turn_reference"] = turnReference
         let delivery: Delivery = try await postFileTask(path, body, files: files, sendingTask: true)
-        return delivery.queued == true
+        return (delivery.queued == true, delivery.taskId)
     }
 
     func steer(_ turn: Turn, text: String, files: [TaskFile]) async throws {
@@ -890,8 +911,8 @@ struct HerdrClient: Sendable {
             if !files.isEmpty { try Self.validateMessage(body, limit: 12 * 1024) }
             try Task.checkCancellation()
             willSubmit()
-            let queued = try await message(body, files: files, to: agent, core: core, turnReference: wireReference)
-            return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: after, launched: false, steerReference: steerReference, submittedText: body, priorSpendRefusals: agent.spendRefusals ?? 0, afterTool: afterTool, program: current.program(of: agent), queued: queued)
+            let sent = try await sendMessage(body, files: files, to: agent, core: core, turnReference: wireReference)
+            return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: after, launched: false, steerReference: steerReference, submittedText: body, priorSpendRefusals: agent.spendRefusals ?? 0, afterTool: afterTool, program: current.program(of: agent), queued: sent.queued, taskID: sent.taskID)
         }
         status(.starting(program: Self.program(template: template, in: current)))
         try Self.validateMessage(text, limit: Self.firstMessageBudget(instructions: instructions, hasFiles: !files.isEmpty))
@@ -902,7 +923,7 @@ struct HerdrClient: Sendable {
         if agent.openCodeFirstTask == "uncertain" { throw Failure.unconfirmedDelivery }
         if agent.openCodeFirstTask == "not_sent" { throw Failure.notDelivered("OpenCode did not accept the first task.") }
         if agent.firstMessage?.sent == false { throw agent.promptFailure(program: current.program(of: agent)) }
-        return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: 0, launched: true, steerReference: steerReference, submittedText: first, program: current.program(of: agent))
+        return Turn(core: core, address: agent.address, createdMs: agent.createdMs, after: 0, launched: true, steerReference: steerReference, submittedText: first, program: current.program(of: agent), taskID: agent.taskId)
     }
 
     /// Starts this bot's agent from `template` (nil: the first the server can start), on `model` when the template
@@ -979,7 +1000,7 @@ struct HerdrClient: Sendable {
 
     func replyWithActivity(to turn: Turn, quietLimit: Duration = .seconds(45), status: @Sendable (HerdrTurnStatus) -> Void,
                            tool: @Sendable (ToolCall, Bool) -> Void, partial: @Sendable (String) -> Void,
-                           live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?) {
+                           live: @Sendable (LiveNote) -> Void, published: @Sendable (HerdrPublishedResult) -> Void = { _ in }) async throws -> (text: String, tools: Int, ids: [Int], model: (String, RunSummary.ModelSource)?, replyToId: Int?, replyToExcerpt: String?) {
         var follower = HerdrTurnFollower(after: turn.after, afterTool: turn.afterTool, quietLimit: quietLimit,
                                         program: turn.program, starting: turn.starting, submittedText: turn.submittedText)
         follower.priorSpendRefusals = turn.priorSpendRefusals
@@ -994,10 +1015,18 @@ struct HerdrClient: Sendable {
             }
         }
         defer { live(.following(false)) }
-        if following == .stream, let reply = try await streamedReply(to: turn, follower: &follower, emit: emit, live: live) { return (reply, follower.toolCount, follower.replyIDs, follower.replyModel) }
+        if following == .stream, let reply = try await streamedReply(to: turn, follower: &follower, emit: emit, live: live) {
+            return (reply, follower.toolCount, follower.replyIDs, follower.replyModel, turn.taskID, nil)
+        }
         live(.following(false))
-        let reply = try await polledReply(to: turn, follower: &follower, emit: emit)
-        return (reply, follower.toolCount, follower.replyIDs, follower.replyModel)
+        var seenByID: [Int: Item] = [:]
+        let reply = try await polledReply(to: turn, follower: &follower, emit: emit) { rows in
+            for row in rows where row.id > turn.after { seenByID[row.id] = row }
+        }
+        let matched = follower.replyIDs.compactMap { seenByID[$0] }.first { $0.replyToId != nil || $0.replyToExcerpt != nil || $0.answerTo != nil || $0.replyTo != nil }
+        let replyToId = matched?.replyToId ?? matched?.answerTo?.id ?? matched?.replyTo?.id ?? turn.taskID
+        let replyToExcerpt = matched?.replyToExcerpt
+        return (reply, follower.toolCount, follower.replyIDs, follower.replyModel, replyToId, replyToExcerpt)
     }
 
     /// What a turn tells its bot beside the reply: the agent's helpers as the stream reports them, and whether the
@@ -1005,7 +1034,7 @@ struct HerdrClient: Sendable {
     enum LiveNote: Sendable, Equatable { case helpers(Helpers?), following(Bool) }
 
     /// The turn by polling: the saved rows and the reply so far every `pollInterval`, the agent every `agentCheckInterval`.
-    func polledReply(to turn: Turn, follower: inout HerdrTurnFollower, emit: ([HerdrTurnFollower.Step]) -> Void) async throws -> String {
+    func polledReply(to turn: Turn, follower: inout HerdrTurnFollower, emit: ([HerdrTurnFollower.Step]) -> Void, onRows: ([Item]) -> Void = { _ in }) async throws -> String {
         let clock = ContinuousClock()
         var nextAgentCheck = clock.now
         var retryUntil: ContinuousClock.Instant?
@@ -1015,7 +1044,9 @@ struct HerdrClient: Sendable {
         while true {
             do {
                 try Task.checkCancellation()
-                follower.take(rows: try await history(core: turn.core, address: turn.address, createdMs: turn.createdMs))
+                let polledRows = try await history(core: turn.core, address: turn.address, createdMs: turn.createdMs)
+                onRows(polledRows)
+                follower.take(rows: polledRows)
                 // The preview is a convenience: a failed read never ends the turn.
                 if let seen = try? await preview(core: turn.core, address: turn.address, createdMs: turn.createdMs) { follower.take(tools: seen.tools); follower.take(draftText: seen.draft) }
                 // A message steered into the turn is one more task. The agent may answer it within the same reply, or queue
@@ -1032,7 +1063,9 @@ struct HerdrClient: Sendable {
                     let agent = try await workspace().agents.first { $0.address == turn.address && $0.createdMs == turn.createdMs }
                     guard let agent, agent.isLive else {
                         // One more read: the hook may have saved the reply as the session closed.
-                        follower.take(rows: try await history(core: turn.core, address: turn.address, createdMs: turn.createdMs))
+                        let finalRows = try await history(core: turn.core, address: turn.address, createdMs: turn.createdMs)
+                        onRows(finalRows)
+                        follower.take(rows: finalRows)
                         emit(follower.drain())
                         return try follower.ended()
                     }

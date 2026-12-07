@@ -203,6 +203,11 @@ extension AppStore {
                 if owner !== row, activity.current == nil { activity.finish(at: now()) }
                 if activity.total > 0 { owner.activity = activity; chatChanged() }
             case .accepted(let receipt):
+                if let taskID = receipt.taskID,
+                   let userID = assistant.metadata[TurnKey.forUser],
+                   let user = (group as (any Conversation)? ?? bot).messages.first(where: { $0.id.uuidString == userID }) {
+                    user.metadata[Self.herdrTaskIDKey] = Self.herdrTaskIDValue(serverID: receipt.server, taskID: taskID)
+                }
                 if assistant.metadata[GoalKey.attempt] == nil {
                     assistant.deliveryReceipt = receipt
                     saveNow()   // the receipt is what recovers this reply after a crash
@@ -328,6 +333,7 @@ extension AppStore {
             if Task.isCancelled { end = .stoppedByUser; break }
         }
         setSteerAvailable(false, token: token)
+        let firstAssistant = assistant
         let assistant = endTurnParts(assistant, end: end)
         // Acknowledgement can cross the final stream event. Keep the next goal
         // iteration from taking an older snapshot of the objective.
@@ -375,6 +381,16 @@ extension AppStore {
         }
         let waitingForPerson = slot.goalAttempt != nil && herdrWaits(bot).waits
         let outcome = finishTurn(end, assistant: assistant, bot: bot, in: conversation)
+        if outcome.state == .finished, let herdr = activeBackend as? HerdrBackend,
+           let correlation = herdr.takeReplyCorrelation(sessionID: turnSessionID(in: conversation, bot: bot)) {
+            Self.applyHerdrReplyCorrelation(
+                to: firstAssistant,
+                replyToId: correlation.replyToId,
+                replyToExcerpt: correlation.replyToExcerpt,
+                serverID: correlation.serverID,
+                in: conversation.messages
+            )
+        }
         if conversation === bot, isCurrent(token), let attempt = slot.goalAttempt {
             settleGoalTurn(in: bot, attempt: attempt, row: assistant, outcome: outcome, waitingForPerson: waitingForPerson)
         }
@@ -478,5 +494,50 @@ extension AppStore {
     func noteTurnSuccess() {
         clearConnectionNotice()
         turns.failureStreak = 0
+    }
+
+    // MARK: Herdr reply_to correlation
+
+    static let herdrTaskIDKey = "herdrTaskID"
+    static let herdrReplyToExcerptKey = "herdrReplyToExcerpt"
+
+    static func herdrTaskIDValue(serverID: String, taskID: Int) -> String {
+        "\(serverID):\(taskID)"
+    }
+
+    /// Resolves a server `reply_to_id` against `messages` matching `metadata["herdrTaskID"]`
+    /// and links `assistant.replyToID = userMessage.id`, storing `metadata["herdrReplyToExcerpt"]`
+    /// as fallback text when the original question isn't loaded locally.
+    @discardableResult
+    static func applyHerdrReplyCorrelation(
+        to assistant: ChatMessage,
+        replyToId: Int?,
+        replyToExcerpt: String?,
+        serverID: String,
+        in messages: [ChatMessage]
+    ) -> Bool {
+        var changed = false
+        if let replyToId {
+            let key = herdrTaskIDValue(serverID: serverID, taskID: replyToId)
+            if let userMessage = messages.last(where: { $0.role == .user && $0.metadata[herdrTaskIDKey] == key }) {
+                if assistant.replyToID != userMessage.id {
+                    assistant.replyToID = userMessage.id
+                    changed = true
+                }
+                if assistant.metadata[herdrReplyToExcerptKey] != nil {
+                    assistant.metadata[herdrReplyToExcerptKey] = nil
+                    changed = true
+                }
+                return changed
+            }
+        }
+        if assistant.replyToID == nil,
+           let excerpt = replyToExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !excerpt.isEmpty,
+           assistant.metadata[herdrReplyToExcerptKey] != excerpt {
+            assistant.metadata[herdrReplyToExcerptKey] = excerpt
+            changed = true
+        }
+        return changed
     }
 }

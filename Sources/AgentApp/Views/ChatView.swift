@@ -9,6 +9,7 @@ struct ChatView: View {
     @StateObject private var viewport = ChatViewport()
     @State private var selection = MessageSelection()
     @State private var terminal: HerdrTerminalTarget?
+    @State private var highlightedMessageID: UUID?
     /// The messages between bots that are unfolded, while this chat is on screen.
     @StateObject private var folds: ChatFolds
     @Environment(\.workspaceApprovals) private var approvalInboxes
@@ -137,9 +138,13 @@ struct ChatView: View {
                             }.buttonStyle(.bordered).help("Edit the example changes or send them as written.")
                         }
                         let openers = Self.openers(page)
+                        let answers = Self.answerByQuestionID(shown)
                         if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
                         ForEach(page) { message in
                             MessageView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
+                                        answerMessage: message.role == .user ? answers[message.id] : nil,
+                                        onJump: { jump(to: $0) },
+                                        isHighlighted: highlightedMessageID == message.id,
                                         actionTarget: .bot(botID: bot.id), reply: { store.replyTo = message }, author: author(of: message, openers: openers),
                                         reviewBot: bot, proposals: inlineRequests[message.id] ?? []).id(message.id).chatRow(message.id)
                                 .selectableMessage(message.id, in: selection)
@@ -168,7 +173,15 @@ struct ChatView: View {
             if hasStatusPanel { bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty) }
         }.background(AppColor.chat)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }
-            .onChange(of: bot.id) { _, _ in terminal = nil }
+            .onChange(of: bot.id) { _, _ in terminal = nil; highlightedMessageID = nil }
+            .task(id: highlightedMessageID) {
+                guard highlightedMessageID != nil else { return }
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) {
+                    highlightedMessageID = nil
+                }
+            }
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
                 guard !files.isEmpty, !bot.isReadOnlyArchive else { return false }
@@ -231,6 +244,23 @@ struct ChatView: View {
             previous = message
         }
         return found
+    }
+
+    /// Maps each user question id to the first assistant message whose `replyToID` targets it.
+    static func answerByQuestionID(_ shown: some Collection<ChatMessage>) -> [UUID: ChatMessage] {
+        var map: [UUID: ChatMessage] = [:]
+        for message in shown where message.role == .assistant {
+            guard let questionID = message.replyToID, map[questionID] == nil else { continue }
+            map[questionID] = message
+        }
+        return map
+    }
+
+    private func jump(to id: UUID) {
+        store.scrollTarget = ChatMessageLocation(conversation: bot.id, message: id)
+        withAnimation(reduceMotion ? nil : .easeIn(duration: 0.15)) {
+            highlightedMessageID = id
+        }
     }
 
     /// Under the transcript: whom a reply answers, what waits for the person, and the message box. One group, so

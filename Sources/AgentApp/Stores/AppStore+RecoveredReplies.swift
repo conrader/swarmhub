@@ -8,6 +8,7 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
     let createdMs: UInt64
     let after: Int
     let taskDigest: Data
+    var taskID: Int? = nil
 
     init(server: String, turn: HerdrClient.Turn, text: String) {
         self.server = server
@@ -16,6 +17,7 @@ struct HerdrDeliveryReceipt: Codable, Equatable, Sendable {
         createdMs = turn.createdMs
         after = turn.after
         taskDigest = Self.digest(text)
+        taskID = turn.taskID
     }
 
     private static func digest(_ text: String) -> Data { Data(SHA256.hash(data: Data(text.utf8))) }
@@ -173,6 +175,7 @@ extension AppStore {
             answer.content = reply.text
             if !prefix.isEmpty { answer.metadata[TurnReplyText.separator] = "\n\n" }
         }
+        let receiptTaskID = row.deliveryReceipt?.taskID
         answer.isStreaming = false
         answer.turnState = .finished
         answer.deliveryReceipt = nil
@@ -180,7 +183,16 @@ extension AppStore {
             answer.runSummary = RunSummary(model: model, modelSource: reply.codexRerouted == true ? .rerouted : .configured,
                                            seconds: answer.runSummary?.seconds, tools: answer.runSummary?.tools ?? answer.activity?.total ?? 0)
         }
-        (earlier.first ?? answer).metadata["herdrJournal"] = "\(serverID):\(reply.id)"
+        let targetRow = earlier.first ?? answer
+        targetRow.metadata["herdrJournal"] = "\(serverID):\(reply.id)"
+        let replyToId = reply.replyToId ?? reply.answerTo?.id ?? reply.replyTo?.id ?? receiptTaskID
+        Self.applyHerdrReplyCorrelation(
+            to: targetRow,
+            replyToId: replyToId,
+            replyToExcerpt: reply.replyToExcerpt,
+            serverID: serverID,
+            in: conversation.messages
+        )
         for part in earlier + [answer] {
             for key in [TurnKey.why, TurnKey.agent, TurnKey.ambiguous, TurnKey.reconnecting, "status"] { part.metadata[key] = nil }
             if var activity = part.activity, activity.endedAt == nil {
