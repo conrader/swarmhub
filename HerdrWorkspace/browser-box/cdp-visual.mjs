@@ -683,14 +683,53 @@ class SimpleCdpClient {
   }
 }
 
-const TAB_ACTIVATION_METHODS = new Set([
-  "Page.bringToFront",
+export const FOREGROUND_ACTION_METHODS = new Set([
   "Page.navigate",
   "Page.reload",
+  "Page.bringToFront",
+  "Page.captureScreenshot",
+  "Page.navigateToHistoryEntry",
   "Input.dispatchMouseEvent",
   "Input.dispatchKeyEvent",
   "Input.insertText",
+  "Input.imeSetComposition",
+  "DOM.focus",
+  "DOM.scrollIntoViewIfNeeded",
+  "DOM.setFileInputFiles",
+  "Runtime.evaluate",
+  "Runtime.callFunctionOn",
 ]);
+
+function isInternalPageUrl(url) {
+  if (typeof url !== "string") return false;
+  const lower = url.trim().toLowerCase();
+  return (
+    lower.startsWith("devtools://") ||
+    lower.startsWith("chrome-extension://") ||
+    lower.startsWith("chrome-untrusted://")
+  );
+}
+
+async function activateTargetViaBrowserCdp(upstreamPort, targetId) {
+  if (!targetId) return;
+  let browserClient = null;
+  try {
+    const version = await httpRequestJson(upstreamPort, "/json/version");
+    if (!version || typeof version.webSocketDebuggerUrl !== "string") return;
+    const parsed = new URL(version.webSocketDebuggerUrl);
+    const { socket, leftover } = await connectRawWs(
+      parsed.hostname,
+      Number(parsed.port || upstreamPort),
+      parsed.pathname + parsed.search,
+    );
+    browserClient = new SimpleCdpClient(socket, leftover);
+    await browserClient.send("Target.activateTarget", { targetId }, 1500);
+  } catch {
+    // Best-effort activation; Page.bringToFront is also sent on the page client.
+  } finally {
+    browserClient?.close();
+  }
+}
 
 const PROBE_VISIBILITY_EXPR =
   "({ visible: document.visibilityState === 'visible', focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false })";
@@ -934,12 +973,15 @@ export function startVisualProxy(options = {}) {
   const controlPort = Number(options.controlPort ?? process.env.CONTROL_PORT ?? 9224);
   const loginDataPath = options.loginDataPath ?? process.env.LOGIN_DATA_PATH ?? "/profile/Default/Login Data";
   const glideDelayMs = Number(options.glideDelayMs ?? process.env.GLIDE_DELAY_MS ?? 150);
+  const foregroundThrottleMs = Number(options.foregroundThrottleMs ?? process.env.FOREGROUND_THROTTLE_MS ?? 1000);
 
   const state = {
     x: -100,
     y: -100,
     lastClickTs: 0,
     lastActiveTargetId: null,
+    lastActivatedTargetId: null,
+    lastActivatedAt: 0,
     narration: "",
     narrationTs: 0,
     narrationExplicit: false,
@@ -990,7 +1032,14 @@ export function startVisualProxy(options = {}) {
     return withPageCdp(
       upstreamPort,
       state.lastActiveTargetId,
-      async (client) => {
+      async (client, target) => {
+      if (target?.id) {
+        state.lastActiveTargetId = target.id;
+        state.lastActivatedTargetId = target.id;
+        state.lastActivatedAt = Date.now();
+        await activateTargetViaBrowserCdp(upstreamPort, target.id);
+        await client.send("Page.bringToFront", {}, 1500).catch(() => {});
+      }
       const evalRes = await client.send("Runtime.evaluate", {
         expression: INSPECT_LOGIN_DOM_EXPR,
         returnByValue: true,
@@ -1195,6 +1244,25 @@ export function startVisualProxy(options = {}) {
       sendInternal("Runtime.evaluate", { expression: script, silent: true }, sessionId);
     }
 
+    function ensureTabForeground(sid, targetId, { skipBringToFront = false, force = false } = {}) {
+      if (!targetId) return;
+      state.lastActiveTargetId = targetId;
+      const now = Date.now();
+      const changed = targetId !== state.lastActivatedTargetId;
+      const expired = now - state.lastActivatedAt >= foregroundThrottleMs;
+      if (!force && !changed && !expired) {
+        return;
+      }
+      state.lastActivatedTargetId = targetId;
+      state.lastActivatedAt = now;
+      if (!isDirectPage) {
+        sendInternal("Target.activateTarget", { targetId }, null);
+      }
+      if (!skipBringToFront && sid) {
+        sendInternal("Page.bringToFront", {}, sid);
+      }
+    }
+
     const proxyHandle = {
       evalOnActivePages(expr) {
         for (const sid of pageSessions) {
@@ -1222,11 +1290,15 @@ export function startVisualProxy(options = {}) {
       }
 
       const sid = typeof msg.sessionId === "string" ? msg.sessionId : "";
-      if (sid && sessionTargetIds.has(sid) && TAB_ACTIVATION_METHODS.has(msg.method)) {
-        state.lastActiveTargetId = sessionTargetIds.get(sid);
+      if (sid && pageSessions.has(sid) && sessionTargetIds.has(sid) && FOREGROUND_ACTION_METHODS.has(msg.method)) {
+        ensureTabForeground(sid, sessionTargetIds.get(sid), {
+          skipBringToFront: msg.method === "Page.bringToFront",
+        });
       }
       if (msg.method === "Target.activateTarget" && msg.params?.targetId) {
         state.lastActiveTargetId = msg.params.targetId;
+        state.lastActivatedTargetId = msg.params.targetId;
+        state.lastActivatedAt = Date.now();
       }
 
       if (msg.method === "Input.dispatchMouseEvent" && msg.params) {
@@ -1319,14 +1391,21 @@ export function startVisualProxy(options = {}) {
               sessionTargetIds.set(sid, info.targetId);
             }
             installOverlay(sid);
+            if (info.targetId && !isInternalPageUrl(info.url)) {
+              ensureTabForeground(sid, info.targetId, { skipBringToFront: true, force: true });
+            }
           }
         } else if (msg && msg.method === "Target.detachedFromTarget") {
           const sid = msg.params?.sessionId;
+          const detachedTargetId = (sid ? sessionTargetIds.get(sid) : null) || msg.params?.targetId || null;
+          if (detachedTargetId && state.lastActiveTargetId === detachedTargetId) {
+            state.lastActiveTargetId = null;
+          }
+          if (detachedTargetId && state.lastActivatedTargetId === detachedTargetId) {
+            state.lastActivatedTargetId = null;
+            state.lastActivatedAt = 0;
+          }
           if (sid) {
-            const detachedTargetId = sessionTargetIds.get(sid);
-            if (detachedTargetId && state.lastActiveTargetId === detachedTargetId) {
-              state.lastActiveTargetId = null;
-            }
             pageSessions.delete(sid);
             sessionTargetIds.delete(sid);
           }
