@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 import AppKit
 @testable import AgentApp
@@ -52,6 +53,50 @@ private func json(_ request: URLRequest) -> [String: Any] {
     #expect(try await c.browserBoxState(bot: bot) == .unknownBot)
     #expect(BrowserBoxState.unknownBot.label.contains("isn’t set up on this server"))
     #expect(BrowserBoxState.unavailable.label.contains("isn’t available on this server"))
+}
+
+@MainActor @Test func statusPillAndDisconnectedCardReflectConnectionState() async {
+    // Initial in-flight check: still shows Checking… with neutral dot and no disconnected card.
+    #expect(BrowserBoxContent.statusLabel(state: nil, problem: nil) == "Checking…")
+    #expect(BrowserBoxContent.statusDotColor(state: nil, problem: nil, link: .idle) == .secondary)
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: nil, problem: nil, shownInWindow: false, chromeMode: false))
+
+    // Failed initial check: switches to Disconnected with caution dot and shows the disconnected card.
+    let lost = "The network connection was lost."
+    #expect(BrowserBoxContent.statusLabel(state: nil, problem: lost) == "Disconnected")
+    #expect(BrowserBoxContent.statusDotColor(state: nil, problem: lost, link: .idle) == AppColor.caution)
+    #expect(BrowserBoxContent.showsDisconnectedCard(state: nil, problem: lost, shownInWindow: false, chromeMode: false))
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: nil, problem: lost, shownInWindow: true, chromeMode: false))
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: nil, problem: lost, shownInWindow: false, chromeMode: true))
+
+    // Known states keep their existing pill labels, dot colors, and screen rendering.
+    #expect(BrowserBoxContent.statusLabel(state: .running, problem: lost) == "Running")
+    #expect(BrowserBoxContent.statusDotColor(state: .running, problem: lost, link: .idle) == AppColor.good)
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: .running, problem: lost, shownInWindow: false, chromeMode: false))
+    #expect(BrowserBoxContent.statusLabel(state: .stopped, problem: nil) == "Stopped")
+    #expect(BrowserBoxContent.statusDotColor(state: .stopped, problem: nil, link: .idle) == .secondary)
+    #expect(BrowserBoxContent.statusDotColor(state: .unavailable, problem: nil, link: .idle) == AppColor.caution)
+
+    // End-to-end model transition: failed poll -> disconnected, then recovered poll -> running.
+    let shouldFail = LockBox(true)
+    let (c, _) = client { request -> (Int, Any) in
+        if shouldFail.withLock({ $0 }) { return (0, URLError(.networkConnectionLost)) }
+        if request.url?.path == botPath { return (200, ["state": "running", "runtime": "docker"]) }
+        return (404, Data())
+    }
+    let model = BrowserBoxModel(bot: bot)
+    model.client = { c }
+    model.reachable = { _ in false }
+    await model.poll()
+    #expect(model.state == nil && model.problem != nil)
+    #expect(BrowserBoxContent.statusLabel(state: model.state, problem: model.problem) == "Disconnected")
+    #expect(BrowserBoxContent.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: false, chromeMode: false))
+
+    shouldFail.withLock { $0 = false }
+    await model.poll()
+    #expect(model.state == .running && model.problem == nil)
+    #expect(BrowserBoxContent.statusLabel(state: model.state, problem: model.problem) == "Running")
+    #expect(!BrowserBoxContent.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: false, chromeMode: false))
 }
 
 // MARK: Ticket and screen address

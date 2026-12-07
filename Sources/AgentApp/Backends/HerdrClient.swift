@@ -309,6 +309,8 @@ struct HerdrClient: Sendable {
     /// Runs before every request. A server reached over SSH opens its port forward here when it is not up
     /// (`HerdrTunnels.ensure`) and returns its current loopback port.
     var prepare: (@Sendable () async throws -> Int)? = nil
+    /// Recovers a dropped connection (such as a half-dead SSH port forward) before retrying an idempotent request once.
+    var recover: (@Sendable () async throws -> Int)? = nil
     /// Optional selection check for mutations initiated from a workspace-specific view.
     var beforeMutation: (@MainActor @Sendable () throws -> Void)? = nil
     /// How a turn is followed: on the bridge's event stream (`HerdrEvents.swift`), with the polling routes as the
@@ -1116,9 +1118,13 @@ struct HerdrClient: Sendable {
     }
 
     func prepared(_ request: URLRequest) async throws -> URLRequest {
-        guard let prepare, let originalURL = request.url else { return request }
+        guard let prepare, request.url != nil else { return request }
         let port = try await prepare()
-        guard originalURL.port != port else { return request }
+        return try retargeted(request, toPort: port)
+    }
+
+    private func retargeted(_ request: URLRequest, toPort port: Int) throws -> URLRequest {
+        guard let originalURL = request.url, originalURL.port != port else { return request }
         var next = request
         next.url = try url(originalURL, onPort: port)
         if let forwardedHost {
@@ -1135,13 +1141,40 @@ struct HerdrClient: Sendable {
         return connected
     }
 
+    private static func isIdempotent(_ request: URLRequest) -> Bool {
+        let method = (request.httpMethod ?? "GET").uppercased()
+        return method == "GET" || method == "HEAD"
+    }
+
+    private static func isRetryableConnectionDrop(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            return urlError.code == .networkConnectionLost || urlError.code == .cannotConnectToHost
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain
+            && (nsError.code == URLError.networkConnectionLost.rawValue || nsError.code == URLError.cannotConnectToHost.rawValue)
+    }
+
     /// A request's body and status as they came, for routes whose refusals carry more than a sentence (`HerdrProjects.swift`).
     func raw(_ request: URLRequest) async throws -> (data: Data, status: Int) {
         let preparedRequest = try await prepared(request)
         try Task.checkCancellation()
         if preparedRequest.httpMethod == "POST", let beforeMutation { try await beforeMutation() }
-        let (data, response) = try await session.data(for: preparedRequest)
-        return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        do {
+            let (data, response) = try await session.data(for: preparedRequest)
+            return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        } catch where Self.isIdempotent(preparedRequest) && Self.isRetryableConnectionDrop(error) {
+            try Task.checkCancellation()
+            var retryRequest = preparedRequest
+            if let recover {
+                let port = try await recover()
+                retryRequest = try retargeted(retryRequest, toPort: port)
+            }
+            retryRequest.setValue("close", forHTTPHeaderField: "Connection")
+            try Task.checkCancellation()
+            let (data, response) = try await session.data(for: retryRequest)
+            return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
     }
 
     private struct Problem: Decodable { let error: String; let outcome: String? }

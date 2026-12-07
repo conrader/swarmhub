@@ -140,6 +140,154 @@ private let boxServer = HerdrServer(id: "box1", name: "Box", kind: .ssh, address
         }
         #expect(attempts == [8787, 49152])
     }
+
+    @Test func idempotentRequestsRetryOnceWithRecoverAndConnectionClose() async throws {
+        for code: URLError.Code in [.networkConnectionLost, .cannotConnectToHost] {
+            let attempts = LockedBox(0)
+            let (host, session) = MockHTTPProtocol.serve { _ in
+                let count = attempts.withLock { value -> Int in value += 1; return value }
+                if count == 1 { return (0, URLError(code)) }
+                return (200, ["ok": true])
+            }
+            let recovered = LockedBox(0)
+            var client = HerdrClient(baseURL: URL(string: "http://\(host):8787")!, token: "fixture", session: session)
+            client.forwardedHost = "127.0.0.1:8787"
+            client.prepare = { 8787 }
+            client.recover = {
+                recovered.withLock { $0 += 1 }
+                return 49153
+            }
+
+            let response = try await client.raw(client.request("/api/workspace", method: "GET", body: nil))
+            #expect(response.status == 200)
+            #expect(recovered.withLock { $0 } == 1)
+            let recorded = MockHTTPProtocol.recorded(host)
+            #expect(recorded.count == 2)
+            #expect(recorded[0].url?.port == 8787)
+            #expect(recorded[0].value(forHTTPHeaderField: "Connection") == nil)
+            #expect(recorded[1].url?.port == 49153)
+            #expect(recorded[1].value(forHTTPHeaderField: "Connection") == "close")
+            #expect(recorded[1].value(forHTTPHeaderField: "Host") == "127.0.0.1:8787")
+            #expect(recorded[1].value(forHTTPHeaderField: "X-SwarmHub-SSH-Forward") == "1")
+        }
+
+        // At most one retry: a second drop propagates the error instead of looping.
+        let (failingHost, failingSession) = MockHTTPProtocol.serve { _ in (0, URLError(.networkConnectionLost)) }
+        let recoverCalls = LockedBox(0)
+        var failingClient = HerdrClient(baseURL: URL(string: "http://\(failingHost):8787")!, token: "fixture", session: failingSession)
+        failingClient.recover = {
+            recoverCalls.withLock { $0 += 1 }
+            return 8787
+        }
+        do {
+            _ = try await failingClient.raw(failingClient.request("/api/workspace", method: "HEAD", body: nil))
+            Issue.record("Expected second drop to throw.")
+        } catch let error as URLError {
+            #expect(error.code == .networkConnectionLost)
+        }
+        #expect(recoverCalls.withLock { $0 } == 1)
+        #expect(MockHTTPProtocol.recorded(failingHost).count == 2)
+        #expect(MockHTTPProtocol.recorded(failingHost).last?.value(forHTTPHeaderField: "Connection") == "close")
+    }
+
+    @Test func nonIdempotentPostDoesNotRetryOnConnectionDrop() async throws {
+        let (host, session) = MockHTTPProtocol.serve { _ in (0, URLError(.networkConnectionLost)) }
+        let recoverCalls = LockedBox(0)
+        var client = HerdrClient(baseURL: URL(string: "http://\(host):8787")!, token: "fixture", session: session)
+        client.prepare = { 8787 }
+        client.recover = {
+            recoverCalls.withLock { $0 += 1 }
+            return 49153
+        }
+        do {
+            _ = try await client.raw(client.request("/api/agents", method: "POST", body: Data("{}".utf8)))
+            Issue.record("POST must not retry after a connection drop.")
+        } catch let error as URLError {
+            #expect(error.code == .networkConnectionLost)
+        }
+        #expect(recoverCalls.withLock { $0 } == 0)
+        #expect(MockHTTPProtocol.recorded(host).count == 1)
+    }
+
+    @Test func sshTunnelRecoverKeepsHealthyTunnelReopensDeadOneAndCoalescesConcurrentCalls() async throws {
+        let tunnels = HerdrTunnels(isPortFree: { [8787, 49153].contains($0) })
+        let cached = try tunnels.forwardPort(for: boxServer, avoiding: [])
+        #expect(cached == 8787)
+
+        let probed = LockedBox<[Int]>([])
+        let reopens = LockedBox(0)
+        let kept = try await tunnels.recover(
+            boxServer,
+            avoiding: [],
+            isAlive: { true },
+            probe: { port in probed.withLock { $0.append(port) }; return true },
+            reopen: { reopens.withLock { $0 += 1 }; return 49153 }
+        )
+        #expect(kept == 8787)
+        #expect(probed.withLock { $0 } == [8787])
+        #expect(reopens.withLock { $0 } == 0)
+
+        let reopened = try await tunnels.recover(
+            boxServer,
+            avoiding: [],
+            isAlive: { true },
+            probe: { port in probed.withLock { $0.append(port) }; return false },
+            reopen: { reopens.withLock { $0 += 1 }; return 49153 }
+        )
+        #expect(reopened == 49153)
+        #expect(probed.withLock { $0 } == [8787, 8787])
+        #expect(reopens.withLock { $0 } == 1)
+
+        // Concurrent callers share one in-flight recovery rather than tearing down each other's fresh tunnel.
+        let concurrentReopens = LockedBox(0)
+        let probeStarted = AwaitableLog<Int>()
+        let releaseProbe = AwaitableLog<String>()
+        let first = Task {
+            try await tunnels.recover(
+                boxServer,
+                avoiding: [],
+                isAlive: { true },
+                probe: { port in
+                    probeStarted.append(port)
+                    try? await releaseProbe.wait { !$0.isEmpty }
+                    return false
+                },
+                reopen: {
+                    concurrentReopens.withLock { $0 += 1 }
+                    return 49154
+                }
+            )
+        }
+        try await probeStarted.wait { !$0.isEmpty }
+        let second = Task {
+            try await tunnels.recover(
+                boxServer,
+                avoiding: [],
+                isAlive: { true },
+                probe: { _ in false },
+                reopen: {
+                    concurrentReopens.withLock { $0 += 1 }
+                    return 49155
+                }
+            )
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        releaseProbe.append("go")
+        let firstPort = try await first.value
+        let secondPort = try await second.value
+        #expect(firstPort == 49154 && secondPort == 49154)
+        #expect(concurrentReopens.withLock { $0 } == 1)
+    }
+}
+
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+    init(_ value: T) { self.value = value }
+    func withLock<R>(_ body: (inout T) -> R) -> R {
+        lock.lock(); defer { lock.unlock() }
+        return body(&value)
+    }
 }
 
 @Test func sshPasswordInputOnlyAnswersItsOwnPasswordPromptOnce() throws {
@@ -227,6 +375,7 @@ private let boxServer = HerdrServer(id: "box1", name: "Box", kind: .ssh, address
     let onDefault = try store.herdrBackend(for: first).client, onBox = try store.herdrBackend(for: second).client
     #expect(onDefault.token == "token-one" && onBox.token == "token-two")
     #expect(onBox.prepare != nil && onDefault.prepare == nil, "only an SSH server opens a forward")
+    #expect(onBox.recover != nil && onDefault.recover == nil, "only an SSH server recovers a forward")
     store.removeHerdrServer(boxServer)
     #expect(store.herdrServers.map(\.id) == ["default"] && store.herdrServer(for: second).id == "default" && keys.key(for: "herdr.box1").isEmpty)
     store.removeHerdrServer(store.herdrServers[0])
