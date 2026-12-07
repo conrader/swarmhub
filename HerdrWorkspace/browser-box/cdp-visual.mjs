@@ -81,7 +81,7 @@ export function querySavedLoginsForOrigin(loginDataPath, pageOrigin) {
         }
       }
     }
-    const db = new DatabaseSync(tmpDb, { readOnly: true });
+    const db = new DatabaseSync(tmpDb, { readOnly: true, readBigInts: true });
     try {
       const rows = db
         .prepare(

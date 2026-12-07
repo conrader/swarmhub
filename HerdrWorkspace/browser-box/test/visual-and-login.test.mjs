@@ -128,6 +128,26 @@ test("querySavedLoginsForOrigin enforces strict exact-origin match and skips bla
   }
 });
 
+test("querySavedLoginsForOrigin handles 64-bit Chrome WebKit microsecond timestamps (> MAX_SAFE_INTEGER)", () => {
+  const { dir, file } = createTempLoginDb([
+    {
+      signon_realm: "https://www.facebook.com/",
+      username: "fb-user@example.com",
+      password: "fb-secret-password",
+      date_last_used: 13441093394257701n,
+      times_used: 4n,
+    },
+  ]);
+  try {
+    const matches = querySavedLoginsForOrigin(file, "https://www.facebook.com/");
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0].username, "fb-user@example.com");
+    assert.equal(matches[0].password, "fb-secret-password");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("selectSavedAccount auto-picks on 2-step page hint or asks when ambiguous", () => {
   const matches = [
     { username: "personal@example.com", password: "p1" },
