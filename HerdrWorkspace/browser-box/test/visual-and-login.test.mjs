@@ -13,6 +13,7 @@ import {
   decryptChromeBasicPassword,
   encodeWsFrame,
   querySavedLoginsForOrigin,
+  resolveActivePageTarget,
   selectSavedAccount,
   startVisualProxy,
 } from "../cdp-visual.mjs";
@@ -415,4 +416,49 @@ test("end-to-end visual proxy + mcp-proxy: blind login, narration priority, and 
     await new Promise((r) => mockChrome.close(r));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("resolveActivePageTarget picks currently active tab (tab 0) over last tab (tab 5)", async () => {
+  const pages = [
+    { id: "TAB0", type: "page", url: "https://www.npmjs.com/login", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/TAB0" },
+    { id: "TAB1", type: "page", url: "https://example.com/1", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/TAB1" },
+    { id: "TAB2", type: "page", url: "https://example.com/2", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/TAB2" },
+    { id: "TAB3", type: "page", url: "https://example.com/3", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/TAB3" },
+    { id: "TAB4", type: "page", url: "https://example.com/4", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/TAB4" },
+    { id: "TAB5", type: "page", url: "https://blog.aftermarket.pl/post", webSocketDebuggerUrl: "ws://127.0.0.1:9222/devtools/page/TAB5" },
+  ];
+
+  // Even when a stale hint points to TAB5, the visible/focused active tab (TAB0) wins.
+  const active = await resolveActivePageTarget(pages, {
+    targetIdHint: "TAB5",
+    probeVisibility: async (page) => ({
+      visible: page.id === "TAB0",
+      focused: page.id === "TAB0",
+    }),
+  });
+  assert.equal(active.id, "TAB0");
+  assert.equal(new URL(active.url).origin, "https://www.npmjs.com");
+
+  // Explicit tab index overrides visibility probe.
+  const explicit = await resolveActivePageTarget(pages, {
+    tabIndex: 5,
+    probeVisibility: async (page) => ({
+      visible: page.id === "TAB0",
+      focused: page.id === "TAB0",
+    }),
+  });
+  assert.equal(explicit.id, "TAB5");
+
+  // Out-of-range explicit tab index throws a clear error.
+  await assert.rejects(
+    () => resolveActivePageTarget(pages, { tabIndex: 9 }),
+    /Tab index 9 is out of range/,
+  );
+
+  // When visibility probing is unavailable, falls back to explicit hint, then first http(s) tab.
+  const hinted = await resolveActivePageTarget(pages, {
+    targetIdHint: "TAB0",
+    probeVisibility: async () => null,
+  });
+  assert.equal(hinted.id, "TAB0");
 });
