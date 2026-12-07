@@ -2890,7 +2890,16 @@ mod steer_turn_tests {
                         let method = req["method"].as_str().unwrap_or("");
                         let p = &req["params"];
                         let result = match method {
-                            "hello" => json!({"generation":1,"version":"test","core":{"id":"core"},"methods":["terminal.send"]}),
+                            "hello" => json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill"
+                                ]
+                            }),
                             "terminal.get" => agent.clone(),
                             "templates.list" => json!({"templates":[{"name":"fixture","description":"test"}]}),
                             "terminal.send" => {
@@ -2899,7 +2908,7 @@ mod steer_turn_tests {
                             }
                             other => panic!("unexpected mock core method: {other}"),
                         };
-                        let resp = json!({"id": id, "result": result}).to_string();
+                        let resp = json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
                         let _ = writer.write_all(resp.as_bytes()).await;
                         let _ = writer.write_all(b"\n").await;
                     }
