@@ -30,38 +30,65 @@ struct QuotaServerLoad: View {
     }
 }
 
-/// The footer shows account meters when they fit. Its popover identifies each workspace and
-/// account alongside its plan, windows and reset times.
+/// The footer shows the selected bot's quota meter when available, else account meters when they fit.
+/// Clicking always opens the popover with every workspace and account alongside its plan, windows and reset times.
 struct AIQuotaFooter: View {
     let quotas: [AIQuota.Row]
+    var selected: AIQuota.Selected? = nil
     @State private var showing = false
+
+    private var helpText: String {
+        if let selected, let window = selected.row.quota.weekly ?? selected.row.quota.shortWindow {
+            return "\(selected.row.quota.provider) (\(AIQuota.name(of: window))): \(window.usedPercent)% used — Click for all AI usage limits"
+        }
+        return "AI usage limits"
+    }
 
     var body: some View {
         Button { showing.toggle() } label: {
             HStack(spacing: 10) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        ForEach(quotas) { entry in
-                            let quota = entry.quota
-                            if let window = quota.weekly ?? quota.shortWindow {
-                                HStack(spacing: 4) {
+                if let selected, let window = selected.row.quota.weekly ?? selected.row.quota.shortWindow {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 4) {
+                            Text(selected.label).lineLimit(1)
+                            AIQuotaMeter(percent: window.usedPercent).frame(width: 28)
+                            Text("\(window.usedPercent)%").monospacedDigit()
+                                .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
+                        }.fixedSize()
+                        HStack(spacing: 4) {
+                            Text(selected.label).lineLimit(1)
+                            Text("\(window.usedPercent)%").monospacedDigit()
+                                .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
+                        }.fixedSize()
+                        Text("\(window.usedPercent)%").monospacedDigit()
+                            .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
+                            .fixedSize()
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            ForEach(quotas) { entry in
+                                let quota = entry.quota
+                                if let window = quota.weekly ?? quota.shortWindow {
+                                    HStack(spacing: 4) {
+                                        Text(quota.provider)
+                                        AIQuotaMeter(percent: window.usedPercent).frame(width: 28)
+                                        Text("\(window.usedPercent)%").monospacedDigit()
+                                            .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
+                                    }
+                                } else {
                                     Text(quota.provider)
-                                    AIQuotaMeter(percent: window.usedPercent).frame(width: 28)
-                                    Text("\(window.usedPercent)%").monospacedDigit()
-                                        .foregroundStyle(AIQuotaMeter.textColor(window.usedPercent))
                                 }
-                            } else {
-                                Text(quota.provider)
                             }
-                        }
-                    }.fixedSize()
-                    Text("AI usage limits (\(quotas.count))")
+                        }.fixedSize()
+                        Text("AI usage limits (\(quotas.count))")
+                    }
                 }
                 Spacer(minLength: 0)
             }.contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("AI usage limits")
+        .help(helpText)
         .accessibilityLabel("AI usage limits")
         .accessibilityValue(quotas.compactMap { entry in
             (entry.quota.weekly ?? entry.quota.shortWindow).map { "\(entry.quota.provider), \(entry.sourceLabel), \($0.usedPercent)%" }

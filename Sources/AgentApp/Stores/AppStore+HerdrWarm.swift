@@ -93,6 +93,46 @@ extension AppStore {
         return HerdrProgramName.sidebarModel(id: id, label: nil)
     }
 
+    /// The quota reading matching the currently selected bot (its live session model/template when running,
+    /// else its configured template/model). Nil on Needs Attention, groups, demos, or unmetered providers.
+    func selectedBotQuota(in quotas: [AIQuota.Row]) -> AIQuota.Selected? {
+        guard !showOnlyAttention, selectedGroup == nil, let bot = selectedBot, !bot.isDemo, !bot.isReadOnlyArchive else { return nil }
+        let server = herdrServer(for: bot)
+        let reading = herdrAgentReadings[bot.id]
+        let presence = herdrPresence(for: bot)
+        let sameSession = presence?.session == nil || reading?.session == presence?.session
+        let program = sidebarProgramName(for: bot)
+        let template: String? = (presence?.session != nil ? presence?.template : nil) ?? herdrTemplate(for: bot)
+        let ownModel = herdrModel(for: bot)
+        let configuredModel = (!ownModel.isEmpty && !ownModel.hasPrefix("@")) ? ownModel : nil
+        let modelID: String?
+        let modelLabel: String?
+        if let reading, sameSession {
+            switch reading.running {
+            case .model(let id, let label):
+                modelID = id; modelLabel = label
+            case .none, .unstated:
+                modelID = reading.model?.id ?? configuredModel; modelLabel = reading.model?.label
+            case .unknown:
+                modelID = nil; modelLabel = nil
+            }
+        } else {
+            let onOwnTemplate = presence?.session == nil || presence?.template == herdrTemplate(for: bot)
+            modelID = onOwnTemplate ? configuredModel : nil
+            modelLabel = nil
+        }
+        guard let row = AIQuota.matching(
+            in: quotas,
+            serverID: server.id,
+            program: program,
+            template: template,
+            modelID: modelID,
+            modelLabel: modelLabel
+        ) else { return nil }
+        let label = sidebarProgram(for: bot) ?? row.quota.provider
+        return AIQuota.Selected(label: label, row: row)
+    }
+
     private func sidebarProgramName(for bot: Bot) -> String? {
         if let model = bot.sampleModelLabel { return model.components(separatedBy: " · ")[0] }
         let reading = herdrAgentReadings[bot.id]

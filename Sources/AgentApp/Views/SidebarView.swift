@@ -134,7 +134,7 @@ struct SidebarView: View {
                 let quotas = store.herdrServers.flatMap { store.herdrAIQuotas[$0.id] ?? [] }
                 if !quotas.isEmpty {
                     HStack(spacing: 0) {
-                        AIQuotaFooter(quotas: quotas)
+                        AIQuotaFooter(quotas: quotas, selected: store.selectedBotQuota(in: quotas))
                         if isVisible {
                             let server = store.theHerdrServer
                             QuotaServerLoad(server: server).id(server)

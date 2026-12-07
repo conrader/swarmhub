@@ -91,3 +91,81 @@ import Testing
     #expect(gemini.quota.weekly?.resetDate == Date(timeIntervalSince1970: 1_796_714_527))
     #expect(!AIQuota.footnote.contains("not shown yet") && AIQuota.footnote.contains("up-to-date servers"))
 }
+
+@Test func aiQuotaMatchesSelectedBotProviderAndModelGroup() throws {
+    let ovh = HerdrServer(id: "ovh", name: "ovh", kind: .ssh, address: "ovh")
+    let dmt = HerdrServer(id: "dmt", name: "dmt", kind: .ssh, address: "dmt")
+    let rows = AIQuota.rows([
+        AIQuota(provider: "Codex", accountId: "A", secondary: .init(usedPercent: 93, windowMins: 10080), updatedMs: 10),
+        AIQuota(provider: "Claude", accountId: "C", secondary: .init(usedPercent: 48, windowMins: 10080), updatedMs: 10),
+        AIQuota(provider: "Antigravity Gemini", primary: .init(usedPercent: 22, windowMins: 300), secondary: .init(usedPercent: 36, windowMins: 10080), updatedMs: 10),
+        AIQuota(provider: "Antigravity Claude and GPT", primary: .init(usedPercent: 1, windowMins: 300), secondary: .init(usedPercent: 4, windowMins: 10080), updatedMs: 10),
+    ], server: ovh, core: "core") + AIQuota.rows([
+        AIQuota(provider: "Codex", accountId: "B", secondary: .init(usedPercent: 12, windowMins: 10080), updatedMs: 10),
+    ], server: dmt, core: "core")
+
+    // Antigravity Neon -> Antigravity Gemini (36%)
+    let neon = try #require(AIQuota.matching(
+        in: rows, serverID: "ovh", program: "Antigravity", template: "swarmhub-antigravity",
+        modelID: "gemini-4-neon-high", modelLabel: "Gemini 4 Neon (High)"
+    ))
+    #expect(neon.id.provider == "Antigravity Gemini" && neon.quota.weekly?.usedPercent == 36)
+
+    // Antigravity Sonnet -> Antigravity Claude and GPT (4%)
+    let agClaude = try #require(AIQuota.matching(
+        in: rows, serverID: "ovh", program: "Antigravity", template: "swarmhub-antigravity",
+        modelID: "claude-sonnet-5-5-medium", modelLabel: nil
+    ))
+    #expect(agClaude.id.provider == "Antigravity Claude and GPT" && agClaude.quota.weekly?.usedPercent == 4)
+
+    // Codex scoped per server (ovh 93% vs dmt 12%)
+    let ovhCodex = try #require(AIQuota.matching(
+        in: rows, serverID: "ovh", program: "Codex", template: "swarmhub-codex", modelID: "gpt-6.2-sol", modelLabel: nil
+    ))
+    let dmtCodex = try #require(AIQuota.matching(
+        in: rows, serverID: "dmt", program: "Codex", template: "swarmhub-codex", modelID: "gpt-6.2-sol", modelLabel: nil
+    ))
+    #expect(ovhCodex.quota.weekly?.usedPercent == 93 && dmtCodex.quota.weekly?.usedPercent == 12)
+
+    // Claude Code -> Claude (48%), distinct from Antigravity Claude
+    let claude = try #require(AIQuota.matching(
+        in: rows, serverID: "ovh", program: "Claude", template: "swarmhub-claude", modelID: "claude-opus-5-5", modelLabel: nil
+    ))
+    #expect(claude.id.provider == "Claude" && claude.quota.weekly?.usedPercent == 48)
+
+    // OpenCode reports no limits -> nil (falls back to "AI usage limits (N)")
+    #expect(AIQuota.matching(
+        in: rows, serverID: "ovh", program: "OpenCode", template: "swarmhub-opencode", modelID: "gpt-5", modelLabel: nil
+    ) == nil)
+}
+
+@MainActor
+@Test func aiQuotaSelectedBotFollowsSelectionAndAttentionState() throws {
+    let defaults = isolatedDefaults()
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: defaults)
+    let server = store.theHerdrServer
+    let bot = Bot(name: "SwarmHub")
+    store.bots = [bot]
+    store.setHerdrTemplate("swarmhub-antigravity", for: bot)
+    store.setHerdrModel("gemini-4-neon-high", for: bot)
+    let rows = AIQuota.rows([
+        AIQuota(provider: "Codex", secondary: .init(usedPercent: 93, windowMins: 10080), updatedMs: 10),
+        AIQuota(provider: "Antigravity Gemini", secondary: .init(usedPercent: 36, windowMins: 10080), updatedMs: 10),
+    ], server: server, core: "core")
+
+    // Selected Neon bot resolves to "Neon" + Antigravity Gemini (36%)
+    store.selectedBot = bot
+    store.selectedGroup = nil
+    store.showOnlyAttention = false
+    let selected = try #require(store.selectedBotQuota(in: rows))
+    #expect(selected.label == "Neon" && selected.row.id.provider == "Antigravity Gemini" && selected.row.quota.weekly?.usedPercent == 36)
+
+    // Needs Attention hides bot-specific match so footer falls back to all-quotas summary
+    store.showOnlyAttention = true
+    #expect(store.selectedBotQuota(in: rows) == nil)
+    store.showOnlyAttention = false
+
+    // Group selection hides bot-specific match
+    store.selectedGroup = GroupChat(name: "Ops", memberIDs: [bot.id])
+    #expect(store.selectedBotQuota(in: rows) == nil)
+}
