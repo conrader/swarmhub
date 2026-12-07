@@ -178,7 +178,7 @@ async fn rotation_handoff_strips_swarmhub_boilerplate_and_caps_size() {
             format!(
                 "[SwarmHub notes for the bot \"Infra\"] These hold for this whole conversation.\n{standing}\n\
                  [SwarmHub person profile] Time zone Asia/Bangkok. [/SwarmHub person profile]\n\n\
-                 Merging and releasing: before merging into main, run preflight.\n\n\
+                 Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it; if it fails, do not merge.\n\n\
                  Fixture first task: bootstrap cluster."
             ),
             key

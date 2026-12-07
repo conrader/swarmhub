@@ -517,6 +517,9 @@ pub fn validate_instructions(text: &str) -> Result<&str, Failure> {
     Ok(text.trim())
 }
 
+const LAUNCH_MESSAGE_PREFIX: &str =
+    "Apply the standing_instructions in this JSON to the current_task: ";
+
 pub fn launch_message(task: &str, instructions: &str) -> Result<String, Failure> {
     if instructions.is_empty() {
         return Ok(task.to_owned());
@@ -524,10 +527,16 @@ pub fn launch_message(task: &str, instructions: &str) -> Result<String, Failure>
     // Some interactive templates accept one line at a time. Preserve line
     // breaks inside the JSON text without turning them into new terminal input.
     let context = serde_json::json!({"standing_instructions":instructions,"current_task":task});
-    let message =
-        format!("Apply the standing_instructions in this JSON to the current_task: {context}");
+    let message = format!("{LAUNCH_MESSAGE_PREFIX}{context}");
     crate::core::validate_task(&message).map_err(|_| {
         Failure::Input("The first task and standing instructions together must fit within 16 KiB.")
     })?;
     Ok(message)
+}
+
+/// Extracts `current_task` from a JSON launch envelope created by [`launch_message`].
+pub(crate) fn unwrap_launch_task(body: &str) -> Option<String> {
+    let json_str = body.strip_prefix(LAUNCH_MESSAGE_PREFIX)?;
+    let value: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    value.get("current_task")?.as_str().map(str::to_owned)
 }

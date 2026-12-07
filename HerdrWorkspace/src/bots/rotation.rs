@@ -11,11 +11,10 @@ const HANDOFF_MAX_BYTES: usize = 5_600;
 /// Cap per individual turn so one long reply cannot crowd out surrounding recent decisions.
 const ENTRY_MAX_BYTES: usize = 1_400;
 const RECENT_LIMIT: i64 = 32;
-const LAUNCH_JSON_PREFIX: &str =
-    "Apply the standing_instructions in this JSON to the current_task: ";
 const STANDING_INSTRUCTIONS_LEAD: &str = "Standing instructions for this whole conversation:\n";
 const FIRST_MESSAGE_MARKER: &str = "\n\nMy first message:\n";
 const CARRY_OVER_LEAD: &str = "The chat so far, carried over from your previous session";
+const RELEASE_NOTE_LEAD: &str = "Merging and releasing: before merging into main, run `scripts/release-preflight.sh` on the PR branch when the repository has it;";
 
 pub(super) fn ready(agent: &Terminal) -> bool {
     agent.require_live().is_ok()
@@ -120,13 +119,10 @@ fn unwrap_launch_json(raw: &str) -> String {
         Some((line, rest)) if line.starts_with("FIRST run: ") => (Some(line), rest),
         _ => (None, raw),
     };
-    if let Some(json_str) = body.strip_prefix(LAUNCH_JSON_PREFIX)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
-        && let Some(task) = val.get("current_task").and_then(|v| v.as_str())
-    {
+    if let Some(task) = crate::profiles::unwrap_launch_task(body) {
         return match first_line {
             Some(line) => format!("{line}\n{task}"),
-            None => task.to_owned(),
+            None => task,
         };
     }
     raw.to_owned()
@@ -146,7 +142,7 @@ fn strip_standing_instructions<'a>(text: &'a str, bot_instructions: &str) -> &'a
     {
         return rest;
     }
-    const ENVELOPE_MARKERS: [&str; 11] = [
+    let envelope_markers = [
         crate::warm::NOTE_LEAD,
         notes::MESSAGE_LEAD,
         notes::ANSWER_LEAD,
@@ -156,10 +152,10 @@ fn strip_standing_instructions<'a>(text: &'a str, bot_instructions: &str) -> &'a
         notes::MAIN_LEAD,
         notes::GIVEN_BACK_LEAD,
         "FIRST run: ",
-        "Standing operational approvals:",
-        "Merging and releasing: before merging into main,",
+        crate::command_reviewer::OPERATIONAL_APPROVAL.trim(),
+        RELEASE_NOTE_LEAD,
     ];
-    let earliest = ENVELOPE_MARKERS
+    let earliest = envelope_markers
         .iter()
         .filter_map(|marker| {
             let needle = format!("\n\n{marker}");
@@ -210,15 +206,15 @@ fn sanitize_task(raw: &str, bot_instructions: &str) -> String {
             skipping_notes = true;
             continue;
         }
-        if trimmed.starts_with("Standing operational approvals:")
-            || trimmed.starts_with("Merging and releasing: before merging into main,")
-            || trimmed.starts_with("SwarmHub team commands: use swarmhub-herdr bot list")
-            || trimmed.starts_with("Page drafts for review:")
+        if trimmed == crate::command_reviewer::OPERATIONAL_APPROVAL.trim()
+            || trimmed.starts_with(RELEASE_NOTE_LEAD)
+            || trimmed.starts_with("SwarmHub team commands: use swarmhub-herdr bot list to find peers,")
+            || trimmed.starts_with("Page drafts for review: For release notes or Pages awaiting review,")
         {
             continue;
         }
-        if trimmed.starts_with("Choice cards for the person:")
-            || trimmed.starts_with("Drafts for approval:")
+        if trimmed.starts_with("Choice cards for the person: When you need the person to choose,")
+            || trimmed.starts_with("Drafts for approval: For email, publish a workspace email draft")
         {
             skipping_fence = true;
             continue;
@@ -240,7 +236,10 @@ fn clip_bytes(text: &str, max_bytes: usize) -> String {
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    let floor = end * 4 / 5;
+    let mut floor = end * 4 / 5;
+    while floor < end && !text.is_char_boundary(floor) {
+        floor += 1;
+    }
     if let Some(nl) = text[floor..end].rfind('\n') {
         end = floor + nl;
     } else if let Some(sp) = text[floor..end].rfind(char::is_whitespace) {
@@ -449,22 +448,28 @@ mod tests {
         assert!(cleaned.contains("hand-off #3093"));
         assert!(cleaned.contains("Cap rotation handoffs to 4-6 KB."));
 
-        let instructed = "Standing instructions for this whole conversation:\n\
-            You are Reactor lead.\n\nKeep deploys safe.\n\n\
-            [SwarmHub notes for the bot \"Reactor\"] These hold for this whole conversation.\n- Rule A\n\n\
-            Standing operational approvals: Read-only inspection needs no consent.\n\n\
-            Merging and releasing: before merging into main, run preflight.\n\n\
-            Ship PR #544 after cross-review.";
-        let cleaned = sanitize_task(instructed, "You are Reactor lead.\n\nKeep deploys safe.");
-        assert_eq!(cleaned, "Ship PR #544 after cross-review.");
-
-        let json_wrapped = format!(
-            "FIRST run: swarmhub-herdr bot accept 42\n{LAUNCH_JSON_PREFIX}{}",
-            serde_json::json!({
-                "standing_instructions": format!("Long persona\n\n[SwarmHub notes for the bot \"X\"]\n{standing}"),
-                "current_task": "Fix #3093 context rotation"
-            })
+        let instructed = format!(
+            "Standing instructions for this whole conversation:\n\
+             You are Reactor lead.\n\nKeep deploys safe.\n\n\
+             [SwarmHub notes for the bot \"Reactor\"] These hold for this whole conversation.\n- Rule A\n\n\
+             {}\n\n\
+             {RELEASE_NOTE_LEAD} A question that blocks the release must offer a safe option.\n\n\
+             Standing operational approvals: custom user note about approving PR #544.\n\n\
+             Ship PR #544 after cross-review.",
+            crate::command_reviewer::OPERATIONAL_APPROVAL.trim()
         );
+        let cleaned = sanitize_task(&instructed, "You are Reactor lead.\n\nKeep deploys safe.");
+        assert_eq!(
+            cleaned,
+            "Standing operational approvals: custom user note about approving PR #544.\n\nShip PR #544 after cross-review."
+        );
+
+        let json_wrapped = crate::warm::first_outbox_message(
+            "FIRST run: swarmhub-herdr bot accept 42\nFix #3093 context rotation",
+            &format!("Long persona\n\n[SwarmHub notes for the bot \"X\"]\n{standing}"),
+            &[],
+        )
+        .unwrap();
         let cleaned = sanitize_task(&json_wrapped, "");
         assert_eq!(
             cleaned,
@@ -540,5 +545,13 @@ mod tests {
         let clipped = clip_bytes(&text, 100);
         assert!(clipped.len() <= 100);
         assert!(clipped.ends_with('…'));
+
+        // Regression: floor = end * 4 / 5 can land inside a 4-byte emoji unless snapped to char boundary.
+        let emoji_heavy = format!("ab{}", "🚀".repeat(400));
+        for limit in [104, 108, 109, 110, ENTRY_MAX_BYTES] {
+            let clipped = clip_bytes(&emoji_heavy, limit);
+            assert!(clipped.len() <= limit, "limit={limit} got {}", clipped.len());
+            assert!(clipped.ends_with('…'));
+        }
     }
 }

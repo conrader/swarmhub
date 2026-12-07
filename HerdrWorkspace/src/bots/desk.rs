@@ -944,14 +944,18 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
                     deliver_completion(&w, &item).await;
                     false
                 } else {
-                    let outcome = deliver(&w, &item).await;
-                    if matches!(outcome, Outcome::Later) {
-                        let _ = super::write(&w.history, |ctx| rules::retry_unavailable(ctx, item.id));
+                    match deliver(&w, &item).await {
+                        Outcome::Typed | Outcome::Rotated => true,
+                        Outcome::Deferred => false,
+                        Outcome::Later => {
+                            let _ = super::write(&w.history, |ctx| rules::retry_unavailable(ctx, item.id));
+                            false
+                        }
+                        Outcome::Failed(why) => {
+                            let _ = super::write(&w.history, |ctx| rules::untyped(ctx, item.id, &why));
+                            true
+                        }
                     }
-                    if let Outcome::Failed(why) = &outcome {
-                        let _ = super::write(&w.history, |ctx| rules::untyped(ctx, item.id, why));
-                    }
-                    !matches!(outcome, Outcome::Later | Outcome::Deferred)
                 };
                 BUSY.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
