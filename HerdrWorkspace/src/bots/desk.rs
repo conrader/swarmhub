@@ -44,9 +44,19 @@ static BUSY: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
 
 const FLEET_NOTES_MAIN_ONLY: &str = "Only the main bot or the person can change fleet notes.";
 
+#[cfg(test)]
+static KICK_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Has the clock look now instead of at its next tick.
 pub(crate) fn kick() {
+    #[cfg(test)]
+    KICK_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     WAKE.notify_one();
+}
+
+#[cfg(test)]
+pub(crate) fn kick_count() -> u64 {
+    KICK_COUNT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Does what an agent's `bot`, `checkin` or `promise` command asks, for the agent with this launch key.
@@ -368,6 +378,11 @@ async fn tick(w: &Workspace, subscriptions: &mut BTreeMap<String, tokio::task::J
     if super::any(&w.history) {
         let _ = read_replies(w);
         let _ = observe_turns(w, subscriptions).await;
+        let history = w.history.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::antigravity_agent::reconcile_dispatches(&history);
+        })
+        .await;
         let _ = super::write(&w.history, |ctx| {
             rules::give_up(ctx)?;
             rules::expire(ctx)?;
@@ -409,34 +424,52 @@ fn ready_after_busy(ctx: &super::Ctx<'_>, bot: &str, before: Option<i64>) -> rus
     Ok(())
 }
 
-/// An exchange reply can join its caller's turn. A background outcome needs a
-/// new turn, and FIFO also holds asks and other deliveries queued behind it.
+/// An exchange reply, ask, hand-off or check-in can join its caller's turn in its own lane.
+/// Only background outcomes (`cause='outcome' AND message IS NULL`) wait for a free turn in
+/// `bot_outbox_busy` so they never head-of-line block higher-priority lanes.
 fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
-    let first: Option<i64> = ctx.db.query_row(
-        "SELECT min(o.id) FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
+    // Release any non-background rows that still carry a legacy `bot_outbox_busy` entry.
+    ctx.db.execute(
+        "UPDATE bot_outbox SET retry_after_ms=0 WHERE bot=?1 AND state='pending'
+           AND NOT (cause='outcome' AND message IS NULL) AND retry_after_ms!=0
+           AND id IN (SELECT outbox FROM bot_outbox_busy WHERE reason!='ready')",
+        [bot],
+    )?;
+    ctx.db.execute(
+        "UPDATE bot_outbox_busy SET reason='ready',last_live_ms=?2 WHERE outbox IN
+           (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
+             AND NOT (cause='outcome' AND message IS NULL))",
+        params![bot, ctx.now],
+    )?;
+    let has_bg: bool = ctx.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_outbox o LEFT JOIN job_deliveries d ON d.outbox=o.id
          WHERE o.bot=?1 AND o.state='pending' AND o.cause='outcome' AND o.message IS NULL
-           AND (d.outbox IS NULL OR (d.state='pending' AND d.blocker=?2))",
+           AND (d.outbox IS NULL OR (d.state='pending' AND d.blocker=?2)))",
         params![bot, Blocker::Busy.text()], |r| r.get(0),
     )?;
-    ready_after_busy(ctx, bot, first)?;
-    let Some(first) = first else { return Ok(()); };
+    if !has_bg { return Ok(()); }
     ctx.db.execute(
         "INSERT OR IGNORE INTO bot_outbox_busy(outbox,original_deadline_ms,last_live_ms)
-         SELECT id,give_up_ms,?2 FROM bot_outbox o WHERE bot=?1 AND state='pending' AND id>=?3
+         SELECT id,give_up_ms,?2 FROM bot_outbox o
+         WHERE bot=?1 AND state='pending' AND cause='outcome' AND message IS NULL
            AND give_up_ms>?2 AND retry_after_ms<=?2
            AND NOT EXISTS (SELECT 1 FROM job_deliveries d WHERE d.outbox=o.id
-               AND (d.state!='pending' OR d.blocker IS NOT ?4))
+               AND (d.state!='pending' OR d.blocker IS NOT ?3))
            AND NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)",
-        params![bot, ctx.now, first, Blocker::Busy.text()],
+        params![bot, ctx.now, Blocker::Busy.text()],
     )?;
-    ctx.db.execute("UPDATE bot_outbox_busy SET reason='working',last_live_ms=?3 WHERE outbox IN
-        (SELECT id FROM bot_outbox WHERE bot=?1 AND id>=?2 AND state='pending')",
-        params![bot, first, ctx.now])?;
+    ctx.db.execute(
+        "UPDATE bot_outbox_busy SET reason='working',last_live_ms=?2 WHERE outbox IN
+         (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending'
+           AND cause='outcome' AND message IS NULL)",
+        params![bot, ctx.now],
+    )?;
     ctx.db.execute(
         "UPDATE bot_outbox AS o SET give_up_ms=max(b.original_deadline_ms,o.created_ms+?3),retry_after_ms=?2+5000
-         FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.id>=?4 AND o.state='pending'
+         FROM bot_outbox_busy b WHERE o.id=b.outbox AND o.bot=?1 AND o.state='pending'
+           AND o.cause='outcome' AND o.message IS NULL
            AND (o.give_up_ms!=max(b.original_deadline_ms,o.created_ms+?3) OR o.retry_after_ms<=?2)",
-        params![bot, ctx.now, BUSY_WINDOW_MS, first],
+        params![bot, ctx.now, BUSY_WINDOW_MS],
     )?;
     Ok(())
 }
@@ -872,6 +905,7 @@ const SECTION: &str = "\n\n---\n\n";
 
 /// The notices queued right behind `carrier` that can share its task: the run of mergeable rows that are ready
 /// to type, up to the first row that is not (FIFO order stays as it was).
+#[cfg(test)]
 fn mergeable_behind(db: &rusqlite::Connection, bot: &str, carrier: i64) -> rusqlite::Result<Vec<Merged>> {
     mergeable_behind_at(db, bot, carrier, now())
 }
@@ -1148,10 +1182,69 @@ pub(crate) fn drain(w: &Workspace) -> Vec<tokio::task::JoinHandle<()>> {
     handles
 }
 
-/// Outbox items eligible to be typed now. Any bot with a waiting or delivering `person_pending`
-/// message is excluded so the person's message always preempts background/bot traffic.
+/// How long an unconfirmed (`state='typing'`, `delivery_receipt='uncertain'`) attempt holds its
+/// lane before being quarantined out of the blocking FIFO path while reconciliation continues
+/// until `give_up_ms`. Trade-off: if a quarantined row is later proven `not_sent`, `reconcile_delivery`
+/// may retry it after newer same-lane rows rather than holding a 600s blackout; uncertain rows are
+/// never resent.
+pub(super) const UNCERTAIN_QUARANTINE_MS: i64 = 25_000;
+
+/// Priority lane for outbox row `alias`:
+/// 1) reply / ask-handoff outcome (`cause='outcome' AND message IS NOT NULL`)
+/// 2) ask (`cause='message'` for `bot_messages.kind='ask'`)
+/// 3) handoff (`cause='message'` for `bot_messages.kind='handoff'`)
+/// 4) checkin (`cause='checkin'`)
+/// 5) background_outcome (`cause='outcome' AND message IS NULL`)
+/// 6) tell / note / other
+pub(super) fn lane_sql(alias: &str) -> String {
+    format!(
+        "CASE \
+            WHEN {alias}.cause='outcome' AND {alias}.message IS NOT NULL THEN 1 \
+            WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='ask') THEN 2 \
+            WHEN {alias}.cause='message' AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.id={alias}.message AND m.kind='handoff') THEN 3 \
+            WHEN {alias}.cause='checkin' THEN 4 \
+            WHEN {alias}.cause='outcome' AND {alias}.message IS NULL THEN 5 \
+            ELSE 6 \
+         END"
+    )
+}
+
+/// SQL predicate matching an older undelivered row for the same bot and same priority lane that
+/// still holds FIFO ahead of `row_alias`. Aged uncertain attempts (`state='typing'` and
+/// `delivery_receipt='uncertain'` past `UNCERTAIN_QUARANTINE_MS`) are quarantined out of this
+/// blocking path while remaining in `state='typing'` for reconciliation until `give_up_ms`.
+pub(super) fn lane_blocked_sql(row_alias: &str, now_param: &str) -> String {
+    let row_lane = lane_sql(row_alias);
+    let older_lane = lane_sql("older_o");
+    format!(
+        "EXISTS ( \
+            SELECT 1 FROM bot_outbox_undelivered older \
+            JOIN bot_outbox older_o ON older_o.id=older.id \
+            WHERE older.bot={row_alias}.bot AND older.id<{row_alias}.id \
+              AND ({older_lane}) = ({row_lane}) \
+              AND NOT ( \
+                  older_o.state='typing' AND older_o.delivery_receipt IS 'uncertain' \
+                  AND coalesce( \
+                      (SELECT ad.dispatched_ms FROM antigravity_dispatches ad WHERE ad.task=older_o.task), \
+                      (SELECT j.at_ms FROM journal j WHERE j.id=older_o.task), \
+                      older_o.created_ms \
+                  ) <= {now_param} - {UNCERTAIN_QUARANTINE_MS} \
+              ) \
+        )"
+    )
+}
+
+/// Outbox items eligible to be typed now, ordered by priority lane then age/id.
+/// Any bot with a waiting or delivering `person_pending` message is excluded so the person's
+/// message always preempts background/bot traffic.
 fn ready_outbox(db: &rusqlite::Connection) -> Vec<Waiting> {
+    ready_outbox_at(db, now())
+}
+
+fn ready_outbox_at(db: &rusqlite::Connection, at: i64) -> Vec<Waiting> {
     let _ = crate::history::History::expire_stale_person_pending(db);
+    let lane = lane_sql("o");
+    let blocked = lane_blocked_sql("o", "?1");
     db.prepare_cached(&format!(
         "SELECT o.id,o.bot,o.text,d.outbox IS NOT NULL,o.cause IN ('message','outcome','checkin'),
                 o.cause='outcome',o.cause='outcome' AND o.message IS NULL,o.mission,{MERGES}
@@ -1159,14 +1252,13 @@ fn ready_outbox(db: &rusqlite::Connection) -> Vec<Waiting> {
          WHERE NOT EXISTS (SELECT 1 FROM bots WHERE id=o.bot AND sleeping)
            AND NOT EXISTS (
              SELECT 1 FROM person_pending p WHERE p.bot=o.bot AND p.state IN ('pending','delivering'))
-           AND NOT EXISTS (
-             SELECT 1 FROM bot_outbox_undelivered older WHERE older.bot=o.bot AND older.id<o.id)
+           AND NOT {blocked}
            AND ((d.outbox IS NULL AND o.state='pending' AND o.give_up_ms>?1 AND o.retry_after_ms<=?1)
             OR (d.state!='acknowledged' AND d.retry_ms<=?1))
-         ORDER BY CASE WHEN d.outbox IS NULL THEN o.created_ms ELSE d.retry_ms END, o.id LIMIT 200",
+         ORDER BY {lane}, CASE WHEN d.outbox IS NULL THEN o.created_ms ELSE d.retry_ms END, o.id LIMIT 200",
     ))
     .and_then(|mut rows| {
-        rows.query_map([now()], |row| {
+        rows.query_map([at], |row| {
             Ok((Waiting {
                 id: row.get(0)?,
                 bot: row.get(1)?,
@@ -1181,7 +1273,7 @@ fn ready_outbox(db: &rusqlite::Connection) -> Vec<Waiting> {
         })?
         .map(|row| row.map(|(mut item, merges)| {
             if merges && !item.completion {
-                item.merged = mergeable_behind(db, &item.bot, item.id).unwrap_or_default();
+                item.merged = mergeable_behind_at(db, &item.bot, item.id, at).unwrap_or_default();
             }
             item
         }))
@@ -1956,15 +2048,18 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     else {
         return Outcome::Later;
     };
+    let blocked = lane_blocked_sql("bot_outbox", "?3");
     let claimed = w.history.db().is_ok_and(|db| {
         db.execute(
-            "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND retry_after_ms<=?3
-               AND (?5 IS NULL OR text=?5)
-               AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
-               AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.bot=bot_outbox.bot AND p.state IN ('pending','delivering'))
-               AND NOT EXISTS (SELECT 1 FROM bot_outbox_undelivered older WHERE older.bot=bot_outbox.bot AND older.id<?1)",
+            &format!(
+                "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt=CASE WHEN ?4 THEN 'uncertain' END WHERE id=?1 AND state='pending' AND give_up_ms>?3 AND retry_after_ms<=?3
+                   AND (?5 IS NULL OR text=?5)
+                   AND NOT EXISTS (SELECT 1 FROM bots WHERE id=bot_outbox.bot AND sleeping)
+                   AND NOT EXISTS (SELECT 1 FROM person_pending p WHERE p.bot=bot_outbox.bot AND p.state IN ('pending','delivering'))
+                   AND NOT {blocked}"
+            ),
             // A main note that took new flags since it was read is read again (a mission's request was resized).
-            params![item.id, record,now(),item.recoverable,item.mission.is_none().then_some(&item.text)],
+            params![item.id, record, now(), item.recoverable, item.mission.is_none().then_some(&item.text)],
         ) == Ok(1)
     });
     if !claimed {
@@ -3278,5 +3373,197 @@ mod tests {
             entry.reply_to_excerpt.as_deref(),
             Some("Did the release finish?")
         );
+    }
+
+    #[test]
+    fn ready_outbox_orders_by_priority_lanes_and_preserves_per_lane_fifo() {
+        let (_scratch, history) = testing::journal(&["Sender", "Receiver"]);
+        let sender = testing::bot(&history, "Sender");
+        let receiver = testing::bot(&history, "Receiver");
+        let set = Settings::default();
+
+        // Queue in reverse priority order so pure FIFO would deliver lowest priority first.
+        let alert_tell = crate::bots::cli::TellOptions { alert: true, ..Default::default() };
+        let tell = super::super::testing::at(&history, 100, &set, |ctx| {
+            rules::send_with_options(ctx, &sender, None, rules::Kind::Tell, &receiver.id, "fyi", "test", &alert_tell)
+        })
+        .unwrap()
+        .id;
+        let tell_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [tell], |r| r.get(0))
+            .unwrap();
+        let note_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                 VALUES(?1,'note','later note','pending',101,9999999999999) RETURNING id",
+                [&receiver.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bg_1: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                 VALUES(?1,'outcome','bg 1','pending',102,9999999999999) RETURNING id",
+                [&receiver.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bg_2: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                 VALUES(?1,'outcome','bg 2','pending',103,9999999999999) RETURNING id",
+                [&receiver.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let checkin_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot,cause,text,state,created_ms,give_up_ms)
+                 VALUES(?1,'checkin','daily check','pending',104,9999999999999) RETURNING id",
+                [&receiver.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let handoff = super::super::testing::at(&history, 105, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Handoff, &receiver.id, "do task", "test")
+        })
+        .unwrap()
+        .id;
+        let handoff_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [handoff], |r| r.get(0))
+            .unwrap();
+        let ask_1 = super::super::testing::at(&history, 106, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Ask, &receiver.id, "first ask", "test")
+        })
+        .unwrap()
+        .id;
+        let ask_1_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [ask_1], |r| r.get(0))
+            .unwrap();
+        let ask_2 = super::super::testing::at(&history, 107, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Ask, &receiver.id, "second ask", "test")
+        })
+        .unwrap()
+        .id;
+        let ask_2_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [ask_2], |r| r.get(0))
+            .unwrap();
+        let reply_outbox: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot,cause,message,text,state,created_ms,give_up_ms)
+                 VALUES(?1,'outcome',?2,'reply outcome','pending',108,9999999999999) RETURNING id",
+                params![receiver.id, ask_1],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        let db = history.db().unwrap();
+        let ids: Vec<i64> = ready_outbox_at(&db, 200).into_iter().map(|w| w.id).collect();
+        // Priority order: reply (1) > ask (2) > handoff (3) > checkin (4) > background_outcome (5) > tell/note (6).
+        // Within each lane, only the FIFO head is eligible (ask_2, bg_2, note_outbox stay behind their lane heads).
+        assert_eq!(
+            ids,
+            vec![reply_outbox, ask_1_outbox, handoff_outbox, checkin_outbox, bg_1, tell_outbox]
+        );
+        assert!(!ids.contains(&ask_2_outbox));
+        assert!(!ids.contains(&bg_2));
+        assert!(!ids.contains(&note_outbox));
+    }
+
+    #[test]
+    fn uncertain_send_quarantines_after_window_without_resending() {
+        let (_scratch, history) = testing::journal(&["Sender", "Receiver"]);
+        let sender = testing::bot(&history, "Sender");
+        let receiver = testing::bot(&history, "Receiver");
+        let set = Settings::default();
+
+        let ask_1 = super::super::testing::at(&history, 1_000, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Ask, &receiver.id, "first ask", "test")
+        })
+        .unwrap()
+        .id;
+        let ask_2 = super::super::testing::at(&history, 1_001, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Ask, &receiver.id, "second ask", "test")
+        })
+        .unwrap()
+        .id;
+        let handoff = super::super::testing::at(&history, 1_002, &set, |ctx| {
+            rules::send(ctx, &sender, None, rules::Kind::Handoff, &receiver.id, "handoff", "test")
+        })
+        .unwrap()
+        .id;
+
+        let db = history.db().unwrap();
+        let outbox_for = |msg: i64| -> i64 {
+            db.query_row("SELECT id FROM bot_outbox WHERE message=?1", [msg], |r| r.get(0))
+                .unwrap()
+        };
+        let ask_1_outbox = outbox_for(ask_1);
+        let ask_2_outbox = outbox_for(ask_2);
+        let handoff_outbox = outbox_for(handoff);
+
+        let task: i64 = db
+            .query_row(
+                "INSERT INTO journal(core_id,agent,kind,state,text,at_ms)
+                 VALUES('fixture','receiver','task','start_not_observed','first ask',1000) RETURNING id",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE bot_outbox SET state='typing',task=?2,delivery_receipt='uncertain' WHERE id=?1",
+            params![ask_1_outbox, task],
+        )
+        .unwrap();
+
+        // Inside the reconciliation window, ask_2 (same lane) waits while handoff (lane 3) is unblocked.
+        let before_quarantine: Vec<i64> = ready_outbox_at(&db, 1_000 + UNCERTAIN_QUARANTINE_MS - 1)
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(before_quarantine, vec![handoff_outbox]);
+
+        // Once the reconciliation window elapses, ask_1 is quarantined out of FIFO blocking
+        // so ask_2 flows immediately (ahead of handoff), while ask_1 is NEVER resent.
+        let after_quarantine: Vec<i64> = ready_outbox_at(&db, 1_000 + UNCERTAIN_QUARANTINE_MS)
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(after_quarantine, vec![ask_2_outbox, handoff_outbox]);
+        assert!(!after_quarantine.contains(&ask_1_outbox));
+
+        // Reconciliation remains active until give_up_ms: when the journal task settles to 'sent',
+        // give_up marks ask_1 typed/acknowledged cleanly.
+        db.execute("UPDATE journal SET state='sent' WHERE id=?1", [task]).unwrap();
+        drop(db);
+        super::super::testing::at(&history, 1_000 + UNCERTAIN_QUARANTINE_MS + 1_000, &set, rules::give_up);
+        let (state, receipt): (String, String) = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT state, delivery_receipt FROM bot_outbox WHERE id=?1",
+                [ask_1_outbox],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((state.as_str(), receipt.as_str()), ("typed", "acknowledged"));
     }
 }

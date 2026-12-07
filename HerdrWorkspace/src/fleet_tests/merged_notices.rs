@@ -144,7 +144,7 @@ async fn merged_text_respects_the_task_limit() {
 
 #[tokio::test]
 async fn messages_and_checkins_are_not_merged() {
-    // A check-in between two wakes: the first wake goes alone, and nothing is typed out of order.
+    // A check-in (priority lane 4) preempts background wakes (lane 5) and is never merged with them.
     let f = Fixture::new();
     let first = f.post("outcome", &wake(0));
     let checkin = f.post("checkin", "[From SwarmHub] Check-in: look at the queue.");
@@ -152,9 +152,9 @@ async fn messages_and_checkins_are_not_merged() {
     f.drain().await;
     let typed = f.typed();
     assert_eq!(typed.len(), 1);
-    assert!(typed[0].contains(&wake(0)) && !typed[0].contains("Check-in") && !typed[0].contains(&wake(1)), "{}", typed[0]);
-    assert_eq!(f.row(first).0, "typed");
-    assert_eq!(f.row(checkin), ("pending".into(), None));
+    assert!(typed[0].contains("Check-in: look at the queue.") && !typed[0].contains(&wake(0)) && !typed[0].contains(&wake(1)), "{}", typed[0]);
+    assert_eq!(f.row(checkin).0, "typed");
+    assert_eq!(f.row(first), ("pending".into(), None));
     assert_eq!(f.row(second), ("pending".into(), None));
 
     // An ask is not a carrier for the wakes behind it.
@@ -255,9 +255,16 @@ async fn completions_exchange_outcomes_goal_and_mission_notes_are_never_merged()
         }
         f.drain().await;
         let typed = f.typed();
-        assert!(!typed.is_empty(), "{kind}: the wake is typed");
-        assert!(typed[0].contains(&wake(0)) && !typed[0].contains(&special), "{kind}: {}", typed[0]);
-        assert_eq!(f.row(carrier).0, "typed", "{kind}");
+        assert!(!typed.is_empty(), "{kind}: one row is typed");
+        if kind == "exchange" {
+            // Exchange outcomes (priority lane 1) preempt background wakes (lane 5) and never merge them.
+            assert!(typed[0].contains(&special) && !typed[0].contains(&wake(0)), "{kind}: {}", typed[0]);
+            assert_eq!(f.row(row).0, "typed", "{kind}");
+            assert_eq!(f.row(carrier), ("pending".into(), None), "{kind}");
+        } else {
+            assert!(typed[0].contains(&wake(0)) && !typed[0].contains(&special), "{kind}: {}", typed[0]);
+            assert_eq!(f.row(carrier).0, "typed", "{kind}");
+        }
         let rode: bool = f.w.history.db().unwrap()
             .query_row("SELECT EXISTS(SELECT 1 FROM bot_outbox_rides WHERE outbox=?1)", [row], |r| r.get(0))
             .unwrap();

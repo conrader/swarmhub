@@ -356,16 +356,19 @@ pub(crate) fn reserve(
         defer(ctx, outbox, Blocker::Unmapped)?;
         return Ok(None);
     };
+    let blocked = super::desk::lane_blocked_sql("o", "?3");
     let may_offer: bool = ctx.db.query_row(
-        "SELECT EXISTS (
-           SELECT 1 FROM job_deliveries d JOIN bot_outbox o ON o.id=d.outbox
-           WHERE d.outbox=?1 AND o.bot=?2 AND d.state!='acknowledged' AND d.retry_ms<=?3
-             AND NOT EXISTS (SELECT 1 FROM bot_outbox_undelivered older WHERE older.bot=o.bot AND older.id<o.id)
-             AND NOT EXISTS (
-               SELECT 1 FROM job_delivery_offers f JOIN journal j ON j.id=f.task
-               WHERE f.outbox=d.outbox AND (j.state='pending' OR (f.launch=?4 AND j.state!='not_sent'))
-             )
-         )",
+        &format!(
+            "SELECT EXISTS (
+               SELECT 1 FROM job_deliveries d JOIN bot_outbox o ON o.id=d.outbox
+               WHERE d.outbox=?1 AND o.bot=?2 AND d.state!='acknowledged' AND d.retry_ms<=?3
+                 AND NOT {blocked}
+                 AND NOT EXISTS (
+                   SELECT 1 FROM job_delivery_offers f JOIN journal j ON j.id=f.task
+                   WHERE f.outbox=d.outbox AND (j.state='pending' OR (f.launch=?4 AND j.state!='not_sent'))
+                 )
+             )"
+        ),
         params![outbox, owner, ctx.now, launch], |r| r.get(0),
     )?;
     if !may_offer {

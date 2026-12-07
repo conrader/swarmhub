@@ -1629,20 +1629,23 @@ mod job_delivery {
         queue_outcome(&db, OWNER, "helper outcome", history::now());
         let ask = queue_ask(&w);
         observe(&w).await;
-        db.execute("UPDATE bot_outbox SET created_ms=created_ms-1140000,give_up_ms=give_up_ms-1140000", []).unwrap();
+        // Priority lanes: an urgent ask is NOT head-of-line blocked behind a busy background outcome.
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1);
+        assert!(core.writes()[0]["text"].as_str().unwrap().contains("Does this ask reach you?"));
+        let window: i64 = db.query_row("SELECT deadline_ms-delivered_ms FROM bot_messages WHERE id=?",
+            [ask], |r| r.get(0)).unwrap();
+        assert_eq!(window, 600_000);
+        // The background outcome stays protected in bot_outbox_busy across a 19-minute turn and delivers when idle.
+        db.execute("UPDATE bot_outbox SET created_ms=created_ms-1140000,give_up_ms=give_up_ms-1140000 WHERE cause='outcome'", []).unwrap();
         db.execute("UPDATE bot_outbox_busy SET original_deadline_ms=original_deadline_ms-1140000", []).unwrap();
         assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
         agent["status"]["state"] = json!("done");
         core.agents(vec![agent]);
         observe(&w).await;
         drain(&w).await;
-        assert!(core.writes()[0]["text"].as_str().unwrap().contains("helper outcome"));
-        observe(&w).await;
-        drain(&w).await; // An ask at the head can join the turn started by the outcome.
-        assert!(core.writes()[1]["text"].as_str().unwrap().contains("Does this ask reach you?"));
-        let window: i64 = db.query_row("SELECT deadline_ms-delivered_ms FROM bot_messages WHERE id=?",
-            [ask], |r| r.get(0)).unwrap();
-        assert_eq!(window, 600_000);
+        assert_eq!(core.writes().len(), 2);
+        assert!(core.writes()[1]["text"].as_str().unwrap().contains("helper outcome"));
     }
 
     #[tokio::test]
@@ -1750,14 +1753,24 @@ mod job_delivery {
         let job = new_job(&mut db, "old-core", &jobs_fixture::success());
         drain(&w).await;
         assert_eq!(state(&w.history, &job).0, "pending");
+        // An urgent ask (lane 2) is NOT HOL-blocked behind a stalled completion (lane 5).
         queue_ask(&w);
+        // A second background outcome (same lane 5) stays FIFO-ordered behind the stalled completion.
+        queue_outcome(&db, OWNER, "same-lane background outcome", history::now());
         drain(&w).await;
-        assert!(core.writes().is_empty());
+        assert_eq!(core.writes().len(), 1);
+        assert!(core.writes()[0]["text"].as_str().unwrap().contains("Does this ask reach you?"));
+        // Finish the ask turn so the agent is idle again; lane-5 FIFO must still hold the
+        // second background outcome behind the stalled completion even while idle.
+        core.agents(vec![agent.clone()]);
+        drain(&w).await;
+        assert_eq!(core.writes().len(), 1, "same-lane outcome waits behind stalled completion");
         db.execute("UPDATE bot_outbox SET give_up_ms=? WHERE id IN (SELECT outbox FROM job_deliveries)",
             [history::now()]).unwrap();
         bots::write(&w.history, bots::rules::give_up).unwrap();
         drain(&w).await;
-        assert!(core.writes()[0]["text"].as_str().unwrap().contains("Does this ask reach you?"));
+        assert_eq!(core.writes().len(), 2);
+        assert!(core.writes()[1]["text"].as_str().unwrap().contains("same-lane background outcome"));
         let inbox = command(&w, &agent, Ask::CompletionInbox { id: Some(event_id(&job)) }).await.unwrap();
         assert!(inbox.contains(&job));
         core.state.lock().unwrap().unsupported = false;
@@ -1765,7 +1778,79 @@ mod job_delivery {
         ready(&w.history);
         drain(&w).await;
         assert_eq!(state(&w.history, &job).0, "offered");
-        assert!(core.writes()[1]["text"].as_str().unwrap().contains(&event_id(&job)));
+        assert!(core.writes()[2]["text"].as_str().unwrap().contains(&event_id(&job)));
+    }
+
+    #[tokio::test]
+    async fn transient_later_preserves_busy_outcome_and_holds_at_cutoff() {
+        let (_temp, w, core) = new_fixture();
+        let db = history::connection(w.history.file()).unwrap();
+        let mut agent = session(&w.history, OWNER, "t1", 1, "working");
+        core.agents(vec![agent.clone()]);
+        let created = history::now();
+        let outcome = queue_outcome(&db, OWNER, "helper completion", created);
+        observe(&w).await;
+        // Simulate 15 minutes into a busy turn: original_deadline_ms (+10m) is already in the past,
+        // while give_up_ms (+30m) is still 15 minutes in the future.
+        db.execute("UPDATE bot_outbox SET created_ms=created_ms-900000,give_up_ms=give_up_ms-900000 WHERE id=?", [outcome]).unwrap();
+        db.execute("UPDATE bot_outbox_busy SET original_deadline_ms=original_deadline_ms-900000 WHERE outbox=?", [outcome]).unwrap();
+        let extended_deadline: i64 = db.query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?", [outcome], |r| r.get(0)).unwrap();
+
+        // Agent becomes idle, then a single transient Outcome::Later hits deliver() (Core briefly unavailable).
+        agent["status"]["state"] = json!("idle");
+        core.agents(vec![agent]);
+        observe(&w).await;
+        let unavailable = w.core.0.with_extension("unavailable");
+        fs::rename(&w.core.0, &unavailable).unwrap();
+        drain(&w).await;
+        fs::rename(&unavailable, &w.core.0).unwrap();
+
+        // retry_unavailable must NOT snap give_up_ms back to original_deadline_ms or delete bot_outbox_busy.
+        let (state, give_up_ms, busy_count): (String, i64, i64) = db.query_row(
+            "SELECT o.state, o.give_up_ms, (SELECT count(*) FROM bot_outbox_busy b WHERE b.outbox=o.id)
+             FROM bot_outbox o WHERE o.id=?",
+            [outcome],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(state, "pending");
+        assert_eq!(give_up_ms, extended_deadline);
+        assert_eq!(busy_count, 1);
+        assert_eq!(bots::write(&w.history, bots::rules::give_up).unwrap(), 0);
+
+        // When the 30m busy cutoff finally arrives, expire_pending transitions cleanly to hold_result() (deferred).
+        let settings = bots::Settings::default();
+        assert_eq!(bots::testing::at(&w.history, extended_deadline, &settings, bots::rules::give_up), 1);
+        let held_state: String = db.query_row("SELECT state FROM bot_outbox WHERE id=?", [outcome], |r| r.get(0)).unwrap();
+        assert_eq!(held_state, "deferred");
+        let held_key: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_state WHERE key='held_outcome:'||?1)",
+            [outcome],
+            |r| r.get(0),
+        ).unwrap();
+        assert!(held_key);
+        let notices: i64 = db.query_row("SELECT count(*) FROM bot_history WHERE code='undelivered'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 0);
+    }
+
+    #[tokio::test]
+    async fn stop_hook_reply_wakes_desk_immediately_over_replies_sock() {
+        let (_temp, w, _core) = new_fixture();
+        crate::live_reply::listen(w.clone()).unwrap();
+        let agent = session(&w.history, OWNER, "t1", 1, "working");
+        let key = agent["labels"]["swarmhub.launch"].as_str().unwrap();
+        let before = desk::kick_count();
+        assert!(
+            history::publish_reply(w.history.file(), key, "Antigravity CLI", "Turn finished.", Some("agy:wake:1"))
+                .unwrap()
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while desk::kick_count() == before && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            desk::kick_count() > before,
+            "Stop/reply hook should wake bots::desk::kick() immediately over replies.sock"
+        );
     }
 
     #[test]

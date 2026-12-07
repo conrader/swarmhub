@@ -1345,7 +1345,11 @@ pub fn publish_reply(
     text: &str,
     event_key: Option<&str>,
 ) -> Result<bool, StoreError> {
-    publish_reply_on(&connection(path)?, launch_key, source, text, event_key)
+    let saved = publish_reply_on(&connection(path)?, launch_key, source, text, event_key)?;
+    if saved {
+        crate::live_reply::notify_reply(path, launch_key);
+    }
+    Ok(saved)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
