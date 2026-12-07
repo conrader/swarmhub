@@ -1570,28 +1570,43 @@ pub(crate) fn start_step_polling(w: crate::Workspace) {
                 seen.remove(&key);
                 w.drafts.clear_steps(&key);
             }
-            for key in live_keys {
-                let Some(conversation) = antigravity_conversation_for_launch(&w.history, &key)
-                else {
-                    continue;
-                };
-                let Some(path) = compact_path(&home, &conversation) else {
-                    continue;
-                };
-                let Ok(meta) = fs::metadata(&path) else {
-                    continue;
-                };
-                let stamp = (meta.len(), meta.modified().ok());
-                if seen.get(&key) == Some(&stamp) {
-                    continue;
-                }
-                if let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT) {
-                    match latest_transcript_steps(&log) {
-                        Some(steps) => w.drafts.apply_steps(&key, steps),
-                        None => w.drafts.clear_steps(&key),
+            if live_keys.is_empty() {
+                continue;
+            }
+            let history = w.history.clone();
+            let drafts = w.drafts.clone();
+            let prev_seen = seen;
+            match tokio::task::spawn_blocking(move || {
+                let mut seen = prev_seen;
+                for key in live_keys {
+                    let Some(conversation) = antigravity_conversation_for_launch(&history, &key)
+                    else {
+                        continue;
+                    };
+                    let Some(path) = compact_path(&home, &conversation) else {
+                        continue;
+                    };
+                    let Ok(meta) = fs::metadata(&path) else {
+                        continue;
+                    };
+                    let stamp = (meta.len(), meta.modified().ok());
+                    if seen.get(&key) == Some(&stamp) {
+                        continue;
                     }
-                    seen.insert(key, stamp);
+                    if let Ok(Some(log)) = Transcript::read(&path, STEPS_READ_LIMIT) {
+                        match latest_transcript_steps(&log) {
+                            Some(steps) => drafts.apply_steps(&key, steps),
+                            None => drafts.clear_steps(&key),
+                        }
+                        seen.insert(key, stamp);
+                    }
                 }
+                seen
+            })
+            .await
+            {
+                Ok(updated) => seen = updated,
+                Err(_) => seen = std::collections::HashMap::new(),
             }
         }
     });

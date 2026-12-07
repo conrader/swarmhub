@@ -95,8 +95,8 @@ import Testing
     #expect(snapshot.liveChecklists[0].id == "bot-2:core1:t1:1234")
     #expect(snapshot.liveChecklists[0].steps.count == 2)
 
-    // Badge count sums open promises + active handoffs + live checklists (1 + 1 + 1 = 3).
-    #expect(snapshot.badgeCount == 3)
+    // Badge count sums open promises + active handoffs + active goals + live checklists (1 + 1 + 1 + 1 = 4).
+    #expect(snapshot.badgeCount == 4)
     #expect(!snapshot.isEmpty)
 }
 

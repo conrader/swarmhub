@@ -72,7 +72,25 @@ done
 # Start a minimal EWMH window manager (Openbox) before Chrome so Chrome's native UI bubbles
 # ("Save password?", "Update password", permission prompts, translate, autofill) and OAuth popups
 # stay raised above the maximized browser window, inside 1280x800, and accept clicks/Escape cleanly.
-openbox --config-file /opt/swarmhub/openbox-rc.xml &
+# Openbox is started again whenever it exits so a transient WM crash does not kill the box via `wait -n`.
+run_openbox() {
+  local quick=0 started child=""
+  trap '[ -n "$child" ] && kill "$child" 2>/dev/null; wait 2>/dev/null; exit 0' TERM INT
+  while :; do
+    started=$SECONDS
+    openbox --config-file /opt/swarmhub/openbox-rc.xml &
+    child=$!
+    wait "$child"
+    echo "box-init: Openbox exited ($?), starting it again" >&2
+    if (( SECONDS - started < 10 )); then quick=$((quick + 1)); else quick=0; fi
+    if (( quick >= 5 )); then
+      echo "box-init: Openbox keeps exiting at start" >&2
+      exit 1
+    fi
+    sleep 0.5
+  done
+}
+run_openbox &
 pids+=($!)
 for _ in $(seq 1 50); do
   xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id #' && break

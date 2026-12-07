@@ -235,8 +235,8 @@ struct FleetTodosSnapshot: Decodable, Sendable, Equatable {
         liveChecklists = try c.decodeIfPresent([LiveChecklist].self, forKey: .liveChecklists) ?? []
     }
 
-    /// Badge count for the Todos tab: open promises + active hand-offs + live checklists.
-    var badgeCount: Int { promises.count + handoffs.count + liveChecklists.count }
+    /// Badge count for the Todos tab: open promises + active hand-offs + active goals + live checklists.
+    var badgeCount: Int { promises.count + handoffs.count + goals.count + liveChecklists.count }
 
     var isEmpty: Bool {
         promises.isEmpty && handoffs.isEmpty && goals.isEmpty && checkins.isEmpty && liveChecklists.isEmpty

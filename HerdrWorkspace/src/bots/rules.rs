@@ -1574,10 +1574,14 @@ pub(crate) fn give_back_all(ctx: &Ctx<'_>, bot: &Bot) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Maximum total lifetime a non-held outbox row may be extended across repeated session replacements.
+const SESSION_REPLACE_CAP_MS: i64 = 2 * 60 * 60 * 1_000;
+
 /// Grants pending outbox rows a fresh delivery window when SwarmHub intentionally ends or replaces
 /// `bot`'s session (context rotation, idle reaper, quota switch), and clears stale `bot_outbox_busy`
 /// rows afterwards so a `Turn::Offline` observation on the next tick cannot revert `give_up_ms` into
-/// the past.
+/// the past. Caps total lifetime so repeated session rotations cannot keep a row pending indefinitely
+/// (2 hours for non-held rows, or `HOLD_MS` if already held).
 pub(crate) fn refresh_pending_on_session_replace(ctx: &Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
     let window = seconds(ctx.set.deliver_seconds);
     ctx.db.execute(
@@ -1588,12 +1592,18 @@ pub(crate) fn refresh_pending_on_session_replace(ctx: &Ctx<'_>, bot: &str) -> ru
     )?;
     ctx.db.execute(
         "UPDATE bot_outbox
-         SET give_up_ms=max(coalesce(
-             (SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=bot_outbox.id),
-             give_up_ms), ?2),
+         SET give_up_ms=min(
+             CASE
+                 WHEN EXISTS (SELECT 1 FROM bot_state WHERE key='held_outcome:'||bot_outbox.id)
+                 THEN created_ms + ?3
+                 ELSE created_ms + ?4
+             END,
+             max(coalesce(
+                 (SELECT original_deadline_ms FROM bot_outbox_busy WHERE outbox=bot_outbox.id),
+                 give_up_ms), ?2)),
              retry_after_ms=0
          WHERE bot=?1 AND state='pending'",
-        params![bot, ctx.now.saturating_add(window)],
+        params![bot, ctx.now.saturating_add(window), HOLD_MS, SESSION_REPLACE_CAP_MS],
     )?;
     ctx.db.execute(
         "DELETE FROM bot_outbox_busy WHERE outbox IN
@@ -5369,5 +5379,81 @@ mod tests {
             .query_row("SELECT owner FROM bot_work WHERE id=?1", [steered_work], |r| r.get(0))
             .unwrap();
         assert_eq!(steered_owner, comms.id);
+    }
+
+    #[test]
+    fn refresh_pending_caps_repeated_session_rotations() {
+        let (_scratch, history) = testing::journal(&["Alpha", "Beta"]);
+        let set = Settings::default();
+        let alpha_key = testing::session(&history, "Alpha", "t1");
+        let alpha = testing::bot(&history, "Alpha");
+        let beta = testing::bot(&history, "Beta");
+        let alpha_task = newest_task(&history.db().unwrap(), &alpha_key, None).unwrap();
+
+        // Non-held pending outbox row (an ask to Beta).
+        let ask = testing::at(&history, T0, &set, |ctx| {
+            send(ctx, &alpha, alpha_task, Kind::Ask, "Beta", "Please check", "command")
+        })
+        .unwrap()
+        .id;
+        let outbox_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT id FROM bot_outbox WHERE message=?1", [ask], |r| r.get(0))
+            .unwrap();
+
+        // Within the 2-hour cap, session replacement extends give_up_ms cleanly.
+        let t_mid = T0 + 30 * 60 * 1_000;
+        testing::at(&history, t_mid, &set, |ctx| {
+            refresh_pending_on_session_replace(ctx, &beta.id)
+        });
+        let mid_give_up: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?1", [outbox_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mid_give_up, t_mid + seconds(set.deliver_seconds));
+
+        // Repeated session replacements past 2 hours cannot extend non-held rows beyond created_ms + 2h.
+        let t_late = T0 + SESSION_REPLACE_CAP_MS + 60 * 60 * 1_000;
+        testing::at(&history, t_late, &set, |ctx| {
+            refresh_pending_on_session_replace(ctx, &beta.id)
+        });
+        let capped_give_up: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?1", [outbox_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(capped_give_up, T0 + SESSION_REPLACE_CAP_MS);
+
+        // A held outcome row uses HOLD_MS as its cap instead of 2 hours, and is still bounded by HOLD_MS.
+        history
+            .db()
+            .unwrap()
+            .execute(
+                "INSERT INTO bot_state(key,value) VALUES('held_outcome:'||?1,?2)",
+                params![outbox_id, (T0 + HOLD_MS).to_string()],
+            )
+            .unwrap();
+        testing::at(&history, t_late, &set, |ctx| {
+            refresh_pending_on_session_replace(ctx, &beta.id)
+        });
+        let held_give_up: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?1", [outbox_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held_give_up, t_late + seconds(set.deliver_seconds));
+
+        let t_way_late = T0 + HOLD_MS + 60 * 60 * 1_000;
+        testing::at(&history, t_way_late, &set, |ctx| {
+            refresh_pending_on_session_replace(ctx, &beta.id)
+        });
+        let held_capped: i64 = history
+            .db()
+            .unwrap()
+            .query_row("SELECT give_up_ms FROM bot_outbox WHERE id=?1", [outbox_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(held_capped, T0 + HOLD_MS);
     }
 }

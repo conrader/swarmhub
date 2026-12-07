@@ -512,7 +512,7 @@ export async function captureScreenSnapshot(options = {}) {
   const execFile = options.execFile || execFileAsync;
   const display = options.display !== undefined ? options.display : process.env.DISPLAY;
   const env = options.env || process.env;
-  const tmpDir = options.tmpDir || os.tmpdir();
+  const baseTmpDir = options.tmpDir || os.tmpdir();
 
   if (!display) {
     return {
@@ -526,7 +526,9 @@ export async function captureScreenSnapshot(options = {}) {
     };
   }
 
-  const tmpPath = path.join(tmpDir, `swarmhub-screen-${process.pid}-${crypto.randomUUID()}.png`);
+  const snapDir = fs.mkdtempSync(path.join(baseTmpDir, "swarmhub-screen-"));
+  fs.chmodSync(snapDir, 0o700);
+  const tmpPath = path.join(snapDir, `screen-${process.pid}-${crypto.randomUUID()}.png`);
   const xEnv = { ...env, DISPLAY: display };
 
   try {
@@ -572,7 +574,7 @@ export async function captureScreenSnapshot(options = {}) {
     };
   } finally {
     try {
-      fs.rmSync(tmpPath, { force: true });
+      fs.rmSync(snapDir, { recursive: true, force: true });
     } catch {}
   }
 }

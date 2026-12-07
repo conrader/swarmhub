@@ -1074,3 +1074,22 @@ private struct TranscriptFixtureView: View {
     await write.value
     #expect(f.store.chats["a"]?.outbox.first?.text == "send now")
 }
+
+@MainActor @Test func flushHeldBurstRestoresDraftWhenConnectionChangesBeforeFlush() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    f.store.burstQuiet = .seconds(30)
+
+    try await ChatRequests.expectNoRequests(to: [f.host]) {
+        f.store.submit("held line 1", to: chatBot, in: f.connection)
+        f.store.submit("held line 2", to: chatBot, in: f.connection)
+        f.store.setDraft("follow-up typing", for: chatBot, in: f.connection)
+        f.store.rotateConnectionIDForTesting()
+
+        let task = f.store.flushHeldBurst(for: chatBot.id)
+        #expect(task == nil)
+        #expect(f.store.heldBursts["a"] == nil)
+        #expect(f.store.chats["a"]?.draft == "held line 1\nheld line 2\nfollow-up typing")
+        #expect(f.store.chats["a"]?.outbox.isEmpty == true)
+    }
+}

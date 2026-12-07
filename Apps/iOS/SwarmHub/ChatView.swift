@@ -15,6 +15,18 @@ struct ChatView: View {
 
     private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
     private var heldBurst: MobileStore.HeldBurst? { connection == store.connectionID ? store.heldBursts[bot.id] : nil }
+    private var shouldPollLiveSteps: Bool {
+        guard connection == store.connectionID else { return false }
+        if chat.sending { return true }
+        if store.activity(of: bot) != .idle { return true }
+        if let steps = store.liveSteps[bot.id], !steps.isEmpty { return true }
+        return false
+    }
+
+    private struct LiveStepsPollKey: Equatable {
+        let session: SessionRef?
+        let active: Bool
+    }
 
     private func syncDraftToStore(immediately: Bool) {
         draftSyncTask?.cancel()
@@ -147,7 +159,8 @@ struct ChatView: View {
                 try? await Task.sleep(for: .seconds(chat.sending ? 2 : 4))
             }
         }
-        .task(id: chat.session) {
+        .task(id: LiveStepsPollKey(session: chat.session, active: shouldPollLiveSteps)) {
+            guard shouldPollLiveSteps else { return }
             while !Task.isCancelled {
                 await store.refreshLiveSteps(for: bot, in: connection)
                 try? await Task.sleep(for: .seconds(3))

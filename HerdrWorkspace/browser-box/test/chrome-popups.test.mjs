@@ -195,12 +195,14 @@ test("performChromeUiAction executes xdotool click and dismiss_popup with arg ar
 test("captureScreenSnapshot captures PNG, lists open Chrome popups, and cleans up temp file", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "swarmhub-snap-test-"));
   let capturedTmpPath = null;
+  let capturedDirMode = null;
 
   const fakeExec = async (cmd, args) => {
     if (cmd === "scrot") {
       assert.equal(args[0], "-z");
       assert.equal(args[1], "-o");
       capturedTmpPath = args[2];
+      capturedDirMode = fs.statSync(path.dirname(capturedTmpPath)).mode & 0o777;
       fs.writeFileSync(capturedTmpPath, SAMPLE_PNG);
       return { stdout: "", stderr: "" };
     }
@@ -242,7 +244,9 @@ test("captureScreenSnapshot captures PNG, lists open Chrome popups, and cleans u
     assert.match(snap.content[1].text, /Save password\?/);
     assert.match(snap.content[1].text, /340x210/);
     assert.ok(capturedTmpPath, "scrot should receive a temp path");
+    assert.equal(capturedDirMode, 0o700, "temp screenshot directory must be private (0700)");
     assert.equal(fs.existsSync(capturedTmpPath), false, "temp screenshot file must be cleaned up");
+    assert.equal(fs.existsSync(path.dirname(capturedTmpPath)), false, "private temp screenshot directory must be cleaned up");
 
     // Missing DISPLAY fails gracefully
     const noDisplay = await captureScreenSnapshot({ execFile: fakeExec, display: "", tmpDir });

@@ -865,14 +865,38 @@ import SwiftUI
         }
     }
 
+    private func restoreHeldBurstToDraft(_ merged: String, for botID: String) {
+        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        var chat = chats[botID] ?? Chat()
+        let existing = chat.draft
+        let combined = existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? merged
+            : merged + "\n" + existing
+        chat.draft = combined
+        chat.draftRevision += 1
+        chats[botID] = chat
+        save(chat, for: botID, immediately: false)
+    }
+
+    func rotateConnectionIDForTesting() {
+        connectionID = UUID()
+    }
+
     @discardableResult
     func flushHeldBurst(for botID: String) -> Task<Void, Never>? {
         heldBurstTimers.removeValue(forKey: botID)?.cancel()
         guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
-        guard burst.connectionID == connectionID else { return nil }
         let merged = burst.mergedText
         guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return dispatchImmediate(merged, to: burst.bot, in: burst.connectionID)
+        guard burst.connectionID == connectionID else {
+            restoreHeldBurstToDraft(merged, for: botID)
+            return nil
+        }
+        guard let write = dispatchImmediate(merged, to: burst.bot, in: burst.connectionID) else {
+            restoreHeldBurstToDraft(merged, for: botID)
+            return nil
+        }
+        return write
     }
 
     func flushAllHeldBursts() {

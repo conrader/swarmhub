@@ -80,8 +80,9 @@ struct BotListView: View {
                 }
             }
             .onChange(of: store.pendingBotNavigation, initial: true) { _, botID in
-                guard let botID, store.bots.contains(where: { $0.id == botID }) else { return }
+                guard let botID else { return }
                 store.pendingBotNavigation = nil
+                guard store.bots.contains(where: { $0.id == botID }) else { return }
                 path = [.bot(botID, connection: connection)]
             }
             .navigationDestination(for: BotRoute.self) { route in
