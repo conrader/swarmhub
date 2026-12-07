@@ -18,6 +18,9 @@ use std::{
 type Error = Box<dyn std::error::Error>;
 const WORKSPACE: &str = "SWARMHUB_ANTIGRAVITY_WORKSPACE";
 const HOOK: &str = "swarmhub-chat-reply";
+const HELPER_HOOK: &str = "swarmhub-helper-reply";
+const HELPER_ENV: &str = "SWARMHUB_ANTIGRAVITY_HELPER";
+const HOOK_EXE_ENV: &str = "SWARMHUB_ANTIGRAVITY_HOOK_EXE";
 const LOGS: &str = ".system_generated/logs";
 
 fn resolve_agy_binary(explicit: Option<std::ffi::OsString>, home: Option<&Path>) -> Option<PathBuf> {
@@ -55,6 +58,22 @@ pub fn models() -> Result<(), Error> {
     )
 }
 
+fn is_helper_launch(db: &Path, launch: &str) -> rusqlite::Result<bool> {
+    let conn = history::connection(db)?;
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM helpers h JOIN journal j ON j.id=h.launch WHERE j.launch_key=?1)",
+        [launch],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+fn workspace_allowed(db: &Path, launch: &str, folder: &Path) -> rusqlite::Result<bool> {
+    if crate::gemini_agent::bridge_made(folder) {
+        return Ok(true);
+    }
+    is_helper_launch(db, launch)
+}
+
 pub fn launch() -> Result<(), Error> {
     let (journal, key) = agent::session()?;
     if let Some(tty) = crate::opencode_agent::terminal_path().and_then(|s| s.into_string().ok()) {
@@ -65,22 +84,30 @@ pub fn launch() -> Result<(), Error> {
         ));
     }
     let folder = env::current_dir()?;
-    if !crate::gemini_agent::bridge_made(&folder) {
-        return Err("Antigravity needs a SwarmHub bot workspace.".into());
-    }
+    let is_helper = is_helper_launch(&journal, &key)?;
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
     let exe = env::current_exe()?;
     let path = exe
         .to_str()
         .filter(|s| !s.chars().any(char::is_control))
         .ok_or("Invalid workspace program path.")?;
-    install_hook(&folder, path)?;
-    let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
-        && crate::browser_box::browser_for(&journal, &key);
-    install_browser(&folder, path, browser)?;
+    if is_helper {
+        let home = home.as_deref().ok_or("Missing home directory.")?;
+        install_helper_hook(home)?;
+    } else {
+        if !crate::gemini_agent::bridge_made(&folder) {
+            return Err("Antigravity needs a SwarmHub bot workspace.".into());
+        }
+        install_hook(&folder, path)?;
+        let browser = env::var("SWARMHUB_DISABLE_MCP").as_deref() != Ok("1")
+            && crate::browser_box::browser_for(&journal, &key);
+        install_browser(&folder, path, browser)?;
+    }
     let mut args: Vec<_> = env::args_os().skip(2).collect();
     let plain = args.is_empty();
     crate::runtimes::ModelAgent::Antigravity.add_model_arg(&mut args)?;
-    let home = env::var_os("HOME").map(PathBuf::from);
     apply_session_args(
         &mut args,
         &folder,
@@ -88,14 +115,17 @@ pub fn launch() -> Result<(), Error> {
         plain,
         crate::bot_agent_settings::project_auto(),
     );
-    Err(
-        agy_command(home.as_deref())
-            .args(args)
-            .env(WORKSPACE, folder)
-            .env_remove(crate::runtimes::MODEL_ENV).env_remove(crate::TOKEN_ENV)
-            .exec()
-            .into(),
-    )
+    let mut cmd = agy_command(home.as_deref());
+    cmd.args(args)
+        .env(WORKSPACE, &folder)
+        .env_remove(crate::runtimes::MODEL_ENV)
+        .env_remove(crate::TOKEN_ENV);
+    if is_helper {
+        cmd.env(HELPER_ENV, "1").env(HOOK_EXE_ENV, path);
+    } else {
+        cmd.env_remove(HELPER_ENV).env_remove(HOOK_EXE_ENV);
+    }
+    Err(cmd.exec().into())
 }
 
 pub(crate) fn artifact_footer(agent: &crate::core::Terminal) -> bool {
@@ -235,14 +265,35 @@ fn apply_session_args(
     }
 }
 
-fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
-    let dir = folder.join(".agents");
-    if !dir.exists() {
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+fn ensure_private_dir(path: &Path, error: &str) -> Result<(), Error> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !path.symlink_metadata()?.is_dir() {
+                return Err(error.into());
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
     }
-    if !dir.symlink_metadata()?.is_dir() {
-        return Err("Expected a workspace .agents directory.".into());
-    }
+}
+
+fn install_hook_in(
+    dir: &Path,
+    name: &str,
+    definition: Value,
+    dir_error: &str,
+    file_error: &str,
+) -> Result<(), Error> {
+    ensure_private_dir(dir, dir_error)?;
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(".swarmhub-hooks.lock"))?;
+    lock_file.lock()?;
     let path = dir.join("hooks.json");
     let mut hooks: serde_json::Map<String, Value> = match fs::OpenOptions::new()
         .read(true)
@@ -252,23 +303,81 @@ fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
         Ok(file) => {
             let meta = file.metadata()?;
             if !meta.is_file() || meta.len() > 256 * 1024 {
-                return Err("Unable to read workspace hooks.json.".into());
+                return Err(file_error.into());
             }
-            serde_json::from_reader(file)?
+            let mut text = String::new();
+            file.take(256 * 1024 + 1).read_to_string(&mut text)?;
+            if text.len() > 256 * 1024 {
+                return Err(file_error.into());
+            }
+            if text.trim().is_empty() {
+                Default::default()
+            } else {
+                serde_json::from_str(&text)?
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
         Err(e) => return Err(e.into()),
     };
-    let definition = json!({"UserPromptSubmit":[{"type":"command","command":format!("{} antigravity-session", agent::shell_quote(exe)), "timeout":5}], "Stop":[{"type":"command","command":format!("{} antigravity-reply", agent::shell_quote(exe)), "timeout":agent::REPLY_HOOK_SECONDS}]});
-    if hooks.get(HOOK) == Some(&definition) {
+    if hooks.get(name) == Some(&definition) {
         return Ok(());
     }
-    hooks.insert(HOOK.to_owned(), definition);
+    hooks.insert(name.to_owned(), definition);
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(&mut tmp, &hooks)?;
     tmp.flush()?;
     tmp.persist(path)?;
     Ok(())
+}
+
+fn install_hook(folder: &Path, exe: &str) -> Result<(), Error> {
+    let dir = folder.join(".agents");
+    let definition = json!({"UserPromptSubmit":[{"type":"command","command":format!("{} antigravity-session", agent::shell_quote(exe)), "timeout":5}], "Stop":[{"type":"command","command":format!("{} antigravity-reply", agent::shell_quote(exe)), "timeout":agent::REPLY_HOOK_SECONDS}]});
+    install_hook_in(
+        &dir,
+        HOOK,
+        definition,
+        "Expected a workspace .agents directory.",
+        "Unable to read workspace hooks.json.",
+    )
+}
+
+fn helper_hook_command(subcommand: &str) -> String {
+    format!(
+        "case \"${{{HELPER_ENV}}}:${{{HOOK_EXE_ENV}}}\" in 1:/*) exec \"${HOOK_EXE_ENV}\" {subcommand};; *) printf '{{}}\\n';; esac"
+    )
+}
+
+/// Installs an opt-in helper hook in `~/.gemini/config/hooks.json` so helper launches in
+/// default agent folders, `--here` project checkouts, `--worktree` repos, or `--review`
+/// folders capture replies without writing `.agents/` files into those directories.
+/// Non-helper Antigravity sessions do not set `SWARMHUB_ANTIGRAVITY_HELPER` and skip it.
+fn install_helper_hook(home: &Path) -> Result<(), Error> {
+    if !home.is_absolute() {
+        return Err("Missing home directory.".into());
+    }
+    let gemini = home.join(".gemini");
+    ensure_private_dir(&gemini, "Expected a ~/.gemini directory.")?;
+    let config = gemini.join("config");
+    let definition = json!({
+        "UserPromptSubmit": [{
+            "type": "command",
+            "command": helper_hook_command("antigravity-session"),
+            "timeout": 5
+        }],
+        "Stop": [{
+            "type": "command",
+            "command": helper_hook_command("antigravity-reply"),
+            "timeout": agent::REPLY_HOOK_SECONDS
+        }]
+    });
+    install_hook_in(
+        &config,
+        HELPER_HOOK,
+        definition,
+        "Expected a ~/.gemini/config directory.",
+        "Unable to read ~/.gemini/config/hooks.json.",
+    )
 }
 
 /// The workspace plugin that gives Antigravity the browser's MCP server. Antigravity takes stdio MCP servers
@@ -370,19 +479,19 @@ struct Session {
 }
 
 impl Session {
-    fn belongs_to(&self, folder: &Path) -> bool {
+    fn belongs_to(&self, db: &Path, launch: &str, folder: &Path) -> bool {
         valid_id(&self.conversation_id)
-            && crate::gemini_agent::bridge_made(folder)
             && folder.canonicalize().is_ok_and(|real| {
                 self.workspace_paths
                     .iter()
                     .any(|p| p.canonicalize().is_ok_and(|path| path == real))
             })
+            && workspace_allowed(db, launch, folder).unwrap_or(false)
     }
 }
 
 /// A new conversation has no Stop/usage snapshot yet. Bind only the session
-/// supplied by the hook running inside this launch's own marked workspace.
+/// supplied by the hook running inside this launch's own allowed workspace.
 pub fn session_hook() -> Result<(), Error> {
     // Start telemetry is optional. A busy database must not veto a user prompt.
     let _ = record_session_hook();
@@ -396,7 +505,7 @@ fn record_session_hook() -> Result<(), Error> {
         && let Some(folder) = env::var_os(WORKSPACE)
         && let Ok(raw) = agent::read_input(1024 * 1024)
         && let Ok(session) = serde_json::from_str::<Session>(&raw)
-        && session.belongs_to(Path::new(&folder))
+        && session.belongs_to(&db, &launch, Path::new(&folder))
     {
         let home = env::var_os("HOME").ok_or("Missing home directory.")?;
         bind_session(&db, &launch, &session, Path::new(&home))?;
@@ -756,7 +865,7 @@ fn capture_stop(
     raw: &str,
 ) -> Result<(), Error> {
     let stop: Stop = serde_json::from_str(raw)?;
-    if !crate::gemini_agent::bridge_made(folder) {
+    if !workspace_allowed(db, launch, folder)? {
         return Ok(());
     }
     let folder_real = folder.canonicalize().ok();
@@ -1513,5 +1622,151 @@ mod tests {
         let mut failed = std::process::Command::new("/bin/sh");
         failed.arg("-c").arg("exit 3");
         assert!(super::run_bounded(failed, std::time::Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn helper_hook_installs_cleanly_preserves_existing_and_rejects_symlinks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = scratch.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+
+        super::install_helper_hook(&home).unwrap();
+        let hooks_path = home.join(".gemini/config/hooks.json");
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(parsed.get(super::HELPER_HOOK).is_some());
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["Stop"][0]["command"],
+            super::helper_hook_command("antigravity-reply")
+        );
+        assert_eq!(
+            parsed[super::HELPER_HOOK]["UserPromptSubmit"][0]["command"],
+            super::helper_hook_command("antigravity-session")
+        );
+
+        // Preserves existing user hooks and stays idempotent.
+        let mut with_user = parsed.as_object().unwrap().clone();
+        with_user.insert("my-custom-hook".into(), json!({"Stop":[{"type":"command","command":"true"}]}));
+        fs::write(&hooks_path, serde_json::to_string_pretty(&with_user).unwrap()).unwrap();
+        super::install_helper_hook(&home).unwrap();
+        let after: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert_eq!(after["my-custom-hook"], with_user["my-custom-hook"]);
+        assert_eq!(after[super::HELPER_HOOK], parsed[super::HELPER_HOOK]);
+
+        // Empty hooks.json is initialized cleanly.
+        fs::write(&hooks_path, "").unwrap();
+        super::install_helper_hook(&home).unwrap();
+        let recovered: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(recovered.get(super::HELPER_HOOK).is_some());
+
+        // Symlinked hooks.json is rejected rather than followed.
+        let target = scratch.path().join("outside.json");
+        fs::write(&target, "{}").unwrap();
+        fs::remove_file(&hooks_path).unwrap();
+        std::os::unix::fs::symlink(&target, &hooks_path).unwrap();
+        assert!(super::install_helper_hook(&home).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{}");
+
+        // Symlinked ~/.gemini/config is rejected rather than followed.
+        let escaped_home = scratch.path().join("escaped-home");
+        let escaped_target = scratch.path().join("outside-dir");
+        fs::create_dir_all(escaped_home.join(".gemini")).unwrap();
+        fs::create_dir_all(&escaped_target).unwrap();
+        std::os::unix::fs::symlink(&escaped_target, escaped_home.join(".gemini/config")).unwrap();
+        assert!(super::install_helper_hook(&escaped_home).is_err());
+        assert!(!escaped_target.join("hooks.json").exists());
+
+        // Symlinked ~/.gemini is rejected rather than followed.
+        let symlink_gemini_home = scratch.path().join("symlink-gemini-home");
+        fs::create_dir_all(&symlink_gemini_home).unwrap();
+        std::os::unix::fs::symlink(&escaped_target, symlink_gemini_home.join(".gemini")).unwrap();
+        assert!(super::install_helper_hook(&symlink_gemini_home).is_err());
+
+        // Dangling symlink at hooks.json is rejected rather than followed.
+        let dangling_home = scratch.path().join("dangling-home");
+        fs::create_dir_all(dangling_home.join(".gemini/config")).unwrap();
+        std::os::unix::fs::symlink(
+            scratch.path().join("does-not-exist.json"),
+            dangling_home.join(".gemini/config/hooks.json"),
+        )
+        .unwrap();
+        assert!(super::install_helper_hook(&dangling_home).is_err());
+
+        // Oversized (>256 KiB) and non-object JSON files are rejected cleanly.
+        let bad_home = scratch.path().join("bad-home");
+        fs::create_dir_all(bad_home.join(".gemini/config")).unwrap();
+        let bad_hooks = bad_home.join(".gemini/config/hooks.json");
+        fs::write(&bad_hooks, "[]").unwrap();
+        assert!(super::install_helper_hook(&bad_home).is_err());
+        fs::write(&bad_hooks, " ".repeat(256 * 1024 + 1)).unwrap();
+        assert!(super::install_helper_hook(&bad_home).is_err());
+
+        // Empty or relative HOME is rejected so hooks are never written relative to cwd.
+        assert!(super::install_helper_hook(Path::new("")).is_err());
+        assert!(super::install_helper_hook(Path::new("relative-home")).is_err());
+    }
+
+    #[test]
+    fn helper_launches_allow_plain_dirs_for_session_and_stop_while_bots_still_require_marker() {
+        let (tmp, db, _task, probe, file) = dispatch_fixture();
+        let plain_dir = tmp.path().join("project-checkout");
+        fs::create_dir_all(&plain_dir).unwrap();
+
+        // A non-helper bot launch in an unmarked directory is rejected by both session and stop hooks.
+        assert!(!super::workspace_allowed(db.file(), &probe.launch, &plain_dir).unwrap());
+        let session = Session {
+            conversation_id: CONVERSATION.into(),
+            workspace_paths: vec![plain_dir.clone()],
+            prompt: Some("Audit".into()),
+        };
+        assert!(!session.belongs_to(db.file(), &probe.launch, &plain_dir));
+
+        let model = json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":6,"content":"Helper answer."});
+        fs::write(&file, format!("{}{model}\n", input_line("Audit", 5, probe.at_ms))).unwrap();
+        let stop_payload = json!({
+            "workspacePaths": [&plain_dir],
+            "conversationId": CONVERSATION,
+            "transcriptPath": &file,
+            "terminationReason": "NO_TOOL_CALL"
+        })
+        .to_string();
+        capture_stop(db.file(), &probe.launch, &plain_dir, tmp.path(), &stop_payload).unwrap();
+        let count_before: i64 = db
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM journal WHERE kind='reply'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count_before, 0, "regular bot without .swarmhub-workspace must not capture");
+
+        // DB errors propagate rather than silently misclassifying a helper or dropping its reply.
+        let missing_db = tmp.path().join("missing.sqlite3");
+        assert!(super::is_helper_launch(&missing_db, &probe.launch).is_err());
+        assert!(capture_stop(&missing_db, &probe.launch, &plain_dir, tmp.path(), &stop_payload).is_err());
+
+        // Registering the launch in `helpers` enables plain dirs (default cwd, --here, --worktree).
+        let (_, parent_key) = db
+            .start_launch("core", "parent-bot", "Parent", None, "{}", "")
+            .unwrap()
+            .unwrap();
+        db.db()
+            .unwrap()
+            .execute(
+                "INSERT INTO helpers (launch,parent_key,name,difficulty,template,model)
+                 SELECT id,?2,'easy-1','easy','swarmhub-antigravity','claude-sonnet-5-5-medium'
+                 FROM journal WHERE launch_key=?1",
+                params![&probe.launch, &parent_key],
+            )
+            .unwrap();
+        assert!(super::workspace_allowed(db.file(), &probe.launch, &plain_dir).unwrap());
+        assert!(session.belongs_to(db.file(), &probe.launch, &plain_dir));
+
+        capture_stop(db.file(), &probe.launch, &plain_dir, tmp.path(), &stop_payload).unwrap();
+        let saved: String = db
+            .db()
+            .unwrap()
+            .query_row("SELECT text FROM journal WHERE kind='reply'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saved, "Helper answer.");
+        assert!(!plain_dir.join(".agents").exists(), "helper must not pollute working dir");
+        assert!(!plain_dir.join(".swarmhub-workspace").exists());
     }
 }
