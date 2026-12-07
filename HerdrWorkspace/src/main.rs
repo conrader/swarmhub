@@ -88,6 +88,7 @@ mod skillshare;
 mod slack_events;
 mod task_files;
 mod terminal;
+mod todo_steps;
 mod tool_activity;
 mod transcripts;
 mod triggers;
@@ -306,6 +307,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             "SwarmHub live reply previews unavailable; final replies can still be saved: {error}"
         );
     }
+    antigravity_agent::start_step_polling(workspace.clone());
     if let Err(error) = drive_access::listen(workspace.clone()) {
         eprintln!("SwarmHub agent access to Drive is unavailable: {error}");
     }
@@ -2813,7 +2815,9 @@ async fn end_if_idle(
         return Err(ApiError::Conflict("The existing session is busy or waiting for a decision."));
     }
     check_rollover(&w, &hello.core.id, &agents, agent, key)?;
-    Ok(Json(w.core.end(agent).await?))
+    let ended = w.core.end(agent).await?;
+    w.drafts.clear_steps(key);
+    Ok(Json(ended))
 }
 
 fn check_rollover(w: &Workspace, core: &str, agents: &[core::Terminal], agent: &core::Terminal, key: &str) -> Result<(), ApiError> {
@@ -2853,6 +2857,9 @@ async fn end(
 ) -> Result<impl IntoResponse, Failure> {
     let agent = w.core.agent(&id, created).await?;
     let ended = w.core.end(&agent).await?;
+    if let Some(key) = agent.launch_key() {
+        w.drafts.clear_steps(key);
+    }
     if relaunching(&body) {
         // A restart: the bot's asks end, its open hand-offs stay open and go to its next session, once.
         bots::session_ended(&w, &agent);

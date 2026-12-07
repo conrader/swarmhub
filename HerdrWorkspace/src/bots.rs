@@ -31,6 +31,7 @@ mod ci;
 pub(crate) mod completions;
 pub(crate) mod cli;
 pub(crate) mod desk;
+pub(crate) mod fleet_todos;
 pub(crate) mod goals;
 pub(crate) mod missions;
 pub(crate) mod mcp;

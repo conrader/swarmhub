@@ -59,6 +59,8 @@ struct Event {
 pub(crate) struct Frame {
     pub key: String,
     activity: Event,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<crate::todo_steps::TodoStep>>,
 }
 
 impl Frame {
@@ -94,6 +96,7 @@ impl Frame {
                 detail: Some(command),
                 call: Some(id.to_owned()),
             },
+            steps: None,
         };
         frame.valid().then_some(frame)
     }
@@ -115,6 +118,10 @@ impl Frame {
                 .call
                 .as_deref()
                 .is_none_or(|call| call.len() <= CALL_LIMIT && plain(call))
+            && self
+                .steps
+                .as_deref()
+                .is_none_or(crate::todo_steps::valid_steps)
     }
 }
 
@@ -202,6 +209,7 @@ impl Activity {
         let Frame {
             key,
             activity: event,
+            ..
         } = frame;
         let now = Instant::now();
         let calls = self.sessions.get_mut(&key);
@@ -391,6 +399,11 @@ pub(crate) fn send(
     } else {
         None
     };
+    let steps = if phase == Phase::Started {
+        input.and_then(|input| crate::todo_steps::parse_tool_steps(tool, input))
+    } else {
+        None
+    };
     let frame = Frame {
         key,
         activity: Event {
@@ -399,6 +412,7 @@ pub(crate) fn send(
             detail,
             call: call.filter(|id| id.len() <= CALL_LIMIT),
         },
+        steps,
     };
     if !frame.valid() {
         return;
