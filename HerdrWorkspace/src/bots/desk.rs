@@ -1994,6 +1994,8 @@ struct Seen {
     gemini_busy: BTreeMap<String, i64>,
     /// How many looks in a row each project server could not be reached.
     unreachable: BTreeMap<String, u32>,
+    /// Main-turn auto-steer watchdog state.
+    turn_guard: super::turn_guard::TurnGuard,
     round: u32,
 }
 
@@ -2003,6 +2005,27 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     let (Ok(hello), Ok(agents)) = (w.core.identify().await, w.core.agents().await) else {
         return;
     };
+    let person_waiting_bots: std::collections::HashSet<String> = w
+        .history
+        .db()
+        .ok()
+        .and_then(|db| {
+            db.prepare_cached("SELECT DISTINCT bot FROM person_pending WHERE state='pending' AND bot IS NOT NULL")
+                .ok()?
+                .query_map([], |row| row.get(0))
+                .ok()?
+                .collect::<rusqlite::Result<std::collections::HashSet<String>>>()
+                .ok()
+        })
+        .unwrap_or_default();
+    let _ = super::turn_guard::tick_and_steer(
+        w,
+        &mut seen.turn_guard,
+        &hello.core.id,
+        &agents,
+        &person_waiting_bots,
+    )
+    .await;
     for agent in &agents {
         if crate::antigravity_agent::artifact_footer(agent) {
             crate::antigravity_agent::recover_footer_if_free(w, agent).await;
