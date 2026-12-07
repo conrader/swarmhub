@@ -69,6 +69,16 @@ for _ in $(seq 1 600); do
 done
 [ -S /tmp/.X11-unix/X1 ] || { echo "box-init: Xvnc did not open its display within 60 s" >&2; kill "${pids[@]}" 2>/dev/null; exit 1; }
 
+# Start a minimal EWMH window manager (Openbox) before Chrome so Chrome's native UI bubbles
+# ("Save password?", "Update password", permission prompts, translate, autofill) and OAuth popups
+# stay raised above the maximized browser window, inside 1280x800, and accept clicks/Escape cleanly.
+openbox --config-file /opt/swarmhub/openbox-rc.xml &
+pids+=($!)
+for _ in $(seq 1 50); do
+  xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id #' && break
+  sleep 0.1
+done
+
 CHROME_FLAGS=(
   --user-data-dir=/profile
   --password-store=basic
@@ -182,8 +192,8 @@ done
 socat TCP-LISTEN:5902,bind="$BOX_IP",range="$DOOR_IP"/32,fork,reuseaddr \
   EXEC:"node --no-warnings /opt/swarmhub/mcp-proxy.mjs" &
 # mcp-proxy wraps `playwright-mcp --caps vision --cdp-endpoint http://127.0.0.1:9223` and adds
-# `browser_fill_saved_login` and `browser_narrate`. `--caps vision` adds the mouse tools,
-# browser_mouse_wheel among them: it scrolls the panel under the mouse (a sidebar menu).
+# `browser_fill_saved_login`, `browser_narrate`, `browser_list_files`, `browser_screen_snapshot`,
+# and `browser_chrome_ui_action`. `--caps vision` adds the mouse tools, browser_mouse_wheel among them.
 pids+=($!)
 
 wait -n
