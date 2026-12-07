@@ -134,20 +134,21 @@ fn isolated(ctx: &Ctx<'_>, savepoint: &str, what: &str, work: impl FnOnce() -> r
     }
 }
 
-/// Closes card `id` as `state`, once, and drops its default if that still waits.
+/// Closes card `id` as `state`, once, and settles or drops its default if that still waits.
 fn close(ctx: &Ctx<'_>, id: i64, state: &str, note: Option<&str>) -> rusqlite::Result<bool> {
     let changed = ctx.db.execute(
         "UPDATE bot_cards SET state=?2,note=?3,closed_ms=?4 WHERE id=?1 AND state='open'",
         params![id, state, note, ctx.now],
     )?;
-    if changed == 1 && state != "answered" {
-        let default_state = if state == "answered_in_chat" { "answered" } else { "superseded" };
+    if changed == 1 {
+        let default_state = if matches!(state, "answered" | "answered_in_chat") { "answered" } else { "superseded" };
         ctx.db.execute(
             "UPDATE bot_card_defaults SET state=?2,settled_ms=?3
              WHERE state='waiting' AND (reply,card)=(SELECT reply,card FROM bot_cards WHERE id=?1)",
             params![id, default_state, ctx.now],
         )?;
         // A default already queued is not typed any more (it then settles as expired and shows nothing).
+        // When the card closed because its own default already sent, no row is waiting or queued.
         ctx.db.execute(
             "UPDATE bot_outbox SET state='dropped' WHERE state='pending' AND id IN (
                SELECT outbox FROM bot_card_defaults WHERE state='queued'
@@ -684,10 +685,12 @@ mod tests {
         assert_eq!(f.states(), ["session_ended"]);
         assert_eq!(reason("session_ended", None, NOON, NOON), "The bot's session ended");
 
-        // A context rotation is not the end of the session: the card stays open.
+        // A context rotation (warm/idle next session without a person message) is not the end of the session:
+        // the card stays open.
         let f = Fixture::new();
         f.reply(CARD, NOON);
         let newer = testing::session(&f.history, "Jarvis", "t9");
+        f.history.db().unwrap().execute("UPDATE journal SET text='' WHERE launch_key=?1", [&newer]).unwrap();
         f.history.db().unwrap().execute("UPDATE bots SET noted_launch=?1 WHERE id='jarvis-id'", [&newer]).unwrap();
         assert_eq!(f.evaluate(NOON + 2 * MINUTE), 0);
         assert_eq!(f.states(), ["open"]);
