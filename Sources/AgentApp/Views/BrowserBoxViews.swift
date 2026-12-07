@@ -610,6 +610,7 @@ struct BrowserBoxContent: View {
     @StateObject private var serverSwitch = BrowserBoxSwitch()
     @State private var importing: PasswordImport?
     @State private var importProblem: String?
+    @State private var retrying = false
 
     init(model: BrowserBoxModel, botName: String, server: HerdrServer, compact: Bool, floating: Binding<Bool>? = nil, openWindow: (() -> Void)?) {
         self.botName = botName; self.server = server; self.compact = compact; self.floating = floating; self.openWindow = openWindow
@@ -642,7 +643,7 @@ struct BrowserBoxContent: View {
                 }
             }
             BrowserBoxSwitchNotes(model: serverSwitch)
-            if let problem = model.problem {
+            if let problem = model.problem, !showsDisconnectedCard {
                 Label(problem, systemImage: "exclamationmark.circle.fill")
                     .font(.caption).foregroundStyle(.red)
             }
@@ -663,14 +664,32 @@ struct BrowserBoxContent: View {
         }
     }
 
-    private var statusDotColor: Color {
-        if viewer.link == .controlling { return .orange }
-        switch model.state {
+    static func statusLabel(state: BrowserBoxState?, problem: String?) -> String {
+        if let state { return state.label }
+        return problem == nil ? "Checking…" : "Disconnected"
+    }
+
+    static func showsDisconnectedCard(state: BrowserBoxState?, problem: String?, shownInWindow: Bool, chromeMode: Bool) -> Bool {
+        !chromeMode && !shownInWindow && state == nil && problem != nil
+    }
+
+    static func statusDotColor(state: BrowserBoxState?, problem: String?, link: BrowserBoxViewer.Link) -> Color {
+        if link == .controlling { return .orange }
+        switch state {
         case .running: return AppColor.good
         case .starting, .stopping: return AppColor.sky
-        case .stopped, .off, .none, .unknown: return .secondary
+        case .none: return problem == nil ? .secondary : AppColor.caution
+        case .stopped, .off, .unknown: return .secondary
         case .unavailable, .unknownBot: return AppColor.caution
         }
+    }
+
+    private var showsDisconnectedCard: Bool {
+        Self.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: shownInWindow, chromeMode: chromeMode)
+    }
+
+    private var statusDotColor: Color {
+        Self.statusDotColor(state: model.state, problem: model.problem, link: viewer.link)
     }
 
     private var header: some View {
@@ -685,7 +704,7 @@ struct BrowserBoxContent: View {
             Spacer(minLength: 4)
             HStack(spacing: 5) {
                 Circle().fill(statusDotColor).frame(width: 7, height: 7)
-                Text(model.state?.label ?? "Checking…")
+                Text(Self.statusLabel(state: model.state, problem: model.problem))
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
                     .accessibilityIdentifier("browserBox.state")
@@ -725,6 +744,7 @@ struct BrowserBoxContent: View {
                         }
                         .buttonStyle(.appleSecondary)
                         .controlSize(.small)
+                        .disabled(state == nil)
                     }
                 }
                 HStack(spacing: 8) {
@@ -854,6 +874,33 @@ struct BrowserBoxContent: View {
                     .font(.callout.weight(.medium))
                 Text("Start the box or let \(botName) open a page to see Chrome live here.")
                     .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 22)
+            .appleCard(padding: 12)
+        } else if model.state == nil, let problem = model.problem {
+            VStack(spacing: 8) {
+                Image(systemName: "wifi.slash")
+                    .font(.system(size: 26)).foregroundStyle(AppColor.caution)
+                Text("Can’t reach Browser Box")
+                    .font(.callout.weight(.medium))
+                Text(problem)
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    guard !retrying else { return }
+                    retrying = true
+                    Task {
+                        defer { retrying = false }
+                        await model.poll()
+                    }
+                } label: {
+                    Label(retrying ? "Retrying…" : "Retry", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.appleSecondary)
+                .controlSize(.small)
+                .disabled(retrying)
+                .padding(.top, 2)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 22)
