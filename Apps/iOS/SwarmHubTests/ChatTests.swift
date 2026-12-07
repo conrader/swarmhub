@@ -855,3 +855,95 @@ private struct TranscriptFixtureView: View {
     let old = try #require(MobileStore(api: original, journalDirectory: f.directory).chats["a"])
     #expect(old.draft == "old preflight" && old.outbox.first?.delivery.isFailure == true && old.canSend(old.draft))
 }
+
+@MainActor @Test func chatApplyUpdatesExistingUserLineWithAnswerIDAndResolvesEntryIDs() throws {
+    var chat = MobileStore.Chat()
+    chat.select(chatSession)
+    chat.outbox.append(MobileStore.Chat.Outgoing(
+        id: "local-11", text: "Local question", atMs: 11, draftRevision: 1,
+        delivery: .accepted, session: chatSession, taskID: 11, baseline: 10
+    ))
+    chat.apply(HistoryPage(items: [
+        HistoryPage.Item(id: 10, kind: "task", state: "sent", text: "First question", atMs: 10)
+    ], before: 10))
+
+    #expect(chat.entryID(forJournalID: 10) == "h10")
+    #expect(chat.entryID(forJournalID: 11) == "local-11")
+    #expect(chat.lines.first(where: { $0.journalID == 10 })?.answerID == nil)
+
+    // A later poll brings answer_id for both the normal history task and the locally-sent bubble.
+    chat.apply(HistoryPage(items: [
+        HistoryPage.Item(id: 10, kind: "task", state: "sent", text: "First question", atMs: 10, answerId: 12),
+        HistoryPage.Item(id: 11, kind: "task", state: "sent", text: "Local question", atMs: 11, answerId: 13),
+        HistoryPage.Item(id: 12, kind: "reply", state: "sent", text: "First answer", atMs: 12, replyToId: 10, replyToExcerpt: "First question"),
+        HistoryPage.Item(id: 13, kind: "reply", state: "sent", text: "Second answer", atMs: 13, replyToId: 11, replyToExcerpt: "Local question")
+    ], before: 10))
+
+    let first = try #require(chat.lines.first(where: { $0.journalID == 10 }))
+    let local = try #require(chat.lines.first(where: { $0.journalID == 11 }))
+    #expect(first.answerID == 12)
+    #expect(local.displayID == "local-11" && local.answerID == 13)
+    #expect(chat.entryID(forJournalID: 10) == "h10")
+    #expect(chat.entryID(forJournalID: 11) == "local-11")
+    #expect(chat.entryID(forJournalID: 12) == "h12")
+    #expect(chat.entryID(forJournalID: 13) == "h13")
+    #expect(chat.entryID(forJournalID: 999) == nil)
+}
+
+@MainActor @Test func deadCoreReceiptTerminatesAfterFinalHistoryCheck() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    let write = try #require(f.store.submit("queued on old core", to: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":21}"#, status: 202)
+    await write.value
+    #expect(f.store.outstandingReceipts["a"]?.map(\.taskID) == [21])
+
+    // Workspace core rotates to "c2", proving session (c, t1, 1) is dead.
+    let api = try #require(f.store.api)
+    let rotated = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c2","agents":[],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: rotated)
+    #expect(MobileStore.isSessionDead(chatSession, in: f.store.workspace))
+
+    let track = Task { await f.store.trackReceipts(in: f.connection) }
+    let firstCheck = try await f.next("/api/history/c/t1/1")
+    #expect(firstCheck.request.url?.query == "before=22")
+    firstCheck.finish(#"{"items":[{"id":21,"kind":"task","state":"pending","text":"queued on old core","at_ms":21}],"before":null}"#)
+
+    let finalCheck = try await f.next("/api/history/c/t1/1")
+    #expect(finalCheck.request.url?.query == "before=22")
+    finalCheck.finish(#"{"items":[{"id":21,"kind":"task","state":"pending","text":"queued on old core","at_ms":21}],"before":null}"#)
+
+    await track.value
+    #expect(f.store.outstandingReceipts.isEmpty)
+    #expect(f.store.chats["a"]?.outbox.isEmpty == true)
+    #expect(MobileStore(api: api, journalDirectory: f.directory).chats["a"]?.outbox.isEmpty == true)
+}
+
+@MainActor @Test func deadSessionReceiptSettlesIfFinalHistoryCheckReturnsSent() async throws {
+    let f = ChatFixture()
+    try await f.open()
+    let write = try #require(f.store.submit("last gasp", to: chatBot, in: f.connection))
+    try await f.next("/api/workspace").finish(f.workspace)
+    try await f.next("/api/history/c/t1/1").finish(f.oldPage)
+    try await f.next("/api/agents/t1/1/messages").finish(#"{"task_id":31}"#, status: 202)
+    await write.value
+    let item = try #require(f.store.outstandingReceipts["a"]?.first)
+
+    // Same core "c", but agent t1 is finished (session no longer live).
+    let api = try #require(f.store.api)
+    let finished = try WorkspaceAPI.decoder.decode(Workspace.self, from: Data(#"{"core":"c","agents":[{"address":"t1","name":"alpha","state":"finished","created_ms":1}],"templates":[]}"#.utf8))
+    f.store.activate(api, workspace: finished)
+    #expect(MobileStore.isSessionDead(chatSession, in: f.store.workspace))
+
+    let check = Task { await f.store.refreshReceipt(item, for: "a", in: f.connection) }
+    try await f.next("/api/history/c/t1/1").finish(#"{"items":[{"id":31,"kind":"task","state":"pending","text":"last gasp","at_ms":31}],"before":null}"#)
+    try await f.next("/api/history/c/t1/1").finish(#"{"items":[{"id":31,"kind":"task","state":"sent","text":"last gasp","at_ms":31}],"before":null}"#)
+    let keepTracking = await check.value
+
+    #expect(!keepTracking)
+    #expect(f.store.outstandingReceipts.isEmpty)
+    #expect(f.store.chats["a"]?.outbox.isEmpty == true)
+    #expect(f.store.chats["a"]?.lines.contains(where: { $0.journalID == 31 && $0.text == "last gasp" }) == true)
+}

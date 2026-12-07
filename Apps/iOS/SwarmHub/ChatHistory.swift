@@ -82,6 +82,22 @@ extension MobileStore {
         private(set) var lines: [ChatLine] = []
         private(set) var entries: [ChatTimeline.Entry] = []
 
+        /// Resolves a server journal row ID to its rendered timeline entry ID, handling both
+        /// normal history lines (`h<id>`) and locally-sent bubbles (`local...`).
+        func entryID(forJournalID id: Int) -> String? {
+            if let entry = entries.first(where: { $0.line?.journalID == id }) {
+                return entry.id
+            }
+            if let line = history[id], entries.contains(where: { $0.id == line.displayID }) {
+                return line.displayID
+            }
+            if let outgoing = outbox.first(where: { $0.session == session && $0.taskID == id }),
+               entries.contains(where: { $0.id == outgoing.id }) {
+                return outgoing.id
+            }
+            return nil
+        }
+
         func showsSendFailureBadge(for line: ChatLine) -> Bool {
             line.delivery?.isConfirmedFailure == true && !dismissedSendFailures.contains(line.displayID)
         }
@@ -183,6 +199,15 @@ extension MobileStore {
             return true
         }
 
+        /// Clears a tracked receipt whose session or core has died before the task settled.
+        mutating func clearStaleReceipt(_ item: Outgoing) -> Bool {
+            guard let index = outbox.firstIndex(where: { $0.id == item.id }),
+                  outbox[index].tracksReceipt, outbox[index].taskID == item.taskID, outbox[index].session == item.session else { return false }
+            outbox.remove(at: index)
+            rebuild()
+            return true
+        }
+
         mutating func clearAcknowledgedDraft(_ item: Outgoing) {
             guard item.draftRevision == draftRevision,
                   draft == item.text else { return }
@@ -240,7 +265,8 @@ extension MobileStore {
             var visible = history.filter { !hiddenRefusals.contains($0.key) }.sorted { $0.key < $1.key }.map(\.value) + notices
             visible += remaining.filter { !hidden.contains($0.id) }.map {
                 ChatLine(id: $0.id, role: .person, text: $0.text, atMs: $0.atMs,
-                         pending: $0.delivery != .accepted, delivery: $0.delivery)
+                         pending: $0.delivery != .accepted, delivery: $0.delivery,
+                         journalID: $0.session == session ? $0.taskID : nil)
             }
             visible.sort { $0.atMs < $1.atMs }
             if visible != lines {

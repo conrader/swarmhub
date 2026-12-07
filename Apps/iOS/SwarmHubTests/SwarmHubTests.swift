@@ -149,3 +149,28 @@ import Testing
 @Test func markAllReadNamesEveryBotItCouldNotMark() {
     #expect(MobileStore.markAllProblem(failed: ["Ana", "Bo"], reason: "Offline") == "Couldn’t mark Ana, Bo as read: Offline")
 }
+
+@Test func historyPageItemAndTranscriptLineMapReplyToAndAnswerFields() throws {
+    let page = try WorkspaceAPI.decoder.decode(HistoryPage.self, from: Data("""
+    {"items":[
+      {"id":10,"kind":"task","state":"sent","text":"Ship the release?","at_ms":100,"answer_id":12},
+      {"id":12,"kind":"reply","state":"sent","text":"Shipped!","at_ms":200,"reply_to_id":10,"reply_to_excerpt":"Ship the release?","reply_to_ids":[10,11]},
+      {"id":13,"kind":"reply","state":"sent","text":"Batched reply","at_ms":300,"reply_to_ids":[10,11],"reply_to_excerpt":"Ship the release?"},
+      {"id":14,"kind":"task","state":"sent","text":"Legacy task","at_ms":400},
+      {"id":15,"kind":"reply","state":"sent","text":"Legacy reply","at_ms":500}
+    ],"before":10}
+    """.utf8))
+
+    #expect(page.items.count == 5)
+    #expect(page.items[0].answerId == 12 && page.items[0].replyToId == nil)
+    #expect(page.items[1].replyToId == 10 && page.items[1].replyToExcerpt == "Ship the release?" && page.items[1].replyToIds == [10, 11])
+    #expect(page.items[3].answerId == nil && page.items[4].replyToId == nil && page.items[4].replyToExcerpt == nil)
+
+    let lines = Transcript.lines(from: page.items)
+    #expect(lines.count == 5)
+    #expect(lines[0].journalID == 10 && lines[0].answerID == 12 && lines[0].replyToID == nil)
+    #expect(lines[1].journalID == 12 && lines[1].replyToID == 10 && lines[1].replyToExcerpt == "Ship the release?" && lines[1].answerID == nil)
+    #expect(lines[2].journalID == 13 && lines[2].replyToID == 10 && lines[2].replyToExcerpt == "Ship the release?")
+    #expect(lines[3].journalID == 14 && lines[3].answerID == nil)
+    #expect(lines[4].journalID == 15 && lines[4].replyToID == nil && lines[4].replyToExcerpt == nil)
+}
