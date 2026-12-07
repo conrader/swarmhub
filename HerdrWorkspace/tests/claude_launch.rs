@@ -173,7 +173,8 @@ fn journal_with_launch(root: &Path, helper: bool) {
     // What the bot read (`bots::BOT`) also selects from these two.
     db.execute_batch(
         "CREATE TABLE bot_fallback_off (bot TEXT PRIMARY KEY);
-         CREATE TABLE bot_revisions (bot TEXT PRIMARY KEY, revision INTEGER NOT NULL);",
+         CREATE TABLE bot_revisions (bot TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+         CREATE TABLE bot_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )
     .unwrap();
     db.execute("INSERT INTO journal(id,launch_key,agent) VALUES(1,?1,'jarvis-1a2b')", [KEY]).unwrap();
