@@ -479,5 +479,27 @@ mod tests {
         assert!(remote.is_empty());
         assert!(server_only.is_empty());
         assert_eq!(trusted_dir, None);
+
+        // Review helper overrides auto_enabled: still read-only, approval_policy=never, no writable_roots.
+        let writable = [scratch.path().join("auto-writable")];
+        let (hooks, _commands, remote, server_only, trusted_dir) = super::session_configs(
+            "/opt/bin/swarmhub-herdr",
+            true,
+            true,
+            true,
+            &writable,
+            Some(&review_cwd),
+            Some(&reviews_dir),
+        );
+        assert!(hooks.iter().all(|h| !h.starts_with("hooks.PermissionRequest=")), "{hooks:?}");
+        assert_eq!(
+            remote,
+            vec![
+                r#"sandbox_mode="read-only""#.to_owned(),
+                r#"approval_policy="never""#.to_owned(),
+            ]
+        );
+        assert!(server_only.is_empty());
+        assert!(trusted_dir.is_some());
     }
 }
