@@ -5,6 +5,62 @@ import WebKit
 
 // MARK: Screen
 
+/// `WKWebView` configured for live VNC control: accepts first-mouse clicks in the floating window without
+/// swallowing them on window activation, never drags the window by its background, and bridges macOS
+/// Cmd+C/V/X/A + Edit menu actions to the remote Linux browser while controlling.
+final class BrowserBoxWebView: WKWebView {
+    weak var viewer: BrowserBoxViewer?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        viewer?.windowDidChange(window)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { viewer?.syncClipboardToRemote() }
+        return accepted
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if viewer?.handleCommandShortcut(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc func copy(_ sender: Any?) {
+        if viewer?.handleEditAction(.copy) == true { return }
+        nextResponder?.tryToPerform(#selector(copy(_:)), with: sender)
+    }
+
+    @objc func paste(_ sender: Any?) {
+        if viewer?.handleEditAction(.paste) == true { return }
+        nextResponder?.tryToPerform(#selector(paste(_:)), with: sender)
+    }
+
+    @objc func cut(_ sender: Any?) {
+        if viewer?.handleEditAction(.cut) == true { return }
+        nextResponder?.tryToPerform(#selector(cut(_:)), with: sender)
+    }
+
+    @objc override func selectAll(_ sender: Any?) {
+        if viewer?.handleEditAction(.selectAll) == true { return }
+        super.selectAll(sender)
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if viewer?.link == .controlling,
+           let action = item.action,
+           action == #selector(copy(_:)) || action == #selector(paste(_:)) ||
+           action == #selector(cut(_:)) || action == #selector(selectAll(_:)) {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+}
+
 /// The box's screen in a web view inside the app: a bundled page (`Resources/BrowserBox/viewer.html`) with the bundled
 /// noVNC, loaded at the origin of the app's connection to the server so that the screen's WebSocket carries a matching
 /// Host and Origin. The page only ever receives a single-use ticket path; it fetches nothing else from the server.
@@ -14,13 +70,37 @@ import WebKit
         case ended(String?)
     }
 
+    enum EditAction: String {
+        case copy = "c"
+        case paste = "v"
+        case cut = "x"
+        case selectAll = "a"
+    }
+
+    static let maxClipboardCharacters = 512_000
+
     @Published private(set) var link = Link.idle
-    let webView: WKWebView
+    let webView: BrowserBoxWebView
     private var base: URL?
     private var ready = false
     private var expectingLoad = false
     private var pending: (path: String, control: Bool)?
     private let page: String?
+    private var lastMacChangeCount: Int?
+    private var lastSyncedClipboardText: String?
+    nonisolated(unsafe) private var keyWindowObserver: NSObjectProtocol?
+
+    var evaluateJS: ((String) -> Void)?
+    var readPasteboard: () -> (text: String?, changeCount: Int) = {
+        let pb = NSPasteboard.general
+        return (pb.string(forType: .string), pb.changeCount)
+    }
+    var writePasteboard: (String) -> Int = { text in
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        return pb.changeCount
+    }
 
     override init() {
         let configuration = WKWebViewConfiguration()
@@ -30,11 +110,16 @@ import WebKit
             configuration.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
         page = BrowserBox.resource("viewer.html").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-        webView = WKWebView(frame: .zero, configuration: configuration)
+        webView = BrowserBoxWebView(frame: .zero, configuration: configuration)
         super.init()
+        webView.viewer = self
         configuration.userContentController.add(Messages(self), name: "box")
         webView.navigationDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
+    }
+
+    deinit {
+        if let keyWindowObserver { NotificationCenter.default.removeObserver(keyWindowObserver) }
     }
 
     /// Opens the screen through `path` on the connection at `connection` (the page is reloaded when that changed).
@@ -62,15 +147,19 @@ import WebKit
     /// Whether painting is paused; applied once the page is ready if asked before.
     private(set) var paused = false
 
+    private func runJS(_ js: String) {
+        if let evaluateJS { evaluateJS(js) } else { webView.evaluateJavaScript(js) }
+    }
+
     private func applyPause() {
         guard ready else { return }
-        webView.evaluateJavaScript("window.swarmBox && window.swarmBox.pause && window.swarmBox.pause(\(paused))")
+        runJS("window.swarmBox && window.swarmBox.pause && window.swarmBox.pause(\(paused))")
     }
     func failed(_ message: String) { link = .ended(message) }
 
     func disconnect() {
         pending = nil
-        if ready { webView.evaluateJavaScript("window.swarmBox && window.swarmBox.disconnect()") }
+        if ready { runJS("window.swarmBox && window.swarmBox.disconnect()") }
         link = .idle
     }
 
@@ -79,14 +168,106 @@ import WebKit
               let arguments = try? JSONSerialization.data(withJSONObject: [path, control]),
               let list = String(data: arguments, encoding: .utf8) else { return }
         pending = nil
-        webView.evaluateJavaScript("window.swarmBox.connect.apply(null, \(list))")
+        runJS("window.swarmBox.connect.apply(null, \(list))")
     }
 
-    fileprivate func received(_ body: Any) {
+    func windowDidChange(_ window: NSWindow?) {
+        if let keyWindowObserver {
+            NotificationCenter.default.removeObserver(keyWindowObserver)
+            self.keyWindowObserver = nil
+        }
+        guard let window else { return }
+        keyWindowObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncClipboardToRemote() }
+        }
+    }
+
+    func handleCommandShortcut(_ event: NSEvent) -> Bool {
+        guard link == .controlling, event.type == .keyDown else { return false }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+        guard flags == .command,
+              let key = event.charactersIgnoringModifiers?.lowercased(),
+              let action = EditAction(rawValue: key) else { return false }
+        return handleEditAction(action)
+    }
+
+    @discardableResult
+    func handleEditAction(_ action: EditAction) -> Bool {
+        guard link == .controlling else { return false }
+        switch action {
+        case .paste: pasteFromMacClipboard()
+        case .copy, .cut, .selectAll: sendRemoteShortcut(action.rawValue)
+        }
+        return true
+    }
+
+    func syncClipboardToRemote(force: Bool = false) {
+        guard ready, link == .controlling else { return }
+        let (raw, changeCount) = readPasteboard()
+        if !force, changeCount == lastMacChangeCount { return }
+        lastMacChangeCount = changeCount
+        guard let raw, !raw.isEmpty else { return }
+        let capped = Self.capClipboard(raw)
+        if !force, capped == lastSyncedClipboardText { return }
+        lastSyncedClipboardText = capped
+        guard let literal = Self.jsonStringLiteral(capped) else { return }
+        runJS("window.swarmBox && window.swarmBox.pasteText && window.swarmBox.pasteText(\(literal))")
+    }
+
+    func pasteFromMacClipboard() {
+        guard ready, link == .controlling else { return }
+        let (raw, changeCount) = readPasteboard()
+        if let raw, !raw.isEmpty {
+            let capped = Self.capClipboard(raw)
+            let changed = capped != lastSyncedClipboardText || changeCount != lastMacChangeCount
+            lastMacChangeCount = changeCount
+            lastSyncedClipboardText = capped
+            let delayMs = changed ? 80 : 20
+            if let literal = Self.jsonStringLiteral(capped) {
+                runJS("window.swarmBox && window.swarmBox.pasteAndTrigger && window.swarmBox.pasteAndTrigger(\(literal), \(delayMs))")
+                return
+            }
+        }
+        sendRemoteShortcut(EditAction.paste.rawValue)
+    }
+
+    func sendRemoteShortcut(_ letter: String) {
+        guard ready, link == .controlling, let literal = Self.jsonStringLiteral(letter) else { return }
+        runJS("window.swarmBox && window.swarmBox.sendCtrlShortcut && window.swarmBox.sendCtrlShortcut(\(literal))")
+    }
+
+    private static func capClipboard(_ text: String) -> String {
+        text.count > maxClipboardCharacters ? String(text.prefix(maxClipboardCharacters)) : text
+    }
+
+    private static func jsonStringLiteral(_ text: String) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: [text]),
+              let array = String(data: data, encoding: .utf8),
+              array.count >= 2 else { return nil }
+        return String(array.dropFirst().dropLast())
+    }
+
+    func received(_ body: Any) {
         guard let message = body as? [String: Any], let event = message["event"] as? String else { return }
         switch event {
         case "ready": ready = true; applyPause(); flush()
-        case "connect": link = (message["control"] as? Bool) == true ? .controlling : .watching
+        case "connect":
+            let controlling = (message["control"] as? Bool) == true
+            link = controlling ? .controlling : .watching
+            if controlling {
+                syncClipboardToRemote(force: true)
+                if webView.window?.isKeyWindow == true { webView.window?.makeFirstResponder(webView) }
+            }
+        case "clipboard":
+            guard link == .controlling, let raw = message["text"] as? String, !raw.isEmpty else { return }
+            let capped = Self.capClipboard(raw)
+            guard capped != lastSyncedClipboardText else { return }
+            lastSyncedClipboardText = capped
+            lastMacChangeCount = writePasteboard(capped)
         case "disconnect": if link != .idle { link = .ended(nil) }
         case "error": link = .ended(message["detail"] as? String)
         default: break
@@ -815,13 +996,25 @@ struct BrowserBoxContent: View {
         } else if !chromeMode, model.screenReachable, !shownInWindow, state == .running || state == .starting {
             switch link {
             case .controlling:
-                Button {
-                    Task { await model.open(control: false) }
-                } label: {
-                    Label("Return to watching", systemImage: "eye").frame(maxWidth: compact ? .infinity : nil)
+                HStack(spacing: 6) {
+                    Button {
+                        Task { await model.open(control: false) }
+                    } label: {
+                        Label("Return to watching", systemImage: "eye").frame(maxWidth: compact ? .infinity : nil)
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+
+                    Button {
+                        model.viewer.pasteFromMacClipboard()
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(.appleSecondary)
+                    .controlSize(.small)
+                    .help("Paste Mac clipboard into Browser Box (⌘V)")
+                    .accessibilityLabel("Paste Mac clipboard into Browser Box")
                 }
-                .buttonStyle(.appleSecondary)
-                .controlSize(.small)
             case .watching:
                 Button {
                     Task { await model.open(control: true) }

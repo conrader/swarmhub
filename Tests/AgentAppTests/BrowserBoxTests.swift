@@ -425,3 +425,166 @@ private func closedLoopbackPort() -> Int? {
     }
     return bound ? Int(UInt16(bigEndian: address.sin_port)) : nil
 }
+
+// MARK: Clipboard bridge & stationary clicks
+
+@Test func boxInitEnablesRFBCutTextForChromeClipboard() throws {
+    let script = try String(contentsOf: repoRoot.appending(path: "HerdrWorkspace/browser-box/box-init.sh"), encoding: .utf8)
+    #expect(script.contains("-AcceptCutText=1 -SendCutText=1"))
+    #expect(!script.contains("-AcceptCutText=0"))
+    #expect(!script.contains("-SendCutText=0"))
+}
+
+@Test func viewerWiresClipboardAndStuckCaptureRecovery() throws {
+    let page = try String(contentsOf: repoRoot.appending(path: "Resources/BrowserBox/viewer.html"), encoding: .utf8)
+    #expect(page.contains("current.addEventListener(\"clipboard\""))
+    #expect(page.contains("rfb.clipboardPasteFrom(capped)"))
+    #expect(page.contains("sendCtrlShortcut"))
+    #expect(page.contains("pasteAndTrigger"))
+    #expect(page.contains("noVNC_mouse_capture_elem"))
+    #expect(page.contains("releaseStuckCapture"))
+}
+
+@MainActor @Test func viewerClipboardBridgeSyncsBothWaysAndDeduplicates() {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    var scripts: [String] = []
+    var macText: String? = "hello from mac"
+    var macChangeCount = 1
+    var written: [String] = []
+
+    viewer.evaluateJS = { scripts.append($0) }
+    viewer.readPasteboard = { (macText, macChangeCount) }
+    viewer.writePasteboard = { text in
+        written.append(text)
+        macText = text
+        macChangeCount += 1
+        return macChangeCount
+    }
+
+    // Remote clipboard events are ignored while watching.
+    viewer.received(["event": "ready"])
+    viewer.received(["event": "connect", "control": false])
+    viewer.received(["event": "clipboard", "text": "from linux while watching"])
+    #expect(written.isEmpty)
+    #expect(scripts.allSatisfy { !$0.contains("pasteText") })
+
+    // Taking control syncs the Mac clipboard into the remote browser.
+    viewer.received(["event": "connect", "control": true])
+    #expect(scripts.contains { $0.contains("pasteText(\"hello from mac\")") })
+
+    // Remote clipboard writes to NSPasteboard once and ignores duplicates.
+    viewer.received(["event": "clipboard", "text": "copied in linux chrome"])
+    viewer.received(["event": "clipboard", "text": "copied in linux chrome"])
+    #expect(written == ["copied in linux chrome"])
+
+    // Oversized remote clipboard text is capped.
+    let huge = String(repeating: "a", count: BrowserBoxViewer.maxClipboardCharacters + 500)
+    viewer.received(["event": "clipboard", "text": huge])
+    #expect(written.last?.count == BrowserBoxViewer.maxClipboardCharacters)
+}
+
+@MainActor @Test func viewerTranslatesCommandShortcutsAndEditActionsToLinuxCtrl() throws {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    var scripts: [String] = []
+    var macText: String? = "initial"
+    var macChangeCount = 1
+
+    viewer.evaluateJS = { scripts.append($0) }
+    viewer.readPasteboard = { (macText, macChangeCount) }
+
+    func keyDown(_ key: String, flags: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: flags,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: key,
+            charactersIgnoringModifiers: key,
+            isARepeat: false,
+            keyCode: 0
+        ))
+    }
+
+    // Not controlling: shortcuts are not intercepted.
+    viewer.received(["event": "ready"])
+    viewer.received(["event": "connect", "control": false])
+    #expect(!viewer.webView.performKeyEquivalent(with: try keyDown("c")))
+    #expect(!viewer.webView.performKeyEquivalent(with: try keyDown("v")))
+
+    // Controlling: Cmd+C/X/A translate to Linux Ctrl+C/X/A without leaking Meta.
+    viewer.received(["event": "connect", "control": true])
+    scripts.removeAll()
+
+    #expect(viewer.webView.performKeyEquivalent(with: try keyDown("c")))
+    #expect(viewer.webView.performKeyEquivalent(with: try keyDown("x")))
+    #expect(viewer.webView.performKeyEquivalent(with: try keyDown("a")))
+    #expect(scripts.contains { $0.contains("sendCtrlShortcut(\"c\")") })
+    #expect(scripts.contains { $0.contains("sendCtrlShortcut(\"x\")") })
+    #expect(scripts.contains { $0.contains("sendCtrlShortcut(\"a\")") })
+
+    // Cmd+V pushes updated Mac pasteboard before sending Ctrl+V.
+    scripts.removeAll()
+    macText = "fresh mac paste"
+    macChangeCount += 1
+    #expect(viewer.webView.performKeyEquivalent(with: try keyDown("v")))
+    #expect(scripts.contains { $0.contains("pasteAndTrigger(\"fresh mac paste\", 80)") })
+
+    // Edit menu paste:/copy: responder actions also route when controlling.
+    scripts.removeAll()
+    viewer.webView.copy(nil)
+    viewer.webView.paste(nil)
+    #expect(scripts.contains { $0.contains("sendCtrlShortcut(\"c\")") })
+    #expect(scripts.contains { $0.contains("pasteAndTrigger(\"fresh mac paste\", 20)") })
+}
+
+@MainActor @Test func webViewAcceptsFirstMouseAndDoesNotDragWindow() {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    #expect(viewer.webView.acceptsFirstMouse(for: nil))
+    #expect(!viewer.webView.mouseDownCanMoveWindow)
+}
+
+@MainActor @Test func stationaryClickInViewerDispatchesMouseDownAndUpWithoutPriorMove() async throws {
+    _ = NSApplication.shared
+    let viewer = BrowserBoxViewer()
+    let readyExpectation = LockBox(false)
+    let listener = try #require(closedLoopbackPort())
+    viewer.show(path: goodTicket, control: false, connection: URL(string: "http://127.0.0.1:\(listener)")!)
+    let deadline = Date().addingTimeInterval(10)
+    while Date() < deadline {
+        let loaded = try? await viewer.webView.evaluateJavaScript("typeof window.swarmBox === 'object'") as? Bool
+        if loaded == true { readyExpectation.withLock { $0 = true }; break }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    #expect(readyExpectation.withLock { $0 })
+
+    // Simulate a dangling capture overlay (e.g. missed mouseup) and verify a stationary mousedown recovers and reaches canvas.
+    let result = try await viewer.webView.evaluateJavaScript("""
+    (() => {
+      const screen = document.getElementById('screen');
+      const canvas = document.createElement('canvas');
+      canvas.width = 400; canvas.height = 300;
+      screen.appendChild(canvas);
+      const proxy = document.createElement('div');
+      proxy.id = 'noVNC_mouse_capture_elem';
+      proxy.style.cssText = 'position:fixed;inset:0;z-index:10000;';
+      let released = false;
+      proxy.addEventListener('mouseup', () => { released = true; proxy.style.display = 'none'; });
+      document.body.appendChild(proxy);
+      window.dispatchEvent(new Event('blur'));
+      let downCount = 0, upCount = 0;
+      canvas.addEventListener('mousedown', () => downCount++);
+      canvas.addEventListener('mouseup', () => upCount++);
+      canvas.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, buttons: 1, clientX: 50, clientY: 50 }));
+      canvas.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, buttons: 0, clientX: 50, clientY: 50 }));
+      return { released, downCount, upCount };
+    })()
+    """) as? [String: Any]
+    #expect(result?["released"] as? Bool == true)
+    #expect(result?["downCount"] as? Int == 1)
+    #expect(result?["upCount"] as? Int == 1)
+}
