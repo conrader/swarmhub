@@ -479,3 +479,121 @@ fn global_helper_hook_command_is_noop_outside_helpers_and_captures_helper_replie
         assert_eq!(String::from_utf8(ignored.stdout).unwrap().trim(), "{}");
     }
 }
+
+#[test]
+fn run_antigravity_sets_root_pid_to_execd_process_and_child_hooks_with_wrong_root_pid_are_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    journal_with_launch(root.path(), false);
+    let bot_ws = root.path().join("jarvis-ws");
+    fs::create_dir_all(&bot_ws).unwrap();
+    fs::write(bot_ws.join(".swarmhub-workspace"), b"").unwrap();
+
+    // Verify `run-antigravity` execs with SWARMHUB_ANTIGRAVITY_ROOT_PID equal to the agy process PID ($$).
+    let pid_fixture = root.path().join("pid-agy");
+    fs::write(
+        &pid_fixture,
+        "#!/bin/sh\nprintf '%s:%s\\n' \"$$\" \"$SWARMHUB_ANTIGRAVITY_ROOT_PID\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&pid_fixture, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+        .env_clear()
+        .env("HOME", root.path())
+        .env("PATH", "/usr/bin:/bin")
+        .env("SWARMHUB_ANTIGRAVITY_BIN", &pid_fixture)
+        .env("SWARMHUB_JOURNAL", root.path().join("journal"))
+        .env("SWARMHUB_LAUNCH_KEY", KEY)
+        .current_dir(&bot_ws)
+        .arg("run-antigravity")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "run-antigravity failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8(out.stdout).unwrap();
+    let (self_pid, root_pid) = line.trim().split_once(':').unwrap();
+    assert!(!self_pid.is_empty());
+    assert_eq!(
+        self_pid, root_pid,
+        "SWARMHUB_ANTIGRAVITY_ROOT_PID must match the exec'd agy process PID"
+    );
+
+    // Prepare a valid transcript and payloads for a child `agy -p` that inherited a different ROOT_PID.
+    let logs = root
+        .path()
+        .join(".gemini/antigravity-cli/brain")
+        .join(CONVERSATION)
+        .join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let transcript = logs.join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":0,"created_at":"2026-12-06T23:50:00Z","content":"Benchmark prompt"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":1,"content":"def prorate_refund(): pass"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    let session_payload = json!({
+        "conversationId": CONVERSATION,
+        "workspacePaths": [&bot_ws],
+        "prompt": "Benchmark prompt"
+    })
+    .to_string();
+    let stop_payload = json!({
+        "conversationId": CONVERSATION,
+        "transcriptPath": &transcript,
+        "workspacePaths": [&bot_ws],
+        "terminationReason": "NO_TOOL_CALL"
+    })
+    .to_string();
+
+    for (subcmd, payload) in [
+        ("antigravity-session", session_payload),
+        ("antigravity-reply", stop_payload),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_swarmhub-herdr"))
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("SWARMHUB_JOURNAL", root.path().join("journal"))
+            .env("SWARMHUB_LAUNCH_KEY", KEY)
+            .env("SWARMHUB_ANTIGRAVITY_WORKSPACE", &bot_ws)
+            .env("SWARMHUB_ANTIGRAVITY_ROOT_PID", "999999")
+            .arg(subcmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let hook_out = child.wait_with_output().unwrap();
+        assert!(
+            hook_out.status.success(),
+            "{subcmd} failed: {}",
+            String::from_utf8_lossy(&hook_out.stderr)
+        );
+        assert_eq!(String::from_utf8(hook_out.stdout).unwrap().trim(), "{}");
+    }
+
+    let db = rusqlite::Connection::open(root.path().join("journal")).unwrap();
+    let session_count: i64 = db
+        .query_row("SELECT count(*) FROM antigravity_sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(session_count, 0, "mismatched child session hook must be ignored");
+    let reply_count: i64 = db
+        .query_row("SELECT count(*) FROM journal WHERE kind='reply'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reply_count, 0, "mismatched child reply hook must be ignored");
+}
