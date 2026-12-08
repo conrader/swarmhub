@@ -51,6 +51,24 @@ struct ChatView: View {
         }
     }
 
+    private var hasInvalidAttachmentBatch: Bool {
+        (try? TaskAttachment.validate(readyAttachments)) == nil
+    }
+
+    private func refreshPhotoProblem() {
+        do {
+            try TaskAttachment.validate(readyAttachments)
+        } catch {
+            photoProblem = error.localizedDescription
+            return
+        }
+        if pendingPhotos.count > TaskAttachment.maxCount {
+            photoProblem = ImageAttachmentError.tooMany(TaskAttachment.maxCount).localizedDescription
+            return
+        }
+        photoProblem = pendingPhotos.compactMap(\.failureMessage).first
+    }
+
     private var chat: MobileStore.Chat { connection == store.connectionID ? store.chats[bot.id] ?? .init() : .init() }
     private var heldBurst: MobileStore.HeldBurst? { connection == store.connectionID ? store.heldBursts[bot.id] : nil }
     private var shouldPollLiveSteps: Bool {
@@ -137,7 +155,7 @@ struct ChatView: View {
 
     private func removePendingPhoto(_ id: UUID) {
         pendingPhotos.removeAll { $0.id == id }
-        photoProblem = pendingPhotos.compactMap(\.failureMessage).first
+        refreshPhotoProblem()
         syncAttachmentsToStore()
     }
 
@@ -184,12 +202,13 @@ struct ChatView: View {
                                            let combined = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                                ? cancelled.text
                                                : (cancelled.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? draft : cancelled.text + "\n" + draft)
-                                           let combinedAttachments = cancelled.attachments + readyAttachments
+                                           let restoredPhotos = cancelled.attachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
+                                           pendingPhotos = restoredPhotos + pendingPhotos
+                                           let combinedAttachments = readyAttachments
                                            draft = combined
                                            lastSyncedDraft = combined
-                                           pendingPhotos = combinedAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
                                            lastSyncedAttachments = combinedAttachments
-                                           photoProblem = nil
+                                           refreshPhotoProblem()
                                            store.setDraft(combined, attachments: combinedAttachments, for: bot, in: connection, immediately: false)
                                        })
                         .id(chat.session)
@@ -206,6 +225,7 @@ struct ChatView: View {
             lastSyncedDraft = chat.draft
             pendingPhotos = chat.draftAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
             lastSyncedAttachments = chat.draftAttachments
+            refreshPhotoProblem()
         }
         .onDisappear {
             photoLoadTask?.cancel()
@@ -243,9 +263,11 @@ struct ChatView: View {
                 draft = chat.draft
                 lastSyncedDraft = chat.draft
             }
-            if readyAttachments == lastSyncedAttachments && chat.draftAttachments != readyAttachments && !isEncodingPhotos {
-                pendingPhotos = chat.draftAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) }
+            if readyAttachments == lastSyncedAttachments && chat.draftAttachments != readyAttachments {
+                let inFlight = pendingPhotos.filter { $0.attachment == nil }
+                pendingPhotos = chat.draftAttachments.map { PendingPhoto(id: $0.id, state: .ready($0)) } + inFlight
                 lastSyncedAttachments = chat.draftAttachments
+                refreshPhotoProblem()
             }
         }
         .safeAreaInset(edge: .top) {
@@ -375,7 +397,7 @@ struct ChatView: View {
                     } label: {
                         Image(systemName: chat.sending ? "ellipsis.circle.fill" : "arrow.up.circle.fill").font(.system(size: 30))
                     }
-                    .disabled(isEncodingPhotos || !chat.canSend(draft, attachments: readyAttachments))
+                    .disabled(isEncodingPhotos || hasInvalidAttachmentBatch || !chat.canSend(draft, attachments: readyAttachments))
                     .accessibilityLabel("Send").accessibilityIdentifier("chat.send")
                 }
             }
@@ -635,7 +657,7 @@ struct LineView: View, Equatable {
                         AttachmentThumbnailGrid(attachments: line.attachments, opacity: line.pending ? 0.65 : 1.0)
                     } else if !line.attachmentNames.isEmpty {
                         HStack(spacing: 6) {
-                            ForEach(line.attachmentNames, id: \.self) { name in
+                            ForEach(Array(line.attachmentNames.enumerated()), id: \.offset) { _, name in
                                 Label(name, systemImage: "photo")
                                     .font(.caption)
                                     .padding(.horizontal, 10).padding(.vertical, 6)

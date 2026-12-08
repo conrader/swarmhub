@@ -83,7 +83,8 @@ enum ImageAttachmentEncoder {
               let sourceType = CGImageSourceGetType(source) as String? else {
             throw ImageAttachmentError.unsupported(name)
         }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        let primaryIndex = CGImageSourceGetPrimaryImageIndex(source)
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, primaryIndex, nil) as? [CFString: Any] ?? [:]
         let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
         let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
         guard width > 0, height > 0 else {
@@ -112,7 +113,7 @@ enum ImageAttachmentEncoder {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: edge,
             ]
-            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, primaryIndex, options as CFDictionary) else {
                 throw ImageAttachmentError.unreadable(name)
             }
             let imageHasAlpha = hasAlpha && image.hasAlphaChannel

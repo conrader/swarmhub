@@ -163,4 +163,93 @@ private func pixelSize(of data: Data) -> (width: Int, height: Int, orientation: 
     #expect(restored.draftAttachments == [photo])
     #expect(restored.outbox.first?.attachments == [photo])
 }
+
+@Test func historyItemFilesDecodeIntoAttachmentNamesAndHideFallbackText() throws {
+    let json = Data("""
+    {
+      "items": [
+        {
+          "id": 10,
+          "kind": "task",
+          "state": "sent",
+          "text": "Read the attached files.",
+          "at_ms": 1000,
+          "files": [{"id": 1, "name": "IMG_001.jpg", "bytes": 1234}]
+        },
+        {
+          "id": 11,
+          "kind": "task",
+          "state": "sent",
+          "text": "Look at these two",
+          "at_ms": 2000,
+          "files": [
+            {"id": 2, "name": "a.jpg", "bytes": 100},
+            {"id": 3, "name": "b.png", "bytes": 200}
+          ]
+        },
+        {
+          "id": 12,
+          "kind": "task",
+          "state": "sent",
+          "text": "Plain text without files",
+          "at_ms": 3000
+        }
+      ],
+      "before": null
+    }
+    """.utf8)
+    let page = try WorkspaceAPI.decoder.decode(HistoryPage.self, from: json)
+    let lines = Transcript.lines(from: page.items)
+    #expect(lines.count == 3)
+    #expect(lines[0].text == "")
+    #expect(lines[0].attachmentNames == ["IMG_001.jpg"])
+    #expect(lines[1].text == "Look at these two")
+    #expect(lines[1].attachmentNames == ["a.jpg", "b.png"])
+    #expect(lines[2].text == "Plain text without files")
+    #expect(lines[2].attachmentNames.isEmpty)
+}
+
+@Test func transcriptPreservesTextWhenAttachedFilesSuffixIsNotValidJSON() throws {
+    let raw = "Here are my notes\n\nAttached files (name and terminal path):\nnot valid json at all"
+    let line = try #require(Transcript.task(raw, id: "h1", at: 100, state: "sent"))
+    #expect(line.text == raw)
+    #expect(line.attachmentNames.isEmpty)
+}
+
+private final class RejectAllRequestsProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var requestCount = 0
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.requestCount += 1
+        client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+    }
+    override func stopLoading() {}
+}
+
+@MainActor @Test func oversizedAttachmentBatchFailsLocallyBeforeBeginPostWithoutUncertainDelivery() async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    RejectAllRequestsProtocol.requestCount = 0
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [RejectAllRequestsProtocol.self]
+    var api = WorkspaceAPI(base: URL(string: "https://example.test")!, token: "tok")
+    api.session = URLSession(configuration: config)
+    let store = MobileStore(api: api, journalDirectory: dir)
+    let bot = Bot(id: "bot-1", name: "Alpha", agentName: "alpha", main: false, template: "codex", model: "", instructions: "")
+
+    let small = TaskAttachment(name: "p.jpg", mime: "image/jpeg", data: Data([1, 2, 3]))
+    let tooManyWrite = try #require(store.submit("five photos", attachments: Array(repeating: small, count: 5), to: bot, in: store.connectionID))
+    await tooManyWrite.value
+    #expect(RejectAllRequestsProtocol.requestCount == 0)
+    let firstDelivery = store.chats[bot.id]?.outbox.last?.delivery
+    #expect(firstDelivery == .failed(ImageAttachmentError.tooMany(4).localizedDescription))
+
+    let big = TaskAttachment(name: "big.jpg", mime: "image/jpeg", data: Data(repeating: 7, count: 4_500_000))
+    let tooLargeWrite = try #require(store.submit("too big", attachments: [big, big], to: bot, in: store.connectionID))
+    await tooLargeWrite.value
+    #expect(RejectAllRequestsProtocol.requestCount == 0)
+    let secondDelivery = store.chats[bot.id]?.outbox.last?.delivery
+    #expect(secondDelivery == .failed(ImageAttachmentError.totalTooLarge.localizedDescription))
+}
 }

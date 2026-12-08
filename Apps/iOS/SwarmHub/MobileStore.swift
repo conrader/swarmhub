@@ -1164,6 +1164,7 @@ import SwiftUI
         }
         guard connectionID == connection, !Task.isCancelled,
               chats[bot.id]?.outbox.contains(where: { $0.id == item.id }) == true else { throw CancellationError() }
+        try TaskAttachment.validate(attachments)
         var workspace = try await api.workspace()
         guard connection == connectionID else { throw CancellationError() }
         if let agent = Self.liveAgent(of: bot, in: workspace) {

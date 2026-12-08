@@ -346,6 +346,12 @@ struct Profile: Decodable, Sendable {
     var sessions: [SessionRef] = []
 }
 
+struct HistoryTaskFile: Decodable, Sendable, Equatable, Identifiable {
+    let id: Int
+    let name: String
+    let bytes: Int
+}
+
 struct HistoryPage: Decodable, Sendable, Equatable {
     struct Item: Decodable, Sendable, Equatable, Identifiable {
         let id: Int
@@ -358,6 +364,7 @@ struct HistoryPage: Decodable, Sendable, Equatable {
         var replyToExcerpt: String? = nil
         var replyToIds: [Int]? = nil
         var answerId: Int? = nil
+        var files: [HistoryTaskFile]? = nil
     }
     let items: [Item]
     let before: Int?

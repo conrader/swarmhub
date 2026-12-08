@@ -293,7 +293,7 @@ extension MobileStore {
                 var match = item.taskID
                 if item.taskID == nil, item.delivery == .accepted, item.session == session,
                    let baseline = item.baseline {
-                    let display = Transcript.task(item.text, id: "", at: 0, state: "sent")
+                    let display = Transcript.task(item.text, id: "", at: 0, state: "sent", fileNames: item.attachments.map(\.name))
                     match = history.keys.filter { id in
                         guard id > baseline, taskStates[id] == "sent", let row = history[id], row.localID == nil else { return false }
                         return row.role == .person && row.delivery == nil && row.text == display?.text && row.answering == display?.answering

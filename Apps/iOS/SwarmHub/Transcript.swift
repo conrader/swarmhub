@@ -61,7 +61,8 @@ enum Transcript {
         let id = "h\(item.id)"
         switch item.kind {
         case "task":
-            var line = task(item.text, id: id, at: item.atMs, state: item.state)
+            let fileNames = (item.files ?? []).map(\.name)
+            var line = task(item.text, id: id, at: item.atMs, state: item.state, fileNames: fileNames)
             line?.journalID = item.id
             if line?.role == .person {
                 line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail)
@@ -79,7 +80,7 @@ enum Transcript {
         }
     }
 
-    static func task(_ raw: String, id: String, at: Int64, state: String) -> ChatLine? {
+    static func task(_ raw: String, id: String, at: Int64, state: String, fileNames: [String] = []) -> ChatLine? {
         var text = raw
         if text.hasPrefix(instructionsLead), let range = text.range(of: firstTaskMarker) {
             text = String(text[range.upperBound...])
@@ -111,9 +112,15 @@ enum Transcript {
             let jsonPart = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if let data = jsonPart.data(using: .utf8),
                let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-                attachmentNames = rows.compactMap { $0["name"] as? String }
+                let parsed = rows.compactMap { $0["name"] as? String }
+                if parsed.count == rows.count {
+                    attachmentNames = parsed
+                    text = String(text[..<range.lowerBound])
+                }
             }
-            text = String(text[..<range.lowerBound])
+        }
+        if !fileNames.isEmpty {
+            attachmentNames = fileNames
         }
         var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !attachmentNames.isEmpty && trimmed == TaskAttachment.emptyTextFallback {
