@@ -902,3 +902,125 @@ import SwiftUI
         #expect(viewport.isTextViewDeferred(at: earlierMountedIdx, lastShownIndex: lastIdx))
     }
 }
+
+@MainActor @Test func chatViewportShowSameConversationDoesNotCrashWhenScrolledUpWithEmptyUpgradedRange() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let observer = ChatScrollObserverNSView()
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let bot = UUID()
+    var rows = (0..<120).map { i in
+        ChatMessage(role: .assistant, content: String(repeating: "Line \(i) with markdown content.\n", count: 10))
+    }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+    #expect(viewport.deferNonTailTextViews)
+
+    // Jump to an earlier row so mountedRange is bounded away from the tail (0..<64),
+    // then slide earlier while deferNonTailTextViews can leave upgradedRange empty/stale.
+    viewport.jump(to: rows[20].id)
+    #expect(viewport.range == 0..<120)
+    #expect(viewport.mountedRange == 0..<64)
+
+    // Simulate a new message arriving while scrolled up, with a stale/removed tail row.
+    rows.removeLast()
+    rows.append(ChatMessage(role: .assistant, content: "Fresh streaming message"))
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+    #expect(viewport.mountedRange.lowerBound <= viewport.mountedRange.upperBound)
+    #expect(viewport.upgradedRange.lowerBound <= viewport.upgradedRange.upperBound)
+}
+
+@MainActor @Test func chatViewportPreservesMountedWindowWhenScrolledUpAndNewMessageArrives() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let observer = ChatScrollObserverNSView()
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let bot = UUID()
+    var rows = (0..<120).map { ChatMessage(role: .assistant, content: "Message \($0)") }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+
+    // Scroll up to the start of the 120-row page so range=0..<120, mountedRange=0..<64.
+    viewport.jump(to: rows[0].id)
+    viewport.personScrolled(delta: 20)
+    #expect(viewport.range == 0..<120)
+    #expect(viewport.mountedRange == 0..<64)
+    #expect(!viewport.hasEarlier)
+    #expect(!viewport.hasLater)
+    #expect(!viewport.hasMountedEarlier)
+    #expect(viewport.hasMountedLater)
+
+    // A new message arrives while the user is reading rows 0..<64.
+    rows.append(ChatMessage(role: .assistant, content: "New arrival 120"))
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+
+    // Must preserve the user's mounted window (0..<64) instead of snapping to 56..<120.
+    #expect(viewport.mountedRange == 0..<64)
+    #expect(!viewport.hasMountedEarlier)
+    #expect(viewport.hasMountedLater)
+}
+
+@MainActor @Test func chatViewportGatingPropertiesTrackBoundedMountedWindow() {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let observer = ChatScrollObserverNSView()
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let bot = UUID()
+    let rows = (0..<120).map { ChatMessage(role: .assistant, content: "Message \($0)") }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+    viewport.latest()
+
+    // At tail: range=0..<120, mountedRange=56..<120.
+    // Even though hasEarlier is false (range.lowerBound == 0), hasMountedEarlier is true,
+    // so GrokHistoryView must NOT render above row 56.
+    #expect(!viewport.hasEarlier)
+    #expect(viewport.hasMountedEarlier)
+    #expect(!viewport.hasLater)
+    #expect(!viewport.hasMountedLater)
+
+    // At head of page: range=0..<120, mountedRange=0..<64.
+    // Even though hasLater is false (range.upperBound == 120), hasMountedLater is true,
+    // so ChatBottomApprovals / GroupChatView reviewTray must keep showing pending approvals.
+    viewport.jump(to: rows[0].id)
+    #expect(!viewport.hasEarlier)
+    #expect(!viewport.hasMountedEarlier)
+    #expect(!viewport.hasLater)
+    #expect(viewport.hasMountedLater)
+}
+
+@MainActor @Test func chatViewportLiveScrollSeparatesFromNonLiveFallbackTimer() async throws {
+    let model = ChatScrollModel()
+    let viewport = ChatViewport()
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 600))
+    let observer = ChatScrollObserverNSView()
+    viewport.attachScrollObserver(observer, scrollView: scroll)
+
+    let bot = UUID()
+    let rows = (0..<40).map { ChatMessage(role: .assistant, content: "Message \($0)") }
+    viewport.show(bot, order: rows.map(\.id), model: model, rows: rows)
+
+    viewport.liveScrollBegan()
+    #expect(viewport.inLiveScroll)
+    #expect(viewport.isActivelyScrolling)
+
+    // Simulate wheel/bounds activity during live scroll and pause longer than the 140ms non-live fallback.
+    _ = viewport.handleScrollWheel(delta: 10, isMomentum: false)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(viewport.inLiveScroll)
+    #expect(viewport.isActivelyScrolling, "finger pause during live scroll must not prematurely clear isActivelyScrolling")
+
+    viewport.liveScrollEnded()
+    #expect(!viewport.inLiveScroll)
+    #expect(!viewport.isActivelyScrolling)
+
+    // Non-live scroll (e.g. discrete wheel without willStartLiveScrollNotification) uses the 140ms settle timer.
+    _ = viewport.handleScrollWheel(delta: 10, isMomentum: false)
+    #expect(!viewport.inLiveScroll)
+    #expect(viewport.isActivelyScrolling)
+    try await Task.sleep(for: .milliseconds(220))
+    #expect(!viewport.isActivelyScrolling, "non-live scroll must settle after the 140ms fallback timer")
+}

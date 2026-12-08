@@ -74,11 +74,13 @@ import SwiftUI
     enum ScrollGeometrySource {
         case bounds
         case layout
+        case deferredLayout
         case settle
     }
 
     let rowRegistry = ChatRowRegistry()
     private(set) var isActivelyScrolling = false
+    private(set) var inLiveScroll = false
     private var conversation: UUID?
     private var historyRevision: Int?
     private var shownCountForArrived: Int?
@@ -105,6 +107,7 @@ import SwiftUI
     private var holds = false
     private var isAdjustingScroll = false
     private var scrollSettleTask: Task<Void, Never>?
+    private var deferredLayoutTask: Task<Void, Never>?
     private var lastPositionSaveTime: CFTimeInterval = 0
 
     init() {
@@ -120,6 +123,9 @@ import SwiftUI
             openingExpandTask = nil
             scrollSettleTask?.cancel()
             scrollSettleTask = nil
+            deferredLayoutTask?.cancel()
+            deferredLayoutTask = nil
+            inLiveScroll = false
             isActivelyScrolling = false
             rowRegistry.isActivelyScrolling = false
             self.order = order
@@ -161,8 +167,13 @@ import SwiftUI
             let wasAligned = mountedRange == range
             let prevOrder = self.order
             let oldCount = range.count
+            let oldMountedCount = mountedRange.count
+            let wasAtTailFollowing = mountedRange.upperBound == prevOrder.count
+                && destination == .latest
+                && model.follows(id)
             let first = range.first.map { prevOrder[$0] }
             let mountedFirst = mountedRange.first.map { prevOrder[$0] }
+            let mountedLast = mountedRange.last.map { prevOrder[$0] }
             let upgradedFirst = upgradedRange.first.map { prevOrder[$0] }
             let upgradedLast = upgradedRange.last.map { prevOrder[$0] }
             self.order = order
@@ -172,14 +183,30 @@ import SwiftUI
             range = start..<min(start + max(oldCount, Self.pageSize), order.count)
             if wasAligned && (scrollObserver == nil || range.count <= Self.maxMountedWindow) {
                 mountedRange = range
-            } else if wasAligned {
-                mountedRange = max(range.lowerBound, range.upperBound - Self.maxMountedWindow)..<range.upperBound
+            } else if wasAligned || wasAtTailFollowing {
+                mountedRange = (scrollObserver == nil || range.count <= Self.maxMountedWindow)
+                    ? range
+                    : max(range.lowerBound, range.upperBound - Self.maxMountedWindow)..<range.upperBound
             } else {
-                let mountedStart = mountedFirst.flatMap { order.firstIndex(of: $0) } ?? range.lowerBound
-                let clampedStart = max(range.lowerBound, min(mountedStart, range.upperBound))
-                let rawMounted = clampedStart..<range.upperBound
+                let rawMounted: Range<Int>
+                if let mFirst = mountedFirst.flatMap({ order.firstIndex(of: $0) }),
+                   let mLast = mountedLast.flatMap({ order.firstIndex(of: $0) }),
+                   mFirst <= mLast {
+                    rawMounted = (mFirst..<(mLast + 1)).clamped(to: range)
+                } else if let mFirst = mountedFirst.flatMap({ order.firstIndex(of: $0) }) {
+                    let clampedStart = max(range.lowerBound, min(mFirst, range.upperBound))
+                    let span = max(1, oldMountedCount)
+                    rawMounted = clampedStart..<min(range.upperBound, clampedStart + span)
+                } else if let mLast = mountedLast.flatMap({ order.firstIndex(of: $0) }) {
+                    let clampedEnd = max(range.lowerBound, min(mLast + 1, range.upperBound))
+                    let span = max(1, oldMountedCount)
+                    rawMounted = max(range.lowerBound, clampedEnd - span)..<clampedEnd
+                } else {
+                    let fallbackEnd = min(range.upperBound, range.lowerBound + max(oldMountedCount, Self.maxMountedWindow))
+                    rawMounted = range.lowerBound..<fallbackEnd
+                }
                 mountedRange = (scrollObserver != nil && rawMounted.count > Self.maxMountedWindow)
-                    ? max(rawMounted.lowerBound, rawMounted.upperBound - Self.maxMountedWindow)..<rawMounted.upperBound
+                    ? rawMounted.lowerBound..<(rawMounted.lowerBound + Self.maxMountedWindow)
                     : rawMounted
             }
             if deferNonTailTextViews {
@@ -188,7 +215,7 @@ import SwiftUI
                    uFirst <= uLast {
                     upgradedRange = (uFirst..<(uLast + 1)).clamped(to: mountedRange)
                 } else {
-                    upgradedRange = max(mountedRange.lowerBound, order.count - 1)..<mountedRange.upperBound
+                    upgradedRange = min(mountedRange.upperBound, max(mountedRange.lowerBound, order.count - 1))..<mountedRange.upperBound
                 }
                 if upgradedRange == mountedRange { deferNonTailTextViews = false }
             } else {
@@ -294,6 +321,8 @@ import SwiftUI
 
     var hasEarlier: Bool { range.lowerBound > 0 }
     var hasLater: Bool { range.upperBound < order.count }
+    var hasMountedEarlier: Bool { mountedRange.lowerBound > 0 }
+    var hasMountedLater: Bool { mountedRange.upperBound < order.count }
 
     func earlier() {
         guard hasEarlier else { return }
@@ -696,6 +725,8 @@ import SwiftUI
         objectWillChange.send()
         openingExpandTask?.cancel()
         openingExpandTask = nil
+        deferredLayoutTask?.cancel()
+        deferredLayoutTask = nil
         deferNonTailTextViews = false
         needsOpen = false
         fitting = false
@@ -916,6 +947,7 @@ import SwiftUI
     }
 
     func liveScrollBegan() {
+        inLiveScroll = true
         isActivelyScrolling = true
         rowRegistry.isActivelyScrolling = true
         scrollSettleTask?.cancel()
@@ -923,6 +955,7 @@ import SwiftUI
     }
 
     func liveScrollEnded() {
+        inLiveScroll = false
         scrollSettleTask?.cancel()
         scrollSettleTask = nil
         isActivelyScrolling = false
@@ -934,14 +967,26 @@ import SwiftUI
     private func noteScrollActivity() {
         isActivelyScrolling = true
         rowRegistry.isActivelyScrolling = true
+        guard !inLiveScroll else { return }
         scrollSettleTask?.cancel()
         scrollSettleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(140))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, !self.inLiveScroll else { return }
+            self.scrollSettleTask = nil
             self.isActivelyScrolling = false
             self.rowRegistry.isActivelyScrolling = false
             self.scrollGeometryChanged(source: .settle)
             self.scheduleOpeningExpansionIfNeeded()
+        }
+    }
+
+    private func scheduleDeferredLayoutPublish() {
+        guard deferredLayoutTask == nil else { return }
+        deferredLayoutTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.deferredLayoutTask = nil
+            guard !Task.isCancelled else { return }
+            self.scrollGeometryChanged(source: .deferredLayout)
         }
     }
 
@@ -972,6 +1017,29 @@ import SwiftUI
 
         if source == .bounds {
             noteScrollActivity()
+        }
+
+        // Synchronous AppKit scroll-offset compensation runs immediately even during `.layout`
+        // so there is zero visual jump, while any SwiftUI ObservableObject mutations are deferred
+        // to the next main-actor tick when triggered from AppKit layout/setFrameSize.
+        if source == .layout {
+            if applyPendingAnchorFromRegistry(clipView: clipView) { return }
+            if placeInLayoutFromRegistry(height: height, bottom: bottom) { return }
+            if !holds, destination == .latest,
+               !(scrollObserver != nil ? mountedRange.upperBound < order.count : hasLater),
+               let conversation, model?.follows(conversation) == true,
+               metrics.tailMovedOutOfView(since: previousMetrics),
+               proxy != nil || observedScrollView != nil {
+                scrollToBottomInAppKitOrProxy()
+                return
+            }
+            if (conversation.flatMap { model?.returnsToNewest($0) } == true)
+                || fitting
+                || (waitingForRow.map { rowRegistry.isLaidOut($0) } == true)
+                || settled {
+                scheduleDeferredLayoutPublish()
+            }
+            return
         }
 
         if returnIfSent() { return }

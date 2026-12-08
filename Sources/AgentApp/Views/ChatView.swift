@@ -364,7 +364,7 @@ private struct ChatTranscriptRows: View {
         let page = shown[viewport.mountedRange.clamped(to: 0..<shown.count)]
         let (inlineRequests, _) = ChatView.splitRequests(requests, page: page)
         Group {
-            if !viewport.hasEarlier, (bot.grokHistoryCount > 0 || viewport.archivePage != nil) {
+            if !viewport.hasMountedEarlier, !viewport.hasEarlier, (bot.grokHistoryCount > 0 || viewport.archivePage != nil) {
                 GrokHistoryView(bot: bot, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
                     .id(viewport.archivePage == nil ? 0 : viewport.revision)
             }
@@ -399,7 +399,7 @@ private struct ChatTranscriptRows: View {
                     .environment(\.deferTranscriptTextViews, viewport.isTextViewDeferred(at: index, lastShownIndex: lastShownIndex))
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
-            if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, viewport.mountedRange.upperBound >= shown.count {
+            if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
                 HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), inTranscript: true)
                     .padding(.horizontal, 16)
             }
@@ -416,7 +416,7 @@ private struct ChatBottomApprovals: View {
     @ObservedObject var viewport: ChatViewport
 
     var body: some View {
-        if viewport.hasLater {
+        if viewport.hasLater || viewport.hasMountedLater {
             HerdrChatApprovals(bot: bot, server: server).id(bot.id.uuidString + server.id + server.address)
         } else if !hasCommands {
             HerdrPromptCard(bot: bot)

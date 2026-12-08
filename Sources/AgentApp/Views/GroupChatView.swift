@@ -144,7 +144,7 @@ struct GroupChatView: View {
     @ViewBuilder private func reviewTray(_ members: [Bot]) -> some View {
         let pending = members.filter { bot in
             let approvals = store.approvals(for: bot, in: group, inboxes: approvalInboxes)
-            if !approvals.isEmpty { return viewport.hasLater }
+            if !approvals.isEmpty { return viewport.hasLater || viewport.hasMountedLater }
             return store.herdrPrompt(for: bot, in: group) != nil || needsTerminal(bot)
         }
         if !pending.isEmpty {
@@ -231,7 +231,7 @@ private struct GroupTranscriptRows: View {
 
     var body: some View {
         Group {
-            if !viewport.hasEarlier, (group.grokHistoryCount > 0 || viewport.archivePage != nil) {
+            if !viewport.hasMountedEarlier, !viewport.hasEarlier, (group.grokHistoryCount > 0 || viewport.archivePage != nil) {
                 GrokHistoryView(archiveID: group.id, count: group.grokHistoryCount, ownerName: group.name, expanded: historyExpanded, page: viewport.archivePage, showPage: viewport.showArchive)
                     .id(viewport.archivePage == nil ? 0 : viewport.revision)
             }
@@ -247,7 +247,7 @@ private struct GroupTranscriptRows: View {
                     .selectableMessage(message.id, in: selection)
             }
             if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
-            if !viewport.hasLater, viewport.mountedRange.upperBound >= shown.count {
+            if !viewport.hasLater, !viewport.hasMountedLater, viewport.mountedRange.upperBound >= shown.count {
                 ForEach(members) { bot in
                     if bot.backend == .herdr {
                         HerdrChatApprovals(bot: bot, server: store.herdrServer(for: bot), group: group, inTranscript: true)
