@@ -1206,6 +1206,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-person-queue.sql"),
         include_str!("migrate-reply-to.sql"),
         include_str!("migrate-disable-card-defaults.sql"),
+        include_str!("migrate-project-notes-phase1.sql"),
     ]
 }
 
@@ -1285,6 +1286,18 @@ pub(crate) fn migrate(
                      COMMIT;",
                 );
                 db.execute_batch(&sql)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 122 {
+            let has_archived_ms: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('note_revisions') WHERE name = 'archived_ms')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_archived_ms {
+                let idempotent = script.replace("ALTER TABLE note_revisions ADD COLUMN archived_ms INTEGER;\n", "");
+                db.execute_batch(&idempotent)?;
             } else {
                 db.execute_batch(script)?;
             }

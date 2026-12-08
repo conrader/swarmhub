@@ -14,7 +14,7 @@ use std::io::{self, BufRead, Write};
 
 const PROTOCOL_LATEST: &str = "2025-03-26";
 const PROTOCOL_LEGACY: &str = "2024-11-05";
-const MAX_LINE_BYTES: usize = 256 * 1024;
+const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {

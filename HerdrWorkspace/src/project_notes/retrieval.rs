@@ -84,8 +84,39 @@ pub(super) fn model() -> Option<&'static Model> {
         .as_ref()
 }
 
+/// Checks whether the Phase 1 external-content FTS5 index (`unicode61 remove_diacritics 2`)
+/// and its four lifecycle triggers are installed without the legacy content-duplicating schema.
 fn has_fts(db: &Connection) -> rusqlite::Result<bool> {
-    db.query_row("SELECT count(*)=3 FROM sqlite_schema WHERE name IN ('note_fts','note_fts_insert','note_fts_delete')",[], |r|r.get(0))
+    let triggers_ok: bool = db.query_row(
+        "SELECT count(*) = 4 FROM sqlite_schema
+         WHERE type = 'trigger'
+           AND name IN ('note_fts_insert','note_fts_archive','note_fts_unarchive','note_fts_project_delete')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !triggers_ok {
+        return Ok(false);
+    }
+    let legacy_delete: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'note_fts_delete')",
+        [],
+        |r| r.get(0),
+    )?;
+    if legacy_delete {
+        return Ok(false);
+    }
+    let fts_sql: Option<String> = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'note_fts'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(fts_sql.is_some_and(|sql| {
+        sql.contains("content='note_revisions'")
+            && sql.contains("content_rowid='proposal'")
+            && sql.contains("remove_diacritics 2")
+    }))
 }
 
 pub(crate) fn prepare_search(db: &Connection) -> rusqlite::Result<()> {
@@ -101,7 +132,11 @@ pub(crate) fn prepare_search(db: &Connection) -> rusqlite::Result<()> {
     } else if !supported {
         let tx = db.unchecked_transaction()?;
         tx.execute_batch(
-            "DROP TRIGGER IF EXISTS note_fts_insert; DROP TRIGGER IF EXISTS note_fts_delete;",
+            "DROP TRIGGER IF EXISTS note_fts_insert;
+             DROP TRIGGER IF EXISTS note_fts_delete;
+             DROP TRIGGER IF EXISTS note_fts_archive;
+             DROP TRIGGER IF EXISTS note_fts_unarchive;
+             DROP TRIGGER IF EXISTS note_fts_project_delete;",
         )?;
         tx.commit()?;
     }
@@ -154,7 +189,7 @@ pub(super) struct Hit {
     project: i64,
     pub(super) note: i64,
     pub(super) revision: i64,
-    title: String,
+    pub(super) title: String,
     snippet: String,
     source: String,
     source_system: Option<String>,
@@ -174,29 +209,46 @@ struct Ranking {
     reciprocal_rank_score: f64,
 }
 
-struct LexicalHit {
-    proposal: i64,
-    snippet: Option<String>,
-}
-
 struct FtsRow {
     proposal: i64,
     note: i64,
     revision: i64,
-    snippet: String,
 }
 
+#[derive(Clone, Debug)]
 struct ParsedTerm {
     text: String,
     quoted: bool,
 }
 
+// Forced FTS5-first evaluation: materialize the top BM25 hits from `note_fts` first,
+// then join directly against `note_revisions` by INTEGER PRIMARY KEY (`CROSS JOIN`)
+// without evaluating the correlated `current_project_notes` view.
+// `note_fts` columns: 0=project (UNINDEXED), 1=title (4x), 2=body (1x).
+pub(super) const FTS_QUERY_SQL: &str = "WITH fts_hits AS MATERIALIZED (
+       SELECT rowid AS proposal, bm25(note_fts, 0.0, 4.0, 1.0) AS rank
+       FROM note_fts
+       WHERE note_fts MATCH ?1
+       ORDER BY rank
+       LIMIT ?3
+     )
+     SELECT r.proposal, r.note, r.revision
+     FROM fts_hits
+     CROSS JOIN note_revisions r ON r.proposal = fts_hits.proposal
+     WHERE r.project = ?2 AND r.archived_ms IS NULL
+     ORDER BY fts_hits.rank ASC, r.note ASC
+     LIMIT 40";
+
 fn is_stopword(word: &str) -> bool {
     matches!(
         word,
-        // English
-        "a" | "an"
+        // English (superset of sbscan/semantic.py:_STOP)
+        "a" | "about"
+            | "all"
+            | "also"
+            | "an"
             | "and"
+            | "any"
             | "are"
             | "as"
             | "at"
@@ -238,6 +290,7 @@ fn is_stopword(word: &str) -> bool {
             | "she"
             | "should"
             | "so"
+            | "than"
             | "that"
             | "the"
             | "their"
@@ -262,15 +315,19 @@ fn is_stopword(word: &str) -> bool {
             | "would"
             | "you"
             | "your"
-            // Polish
+            // Polish (including ASCII diacritic-stripped variants & sbscan/semantic.py:_STOP)
             | "aby"
+            | "albo"
             | "ale"
             | "bo"
+            | "byc"
             | "być"
             | "co"
             | "czy"
             | "dla"
+            | "dlaczego"
             | "gdy"
+            | "gdzie"
             | "ich"
             | "ile"
             | "im"
@@ -284,15 +341,18 @@ fn is_stopword(word: &str) -> bool {
             | "jej"
             | "jest"
             | "jestem"
+            | "juz"
             | "już"
             | "kiedy"
             | "kto"
             | "lub"
             | "ma"
-            | "mam"
+            | "maja"
             | "mają"
+            | "mam"
             | "mi"
             | "mnie"
+            | "moze"
             | "może"
             | "na"
             | "nad"
@@ -301,6 +361,7 @@ fn is_stopword(word: &str) -> bool {
             | "nie"
             | "nich"
             | "nim"
+            | "niz"
             | "niż"
             | "o"
             | "od"
@@ -314,6 +375,8 @@ fn is_stopword(word: &str) -> bool {
             | "przed"
             | "przez"
             | "przy"
+            | "sa"
+            | "sie"
             | "się"
             | "są"
             | "ta"
@@ -323,12 +386,14 @@ fn is_stopword(word: &str) -> bool {
             | "tego"
             | "tej"
             | "ten"
+            | "tez"
             | "też"
             | "tu"
             | "ty"
             | "tym"
             | "u"
             | "w"
+            | "wiec"
             | "więc"
             | "z"
             | "za"
@@ -337,7 +402,7 @@ fn is_stopword(word: &str) -> bool {
     )
 }
 
-fn parse_terms(term: &str) -> Vec<String> {
+fn parse_query_terms(term: &str) -> Vec<ParsedTerm> {
     let mut parsed = Vec::new();
     let mut chars = term.chars().peekable();
     while let Some(&ch) = chars.peek() {
@@ -363,11 +428,22 @@ fn parse_terms(term: &str) -> Vec<String> {
                 if c.is_alphanumeric() || c == '-' || c == '_' {
                     token.push(c);
                     chars.next();
+                } else if c == '.' {
+                    // Keep internal dots in compound identifiers (e.g. `0.2.71`, `vps.ovh`),
+                    // but stop before trailing sentence periods or repeated dots.
+                    let mut look = chars.clone();
+                    look.next();
+                    if look.peek().is_some_and(|n| n.is_alphanumeric()) {
+                        token.push(c);
+                        chars.next();
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }
             }
-            let trimmed = token.trim_matches(|c| c == '-' || c == '_');
+            let trimmed = token.trim_matches(|c| c == '-' || c == '_' || c == '.');
             if trimmed.chars().any(char::is_alphanumeric) {
                 parsed.push(ParsedTerm {
                     text: trimmed.to_owned(),
@@ -386,49 +462,134 @@ fn parse_terms(term: &str) -> Vec<String> {
         let filtered: Vec<ParsedTerm> = parsed
             .iter()
             .filter(|t| t.quoted || !is_stopword(&t.text.to_lowercase()))
-            .map(|t| ParsedTerm {
-                text: t.text.clone(),
-                quoted: t.quoted,
-            })
+            .cloned()
             .collect();
         if !filtered.is_empty() {
             parsed = filtered;
         }
     }
 
-    parsed.into_iter().take(16).map(|t| t.text).collect()
+    parsed.into_iter().take(16).collect()
+}
+
+#[cfg(test)]
+fn parse_terms(term: &str) -> Vec<String> {
+    parse_query_terms(term)
+        .into_iter()
+        .map(|t| t.text)
+        .collect()
+}
+
+/// Splits compound identifiers like `vps-98fe3bb4` or `api_key_v2` into meaningful subparts
+/// (`["vps", "98fe3bb4"]`) while omitting 1-char fragments (`D` in `D-KELM`) and stopwords.
+fn compound_subparts(token: &str) -> Vec<String> {
+    let raw_parts: Vec<&str> = token
+        .split(['-', '_', '.'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    if raw_parts.len() < 2 {
+        return vec![];
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for part in raw_parts {
+        let lower = part.to_lowercase();
+        if part.chars().count() >= 2
+            && part.chars().any(char::is_alphanumeric)
+            && !is_stopword(&lower)
+            && seen.insert(lower)
+        {
+            out.push(part.to_owned());
+        }
+    }
+    out
 }
 
 fn fts_quote(token: &str) -> String {
     format!("\"{}\"", token.replace('"', "\"\""))
 }
 
-fn run_fts(db: &Connection, project: i64, query: &str) -> rusqlite::Result<Vec<FtsRow>> {
-    // note_fts columns: 0=scope, 1=title, 2=body.
-    // Native BM25 (title weight 4, body weight 1) + query-centered body snippet.
-    let mut statement = db.prepare(
-        "SELECT r.proposal, r.note, r.revision,
-                COALESCE(NULLIF(snippet(note_fts, 2, '', '', '…', 24), ''), substr(r.body, 1, 180))
-         FROM note_fts
-         JOIN current_project_notes r ON r.proposal = note_fts.rowid
-         WHERE note_fts MATCH ?1 AND r.project = ?2
-         ORDER BY bm25(note_fts, 0.0, 4.0, 1.0), r.note ASC
-         LIMIT 40",
-    )?;
-    statement
-        .query_map(params![query, project], |r| {
-            Ok(FtsRow {
-                proposal: r.get(0)?,
-                note: r.get(1)?,
-                revision: r.get(2)?,
-                snippet: r.get(3)?,
+/// SQLite's `unicode61 remove_diacritics 2` folds combining-mark diacritics (`ą ć ę ń ó ś ź ż`),
+/// but Polish barred `ł`/`Ł` (U+0142/U+0141) has no NFD decomposition and stays distinct from `l`.
+/// Expand `l`↔`ł` variants (up to 3 positions = at most 8 variants) so `hasło`↔`haslo` and
+/// `zgłoszenia`↔`zgloszenia` match bidirectionally in FTS5 while keeping external-content storage.
+fn fts_term_expr(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    let positions: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| matches!(c, 'l' | 'L' | 'ł' | 'Ł').then_some(i))
+        .collect();
+    if positions.is_empty() {
+        return fts_quote(token);
+    }
+    let mut variants = Vec::new();
+    let mut seen = HashSet::new();
+    if positions.len() <= 3 {
+        let combos = 1usize << positions.len();
+        for mask in 0..combos {
+            let mut buf = chars.clone();
+            for (bit, &pos) in positions.iter().enumerate() {
+                buf[pos] = if (mask & (1 << bit)) != 0 { 'ł' } else { 'l' };
+            }
+            let s: String = buf.into_iter().collect();
+            if seen.insert(s.to_lowercase()) {
+                variants.push(fts_quote(&s));
+            }
+        }
+    } else {
+        let orig = token.to_owned();
+        if seen.insert(orig.to_lowercase()) {
+            variants.push(fts_quote(&orig));
+        }
+        let folded: String = chars
+            .into_iter()
+            .map(|c| match c {
+                'ł' | 'Ł' => 'l',
+                other => other,
             })
-        })?
-        .collect()
+            .collect();
+        if seen.insert(folded.to_lowercase()) {
+            variants.push(fts_quote(&folded));
+        }
+    }
+    if variants.len() == 1 {
+        variants.pop().unwrap()
+    } else {
+        format!("({})", variants.join(" OR "))
+    }
+}
+
+fn run_fts(db: &Connection, project: i64, query: &str) -> rusqlite::Result<Vec<FtsRow>> {
+    let mut statement = db.prepare_cached(FTS_QUERY_SQL)?;
+    for fts_limit in [200_i64, 2_000, 20_000] {
+        let rows: Vec<FtsRow> = statement
+            .query_map(params![query, project, fts_limit], |r| {
+                Ok(FtsRow {
+                    proposal: r.get(0)?,
+                    note: r.get(1)?,
+                    revision: r.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        if rows.len() >= 40 || fts_limit >= 20_000 {
+            return Ok(rows);
+        }
+        // Only widen the global CTE cap when other projects saturated `LIMIT ?3`.
+        let saturated: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_fts WHERE note_fts MATCH ?1 LIMIT 1 OFFSET ?2)",
+            params![query, fts_limit - 1],
+            |r| r.get(0),
+        )?;
+        if !saturated {
+            return Ok(rows);
+        }
+    }
+    unreachable!()
 }
 
 fn merge_fts_rows(
-    hits: &mut Vec<LexicalHit>,
+    hits: &mut Vec<i64>,
     seen_notes: &mut HashMap<i64, (i64, usize)>,
     rows: Vec<FtsRow>,
 ) {
@@ -436,10 +597,7 @@ fn merge_fts_rows(
         if let Some((prev_rev, idx)) = seen_notes.get_mut(&row.note) {
             if row.revision > *prev_rev {
                 *prev_rev = row.revision;
-                hits[*idx] = LexicalHit {
-                    proposal: row.proposal,
-                    snippet: (!row.snippet.is_empty()).then_some(row.snippet),
-                };
+                hits[*idx] = row.proposal;
             }
             continue;
         }
@@ -448,71 +606,251 @@ fn merge_fts_rows(
         }
         let idx = hits.len();
         seen_notes.insert(row.note, (row.revision, idx));
-        hits.push(LexicalHit {
-            proposal: row.proposal,
-            snippet: (!row.snippet.is_empty()).then_some(row.snippet),
-        });
+        hits.push(row.proposal);
     }
 }
 
-fn lexical_hits(db: &Connection, project: i64, term: &str) -> rusqlite::Result<Vec<LexicalHit>> {
+pub(super) fn lexical(db: &Connection, project: i64, term: &str) -> rusqlite::Result<Vec<i64>> {
     if term.is_empty() {
         return db
             .prepare(
                 "SELECT proposal FROM current_project_notes WHERE project=?1 ORDER BY proposal DESC LIMIT 40",
             )?
-            .query_map([project], |r| {
-                Ok(LexicalHit {
-                    proposal: r.get(0)?,
-                    snippet: None,
-                })
-            })?
+            .query_map([project], |r| r.get(0))?
             .collect();
     }
-    let tokens = parse_terms(term);
-    if tokens.is_empty() {
+    let parsed = parse_query_terms(term);
+    if parsed.is_empty() {
         return Ok(vec![]);
     }
     if has_fts(db)? {
-        let quoted: Vec<String> = tokens.iter().map(|w| fts_quote(w)).collect();
-        let and_query = format!(
-            "scope:p{project} AND {{title body}}:({})",
-            quoted.join(" AND ")
-        );
+        let quoted: Vec<String> = parsed.iter().map(|t| fts_term_expr(&t.text)).collect();
+        let and_query = quoted.join(" AND ");
         let mut hits = Vec::new();
         let mut seen_notes = HashMap::new();
         merge_fts_rows(&mut hits, &mut seen_notes, run_fts(db, project, &and_query)?);
-        if quoted.len() > 1 && hits.len() < 20 {
-            let or_query = format!(
-                "scope:p{project} AND {{title body}}:({})",
-                quoted.join(" OR ")
-            );
+
+        // Expand compound IDs (e.g. `vps-98fe3bb4` -> `"vps-98fe3bb4"`, `"vps"`, `"98fe3bb4"`).
+        let mut expanded_and = Vec::new();
+        let mut or_terms = Vec::new();
+        let mut seen_or = HashSet::new();
+        let mut has_compound = false;
+        for t in &parsed {
+            if seen_or.insert(t.text.to_lowercase()) {
+                or_terms.push(fts_term_expr(&t.text));
+            }
+            let subparts = if t.quoted {
+                vec![]
+            } else {
+                compound_subparts(&t.text)
+            };
+            if subparts.len() >= 2 {
+                has_compound = true;
+                for sub in &subparts {
+                    expanded_and.push(fts_term_expr(sub));
+                }
+            } else {
+                expanded_and.push(fts_term_expr(&t.text));
+            }
+            for sub in subparts {
+                if seen_or.insert(sub.to_lowercase()) {
+                    or_terms.push(fts_term_expr(&sub));
+                }
+            }
+        }
+
+        if has_compound && hits.len() < 10 {
+            let sub_and_query = expanded_and.join(" AND ");
+            if sub_and_query != and_query {
+                merge_fts_rows(
+                    &mut hits,
+                    &mut seen_notes,
+                    run_fts(db, project, &sub_and_query)?,
+                );
+            }
+        }
+        if or_terms.len() > 1 && hits.len() < 10 {
+            let or_query = or_terms.join(" OR ");
             merge_fts_rows(&mut hits, &mut seen_notes, run_fts(db, project, &or_query)?);
         }
         return Ok(hits);
     }
     // Literal bound parameters only, even when a query contains SQL or FTS punctuation.
-    let clauses = vec!["instr(lower(title||' '||body),lower(?))>0"; tokens.len()].join(" OR ");
+    let mut fallback_terms = Vec::new();
+    let mut seen = HashSet::new();
+    for t in &parsed {
+        if seen.insert(t.text.to_lowercase()) {
+            fallback_terms.push(t.text.clone());
+        }
+        if !t.quoted {
+            for sub in compound_subparts(&t.text) {
+                if seen.insert(sub.to_lowercase()) {
+                    fallback_terms.push(sub);
+                }
+            }
+        }
+    }
+    let clauses =
+        vec!["instr(lower(title||' '||body),lower(?))>0"; fallback_terms.len()].join(" OR ");
     let sql = format!(
         "SELECT proposal FROM current_project_notes WHERE project=? AND ({clauses}) ORDER BY proposal DESC LIMIT 40"
     );
     let values = std::iter::once(rusqlite::types::Value::Integer(project))
-        .chain(tokens.into_iter().map(rusqlite::types::Value::Text));
+        .chain(fallback_terms.into_iter().map(rusqlite::types::Value::Text));
     db.prepare(&sql)?
-        .query_map(rusqlite::params_from_iter(values), |r| {
-            Ok(LexicalHit {
-                proposal: r.get(0)?,
-                snippet: None,
-            })
-        })?
+        .query_map(rusqlite::params_from_iter(values), |r| r.get(0))?
         .collect()
 }
 
-pub(super) fn lexical(db: &Connection, project: i64, term: &str) -> rusqlite::Result<Vec<i64>> {
-    Ok(lexical_hits(db, project, term)?
-        .into_iter()
-        .map(|h| h.proposal)
-        .collect())
+fn fold_diacritic(c: char) -> char {
+    match c {
+        'ą' | 'Ą' | 'à' | 'À' | 'á' | 'Á' | 'â' | 'Â' | 'ã' | 'Ã' | 'ä' | 'Ä' | 'å' | 'Å' => 'a',
+        'ć' | 'Ć' | 'ç' | 'Ç' | 'č' | 'Č' => 'c',
+        'ď' | 'Ď' | 'đ' | 'Đ' => 'd',
+        'ę' | 'Ę' | 'è' | 'È' | 'é' | 'É' | 'ê' | 'Ê' | 'ë' | 'Ë' | 'ě' | 'Ě' => 'e',
+        'ì' | 'Ì' | 'í' | 'Í' | 'î' | 'Î' | 'ï' | 'Ï' => 'i',
+        'ł' | 'Ł' | 'ľ' | 'Ľ' | 'ĺ' | 'Ĺ' => 'l',
+        'ń' | 'Ń' | 'ñ' | 'Ñ' | 'ň' | 'Ň' => 'n',
+        'ó' | 'Ó' | 'ò' | 'Ò' | 'ô' | 'Ô' | 'õ' | 'Õ' | 'ö' | 'Ö' | 'ø' | 'Ø' => 'o',
+        'ř' | 'Ř' | 'ŕ' | 'Ŕ' => 'r',
+        'ś' | 'Ś' | 'š' | 'Š' => 's',
+        'ť' | 'Ť' => 't',
+        'ù' | 'Ù' | 'ú' | 'Ú' | 'û' | 'Û' | 'ü' | 'Ü' | 'ů' | 'Ů' => 'u',
+        'ý' | 'Ý' | 'ÿ' | 'Ÿ' => 'y',
+        'ź' | 'Ź' | 'ż' | 'Ż' | 'ž' | 'Ž' => 'z',
+        other => other.to_lowercase().next().unwrap_or(other),
+    }
+}
+
+fn fold_text(s: &str) -> String {
+    s.chars().map(fold_diacritic).collect()
+}
+
+/// Builds a ~180-character query-centered snippet from `body`, handling Unicode and Polish
+/// diacritics safely without touching SQLite's content table during FTS sorting.
+fn query_snippet(body: &str, terms: &[String]) -> String {
+    const WINDOW_CHARS: usize = 180;
+    if body.is_empty() {
+        return String::new();
+    }
+    let char_offsets: Vec<usize> = body.char_indices().map(|(i, _)| i).collect();
+    let total_chars = char_offsets.len();
+    let fallback = || -> String {
+        let end_byte = if total_chars > WINDOW_CHARS {
+            char_offsets[WINDOW_CHARS]
+        } else {
+            body.len()
+        };
+        body[..end_byte].to_owned()
+    };
+
+    if terms.is_empty() {
+        return fallback();
+    }
+
+    let folded_body: Vec<char> = body.chars().map(fold_diacritic).collect();
+    let folded_terms: Vec<Vec<char>> = terms
+        .iter()
+        .map(|t| fold_text(t).chars().collect::<Vec<_>>())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if folded_terms.is_empty() {
+        return fallback();
+    }
+
+    // Collect match char-positions per term (capped per term to stay O(body) even on 128k notes).
+    let mut all_positions: Vec<(usize, usize)> = Vec::new(); // (char_pos, term_idx)
+    for (ti, needle) in folded_terms.iter().enumerate() {
+        let nlen = needle.len();
+        if nlen > folded_body.len() {
+            continue;
+        }
+        let mut found = 0usize;
+        let mut i = 0usize;
+        while i + nlen <= folded_body.len() {
+            if folded_body[i..i + nlen] == needle[..] {
+                all_positions.push((i, ti));
+                found += 1;
+                if found >= 24 {
+                    break;
+                }
+                i += nlen;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    if all_positions.is_empty() {
+        return fallback();
+    }
+
+    // Pick the candidate center maximizing distinct matched query terms inside WINDOW_CHARS.
+    all_positions.sort_unstable_by_key(|&(pos, _)| pos);
+    let mut best_center = all_positions[0].0;
+    let mut best_distinct = 0usize;
+    let half = WINDOW_CHARS / 2;
+    for &(anchor, _) in &all_positions {
+        let win_start = anchor.saturating_sub(half);
+        let win_end = (win_start + WINDOW_CHARS).min(total_chars);
+        let mut seen_terms = 0u64;
+        for &(pos, ti) in &all_positions {
+            if pos >= win_start && pos < win_end && ti < 64 {
+                seen_terms |= 1u64 << ti;
+            }
+        }
+        let distinct = seen_terms.count_ones() as usize;
+        if distinct > best_distinct {
+            best_distinct = distinct;
+            best_center = anchor;
+        }
+    }
+
+    let mut start_ch = best_center.saturating_sub(half);
+    let mut end_ch = (start_ch + WINDOW_CHARS).min(total_chars);
+    if end_ch == total_chars {
+        start_ch = total_chars.saturating_sub(WINDOW_CHARS);
+    }
+
+    // Snap boundaries to nearby whitespace so words aren't sliced mid-word.
+    let body_chars: Vec<char> = body.chars().collect();
+    if start_ch > 0 {
+        let limit = (start_ch + 24).min(best_center);
+        if let Some(rel) = body_chars[start_ch..limit]
+            .iter()
+            .position(|c| c.is_whitespace())
+        {
+            start_ch += rel + 1;
+        }
+    }
+    if end_ch < total_chars {
+        let floor = end_ch.saturating_sub(24).max(best_center + 1);
+        if let Some(rel) = body_chars[floor..end_ch]
+            .iter()
+            .rposition(|c| c.is_whitespace())
+        {
+            end_ch = floor + rel;
+        }
+    }
+
+    let start_byte = char_offsets.get(start_ch).copied().unwrap_or(0);
+    let end_byte = char_offsets.get(end_ch).copied().unwrap_or(body.len());
+    let slice = body[start_byte..end_byte]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if slice.is_empty() {
+        return fallback();
+    }
+    let mut out = String::with_capacity(slice.len() + 6);
+    if start_ch > 0 {
+        out.push('…');
+    }
+    out.push_str(&slice);
+    if end_ch < total_chars {
+        out.push('…');
+    }
+    out
 }
 
 // The bounded scan only sees approved current revisions of this project. A model change or
@@ -585,16 +923,23 @@ pub(super) fn search(
             ));
         }
     }
-    let mut snippets = HashMap::<i64, String>::new();
+    let mut snippet_terms = Vec::new();
     if ranked.is_empty() && explicit_id.is_none() {
-        let lexical_results = lexical_hits(db, project, term)?;
-        let mut words = Vec::with_capacity(lexical_results.len());
-        for hit in lexical_results {
-            if let Some(snippet) = hit.snippet {
-                snippets.insert(hit.proposal, snippet);
+        let parsed = parse_query_terms(term);
+        let mut seen = HashSet::new();
+        for t in &parsed {
+            if seen.insert(t.text.to_lowercase()) {
+                snippet_terms.push(t.text.clone());
             }
-            words.push(hit.proposal);
+            if !t.quoted {
+                for sub in compound_subparts(&t.text) {
+                    if seen.insert(sub.to_lowercase()) {
+                        snippet_terms.push(sub);
+                    }
+                }
+            }
         }
+        let words = lexical(db, project, term)?;
         let vectors = match model {
             Some(m) if !term.is_empty() => semantic(db, project, term, m)?,
             _ => vec![],
@@ -619,34 +964,36 @@ pub(super) fn search(
         });
         ranked.truncate(20);
     }
-    let mut statement = db.prepare("SELECT note,revision,title,substr(body,1,180),source,approved_ms,
+    let mut statement = db.prepare("SELECT note,revision,title,body,source,approved_ms,
         json_extract(provenance,'$.system'),json_extract(provenance,'$.record_id'),json_extract(provenance,'$.revision'),json_extract(provenance,'$.source_project')
         FROM current_project_notes WHERE project=?1 AND proposal=?2")?;
     let mut hits = vec![];
     for (id, ranking) in ranked {
-        if let Some(mut hit) = statement
+        if let Some((mut hit, body)) = statement
             .query_row(params![project, id], |r| {
-                Ok(Hit {
-                    project,
-                    note: r.get(0)?,
-                    revision: r.get(1)?,
-                    title: r.get(2)?,
-                    snippet: r.get(3)?,
-                    source: r.get(4)?,
-                    approved_ms: r.get(5)?,
-                    source_system: r.get(6)?,
-                    source_id: r.get(7)?,
-                    source_revision: r.get(8)?,
-                    source_project: r.get(9)?,
-                    ranking,
-                    vector_profile: model.map(|m| m.digest.clone()),
-                })
+                let body: String = r.get(3)?;
+                Ok((
+                    Hit {
+                        project,
+                        note: r.get(0)?,
+                        revision: r.get(1)?,
+                        title: r.get(2)?,
+                        snippet: String::new(),
+                        source: r.get(4)?,
+                        approved_ms: r.get(5)?,
+                        source_system: r.get(6)?,
+                        source_id: r.get(7)?,
+                        source_revision: r.get(8)?,
+                        source_project: r.get(9)?,
+                        ranking,
+                        vector_profile: model.map(|m| m.digest.clone()),
+                    },
+                    body,
+                ))
             })
             .optional()?
         {
-            if let Some(snippet) = snippets.remove(&id).filter(|s| !s.is_empty()) {
-                hit.snippet = snippet;
-            }
+            hit.snippet = query_snippet(&body, &snippet_terms);
             hits.push(hit);
         }
     }
@@ -660,9 +1007,12 @@ mod tests {
     fn test_db() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE note_revisions (
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE projects (id INTEGER PRIMARY KEY);
+             INSERT INTO projects(id) VALUES(1),(2),(3);
+             CREATE TABLE note_revisions (
                 proposal INTEGER PRIMARY KEY,
-                project INTEGER NOT NULL,
+                project INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                 note INTEGER NOT NULL,
                 revision INTEGER NOT NULL,
                 title TEXT NOT NULL,
@@ -674,13 +1024,21 @@ mod tests {
                 proposed_ms INTEGER NOT NULL,
                 approved_by TEXT NOT NULL,
                 approved_ms INTEGER NOT NULL,
+                archived_ms INTEGER,
                 UNIQUE(project, note, revision)
             );
+            CREATE TABLE note_vectors (
+                proposal INTEGER PRIMARY KEY REFERENCES note_revisions(proposal) ON DELETE CASCADE,
+                model TEXT NOT NULL,
+                vector BLOB NOT NULL
+            );
             CREATE VIEW current_project_notes AS
-                SELECT r.* FROM note_revisions r WHERE NOT EXISTS (
+                SELECT r.* FROM note_revisions r
+                WHERE r.archived_ms IS NULL
+                  AND NOT EXISTS (
                     SELECT 1 FROM note_revisions newer WHERE newer.project = r.project
                     AND newer.note = r.note AND newer.revision > r.revision
-                );",
+                  );",
         )
         .unwrap();
         prepare_search(&db).unwrap();
@@ -702,6 +1060,179 @@ mod tests {
             params![proposal, project, note, revision, title, body],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn explain_query_plan_scans_note_fts_first_never_note_revisions() {
+        let db = test_db();
+        for i in 1..=250 {
+            insert_note(
+                &db,
+                i,
+                1,
+                i,
+                1,
+                &format!("Note {i}"),
+                &format!("Body content for note {i} mentioning turbine maintenance"),
+            );
+        }
+        db.execute_batch("ANALYZE note_revisions;").unwrap();
+
+        let explain_sql = format!("EXPLAIN QUERY PLAN {FTS_QUERY_SQL}");
+        let mut stmt = db.prepare(&explain_sql).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(params!["\"turbine\"", 1_i64, 200_i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let joined = details.join(" | ");
+
+        // Must scan note_fts via VIRTUAL TABLE INDEX inside MATERIALIZED CTE first.
+        let fts_idx = details
+            .iter()
+            .position(|d| d.contains("note_fts") && d.contains("VIRTUAL TABLE INDEX"))
+            .unwrap_or_else(|| panic!("expected note_fts VIRTUAL TABLE INDEX scan, got: {joined}"));
+
+        // Must look up note_revisions (alias r) by INTEGER PRIMARY KEY, AFTER note_fts.
+        let pk_idx = details
+            .iter()
+            .position(|d| d.contains("USING INTEGER PRIMARY KEY"))
+            .unwrap_or_else(|| panic!("expected INTEGER PRIMARY KEY lookup on note_revisions, got: {joined}"));
+        assert!(
+            fts_idx < pk_idx,
+            "note_fts must be scanned before note_revisions lookup, got: {joined}"
+        );
+
+        // Must NEVER scan note_revisions or current_project_notes as an outer table scan.
+        for d in &details {
+            assert!(
+                !d.starts_with("SCAN r") && !d.starts_with("SCAN note_revisions"),
+                "unexpected outer scan on note_revisions in plan: {joined}"
+            );
+            assert!(
+                !d.contains("current_project_notes"),
+                "FTS path must not evaluate correlated current_project_notes view: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_content_fts_has_no_content_shadow_table() {
+        let db = test_db();
+        insert_note(&db, 1, 1, 1, 1, "Storage hygiene", "External content body text");
+        let has_content_shadow: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'note_fts_content')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !has_content_shadow,
+            "external-content FTS5 must not create note_fts_content shadow table"
+        );
+    }
+
+    #[test]
+    fn polish_diacritics_match_bidirectionally_with_remove_diacritics_2() {
+        let db = test_db();
+        insert_note(
+            &db,
+            1,
+            1,
+            10,
+            1,
+            "Zgłoszenia serwisowe",
+            "Rejestr zgłoszeń i procedury zmiany hasła dla zespołu w Łodzi.",
+        );
+        insert_note(
+            &db,
+            2,
+            1,
+            11,
+            1,
+            "Krótki przewodnik",
+            "Instrukcja obsługi sprzętu oraz główne założenia projektu.",
+        );
+
+        // ASCII query matches Polish diacritics including barred `ł` (`hasło`/`hasła` <-> `hasla`, `zgłoszenia` <-> `zgloszenia`, `Łodzi` <-> `lodzi`).
+        for (query, expected_note) in [
+            ("zgloszenia", 10),
+            ("zgłoszenia", 10),
+            ("hasla", 10),
+            ("hasła", 10),
+            ("lodzi", 10),
+            ("Łodzi", 10),
+            ("zalozenia", 11),
+            ("założenia", 11),
+            ("obslugi", 11),
+        ] {
+            let hits = search(&db, 1, query, None).unwrap();
+            assert!(
+                !hits.is_empty() && hits[0].note == expected_note,
+                "Polish diacritic query '{query}' expected note {expected_note}, got: {:?}",
+                hits.iter().map(|h| h.note).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn compound_id_matches_exact_and_subparts() {
+        let db = test_db();
+        insert_note(
+            &db,
+            1,
+            1,
+            100,
+            1,
+            "OVH host vps-98fe3bb4",
+            "Primary production host vps-98fe3bb4 running Debian.",
+        );
+        insert_note(
+            &db,
+            2,
+            1,
+            101,
+            1,
+            "Incident report",
+            "Restarted OVH VPS container with id 98fe3bb4 after kernel upgrade.",
+        );
+        insert_note(
+            &db,
+            3,
+            1,
+            102,
+            1,
+            "Backup ledger",
+            "Snapshot taken from node 98fe3bb4 overnight.",
+        );
+        insert_note(
+            &db,
+            4,
+            1,
+            103,
+            1,
+            "VPS checklist",
+            "Generic checklist for provisioning a fresh VPS instance.",
+        );
+
+        let hits = search(&db, 1, "vps-98fe3bb4", None).unwrap();
+        let notes: Vec<i64> = hits.iter().map(|h| h.note).collect();
+        assert_eq!(notes[0], 100, "exact compound ID must rank #1: {notes:?}");
+        assert_eq!(
+            notes[1], 101,
+            "note matching both subparts 'vps' and '98fe3bb4' must rank #2: {notes:?}"
+        );
+        assert!(notes.contains(&102), "expected subpart match 102: {notes:?}");
+        assert!(notes.contains(&103), "expected subpart match 103: {notes:?}");
+
+        // Querying by subpart alone matches all notes containing that subpart.
+        let sub_hits = search(&db, 1, "98fe3bb4", None).unwrap();
+        let sub_notes: Vec<i64> = sub_hits.iter().map(|h| h.note).collect();
+        assert!(sub_notes.contains(&100));
+        assert!(sub_notes.contains(&101));
+        assert!(sub_notes.contains(&102));
+        assert!(!sub_notes.contains(&103));
     }
 
     #[test]
@@ -808,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_project_isolation_strictly_isolates_scopes() {
+    fn multi_project_isolation_strictly_isolates_scopes_even_under_saturation() {
         let db = test_db();
         insert_note(
             &db,
@@ -851,6 +1382,33 @@ mod tests {
         assert!(!p2_notes.contains(&10));
 
         assert!(search(&db, 3, "D-KELM", None).unwrap().is_empty());
+
+        // Saturate global top-200 in project 1 and verify project 2 still finds its match.
+        for i in 100..350 {
+            insert_note(
+                &db,
+                i,
+                1,
+                i,
+                1,
+                "Docker Docker Docker",
+                "Docker deployment guide in shared project.",
+            );
+        }
+        insert_note(
+            &db,
+            400,
+            2,
+            400,
+            1,
+            "Personal note",
+            "Notes about docker compose on home lab.",
+        );
+        let p2_docker = search(&db, 2, "docker", None).unwrap();
+        assert_eq!(
+            p2_docker.iter().map(|h| h.note).collect::<Vec<_>>(),
+            vec![400]
+        );
     }
 
     #[test]

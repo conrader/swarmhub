@@ -6,10 +6,12 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::header,
-    routing::get,
+    routing::{get, post},
 };
+
+const BULK_IMPORT_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
 pub(crate) fn routes() -> Router<Workspace> {
     Router::new()
@@ -24,7 +26,12 @@ pub(crate) fn routes() -> Router<Workspace> {
         )
         .route("/api/library/note-projects", get(project_list))
         .route("/api/projects/{id}/notes", get(search))
+        .route(
+            "/api/projects/{id}/notes/import",
+            post(import_notes).layer(DefaultBodyLimit::max(BULK_IMPORT_BODY_LIMIT)),
+        )
         .route("/api/projects/{id}/notes/{note}", get(read))
+        .route("/api/projects/{id}/notes/{note}/archive", post(archive))
         .route("/api/projects/{id}/note-proposals", get(drafts))
         .route(
             "/api/projects/{id}/note-proposals/{proposal}",
@@ -120,6 +127,8 @@ async fn search(
 #[derive(Deserialize)]
 struct Version {
     revision: Option<i64>,
+    #[serde(default)]
+    include_archived: bool,
 }
 async fn read(
     State(w): State<Workspace>,
@@ -127,9 +136,55 @@ async fn read(
     Query(q): Query<Version>,
 ) -> Result<Json<Value>, ApiError> {
     in_project(&w, project, false, |db| {
-        super::get(db, project, note, q.revision)
+        super::get(db, project, note, q.revision, q.include_archived)
             .map_err(StoreError::from)?
             .ok_or(ApiError::NotFound)
+    })
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveInput {
+    #[serde(default = "default_true")]
+    archived: bool,
+}
+
+async fn archive(
+    State(w): State<Workspace>,
+    Path((project, note)): Path<(i64, i64)>,
+    Json(input): Json<ArchiveInput>,
+) -> Result<Json<Value>, ApiError> {
+    in_project(&w, project, true, |db| {
+        archive_note(db, project, note, input.archived, now())
+            .map_err(StoreError::from)?
+            .ok_or(ApiError::NotFound)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkImportRequest {
+    items: Vec<BulkImportItem>,
+}
+
+async fn import_notes(
+    State(w): State<Workspace>,
+    Path(project): Path<i64>,
+    Json(input): Json<BulkImportRequest>,
+) -> Result<Json<Value>, ApiError> {
+    in_project(&w, project, true, |db| {
+        bulk_import(db, project, &input.items, now())
+            .map_err(StoreError::from)?
+            .map_err(|err| match err {
+                ImportError::Input(msg) => {
+                    Failure::Rejected("invalid_params".into(), msg).into()
+                }
+                ImportError::Conflict(msg) => ApiError::Conflict(msg),
+            })
     })
 }
 
@@ -190,11 +245,11 @@ async fn decide(
     in_project(&w, project, true, |db| {
         review(db, project, id, input.approve, now())
             .map_err(StoreError::from)?
-            .map_err(|why| {
-                if why == MISSING {
-                    ApiError::NotFound
-                } else {
-                    ApiError::Conflict(why)
+            .map_err(|why| match why {
+                ReviewError::Missing => ApiError::NotFound,
+                ReviewError::Conflict(msg) => ApiError::Conflict(msg),
+                ReviewError::SecretRejected(msg) => {
+                    Failure::Rejected("invalid_params".into(), msg).into()
                 }
             })
     })
