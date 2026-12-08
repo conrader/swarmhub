@@ -328,6 +328,38 @@ enum MeetingAudioChunker {
     }
 }
 
+struct MeetingInterruptionState: Equatable, Sendable {
+    private(set) var isManuallyPaused: Bool = false
+    private(set) var wasInterruptedWhileActive: Bool = false
+
+    mutating func beginManualPause() {
+        isManuallyPaused = true
+        wasInterruptedWhileActive = false
+    }
+
+    mutating func endManualPause() {
+        isManuallyPaused = false
+        wasInterruptedWhileActive = false
+    }
+
+    /// Returns `true` when an active, non-manually-paused capture was interrupted and should pause.
+    mutating func handleInterruptionBegan(isActivelyRecording: Bool) -> Bool {
+        guard isActivelyRecording, !isManuallyPaused else {
+            wasInterruptedWhileActive = false
+            return false
+        }
+        wasInterruptedWhileActive = true
+        return true
+    }
+
+    /// Returns `true` only when the interruption had paused an active capture and `.shouldResume` is set.
+    mutating func handleInterruptionEnded(shouldResume: Bool) -> Bool {
+        let shouldAttemptResume = wasInterruptedWhileActive && !isManuallyPaused && shouldResume
+        wasInterruptedWhileActive = false
+        return shouldAttemptResume
+    }
+}
+
 struct MeetingCaptureStopResult: Sendable {
     let sessionDirectory: URL
     let chunkURLs: [URL]
@@ -339,7 +371,8 @@ protocol MeetingAudioCaptureProviding: AnyObject {
     func startCapture(
         recordingsDirectory: URL,
         levelHandler: @escaping @MainActor (Float) -> Void,
-        interruptionHandler: @escaping @MainActor (Bool) -> Void
+        interruptionHandler: @escaping @MainActor (Bool) -> Void,
+        unexpectedStopHandler: @escaping @MainActor (String) -> Void
     ) async throws
     func pauseCapture()
     func resumeCapture() throws
@@ -351,16 +384,48 @@ protocol MeetingAudioCaptureProviding: AnyObject {
 /// iOS mono AAC (.m4a, 44.1 kHz, 64 kbps) voice/meeting recorder backed by `AVAudioSession (.playAndRecord)` + `AVAudioRecorder`.
 @MainActor
 final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
+    private final class RecorderDelegateProxy: NSObject, AVAudioRecorderDelegate, @unchecked Sendable {
+        var onUnexpectedFinish: (@MainActor @Sendable (Bool) -> Void)?
+        var onEncodeError: (@MainActor @Sendable (String?) -> Void)?
+
+        func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+            let callback = onUnexpectedFinish
+            Task { @MainActor in
+                callback?(flag)
+            }
+        }
+
+        func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+            let message = error?.localizedDescription
+            let callback = onEncodeError
+            Task { @MainActor in
+                callback?(message)
+            }
+        }
+    }
+
     private var recorder: AVAudioRecorder?
     private var sessionDirectory: URL?
     private var rawURL: URL?
     private var meterTask: Task<Void, Never>?
     private var interruptionObserver: NSObjectProtocol?
+    private var mediaServicesLostObserver: NSObjectProtocol?
+    private var mediaServicesResetObserver: NSObjectProtocol?
     private var levelHandler: (@MainActor (Float) -> Void)?
     private var interruptionHandler: (@MainActor (Bool) -> Void)?
+    private var unexpectedStopHandler: (@MainActor (String) -> Void)?
+    private var interruptionState = MeetingInterruptionState()
+    private var isStoppingOrCancelling = false
+    private let delegateProxy = RecorderDelegateProxy()
 
     deinit {
         if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = mediaServicesLostObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = mediaServicesResetObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         meterTask?.cancel()
@@ -369,12 +434,15 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
     func startCapture(
         recordingsDirectory: URL,
         levelHandler: @escaping @MainActor (Float) -> Void,
-        interruptionHandler: @escaping @MainActor (Bool) -> Void
+        interruptionHandler: @escaping @MainActor (Bool) -> Void,
+        unexpectedStopHandler: @escaping @MainActor (String) -> Void
     ) async throws {
         let granted = await AVAudioApplication.requestRecordPermission()
         guard granted else { throw MeetingAudioError.permissionDenied }
 
         cleanupObserversAndTasks()
+        interruptionState = MeetingInterruptionState()
+        isStoppingOrCancelling = false
 
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
@@ -394,7 +462,9 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
 
         let newRecorder = try AVAudioRecorder(url: fileURL, settings: settings)
         newRecorder.isMeteringEnabled = true
+        newRecorder.delegate = delegateProxy
         guard newRecorder.prepareToRecord(), newRecorder.record() else {
+            newRecorder.delegate = nil
             try? FileManager.default.removeItem(at: dir)
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
             throw MeetingAudioError.recorderStartFailed
@@ -405,14 +475,34 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
         self.rawURL = fileURL
         self.levelHandler = levelHandler
         self.interruptionHandler = interruptionHandler
+        self.unexpectedStopHandler = unexpectedStopHandler
+
+        delegateProxy.onUnexpectedFinish = { [weak self] successfully in
+            guard let self, !self.isStoppingOrCancelling else { return }
+            let notice = successfully
+                ? "Recording was stopped unexpectedly by iOS."
+                : "Recording stopped due to an audio session error."
+            self.unexpectedStopHandler?(notice)
+        }
+        delegateProxy.onEncodeError = { [weak self] message in
+            guard let self, !self.isStoppingOrCancelling else { return }
+            self.unexpectedStopHandler?(message ?? "Audio encoding error stopped recording.")
+        }
 
         installInterruptionObserver()
+        installMediaServicesObservers()
         startMetering()
     }
 
     func pauseCapture() {
-        guard let recorder, recorder.isRecording else { return }
-        recorder.pause()
+        interruptionState.beginManualPause()
+        pauseRecorderAndMetering()
+    }
+
+    private func pauseRecorderAndMetering() {
+        if let recorder, recorder.isRecording {
+            recorder.pause()
+        }
         meterTask?.cancel()
         meterTask = nil
         levelHandler?(0)
@@ -425,6 +515,7 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
         guard recorder.record() else {
             throw MeetingAudioError.recorderStartFailed
         }
+        interruptionState.endManualPause()
         startMetering()
     }
 
@@ -436,6 +527,8 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
         guard let recorder, let dir = sessionDirectory, let fileURL = rawURL else {
             throw MeetingAudioError.notRecording
         }
+        isStoppingOrCancelling = true
+        recorder.delegate = nil
         let recordedTime = recorder.currentTime
         cleanupObserversAndTasks()
         recorder.stop()
@@ -461,8 +554,10 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
     }
 
     func cancelCapture() {
+        isStoppingOrCancelling = true
         cleanupObserversAndTasks()
         if let recorder {
+            recorder.delegate = nil
             recorder.stop()
             recorder.deleteRecording()
         }
@@ -502,13 +597,21 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
                       let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
                 switch type {
                 case .began:
-                    self.pauseCapture()
-                    self.interruptionHandler?(true)
+                    let isActive = self.recorder?.isRecording == true
+                    if self.interruptionState.handleInterruptionBegan(isActivelyRecording: isActive) {
+                        self.pauseRecorderAndMetering()
+                        self.interruptionHandler?(true)
+                    }
                 case .ended:
                     let options = optionsRaw.map { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
-                    if options.contains(.shouldResume) {
-                        try? self.resumeCapture()
+                    guard self.interruptionState.handleInterruptionEnded(shouldResume: options.contains(.shouldResume)) else {
+                        return
+                    }
+                    do {
+                        try self.resumeCapture()
                         self.interruptionHandler?(false)
+                    } catch {
+                        // Do not emit resumed state change when resumeCapture() throws.
                     }
                 @unknown default:
                     break
@@ -517,12 +620,45 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
         }
     }
 
+    private func installMediaServicesObservers() {
+        mediaServicesLostObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereLostNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isStoppingOrCancelling, self.recorder != nil else { return }
+                self.unexpectedStopHandler?("Audio services were interrupted by iOS.")
+            }
+        }
+        mediaServicesResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isStoppingOrCancelling, self.recorder != nil else { return }
+                self.unexpectedStopHandler?("Audio services were reset by iOS.")
+            }
+        }
+    }
+
     private func cleanupObserversAndTasks() {
         meterTask?.cancel()
         meterTask = nil
+        delegateProxy.onUnexpectedFinish = nil
+        delegateProxy.onEncodeError = nil
         if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
             interruptionObserver = nil
+        }
+        if let observer = mediaServicesLostObserver {
+            NotificationCenter.default.removeObserver(observer)
+            mediaServicesLostObserver = nil
+        }
+        if let observer = mediaServicesResetObserver {
+            NotificationCenter.default.removeObserver(observer)
+            mediaServicesResetObserver = nil
         }
     }
 }

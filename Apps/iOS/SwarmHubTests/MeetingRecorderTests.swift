@@ -73,7 +73,8 @@ private final class MockMeetingCapture: MeetingAudioCaptureProviding {
     func startCapture(
         recordingsDirectory: URL,
         levelHandler: @escaping @MainActor (Float) -> Void,
-        interruptionHandler: @escaping @MainActor (Bool) -> Void
+        interruptionHandler: @escaping @MainActor (Bool) -> Void,
+        unexpectedStopHandler: @escaping @MainActor (String) -> Void
     ) async throws {
         if shouldFailStart { throw MeetingAudioError.permissionDenied }
         let dir = recordingsDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -81,8 +82,11 @@ private final class MockMeetingCapture: MeetingAudioCaptureProviding {
         let chunk = dir.appendingPathComponent("audio.m4a")
         try Data("fake-m4a-bytes".utf8).write(to: chunk)
         activeSessionDir = dir
+        self.unexpectedStopHandler = unexpectedStopHandler
         levelHandler(0.55)
     }
+
+    var unexpectedStopHandler: (@MainActor (String) -> Void)?
 
     func pauseCapture() { didPause = true }
     func resumeCapture() throws { didResume = true }
@@ -104,19 +108,33 @@ private final class MockMeetingCapture: MeetingAudioCaptureProviding {
 }
 
 private final class StubMeetingUploader: MeetingUploading, @unchecked Sendable {
+    var workspaceBaseURL: String? = "https://example.ts.net"
     var quoteResult: Double = 0.0125
+    var quoteHandler: (@Sendable () async -> Double)?
     var uploadResult: Result<MeetingUploadReceipt, Error> = .failure(WorkspaceAPI.Failure.unreachable("Offline"))
     var listResult: Result<[RecentMeetingItem], Error> = .success([])
     private(set) var quoteCalls = 0
-    private(set) var uploadCalls: [(MeetingUploadMetadata, [URL])] = []
+    private(set) var uploadCalls: [(MeetingUploadMetadata, [URL], String?)] = []
+
+    @MainActor
+    func currentWorkspaceBaseURL() -> String? {
+        workspaceBaseURL
+    }
 
     func quoteMeeting(durationSeconds: TimeInterval, engine: MeetingTranscriptionEngine, diarize: Bool) async -> Double {
         quoteCalls += 1
+        if let quoteHandler {
+            return await quoteHandler()
+        }
         return engine == .deAPI ? quoteResult : 0.0
     }
 
-    func uploadMeeting(metadata: MeetingUploadMetadata, chunkURLs: [URL]) async throws -> MeetingUploadReceipt {
-        uploadCalls.append((metadata, chunkURLs))
+    func uploadMeeting(
+        metadata: MeetingUploadMetadata,
+        chunkURLs: [URL],
+        expectedWorkspaceBaseURL: String?
+    ) async throws -> MeetingUploadReceipt {
+        uploadCalls.append((metadata, chunkURLs, expectedWorkspaceBaseURL))
         return try uploadResult.get()
     }
 
@@ -411,7 +429,7 @@ struct MeetingRecorderTests {
         )
 
         let storeA = PendingMeetingStore(rootDirectory: dir)
-        storeA.enqueue(item)
+        try storeA.enqueue(item)
 
         // Simulate app restart with fresh PendingMeetingStore instance.
         let storeB = PendingMeetingStore(rootDirectory: dir)
@@ -421,7 +439,7 @@ struct MeetingRecorderTests {
         #expect(restored.first?.metadata.visibility == .personal)
         #expect(restored.first?.lastError == "Offline")
 
-        storeB.remove(id: item.id)
+        try storeB.remove(id: item.id)
         storeB.cleanupRecordingFiles(for: item)
         #expect(storeB.loadAll().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: sessionDir.path))
@@ -584,5 +602,289 @@ struct MeetingRecorderTests {
         #expect(actionPlanPrompt.contains("m-recent"))
         #expect(actionPlanPrompt.contains("15m"))
         #expect(actionPlanPrompt.contains("action plan"))
+    }
+
+    @MainActor @Test func titleClampsByUnicodeScalarsAnd422PreservesAudioFiles() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 100 family emojis = 100 Swift Characters, but 700 Unicode scalars -> must clamp to <= 160 scalars.
+        let multiScalarTitle = String(repeating: "👨‍👩‍👧‍👦", count: 100)
+        #expect(multiScalarTitle.count == 100)
+        #expect(multiScalarTitle.unicodeScalars.count > 160)
+        let resolved = MeetingRecorderController.resolvedTitle(multiScalarTitle, startedAt: .now)
+        #expect(resolved.unicodeScalars.count <= 160)
+
+        let capture = MockMeetingCapture()
+        let uploader = StubMeetingUploader()
+        uploader.uploadResult = .failure(WorkspaceAPI.Failure.http(422, "Invalid title"))
+
+        let controller = MeetingRecorderController(
+            capture: capture,
+            uploader: uploader,
+            recordingsDirectory: dir
+        )
+        controller.meetingTitle = "Bad Metadata"
+
+        await controller.startRecording()
+        await controller.stopRecording()
+
+        // HTTP 422 must NEVER delete the pending item or its audio files.
+        #expect(controller.pendingUploads.count == 1)
+        let pending = try #require(controller.pendingUploads.first)
+        #expect(pending.lastError?.contains("Invalid title") == true)
+        for path in pending.chunkPaths {
+            #expect(FileManager.default.fileExists(atPath: path), "Audio file must be preserved on HTTP 422")
+        }
+        if case .failed(let msg) = controller.state {
+            #expect(msg.contains("Invalid title"))
+        } else {
+            Issue.record("Expected failed state on HTTP 422")
+        }
+
+        // User edits metadata and retries -> succeeds.
+        controller.updatePendingMetadata(
+            id: pending.id,
+            title: "Fixed Title",
+            visibility: .work,
+            engine: .local,
+            diarize: false
+        )
+        uploader.uploadResult = .success(makeSampleReceipt(title: "Fixed Title"))
+        await controller.retryPendingUploads()
+        #expect(controller.pendingUploads.isEmpty)
+        #expect(controller.lastReceipt?.title == "Fixed Title")
+    }
+
+    @MainActor @Test func workspaceBindingBlocksSilentCrossWorkspaceUpload() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let capture = MockMeetingCapture()
+        let uploader = StubMeetingUploader()
+        uploader.workspaceBaseURL = "https://workspace-a.ts.net"
+        uploader.uploadResult = .failure(WorkspaceAPI.Failure.unreachable("Offline"))
+
+        let controller = MeetingRecorderController(
+            capture: capture,
+            uploader: uploader,
+            recordingsDirectory: dir
+        )
+        controller.meetingTitle = "Workspace A Recording"
+        await controller.startRecording()
+        await controller.stopRecording()
+
+        #expect(controller.pendingUploads.count == 1)
+        #expect(controller.pendingUploads[0].workspaceBaseURL == "https://workspace-a.ts.net")
+
+        // Switch paired workspace to Workspace B -> silent/auto retry must NOT upload.
+        uploader.workspaceBaseURL = "https://workspace-b.ts.net"
+        uploader.uploadResult = .success(makeSampleReceipt(title: "Workspace A Recording"))
+        let priorUploadCount = uploader.uploadCalls.count
+
+        await controller.retryPendingUploads()
+        #expect(uploader.uploadCalls.count == priorUploadCount, "Must never silently upload workspace A recording to workspace B")
+        #expect(controller.pendingUploads.count == 1)
+        #expect(controller.isWorkspaceMismatch(controller.pendingUploads[0]))
+
+        // Direct HerdrMeetingUploadClient also rejects mismatched workspace.
+        let apiB = WorkspaceAPI(base: URL(string: "https://workspace-b.ts.net")!, token: "tok")
+        let client = HerdrMeetingUploadClient { apiB }
+        do {
+            _ = try await client.uploadMeeting(
+                metadata: controller.pendingUploads[0].metadata,
+                chunkURLs: controller.pendingUploads[0].chunkPaths.map { URL(fileURLWithPath: $0) },
+                expectedWorkspaceBaseURL: "https://workspace-a.ts.net"
+            )
+            Issue.record("Expected workspaceMismatch error")
+        } catch let error as MeetingUploadError {
+            if case .workspaceMismatch = error {} else {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
+
+        // Explicit user confirmation binds and uploads to Workspace B.
+        await controller.bindAndRetryPendingUpload(controller.pendingUploads[0])
+        #expect(uploader.uploadCalls.count == priorUploadCount + 1)
+        #expect(controller.pendingUploads.isEmpty)
+    }
+
+    @Test func manualPauseIsPreservedAcrossAudioInterruptions() {
+        var tracker = MeetingInterruptionState()
+
+        // Active capture interrupted -> pauses and resumes on .shouldResume.
+        #expect(tracker.handleInterruptionBegan(isActivelyRecording: true) == true)
+        #expect(tracker.wasInterruptedWhileActive == true)
+        #expect(tracker.handleInterruptionEnded(shouldResume: true) == true)
+        #expect(tracker.wasInterruptedWhileActive == false)
+
+        // Manually paused capture interrupted -> never resumes on .shouldResume.
+        tracker.beginManualPause()
+        #expect(tracker.handleInterruptionBegan(isActivelyRecording: false) == false)
+        #expect(tracker.wasInterruptedWhileActive == false)
+        #expect(tracker.handleInterruptionEnded(shouldResume: true) == false)
+        #expect(tracker.isManuallyPaused == true)
+
+        // Even if interruption ended without .shouldResume, active capture stays paused.
+        tracker.endManualPause()
+        #expect(tracker.handleInterruptionBegan(isActivelyRecording: true) == true)
+        #expect(tracker.handleInterruptionEnded(shouldResume: false) == false)
+    }
+
+    @MainActor @Test func paidRetryMarksBusyBeforeQuoteAndIgnoresStaleQuote() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sessionDir = dir.appendingPathComponent("session-paid", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        let audioURL = sessionDir.appendingPathComponent("audio.m4a")
+        try Data("fake-audio".utf8).write(to: audioURL)
+
+        let capture = MockMeetingCapture()
+        let uploader = StubMeetingUploader()
+        let controller = MeetingRecorderController(
+            capture: capture,
+            uploader: uploader,
+            recordingsDirectory: dir
+        )
+
+        let meta = MeetingUploadMetadata(
+            title: "Paid Retry",
+            mode: .offline,
+            visibility: .work,
+            engine: .deAPI,
+            sourceApp: "SwarmHub-iOS",
+            durationSeconds: 120,
+            startedAt: "2026-12-08T11:00:00Z",
+            language: nil,
+            diarize: true,
+            participants: ["Konrad"],
+            micOnlyFallback: false,
+            clientTranscript: nil
+        )
+        let pending = MeetingPendingUpload(
+            metadata: meta,
+            chunkPaths: [audioURL.path],
+            sessionDirectoryPath: sessionDir.path,
+            workspaceBaseURL: uploader.workspaceBaseURL
+        )
+        try controller.pendingStore.enqueue(pending)
+        controller.reloadPendingFromDisk()
+
+        var observedBusyDuringQuote = false
+        uploader.quoteHandler = { [weak controller] in
+            await MainActor.run {
+                observedBusyDuringQuote = controller?.state == .processing(.quoting)
+                // Concurrent startRecording must be blocked while quoting.
+            }
+            await controller?.startRecording()
+            try? await Task.sleep(for: .milliseconds(20))
+            return 0.042
+        }
+
+        await controller.retryPendingUpload(pending)
+        #expect(observedBusyDuringQuote)
+        #expect(controller.state == .processing(.awaitingUploadConfirmation(estimatedUSD: 0.042)))
+    }
+
+    @Test func multipartBodyPreCheckRejectsPayloadsOver128MiBWithoutAllocating() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let oversizedURL = dir.appendingPathComponent("huge.m4a")
+        FileManager.default.createFile(atPath: oversizedURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: oversizedURL)
+        try handle.truncate(atOffset: UInt64(HerdrMeetingUploadClient.maxMultipartBytes) + 1024)
+        try handle.close()
+
+        let meta = MeetingUploadMetadata(
+            title: "Huge Recording",
+            mode: .offline,
+            visibility: .work,
+            engine: .local,
+            sourceApp: "SwarmHub-iOS",
+            durationSeconds: 7200,
+            startedAt: "2026-12-08T11:00:00Z",
+            language: nil,
+            diarize: false,
+            participants: ["Konrad"],
+            micOnlyFallback: false,
+            clientTranscript: nil
+        )
+
+        do {
+            _ = try HerdrMeetingUploadClient.buildMultipartBody(
+                metadata: meta,
+                chunkURLs: [oversizedURL],
+                boundary: "Boundary128"
+            )
+            Issue.record("Expected payloadTooLarge error")
+        } catch let error as MeetingUploadError {
+            if case .payloadTooLarge(let actual, let max) = error {
+                #expect(actual > max)
+                #expect(max == HerdrMeetingUploadClient.maxMultipartBytes)
+            } else {
+                Issue.record("Unexpected error: \(error)")
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: oversizedURL.path), "Local audio file must remain intact")
+    }
+
+    @MainActor @Test func persistenceFailurePropagatesAndDoesNotClaimSavedOffline() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Place a directory at `pending-uploads.json` so atomic write fails with an error.
+        let blockingManifest = dir.appendingPathComponent("pending-uploads.json", isDirectory: true)
+        try FileManager.default.createDirectory(at: blockingManifest, withIntermediateDirectories: true)
+
+        let store = PendingMeetingStore(rootDirectory: dir)
+        let meta = MeetingUploadMetadata(
+            title: "Unwritable",
+            mode: .offline,
+            visibility: .work,
+            engine: .local,
+            sourceApp: "SwarmHub-iOS",
+            durationSeconds: 10,
+            startedAt: "2026-12-08T11:00:00Z",
+            language: nil,
+            diarize: false,
+            participants: ["Konrad"],
+            micOnlyFallback: false,
+            clientTranscript: nil
+        )
+        let item = MeetingPendingUpload(metadata: meta, chunkPaths: ["/tmp/missing.m4a"])
+
+        #expect(throws: (any Error).self) {
+            try store.enqueue(item)
+        }
+
+        // Also verify controller surfaces persistence error when manifest write fails during upload failure handling.
+        let controllerDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: controllerDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: controllerDir) }
+
+        let capture = MockMeetingCapture()
+        let uploader = StubMeetingUploader()
+        let controller = MeetingRecorderController(
+            capture: capture,
+            uploader: uploader,
+            recordingsDirectory: controllerDir
+        )
+        await controller.startRecording()
+        // Block manifest writes before stopping.
+        try FileManager.default.createDirectory(
+            at: controllerDir.appendingPathComponent("pending-uploads.json", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        await controller.stopRecording()
+
+        if case .failed(let msg) = controller.state {
+            #expect(!msg.contains("Saved offline for retry"), "Must not claim Saved offline for retry when manifest write failed: \(msg)")
+        } else {
+            Issue.record("Expected failed state when manifest write failed")
+        }
     }
 }

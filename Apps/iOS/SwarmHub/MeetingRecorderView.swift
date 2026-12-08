@@ -48,6 +48,8 @@ struct MeetingRecorderSheet: View {
     @State private var showsFileImporter = false
     @State private var selectedBotID: String = ""
     @State private var handoffError: String?
+    @State private var pendingRebindItem: MeetingPendingUpload?
+    @State private var editingPendingItem: MeetingPendingUpload?
 
     private var recorder: MeetingRecorderController { store.meetingRecorder }
 
@@ -124,6 +126,40 @@ struct MeetingRecorderSheet: View {
             .task(id: connection) {
                 if store.connected {
                     await recorder.refreshRecentMeetings()
+                }
+            }
+            .confirmationDialog(
+                "Upload to Current Workspace?",
+                isPresented: Binding(
+                    get: { pendingRebindItem != nil },
+                    set: { if !$0 { pendingRebindItem = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingRebindItem
+            ) { item in
+                Button("Bind & Upload to \(currentWorkspaceDisplayName)") {
+                    pendingRebindItem = nil
+                    Task { await recorder.bindAndRetryPendingUpload(item) }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingRebindItem = nil
+                }
+            } message: { item in
+                if let expected = item.workspaceBaseURL {
+                    Text("\"\(item.metadata.title)\" was recorded for \(MeetingWorkspaceIdentity.displayName(for: expected)). Upload it to \(currentWorkspaceDisplayName) instead?")
+                } else {
+                    Text("\"\(item.metadata.title)\" was recorded while unpaired. Bind and upload it to \(currentWorkspaceDisplayName)?")
+                }
+            }
+            .sheet(item: $editingPendingItem) { item in
+                PendingMetadataEditorSheet(item: item) { title, visibility, engine, diarize in
+                    recorder.updatePendingMetadata(
+                        id: item.id,
+                        title: title,
+                        visibility: visibility,
+                        engine: engine,
+                        diarize: diarize
+                    )
                 }
             }
         }
@@ -394,6 +430,7 @@ struct MeetingRecorderSheet: View {
     private var pendingUploadsSection: some View {
         Section {
             ForEach(recorder.pendingUploads) { item in
+                let isMismatch = recorder.isWorkspaceMismatch(item)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -403,20 +440,41 @@ struct MeetingRecorderSheet: View {
                             Text(pendingSubtitle(for: item))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            Text(workspaceBindingLabel(for: item, isMismatch: isMismatch))
+                                .font(.caption2)
+                                .foregroundStyle(isMismatch ? .orange : .secondary)
                         }
                         Spacer()
-                        Button("Retry") {
-                            Task { await recorder.retryPendingUpload(item) }
+                        HStack(spacing: 6) {
+                            Button("Edit") {
+                                editingPendingItem = item
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(recorder.state.isBusy)
+
+                            if isMismatch {
+                                Button("Upload Here…") {
+                                    pendingRebindItem = item
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(recorder.state.isBusy)
+                            } else {
+                                Button("Retry") {
+                                    Task { await recorder.retryPendingUpload(item) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(recorder.state.isBusy)
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(recorder.state.isBusy)
                     }
                     if let error = item.lastError, !error.isEmpty {
                         Text(error)
                             .font(.caption2)
                             .foregroundStyle(.orange)
-                            .lineLimit(2)
+                            .lineLimit(3)
                     }
                 }
                 .padding(.vertical, 2)
@@ -588,6 +646,21 @@ struct MeetingRecorderSheet: View {
         }
     }
 
+    private var currentWorkspaceDisplayName: String {
+        if let key = recorder.currentWorkspaceBaseURL {
+            return MeetingWorkspaceIdentity.displayName(for: key)
+        }
+        return "current workspace"
+    }
+
+    private func workspaceBindingLabel(for item: MeetingPendingUpload, isMismatch: Bool) -> String {
+        if let workspace = item.workspaceBaseURL {
+            let name = MeetingWorkspaceIdentity.displayName(for: workspace)
+            return isMismatch ? "Bound to \(name) (different workspace)" : "Workspace: \(name)"
+        }
+        return isMismatch ? "Unbound (recorded offline) — confirm destination" : "Workspace: unbound (recorded offline)"
+    }
+
     private func pendingSubtitle(for item: MeetingPendingUpload) -> String {
         let dur = MeetingTimeFormatter.compactDuration(item.metadata.durationSeconds)
         let chunks = item.chunkPaths.count
@@ -644,6 +717,67 @@ private struct MeetingLevelMeterView: View {
                 }
             }
             .frame(height: 6)
+        }
+    }
+}
+
+private struct PendingMetadataEditorSheet: View {
+    let item: MeetingPendingUpload
+    let onSave: (String, MeetingVisibility, MeetingTranscriptionEngine, Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var visibility: MeetingVisibility
+    @State private var engine: MeetingTranscriptionEngine
+    @State private var diarize: Bool
+
+    init(
+        item: MeetingPendingUpload,
+        onSave: @escaping (String, MeetingVisibility, MeetingTranscriptionEngine, Bool) -> Void
+    ) {
+        self.item = item
+        self.onSave = onSave
+        _title = State(initialValue: item.metadata.title)
+        _visibility = State(initialValue: item.metadata.visibility)
+        _engine = State(initialValue: item.metadata.engine)
+        _diarize = State(initialValue: item.metadata.diarize)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Title (max \(MeetingUploadMetadata.maxTitleUnicodeScalars) scalars)") {
+                    TextField("Meeting title", text: $title)
+                }
+                Section("Destination & Transcription") {
+                    Picker("Visibility", selection: $visibility) {
+                        ForEach(MeetingVisibility.allCases) { v in
+                            Text(v.label).tag(v)
+                        }
+                    }
+                    Picker("Engine", selection: $engine) {
+                        ForEach(MeetingTranscriptionEngine.allCases) { e in
+                            Text(e.shortLabel).tag(e)
+                        }
+                    }
+                    if engine == .deAPI {
+                        Toggle("Diarize", isOn: $diarize)
+                    }
+                }
+            }
+            .navigationTitle("Edit Recording")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(title, visibility, engine, diarize)
+                        dismiss()
+                    }
+                }
+            }
         }
     }
 }

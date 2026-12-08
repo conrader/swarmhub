@@ -1,6 +1,32 @@
 import Foundation
 
+enum MeetingUploadError: LocalizedError, Equatable {
+    case payloadTooLarge(actualBytes: Int64, maxBytes: Int64)
+    case workspaceMismatch(expected: String, actual: String)
+    case workspaceNotPaired
+
+    var errorDescription: String? {
+        switch self {
+        case .payloadTooLarge(let actualBytes, let maxBytes):
+            let actualMiB = Double(actualBytes) / (1024 * 1024)
+            let maxMiB = maxBytes / (1024 * 1024)
+            return String(
+                format: "Recording is %.1f MiB, which exceeds the %lld MiB server upload limit. Your local audio files were kept.",
+                actualMiB,
+                maxMiB
+            )
+        case .workspaceMismatch(let expected, let actual):
+            return "Recording belongs to \(MeetingWorkspaceIdentity.displayName(for: expected)), not the currently paired workspace (\(MeetingWorkspaceIdentity.displayName(for: actual)))."
+        case .workspaceNotPaired:
+            return "Connect to your SwarmHub server first."
+        }
+    }
+}
+
 protocol MeetingUploading: Sendable {
+    @MainActor
+    func currentWorkspaceBaseURL() -> String?
+
     func quoteMeeting(
         durationSeconds: TimeInterval,
         engine: MeetingTranscriptionEngine,
@@ -9,16 +35,34 @@ protocol MeetingUploading: Sendable {
 
     func uploadMeeting(
         metadata: MeetingUploadMetadata,
-        chunkURLs: [URL]
+        chunkURLs: [URL],
+        expectedWorkspaceBaseURL: String?
     ) async throws -> MeetingUploadReceipt
 
     func listMeetings() async throws -> [RecentMeetingItem]
 }
 
+extension MeetingUploading {
+    func uploadMeeting(
+        metadata: MeetingUploadMetadata,
+        chunkURLs: [URL]
+    ) async throws -> MeetingUploadReceipt {
+        try await uploadMeeting(metadata: metadata, chunkURLs: chunkURLs, expectedWorkspaceBaseURL: nil)
+    }
+}
+
 /// Multipart upload, quote, and recent meetings client targeting `HerdrWorkspace`
 /// (`/api/meetings/upload`, `/api/meetings/quote`, `/api/meetings`).
 struct HerdrMeetingUploadClient: MeetingUploading, Sendable {
+    /// Matches HerdrWorkspace's 128 MiB multipart body ceiling.
+    static let maxMultipartBytes: Int64 = 128 * 1024 * 1024
+
     let apiProvider: @Sendable @MainActor () -> WorkspaceAPI?
+
+    @MainActor
+    func currentWorkspaceBaseURL() -> String? {
+        apiProvider().map { MeetingWorkspaceIdentity.key(for: $0.base) }
+    }
 
     func quoteMeeting(
         durationSeconds: TimeInterval,
@@ -52,10 +96,15 @@ struct HerdrMeetingUploadClient: MeetingUploading, Sendable {
 
     func uploadMeeting(
         metadata: MeetingUploadMetadata,
-        chunkURLs: [URL]
+        chunkURLs: [URL],
+        expectedWorkspaceBaseURL: String? = nil
     ) async throws -> MeetingUploadReceipt {
         guard let api = await apiProvider() else {
             throw WorkspaceAPI.Failure.unreachable("Connect to your SwarmHub server first.")
+        }
+        let actualWorkspace = MeetingWorkspaceIdentity.key(for: api.base)
+        if let expectedWorkspaceBaseURL, !expectedWorkspaceBaseURL.isEmpty, expectedWorkspaceBaseURL != actualWorkspace {
+            throw MeetingUploadError.workspaceMismatch(expected: expectedWorkspaceBaseURL, actual: actualWorkspace)
         }
         let boundary = "SwarmHubMeeting-\(UUID().uuidString)"
         let body = try Self.buildMultipartBody(metadata: metadata, chunkURLs: chunkURLs, boundary: boundary)
@@ -76,31 +125,62 @@ struct HerdrMeetingUploadClient: MeetingUploading, Sendable {
     static func buildMultipartBody(
         metadata: MeetingUploadMetadata,
         chunkURLs: [URL],
-        boundary: String
+        boundary: String,
+        maxBytes: Int64 = HerdrMeetingUploadClient.maxMultipartBytes
     ) throws -> Data {
         let metaData = try JSONEncoder().encode(metadata)
-        var out = Data()
-        func append(_ s: String) { out.append(Data(s.utf8)) }
+        let metaHeader = Data(
+            ("--\(boundary)\r\n" +
+             "Content-Disposition: form-data; name=\"meta\"\r\n" +
+             "Content-Type: application/json; charset=utf-8\r\n\r\n").utf8
+        )
+        let crlf = Data("\r\n".utf8)
+        let closing = Data("--\(boundary)--\r\n".utf8)
 
-        append("--\(boundary)\r\n")
-        append("Content-Disposition: form-data; name=\"meta\"\r\n")
-        append("Content-Type: application/json; charset=utf-8\r\n\r\n")
-        out.append(metaData)
-        append("\r\n")
+        struct PlannedChunk {
+            let url: URL
+            let header: Data
+            let fileBytes: Int64
+        }
 
+        let fm = FileManager.default
+        var plannedChunks: [PlannedChunk] = []
+        plannedChunks.reserveCapacity(chunkURLs.count)
+
+        var totalBytes: Int64 = Int64(metaHeader.count + metaData.count + crlf.count + closing.count)
         for (index, url) in chunkURLs.enumerated() {
-            let data = try Data(contentsOf: url)
+            let attrs = try fm.attributesOfItem(atPath: url.path)
+            let fileBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
             let fieldName = index == 0 ? "audio" : "audio_\(index)"
             let rawName = url.lastPathComponent.isEmpty ? "audio-\(index + 1).m4a" : url.lastPathComponent
             let filename = sanitizeFilename(rawName)
-            append("--\(boundary)\r\n")
-            append("Content-Disposition: form-data; name=\"\(fieldName)\"; filename=\"\(filename)\"\r\n")
-            append("Content-Type: audio/mp4\r\n\r\n")
-            out.append(data)
-            append("\r\n")
+            let header = Data(
+                ("--\(boundary)\r\n" +
+                 "Content-Disposition: form-data; name=\"\(fieldName)\"; filename=\"\(filename)\"\r\n" +
+                 "Content-Type: audio/mp4\r\n\r\n").utf8
+            )
+            totalBytes += Int64(header.count) + fileBytes + Int64(crlf.count)
+            plannedChunks.append(PlannedChunk(url: url, header: header, fileBytes: fileBytes))
         }
 
-        append("--\(boundary)--\r\n")
+        if totalBytes > maxBytes {
+            throw MeetingUploadError.payloadTooLarge(actualBytes: totalBytes, maxBytes: maxBytes)
+        }
+
+        var out = Data()
+        out.reserveCapacity(Int(totalBytes))
+        out.append(metaHeader)
+        out.append(metaData)
+        out.append(crlf)
+
+        for chunk in plannedChunks {
+            let data = try Data(contentsOf: chunk.url)
+            out.append(chunk.header)
+            out.append(data)
+            out.append(crlf)
+        }
+
+        out.append(closing)
         return out
     }
 
@@ -136,22 +216,22 @@ final class PendingMeetingStore: @unchecked Sendable {
         lock.withLock { loadAllUnlocked() }
     }
 
-    func saveAll(_ items: [MeetingPendingUpload]) {
-        lock.withLock { saveAllUnlocked(items) }
+    func saveAll(_ items: [MeetingPendingUpload]) throws {
+        try lock.withLock { try saveAllUnlocked(items) }
     }
 
-    func enqueue(_ item: MeetingPendingUpload) {
-        lock.withLock {
-            var current = loadAllUnlocked().filter { $0.id != item.id }
+    func enqueue(_ item: MeetingPendingUpload) throws {
+        try lock.withLock {
+            var current = try loadAllForMutationUnlocked().filter { $0.id != item.id }
             current.append(item)
-            saveAllUnlocked(current)
+            try saveAllUnlocked(current)
         }
     }
 
-    func remove(id: UUID) {
-        lock.withLock {
-            let remaining = loadAllUnlocked().filter { $0.id != id }
-            saveAllUnlocked(remaining)
+    func remove(id: UUID) throws {
+        try lock.withLock {
+            let remaining = try loadAllForMutationUnlocked().filter { $0.id != id }
+            try saveAllUnlocked(remaining)
         }
     }
 
@@ -184,13 +264,19 @@ final class PendingMeetingStore: @unchecked Sendable {
         return (try? JSONDecoder().decode([MeetingPendingUpload].self, from: data)) ?? []
     }
 
-    private func saveAllUnlocked(_ items: [MeetingPendingUpload]) {
-        try? FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+    private func loadAllForMutationUnlocked() throws -> [MeetingPendingUpload] {
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else { return [] }
+        let data = try Data(contentsOf: manifestURL)
+        return try JSONDecoder().decode([MeetingPendingUpload].self, from: data)
+    }
+
+    private func saveAllUnlocked(_ items: [MeetingPendingUpload]) throws {
+        try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         var dirURL = rootDirectory
         try? dirURL.setResourceValues(values)
-        guard let data = try? JSONEncoder().encode(items) else { return }
-        try? data.write(to: manifestURL, options: .atomic)
+        let data = try JSONEncoder().encode(items)
+        try data.write(to: manifestURL, options: .atomic)
     }
 }

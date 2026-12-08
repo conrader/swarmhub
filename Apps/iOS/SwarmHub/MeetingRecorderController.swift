@@ -25,6 +25,7 @@ final class MeetingRecorderController {
     @ObservationIgnored let pendingStore: PendingMeetingStore
     @ObservationIgnored private let now: () -> Date
     @ObservationIgnored private var timerTask: Task<Void, Never>?
+    @ObservationIgnored private var activeQuoteToken: UUID?
     @ObservationIgnored private var recordingStartedAt: Date?
     @ObservationIgnored private var activeSegmentStartedAt: Date?
     @ObservationIgnored private var accumulatedDuration: TimeInterval = 0
@@ -45,6 +46,12 @@ final class MeetingRecorderController {
     var isRecording: Bool { state.isRecording }
     var isPaused: Bool { state.isPaused }
     var formattedElapsed: String { MeetingTimeFormatter.format(elapsedSeconds) }
+    var currentWorkspaceBaseURL: String? { uploader.currentWorkspaceBaseURL() }
+
+    func isWorkspaceMismatch(_ item: MeetingPendingUpload) -> Bool {
+        guard let current = currentWorkspaceBaseURL else { return false }
+        return item.workspaceBaseURL != current
+    }
 
     var preUploadPriceText: String {
         guard engine == .deAPI else { return "$0.00 (local / server default)" }
@@ -65,6 +72,7 @@ final class MeetingRecorderController {
 
     func startRecording() async {
         guard !state.isBusy else { return }
+        activeQuoteToken = nil
         stagedPaidUpload = nil
         lastReceipt = nil
         micLevel = 0
@@ -90,6 +98,12 @@ final class MeetingRecorderController {
                         self.activeSegmentStartedAt = self.now()
                         self.state = .recording(startedAt: started, paused: false)
                         self.startTimer()
+                    }
+                },
+                unexpectedStopHandler: { [weak self] notice in
+                    guard let self else { return }
+                    Task { @MainActor [weak self] in
+                        await self?.handleUnexpectedCaptureStop(notice: notice)
                     }
                 }
             )
@@ -142,7 +156,7 @@ final class MeetingRecorderController {
             let stopResult = try await capture.stopCapture()
             let duration = max(stopResult.durationSeconds, fallbackDuration)
             elapsedSeconds = duration
-            let pending = enqueuePreparedRecording(
+            let pending = try enqueuePreparedRecording(
                 title: resolvedTitle,
                 startedAt: started,
                 durationSeconds: duration,
@@ -159,6 +173,7 @@ final class MeetingRecorderController {
     }
 
     func cancelRecording() async {
+        activeQuoteToken = nil
         stopTimer()
         capture.cancelCapture()
         recordingStartedAt = nil
@@ -173,6 +188,7 @@ final class MeetingRecorderController {
 
     func importAudioFile(from pickedURL: URL) async {
         guard !state.isBusy else { return }
+        activeQuoteToken = nil
         stagedPaidUpload = nil
         lastReceipt = nil
         let currentVisibility = visibility
@@ -199,7 +215,7 @@ final class MeetingRecorderController {
             let resolvedTitle = Self.resolvedImportedTitle(meetingTitle, fileStem: stem, importedAt: importedAt)
             elapsedSeconds = prepared.durationSeconds
 
-            let pending = enqueuePreparedRecording(
+            let pending = try enqueuePreparedRecording(
                 title: resolvedTitle,
                 startedAt: importedAt,
                 durationSeconds: prepared.durationSeconds,
@@ -211,7 +227,9 @@ final class MeetingRecorderController {
             )
             await finalizeAfterEnqueue(pending)
         } catch {
-            try? FileManager.default.removeItem(at: sessionDir)
+            if !FileManager.default.fileExists(atPath: sessionDir.path) || pendingStore.loadAll().allSatisfy({ $0.sessionDirectoryPath != sessionDir.path }) {
+                try? FileManager.default.removeItem(at: sessionDir)
+            }
             state = .failed(error.localizedDescription)
         }
     }
@@ -245,10 +263,16 @@ final class MeetingRecorderController {
             metadata: updatedMeta,
             chunkPaths: staged.chunkPaths,
             sessionDirectoryPath: staged.sessionDirectoryPath,
+            workspaceBaseURL: staged.workspaceBaseURL,
             lastError: nil
         )
-        pendingStore.enqueue(localItem)
-        pendingUploads = pendingStore.loadAll()
+        do {
+            try pendingStore.enqueue(localItem)
+            pendingUploads = pendingStore.loadAll()
+        } catch {
+            state = .failed("Could not save pending upload changes: \(error.localizedDescription)")
+            return
+        }
         await uploadPendingItem(localItem)
     }
 
@@ -259,28 +283,60 @@ final class MeetingRecorderController {
     }
 
     func retryPendingUploads() async {
-        guard let first = pendingStore.loadAll().first else { return }
-        await retryPendingUpload(first)
+        guard !state.isBusy else { return }
+        let items = pendingStore.loadAll()
+        guard !items.isEmpty else { return }
+        guard let currentWorkspace = currentWorkspaceBaseURL else {
+            state = .failed(MeetingUploadError.workspaceNotPaired.localizedDescription)
+            return
+        }
+        guard let matching = items.first(where: { $0.workspaceBaseURL == currentWorkspace }) else {
+            state = .failed("Pending recordings are not bound to the current workspace. Confirm destination in Pending Uploads to upload them here.")
+            return
+        }
+        await retryPendingUpload(matching)
     }
 
-    func retryPendingUpload(_ item: MeetingPendingUpload) async {
+    func retryPendingUpload(_ item: MeetingPendingUpload, allowWorkspaceRebind: Bool = false) async {
         guard !state.isBusy else { return }
+        guard let currentWorkspace = currentWorkspaceBaseURL else {
+            state = .failed(MeetingUploadError.workspaceNotPaired.localizedDescription)
+            return
+        }
+        if !allowWorkspaceRebind && item.workspaceBaseURL != currentWorkspace {
+            if let expected = item.workspaceBaseURL {
+                state = .failed("\(MeetingUploadError.workspaceMismatch(expected: expected, actual: currentWorkspace).localizedDescription) Confirm in Pending Uploads to upload here instead.")
+            } else {
+                state = .failed("This recording was captured while unpaired. Confirm destination in Pending Uploads to bind it to \(MeetingWorkspaceIdentity.displayName(for: currentWorkspace)).")
+            }
+            return
+        }
+
         let chunkURLs = item.chunkPaths.map { URL(fileURLWithPath: $0) }
         let missing = chunkURLs.contains { !FileManager.default.fileExists(atPath: $0.path) }
         if chunkURLs.isEmpty || missing {
-            pendingStore.remove(id: item.id)
-            pendingStore.cleanupRecordingFiles(for: item)
-            pendingUploads = pendingStore.loadAll()
-            state = .failed("Local audio file for \"\(item.metadata.title)\" is missing and was removed from the queue.")
+            do {
+                try pendingStore.remove(id: item.id)
+                pendingStore.cleanupRecordingFiles(for: item)
+                pendingUploads = pendingStore.loadAll()
+                state = .failed("Local audio file for \"\(item.metadata.title)\" is missing and was removed from the queue.")
+            } catch {
+                state = .failed("Local audio file for \"\(item.metadata.title)\" is missing, and updating the pending queue failed: \(error.localizedDescription)")
+            }
             return
         }
 
         if item.metadata.engine == .deAPI {
+            let token = UUID()
+            activeQuoteToken = token
+            state = .processing(.quoting)
             let quoted = await uploader.quoteMeeting(
                 durationSeconds: item.metadata.durationSeconds,
                 engine: .deAPI,
                 diarize: item.metadata.diarize
             )
+            guard activeQuoteToken == token, case .processing(.quoting) = state else { return }
+            activeQuoteToken = nil
             liveEstimatedPriceUSD = quoted
             stagedPaidUpload = item
             state = .processing(.awaitingUploadConfirmation(estimatedUSD: quoted))
@@ -289,14 +345,76 @@ final class MeetingRecorderController {
         await uploadPendingItem(item)
     }
 
+    func bindAndRetryPendingUpload(_ item: MeetingPendingUpload) async {
+        guard !state.isBusy else { return }
+        guard let currentWorkspace = currentWorkspaceBaseURL else {
+            state = .failed(MeetingUploadError.workspaceNotPaired.localizedDescription)
+            return
+        }
+        var rebound = item
+        rebound.workspaceBaseURL = currentWorkspace
+        rebound.lastError = nil
+        do {
+            try pendingStore.enqueue(rebound)
+            pendingUploads = pendingStore.loadAll()
+        } catch {
+            state = .failed("Could not bind recording to workspace: \(error.localizedDescription)")
+            return
+        }
+        await retryPendingUpload(rebound, allowWorkspaceRebind: true)
+    }
+
+    func updatePendingMetadata(
+        id: UUID,
+        title: String,
+        visibility: MeetingVisibility,
+        engine: MeetingTranscriptionEngine,
+        diarize: Bool
+    ) {
+        guard let existing = pendingUploads.first(where: { $0.id == id }) ?? pendingStore.loadAll().first(where: { $0.id == id }) else {
+            return
+        }
+        let clampedTitle = MeetingUploadMetadata.clampTitle(title)
+        let resolvedTitle = clampedTitle.isEmpty
+            ? Self.resolvedTitle("", startedAt: existing.createdAt)
+            : clampedTitle
+        let updatedMeta = MeetingUploadMetadata(
+            title: resolvedTitle,
+            mode: existing.metadata.mode,
+            visibility: visibility,
+            engine: engine,
+            sourceApp: existing.metadata.sourceApp,
+            durationSeconds: existing.metadata.durationSeconds,
+            startedAt: existing.metadata.startedAt,
+            language: existing.metadata.language,
+            diarize: engine == .deAPI ? diarize : false,
+            participants: existing.metadata.participants,
+            micOnlyFallback: existing.metadata.micOnlyFallback,
+            clientTranscript: existing.metadata.clientTranscript
+        )
+        var updated = existing
+        updated.metadata = updatedMeta
+        updated.lastError = nil
+        do {
+            try pendingStore.enqueue(updated)
+            pendingUploads = pendingStore.loadAll()
+        } catch {
+            state = .failed("Could not save updated metadata: \(error.localizedDescription)")
+        }
+    }
+
     func deletePendingUpload(_ item: MeetingPendingUpload) {
         if stagedPaidUpload?.id == item.id {
             stagedPaidUpload = nil
             state = .idle
         }
-        pendingStore.remove(id: item.id)
-        pendingStore.cleanupRecordingFiles(for: item)
-        pendingUploads = pendingStore.loadAll()
+        do {
+            try pendingStore.remove(id: item.id)
+            pendingStore.cleanupRecordingFiles(for: item)
+            pendingUploads = pendingStore.loadAll()
+        } catch {
+            state = .failed("Could not remove recording from queue: \(error.localizedDescription)")
+        }
     }
 
     func refreshRecentMeetings() async {
@@ -324,12 +442,14 @@ final class MeetingRecorderController {
         engine: MeetingTranscriptionEngine,
         diarize: Bool,
         sessionDirectory: URL,
-        chunkURLs: [URL]
-    ) -> MeetingPendingUpload {
+        chunkURLs: [URL],
+        lastError: String? = nil
+    ) throws -> MeetingPendingUpload {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime]
+        let clampedTitle = MeetingUploadMetadata.clampTitle(title)
         let metadata = MeetingUploadMetadata(
-            title: title,
+            title: clampedTitle.isEmpty ? Self.resolvedTitle("", startedAt: startedAt) : clampedTitle,
             mode: .offline,
             visibility: visibility,
             engine: engine,
@@ -348,20 +468,56 @@ final class MeetingRecorderController {
             metadata: metadata,
             chunkPaths: chunkURLs.map(\.path),
             sessionDirectoryPath: sessionDirectory.path,
-            lastError: nil
+            workspaceBaseURL: currentWorkspaceBaseURL,
+            lastError: lastError
         )
-        pendingStore.enqueue(pending)
+        try pendingStore.enqueue(pending)
         pendingUploads = pendingStore.loadAll()
         return pending
     }
 
+    private func handleUnexpectedCaptureStop(notice: String) async {
+        guard state.isRecording else { return }
+        freezeAccumulatedDuration()
+        stopTimer()
+        let started = recordingStartedAt ?? now()
+        let fallbackDuration = max(accumulatedDuration, capture.currentDurationSeconds())
+        let resolvedTitle = Self.resolvedTitle(meetingTitle, startedAt: started)
+        micLevel = 0
+
+        do {
+            let stopResult = try await capture.stopCapture()
+            let duration = max(stopResult.durationSeconds, fallbackDuration)
+            elapsedSeconds = duration
+            _ = try enqueuePreparedRecording(
+                title: resolvedTitle,
+                startedAt: started,
+                durationSeconds: duration,
+                visibility: visibility,
+                engine: engine,
+                diarize: diarize,
+                sessionDirectory: stopResult.sessionDirectory,
+                chunkURLs: stopResult.chunkURLs,
+                lastError: notice
+            )
+            state = .failed("\(notice) Partial recording saved to Pending Uploads.")
+        } catch {
+            state = .failed("\(notice) Could not finalize partial recording: \(error.localizedDescription)")
+        }
+    }
+
     private func finalizeAfterEnqueue(_ pending: MeetingPendingUpload) async {
         if pending.metadata.engine == .deAPI {
+            let token = UUID()
+            activeQuoteToken = token
+            state = .processing(.quoting)
             let quoted = await uploader.quoteMeeting(
                 durationSeconds: pending.metadata.durationSeconds,
                 engine: .deAPI,
                 diarize: pending.metadata.diarize
             )
+            guard activeQuoteToken == token, case .processing(.quoting) = state else { return }
+            activeQuoteToken = nil
             liveEstimatedPriceUSD = quoted
             stagedPaidUpload = pending
             state = .processing(.awaitingUploadConfirmation(estimatedUSD: quoted))
@@ -371,13 +527,42 @@ final class MeetingRecorderController {
     }
 
     private func uploadPendingItem(_ item: MeetingPendingUpload) async {
+        guard let currentWorkspace = currentWorkspaceBaseURL else {
+            var failed = item
+            failed.lastError = MeetingUploadError.workspaceNotPaired.localizedDescription
+            do {
+                try pendingStore.enqueue(failed)
+                pendingUploads = pendingStore.loadAll()
+                state = .failed("Saved offline for retry. \(MeetingUploadError.workspaceNotPaired.localizedDescription)")
+            } catch {
+                state = .failed("Upload requires pairing, AND saving offline queue failed: \(error.localizedDescription)")
+            }
+            return
+        }
+        if let expected = item.workspaceBaseURL, expected != currentWorkspace {
+            let mismatch = MeetingUploadError.workspaceMismatch(expected: expected, actual: currentWorkspace).localizedDescription
+            state = .failed("\(mismatch) Confirm in Pending Uploads to upload here instead.")
+            return
+        }
+
         state = .processing(.uploading)
         let urls = item.chunkPaths.map { URL(fileURLWithPath: $0) }
         do {
-            let receipt = try await uploader.uploadMeeting(metadata: item.metadata, chunkURLs: urls)
-            pendingStore.remove(id: item.id)
-            pendingStore.cleanupRecordingFiles(for: item)
-            pendingUploads = pendingStore.loadAll()
+            let receipt = try await uploader.uploadMeeting(
+                metadata: item.metadata,
+                chunkURLs: urls,
+                expectedWorkspaceBaseURL: item.workspaceBaseURL
+            )
+            do {
+                try pendingStore.remove(id: item.id)
+                pendingStore.cleanupRecordingFiles(for: item)
+                pendingUploads = pendingStore.loadAll()
+            } catch {
+                lastReceipt = receipt
+                meetingTitle = ""
+                state = .failed("Uploaded to workspace, but failed to update pending queue: \(error.localizedDescription)")
+                return
+            }
             lastReceipt = receipt
             meetingTitle = ""
             state = .completed(receipt)
@@ -386,24 +571,30 @@ final class MeetingRecorderController {
                 recentMeetingsError = nil
             }
         } catch {
-            if let rejection = Self.nonRetryableRejectionMessage(error) {
-                pendingStore.remove(id: item.id)
-                pendingStore.cleanupRecordingFiles(for: item)
-                pendingUploads = pendingStore.loadAll()
-                state = .failed("Upload rejected by server (not queued for retry): \(rejection)")
-                return
+            let errorMessage: String
+            let stateMessage: String
+            if let rejection = Self.serverRejectionMessage(error) {
+                errorMessage = "Rejected by server: \(rejection)"
+                stateMessage = "Upload rejected by server: \(rejection). Recording kept locally — edit title/settings or retry."
+            } else {
+                errorMessage = error.localizedDescription
+                stateMessage = "Saved offline for retry. Upload failed: \(error.localizedDescription)"
             }
             var failed = item
-            failed.lastError = error.localizedDescription
-            pendingStore.enqueue(failed)
-            pendingUploads = pendingStore.loadAll()
-            state = .failed("Saved offline for retry. Upload failed: \(error.localizedDescription)")
+            failed.lastError = errorMessage
+            do {
+                try pendingStore.enqueue(failed)
+                pendingUploads = pendingStore.loadAll()
+                state = .failed(stateMessage)
+            } catch let persistError {
+                state = .failed("Upload failed (\(errorMessage)) AND failed to save offline queue: \(persistError.localizedDescription)")
+            }
         }
     }
 
-    private static func nonRetryableRejectionMessage(_ error: Error) -> String? {
-        if case WorkspaceAPI.Failure.http(let status, let message) = error, status == 422 {
-            return message.isEmpty ? "HTTP 422 (rejected)" : message
+    private static func serverRejectionMessage(_ error: Error) -> String? {
+        if case WorkspaceAPI.Failure.http(let status, let message) = error, (400..<500).contains(status) {
+            return message.isEmpty ? "HTTP \(status) (rejected)" : message
         }
         return nil
     }
@@ -440,8 +631,8 @@ final class MeetingRecorderController {
     }
 
     static func resolvedTitle(_ raw: String, startedAt: Date) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return String(trimmed.prefix(160)) }
+        let clamped = MeetingUploadMetadata.clampTitle(raw)
+        if !clamped.isEmpty { return clamped }
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd HH:mm"
@@ -449,13 +640,13 @@ final class MeetingRecorderController {
     }
 
     static func resolvedImportedTitle(_ raw: String, fileStem: String, importedAt: Date) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return String(trimmed.prefix(160)) }
+        let clamped = MeetingUploadMetadata.clampTitle(raw)
+        if !clamped.isEmpty { return clamped }
         let cleanStem = fileStem
             .replacingOccurrences(of: "_", with: " ")
             .replacingOccurrences(of: "-", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanStem.isEmpty { return String(cleanStem.prefix(160)) }
+        let clampedStem = MeetingUploadMetadata.clampTitle(cleanStem)
+        if !clampedStem.isEmpty { return clampedStem }
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
         fmt.dateFormat = "yyyy-MM-dd HH:mm"

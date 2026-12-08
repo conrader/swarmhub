@@ -182,6 +182,40 @@ struct MeetingUploadMetadata: Codable, Equatable, Sendable {
         case micOnlyFallback = "mic_only_fallback"
         case clientTranscript = "client_transcript"
     }
+
+    static let maxTitleUnicodeScalars = 160
+
+    static func clampTitle(_ raw: String, maxScalars: Int = maxTitleUnicodeScalars) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, maxScalars > 0 else { return "" }
+        if trimmed.unicodeScalars.count <= maxScalars {
+            return trimmed
+        }
+        return String(trimmed.unicodeScalars.prefix(maxScalars))
+    }
+}
+
+enum MeetingWorkspaceIdentity {
+    static func key(for baseURL: URL) -> String {
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        }
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+        if components.path == "/" { components.path = "" }
+        while components.path.hasSuffix("/") { components.path.removeLast() }
+        return components.string ?? baseURL.absoluteString.lowercased()
+    }
+
+    static func displayName(for workspaceKey: String) -> String {
+        if let url = URL(string: workspaceKey), let host = url.host {
+            if let port = url.port {
+                return "\(host):\(port)"
+            }
+            return host
+        }
+        return workspaceKey
+    }
 }
 
 struct MeetingQuoteResponse: Decodable, Equatable, Sendable {
@@ -295,6 +329,7 @@ struct MeetingPendingUpload: Codable, Equatable, Identifiable, Sendable {
     var metadata: MeetingUploadMetadata
     let chunkPaths: [String]
     var sessionDirectoryPath: String?
+    var workspaceBaseURL: String?
     var lastError: String?
 
     init(
@@ -303,6 +338,7 @@ struct MeetingPendingUpload: Codable, Equatable, Identifiable, Sendable {
         metadata: MeetingUploadMetadata,
         chunkPaths: [String],
         sessionDirectoryPath: String? = nil,
+        workspaceBaseURL: String? = nil,
         lastError: String? = nil
     ) {
         self.id = id
@@ -310,18 +346,21 @@ struct MeetingPendingUpload: Codable, Equatable, Identifiable, Sendable {
         self.metadata = metadata
         self.chunkPaths = chunkPaths
         self.sessionDirectoryPath = sessionDirectoryPath
+        self.workspaceBaseURL = workspaceBaseURL
         self.lastError = lastError
     }
 }
 
 enum MeetingProcessingStage: Equatable, Sendable {
     case preparing
+    case quoting
     case awaitingUploadConfirmation(estimatedUSD: Double)
     case uploading
 
     var label: String {
         switch self {
         case .preparing: "Preparing M4A audio…"
+        case .quoting: "Estimating transcription cost…"
         case .awaitingUploadConfirmation(let usd):
             String(format: "Estimated cost: ~$%.3f USD", usd)
         case .uploading: "Uploading to workspace…"
