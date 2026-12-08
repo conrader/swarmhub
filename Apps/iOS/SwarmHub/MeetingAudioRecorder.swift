@@ -329,8 +329,21 @@ enum MeetingAudioChunker {
 }
 
 struct MeetingInterruptionState: Equatable, Sendable {
+    private(set) var isActivelyCapturing: Bool = false
     private(set) var isManuallyPaused: Bool = false
     private(set) var wasInterruptedWhileActive: Bool = false
+
+    mutating func beginCapture() {
+        isActivelyCapturing = true
+        isManuallyPaused = false
+        wasInterruptedWhileActive = false
+    }
+
+    mutating func endCapture() {
+        isActivelyCapturing = false
+        isManuallyPaused = false
+        wasInterruptedWhileActive = false
+    }
 
     mutating func beginManualPause() {
         isManuallyPaused = true
@@ -343,8 +356,8 @@ struct MeetingInterruptionState: Equatable, Sendable {
     }
 
     /// Returns `true` when an active, non-manually-paused capture was interrupted and should pause.
-    mutating func handleInterruptionBegan(isActivelyRecording: Bool) -> Bool {
-        guard isActivelyRecording, !isManuallyPaused else {
+    mutating func handleInterruptionBegan() -> Bool {
+        guard isActivelyCapturing, !isManuallyPaused else {
             wasInterruptedWhileActive = false
             return false
         }
@@ -354,7 +367,7 @@ struct MeetingInterruptionState: Equatable, Sendable {
 
     /// Returns `true` only when the interruption had paused an active capture and `.shouldResume` is set.
     mutating func handleInterruptionEnded(shouldResume: Bool) -> Bool {
-        let shouldAttemptResume = wasInterruptedWhileActive && !isManuallyPaused && shouldResume
+        let shouldAttemptResume = isActivelyCapturing && wasInterruptedWhileActive && !isManuallyPaused && shouldResume
         wasInterruptedWhileActive = false
         return shouldAttemptResume
     }
@@ -476,6 +489,7 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
         self.levelHandler = levelHandler
         self.interruptionHandler = interruptionHandler
         self.unexpectedStopHandler = unexpectedStopHandler
+        self.interruptionState.beginCapture()
 
         delegateProxy.onUnexpectedFinish = { [weak self] successfully in
             guard let self, !self.isStoppingOrCancelling else { return }
@@ -528,6 +542,7 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
             throw MeetingAudioError.notRecording
         }
         isStoppingOrCancelling = true
+        interruptionState.endCapture()
         recorder.delegate = nil
         let recordedTime = recorder.currentTime
         cleanupObserversAndTasks()
@@ -555,6 +570,7 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
 
     func cancelCapture() {
         isStoppingOrCancelling = true
+        interruptionState.endCapture()
         cleanupObserversAndTasks()
         if let recorder {
             recorder.delegate = nil
@@ -597,8 +613,7 @@ final class IOSMeetingAudioCapture: MeetingAudioCaptureProviding {
                       let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
                 switch type {
                 case .began:
-                    let isActive = self.recorder?.isRecording == true
-                    if self.interruptionState.handleInterruptionBegan(isActivelyRecording: isActive) {
+                    if self.interruptionState.handleInterruptionBegan() {
                         self.pauseRecorderAndMetering()
                         self.interruptionHandler?(true)
                     }

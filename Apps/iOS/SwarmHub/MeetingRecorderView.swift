@@ -287,43 +287,51 @@ struct MeetingRecorderSheet: View {
             }
 
         case .recording(_, let paused):
-            HStack(spacing: 8) {
-                if paused {
-                    Button {
-                        recorder.resumeRecording()
+            VStack(alignment: .leading, spacing: 8) {
+                if let resumeError = recorder.resumeErrorMessage {
+                    Label(resumeError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    if paused {
+                        Button {
+                            recorder.resumeRecording()
+                        } label: {
+                            Label("Resume", systemImage: "play.circle.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .accessibilityIdentifier("meeting.recorder.resume")
+                    } else {
+                        Button {
+                            recorder.pauseRecording()
+                        } label: {
+                            Label("Pause", systemImage: "pause.circle.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("meeting.recorder.pause")
+                    }
+
+                    Button(role: .destructive) {
+                        Task { await recorder.stopRecording() }
                     } label: {
-                        Label("Resume", systemImage: "play.circle.fill")
+                        Label("Stop", systemImage: "stop.circle.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .accessibilityIdentifier("meeting.recorder.resume")
-                } else {
-                    Button {
-                        recorder.pauseRecording()
-                    } label: {
-                        Label("Pause", systemImage: "pause.circle.fill")
-                            .frame(maxWidth: .infinity)
+                    .tint(.red)
+                    .accessibilityIdentifier("meeting.recorder.stop")
+
+                    Button("Cancel", role: .cancel) {
+                        Task { await recorder.cancelRecording() }
                     }
                     .buttonStyle(.bordered)
-                    .accessibilityIdentifier("meeting.recorder.pause")
+                    .accessibilityIdentifier("meeting.recorder.cancel")
                 }
-
-                Button(role: .destructive) {
-                    Task { await recorder.stopRecording() }
-                } label: {
-                    Label("Stop", systemImage: "stop.circle.fill")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .accessibilityIdentifier("meeting.recorder.stop")
-
-                Button("Cancel", role: .cancel) {
-                    Task { await recorder.cancelRecording() }
-                }
-                .buttonStyle(.bordered)
-                .accessibilityIdentifier("meeting.recorder.cancel")
             }
 
         case .processing(let stage):
@@ -478,10 +486,14 @@ struct MeetingRecorderSheet: View {
                     }
                 }
                 .padding(.vertical, 2)
-                .swipeActions(edge: .trailing) {
+                .swipeActions(
+                    edge: .trailing,
+                    allowsFullSwipe: !recorder.uploadingPendingIDs.contains(item.id)
+                ) {
                     Button("Delete", role: .destructive) {
                         recorder.deletePendingUpload(item)
                     }
+                    .disabled(recorder.uploadingPendingIDs.contains(item.id))
                 }
             }
         } header: {

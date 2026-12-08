@@ -16,6 +16,8 @@ final class MeetingRecorderController {
     private(set) var lastReceipt: MeetingUploadReceipt? = nil
     private(set) var pendingUploads: [MeetingPendingUpload] = []
     private(set) var stagedPaidUpload: MeetingPendingUpload? = nil
+    private(set) var uploadingPendingIDs: Set<UUID> = []
+    private(set) var resumeErrorMessage: String? = nil
     private(set) var recentMeetings: [RecentMeetingItem] = []
     private(set) var isLoadingRecent: Bool = false
     private(set) var recentMeetingsError: String? = nil
@@ -27,6 +29,7 @@ final class MeetingRecorderController {
     @ObservationIgnored private var timerTask: Task<Void, Never>?
     @ObservationIgnored private var activeQuoteToken: UUID?
     @ObservationIgnored private var recordingStartedAt: Date?
+    @ObservationIgnored private var recordingWorkspaceBaseURL: String?
     @ObservationIgnored private var activeSegmentStartedAt: Date?
     @ObservationIgnored private var accumulatedDuration: TimeInterval = 0
 
@@ -72,13 +75,16 @@ final class MeetingRecorderController {
 
     func startRecording() async {
         guard !state.isBusy else { return }
+        let intendedWorkspaceBaseURL = currentWorkspaceBaseURL
         activeQuoteToken = nil
         stagedPaidUpload = nil
         lastReceipt = nil
+        resumeErrorMessage = nil
         micLevel = 0
         elapsedSeconds = 0
         accumulatedDuration = 0
         liveEstimatedPriceUSD = 0
+        recordingWorkspaceBaseURL = intendedWorkspaceBaseURL
 
         do {
             try await capture.startCapture(
@@ -95,6 +101,7 @@ final class MeetingRecorderController {
                         self.micLevel = 0
                         self.state = .recording(startedAt: started, paused: true)
                     } else {
+                        self.resumeErrorMessage = nil
                         self.activeSegmentStartedAt = self.now()
                         self.state = .recording(startedAt: started, paused: false)
                         self.startTimer()
@@ -113,12 +120,14 @@ final class MeetingRecorderController {
             state = .recording(startedAt: started, paused: false)
             startTimer()
         } catch {
+            recordingWorkspaceBaseURL = nil
             state = .failed(error.localizedDescription)
         }
     }
 
     func pauseRecording() {
         guard case .recording(let started, false) = state else { return }
+        resumeErrorMessage = nil
         freezeAccumulatedDuration()
         stopTimer()
         capture.pauseCapture()
@@ -130,11 +139,13 @@ final class MeetingRecorderController {
         guard case .recording(let started, true) = state else { return }
         do {
             try capture.resumeCapture()
+            resumeErrorMessage = nil
             activeSegmentStartedAt = now()
             state = .recording(startedAt: started, paused: false)
             startTimer()
         } catch {
-            state = .failed(error.localizedDescription)
+            state = .recording(startedAt: started, paused: true)
+            resumeErrorMessage = "Could not resume recording: \(error.localizedDescription) You can retry Resume, or Stop to save what was recorded."
         }
     }
 
@@ -147,13 +158,17 @@ final class MeetingRecorderController {
         let currentVisibility = visibility
         let currentEngine = engine
         let currentDiarize = diarize
+        let boundWorkspaceBaseURL = recordingWorkspaceBaseURL
         let resolvedTitle = Self.resolvedTitle(meetingTitle, startedAt: started)
 
         micLevel = 0
+        resumeErrorMessage = nil
         state = .processing(.preparing)
 
         do {
             let stopResult = try await capture.stopCapture()
+            recordingStartedAt = nil
+            recordingWorkspaceBaseURL = nil
             let duration = max(stopResult.durationSeconds, fallbackDuration)
             elapsedSeconds = duration
             let pending = try enqueuePreparedRecording(
@@ -164,10 +179,13 @@ final class MeetingRecorderController {
                 engine: currentEngine,
                 diarize: currentDiarize,
                 sessionDirectory: stopResult.sessionDirectory,
-                chunkURLs: stopResult.chunkURLs
+                chunkURLs: stopResult.chunkURLs,
+                workspaceBaseURL: boundWorkspaceBaseURL
             )
             await finalizeAfterEnqueue(pending)
         } catch {
+            recordingStartedAt = nil
+            recordingWorkspaceBaseURL = nil
             state = .failed(error.localizedDescription)
         }
     }
@@ -177,20 +195,24 @@ final class MeetingRecorderController {
         stopTimer()
         capture.cancelCapture()
         recordingStartedAt = nil
+        recordingWorkspaceBaseURL = nil
         activeSegmentStartedAt = nil
         accumulatedDuration = 0
         micLevel = 0
         elapsedSeconds = 0
         liveEstimatedPriceUSD = 0
         stagedPaidUpload = nil
+        resumeErrorMessage = nil
         state = .idle
     }
 
     func importAudioFile(from pickedURL: URL) async {
         guard !state.isBusy else { return }
+        let boundWorkspaceBaseURL = currentWorkspaceBaseURL
         activeQuoteToken = nil
         stagedPaidUpload = nil
         lastReceipt = nil
+        resumeErrorMessage = nil
         let currentVisibility = visibility
         let currentEngine = engine
         let currentDiarize = diarize
@@ -223,7 +245,8 @@ final class MeetingRecorderController {
                 engine: currentEngine,
                 diarize: currentDiarize,
                 sessionDirectory: sessionDir,
-                chunkURLs: prepared.chunkURLs
+                chunkURLs: prepared.chunkURLs,
+                workspaceBaseURL: boundWorkspaceBaseURL
             )
             await finalizeAfterEnqueue(pending)
         } catch {
@@ -303,12 +326,8 @@ final class MeetingRecorderController {
             state = .failed(MeetingUploadError.workspaceNotPaired.localizedDescription)
             return
         }
-        if !allowWorkspaceRebind && item.workspaceBaseURL != currentWorkspace {
-            if let expected = item.workspaceBaseURL {
-                state = .failed("\(MeetingUploadError.workspaceMismatch(expected: expected, actual: currentWorkspace).localizedDescription) Confirm in Pending Uploads to upload here instead.")
-            } else {
-                state = .failed("This recording was captured while unpaired. Confirm destination in Pending Uploads to bind it to \(MeetingWorkspaceIdentity.displayName(for: currentWorkspace)).")
-            }
+        if !allowWorkspaceRebind, let message = workspaceConfirmationMessage(for: item, currentWorkspace: currentWorkspace) {
+            state = .failed(message)
             return
         }
 
@@ -404,6 +423,7 @@ final class MeetingRecorderController {
     }
 
     func deletePendingUpload(_ item: MeetingPendingUpload) {
+        guard !uploadingPendingIDs.contains(item.id) else { return }
         if stagedPaidUpload?.id == item.id {
             stagedPaidUpload = nil
             state = .idle
@@ -430,6 +450,7 @@ final class MeetingRecorderController {
     }
 
     func dismissStatus() {
+        resumeErrorMessage = nil
         if case .completed = state { state = .idle }
         if case .failed = state { state = .idle }
     }
@@ -443,6 +464,8 @@ final class MeetingRecorderController {
         diarize: Bool,
         sessionDirectory: URL,
         chunkURLs: [URL],
+        workspaceBaseURL: String?,
+        participants: [String] = [],
         lastError: String? = nil
     ) throws -> MeetingPendingUpload {
         let iso = ISO8601DateFormatter()
@@ -458,7 +481,7 @@ final class MeetingRecorderController {
             startedAt: iso.string(from: startedAt),
             language: nil,
             diarize: diarize,
-            participants: ["Konrad"],
+            participants: participants,
             micOnlyFallback: false,
             clientTranscript: nil
         )
@@ -468,7 +491,7 @@ final class MeetingRecorderController {
             metadata: metadata,
             chunkPaths: chunkURLs.map(\.path),
             sessionDirectoryPath: sessionDirectory.path,
-            workspaceBaseURL: currentWorkspaceBaseURL,
+            workspaceBaseURL: workspaceBaseURL,
             lastError: lastError
         )
         try pendingStore.enqueue(pending)
@@ -482,26 +505,37 @@ final class MeetingRecorderController {
         stopTimer()
         let started = recordingStartedAt ?? now()
         let fallbackDuration = max(accumulatedDuration, capture.currentDurationSeconds())
+        let currentVisibility = visibility
+        let currentEngine = engine
+        let currentDiarize = diarize
+        let boundWorkspaceBaseURL = recordingWorkspaceBaseURL
         let resolvedTitle = Self.resolvedTitle(meetingTitle, startedAt: started)
         micLevel = 0
+        resumeErrorMessage = nil
+        state = .processing(.preparing)
 
         do {
             let stopResult = try await capture.stopCapture()
+            recordingStartedAt = nil
+            recordingWorkspaceBaseURL = nil
             let duration = max(stopResult.durationSeconds, fallbackDuration)
             elapsedSeconds = duration
             _ = try enqueuePreparedRecording(
                 title: resolvedTitle,
                 startedAt: started,
                 durationSeconds: duration,
-                visibility: visibility,
-                engine: engine,
-                diarize: diarize,
+                visibility: currentVisibility,
+                engine: currentEngine,
+                diarize: currentDiarize,
                 sessionDirectory: stopResult.sessionDirectory,
                 chunkURLs: stopResult.chunkURLs,
+                workspaceBaseURL: boundWorkspaceBaseURL,
                 lastError: notice
             )
             state = .failed("\(notice) Partial recording saved to Pending Uploads.")
         } catch {
+            recordingStartedAt = nil
+            recordingWorkspaceBaseURL = nil
             state = .failed("\(notice) Could not finalize partial recording: \(error.localizedDescription)")
         }
     }
@@ -539,12 +573,13 @@ final class MeetingRecorderController {
             }
             return
         }
-        if let expected = item.workspaceBaseURL, expected != currentWorkspace {
-            let mismatch = MeetingUploadError.workspaceMismatch(expected: expected, actual: currentWorkspace).localizedDescription
-            state = .failed("\(mismatch) Confirm in Pending Uploads to upload here instead.")
+        if let message = workspaceConfirmationMessage(for: item, currentWorkspace: currentWorkspace) {
+            state = .failed(message)
             return
         }
 
+        uploadingPendingIDs.insert(item.id)
+        defer { uploadingPendingIDs.remove(item.id) }
         state = .processing(.uploading)
         let urls = item.chunkPaths.map { URL(fileURLWithPath: $0) }
         do {
@@ -580,6 +615,10 @@ final class MeetingRecorderController {
                 errorMessage = error.localizedDescription
                 stateMessage = "Saved offline for retry. Upload failed: \(error.localizedDescription)"
             }
+            guard pendingStore.loadAll().contains(where: { $0.id == item.id }) else {
+                state = .failed(stateMessage)
+                return
+            }
             var failed = item
             failed.lastError = errorMessage
             do {
@@ -590,6 +629,15 @@ final class MeetingRecorderController {
                 state = .failed("Upload failed (\(errorMessage)) AND failed to save offline queue: \(persistError.localizedDescription)")
             }
         }
+    }
+
+    private func workspaceConfirmationMessage(for item: MeetingPendingUpload, currentWorkspace: String) -> String? {
+        guard item.workspaceBaseURL != currentWorkspace else { return nil }
+        if let expected = item.workspaceBaseURL {
+            let mismatch = MeetingUploadError.workspaceMismatch(expected: expected, actual: currentWorkspace).localizedDescription
+            return "\(mismatch) Confirm in Pending Uploads to upload here instead."
+        }
+        return "This recording was captured while unpaired. Confirm destination in Pending Uploads to bind it to \(MeetingWorkspaceIdentity.displayName(for: currentWorkspace))."
     }
 
     private static func serverRejectionMessage(_ error: Error) -> String? {
