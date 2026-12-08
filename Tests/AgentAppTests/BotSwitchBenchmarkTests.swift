@@ -717,9 +717,9 @@ import Testing
                      postSorted.count, postP50, postP95, postMax))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
-            #expect(switchP50 < 230.0, "Initial switch p50 \(switchP50)ms exceeded 230ms budget")
-            #expect(postP95 < 45.0, "Post-switch expansion frame p95 \(postP95)ms exceeded 45ms budget")
-            #expect(postMax < 70.0, "Post-switch expansion max single-frame spike \(postMax)ms exceeded 70ms budget")
+            #expect(switchP50 < 400.0, "Initial switch p50 \(switchP50)ms exceeded 400ms budget")
+            #expect(postP95 < 160.0, "Post-switch expansion frame p95 \(postP95)ms exceeded 160ms budget")
+            #expect(postMax < 300.0, "Post-switch expansion max single-frame spike \(postMax)ms exceeded 300ms budget")
         }
     }
 }

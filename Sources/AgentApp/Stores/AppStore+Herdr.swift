@@ -99,6 +99,7 @@ extension AppStore {
 
     func setHerdrToken(_ token: String, for server: HerdrServer) {
         keyStore.setKey(token.trimmingCharacters(in: .whitespacesAndNewlines), for: server.keyAccount)
+        teamSynced[server.id] = nil
     }
 
     /// A client for one server. `token` is one typed but not saved yet (the setup window's Test). A server reached

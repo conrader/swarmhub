@@ -144,7 +144,8 @@ extension AppStore {
         guard !local.isEmpty || !owned.isEmpty || !pending.isEmpty else { return false }
         let sig = teamSyncSignature(local, on: server)
         let legacy = teamLegacyServers.contains(server.id)
-        if let cached = teamSynced[server.id], cached.signature == sig {
+        if let cached = teamSynced[server.id], cached.signature == sig,
+           (try? herdrClient(for: server)) != nil {
             let cachedIDs = Set(cached.members.map(\.id))
             let removals = owned.union(pending).subtracting(cachedIDs).intersection(removedBots[server.id] ?? [])
             if pending.isDisjoint(with: cachedIDs), removals.isEmpty,
@@ -157,6 +158,7 @@ extension AppStore {
         let removals = owned.union(pending).subtracting(ids).intersection(removedBots[server.id] ?? [])
         // A server with revisions is written only when the person changed a bot; an older one every five minutes.
         if pending.isDisjoint(with: ids), removals.isEmpty, let cached = teamSynced[server.id], cached.members == members,
+           (try? herdrClient(for: server)) != nil,
            legacy ? now().timeIntervalSince(cached.at) < 300 : !teamNeedsRead(server, ids: ids) {
             teamSynced[server.id] = (sig, cached.members, cached.at, cached.ok)
             return cached.ok

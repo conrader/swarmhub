@@ -387,10 +387,10 @@ struct HerdrTeamRegistrationTests {
             }
         }
         let first = Bot(name: "First", backend: .herdr)
-        let second = Bot(name: "Second", backend: .herdr)
+        let secondID = UUID()
         store.bots = [first]
         _ = onFirstPost.swap {
-            Task { @MainActor in store.bots.append(second) }
+            Task { @MainActor in store.bots.append(Bot(id: secondID, name: "Second", backend: .herdr)) }
         }
 
         #expect(try await store.ensureTeam(server))
@@ -407,7 +407,7 @@ struct HerdrTeamRegistrationTests {
         let firstSent = try rows(postBodies[0]).compactMap { $0["id"] as? String }
         let secondSent = try rows(postBodies[1]).compactMap { $0["id"] as? String }
         #expect(firstSent == [first.id.uuidString.lowercased()])
-        #expect(Set(secondSent) == Set([first.id.uuidString.lowercased(), second.id.uuidString.lowercased()]))
+        #expect(Set(secondSent) == Set([first.id.uuidString.lowercased(), secondID.uuidString.lowercased()]))
         #expect(calls(host).filter { $0 == "POST /api/bots" }.count == 2)
     }
 }

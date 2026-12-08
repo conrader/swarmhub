@@ -11,8 +11,8 @@ import SwiftUI
     static let minOpeningRows = 60
     static let initialTailMin = 3
     static let initialTailCap = 5
-    static let openingExpandBatch = 2
-    static let openingUpgradeBatch = 2
+    static let openingExpandBatch = 4
+    static let openingUpgradeBatch = 4
     static let minKeepBeyondViewport = 120
     nonisolated static let bottomTolerance: CGFloat = 12
     static func prefetchMargin(for viewportHeight: CGFloat) -> CGFloat {
@@ -707,48 +707,39 @@ import SwiftUI
             while !Task.isCancelled {
                 guard let self, self.conversation == targetConversation,
                       self.mountedRange.lowerBound > self.range.lowerBound else { break }
-                if let pending = self.pendingAnchor {
-                    if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
-                        self.pendingAnchor = nil
-                    } else if anchorWaits < 30 {
-                        anchorWaits += 1
-                        try? await Task.sleep(for: .milliseconds(12))
-                        continue
-                    } else {
-                        self.pendingAnchor = nil
-                    }
-                }
-                anchorWaits = 0
+                if await self.waitForOpeningAnchor(maxWaits: 30, waits: &anchorWaits, clearWhenExhausted: true) { continue }
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, self.conversation == targetConversation else { break }
-                if let pending = self.pendingAnchor {
-                    if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
-                        self.pendingAnchor = nil
-                    } else {
-                        continue
-                    }
-                }
+                if self.shouldDeferForOpeningAnchor() { continue }
                 let oldMounted = self.mountedRange
                 let nextLower = max(self.range.lowerBound, oldMounted.lowerBound - Self.openingExpandBatch)
                 guard nextLower < oldMounted.lowerBound else { break }
                 let newMounted = nextLower..<oldMounted.upperBound
-                if let anchor = self.pickAnchor(within: newMounted) {
-                    self.pendingAnchor = PendingAnchor(
-                        rowID: anchor.id,
-                        oldMinY: anchor.minY,
-                        expectedRowID: self.order[nextLower],
-                        evictedRowID: nil
-                    )
-                }
+                self.recordOpeningAnchor(within: newMounted, expectedRowID: self.order[nextLower])
                 self.objectWillChange.send()
                 self.mountedRange = newMounted
+            }
+            anchorWaits = 0
+            while !Task.isCancelled {
+                guard let self, self.conversation == targetConversation,
+                      self.deferNonTailTextViews else { break }
+                if await self.waitForOpeningAnchor(maxWaits: 30, waits: &anchorWaits, clearWhenExhausted: true) { continue }
+                break
             }
             while !Task.isCancelled {
                 guard let self, self.conversation == targetConversation,
                       self.deferNonTailTextViews else { break }
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, self.conversation == targetConversation else { break }
+                // If the previous upgrade batch did not shift any measured row heights, clear its unconsumed
+                // anchor immediately instead of stalling the 16ms frame cadence.
+                if self.pendingAnchor != nil {
+                    self.pendingAnchor = nil
+                }
                 let nextUpgrade = max(self.range.lowerBound, self.upgradedLowerBound - Self.openingUpgradeBatch)
+                if let anchor = self.pickAnchor(within: self.mountedRange) {
+                    self.recordOpeningAnchor(within: self.mountedRange, expectedRowID: anchor.id)
+                }
                 self.objectWillChange.send()
                 self.upgradedLowerBound = nextUpgrade
                 if nextUpgrade <= self.range.lowerBound {
@@ -756,6 +747,42 @@ import SwiftUI
                 }
             }
         }
+    }
+
+    private func shouldDeferForOpeningAnchor() -> Bool {
+        guard let pending = pendingAnchor else { return false }
+        if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
+            pendingAnchor = nil
+            return false
+        }
+        return true
+    }
+
+    private func waitForOpeningAnchor(maxWaits: Int, waits: inout Int, clearWhenExhausted: Bool) async -> Bool {
+        guard shouldDeferForOpeningAnchor() else {
+            waits = 0
+            return false
+        }
+        if waits < maxWaits {
+            waits += 1
+            try? await Task.sleep(for: .milliseconds(12))
+            return true
+        }
+        if clearWhenExhausted {
+            pendingAnchor = nil
+        }
+        waits = 0
+        return false
+    }
+
+    private func recordOpeningAnchor(within newRange: Range<Int>, expectedRowID: UUID) {
+        guard let anchor = pickAnchor(within: newRange) else { return }
+        pendingAnchor = PendingAnchor(
+            rowID: anchor.id,
+            oldMinY: anchor.minY,
+            expectedRowID: expectedRowID,
+            evictedRowID: nil
+        )
     }
 
     private func report() {

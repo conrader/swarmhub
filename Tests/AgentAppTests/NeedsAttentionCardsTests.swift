@@ -204,8 +204,14 @@ import Testing
         #expect(cache.parsedRows == 30 * 1_000)
         #expect(elapsed < .seconds(10))
 
-        // A change elsewhere rebuilds the snapshot without parsing any row again.
+        // An unrelated store notification keeps the cached snapshot without rebuilding or parsing.
         store.objectWillChange.send()
+        let unchanged = clock.measure { _ = cache.snapshot([:]) }
+        #expect(cache.parsedRows == 30 * 1_000 && cache.builds == 1)
+        #expect(unchanged < .milliseconds(500))
+
+        // A store-level attention change elsewhere rebuilds the snapshot without parsing any row again.
+        store.herdrStoppingBots.insert(UUID())
         let rebuild = clock.measure { _ = cache.snapshot([:]) }
         #expect(cache.parsedRows == 30 * 1_000 && cache.builds == 2)
         #expect(rebuild < .milliseconds(500))
