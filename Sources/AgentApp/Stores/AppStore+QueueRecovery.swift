@@ -94,17 +94,29 @@ extension AppStore {
                     try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString); continue
                 }
                 if record.state == .submitting || record.state == .uncertain {
-                    let ownsReply = conversation.messages.contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == anchor.id.uuidString }
                     var changed = anchor.metadata[TurnWaitCopy.key] == "waiting"
                     if changed { endWait(anchor, in: conversation) }
+                    if ["delivered", "server"].contains(anchor.metadata[SteerKey.steer] ?? "") {
+                        if changed { saveNow() }
+                        try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
+                        continue
+                    }
+                    let ownsReply = conversation.messages.contains { $0.role == .assistant && $0.metadata[TurnKey.forUser] == anchor.id.uuidString }
                     // A saved reply owns its Retry or receipt. A submitted queue record alone proves neither outcome.
                     if !ownsReply, !["delivered", "server", "failed", "uncertain"].contains(anchor.metadata[SteerKey.steer] ?? "") {
                         anchor.metadata[SteerKey.steer] = "uncertain"
                         changed = true
                     }
                     let warning = ReconcileNote.uncertainQueuePrefix + record.text
-                    if !conversation.messages.contains(where: { $0.role == .system && $0.content == warning }) {
-                        conversation.messages.append(ReconcileNote.line(warning))
+                    let alreadyWarned = conversation.messages.contains {
+                        $0.role == .system
+                            && ($0.metadata[TurnKey.deliveryWarningFor] == anchor.id.uuidString
+                                || ($0.metadata[TurnKey.deliveryWarningFor] == nil && $0.content == warning))
+                    }
+                    if !alreadyWarned {
+                        let line = ReconcileNote.line(warning)
+                        line.metadata[TurnKey.deliveryWarningFor] = anchor.id.uuidString
+                        conversation.messages.append(line)
                         changed = true
                     }
                     if changed { saveNow() }
@@ -179,6 +191,18 @@ extension AppStore {
 
     private func with(_ record: NextMessageRecord, state: NextMessageRecord.State) -> NextMessageRecord {
         var copy = record; copy.state = state; return copy
+    }
+
+    func retireUncertainNextMessages(for anchorIDs: Set<UUID>) {
+        guard persistenceEnabled, hasLedger, !anchorIDs.isEmpty else { return }
+        do {
+            let records = try journal().records(NextMessageRecord.self, kind: Self.nextMessageKind)
+            for record in records where (record.state == .uncertain || record.state == .submitting) && anchorIDs.contains(record.anchorID) {
+                try journal().put(with(record, state: .removed), kind: Self.nextMessageKind, id: record.id.uuidString)
+            }
+        } catch {
+            errorMessage = "Could not update the message queue: \(error.localizedDescription)"
+        }
     }
 
     /// Older stores can retain steer bubbles after their turn disappears. The assistant row is inserted

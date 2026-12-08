@@ -1452,18 +1452,16 @@ pub(crate) fn composer_input(screen: &str, prompt: &str) -> Option<bool> {
     if let Some(idx) = prompt_index {
         let line = slice[idx].trim();
         if let Some(rest) = line.strip_prefix(['>', '❯', '$']) {
+            if composer_slice_matches_prompt(&slice[idx..], prompt) {
+                return Some(true);
+            }
             if is_composer_placeholder(rest) {
                 if idx + 1 == slice.len() {
                     return Some(false);
                 }
-                if composer_slice_matches_prompt(&slice[idx + 1..], prompt) {
-                    return Some(true);
-                }
                 return None;
             }
-            if (idx + 1 == slice.len() && rest.starts_with(char::is_whitespace))
-                || composer_slice_matches_prompt(&slice[idx..], prompt)
-            {
+            if idx + 1 == slice.len() && rest.starts_with(char::is_whitespace) {
                 return Some(true);
             }
             return None;
@@ -2016,6 +2014,23 @@ Earlier reply\n\
 ────────────────────────────────────────────────────────────────────────────────\n\
   ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
         assert_eq!(composer_input(agy_multiline_stuck, PROMPT), Some(true));
+
+        // Stranded prompt beginning with Plan mode: or Ask mode: still matches the sent probe before placeholder check.
+        let plan_prompt = "Plan mode: refactor auth middleware";
+        let plan_stuck = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Plan mode: refactor auth middleware\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(plan_stuck, plan_prompt), Some(true));
+
+        let ask_prompt = "Ask mode: explain the retry queue";
+        let ask_stuck = "\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Ask mode: explain the retry queue\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert_eq!(composer_input(ask_stuck, ask_prompt), Some(true));
     }
 
     #[tokio::test]

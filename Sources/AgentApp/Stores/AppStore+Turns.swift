@@ -298,11 +298,13 @@ extension AppStore {
 
     /// A `.system` warning row after `row` and the system lines already below it (or at the end); an identical line is not
     /// repeated back to back. P52: after those lines, so a failure never reads as earlier than the approval before it.
-    func addWarning(_ text: String, in conversation: any Conversation, after row: ChatMessage?) {
+    func addWarning(_ text: String, in conversation: any Conversation, after row: ChatMessage?, metadata extra: [String: String] = [:]) {
         let index = systemIndex(after: row, in: conversation)
         if index > 0, conversation.messages[index - 1].role == .system, conversation.messages[index - 1].content == text { return }
         if index < conversation.messages.endIndex, conversation.messages[index].role == .system, conversation.messages[index].content == text { return }
-        conversation.messages.insert(ChatMessage(role: .system, content: text, metadata: [TurnKey.tone: "warning"]), at: index)
+        var metadata = extra
+        metadata[TurnKey.tone] = "warning"
+        conversation.messages.insert(ChatMessage(role: .system, content: text, metadata: metadata), at: index)
         objectWillChange.send()
     }
 

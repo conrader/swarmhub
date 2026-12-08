@@ -243,10 +243,12 @@ extension AppStore {
                     if uncertain {
                         message.discardQuickAcknowledgement()
                         message.metadata[SteerKey.steer] = "uncertain"
+                        addWarning(error.localizedDescription, in: conversation, after: message,
+                                   metadata: [TurnKey.deliveryWarningFor: message.id.uuidString])
                     } else {
                         markSteerFailure(message, recipient: recipient)
+                        addWarning(error.localizedDescription, in: conversation, after: message)
                     }
-                    addWarning(error.localizedDescription, in: conversation, after: message)
                     reconcileUncertainSteers(in: conversation)
                 }
             }
@@ -424,7 +426,8 @@ extension AppStore {
         })
 
         var indicesToRemove = IndexSet()
-        var reconciledTexts: [String] = []
+        var reconciledUserIDs = Set<UUID>()
+        var reconciledSteerIDs = Set<UUID>()
         var changed = false
 
         for index in rows.indices {
@@ -439,14 +442,17 @@ extension AppStore {
 
                 row.metadata[SteerKey.steer] = row.metadata[TurnReplyText.origin] != nil ? "delivered" : "server"
                 row.metadata[SteerKey.failedRecipient] = nil
-                reconciledTexts.append(row.content)
+                reconciledUserIDs.insert(row.id)
+                reconciledSteerIDs.insert(row.id)
                 changed = true
 
                 var scan = index + 1
                 while scan < rows.count, rows[scan].role == .system {
-                    if rows[scan].metadata[TurnKey.tone] == "warning"
-                        || rows[scan].content == HerdrClient.Failure.unconfirmedDelivery.errorDescription
-                        || rows[scan].content.hasPrefix(ReconcileNote.uncertainQueuePrefix) {
+                    let warning = rows[scan]
+                    if warning.metadata[TurnKey.deliveryWarningFor] == row.id.uuidString
+                        || (warning.metadata[TurnKey.deliveryWarningFor] == nil
+                            && (warning.content == HerdrClient.Failure.unconfirmedDelivery.errorDescription
+                                || warning.content == ReconcileNote.uncertainQueuePrefix + row.content)) {
                         indicesToRemove.insert(scan)
                     }
                     scan += 1
@@ -469,11 +475,15 @@ extension AppStore {
                 [TurnKey.ambiguous, TurnKey.why, TurnKey.retry, TurnKey.end].forEach { row.metadata[$0] = nil }
                 row.turnState = .finished
                 row.metadata[TurnKey.why] = "later"
+                reconciledUserIDs.insert(userID)
                 changed = true
 
                 var scan = index + 1
                 while scan < rows.count, rows[scan].role == .system {
-                    if rows[scan].metadata[TurnKey.tone] == "warning" {
+                    let warning = rows[scan]
+                    if warning.metadata[TurnKey.deliveryWarningFor] == userIDString
+                        || (warning.metadata[TurnKey.deliveryWarningFor] == nil
+                            && warning.content == HerdrClient.Failure.unconfirmedDelivery.errorDescription) {
                         indicesToRemove.insert(scan)
                     }
                     scan += 1
@@ -481,12 +491,16 @@ extension AppStore {
             }
         }
 
-        if !reconciledTexts.isEmpty {
-            let expectedNotes = Set(reconciledTexts.map { ReconcileNote.uncertainQueuePrefix + $0 })
-            for index in rows.indices where rows[index].role == .system && expectedNotes.contains(rows[index].content) {
-                indicesToRemove.insert(index)
+        if !reconciledUserIDs.isEmpty {
+            let reconciledIDStrings = Set(reconciledUserIDs.map(\.uuidString))
+            for index in rows.indices where rows[index].role == .system {
+                if let owner = rows[index].metadata[TurnKey.deliveryWarningFor], reconciledIDStrings.contains(owner) {
+                    indicesToRemove.insert(index)
+                }
             }
         }
+
+        retireUncertainNextMessages(for: reconciledSteerIDs)
 
         if !indicesToRemove.isEmpty {
             for idx in indicesToRemove.sorted(by: >) {
@@ -516,11 +530,15 @@ extension AppStore {
     }
 
     private func hasSubsequentAssistantReply(after index: Int, for anchorRow: ChatMessage, in rows: [ChatMessage], isGroup: Bool) -> Bool {
+        let targetUserID: UUID? = anchorRow.role == .user
+            ? anchorRow.id
+            : anchorRow.metadata[TurnKey.forUser].flatMap(UUID.init(uuidString:))
+        let anchorOrigin = anchorRow.metadata[TurnReplyText.origin]
         let targetAuthorID: UUID? = {
             guard isGroup else { return nil }
             if anchorRow.role == .assistant { return anchorRow.authorID }
-            if let origin = anchorRow.metadata[TurnReplyText.origin],
-               let author = rows.first(where: { $0.id.uuidString == origin })?.authorID {
+            if let anchorOrigin,
+               let author = rows.first(where: { $0.id.uuidString == anchorOrigin })?.authorID {
                 return author
             }
             return rows[..<index].last(where: { $0.role == .assistant })?.authorID
@@ -534,6 +552,9 @@ extension AppStore {
                next.turnState != .incomplete,
                !next.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if let targetAuthorID, next.authorID != targetAuthorID { continue }
+                if let replyToID = next.replyToID, replyToID != targetUserID { continue }
+                if let forUser = next.metadata[TurnKey.forUser], forUser != targetUserID?.uuidString { continue }
+                if let anchorOrigin, let nextOrigin = next.metadata[TurnReplyText.origin], nextOrigin != anchorOrigin { continue }
                 return true
             }
         }
