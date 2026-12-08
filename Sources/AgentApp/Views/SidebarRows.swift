@@ -164,6 +164,10 @@ private struct BotRowBody: View {
                 // Re-read the phase during a pause in text, even when no stream event arrives (`SidebarClock`, every 5 s).
                 if answering {
                     SidebarTicking { date in RowText(name: bot.name, fragment: fragment(fixedNow ?? date), unread: bot.isUnread, program: store.sidebarProgram(for: bot), mainBotLabel: main, headerInset: headerInset) }
+                } else if let cap = bot.sessionCapCents, store.herdrPrompts[bot.id] == nil, !bot.isUnread, draftText.isEmpty,
+                          !(store.herdrFallbackLine(for: bot, now: fixedNow ?? .now) != nil) {
+                    SidebarCapRowText(name: bot.name, cap: cap, usageEntry: store.usageEntry(for: bot), unread: bot.isUnread,
+                                      program: store.sidebarProgram(for: bot), mainBotLabel: main, headerInset: headerInset)
                 } else {
                     RowText(name: bot.name, fragment: fragment(fixedNow ?? .now), unread: bot.isUnread, program: store.sidebarProgram(for: bot), mainBotLabel: main, headerInset: headerInset)
                 }
@@ -233,5 +237,28 @@ struct RoundSidebarLabel: View {
             if let text { Text(text).font(.system(size: 14, weight: .semibold)) } else if let symbol { Image(systemName: symbol).font(.system(size: 13, weight: .semibold)) }
         }.frame(width: SidebarMetrics.roundButton, height: SidebarMetrics.roundButton)
             .background(Circle().fill(Color.primary.opacity(0.08))).contentShape(Circle())
+    }
+}
+
+/// Isolated spend/cap row text so session token/cost ticks only invalidate capped bot subtitles.
+private struct SidebarCapRowText: View {
+    let name: String
+    let cap: Int
+    @ObservedObject var usageEntry: BotUsageEntry
+    let unread: Bool
+    var program: String? = nil
+    var mainBotLabel: String? = nil
+    var headerInset: CGFloat = 0
+
+    var body: some View {
+        let fragment: String = {
+            if let amount = usageEntry.usage?.opencodeCostUsd, amount.isFinite, amount > 0 {
+                let spent = amount < 0.0001 ? "<0.0001" : amount.formatted(.number.precision(.fractionLength(2...4)))
+                let limit = (Decimal(cap) / 100).formatted(.number.precision(.fractionLength(2)))
+                return "$" + spent + " / $" + limit
+            }
+            return HerdrBotRequest.capLabel(cap)
+        }()
+        RowText(name: name, fragment: fragment, unread: unread, program: program, mainBotLabel: mainBotLabel, headerInset: headerInset)
     }
 }

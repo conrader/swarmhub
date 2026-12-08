@@ -159,6 +159,7 @@ struct ContentView: View {
             if let notice = store.connectionNotice { ConnectionNoticeBar(text: notice) { store.dismissError() } }
         }
         .environment(\.timeZone, store.personDisplayZone)
+        .environment(\.appStoreRef, store.storeRef)
         .onChange(of: windowActivity, initial: true) { _, activity in
             store.workspaceFocusChanged(readingWindow, focused: activity == .key)
         }

@@ -63,6 +63,8 @@ final class OpenCardIndex {
     /// Rows parsed since the index was made (tests bound the work).
     private(set) var parsed = 0
 
+    func message(for id: UUID) -> ChatMessage? { entries[id]?.message }
+
     func cards(in messages: [ChatMessage], revision current: Int) -> [OpenCard] {
         if revision != current {
             revision = current

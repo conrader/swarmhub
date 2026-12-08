@@ -140,24 +140,32 @@ private struct InspectorTodosContent: View {
         }
     }
 
-    private var failedTodos: [ScopedItem<FleetBotTodo>] {
-        scopedBotTodos.filter(\.item.isFailed)
-    }
+    private struct TodoBuckets {
+        var failed: [ScopedItem<FleetBotTodo>] = []
+        var inReview: [ScopedItem<FleetBotTodo>] = []
+        var inProgress: [ScopedItem<FleetBotTodo>] = []
+        var queued: [ScopedItem<FleetBotTodo>] = []
+        var done: [ScopedItem<FleetBotTodo>] = []
+        let checklists: [ScopedChecklist]
+        let promises: [ScopedItem<FleetPromiseTodo>]
+        let goals: [ScopedItem<FleetGoalTodo>]
+        let visibleCheckins: [ScopedItem<FleetCheckinTodo>]
 
-    private var inReviewTodos: [ScopedItem<FleetBotTodo>] {
-        scopedBotTodos.filter(\.item.isInReview)
-    }
-
-    private var inProgressTodos: [ScopedItem<FleetBotTodo>] {
-        scopedBotTodos.filter(\.item.isInProgress)
-    }
-
-    private var queuedTodos: [ScopedItem<FleetBotTodo>] {
-        scopedBotTodos.filter(\.item.isQueued)
-    }
-
-    private var doneTodos: [ScopedItem<FleetBotTodo>] {
-        scopedBotTodos.filter(\.item.isDone)
+        var inProgressSectionCount: Int {
+            inProgress.count + checklists.reduce(0) { $0 + $1.steps.count } + goals.count
+        }
+        var queuedSectionCount: Int { queued.count + promises.count }
+        var openCount: Int {
+            let openSteps = checklists.reduce(0) { sum, list in
+                sum + list.steps.filter { !$0.isDone && !$0.isSkipped }.count
+            }
+            return failed.count + inReview.count + inProgress.count + queued.count + openSteps + promises.count + goals.count
+        }
+        var hasOpenQueue: Bool {
+            !failed.isEmpty || !inReview.isEmpty || !inProgress.isEmpty || !queued.isEmpty
+                || !checklists.isEmpty || !promises.isEmpty || !goals.isEmpty || !visibleCheckins.isEmpty
+        }
+        var isEmpty: Bool { !hasOpenQueue && done.isEmpty }
     }
 
     private var checklists: [ScopedChecklist] {
@@ -247,26 +255,21 @@ private struct InspectorTodosContent: View {
         .sorted { ($0.item.nextMs ?? Int64.max) < ($1.item.nextMs ?? Int64.max) }
     }
 
-    private var inProgressSectionCount: Int {
-        let stepCount = checklists.reduce(0) { $0 + $1.steps.count }
-        return inProgressTodos.count + stepCount + goals.count
-    }
-
-    private var queuedSectionCount: Int {
-        queuedTodos.count + promises.count
-    }
-
-    private var openCount: Int {
-        let openSteps = checklists.reduce(0) { sum, list in
-            sum + list.steps.filter { !$0.isDone && !$0.isSkipped }.count
+    private func buildTodoBuckets() -> TodoBuckets {
+        var buckets = TodoBuckets(
+            checklists: checklists,
+            promises: promises,
+            goals: goals,
+            visibleCheckins: visibleCheckins
+        )
+        for item in scopedBotTodos {
+            if item.item.isFailed { buckets.failed.append(item) }
+            else if item.item.isInReview { buckets.inReview.append(item) }
+            else if item.item.isInProgress { buckets.inProgress.append(item) }
+            else if item.item.isQueued { buckets.queued.append(item) }
+            else if item.item.isDone { buckets.done.append(item) }
         }
-        return failedTodos.count
-            + inReviewTodos.count
-            + inProgressTodos.count
-            + queuedTodos.count
-            + openSteps
-            + promises.count
-            + goals.count
+        return buckets
     }
 
     /// Fleet-wide actual todo open count (excluding hand-offs) for the empty-state switch link.
@@ -304,21 +307,6 @@ private struct InspectorTodosContent: View {
         showsCheckins ? checkins : []
     }
 
-    private var hasOpenQueue: Bool {
-        !failedTodos.isEmpty
-            || !inReviewTodos.isEmpty
-            || !inProgressTodos.isEmpty
-            || !queuedTodos.isEmpty
-            || !checklists.isEmpty
-            || !promises.isEmpty
-            || !goals.isEmpty
-            || !visibleCheckins.isEmpty
-    }
-
-    private var isEmpty: Bool {
-        !hasOpenQueue && doneTodos.isEmpty
-    }
-
     private var showsBotTag: Bool {
         if scope == .allFleet { return true }
         if case .group = target { return true }
@@ -342,8 +330,9 @@ private struct InspectorTodosContent: View {
     }
 
     var body: some View {
+        let buckets = buildTodoBuckets()
         VStack(alignment: .leading, spacing: 10) {
-            header
+            header(buckets: buckets)
             scopePicker
 
             if showingQuickAdd, let addTarget = quickAddTarget {
@@ -356,76 +345,76 @@ private struct InspectorTodosContent: View {
             if let errorNotice {
                 noticeRow(symbol: "wifi.exclamationmark", color: AppColor.caution, text: errorNotice)
             }
-            if let unsupportedNotice, isEmpty {
+            if let unsupportedNotice, buckets.isEmpty {
                 noticeRow(symbol: "arrow.up.circle", color: .secondary, text: unsupportedNotice)
             }
 
-            if !hasOpenQueue {
+            if !buckets.hasOpenQueue {
                 emptyState
             } else {
                 // 1. Failed / Needs Attention (sticky until resolved or dismissed)
-                if !failedTodos.isEmpty {
+                if !buckets.failed.isEmpty {
                     sectionHeader(
                         "Failed / Needs Attention",
-                        count: failedTodos.count,
+                        count: buckets.failed.count,
                         symbol: "exclamationmark.triangle.fill",
                         tint: AppColor.failure
                     )
-                    ForEach(failedTodos) { scoped in
+                    ForEach(buckets.failed) { scoped in
                         botTodoCard(scoped.item, on: scoped.server)
                     }
                 }
 
                 // 2. In Review (worktree helpers awaiting independent review sign-off)
-                if !inReviewTodos.isEmpty {
+                if !buckets.inReview.isEmpty {
                     sectionHeader(
                         "In Review",
-                        count: inReviewTodos.count,
+                        count: buckets.inReview.count,
                         symbol: "checkmark.shield",
                         tint: AppColor.caution
                     )
-                    ForEach(inReviewTodos) { scoped in
+                    ForEach(buckets.inReview) { scoped in
                         botTodoCard(scoped.item, on: scoped.server)
                     }
                 }
 
                 // 3. In Progress (auto-tracked helpers + active todos + live turn steps + active goals)
-                if inProgressSectionCount > 0 {
-                    sectionHeader("In Progress", count: inProgressSectionCount, symbol: "bolt.circle")
-                    ForEach(inProgressTodos) { scoped in
+                if buckets.inProgressSectionCount > 0 {
+                    sectionHeader("In Progress", count: buckets.inProgressSectionCount, symbol: "bolt.circle")
+                    ForEach(buckets.inProgress) { scoped in
                         botTodoCard(scoped.item, on: scoped.server)
                     }
-                    ForEach(checklists) { list in
+                    ForEach(buckets.checklists) { list in
                         liveChecklistCard(list)
                     }
-                    ForEach(goals) { scoped in
+                    ForEach(buckets.goals) { scoped in
                         goalCard(scoped.item, on: scoped.server)
                     }
                 }
 
                 // 3. Queued (pending queued todos + open promises)
-                if queuedSectionCount > 0 {
-                    sectionHeader("Queued", count: queuedSectionCount, symbol: "tray.full")
-                    ForEach(queuedTodos) { scoped in
+                if buckets.queuedSectionCount > 0 {
+                    sectionHeader("Queued", count: buckets.queuedSectionCount, symbol: "tray.full")
+                    ForEach(buckets.queued) { scoped in
                         botTodoCard(scoped.item, on: scoped.server)
                     }
-                    ForEach(promises) { scoped in
+                    ForEach(buckets.promises) { scoped in
                         promiseCard(scoped.item, on: scoped.server)
                     }
                 }
 
                 // 4. Scheduled Check-ins (All fleet & group views only)
-                if !visibleCheckins.isEmpty {
-                    sectionHeader("Scheduled Check-ins", count: visibleCheckins.count, symbol: "clock")
-                    ForEach(visibleCheckins) { scoped in
+                if !buckets.visibleCheckins.isEmpty {
+                    sectionHeader("Scheduled Check-ins", count: buckets.visibleCheckins.count, symbol: "clock")
+                    ForEach(buckets.visibleCheckins) { scoped in
                         checkinCard(scoped.item, on: scoped.server)
                     }
                 }
             }
 
             // 5. Recently Done (24h) — compact collapsed disclosure
-            if !doneTodos.isEmpty {
-                completedTodaySection
+            if !buckets.done.isEmpty {
+                completedTodaySection(buckets.done)
             }
         }
         .accessibilityElement(children: .contain)
@@ -439,21 +428,21 @@ private struct InspectorTodosContent: View {
         }
     }
 
-    private var header: some View {
+    private func header(buckets: TodoBuckets) -> some View {
         HStack(spacing: 6) {
             Text("Todos")
                 .font(.subheadline.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
-            if !failedTodos.isEmpty {
-                Text("\(failedTodos.count) failed")
+            if !buckets.failed.isEmpty {
+                Text("\(buckets.failed.count) failed")
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(AppColor.failure)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
                     .background(AppColor.failure.opacity(0.14), in: Capsule())
             }
-            if openCount > 0 {
-                Text("\(openCount) open")
+            if buckets.openCount > 0 {
+                Text("\(buckets.openCount) open")
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 6)
@@ -559,7 +548,7 @@ private struct InspectorTodosContent: View {
         .inspectorCard(padding: 8)
     }
 
-    private var completedTodaySection: some View {
+    private func completedTodaySection(_ doneTodos: [ScopedItem<FleetBotTodo>]) -> some View {
         DisclosureGroup(isExpanded: $showCompletedToday) {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(doneTodos) { scoped in

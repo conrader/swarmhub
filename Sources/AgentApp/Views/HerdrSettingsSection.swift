@@ -477,19 +477,7 @@ struct HerdrAgentControls: View {
                 }
             }
             if !note.isEmpty { Text(note).font(.callout).textSelection(.enabled) }
-            if let usage = store.herdrPresence(for: bot)?.usage {
-                SettingBlock(title: "Session usage", detail: usage.opencodeCostUsd == nil ? "Reported by Codex after each model call." : "OpenCode uses the endpoint’s price when available and can estimate from model rates.") {
-                    if let context = usage.contextTokens, let percent = usage.contextPercent, let window = usage.windowTokens {
-                        LabeledContent("Context", value: "\(context.formatted()) of \(window.formatted()) tokens (\(percent)%)")
-                    } else if let context = usage.contextTokens {
-                        LabeledContent("Last model call", value: "\(context.formatted()) tokens")
-                    }
-                    if usage.opencodeCostUsd != nil {
-                        LabeledContent("Estimated session cost", value: usage.estimatedCost ?? "No priced usage reported")
-                    }
-                    LabeledContent("Conversation total", value: "\(usage.totalTokens.formatted()) tokens")
-                }
-            }
+            HerdrSessionUsageBlock(usageEntry: store.usageEntry(for: bot))
             SummarizeBotButton(bot: bot, disabled: restarting || switching) { note = $0 }
             if !bot.documentReadOnly {
                 Divider()
@@ -848,6 +836,28 @@ struct HerdrModelPicker: View {
                         }.disabled(HerdrModelChoice.apiModelID(typedID) == nil)
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Isolated leaf view subscribed to `BotUsageEntry` so live token/cost poll ticks update
+/// the bot settings Session usage readout without `AppStore.objectWillChange`.
+private struct HerdrSessionUsageBlock: View {
+    @ObservedObject var usageEntry: BotUsageEntry
+
+    var body: some View {
+        if let usage = usageEntry.usage {
+            SettingBlock(title: "Session usage", detail: usage.opencodeCostUsd == nil ? "Reported by Codex after each model call." : "OpenCode uses the endpoint’s price when available and can estimate from model rates.") {
+                if let context = usage.contextTokens, let percent = usage.contextPercent, let window = usage.windowTokens {
+                    LabeledContent("Context", value: "\(context.formatted()) of \(window.formatted()) tokens (\(percent)%)")
+                } else if let context = usage.contextTokens {
+                    LabeledContent("Last model call", value: "\(context.formatted()) tokens")
+                }
+                if usage.opencodeCostUsd != nil {
+                    LabeledContent("Estimated session cost", value: usage.estimatedCost ?? "No priced usage reported")
+                }
+                LabeledContent("Conversation total", value: "\(usage.totalTokens.formatted()) tokens")
             }
         }
     }

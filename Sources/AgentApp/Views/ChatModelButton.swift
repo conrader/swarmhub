@@ -52,26 +52,35 @@ struct ChatModelButton: View {
     }
 
     private var caption: some View {
-        let usage = store.herdrPresence(for: bot)?.usage
-        return VStack(alignment: .leading, spacing: 2) {
-            if let reading, let label = reading.confirmedModelLabel {
-                ViewThatFits(in: .horizontal) {
-                    Text(reading.headerModel).fixedSize()
-                    Text(label.split(separator: "/").last.map(String.init) ?? label)
+        ChatModelUsageCaption(reading: reading, usageEntry: store.usageEntry(for: bot))
+    }
+
+    private struct ChatModelUsageCaption: View {
+        let reading: HerdrAgentReading?
+        @ObservedObject var usageEntry: BotUsageEntry
+
+        var body: some View {
+            let usage = usageEntry.usage
+            VStack(alignment: .leading, spacing: 2) {
+                if let reading, let label = reading.confirmedModelLabel {
+                    ViewThatFits(in: .horizontal) {
+                        Text(reading.headerModel).fixedSize()
+                        Text(label.split(separator: "/").last.map(String.init) ?? label)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(reading.headerModel)
+                } else {
+                    Text(reading?.headerModel ?? "Model settings")
                 }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(reading.headerModel)
-            } else {
-                Text(reading?.headerModel ?? "Model settings")
-            }
-            if let target = reading?.pendingTarget {
-                Text("Next direct turn · \(target)")
-            } else if let percent = usage?.contextPercent {
-                Text("Context \(percent)%").foregroundStyle(.secondary).monospacedDigit()
-            } else if let cost = usage?.estimatedCost {
-                Text("Est. \(cost)").foregroundStyle(.secondary).monospacedDigit()
-            }
-        }.lineLimit(1).font(.caption)
+                if let target = reading?.pendingTarget {
+                    Text("Next direct turn · \(target)")
+                } else if let percent = usage?.contextPercent {
+                    Text("Context \(percent)%").foregroundStyle(.secondary).monospacedDigit()
+                } else if let cost = usage?.estimatedCost {
+                    Text("Est. \(cost)").foregroundStyle(.secondary).monospacedDigit()
+                }
+            }.lineLimit(1).font(.caption)
+        }
     }
 
     @ViewBuilder private var choices: some View {

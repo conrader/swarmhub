@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 
 /// Answers the store would otherwise recompute on every view body: each is kept with the facts it was read from and
 /// thrown away when one of them changes. Any change to the app's settings (`UserDefaults`) in this process, and the
@@ -56,4 +57,56 @@ final class AppStoreLookupCaches: @unchecked Sendable {
 
     var sidebarLayoutCache: (key: Int, organisation: SidebarOrganisation, layout: SidebarLayout)?
     var menuBarSummaryCache: (key: Int, helpers: [HerdrHelperParent: HerdrClient.Helpers], inboxes: [String: WorkspaceApprovalInbox], summary: MenuBarSummary)?
+
+    // MARK: Retired servers & active coding agent bots
+
+    var retiredServersCache: (generation: Int, value: HerdrRetiredServers)?
+    var activeCodingBotsCache: (revision: Int, nativeWorking: Set<UUID>, unansweredDirect: Set<UUID>)?
+    var retiredServersBuilds = 0
+    var activeCodingBotsBuilds = 0
+}
+
+/// Non-observable wrapper so leaf views (like transcript message rows) can call store helpers and actions
+/// without subscribing to every `AppStore.objectWillChange` broadcast across the workspace.
+@MainActor final class AppStoreRef: Equatable {
+    unowned let store: AppStore
+    init(_ store: AppStore) { self.store = store }
+    nonisolated static func == (lhs: AppStoreRef, rhs: AppStoreRef) -> Bool { lhs === rhs }
+}
+
+/// Per-bot observable session usage so token/cost poll ticks only update the tiny usage badge
+/// instead of broadcasting `AppStore.objectWillChange` across the entire workspace.
+@MainActor final class BotUsageEntry: ObservableObject {
+    @Published var usage: HerdrClient.SessionUsage?
+    init(_ usage: HerdrClient.SessionUsage? = nil) { self.usage = usage }
+}
+
+@MainActor final class BotUsageBook {
+    private var entries: [UUID: BotUsageEntry] = [:]
+
+    func entry(for botID: UUID, current: HerdrClient.SessionUsage?) -> BotUsageEntry {
+        if let existing = entries[botID] { return existing }
+        let created = BotUsageEntry(current)
+        entries[botID] = created
+        return created
+    }
+
+    func sync(old: [UUID: HerdrAgentPresence], new: [UUID: HerdrAgentPresence]) {
+        for (id, entry) in entries {
+            let next = new[id]?.usage
+            if old[id]?.usage != next || entry.usage != next {
+                entry.usage = next
+            }
+        }
+    }
+}
+
+/// Isolated focus trigger for chat composers so clearing `composerFocus = nil` after focus transfer
+/// does not broadcast `AppStore.objectWillChange` across the entire workspace.
+@MainActor final class ComposerFocusSignal: ObservableObject {
+    @Published var target: UUID?
+}
+
+extension EnvironmentValues {
+    @Entry var appStoreRef: AppStoreRef? = nil
 }

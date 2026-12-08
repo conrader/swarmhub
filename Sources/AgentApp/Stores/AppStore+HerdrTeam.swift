@@ -111,6 +111,26 @@ extension AppStore {
         }
     }
 
+    private func teamSyncSignature(_ local: [Bot], on server: HerdrServer) -> Int {
+        var hasher = Hasher()
+        hasher.combine(lookupCaches.settingsGeneration)
+        hasher.combine(server)
+        hasher.combine(herdrMainBot(on: server)?.id)
+        hasher.combine(local.count)
+        for bot in local {
+            hasher.combine(bot.id)
+            hasher.combine(bot.name)
+            hasher.combine(bot.herdrAgentName)
+            hasher.combine(bot.persona)
+            hasher.combine(bot.grokSourceID)
+            hasher.combine(bot.notificationsEnabled)
+            hasher.combine(bot.canManageBots)
+            hasher.combine(bot.documentReadOnly)
+            hasher.combine(bot.reviewedRole)
+        }
+        return hasher.finalize()
+    }
+
     func ensureTeam(_ server: HerdrServer) async throws -> Bool {
         guard persistenceEnabled else { return false }
         // A poll and a first send share the writes. After waiting, check the current roster.
@@ -122,13 +142,27 @@ extension AppStore {
         let partialKey = "herdrTeamPartialRegistration.\(server.id)"
         let pending = Set(defaults.stringArray(forKey: pendingKey) ?? [])
         guard !local.isEmpty || !owned.isEmpty || !pending.isEmpty else { return false }
+        let sig = teamSyncSignature(local, on: server)
+        let legacy = teamLegacyServers.contains(server.id)
+        if let cached = teamSynced[server.id], cached.signature == sig,
+           (try? herdrClient(for: server)) != nil {
+            let cachedIDs = Set(cached.members.map(\.id))
+            let removals = owned.union(pending).subtracting(cachedIDs).intersection(removedBots[server.id] ?? [])
+            if pending.isDisjoint(with: cachedIDs), removals.isEmpty,
+               legacy ? now().timeIntervalSince(cached.at) < 300 : !teamNeedsRead(server, ids: cachedIDs) {
+                return cached.ok
+            }
+        }
         let members = try teamMembers(local, on: server, copies: TeamSync.copies(in: defaults, server: server.id))
         let ids = Set(members.map(\.id))
         let removals = owned.union(pending).subtracting(ids).intersection(removedBots[server.id] ?? [])
         // A server with revisions is written only when the person changed a bot; an older one every five minutes.
-        let legacy = teamLegacyServers.contains(server.id)
-        if pending.isDisjoint(with: ids), removals.isEmpty, let cached = teamSynced[server.id], cached.0 == members,
-           legacy ? now().timeIntervalSince(cached.1) < 300 : !teamNeedsRead(server, ids: ids) { return cached.2 }
+        if pending.isDisjoint(with: ids), removals.isEmpty, let cached = teamSynced[server.id], cached.members == members,
+           (try? herdrClient(for: server)) != nil,
+           legacy ? now().timeIntervalSince(cached.at) < 300 : !teamNeedsRead(server, ids: ids) {
+            teamSynced[server.id] = (sig, cached.members, cached.at, cached.ok)
+            return cached.ok
+        }
 
         // A partial write also invalidates a previous success if the user later reverts an edit.
         teamSynced[server.id] = nil
@@ -140,9 +174,11 @@ extension AppStore {
             var changes: [TeamSync.PartialMember]?
             // The roster this write settles: a bot added or edited while it is on its way is sent in the next round.
             var planned = members
+            var syncedSig = sig
             if !legacy, let read = await teamDirectory(server, client: client, ids: ids) {
                 changes = absorbTeam(read.bots, complete: read.complete, into: local, on: server)
                 planned = (try? teamMembers(local, on: server, copies: TeamSync.copies(in: defaults, server: server.id))) ?? members
+                syncedSig = teamSyncSignature(local, on: server)
             }
             var batches: [HerdrClient.TeamRegistrationBatch], resolved: [String: (from: String, to: String)] = [:]
             if let changes { (batches, resolved) = try await teamBatches(changes, client: client) }
@@ -168,7 +204,7 @@ extension AppStore {
                         // and this bridge has no directory, so resume legacy coordination.
                         defaults.removeObject(forKey: pendingKey)
                         teamLegacyServers.insert(server.id)
-                        teamSynced[server.id] = (members, now(), false)
+                        teamSynced[server.id] = (sig, members, now(), false)
                         if teamErrors[server.id] != nil { teamErrors[server.id] = nil }
                         return false
                     }
@@ -220,7 +256,9 @@ extension AppStore {
             outstanding.subtract(ids.union(forgotten))
             savePendingMembers(outstanding, key: pendingKey)
             defaults.removeObject(forKey: partialKey)
-            if !unsent { teamSynced[server.id] = (planned, now(), true) }
+            if !unsent {
+                teamSynced[server.id] = (syncedSig, planned, now(), true)
+            }
             return true
         }
         teamRegistrations[server.id] = task

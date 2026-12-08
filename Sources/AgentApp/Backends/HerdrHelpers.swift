@@ -433,7 +433,7 @@ extension HerdrClient {
         }
         let choice: HerdrHelperPolicy.Tier?
         let autoMode: Bool
-        struct ReviewedRole: Codable, Equatable, Sendable {
+        struct ReviewedRole: Codable, Hashable, Sendable {
             let bot, template, program, core, commandSha256: String
         }
         var reviewedRole: ReviewedRole? = nil

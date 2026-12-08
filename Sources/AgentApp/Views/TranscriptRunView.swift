@@ -28,7 +28,7 @@ struct TranscriptRunView: View {
     var body: some View {
         if let row, let selection {
             if deferTextViews {
-                FastRunView(run: run, style: style)
+                DeferredRunView(run: run, style: style)
             } else {
                 NativeRun(run: run, style: style, row: row, selection: selection)
             }
@@ -98,6 +98,19 @@ enum TranscriptFont: Equatable, Hashable {
         case .marker: return .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
         case .caption: return .systemFont(ofSize: NSFont.smallSystemFontSize)
         default: return .systemFont(ofSize: NSFont.systemFontSize, weight: self == .bold ? .bold : .regular)
+        }
+    }
+
+    @MainActor var swiftUIFont: Font {
+        switch self {
+        case .heading(let level):
+            let size: CGFloat = switch level { case 1: 22; case 2: 17; default: 13 }
+            return .system(size: size, weight: .semibold)
+        case .code: return .system(size: NSFont.smallSystemFontSize, weight: .regular, design: .monospaced)
+        case .marker: return .system(size: NSFont.systemFontSize, weight: .regular).monospacedDigit()
+        case .caption: return .system(size: NSFont.smallSystemFontSize)
+        case .bold: return .system(size: NSFont.systemFontSize, weight: .bold)
+        case .body: return .system(size: NSFont.systemFontSize, weight: .regular)
         }
     }
 
@@ -178,6 +191,19 @@ enum TranscriptFont: Equatable, Hashable {
         let range = measureLayout.glyphRange(for: container)
         measureLayout.drawBackground(forGlyphRange: range, at: .zero)
         measureLayout.drawGlyphs(forGlyphRange: range, at: .zero)
+    }
+}
+
+private struct DeferredRunView: View {
+    let run: TranscriptText.Run
+    let style: TranscriptFont
+
+    var body: some View {
+        Text(run.value.highlightingInlineCode)
+            .font(style.swiftUIFont)
+            .lineSpacing(style == .code ? 0 : 3)
+            .foregroundStyle(style == .marker ? Color(nsColor: .controlAccentColor) : Color(nsColor: .labelColor))
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 

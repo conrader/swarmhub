@@ -54,7 +54,12 @@
   `whirlInkCache`, `eyePaths`, `mouthPaths`, `powLuts`), per-avatar `BotAvatarRenderState` and `BotAvatarModel` draw
   snapshots, `BotAvatarStageModel.members`, and `BotAvatarClock.stats` so asynchronous `Canvas` rasterization is
   thread-safe alongside main-thread ticks and concurrent canvases.
+- (i) `BotAvatar.swift` and `BotAvatarClock.swift`: on macOS, isolate animated `BotAvatarCanvas` instances inside a
+  sizing-neutral `NSHostingView` (`BotAvatarCanvasHost`, `sizingOptions = []`, `rendersAsynchronously: false`) so 24 Hz
+  clock ticks do not invalidate enclosing SwiftUI scroll/split-view layouts or stall RenderBox surface allocations on
+  the main thread (while still/paused avatars render directly without reading the clock), cap the macOS display link
+  to 15–30 Hz (preferred 24), and add `subscriberCount` / `advanceFrameForTesting` for deterministic testing.
 
-No other patches were needed beyond (a)–(h) above (verified with `swift build` and Xcode iOS builds).
+No other patches were needed beyond (a)–(i) above (verified with `swift build` and Xcode iOS builds).
 
 To re-check: `git hash-object Vendor/BotAvatarsKit/Sources/BotAvatarsKit/*.swift Vendor/BotAvatarsKit/LICENSE`.

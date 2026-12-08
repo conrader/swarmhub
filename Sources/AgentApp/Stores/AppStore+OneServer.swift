@@ -94,7 +94,14 @@ extension AppStore {
     static func placeKey(_ server: HerdrServer) -> String { [server.kind.rawValue, server.address, server.sshHost, server.sshUser].joined(separator: "|") }
 
     var retiredHerdrServers: HerdrRetiredServers {
-        defaults.data(forKey: HerdrOneServer.retiredKey).flatMap { try? JSONDecoder().decode(HerdrRetiredServers.self, from: $0) } ?? HerdrRetiredServers()
+        let generation = lookupCaches.settingsGeneration
+        if let cached = lookupCaches.retiredServersCache, cached.generation == generation {
+            return cached.value
+        }
+        let value = defaults.data(forKey: HerdrOneServer.retiredKey).flatMap { try? JSONDecoder().decode(HerdrRetiredServers.self, from: $0) } ?? HerdrRetiredServers()
+        lookupCaches.retiredServersCache = (generation, value)
+        lookupCaches.retiredServersBuilds += 1
+        return value
     }
 
     /// Adds servers to the retired record (and the bindings their bots had), closes what the app had open to them,

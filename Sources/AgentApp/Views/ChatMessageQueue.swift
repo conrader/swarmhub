@@ -124,11 +124,13 @@ struct ChatQueuePresentation {
     var reason: String?
     private(set) var order: [UUID] = []
     private(set) var answerByQuestionID: [UUID: ChatMessage] = [:]
+    private(set) var awaitingAnswerIDs: Set<UUID> = []
 
     init(_ messages: [ChatMessage]) {
         transcript.reserveCapacity(messages.count)
         order.reserveCapacity(messages.count)
         var previousWasWaiting = false
+        var lastAssistantIndex = -1
         for message in messages {
             if byID[message.id] == nil { byID[message.id] = message }
             if previousWasWaiting, message.role == .system, message.metadata[TurnWaitCopy.key] == "line" {
@@ -141,12 +143,17 @@ struct ChatQueuePresentation {
             previousWasWaiting = message.isQueuedUserMessage
             if previousWasWaiting { waiting.append(message) }
             if !message.isSilent {
+                if message.role == .assistant { lastAssistantIndex = transcript.count }
                 transcript.append(message)
                 order.append(message.id)
                 if message.role == .assistant, let questionID = message.replyToID, answerByQuestionID[questionID] == nil {
                     answerByQuestionID[questionID] = message
                 }
             }
+        }
+        let start = lastAssistantIndex >= 0 ? lastAssistantIndex + 1 : 0
+        if start < transcript.count {
+            awaitingAnswerIDs = Set(transcript[start...].compactMap { $0.role == .user ? $0.id : nil })
         }
     }
 }

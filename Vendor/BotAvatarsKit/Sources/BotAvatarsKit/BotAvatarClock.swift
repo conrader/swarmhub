@@ -23,6 +23,8 @@ public final class BotAvatarClock {
     @ObservationIgnored private var link: CADisplayLink?
     // TORVLI: (c) whether the display link is running (a live avatar exists).
     public var isRunning: Bool { link != nil }
+    // TORVLI: (i) number of active avatar clock subscribers (exposed for headless tests).
+    public var subscriberCount: Int { subs.count }
     @ObservationIgnored private var last: CFTimeInterval = 0
     @ObservationIgnored private var subs: [ObjectIdentifier: (Double) -> Void] = [:]
     @ObservationIgnored private var fpsCount = 0
@@ -51,7 +53,8 @@ public final class BotAvatarClock {
         #else
         // TORVLI: (a) macOS has no CADisplayLink(target:selector:); take the screen's link (macOS 14), none → do not start.
         guard let l = (NSScreen.main ?? NSScreen.screens.first)?.displayLink(target: proxy, selector: #selector(LinkProxy.fire(_:))) else { return }
-        l.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 30)
+        // TORVLI: (i) cap macOS display link at 20–30 Hz (preferred 24) to keep ProMotion displays from driving 60–120 Hz canvas redraws.
+        l.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 24)
         #endif
         self.proxy = proxy
         l.add(to: .main, forMode: .common)
@@ -76,6 +79,13 @@ public final class BotAvatarClock {
             fpsCount = 0
             fpsSince = now
         }
+        for tick in subs.values { tick(dt) }
+        frame &+= 1
+    }
+
+    // TORVLI: (i) advance one animation frame deterministically in tests without waiting on a display link.
+    public func advanceFrameForTesting(dt: Double = 1.0 / 24.0) {
+        self.dt = dt
         for tick in subs.values { tick(dt) }
         frame &+= 1
     }

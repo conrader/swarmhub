@@ -1,4 +1,7 @@
 import SwiftUI
+#if !canImport(UIKit)
+import AppKit
+#endif
 
 /// An animated bot avatar: one of eighteen glossy 3D shapes with a living
 /// face, in one of three states. The SwiftUI port of the web `<BotAvatar>`:
@@ -89,20 +92,39 @@ private struct BotAvatarBody: View {
     let props: BotAvatarProps
     let label: String
     @Environment(\.botAvatarStage) private var stage
+    @State private var applyRevision = 0
 
     var body: some View {
         let size = props.size
         let full = size * BOT_AVATAR_OVERSCAN
         let needsGeometry = stage != nil || (props.interactive && props.gaze == nil)
+        let pausedClock = props.paused || props.reduceMotion || !(props.speed > 0)
         Color.clear
             .frame(width: size, height: size)
             .overlay {
                 /* on a stage the stage's canvas draws this avatar */
                 if stage == nil {
-                    BotAvatarCanvas(model: model)
+                    #if !canImport(UIKit)
+                    if pausedClock {
+                        // Static/paused avatars never animate on clock ticks, so avoid NSHostingView overhead.
+                        BotAvatarCanvas(model: model, applyRevision: applyRevision, readClock: false)
+                            .frame(width: full, height: full)
+                            .offset(y: -BOT_AVATAR_RISE * size)
+                            .allowsHitTesting(false)
+                    } else {
+                        // TORVLI: (i) isolate each live avatar canvas in a sizing-neutral NSHostingView so
+                        // BotAvatarClock ticks do not re-run parent Sidebar/Chat/Inspector layout every frame.
+                        BotAvatarCanvasHost(model: model, props: props, applyRevision: applyRevision)
+                            .frame(width: full, height: full)
+                            .offset(y: -BOT_AVATAR_RISE * size)
+                            .allowsHitTesting(false)
+                    }
+                    #else
+                    BotAvatarCanvas(model: model, applyRevision: applyRevision, readClock: !pausedClock)
                         .frame(width: full, height: full)
                         .offset(y: -BOT_AVATAR_RISE * size)
                         .allowsHitTesting(false)
+                    #endif
                 }
             }
             // TORVLI: (g) attach GeometryReader only when needed (stage or interactive pointer-tracking without gaze) to avoid per-row scroll overhead.
@@ -121,7 +143,10 @@ private struct BotAvatarBody: View {
             }
             // TORVLI: (g) attach tap/drag gestures only when interactive to avoid gesture arbitration on List rows during scroll.
             .modifier(BotAvatarInteractionModifier(interactive: props.interactive, paused: props.paused, model: model))
-            .onChange(of: props, initial: true) { _, p in model.apply(p) }
+            .onChange(of: props, initial: true) { _, p in
+                model.apply(p)
+                applyRevision &+= 1
+            }
             .onDisappear { model.stop() }
             .accessibilityLabel(label)
             .accessibilityAddTraits(.isImage)
@@ -180,16 +205,87 @@ struct BotAvatarProps: Equatable {
     var reaction: Int // TORVLI: native tap signal.
 }
 
+#if !canImport(UIKit)
+// TORVLI: (i) host each avatar canvas in a sizing-neutral child NSHostingView so 30 Hz clock ticks
+// never dirty the enclosing SidebarView / ChatView / InfoPanel SwiftUI layout graphs.
+private struct BotAvatarCanvasHost: NSViewRepresentable {
+    let model: BotAvatarModel
+    let props: BotAvatarProps
+    let applyRevision: Int
+
+    final class Container: NSView {
+        weak var model: BotAvatarModel?
+        var props: BotAvatarProps
+        var applyRevision: Int
+        let hosting: NSHostingView<BotAvatarCanvas>
+
+        init(model: BotAvatarModel, props: BotAvatarProps, applyRevision: Int) {
+            self.model = model
+            self.props = props
+            self.applyRevision = applyRevision
+            let hosting = NSHostingView(rootView: BotAvatarCanvas(model: model, applyRevision: applyRevision))
+            hosting.sizingOptions = []
+            hosting.wantsLayer = true
+            hosting.layer?.backgroundColor = NSColor.clear.cgColor
+            self.hosting = hosting
+            super.init(frame: .zero)
+            wantsLayer = true
+            layer?.backgroundColor = NSColor.clear.cgColor
+            addSubview(hosting)
+        }
+
+        @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            if hosting.frame != bounds {
+                hosting.frame = bounds
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Container {
+        Container(model: model, props: props, applyRevision: applyRevision)
+    }
+
+    func updateNSView(_ view: Container, context: Context) {
+        if view.model !== model || view.props != props || view.applyRevision != applyRevision {
+            view.model = model
+            view.props = props
+            view.applyRevision = applyRevision
+            view.hosting.rootView = BotAvatarCanvas(model: model, applyRevision: applyRevision)
+        }
+    }
+
+    static func dismantleNSView(_ view: Container, coordinator: ()) {
+        view.model = nil
+    }
+}
+#endif
+
 /// The canvas: observes the shared clock and draws the model's pose.
 private struct BotAvatarCanvas: View {
     let model: BotAvatarModel
+    var applyRevision: Int = 0
+    var readClock: Bool = true
     var body: some View {
         /* reading the clock's frame here makes the canvas redraw each tick */
-        let frame = BotAvatarClock.shared.frame
+        let frame = readClock ? BotAvatarClock.shared.frame : 0
+        let _ = applyRevision
+        #if !canImport(UIKit)
+        // TORVLI: (i) synchronous CGDrawingLayer inside the isolated host avoids 20+ RBLayer Metal surface waits per frame.
+        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { ctx, size in
+            model.draw(&ctx, size: size, frame: frame)
+        }
+        #else
         // TORVLI: (g) rasterize off the main thread; draw state and caches are lock-protected.
         Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: true) { ctx, size in
             model.draw(&ctx, size: size, frame: frame)
         }
+        #endif
     }
 }
 

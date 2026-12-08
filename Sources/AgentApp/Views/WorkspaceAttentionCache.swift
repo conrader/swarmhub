@@ -28,12 +28,24 @@ struct WorkspaceAttentionSnapshot {
 /// cache, never on the store: the views that show attention observe it (`AttentionObserving`).
 @MainActor final class WorkspaceAttentionCache: ObservableObject {
     private unowned let store: AppStore
+    private struct AttentionPresenceStamp: Equatable {
+        let server: HerdrServer
+        let session: HerdrClient.AgentRef?
+        let isActive: Bool
+        init(_ presence: HerdrAgentPresence) {
+            server = presence.server
+            session = presence.session
+            isActive = presence.isActive
+        }
+    }
+
     private var cached: WorkspaceAttentionSnapshot?
     private var cachedStoreSignature: Int?
-    private var cachedPresence: [UUID: HerdrAgentPresence] = [:]
+    private var cachedPresence: [UUID: AttentionPresenceStamp] = [:]
     private var cachedReadiness: [UUID: HerdrAgentReadiness] = [:]
     private var cachedHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]
     private var cachedPrompts: [UUID: HerdrPrompt] = [:]
+    private var openCardsCache: [UUID: (revision: Int, minute: Int, sleeping: Bool, indexed: [OpenCard], cards: [OpenCard])] = [:]
     private var storeDirty = true
     private var inputs: [String: WorkspaceApprovalInbox] = [:]
     private var storeChanges: AnyCancellable?
@@ -86,6 +98,7 @@ struct WorkspaceAttentionSnapshot {
     /// Publishes on this cache once per run of changes, after the change (the publishers above fire before it).
     private func invalidate() {
         cached = nil
+        openCardsCache.removeAll(keepingCapacity: true)
         invalidationGeneration &+= 1
         guard notify == nil else { return }
         notify = Task { [weak self] in
@@ -211,24 +224,42 @@ struct WorkspaceAttentionSnapshot {
     /// A choice that no longer holds (`ChoiceLifecycle`) never counts.
     func openCards(in chat: SidebarChat) -> [OpenCard] {
         let revision: Int
+        let sleeping: Bool
         switch chat {
-        case .bot(let bot): revision = bot.historyRevision
-        case .group(let group): revision = group.historyRevision
+        case .bot(let bot):
+            revision = bot.historyRevision
+            sleeping = store.isSleeping(bot)
+        case .group(let group):
+            revision = group.historyRevision
+            sleeping = false
         }
         let minute = Int(store.now().timeIntervalSince1970 / 60)
-        return indexedCards(in: chat).filter { card in
+        let index = cardIndexes[chat.id] ?? OpenCardIndex()
+        cardIndexes[chat.id] = index
+        let cards = indexedCards(in: chat, using: index)
+        if let cached = openCardsCache[chat.id],
+           cached.revision == revision,
+           cached.minute == minute,
+           cached.sleeping == sleeping,
+           cached.indexed == cards,
+           cards.allSatisfy({ !$0.kind.isChoice || closedCards[$0.id]?.stamp == store.choiceCardStamp($0, in: chat, revision: revision, minute: minute, indexedMessage: index.message(for: $0.messageID)) }) {
+            return cached.cards
+        }
+        let open = cards.filter { card in
             guard card.kind.isChoice else { return true }
             // Read again only when the chat, the card's row, the bot's sleep or the minute changed.
-            let stamp = store.choiceCardStamp(card, in: chat, revision: revision, minute: minute)
+            let stamp = store.choiceCardStamp(card, in: chat, revision: revision, minute: minute, indexedMessage: index.message(for: card.messageID))
             if let cached = closedCards[card.id], cached.stamp == stamp { return !cached.closed }
             let closed = store.choiceCardClosed(card, in: chat)
             closedCards[card.id] = (stamp, closed)
             return !closed
         }
+        openCardsCache[chat.id] = (revision, minute, sleeping, cards, open)
+        return open
     }
 
-    private func indexedCards(in chat: SidebarChat) -> [OpenCard] {
-        let index = cardIndexes[chat.id] ?? OpenCardIndex()
+    private func indexedCards(in chat: SidebarChat, using index: OpenCardIndex? = nil) -> [OpenCard] {
+        let index = index ?? cardIndexes[chat.id] ?? OpenCardIndex()
         cardIndexes[chat.id] = index
         switch chat {
         case .bot(let bot):
@@ -298,11 +329,12 @@ struct WorkspaceAttentionSnapshot {
 
     func snapshot(_ inboxes: [String: WorkspaceApprovalInbox]) -> WorkspaceAttentionSnapshot {
         let sig: Int
+        let presenceStamps = store.herdrAgentPresence.mapValues(AttentionPresenceStamp.init)
         if let cached, inboxes == inputs {
             if !storeDirty { return cached }
             sig = storeSignature()
             if cachedStoreSignature == sig,
-               cachedPresence == store.herdrAgentPresence,
+               cachedPresence == presenceStamps,
                cachedReadiness == store.herdrReadiness,
                cachedHelpers == store.herdrHelpers,
                cachedPrompts == store.herdrPrompts {
@@ -317,10 +349,11 @@ struct WorkspaceAttentionSnapshot {
         let live = Set(store.bots.map(\.id) + store.groups.map(\.id))
         cardIndexes = cardIndexes.filter { live.contains($0.key) }
         turnIndexes = turnIndexes.filter { live.contains($0.key) }
+        openCardsCache = openCardsCache.filter { live.contains($0.key) }
         let result = WorkspaceAttentionSnapshot(store.workspaceActivity(inboxes: inboxes), store: store)
         cached = result
         cachedStoreSignature = sig
-        cachedPresence = store.herdrAgentPresence
+        cachedPresence = presenceStamps
         cachedReadiness = store.herdrReadiness
         cachedHelpers = store.herdrHelpers
         cachedPrompts = store.herdrPrompts
