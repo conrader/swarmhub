@@ -534,15 +534,20 @@ async fn a_box_that_cannot_start_answers_the_call_with_why() {
     assert_eq!(opened["result"]["capabilities"], json!({"tools":{}}));
     assert_eq!(opened["result"]["serverInfo"]["name"], "browser");
     c.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
-    // With no tool list kept yet, the list needs the box.
+    // Cold tools/list returns KNOWN_TOOLS (+ browser_take_back) immediately without starting the box.
     c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
-    let answer = c.recv().await;
-    let why = answer["error"]["message"].as_str().unwrap();
-    assert!(why.contains("Cannot connect to the Docker daemon"), "{answer}");
-    assert_eq!(answer, json!({"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":why}}));
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"browser_navigate"), "{names:?}");
+    assert!(names.contains(&"browser_take_back"), "{names:?}");
+    assert_eq!(r.runs("relay-broken"), 0);
+    // The first tools/call starts the box and surfaces Docker errors when Docker is unavailable.
     c.send(call(3, "browser_navigate", "x")).await;
+    let answer = c.recv().await;
+    let why = answer["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(why.contains("Cannot connect to the Docker daemon"), "{answer}");
     assert_eq!(
-        c.recv().await,
+        answer,
         json!({"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":why}],"isError":true}})
     );
 }
@@ -633,13 +638,23 @@ async fn opening_a_session_starts_no_box_until_the_first_call() {
 }
 
 #[tokio::test]
-async fn the_first_tool_list_starts_the_box_and_is_kept_for_later_sessions() {
+async fn cold_tool_list_skips_box_and_live_tool_list_is_kept_for_later_sessions() {
     let r = rig("relay-keep").await;
     let mut c = r.open().await;
     c.start().await;
+    // Cold tools/list returns KNOWN_TOOLS immediately without starting the box.
     c.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
-    assert_eq!(c.recv().await["result"]["tools"][0]["name"], "fake_tool");
+    let listed = c.recv().await;
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"browser_navigate"), "{names:?}");
+    assert!(names.contains(&"browser_take_back"), "{names:?}");
+    assert_eq!(r.runs("relay-keep"), 0);
+    // The first tools/call starts the box; a tools/list on the live box caches its result.
+    c.send(call(3, "browser_navigate", "go")).await;
+    assert_eq!(c.recv().await["result"]["content"][0]["text"], "go");
     assert_eq!(r.runs("relay-keep"), 1);
+    c.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).await;
+    assert_eq!(c.recv().await["result"]["tools"][0]["name"], "fake_tool");
     let mut later = r.open().await;
     later.start().await;
     later.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
@@ -710,16 +725,24 @@ async fn one_bots_kept_opening_never_reaches_another_bot() {
     let r = rig_with(lookup, "").await;
     let mut a = r.open_as(&"a".repeat(32)).await;
     a.start().await;
+    a.send(call(1, "browser_navigate", "a")).await;
+    assert_eq!(a.recv().await["result"]["content"][0]["text"], "a");
     a.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
     assert_eq!(a.recv().await["result"]["tools"][0]["name"], "fake_tool");
     assert_eq!(r.runs("relay-bot-a"), 1);
-    // Bot B opens with the plain local answer, and its first list starts its own box.
+    // Bot B opens with the plain local answer, cold tools/list does not start its box, and its first call starts its own box.
     let mut b = r.open_as(&"b".repeat(32)).await;
     b.start().await;
     b.send(json!({"jsonrpc":"2.0","id":5,"method":"initialize","params":{}})).await;
     assert_eq!(b.recv().await["result"]["serverInfo"]["name"], "browser");
     assert_eq!(r.runs("relay-bot-b"), 0);
     b.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let b_listed = b.recv().await;
+    assert!(b_listed["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "browser_navigate"));
+    assert_eq!(r.runs("relay-bot-b"), 0);
+    b.send(call(3, "browser_navigate", "b")).await;
+    assert_eq!(b.recv().await["result"]["content"][0]["text"], "b");
+    b.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})).await;
     assert_eq!(b.recv().await["result"]["tools"][0]["name"], "fake_tool");
     assert_eq!(r.runs("relay-bot-b"), 1);
     assert_eq!(r.seen().iter().filter(|m| *m == "tools/list").count(), 2);
@@ -1408,16 +1431,8 @@ async fn tools_list_is_the_same_in_both_modes() {
             "{mode:?}: {names:?}"
         );
         assert!(names.contains(&"browser_take_back"), "{mode:?}: {names:?}");
-        assert_eq!(
-            r.chrome_spawns(),
-            usize::from(mode == Mode::Chrome),
-            "{mode:?}"
-        );
-        assert_eq!(
-            r.runs("chrome-tools"),
-            usize::from(mode == Mode::Box),
-            "{mode:?}"
-        );
+        assert_eq!(r.chrome_spawns(), 0, "{mode:?}");
+        assert_eq!(r.runs("chrome-tools"), 0, "{mode:?}");
     }
 }
 

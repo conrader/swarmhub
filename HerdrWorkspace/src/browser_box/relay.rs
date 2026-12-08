@@ -85,7 +85,7 @@ const NO_ANSWER: &str = "The SwarmHub workspace did not answer the browser tool.
 pub(crate) const TOOL_OFF: &str =
     "Browser Box is off on this server. Turn it on in the SwarmHub app: Settings → Servers → Browser Box.";
 /// The tools of the box's Playwright MCP (the version in `browser-box/Dockerfile`), listed while no box has
-/// answered `tools/list` yet and the switch is off, so the agent sees its browser before it is turned on.
+/// answered `tools/list` yet, so the agent sees its browser immediately without cold-booting a box.
 const KNOWN_TOOLS: &str = include_str!("tools.json");
 
 /// Who a launch key belongs to: the bot's id, or the refusal to send.
@@ -1048,10 +1048,10 @@ impl Relay {
                 return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
             }
             "tools/list" if self.upstream.is_none() => {
-                let tools = self.opening().tools.or_else(|| {
-                    (!super::enabled(&self.data)).then(|| serde_json::from_str(KNOWN_TOOLS).expect("tools.json"))
-                });
-                if let (Some(id), Some(tools)) = (&id, tools) {
+                if let Some(id) = &id {
+                    let tools = self.opening().tools.unwrap_or_else(|| {
+                        serde_json::from_str(KNOWN_TOOLS).expect("tools.json")
+                    });
                     return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":with_take_back(tools)})).await;
                 }
             }
