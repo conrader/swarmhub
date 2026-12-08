@@ -439,6 +439,37 @@ struct HerdrClient: Sendable {
         let _: TeamOK = try await post("/api/bots/\(botID)/promises/\(promiseID)/close", ["state": state])
     }
 
+    private struct BotTodoEnvelope: Decodable {
+        let todo: FleetBotTodo
+    }
+
+    /// Creates a user-added todo for a bot (`POST /api/bots/{bot_id}/todos`).
+    func createTodo(botID: String, title: String, status: String = "queued", eta: String? = nil) async throws -> FleetBotTodo {
+        var body: [String: Any] = ["title": title, "status": status]
+        if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
+            body["eta"] = eta
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: body)
+        let (data, statusCode) = try await raw(request("/api/bots/\(botID)/todos", method: "POST", body: encoded))
+        guard (200..<300).contains(statusCode) else { throw Self.failure(status: statusCode, body: data) }
+        return try JSONDecoder().decode(BotTodoEnvelope.self, from: data).todo
+    }
+
+    /// Transitions a bot todo (`PATCH /api/bots/{bot_id}/todos/{id}`).
+    func updateTodo(botID: String, todoID: Int, status: String, detail: String? = nil, eta: String? = nil) async throws -> FleetBotTodo {
+        var body: [String: Any] = ["status": status]
+        if let detail = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            body["detail"] = detail
+        }
+        if let eta = eta?.trimmingCharacters(in: .whitespacesAndNewlines), !eta.isEmpty {
+            body["eta"] = eta
+        }
+        let encoded = try JSONSerialization.data(withJSONObject: body)
+        let (data, statusCode) = try await raw(request("/api/bots/\(botID)/todos/\(todoID)", method: "PATCH", body: encoded))
+        guard (200..<300).contains(statusCode) else { throw Self.failure(status: statusCode, body: data) }
+        return try JSONDecoder().decode(BotTodoEnvelope.self, from: data).todo
+    }
+
     /// `projects`: the ids of the projects on other servers the new agent may use (`HerdrProjects.swift`). The bridge
     /// tells the agent about them in its first task itself.
     /// `task` nil starts the agent ahead of time (`"warm": true`): its program starts and waits, and its first task
@@ -1212,7 +1243,7 @@ struct HerdrClient: Sendable {
     func raw(_ request: URLRequest) async throws -> (data: Data, status: Int) {
         let preparedRequest = try await prepared(request)
         try Task.checkCancellation()
-        if preparedRequest.httpMethod == "POST", let beforeMutation { try await beforeMutation() }
+        if preparedRequest.httpMethod == "POST" || preparedRequest.httpMethod == "PATCH", let beforeMutation { try await beforeMutation() }
         do {
             let (data, response) = try await session.data(for: preparedRequest)
             return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)

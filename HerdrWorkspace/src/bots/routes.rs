@@ -12,7 +12,7 @@ use axum::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -65,6 +65,8 @@ pub(crate) fn routes() -> Router<Workspace> {
             "/api/bots/{id}/promises/{promise}/close",
             post(close_promise),
         )
+        .route("/api/bots/{id}/todos", get(bot_todos).post(create_todo))
+        .route("/api/bots/{id}/todos/{todo}", patch(update_todo))
 }
 
 type Refusal = (StatusCode, Json<Value>);
@@ -935,6 +937,89 @@ async fn close_promise(
     })())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewTodo {
+    title: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    eta: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchTodo {
+    status: String,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    eta: Option<String>,
+}
+
+async fn bot_todos(State(w): State<Workspace>, Path(id): Path<String>) -> Response {
+    answered((|| {
+        let found = for_bot(&w, &id, |ctx, bot| super::todos::open_for_bot(ctx.db, &bot.id))?;
+        Ok(Json(json!({"todos": found})).into_response())
+    })())
+}
+
+async fn create_todo(State(w): State<Workspace>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    answered((|| {
+        let wanted: NewTodo = body(
+            &bytes,
+            "Send title (required), and optionally status (queued or in_progress) and eta.",
+        )?;
+        let status = wanted.status.as_deref().unwrap_or("queued");
+        let created = for_bot(&w, &id, |ctx, bot| {
+            super::todos::create(
+                ctx.db,
+                &bot.id,
+                &wanted.title,
+                status,
+                "user",
+                wanted.eta.as_deref(),
+                ctx.now,
+            )
+        })?
+        .map_err(|why| invalid(&why))?;
+        Ok((StatusCode::CREATED, Json(json!({"todo": created}))).into_response())
+    })())
+}
+
+async fn update_todo(
+    State(w): State<Workspace>,
+    Path((id, todo)): Path<(String, i64)>,
+    bytes: Bytes,
+) -> Response {
+    answered((|| {
+        let patch: PatchTodo = body(
+            &bytes,
+            "Send status (queued, in_progress, done, failed, or dismissed), and optionally detail and eta.",
+        )?;
+        let updated = for_bot(&w, &id, |ctx, bot| {
+            super::todos::transition(
+                ctx.db,
+                &bot.id,
+                todo,
+                &patch.status,
+                patch.detail.as_deref(),
+                patch.eta.as_deref(),
+                ctx.now,
+            )
+        })?
+        .map_err(|why| invalid(&why))?
+        .ok_or_else(|| {
+            refusal(
+                StatusCode::NOT_FOUND,
+                "todo_unknown",
+                "This bot has no todo with this id.",
+            )
+        })?;
+        Ok(Json(json!({"todo": updated})).into_response())
+    })())
+}
+
 fn bounds() -> Value {
     Value::Object(
         super::BOUNDS
@@ -1678,5 +1763,211 @@ mod tests {
         };
         assert!(testing::at(&history, 5_000, &set, |ctx| save(ctx, &again)).is_ok());
         assert_eq!(crate::bots::all(&history.db().unwrap()).unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn bot_todos_http_endpoints_and_fleet_todos_roundtrip() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Jarvis"]);
+        let bot = testing::bot(&history, "Jarvis");
+        let bot_id = bot.id.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = "a".repeat(64);
+        let app = crate::workspace_router(crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port,
+            token: token.clone(),
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let origin = base.clone();
+        async fn json_of(response: reqwest::Response) -> Value {
+            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+        }
+
+        // POST /api/bots/{bot}/todos creates a user-added queued todo.
+        let created_resp = client
+            .post(format!("{base}/api/bots/{bot_id}/todos"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body(json!({"title": "Cut v0.8.166 release", "eta": "~15m"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
+        let created_json = json_of(created_resp).await;
+        let todo_id = created_json["todo"]["id"].as_i64().unwrap();
+        assert_eq!(created_json["todo"]["status"], "queued");
+        assert_eq!(created_json["todo"]["source"], "user");
+        assert_eq!(created_json["todo"]["eta"], "~15m");
+
+        // PATCH /api/bots/{bot}/todos/{id} transitions to failed with detail.
+        let failed_resp = client
+            .patch(format!("{base}/api/bots/{bot_id}/todos/{todo_id}"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body(json!({"status": "failed", "detail": "Signing cert expired"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed_resp.status(), StatusCode::OK);
+        let failed_json = json_of(failed_resp).await;
+        assert_eq!(failed_json["todo"]["status"], "failed");
+        assert_eq!(failed_json["todo"]["detail"], "Signing cert expired");
+
+        // GET /api/fleet/todos includes the failed todo.
+        let fleet_resp = client
+            .get(format!("{base}/api/fleet/todos"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fleet_resp.status(), StatusCode::OK);
+        let fleet_json = json_of(fleet_resp).await;
+        assert_eq!(fleet_json["todos"].as_array().unwrap().len(), 1);
+        assert_eq!(fleet_json["todos"][0]["id"], todo_id);
+        assert_eq!(fleet_json["todos"][0]["status"], "failed");
+
+        // PATCH to done sets completed_ms, and PATCH unknown id returns 404.
+        let done_resp = client
+            .patch(format!("{base}/api/bots/{bot_id}/todos/{todo_id}"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body(json!({"status": "done"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(done_resp.status(), StatusCode::OK);
+        let done_json = json_of(done_resp).await;
+        assert_eq!(done_json["todo"]["status"], "done");
+        assert!(done_json["todo"]["completed_ms"].as_i64().is_some());
+
+        let missing_resp = client
+            .patch(format!("{base}/api/bots/{bot_id}/todos/999999"))
+            .bearer_auth(&token)
+            .header("Origin", &origin)
+            .header("Content-Type", "application/json")
+            .body(json!({"status": "dismissed"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn bot_todo_cli_commands_execute_end_to_end() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = testing::journal(&["Jarvis"]);
+        let key = testing::session(&history, "Jarvis", "t1");
+        let w = crate::Workspace {
+            core: crate::Core(scratch.path().join("core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port: 0,
+            token: String::new(),
+        };
+
+        let added = crate::bots::answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            crate::bots::Ask::TodoAdd {
+                title: "Verify release checksum".into(),
+                eta: Some("~5m".into()),
+                active: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(added.starts_with("#todo-"), "{added}");
+        let id: i64 = added.trim_start_matches("#todo-").parse().unwrap();
+
+        let listed = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)
+            .await
+            .unwrap();
+        assert!(listed.contains(&added) && listed.contains("[queued]") && listed.contains("[ETA ~5m]"), "{listed}");
+
+        let started = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoStart { id })
+            .await
+            .unwrap();
+        assert!(started.contains(&added), "{started}");
+
+        let failed = crate::bots::answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            crate::bots::Ask::TodoFail {
+                id,
+                reason: "SHA mismatch".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(failed.contains("failed"), "{failed}");
+
+        let listed_failed = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)
+            .await
+            .unwrap();
+        assert!(listed_failed.contains("[failed]") && listed_failed.contains("SHA mismatch"), "{listed_failed}");
+
+        crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoDone { id })
+            .await
+            .unwrap();
+        let empty_list = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)
+            .await
+            .unwrap();
+        assert_eq!(empty_list, "No open todos.");
+
+        let second = crate::bots::answer(
+            &w,
+            Ok("core".into()),
+            &key,
+            crate::bots::Ask::TodoAdd {
+                title: "Drop me".into(),
+                eta: None,
+                active: true,
+            },
+        )
+        .await
+        .unwrap();
+        let second_id: i64 = second.trim_start_matches("#todo-").parse().unwrap();
+        crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoDismiss { id: second_id })
+            .await
+            .unwrap();
+        let empty_again = crate::bots::answer(&w, Ok("core".into()), &key, crate::bots::Ask::TodoList)
+            .await
+            .unwrap();
+        assert_eq!(empty_again, "No open todos.");
     }
 }

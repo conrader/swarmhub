@@ -193,7 +193,7 @@ import Testing
     }
 
     @Test func todoMentionFilteringRankingCompletionAndTruncation() {
-        #expect(TodoMentionItem.Kind.allCases == [.step, .promise, .goal, .checkin])
+        #expect(TodoMentionItem.Kind.allCases == [.todo, .step, .promise, .goal, .checkin])
 
         let longTitle = "Investigate intermittent timeout when syncing build cache to mini-m4 runner overnight"
         let ownStep1 = TodoMentionItem(id: "step:1", kind: .step, token: "#1", title: "Run tests on mini-m4", subtitle: "In progress", isCurrentBot: true)
@@ -453,7 +453,7 @@ import Testing
             let text = try await mountedText(host)
             #expect(text.contains("No open todos for Jarvis."))
             #expect(!text.contains("Scheduled Check-ins"))
-            #expect(!text.contains("Daily check-in #66"))
+            #expect(!text.contains("check-in #66"))
         }
 
         // "All fleet" scope still shows Scheduled Check-ins across the fleet.
@@ -461,7 +461,7 @@ import Testing
         try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 280), fixture: fixture, size: .init(width: 280, height: 320)) { host in
             let text = try await mountedText(host)
             #expect(text.contains("Scheduled Check-ins"))
-            #expect(text.contains("Daily check-in #66"))
+            #expect(text.contains("check-in #66"))
         }
     }
 
@@ -472,5 +472,290 @@ import Testing
         #expect(!ok)
         #expect(store.fleetTodosUnsupported.contains(fixture.server.id))
         #expect(store.fleetTodosByServer[fixture.server.id] == nil)
+    }
+
+    // MARK: - 5. Zero-Token Auto Todo Queue (Priority Order, Collapsed Done, # Autocomplete, HTTP Moderation)
+
+    @Test func botTodosPanelOrdersFailedInProgressQueuedCollapsesDoneAndExcludesHandoffs() async throws {
+        let botA = Bot(name: "Jarvis", backend: .herdr)
+        let botB = Bot(name: "Builder", backend: .herdr)
+        let botAID = botA.id.uuidString.lowercased()
+        let botBID = botB.id.uuidString.lowercased()
+        let fixture = ServerFixture { _ in (404, [:]) }
+        let store = fixture.store
+        store.launchWorkEnabled = false
+        store.saveHerdrServers([fixture.server])
+        store.bots = [botA, botB]
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        // Supply todos in scrambled order to verify strict priority ordering in UI.
+        store.fleetTodosByServer[fixture.server.id] = FleetTodosResponse(
+            generatedMs: nowMs,
+            promises: [],
+            handoffs: [
+                FleetHandoffTodo(
+                    id: 99,
+                    kind: "handoff",
+                    state: "open",
+                    senderID: botAID,
+                    senderName: "Jarvis",
+                    receiverID: botBID,
+                    receiverName: "Builder",
+                    text: "Forbidden handoff item",
+                    createdMs: nowMs - 1000,
+                    deadlineMs: nil
+                )
+            ],
+            goals: [],
+            checkins: [],
+            liveChecklists: [],
+            todos: [
+                FleetBotTodo(
+                    id: 4,
+                    botID: botAID,
+                    botName: "Jarvis",
+                    title: "Shipped earlier today",
+                    status: "done",
+                    source: "helper",
+                    helperName: "done-helper",
+                    createdMs: nowMs - 7_200_000,
+                    updatedMs: nowMs - 3_600_000,
+                    completedMs: nowMs - 3_600_000
+                ),
+                FleetBotTodo(
+                    id: 3,
+                    botID: botAID,
+                    botName: "Jarvis",
+                    title: "Queued release notes",
+                    status: "queued",
+                    source: "user",
+                    eta: "~10m",
+                    createdMs: nowMs - 5_000,
+                    updatedMs: nowMs - 5_000
+                ),
+                FleetBotTodo(
+                    id: 2,
+                    botID: botAID,
+                    botName: "Jarvis",
+                    title: "Smooth chat scroll",
+                    status: "in_progress",
+                    source: "helper",
+                    helperName: "smooth-scroll",
+                    createdMs: nowMs - 120_000,
+                    updatedMs: nowMs - 120_000
+                ),
+                FleetBotTodo(
+                    id: 1,
+                    botID: botAID,
+                    botName: "Jarvis",
+                    title: "Nightly test runner",
+                    status: "failed",
+                    source: "helper",
+                    helperName: "nightly-tests",
+                    detail: "Timed out after 30m without answering",
+                    createdMs: nowMs - 1_900_000,
+                    updatedMs: nowMs - 60_000
+                ),
+            ]
+        )
+
+        store.inspectorTodosScope = .currentBot
+        try await withAccessibleBlock(BotTodosPanel(bot: botA).frame(width: 300), fixture: fixture, size: .init(width: 300, height: 520)) { host in
+            let text = try await mountedText(host)
+            // 3 open items (failed + in_progress + queued); done is collapsed, handoff excluded.
+            #expect(text.contains("1 failed"))
+            #expect(text.contains("3 open"))
+            #expect(text.contains("Add todo"))
+            #expect(text.contains("Failed / Needs Attention"))
+            #expect(text.contains("Timed out after 30m without answering"))
+            #expect(text.contains("#helper-nightly-tests"))
+            #expect(text.contains("In Progress"))
+            #expect(text.contains("#helper-smooth-scroll"))
+            #expect(text.contains("Queued"))
+            #expect(text.contains("ETA ~10m"))
+            #expect(text.contains("Completed today (1)"))
+            // Collapsed by default: done item body shouldn't clutter the expanded queue.
+            #expect(!text.contains("Shipped earlier today"))
+            // Zero handoffs mixed in.
+            #expect(!text.contains("Forbidden handoff item"))
+            #expect(!text.contains("Hand-offs"))
+
+            // Strict priority order in rendered hierarchy: Failed -> In Progress -> Queued -> Completed today.
+            let failedRange = try #require(text.range(of: "Nightly test runner"))
+            let inProgressRange = try #require(text.range(of: "Smooth chat scroll"))
+            let queuedRange = try #require(text.range(of: "Queued release notes"))
+            let completedRange = try #require(text.range(of: "Completed today (1)"))
+            #expect(failedRange.lowerBound < inProgressRange.lowerBound)
+            #expect(inProgressRange.lowerBound < queuedRange.lowerBound)
+            #expect(queuedRange.lowerBound < completedRange.lowerBound)
+        }
+    }
+
+    @Test func hashAutocompleteRanksBotTodosByScopeAndPriorityWithHelperTokens() {
+        let botA = Bot(name: "Jarvis", backend: .herdr)
+        let botB = Bot(name: "Builder", backend: .herdr)
+        let botAID = botA.id.uuidString.lowercased()
+        let botBID = botB.id.uuidString.lowercased()
+        let fixture = ServerFixture { _ in (404, [:]) }
+        let store = fixture.store
+        store.saveHerdrServers([fixture.server])
+        store.bots = [botA, botB]
+
+        store.fleetTodosByServer[fixture.server.id] = FleetTodosResponse(
+            generatedMs: 1_800_000_000_000,
+            promises: [],
+            handoffs: [
+                FleetHandoffTodo(
+                    id: 77,
+                    kind: "handoff",
+                    state: "open",
+                    senderID: botAID,
+                    senderName: "Jarvis",
+                    receiverID: botBID,
+                    receiverName: "Builder",
+                    text: "Never appear in hash autocomplete",
+                    createdMs: 100,
+                    deadlineMs: nil
+                )
+            ],
+            goals: [],
+            checkins: [],
+            liveChecklists: [],
+            todos: [
+                FleetBotTodo(id: 50, botID: botBID, botName: "Builder", title: "Other bot failed helper", status: "failed", source: "helper", helperName: "other-fail", detail: "Crash", createdMs: 10, updatedMs: 50),
+                FleetBotTodo(id: 51, botID: botAID, botName: "Jarvis", title: "Queued deploy", status: "queued", source: "user", eta: "~15m", createdMs: 20, updatedMs: 20),
+                FleetBotTodo(id: 52, botID: botAID, botName: "Jarvis", title: "Active helper task", status: "in_progress", source: "helper", helperName: "smooth-chat-scroll", createdMs: 30, updatedMs: 30),
+                FleetBotTodo(id: 53, botID: botAID, botName: "Jarvis", title: "Failed helper task", status: "failed", source: "helper", helperName: "broken-build", detail: "Timed out", createdMs: 40, updatedMs: 40),
+                FleetBotTodo(id: 54, botID: botAID, botName: "Jarvis", title: "Done task excluded", status: "done", source: "bot", createdMs: 5, updatedMs: 60, completedMs: 60),
+            ]
+        )
+
+        let items = store.todoMentionItems(for: botA)
+        // Current bot's failed -> in_progress -> queued come first, followed by other bot's failed; done & handoffs excluded.
+        #expect(items.map(\.token) == ["#helper-broken-build", "#helper-smooth-chat-scroll", "#todo-51", "#helper-other-fail"])
+        #expect(items.prefix(3).allSatisfy { $0.isCurrentBot })
+        #expect(items.last?.isCurrentBot == false)
+        #expect(!items.contains { $0.title.contains("Done task excluded") })
+        #expect(!items.contains { $0.title.contains("Never appear") })
+
+        // Typing #helper matches helper-linked todos; typing #todo-51 matches the queued todo.
+        let helperMatches = TodoMention.suggestions(for: "helper", in: items)
+        #expect(helperMatches.map(\.token) == ["#helper-broken-build", "#helper-smooth-chat-scroll", "#helper-other-fail"])
+        let todoMatches = TodoMention.suggestions(for: "todo-51", in: items)
+        #expect(todoMatches.map(\.token) == ["#todo-51"])
+        #expect(TodoMention.complete("Check #smooth", with: items[1]) == "Check #helper-smooth-chat-scroll (Active helper task) ")
+        #expect(TodoMention.complete("Prioritize #todo-51", with: items[2]) == "Prioritize #todo-51 (Queued deploy) ")
+    }
+
+    @Test func storeCreateAndUpdateTodoCallBotTodoEndpointsAndRefreshSnapshot() async throws {
+        final class StateBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var paths: [String] = []
+            private var status = "queued"
+
+            func record(_ entry: String) {
+                lock.withLock { paths.append(entry) }
+            }
+
+            func setStatus(_ next: String) {
+                lock.withLock { status = next }
+            }
+
+            func currentStatus() -> String {
+                lock.withLock { status }
+            }
+
+            func recordedPaths() -> [String] {
+                lock.withLock { paths }
+            }
+        }
+
+        let botA = Bot(name: "Jarvis", backend: .herdr)
+        let botAID = botA.id.uuidString.lowercased()
+        let box = StateBox()
+
+        let fixture = ServerFixture { request in
+            let method = request.httpMethod ?? "GET"
+            let path = request.url?.path ?? ""
+            box.record("\(method) \(path)")
+
+            if method == "POST", path == "/api/bots/\(botAID)/todos" {
+                return (201, [
+                    "todo": [
+                        "id": 7,
+                        "bot_id": botAID,
+                        "bot_name": "Jarvis",
+                        "title": "Smoke test release",
+                        "status": "queued",
+                        "source": "user",
+                        "eta": "~5m",
+                        "created_ms": 1000,
+                        "updated_ms": 1000,
+                    ]
+                ])
+            }
+            if method == "PATCH", path == "/api/bots/\(botAID)/todos/7" {
+                box.setStatus("done")
+                return (200, [
+                    "todo": [
+                        "id": 7,
+                        "bot_id": botAID,
+                        "bot_name": "Jarvis",
+                        "title": "Smoke test release",
+                        "status": "done",
+                        "source": "user",
+                        "eta": "~5m",
+                        "created_ms": 1000,
+                        "updated_ms": 2000,
+                        "completed_ms": 2000,
+                    ]
+                ])
+            }
+            if method == "GET", path == "/api/fleet/todos" {
+                let status = box.currentStatus()
+                return (200, [
+                    "generated_ms": 2000,
+                    "promises": [],
+                    "handoffs": [],
+                    "goals": [],
+                    "checkins": [],
+                    "live_checklists": [],
+                    "todos": [[
+                        "id": 7,
+                        "bot_id": botAID,
+                        "bot_name": "Jarvis",
+                        "title": "Smoke test release",
+                        "status": status,
+                        "source": "user",
+                        "eta": "~5m",
+                        "created_ms": 1000,
+                        "updated_ms": 2000,
+                    ]],
+                ])
+            }
+            return (404, [:])
+        }
+        let store = fixture.store
+        store.saveHerdrServers([fixture.server])
+        store.bots = [botA]
+
+        let created = try await store.createTodo(
+            for: botAID,
+            title: "Smoke test release",
+            status: "queued",
+            eta: "~5m",
+            on: fixture.server
+        )
+        #expect(created.id == 7)
+        #expect(created.status == "queued")
+        #expect(store.fleetTodosByServer[fixture.server.id]?.todos.first?.status == "queued")
+
+        let updated = try await store.updateTodo(created, status: "done", on: fixture.server)
+        #expect(updated.status == "done")
+        #expect(store.fleetTodosByServer[fixture.server.id]?.todos.first?.status == "done")
+
+        let calls = box.recordedPaths()
+        #expect(calls.contains("POST /api/bots/\(botAID)/todos"))
+        #expect(calls.contains("PATCH /api/bots/\(botAID)/todos/7"))
     }
 }

@@ -42,6 +42,12 @@ pub(crate) const USAGE: &str = "Bots (messages to the other bots of this server;
   swarmhub-herdr bot park status ID         inspect your park and its receipt
   swarmhub-herdr bot park judge -           submit a delegated execute signature as JSON
   swarmhub-herdr bot park backstop -        submit a delegated auto_execute signature as JSON
+  swarmhub-herdr bot todo add [--eta 10m] [--active] TITLE   add a queued (or --active) todo
+  swarmhub-herdr bot todo start ID          mark a todo in_progress
+  swarmhub-herdr bot todo done ID           mark a todo done
+  swarmhub-herdr bot todo fail ID REASON    mark a todo failed with a reason
+  swarmhub-herdr bot todo dismiss ID        dismiss a todo
+  swarmhub-herdr bot todo list              list your open todos
       TEXT `-` reads standard input. Quote a NAME of several words.
 Check-ins (the server brings you back to something, also with the app closed):
   swarmhub-herdr checkin in 30m WHAT          once; also: at 17:30 [--timezone=Europe/Warsaw]
@@ -205,6 +211,18 @@ pub(crate) enum Ask {
         status: String,
         summary: String,
     },
+    TodoAdd {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eta: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        active: bool,
+    },
+    TodoStart { id: i64 },
+    TodoDone { id: i64 },
+    TodoFail { id: i64, reason: String },
+    TodoDismiss { id: i64 },
+    TodoList,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -358,6 +376,20 @@ fn id(word: Option<&&str>) -> Result<i64, String> {
         .ok_or_else(|| "Give the number of the message, as in `bot reply 12 TEXT`.".to_owned())
 }
 
+fn todo_id(word: Option<&&str>) -> Result<i64, String> {
+    word.and_then(|word| {
+        let stripped = word.trim_start_matches('#');
+        let number = if stripped.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("todo-")) {
+            &stripped[5..]
+        } else {
+            stripped
+        };
+        number.parse::<i64>().ok()
+    })
+    .filter(|id| *id > 0)
+    .ok_or_else(|| "Give the todo id, as in `bot todo done 12` or `bot todo done #todo-12`.".to_owned())
+}
+
 /// The arguments after `bot`, `checkin` or `promise`. `stdin` supplies a text given as `-`.
 pub(crate) fn job_submit(key: &str, input: &str) -> Result<Ask, String> {
     let input = serde_json::from_str(input).map_err(|_| "Use a managed fixture job JSON document.")?;
@@ -451,6 +483,56 @@ fn parse(
                     reason: text(words, "Say why the card no longer applies.")?,
                 },
                 _ => return Err(CARD.into()),
+            }
+        }
+        ("bot", "todo") => {
+            const TODO_USAGE: &str = "Use bot todo add [--eta \"10m\"] [--active] TITLE, start ID, done ID, fail ID REASON, dismiss ID, or list.";
+            match rest {
+                ["list"] => Ask::TodoList,
+                ["start", number] => Ask::TodoStart { id: todo_id(Some(number))? },
+                ["done", number] => Ask::TodoDone { id: todo_id(Some(number))? },
+                ["dismiss", number] => Ask::TodoDismiss { id: todo_id(Some(number))? },
+                ["fail", number, words @ ..] => Ask::TodoFail {
+                    id: todo_id(Some(number))?,
+                    reason: text(words, "Say why the todo failed.")?,
+                },
+                ["add", tail @ ..] => {
+                    let mut eta: Option<String> = None;
+                    let mut active = false;
+                    let mut tail = tail;
+                    while let Some(first) = tail.first().copied() {
+                        if first == "--" {
+                            tail = &tail[1..];
+                            break;
+                        } else if first == "--active" {
+                            active = true;
+                            tail = &tail[1..];
+                        } else if first == "--eta" {
+                            let value = *tail.get(1).ok_or(TODO_USAGE)?;
+                            if eta.is_some() {
+                                return Err(TODO_USAGE.into());
+                            }
+                            eta = Some(value.to_owned());
+                            tail = &tail[2..];
+                        } else if let Some(value) = first.strip_prefix("--eta=") {
+                            if eta.is_some() {
+                                return Err(TODO_USAGE.into());
+                            }
+                            eta = Some(value.to_owned());
+                            tail = &tail[1..];
+                        } else if first.starts_with("--") {
+                            return Err(TODO_USAGE.into());
+                        } else {
+                            break;
+                        }
+                    }
+                    Ask::TodoAdd {
+                        title: text(tail, "Give the todo title.")?,
+                        eta,
+                        active,
+                    }
+                }
+                _ => return Err(TODO_USAGE.into()),
             }
         }
         ("bot", "completion") => {
@@ -998,6 +1080,60 @@ mod tests {
         ] {
             assert!(parsed("promise", refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn reads_bot_todo_commands() {
+        assert_eq!(
+            ask("bot", "todo add Ship zero-token queue"),
+            Ask::TodoAdd {
+                title: "Ship zero-token queue".into(),
+                eta: None,
+                active: false,
+            }
+        );
+        assert_eq!(
+            ask("bot", "todo add --eta 10m --active Run mini-m4 build"),
+            Ask::TodoAdd {
+                title: "Run mini-m4 build".into(),
+                eta: Some("10m".into()),
+                active: true,
+            }
+        );
+        assert_eq!(
+            ask("bot", "todo add --eta=~20m -"),
+            Ask::TodoAdd {
+                title: "from stdin".into(),
+                eta: Some("~20m".into()),
+                active: false,
+            }
+        );
+        assert_eq!(ask("bot", "todo start 4"), Ask::TodoStart { id: 4 });
+        assert_eq!(ask("bot", "todo done #todo-4"), Ask::TodoDone { id: 4 });
+        assert_eq!(ask("bot", "todo dismiss #4"), Ask::TodoDismiss { id: 4 });
+        assert_eq!(
+            ask("bot", "todo fail todo-9 Timed out after 30m"),
+            Ask::TodoFail {
+                id: 9,
+                reason: "Timed out after 30m".into(),
+            }
+        );
+        assert_eq!(ask("bot", "todo list"), Ask::TodoList);
+        for refused in [
+            "todo",
+            "todo add",
+            "todo add --eta",
+            "todo add --unknown title",
+            "todo start",
+            "todo start 0",
+            "todo done abc",
+            "todo fail 3",
+            "todo dismiss 1 extra",
+            "todo list extra",
+        ] {
+            assert!(parsed("bot", refused).is_err(), "{refused}");
+        }
+        assert!(USAGE.contains("bot todo add") && USAGE.contains("bot todo list"));
     }
 
     #[test]

@@ -19,6 +19,8 @@ pub(crate) struct FleetTodos {
     pub goals: Vec<GoalTodo>,
     pub checkins: Vec<CheckinTodo>,
     pub live_checklists: Vec<LiveChecklist>,
+    #[serde(default)]
+    pub todos: Vec<super::todos::BotTodo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -236,6 +238,8 @@ pub(crate) fn collect(
             .then_with(|| a.launch_key.cmp(&b.launch_key))
     });
 
+    let todos = super::todos::collect_fleet(db, now_ms)?;
+
     Ok(FleetTodos {
         generated_ms: now_ms,
         promises,
@@ -243,6 +247,7 @@ pub(crate) fn collect(
         goals,
         checkins,
         live_checklists,
+        todos,
     })
 }
 
@@ -390,5 +395,69 @@ mod tests {
         assert_eq!(todos.live_checklists[0].bot_name, "Alpha");
         assert_eq!(todos.live_checklists[0].launch_key, key_alpha);
         assert_eq!(todos.live_checklists[0].steps.len(), 2);
+
+        assert!(todos.todos.is_empty());
+    }
+
+    #[test]
+    fn collects_bot_todos_in_priority_order_with_recent_done_and_excludes_dismissed() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open_at(&dir.path().join("workspace.sqlite3")).unwrap();
+        let db = history.db().unwrap();
+        let now_ms = 1_796_644_800_000_i64;
+
+        db.execute(
+            "INSERT INTO bots (id, name, agent_name, main, created_ms, updated_ms)
+             VALUES ('alpha', 'Alpha', 'AlphaAgent', 1, 1000, 1000)",
+            [],
+        )
+        .unwrap();
+
+        let q = crate::bots::todos::create(&db, "alpha", "Queued task", "queued", "user", Some("~10m"), now_ms - 5_000)
+            .unwrap()
+            .unwrap();
+        let active = crate::bots::todos::create(&db, "alpha", "Active task", "in_progress", "bot", None, now_ms - 4_000)
+            .unwrap()
+            .unwrap();
+        let fail = crate::bots::todos::create(&db, "alpha", "Failed task", "in_progress", "helper", None, now_ms - 3_000)
+            .unwrap()
+            .unwrap();
+        crate::bots::todos::transition(&db, "alpha", fail.id, "failed", Some("Timed out after 30m"), None, now_ms - 2_000)
+            .unwrap()
+            .unwrap();
+        let recent_done = crate::bots::todos::create(&db, "alpha", "Done today", "queued", "bot", None, now_ms - 10_000)
+            .unwrap()
+            .unwrap();
+        crate::bots::todos::transition(&db, "alpha", recent_done.id, "done", None, None, now_ms - 1_000)
+            .unwrap()
+            .unwrap();
+        let old_done = crate::bots::todos::create(&db, "alpha", "Done 2 days ago", "queued", "bot", None, now_ms - 200_000_000)
+            .unwrap()
+            .unwrap();
+        crate::bots::todos::transition(&db, "alpha", old_done.id, "done", None, None, now_ms - 172_800_000)
+            .unwrap()
+            .unwrap();
+        let dismissed = crate::bots::todos::create(&db, "alpha", "Dismissed task", "queued", "user", None, now_ms - 500)
+            .unwrap()
+            .unwrap();
+        crate::bots::todos::transition(&db, "alpha", dismissed.id, "dismissed", None, None, now_ms - 100)
+            .unwrap()
+            .unwrap();
+
+        let drafts = Drafts::default();
+        let payload = collect(&db, &drafts, now_ms).unwrap();
+        let ids: Vec<(i64, &str)> = payload.todos.iter().map(|t| (t.id, t.status.as_str())).collect();
+        assert_eq!(
+            ids,
+            vec![
+                (fail.id, "failed"),
+                (active.id, "in_progress"),
+                (q.id, "queued"),
+                (recent_done.id, "done"),
+            ]
+        );
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["todos"][0]["detail"], "Timed out after 30m");
+        assert_eq!(json["todos"][2]["eta"], "~10m");
     }
 }

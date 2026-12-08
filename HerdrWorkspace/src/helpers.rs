@@ -210,6 +210,7 @@ impl Deferred {
     pub(super) fn cancel(self, w: &Workspace) {
         if let Ok(db) = w.history.db() {
             let _ = crate::bots::helper_followups::cancel_for_launch(&db, self.record);
+            let _ = crate::bots::todos::on_helper_cancelled(&db, self.record);
         }
         let _ = w.history.finish(
             self.record,
@@ -335,6 +336,14 @@ pub(crate) async fn stop_answered(w: &Workspace) {
             eprintln!("Could not check ended helpers for unsaved output: {error:?}");
         }
     }
+    if let Ok(db) = w.history.db() {
+        let _ = crate::bots::todos::reconcile_gone_helpers(
+            &db,
+            &hello.core.id,
+            &agents,
+            crate::history::now(),
+        );
+    }
     if let Err(error) = crate::bots::helper_followups::check(&w.history, &hello.core.id, &agents, followups) {
         eprintln!("Could not queue a helper follow-up: {error:?}");
     }
@@ -399,8 +408,22 @@ async fn save_last_output(w: &Workspace, helper: &Terminal, task: i64, seconds: 
     let (draft, screen, saved, edited) = collect_salvage(w, helper, key, task).await;
     // A helper's screen and draft may show a token it used; the saved answer never keeps it.
     let text = crate::secret_mask::mask(&salvage::text(seconds, draft.as_deref(), screen.as_deref(), &saved, &edited));
-    if let Err(error) = salvage::save(&w.history, key, task, &text) {
-        eprintln!("Could not save a stopped helper's last output: {error:?}");
+    match salvage::save(&w.history, key, task, &text) {
+        Ok(true) => {
+            if let Ok(db) = w.history.db() {
+                let detail = crate::bots::todos::timeout_failure_detail(seconds);
+                let _ = crate::bots::todos::on_helper_failed_by_key(
+                    &db,
+                    key,
+                    &detail,
+                    crate::history::now(),
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Could not save a stopped helper's last output: {error:?}");
+        }
     }
 }
 
@@ -418,8 +441,25 @@ async fn save_closed_output(w: &Workspace, helper: &Terminal, task: i64) {
         &saved,
         &edited,
     ));
-    if let Err(error) = salvage::save_with_source(&w.history, key, task, &text, salvage::SOURCE_CLOSED) {
-        eprintln!("Could not save a closed helper's last output: {error:?}");
+    match salvage::save_with_source(&w.history, key, task, &text, salvage::SOURCE_CLOSED) {
+        Ok(true) => {
+            if let Ok(db) = w.history.db() {
+                let detail = crate::bots::todos::closed_failure_detail(
+                    helper.reason.as_deref(),
+                    helper.exit_code,
+                );
+                let _ = crate::bots::todos::on_helper_failed_by_key(
+                    &db,
+                    key,
+                    &detail,
+                    crate::history::now(),
+                );
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Could not save a closed helper's last output: {error:?}");
+        }
     }
 }
 
@@ -688,6 +728,13 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
             crate::deliver_task(w.clone(), terminal, record, text)
                 .await
                 .map_err(explain)?;
+            if let Ok(db) = w.history.db() {
+                let _ = crate::bots::todos::on_helper_reopened(
+                    &db,
+                    helper.launch_key(),
+                    crate::history::now(),
+                );
+            }
             let next = next_step(&name);
             Ok(Reply {
                 text: format!(
@@ -706,6 +753,16 @@ async fn manage(w: &Workspace, key: String, action: Action) -> Result<Reply, Str
             }
             let terminal = terminal_of(agents, &helper)?;
             w.core.end(&terminal).await.map_err(explain)?;
+            if !helper.answered
+                && let Ok(db) = w.history.db()
+            {
+                let _ = crate::bots::todos::on_helper_failed_by_key(
+                    &db,
+                    helper.launch_key(),
+                    "Stopped before answering",
+                    crate::history::now(),
+                );
+            }
             Ok(Reply {
                 text: format!("Stopped {name}. Its answer stays readable."),
                 ..Reply::default()
@@ -1398,6 +1455,9 @@ async fn start(
             let remembered = stored(w.history.db())
                 .and_then(|db| worktree::remember(&db, record, &plan).map_err(|_| STORAGE.to_owned()));
             if let Err(why) = remembered.and_then(|()| core::validate_task(&message).map_err(explain)) {
+                if let Ok(db) = w.history.db() {
+                    let _ = crate::bots::todos::on_helper_cancelled(&db, record);
+                }
                 let _ = w.history.finish(record, DeliveryState::NotSent, Some(&why), None);
                 return Err(why);
             }
@@ -1417,6 +1477,9 @@ async fn start(
                     .map_err(|_| STORAGE.to_owned())
             });
             if let Err(why) = saved {
+                if let Ok(db) = w.history.db() {
+                    let _ = crate::bots::todos::on_helper_cancelled(&db, record);
+                }
                 let _ = w.history.finish(record, DeliveryState::NotSent, Some(&why), None);
                 return Err(why);
             }
@@ -1494,14 +1557,18 @@ async fn start(
                 if let Some(file) = &review_file {
                     file.remove();
                 }
+                let _ = crate::record_failure(&w.history, record, &error);
+                let why = explain(error);
                 if let Ok(db) = w.history.db() {
                     let _ = crate::bots::helper_followups::cancel_for_launch(&db, record);
+                    let _ = crate::bots::todos::on_helper_failed(
+                        &db,
+                        record,
+                        &format!("Could not start: {why}"),
+                        crate::history::now(),
+                    );
                 }
-                let _ = crate::record_failure(&w.history, record, &error);
-                Err(format!(
-                    "The helper could not be started: {}",
-                    explain(error)
-                ))
+                Err(format!("The helper could not be started: {why}"))
             }
         }
     };
@@ -1968,6 +2035,245 @@ mod tests {
         db.execute("DELETE FROM bot_state WHERE key=?1", [check_key(&admitted.key)]).unwrap();
         assert!(saved_check_strict(&db, &admitted.key).is_err());
         assert!(is_review(&db, &admitted.key));
+    }
+
+    #[test]
+    fn admit_auto_creates_bot_todo_for_non_review_helper_and_skips_review_helper() {
+        let (_scratch, history) = crate::bots::testing::journal(&["Main"]);
+        let parent_key = crate::bots::testing::session(&history, "Main", "t7");
+        let bot = crate::bots::testing::bot(&history, "Main");
+        let policy: Policy = serde_json::from_str(
+            r#"{"max_running":4,"difficulties":{"medium":{"template":"fixture","model":"small"}}}"#,
+        )
+        .unwrap();
+        let live = HashSet::new();
+
+        // 1. Non-review helper automatically gets an in_progress bot_todos row with helper_launch + helper_name.
+        let regular = {
+            let mut db = history.db().unwrap();
+            admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("smooth-scroll"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "### Fix scroll jitter in chat view\nDetailed instructions follow.",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        // 2. Review helper (--review) must NOT insert into bot_todos.
+        let review = {
+            let mut db = history.db().unwrap();
+            admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("diff-reviewer"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Review diff for branch",
+                    review_check: Some(("head=abc tree=def", "/work/repo")),
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        let open = crate::bots::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].helper_launch, Some(regular.record));
+        assert_eq!(open[0].helper_name.as_deref(), Some("smooth-scroll"));
+        assert_eq!(open[0].title, "Fix scroll jitter in chat view");
+        assert_eq!(open[0].status, "in_progress");
+        assert_eq!(open[0].source, "helper");
+        assert!(open.iter().all(|t| t.helper_launch != Some(review.record)));
+
+        // 3. Clean reply transitions regular helper todo to done.
+        assert!(crate::history::publish_reply(history.file(), &regular.key, "Codex", "All fixed.", None).unwrap());
+        let after_reply = crate::bots::todos::one(&history.db().unwrap(), &bot.id, open[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_reply.status, "done");
+        assert!(after_reply.completed_ms.is_some());
+
+        // 4. Another non-review helper that disappears without answering reconciles to sticky failed.
+        let crashed = {
+            let mut db = history.db().unwrap();
+            let admitted = admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("flaky-job"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Run integration suite on mini-m4",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            db.execute(
+                "UPDATE journal SET address='t9', created_ms=999, state='sent' WHERE id=?1",
+                [admitted.record],
+            )
+            .unwrap();
+            admitted
+        };
+        let reconciled = crate::bots::todos::reconcile_gone_helpers(
+            &history.db().unwrap(),
+            "core",
+            &[],
+            crate::history::now(),
+        )
+        .unwrap();
+        assert_eq!(reconciled, 1);
+        let failed_items = crate::bots::todos::open_for_bot(&history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(failed_items.len(), 1);
+        assert_eq!(failed_items[0].helper_launch, Some(crashed.record));
+        assert_eq!(failed_items[0].status, "failed");
+        assert_eq!(failed_items[0].detail.as_deref(), Some("Stopped before answering"));
+    }
+
+    #[tokio::test]
+    async fn save_last_output_and_save_closed_output_mark_helper_todos_sticky_failed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_journal, history) = crate::bots::testing::journal(&["Main"]);
+        let parent_key = crate::bots::testing::session(&history, "Main", "t7");
+        let bot = crate::bots::testing::bot(&history, "Main");
+        let policy: Policy = serde_json::from_str(
+            r#"{"max_running":4,"difficulties":{"medium":{"template":"fixture","model":"small"}}}"#,
+        )
+        .unwrap();
+        let live = HashSet::new();
+
+        let (timed_out, closed_helper) = {
+            let mut db = history.db().unwrap();
+            let a = admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("slow-build"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Compile release archive",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let b = admit(
+                &mut db,
+                &policy,
+                &live,
+                &Wanted {
+                    review_every_tool: false,
+                    core: "core",
+                    parent_key: &parent_key,
+                    parent_address: "t7",
+                    name: Some("oom-runner"),
+                    difficulty: Difficulty::Medium,
+                    template: "fixture",
+                    model: "small",
+                    runtime: "{}",
+                    task: "Run stress suite",
+                    review_check: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            db.execute(
+                "UPDATE journal SET address='t10', created_ms=100, state='sent' WHERE id=?1",
+                [a.record],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE journal SET address='t11', created_ms=200, state='sent' WHERE id=?1",
+                [b.record],
+            )
+            .unwrap();
+            (a, b)
+        };
+
+        let w = crate::Workspace {
+            core: crate::Core(scratch.path().join("missing-core.sock")),
+            history,
+            worker_core: None,
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: Default::default(),
+            drafts: Default::default(),
+            connected_files: None,
+            drive_access: Default::default(),
+            browser_boxes: Default::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            port: 0,
+            token: String::new(),
+        };
+
+        let t_timeout: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "live",
+            "address": "t10",
+            "created_ms": 100,
+            "labels": { "swarmhub.launch": timed_out.key }
+        }))
+        .unwrap();
+        let t_closed: Terminal = serde_json::from_value(serde_json::json!({
+            "state": "finished",
+            "address": "t11",
+            "created_ms": 200,
+            "reason": "exited",
+            "exit_code": 137,
+            "labels": { "swarmhub.launch": closed_helper.key }
+        }))
+        .unwrap();
+
+        save_last_output(&w, &t_timeout, timed_out.record, 1800).await;
+        save_closed_output(&w, &t_closed, closed_helper.record).await;
+
+        let open = crate::bots::todos::open_for_bot(&w.history.db().unwrap(), &bot.id).unwrap();
+        assert_eq!(open.len(), 2);
+        let slow = open.iter().find(|t| t.helper_launch == Some(timed_out.record)).unwrap();
+        assert_eq!(slow.status, "failed");
+        assert_eq!(slow.detail.as_deref(), Some("Timed out after 30m without answering"));
+        let oom = open.iter().find(|t| t.helper_launch == Some(closed_helper.record)).unwrap();
+        assert_eq!(oom.status, "failed");
+        assert_eq!(oom.detail.as_deref(), Some("Closed before answering (exited, exit 137)"));
     }
 
     #[test]

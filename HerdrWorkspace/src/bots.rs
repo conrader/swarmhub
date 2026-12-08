@@ -42,6 +42,7 @@ pub(crate) mod retired;
 mod routes;
 pub(crate) mod rules;
 pub(crate) mod subtasks;
+pub(crate) mod todos;
 pub(crate) mod turn_guard;
 
 pub(crate) use cli::Ask;

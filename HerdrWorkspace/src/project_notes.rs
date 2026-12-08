@@ -1394,7 +1394,7 @@ pub(super) fn spawn_background_embed(
                     Ok(res) => res,
                     Err(err) => {
                         eprintln!(
-                            "SwarmHub background note embed paused for project {project} proposal {proposal}: {err}"
+                            "SwarmHub background note embed paused for project {project} proposal {proposal}: {err:?}"
                         );
                         break;
                     }
