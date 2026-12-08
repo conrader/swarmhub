@@ -2,6 +2,7 @@ import AppKit
 import QuartzCore
 import SwiftUI
 import Testing
+@preconcurrency import BotAvatarsKit
 @testable import AgentApp
 
 @MainActor @Suite(.serialized) struct BotSwitchBenchmarkTests {
@@ -531,6 +532,183 @@ import Testing
             #expect(p50 < 95.0, "Live tick p50 \(p50)ms exceeded 95ms budget")
             #expect(p95 < 140.0, "Live tick p95 \(p95)ms exceeded 140ms budget")
             #expect(maxMs < 220.0, "Live tick max \(maxMs)ms exceeded 220ms budget")
+        }
+    }
+
+    @Test func idleLayoutAndInvalidationIsolationUnderLiveAvatarsAndPolls() async throws {
+        let (store, heavyBots, _) = Self.makeHeavyFixtureStore()
+        let activeBot = heavyBots[0]
+        let server = store.herdrServer(for: activeBot)
+        store.showInfo = true
+        store.infoTab = .todos
+        store.open(activeBot, remember: false)
+
+        let priorOverride = AvatarMotionSettings.shared.probeOverride
+        AvatarMotionSettings.shared.probeOverride = .byContext
+        AvatarActivity.shared.setCanIdleOverride(true)
+        defer {
+            AvatarMotionSettings.shared.probeOverride = priorOverride
+            AvatarActivity.shared.setCanIdleOverride(nil)
+        }
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        // Prime initial layout & caches cleanly.
+        _ = store.attentionCache.snapshot([:])
+        _ = store.retiredHerdrServers
+        for bot in store.bots { _ = store.hasActiveCodingAgent(bot) }
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+        #expect(BotAvatarClock.shared.subscriberCount >= 5, "Expected live idle avatars subscribed across sidebar/chat/inspector (count=\(BotAvatarClock.shared.subscriberCount))")
+
+        let attentionBuildsBefore = store.attentionCache.builds
+        let retiredBuildsBefore = store.lookupCaches.retiredServersBuilds
+        let codingBuildsBefore = store.lookupCaches.activeCodingBotsBuilds
+
+        // 1. 48 clock ticks (2s @ 24Hz) must isolate canvas redraws without dirtying parent views or rebuilding attention.
+        var clockTickMs: [Double] = []
+        for _ in 0..<48 {
+            let t0 = CACurrentMediaTime()
+            BotAvatarClock.shared.advanceFrameForTesting()
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            clockTickMs.append((CACurrentMediaTime() - t0) * 1000)
+        }
+
+        // 2. 20 background presence token/cost polls + focus clears must not trigger attention rebuilds or layout spikes.
+        var pollTickMs: [Double] = []
+        for i in 0..<20 {
+            let pollBot = heavyBots[i % heavyBots.count]
+            let t0 = CACurrentMediaTime()
+            store.herdrAgentPresence[pollBot.id] = HerdrAgentPresence(
+                server: server,
+                agent: HerdrClient.Agent(
+                    address: "127.0.0.1:9001",
+                    name: pollBot.herdrAgentName,
+                    state: "ready",
+                    createdMs: 1_765_000_000_000,
+                    template: "claude",
+                    status: nil,
+                    sessionUsage: HerdrClient.SessionUsage(
+                        contextTokens: 32_000 + Int64(i) * 100,
+                        windowTokens: 100_000,
+                        totalTokens: 15_400 + Int64(i) * 25,
+                        opencodeCostUsd: 0.14 + Double(i) * 0.002
+                    )
+                ),
+                program: "Claude"
+            )
+            store.composerFocus = pollBot.id
+            store.composerFocus = nil
+            _ = store.retiredHerdrServers
+            for bot in store.bots { _ = store.hasActiveCodingAgent(bot) }
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            pollTickMs.append((CACurrentMediaTime() - t0) * 1000)
+        }
+
+        _ = store.attentionCache.snapshot([:])
+        let attentionDelta = store.attentionCache.builds - attentionBuildsBefore
+        let retiredDelta = store.lookupCaches.retiredServersBuilds - retiredBuildsBefore
+        let codingDelta = store.lookupCaches.activeCodingBotsBuilds - codingBuildsBefore
+
+        let clockSorted = clockTickMs.sorted()
+        let pollSorted = pollTickMs.sorted()
+        let clockP50 = Self.percentile(clockSorted, 0.50)
+        let clockMax = clockSorted.last ?? 0
+        let pollP50 = Self.percentile(pollSorted, 0.50)
+        let pollP95 = Self.percentile(pollSorted, 0.95)
+        let pollMax = pollSorted.last ?? 0
+        print(String(format: "IdleIsolationBenchmark avatarTicks(n=%d): p50=%.2fms max=%.2fms | pollTicks(n=%d): p50=%.2fms p95=%.2fms max=%.2fms | attentionDelta=%d retiredDelta=%d codingDelta=%d",
+                     clockSorted.count, clockP50, clockMax,
+                     pollSorted.count, pollP50, pollP95, pollMax,
+                     attentionDelta, retiredDelta, codingDelta))
+
+        if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(attentionDelta == 0, "Idle avatar ticks and token/focus polls should not rebuild attention snapshot (delta=\(attentionDelta))")
+            #expect(retiredDelta == 0, "retiredHerdrServers cache should hit with no Settings changes (delta=\(retiredDelta))")
+            #expect(codingDelta == 0, "activeCodingBots cache should hit while herdrHelpers did not change (delta=\(codingDelta))")
+            #expect(clockP50 < 10.0, "Idle avatar tick p50 \(clockP50)ms exceeded 10ms budget")
+            #expect(clockMax < 25.0, "Idle avatar tick max \(clockMax)ms exceeded 25ms budget")
+            #expect(pollP50 < 10.0, "Idle poll tick p50 \(pollP50)ms exceeded 10ms budget")
+            #expect(pollP95 < 20.0, "Idle poll tick p95 \(pollP95)ms exceeded 20ms budget")
+        }
+    }
+
+    @Test func postSwitchExpansionMeetsFrameSpikeBudget() async throws {
+        let (store, heavyBots, destinations) = Self.makeHeavyFixtureStore()
+        store.showInfo = true
+        store.infoTab = .overview
+
+        let starter = store.bots[10]
+        store.open(starter, remember: false)
+
+        let (host, window) = Self.mountContentWindow(for: store)
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        // Warm starter once so ScrollView & caches are initialized cleanly.
+        store.openAndFocusComposer(.bot(starter))
+        window.displayIfNeeded(); host.layoutSubtreeIfNeeded(); CATransaction.flush()
+
+        var openMsList: [Double] = []
+        var initialSwitchMsList: [Double] = []
+        var postSwitchFrameMs: [Double] = []
+
+        for bot in heavyBots.prefix(4) {
+            let targetRow = try #require(destinations[bot.id])
+            let tStart = CACurrentMediaTime()
+            store.openAndFocusComposer(.bot(bot))
+            let tOpen = CACurrentMediaTime()
+            window.displayIfNeeded()
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while !Self.ready(host, row: targetRow) {
+                try #require(ContinuousClock.now < deadline)
+                try await Task.sleep(for: .milliseconds(1))
+                window.displayIfNeeded()
+                host.layoutSubtreeIfNeeded()
+                CATransaction.flush()
+            }
+            openMsList.append((tOpen - tStart) * 1000)
+            initialSwitchMsList.append((CACurrentMediaTime() - tStart) * 1000)
+
+            // Pump frames across 750ms after switch to cover the entire scheduleOpeningExpansionIfNeeded window.
+            let windowEnd = ContinuousClock.now.advanced(by: .milliseconds(750))
+            while ContinuousClock.now < windowEnd {
+                try await Task.sleep(for: .milliseconds(16))
+                let f0 = CACurrentMediaTime()
+                window.displayIfNeeded()
+                host.layoutSubtreeIfNeeded()
+                CATransaction.flush()
+                postSwitchFrameMs.append((CACurrentMediaTime() - f0) * 1000)
+            }
+        }
+
+        let openP50 = Self.percentile(openMsList.sorted(), 0.50)
+        let switchSorted = initialSwitchMsList.sorted()
+        let postSorted = postSwitchFrameMs.sorted()
+        let switchP50 = Self.percentile(switchSorted, 0.50)
+        let switchMax = switchSorted.last ?? 0
+        let postP50 = Self.percentile(postSorted, 0.50)
+        let postP95 = Self.percentile(postSorted, 0.95)
+        let postMax = postSorted.last ?? 0
+        print(String(format: "PostSwitchExpansionBenchmark switches(n=%d): openP50=%.2fms switchP50=%.2fms switchMax=%.2fms | postFrames(n=%d): p50=%.2fms p95=%.2fms max=%.2fms",
+                     switchSorted.count, openP50, switchP50, switchMax,
+                     postSorted.count, postP50, postP95, postMax))
+
+        if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(switchP50 < 230.0, "Initial switch p50 \(switchP50)ms exceeded 230ms budget")
+            #expect(postP95 < 45.0, "Post-switch expansion frame p95 \(postP95)ms exceeded 45ms budget")
+            #expect(postMax < 70.0, "Post-switch expansion max single-frame spike \(postMax)ms exceeded 70ms budget")
         }
     }
 }

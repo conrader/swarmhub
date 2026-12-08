@@ -116,8 +116,10 @@ import AppKit
     var personTimezoneObserver: AnyCancellable?
     var personSettingsModels: [String: HerdrPersonSettings] = [:]
     /// Each direct or group session's last helper listing, its read state, and the helper open in the detail column.
-    @Published var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:]; @Published var openHerdrHelper: HerdrHelperSelection?
-    @Published var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] = [:]
+    @Published var herdrHelpers: [HerdrHelperParent: HerdrClient.Helpers] = [:] { didSet { herdrHelpersRevision &+= 1 } }
+    @Published var openHerdrHelper: HerdrHelperSelection?
+    @Published var herdrHelperReads: [HerdrHelperParent: HerdrHelperRead] = [:] { didSet { herdrHelpersRevision &+= 1 } }
+    private(set) var herdrHelpersRevision = 0
     @Published var helperRosters: [String: HerdrHelperRoster] = [:]
     var helperRosterObserved: [String: ContinuousClock.Instant] = [:]
     var legacyHelperParentServers: Set<HerdrServer> = []
@@ -129,7 +131,7 @@ import AppKit
     let lookupCaches = AppStoreLookupCaches()
     var teamPolling: Task<Void, Never>?
     var teamRegistrations: [String: Task<Bool, Error>] = [:]
-    var teamSynced: [String: ([HerdrClient.TeamMember], Date, Bool)] = [:]
+    var teamSynced: [String: (signature: Int, members: [HerdrClient.TeamMember], at: Date, ok: Bool)] = [:]
     /// Servers whose sidebar layout is being read or written now (`AppStore+SidebarLayoutSync.swift`).
     var sidebarLayoutSyncing: Set<String> = []
     /// Servers without `/api/app/layout`, and when to look again.
@@ -170,7 +172,28 @@ import AppKit
     var herdrMovingWork: Set<UUID> = []
     var herdrMovesCleaning: Set<UUID> = []
     @Published var checkingHerdrModelChoices: Set<UUID> = []
-    @Published var herdrAgentPresence: [UUID: HerdrAgentPresence] = [:]
+    private var _herdrAgentPresence: [UUID: HerdrAgentPresence] = [:]
+    let botUsageBook = BotUsageBook()
+    lazy var storeRef = AppStoreRef(self)
+
+    var herdrAgentPresence: [UUID: HerdrAgentPresence] {
+        get { _herdrAgentPresence }
+        set {
+            let old = _herdrAgentPresence
+            let structural = old.count != newValue.count || newValue.contains { id, value in
+                guard let prev = old[id] else { return true }
+                return !prev.structurallyEquals(value)
+            }
+            if structural { objectWillChange.send() }
+            _herdrAgentPresence = newValue
+            botUsageBook.sync(old: old, new: newValue)
+        }
+    }
+
+    func usageEntry(for bot: Bot) -> BotUsageEntry {
+        botUsageBook.entry(for: bot.id, current: herdrPresence(for: bot)?.usage)
+    }
+
     @Published var herdrStoppingBots: Set<UUID> = []
     /// Latest workspace approval inboxes mirrored from `WorkspaceApprovalReader` so scenes outside `ContentView` (like the menu bar) can inspect pending approvals.
     @Published var workspaceApprovalInboxes: [String: WorkspaceApprovalInbox] = [:]
@@ -219,8 +242,16 @@ import AppKit
     /// The setup wizard's ending (`AppStore+SetupHerdr.swift`): the bot whose composer takes the keyboard once, and the
     /// chat it ended in with the number of messages it had then, which says that the first reply takes longer.
     let composerKeyboard = ComposerKeyboardHandoff()
+    let composerFocusSignal = ComposerFocusSignal()
     @Published var helperComposerFocus: HelperSteeringTarget.ID?
-    @Published var composerFocus: UUID?
+    var composerFocus: UUID? {
+        get { composerFocusSignal.target }
+        set {
+            if composerFocusSignal.target != newValue {
+                composerFocusSignal.target = newValue
+            }
+        }
+    }
     var herdrLanding: (bot: UUID, messages: Int)?
     /// Requests of a main bot's reply that the app is settling right now (`AppStore+HerdrBots.swift`): not offered meanwhile.
     var herdrReviewCreating: Set<String> = []

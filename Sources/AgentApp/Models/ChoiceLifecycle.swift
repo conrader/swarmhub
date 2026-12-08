@@ -307,12 +307,17 @@ extension AppStore {
     }
 
     /// What a Needs Attention card's state is read from, besides the chat's revision and the minute.
-    func choiceCardStamp(_ card: OpenCard, in chat: SidebarChat, revision: Int, minute: Int) -> String {
-        let messages = switch chat {
-        case .bot(let bot): bot.messages
-        case .group(let group): group.messages
+    func choiceCardStamp(_ card: OpenCard, in chat: SidebarChat, revision: Int, minute: Int, indexedMessage: ChatMessage? = nil) -> String {
+        let source: ChatMessage?
+        if let indexedMessage, indexedMessage.id == card.messageID {
+            source = indexedMessage
+        } else {
+            let messages = switch chat {
+            case .bot(let bot): bot.messages
+            case .group(let group): group.messages
+            }
+            source = messages.last { $0.id == card.messageID }
         }
-        let source = messages.last { $0.id == card.messageID }
         return [String(revision), String(minute),
                 source?.metadata[card.key] ?? "", source?.metadata[ChoiceLifecycle.serverKey(card.key)] ?? ""].joined(separator: "|")
     }

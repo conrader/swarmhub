@@ -3,12 +3,22 @@ import SwiftUI
 struct BotUsageOverview: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject var bot: Bot
+
+    var body: some View {
+        BotUsageOverviewContent(bot: bot, usageEntry: store.usageEntry(for: bot))
+    }
+}
+
+private struct BotUsageOverviewContent: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var bot: Bot
+    @ObservedObject var usageEntry: BotUsageEntry
     @State private var note = ""
 
     var body: some View {
         let server = store.herdrServer(for: bot)
         let presence = store.herdrPresence(for: bot)
-        let usage = presence?.usage
+        let usage = usageEntry.usage ?? presence?.usage
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Context & spend").accessibilityAddTraits(.isHeader)

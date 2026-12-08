@@ -24,6 +24,7 @@ import SwiftUI
 @MainActor final class AvatarActivity: ObservableObject {
     static let shared = AvatarActivity()
     @Published private(set) var canIdle = true
+    private var overrideCanIdle: Bool?
     private var observers: [NSObjectProtocol] = []
 
     private init() {
@@ -38,7 +39,16 @@ import SwiftUI
         update()
     }
 
+    func setCanIdleOverride(_ overrideValue: Bool?) {
+        overrideCanIdle = overrideValue
+        update()
+    }
+
     func update() {
+        if let overrideCanIdle {
+            if overrideCanIdle != canIdle { canIdle = overrideCanIdle }
+            return
+        }
         guard let app = NSApp else { canIdle = true; return }
         let visible = app.windows.contains { $0.isVisible && $0.canBecomeMain && $0.occlusionState.contains(.visible) && !$0.isMiniaturized }
         let next = app.isActive && visible

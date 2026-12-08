@@ -11,7 +11,8 @@ import SwiftUI
     static let minOpeningRows = 60
     static let initialTailMin = 3
     static let initialTailCap = 5
-    static let openingExpandBatch = 30
+    static let openingExpandBatch = 2
+    static let openingUpgradeBatch = 2
     static let minKeepBeyondViewport = 120
     nonisolated static let bottomTolerance: CGFloat = 12
     static func prefetchMargin(for viewportHeight: CGFloat) -> CGFloat {
@@ -43,6 +44,8 @@ import SwiftUI
     private(set) var mountedRange = 0..<0
     /// True during the first frame(s) of switching to a non-trivial chat so off-tail rows render lightweight text until settled.
     @Published private(set) var deferNonTailTextViews = false
+    /// Index boundary below which mounted rows still use lightweight `FastRunView` while upgrading incrementally.
+    private(set) var upgradedLowerBound = 0
     /// The most recent anchor-preservation vertical delta (in viewport points), exposed for tests.
     private(set) var lastCompensationDelta: CGFloat = 0
     /// True while a smooth prepend/append is waiting for its newly mounted rows to measure and settle.
@@ -92,7 +95,8 @@ import SwiftUI
             settled = false
             holds = false
             needsOpen = true
-            visible = ChatVisibleRows()
+            let preservedHeight = visible.height
+            visible = ChatVisibleRows(height: preservedHeight)
             self.revision += 1
             // Always mount the tail page ending at `order.count` (`hasLater == false`) and scroll to the newest.
             // Restore any previously expanded buffer for this conversation so switching chats never drops loaded history.
@@ -100,7 +104,9 @@ import SwiftUI
             range = restoredOpeningRange(base: opening, cached: model.cachedBuffer(for: id))
             let heavy = Self.hasHeavyTailContent(within: range, rows: rows)
             mountedRange = heavy ? Self.initialTailWindow(within: range, rows: rows, viewport: model.viewportHeight) : range
-            deferNonTailTextViews = heavy && order.count > 6 && mountedRange.count > 1
+            let shouldDefer = heavy && order.count > 6 && mountedRange.count > 1
+            deferNonTailTextViews = shouldDefer
+            upgradedLowerBound = shouldDefer ? max(0, order.count - 1) : 0
             fitting = range.count < Self.pageSize
             recordBuffer()
         } else {
@@ -124,6 +130,9 @@ import SwiftUI
                 let mountedStart = mountedFirst.flatMap { order.firstIndex(of: $0) } ?? range.lowerBound
                 let clampedStart = max(range.lowerBound, min(mountedStart, range.upperBound))
                 mountedRange = clampedStart..<range.upperBound
+            }
+            if deferNonTailTextViews {
+                upgradedLowerBound = min(upgradedLowerBound, max(0, order.count - 1))
             }
             if let pending = pendingAnchor {
                 let mounted = Set(mountedRange.map { order[$0] })
@@ -213,6 +222,10 @@ import SwiftUI
         }
         lines += 1 + length / 110
         return CGFloat(lines) * 15 + 16 + (message.attachments.isEmpty ? 0 : 120)
+    }
+
+    func isTextViewDeferred(at index: Int, lastShownIndex: Int?) -> Bool {
+        deferNonTailTextViews && index != lastShownIndex && index < upgradedLowerBound
     }
 
     var hasEarlier: Bool { range.lowerBound > 0 }
@@ -342,6 +355,8 @@ import SwiftUI
         objectWillChange.send()
         openingExpandTask?.cancel()
         openingExpandTask = nil
+        deferNonTailTextViews = false
+        upgradedLowerBound = 0
         range = newRange
         mountedRange = newRange
         recordBuffer()
@@ -378,6 +393,8 @@ import SwiftUI
         objectWillChange.send()
         openingExpandTask?.cancel()
         openingExpandTask = nil
+        deferNonTailTextViews = false
+        upgradedLowerBound = 0
         range = newRange
         mountedRange = newRange
         recordBuffer()
@@ -451,6 +468,8 @@ import SwiftUI
         objectWillChange.send()
         openingExpandTask?.cancel()
         openingExpandTask = nil
+        deferNonTailTextViews = false
+        upgradedLowerBound = 0
         needsOpen = false
         fitting = false
         settled = false
@@ -615,6 +634,8 @@ import SwiftUI
         }
         guard grown != range, range.count < Self.pageSize else { fitting = false; return false }
         objectWillChange.send()
+        deferNonTailTextViews = false
+        upgradedLowerBound = 0
         range = grown
         mountedRange = grown
         recordBuffer()
@@ -660,6 +681,11 @@ import SwiftUI
         return true
     }
 
+    func cancelOpeningExpansion() {
+        openingExpandTask?.cancel()
+        openingExpandTask = nil
+    }
+
     private func scheduleOpeningExpansionIfNeeded() {
         guard mountedRange.lowerBound > range.lowerBound || deferNonTailTextViews, openingExpandTask == nil else { return }
         let targetConversation = conversation
@@ -672,21 +698,24 @@ import SwiftUI
                 }
             }
             // Wait briefly so rapid bot switches never allocate or tear down off-screen rows for skipped chats.
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: .milliseconds(120))
             var anchorWaits = 0
-            while let self, !Task.isCancelled, self.conversation == targetConversation,
-                  self.mountedRange.lowerBound > self.range.lowerBound {
+            while !Task.isCancelled {
+                guard let self, self.conversation == targetConversation,
+                      self.mountedRange.lowerBound > self.range.lowerBound else { break }
                 if let pending = self.pendingAnchor {
                     if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
                         self.pendingAnchor = nil
-                    } else if anchorWaits < 8 {
+                    } else if anchorWaits < 30 {
                         anchorWaits += 1
                         try? await Task.sleep(for: .milliseconds(12))
                         continue
+                    } else {
+                        self.pendingAnchor = nil
                     }
                 }
                 anchorWaits = 0
-                await Task.yield()
+                try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, self.conversation == targetConversation else { break }
                 if let pending = self.pendingAnchor {
                     if Date.now.timeIntervalSince(pending.createdAt) > Self.pendingAnchorTimeout {
@@ -710,11 +739,17 @@ import SwiftUI
                 self.objectWillChange.send()
                 self.mountedRange = newMounted
             }
-            guard let self, !Task.isCancelled, self.conversation == targetConversation else { return }
-            if self.deferNonTailTextViews {
-                try? await Task.sleep(for: .milliseconds(100))
-                guard !Task.isCancelled, self.conversation == targetConversation else { return }
-                self.deferNonTailTextViews = false
+            while !Task.isCancelled {
+                guard let self, self.conversation == targetConversation,
+                      self.deferNonTailTextViews else { break }
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled, self.conversation == targetConversation else { break }
+                let nextUpgrade = max(self.range.lowerBound, self.upgradedLowerBound - Self.openingUpgradeBatch)
+                self.objectWillChange.send()
+                self.upgradedLowerBound = nextUpgrade
+                if nextUpgrade <= self.range.lowerBound {
+                    self.deferNonTailTextViews = false
+                }
             }
         }
     }

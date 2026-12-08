@@ -4,8 +4,7 @@ import SwiftUI
 /// Assistant Markdown with inline cards: choices, drafts, link pills and images (see `ChatCardParser`); swarmhub blocks read
 /// as one folded line each (P51).
 struct MarkdownContent: View {
-    @EnvironmentObject private var store: AppStore
-    @ObservedObject private var updates = SoftwareUpdateModel.shared
+    @Environment(\.appStoreRef) private var storeRef
     @ObservedObject var message: ChatMessage
     /// Where the cards answer; nil (renders) shows them without actions.
     var actionTarget: ConversationActionTarget? = nil
@@ -28,41 +27,23 @@ struct MarkdownContent: View {
                 switch block {
                 case .markdown(let text):
                     ProseBlock(text: text, rendered: rendered.prose, parsedLinks: rendered.links, replyID: message.id, helperMedia: helperMedia, published: helperMedia?.published ?? message.publishedResults,
-                               localMedia: helperMedia.map { $0.server.kind == .local } ?? store.replyMediaIsOnThisMac(message, target: actionTarget),
-                               linkedFiles: helperMedia == nil ? store.linkedFiles(message, target: actionTarget) : nil)
+                               localMedia: helperMedia.map { $0.server.kind == .local } ?? storeRef?.store.replyMediaIsOnThisMac(message, target: actionTarget) ?? false,
+                               linkedFiles: helperMedia == nil ? storeRef?.store.linkedFiles(message, target: actionTarget) : nil)
                 case .code(_, let body):
                     if let run = rendered.run { CodeBlock(code: body, run: run) }
                 case .choices(let prompt, let options, _, let recommended):
-                    let key = "picked.\(index)"
-                    let state = actionTarget.map { store.choiceState(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
-                    let picked = state?.picked ?? message.metadata[key]
-                    let closed = index >= 0 ? state?.closed : nil
-                    let canAskAgain = picked == nil && closed?.asksAgain == true
-                    ChoicesCard(prompt: prompt, promptRun: rendered.run, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: picked,
-                                enabled: index >= 0 && state?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget, updates: updates)),
-                                closed: closed, askAgain: canAskAgain ? actionTarget.flatMap { target -> (() -> Void)? in store.askedChoiceAgain(message, target: target, key: key) ? nil : { store.askChoiceAgain(target: target, source: message, key: key, question: ChoiceLifecycle.questions(in: message.content)[key] ?? prompt) } } : nil) { answer in
-                        guard let actionTarget else { return }
-                        store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
-                                                expected: block, choice: answer, shownContent: shownContent)
-                    }
+                    MarkdownChoicesCard(message: message, actionTarget: actionTarget, index: index, block: block,
+                                        prompt: prompt, promptRun: rendered.run, options: options,
+                                        recommended: recommended, shownContent: shownContent)
                 case .multiChoices(let prompt, let options):
-                    let key = "picked.\(index)"
-                    let state = index >= 0 ? actionTarget.map { store.choiceState(message, target: $0, key: key, binary: false) } : nil
-                    MultipleChoiceCard(prompt: prompt, promptRun: rendered.run, options: options, picked: message.metadata[key],
-                        enabled: state?.enabled == true,
-                        closed: state?.closed) { answer in
-                        guard let actionTarget else { return }
-                        store.performCardAction(target: actionTarget, sourceID: message.id, index: index, expected: block, choice: answer, shownContent: shownContent)
-                    }.id(options)
+                    MarkdownMultiChoicesCard(message: message, actionTarget: actionTarget, index: index, block: block,
+                                             prompt: prompt, promptRun: rendered.run, options: options,
+                                             shownContent: shownContent)
+                        .id(options)
                 case .pageDraft(let draft):
-                    let key = "pageReview.\(index)"
-                    let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: false) }
-                    PageDraftCard(draft: draft, title: rendered.run, prose: rendered.prose, canShorten: message.metadata[SampleWalkthrough.draftMarker] != "short", picked: status?.picked ?? message.metadata[key],
-                                  enabled: index >= 0 && !message.isStreaming && status?.enabled == true) { decision in
-                        guard let actionTarget else { return }
-                        store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
-                                                expected: block, pageDecision: decision, shownContent: shownContent)
-                    }
+                    MarkdownPageDraftCard(message: message, actionTarget: actionTarget, index: index, block: block,
+                                          draft: draft, title: rendered.run, prose: rendered.prose,
+                                          shownContent: shownContent)
                 case .draft(let draft):
                     DraftCardView(message: message, target: actionTarget, index: index, draft: draft, shownContent: shownContent).id(draft)
                 case .image(let alt, let url):
@@ -77,6 +58,81 @@ struct MarkdownContent: View {
     }
 }
 
+private struct MarkdownChoicesCard: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject private var updates = SoftwareUpdateModel.shared
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let prompt: String
+    let promptRun: TranscriptText.Run?
+    let options: [String]
+    let recommended: String?
+    let shownContent: String
+
+    var body: some View {
+        let key = "picked.\(index)"
+        let state = actionTarget.map { store.choiceState(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
+        let picked = state?.picked ?? message.metadata[key]
+        let closed = index >= 0 ? state?.closed : nil
+        let canAskAgain = picked == nil && closed?.asksAgain == true
+        ChoicesCard(prompt: prompt, promptRun: promptRun, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: picked,
+                    enabled: index >= 0 && state?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget, updates: updates)),
+                    closed: closed, askAgain: canAskAgain ? actionTarget.flatMap { target -> (() -> Void)? in store.askedChoiceAgain(message, target: target, key: key) ? nil : { store.askChoiceAgain(target: target, source: message, key: key, question: ChoiceLifecycle.questions(in: message.content)[key] ?? prompt) } } : nil) { answer in
+            guard let actionTarget else { return }
+            store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
+                                    expected: block, choice: answer, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownMultiChoicesCard: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let prompt: String
+    let promptRun: TranscriptText.Run?
+    let options: [String]
+    let shownContent: String
+
+    var body: some View {
+        let key = "picked.\(index)"
+        let state = index >= 0 ? actionTarget.map { store.choiceState(message, target: $0, key: key, binary: false) } : nil
+        MultipleChoiceCard(prompt: prompt, promptRun: promptRun, options: options, picked: message.metadata[key],
+                           enabled: state?.enabled == true,
+                           closed: state?.closed) { answer in
+            guard let actionTarget else { return }
+            store.performCardAction(target: actionTarget, sourceID: message.id, index: index, expected: block, choice: answer, shownContent: shownContent)
+        }
+    }
+}
+
+private struct MarkdownPageDraftCard: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var message: ChatMessage
+    let actionTarget: ConversationActionTarget?
+    let index: Int
+    let block: ChatBlock
+    let draft: PageDraft
+    let title: TranscriptText.Run?
+    let prose: [TranscriptText.Prose]
+    let shownContent: String
+
+    var body: some View {
+        let key = "pageReview.\(index)"
+        let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: false) }
+        PageDraftCard(draft: draft, title: title, prose: prose, canShorten: message.metadata[SampleWalkthrough.draftMarker] != "short", picked: status?.picked ?? message.metadata[key],
+                      enabled: index >= 0 && !message.isStreaming && status?.enabled == true) { decision in
+            guard let actionTarget else { return }
+            store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
+                                    expected: block, pageDecision: decision, shownContent: shownContent)
+        }
+    }
+}
+
 struct ProseBlock: View {
     let text: String
     var rendered: [TranscriptText.Prose]? = nil
@@ -87,7 +143,7 @@ struct ProseBlock: View {
     var localMedia = false
     /// Where a remote bot's server sends files this reply only linked to (from that bot's own folder).
     var linkedFiles: LinkedBotFiles? = nil
-    @EnvironmentObject private var store: AppStore
+    @Environment(\.appStoreRef) private var storeRef
     @State private var selectedMedia: ReplyMediaLink?
     /// A linked path on a remote bot's machine this Mac cannot open: the name, and the server's reason when it refused.
     @State private var serverOnlyFile: (name: String, reason: String?)?
@@ -192,6 +248,7 @@ extension ProseBlock {
         openingLinked = file
         openingTask = Task { @MainActor in
             do {
+                guard let store = storeRef?.store else { return }
                 let data = try await store.linkedBotFile(file)
                 try Task.checkCancellation()
                 linkedFile = LinkedFilePreview(file: file, local: try PublishedLocalFile(data: data, title: file.name))

@@ -8,6 +8,13 @@ struct HelperSteeringComposer: View {
     @FocusState private var focused: Bool
     @State private var rejected = false
 
+    private var focusBinding: some View {
+        ComposerFocusListener(chatID: chatID, signal: store.composerFocusSignal) {
+            focused = true
+            store.composerFocus = nil
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
@@ -33,11 +40,7 @@ struct HelperSteeringComposer: View {
         }.padding(12).background(AppColor.card, in: RoundedRectangle(cornerRadius: 12))
             .padding(.horizontal, 18).padding(.vertical, 8).frame(maxWidth: 768)
             .onAppear { focused = true }
-            .task(id: store.composerFocus) {
-                guard store.composerFocus == chatID else { return }
-                focused = true
-                store.composerFocus = nil
-            }
+            .background(focusBinding)
     }
 
     private func submit() { rejected = !store.submitHelperSteering(in: chatID) }
@@ -63,5 +66,24 @@ struct HelperGuidanceCard: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).inspectorCard()
             }
         }
+    }
+}
+
+/// Observes composer focus requests for one chat without forcing its parent container to subscribe to focus resets.
+struct ComposerFocusListener: View {
+    private struct Key: Equatable {
+        let chatID: UUID
+        let target: UUID?
+    }
+    let chatID: UUID
+    @ObservedObject var signal: ComposerFocusSignal
+    let onMatch: () -> Void
+
+    var body: some View {
+        Color.clear
+            .task(id: Key(chatID: chatID, target: signal.target)) {
+                guard signal.target == chatID else { return }
+                onMatch()
+            }
     }
 }

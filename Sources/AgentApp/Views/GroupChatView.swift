@@ -8,6 +8,7 @@ struct GroupChatView: View {
     @State private var draft: String; private var intake: AttachmentIntake { store.attachmentIntake(for: group.id) }
     @StateObject private var viewport = ChatViewport()
     @State private var selection = MessageSelection()
+    @State private var composerWantsFocus = false
     @Environment(\.visibleWorkspaceDetails) private var windowVisibility
     @Environment(\.grokHistoryExpanded) private var historyExpanded
 
@@ -94,7 +95,13 @@ struct GroupChatView: View {
                                      mentionMembers: GroupRouting.mentionable(store.routingMembers(of: group)),
                                      todoMentionItems: store.todoMentionItems(for: group),
                                      onTodoMentionTrigger: { refreshMissingGroupTodos() },
-                                     isGroupChat: true, wantsFocus: store.composerFocus == group.id, tookFocus: { store.composerFocus = nil }, recipient: group.name,
+                                     isGroupChat: true,
+                                     wantsFocus: composerWantsFocus,
+                                     tookFocus: {
+                                         composerWantsFocus = false
+                                         if store.composerFocusSignal.target == group.id { store.composerFocus = nil }
+                                     },
+                                     recipient: group.name,
                                      goalCommand: { store.handleGoalCommand($0, in: group) })
                         }
                     }
@@ -106,8 +113,11 @@ struct GroupChatView: View {
                 .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: commands) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }
+                .onDisappear { viewport.cancelOpeningExpansion() }
             }
         }.background(AppColor.chat)
+            .environment(\.appStoreRef, store.storeRef)
+            .background(ComposerFocusListener(chatID: group.id, signal: store.composerFocusSignal) { composerWantsFocus = true })
             .dropDestination(for: URL.self) { urls, _ in
                 let files = urls.filter(\.isFileURL)
                 guard !files.isEmpty else { return false }
