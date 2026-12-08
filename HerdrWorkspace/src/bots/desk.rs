@@ -687,6 +687,87 @@ pub(crate) fn maybe_nudge_unanswered(
     Ok(true)
 }
 
+fn latest_turn_replied(db: &rusqlite::Connection, key: &str) -> bool {
+    db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM journal r
+             WHERE r.reply_for = ?1 AND r.kind = 'reply'
+               AND r.id > coalesce((
+                   SELECT max(t.id) FROM journal t
+                   JOIN journal l ON l.launch_key = ?1
+                   WHERE t.kind = 'task'
+                     AND t.state != 'not_sent'
+                     AND (t.launch_key = ?1
+                          OR (t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms))
+               ), 0)
+         )",
+        [key],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Pure decision helper: whether an agent whose terminal status reports `"working"` / `"running"`
+/// is genuinely mid-turn, or is actually idle at the composer with only a hanging background task.
+pub(crate) fn is_effectively_working(
+    raw_working: bool,
+    screen_text: Option<&str>,
+    has_live_draft: bool,
+    turn_replied: bool,
+) -> bool {
+    if !raw_working {
+        return false;
+    }
+    let Some(screen) = screen_text else {
+        return true;
+    };
+    !(crate::antigravity_agent::idle_with_background_tasks(screen)
+        && (!has_live_draft || turn_replied))
+}
+
+/// Returns `true` when `agent` is genuinely mid-turn. Returns `false` when the agent is not
+/// `"working"`/`"running"`, OR when a hanging CLI background task is the only thing holding
+/// `"working"` on an otherwise idle composer with no active streaming draft (or an already
+/// published reply for the latest dispatched task).
+pub(crate) async fn effectively_working(w: &Workspace, agent: &Terminal) -> bool {
+    let raw_working = agent
+        .status
+        .as_ref()
+        .is_some_and(|s| matches!(s.state.as_str(), "working" | "running"));
+    if !raw_working {
+        return false;
+    }
+    if agent.uses_opencode_api() || agent.require_live().is_err() {
+        return true;
+    }
+    let key = agent.launch_key();
+    let has_live_draft = key.is_some_and(|k| {
+        w.drafts
+            .preview(k)
+            .ok()
+            .and_then(|p| p.draft)
+            .is_some()
+    });
+    let turn_replied = key.is_some_and(|k| {
+        w.history
+            .db()
+            .is_ok_and(|db| latest_turn_replied(&db, k))
+    });
+    if has_live_draft && !turn_replied {
+        return true;
+    }
+    let screen = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        w.core.output(agent),
+    )
+    .await
+    {
+        Ok(Ok(output)) if output.is_complete() => Some(output.text),
+        _ => None,
+    };
+    is_effectively_working(raw_working, screen.as_deref(), has_live_draft, turn_replied)
+}
+
 /// Follow terminals holding queued outcomes or delivered handoffs and asks. Core signals a change on subscription
 /// too, closing the gap between the status read and subscribing. The clock also polls
 /// for older Cores and lost connections. No database lock is held across a Core call.
@@ -748,7 +829,13 @@ pub(crate) async fn observe_turns(
                 Some(a) => match (a.status.as_ref().map(|s| s.state.as_str()),
                     a.launch_key().and_then(|key| w.approvals.waits_on(key).ok())) {
                     (Some("blocked"), _) | (_, Some(true)) => Turn::Prompt,
-                    (Some("working" | "running"), Some(false)) => Turn::Working,
+                    (Some("working" | "running"), Some(false)) => {
+                        if effectively_working(w, a).await {
+                            Turn::Working
+                        } else {
+                            Turn::Ready
+                        }
+                    }
                     (Some("idle" | "done"), Some(false)) => Turn::Ready,
                     _ => Turn::Unknown,
                 },
@@ -1330,11 +1417,11 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         fail("The agent ended before the queued message could be sent.");
         return true;
     }
-    let busy = agent.status.as_ref().is_some_and(|s| {
-        matches!(s.state.as_str(), "working" | "running" | "blocked")
-    }) || agent
-        .launch_key()
-        .is_some_and(|key| w.approvals.waits_on(key).unwrap_or(true));
+    let busy = agent.status.as_ref().is_some_and(|s| s.state == "blocked")
+        || effectively_working(w, &agent).await
+        || agent
+            .launch_key()
+            .is_some_and(|key| w.approvals.waits_on(key).unwrap_or(true));
     if busy {
         release();
         return false;
@@ -1878,10 +1965,7 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         });
         return Outcome::Deferred;
     }
-    let working = agent
-        .status
-        .as_ref()
-        .is_some_and(|s| matches!(s.state.as_str(), "working" | "running"));
+    let working = effectively_working(w, &agent).await;
     if item.background_outcome && working {
         let _ = super::write(&w.history, |ctx| defer_busy(ctx, &item.bot));
         return Outcome::Deferred;
@@ -3611,5 +3695,210 @@ mod tests {
             )
             .unwrap();
         assert_eq!((state.as_str(), receipt.as_str()), ("typed", "acknowledged"));
+    }
+
+    #[test]
+    fn is_effectively_working_unblocks_hanging_bg_task_without_interrupting_active_turns() {
+        let hanging_bg = "\
+Started the background server.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        let active_spinner = "\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        let normal_idle = "\
+Done.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+
+        assert!(!is_effectively_working(false, Some(active_spinner), true, false));
+        // Hanging bg task on idle composer with no live draft => NOT effectively working (unblock outbox!).
+        assert!(!is_effectively_working(true, Some(hanging_bg), false, false));
+        // Hanging bg task with live draft still streaming and no reply yet => keep working!
+        assert!(is_effectively_working(true, Some(hanging_bg), true, false));
+        // Hanging bg task with stale draft but latest turn already replied => unblock!
+        assert!(!is_effectively_working(true, Some(hanging_bg), true, true));
+        // Genuine active spinner => keep working!
+        assert!(is_effectively_working(true, Some(active_spinner), false, true));
+        // Unreadable screen or no running-tasks footer => fail-closed (keep working).
+        assert!(is_effectively_working(true, None, false, true));
+        assert!(is_effectively_working(true, Some(normal_idle), false, true));
+    }
+
+    #[tokio::test]
+    async fn outbox_background_outcome_delivers_when_only_hanging_bg_task_holds_working_and_defers_when_genuinely_active() {
+        use std::sync::{Arc, Mutex};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = testing::journal(&["Dekreta"]);
+        let key = testing::session(&history, "Dekreta", "t1");
+        let bot = testing::bot(&history, "Dekreta");
+        super::super::noted(&history, &bot.id, &key).unwrap();
+
+        let active_screen = "\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        let hanging_bg_screen = "\
+Started the background server.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+
+        let screen = Arc::new(Mutex::new(active_screen.to_owned()));
+        let send_calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let agent_json = serde_json::json!({
+            "address": "t1",
+            "created_ms": 1,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "working"},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        });
+
+        let socket = scratch.path().join("desk-bg-core.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let screen_srv = screen.clone();
+        let sends_srv = send_calls.clone();
+        let agent_srv = agent_json.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let screen = screen_srv.clone();
+                let sends = sends_srv.clone();
+                let agent = agent_srv.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "hello" => serde_json::json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys"
+                                ]
+                            }),
+                            "terminal.list" => serde_json::json!({"terminals": [agent.clone()]}),
+                            "terminal.get" => agent.clone(),
+                            "templates.list" => serde_json::json!({"templates": [{"name": "antigravity", "description": "test"}]}),
+                            "terminal.read" => {
+                                let text = screen.lock().unwrap().clone();
+                                serde_json::json!({"text": text, "complete": true})
+                            }
+                            "terminal.send" => {
+                                sends.lock().unwrap().push(req["params"].clone());
+                                // Once the outbox task is sent, simulate the new LLM turn starting.
+                                *screen.lock().unwrap() = active_screen.to_owned();
+                                serde_json::json!({"status": "working", "started": true, "turn": 1})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+
+        let w = Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        };
+
+        // Enqueue a background outcome (`cause='outcome' AND message IS NULL`).
+        let outbox_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot, cause, text, state, created_ms, give_up_ms)
+                 VALUES (?1, 'outcome', 'Helper finished the build.', 'pending', 1000, ?2) RETURNING id",
+                params![bot.id, now() + 600_000],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // 1. While the LLM turn is genuinely working (`⠋ Thinking...`), deliver() MUST defer into bot_outbox_busy.
+        let waiting = ready_outbox(&history.db().unwrap());
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].id, outbox_id);
+        assert!(matches!(deliver(&w, &waiting[0]).await, Outcome::Deferred));
+        assert!(send_calls.lock().unwrap().is_empty());
+        let busy_reason: String = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT reason FROM bot_outbox_busy WHERE outbox=?1",
+                [outbox_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(busy_reason, "working");
+
+        // 2. Turn finishes, leaving only a hanging background command on an idle composer while status stays "working".
+        *screen.lock().unwrap() = hanging_bg_screen.to_owned();
+        let mut subs = BTreeMap::new();
+        observe_turns(&w, &mut subs).await.unwrap();
+        // observe_turns must see Turn::Ready and immediately clear retry_after_ms so the row is ready now.
+        let waiting = ready_outbox(&history.db().unwrap());
+        assert_eq!(waiting.len(), 1, "background_outcome must be unblocked once composer is idle with bg task");
+        assert_eq!(waiting[0].id, outbox_id);
+
+        // 3. deliver() delivers the background_outcome without passing `if: "idle"`.
+        assert!(matches!(deliver(&w, &waiting[0]).await, Outcome::Typed));
+        let sends = send_calls.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        assert!(
+            sends[0].get("if").is_none(),
+            "outbox delivery on working-with-bg-tasks terminal must NOT pass `if: \"idle\"`: {:?}",
+            sends[0]
+        );
+        assert!(
+            sends[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Helper finished the build.")
+        );
+
+        server.abort();
     }
 }

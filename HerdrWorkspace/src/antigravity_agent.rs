@@ -190,6 +190,171 @@ fn line_has_running_tasks(line: &str) -> bool {
     false
 }
 
+fn is_spinner_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
+            | '⣾' | '⣽' | '⣻' | '⢿' | '⡿' | '⣟' | '⣯' | '⣷'
+            | '◐' | '◓' | '◑' | '◒' | '◴' | '◷' | '◶' | '◵' | '⏳'
+    )
+}
+
+fn is_box_continuation(line: &str) -> bool {
+    line.trim_start()
+        .starts_with(['│', '┃', '├', '└', '╰', '╵', '║'])
+}
+
+fn starts_with_word_prefix(lower: &str, word: &str) -> bool {
+    lower.strip_prefix(word).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(|c: char| !c.is_ascii_alphanumeric())
+    })
+}
+
+fn is_active_turn_line(line: &str, immediate: bool) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || crate::core::is_background_task_banner(trimmed) {
+        return false;
+    }
+    let stripped = trimmed.trim_start_matches(|c: char| {
+        matches!(c, '│' | '┃' | '├' | '└' | '╰' | '╭' | '─') || c.is_whitespace()
+    });
+    if stripped.is_empty() {
+        return false;
+    }
+    if stripped.chars().take(3).any(is_spinner_char) {
+        return true;
+    }
+    if let Some(after_bullet) =
+        stripped.strip_prefix(['●', '•', '⏺', '▸', '⏵', '✦', '◆', '⧖'])
+    {
+        let lower = after_bullet.trim_start().to_ascii_lowercase();
+        if [
+            "thinking",
+            "thought for",
+            "running",
+            "executing",
+            "working",
+            "generating",
+            "streaming",
+            "reasoning",
+            "calling",
+            "searching",
+            "reading",
+            "writing",
+            "editing",
+            "waiting for",
+        ]
+        .iter()
+        .any(|verb| starts_with_word_prefix(&lower, verb))
+        {
+            return true;
+        }
+    }
+    if immediate {
+        let lower = stripped.to_ascii_lowercase();
+        if lower.starts_with("thought for ")
+            || lower.ends_with("esc to interrupt")
+            || lower.ends_with("esc to cancel")
+        {
+            return true;
+        }
+        if let Some(rest) = lower.strip_prefix("thinking") {
+            let rest = rest.trim_start();
+            if rest.is_empty()
+                || rest.starts_with("...")
+                || rest.starts_with('…')
+                || rest.starts_with('(')
+                || rest.starts_with('·')
+            {
+                return true;
+            }
+        }
+        if let Some(rest) = lower.strip_prefix("running") {
+            let rest = rest.trim_start();
+            if rest.is_empty()
+                || rest.starts_with("...")
+                || rest.starts_with('…')
+                || rest.starts_with('(')
+                || rest.starts_with(':')
+                || rest.starts_with('·')
+                || ["command", "tool", "bash", "shell", "tests", "build"]
+                    .iter()
+                    .any(|noun| starts_with_word_prefix(rest, noun))
+            {
+                return true;
+            }
+        }
+        for verb in ["working", "generating", "streaming", "executing", "reasoning"] {
+            if let Some(rest) = lower.strip_prefix(verb) {
+                let rest = rest.trim_start();
+                if rest.is_empty()
+                    || rest.starts_with("...")
+                    || rest.starts_with('…')
+                    || rest.starts_with('(')
+                    || rest.starts_with('·')
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detects an Antigravity CLI screen whose LLM turn has finished (idle bare/placeholder composer,
+/// no active spinner/thinking/tool indicator above the composer) while one or more background
+/// shell commands are still running (`1 task(s) · /tasks` footer).
+pub(crate) fn idle_with_background_tasks(screen: &str) -> bool {
+    if !has_running_tasks_footer(screen) {
+        return false;
+    }
+    let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
+    tail.reverse();
+    let mut bottom = tail.len();
+    while bottom > 0 {
+        let line = tail[bottom - 1].trim();
+        if line.is_empty() || crate::core::is_composer_footer(line) {
+            bottom -= 1;
+        } else {
+            break;
+        }
+    }
+    if bottom == 0 {
+        return false;
+    }
+    let prompt_line = tail[bottom - 1].trim();
+    let Some(rest) = prompt_line.strip_prefix(['>', '❯']) else {
+        return false;
+    };
+    if !crate::core::is_composer_placeholder(rest) {
+        return false;
+    }
+    // Inspect the nearest content lines right above the composer box (skipping rules and
+    // background-task banners) so an active mid-turn spinner/thinking/tool call is never
+    // mistaken for an idle composer.
+    let above: Vec<&str> = tail[..bottom - 1]
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .filter(|l| {
+            !l.is_empty()
+                && !crate::core::is_horizontal_rule(l)
+                && !crate::core::is_background_task_banner(l)
+        })
+        .take(6)
+        .collect();
+    let mut still_immediate = true;
+    for line in above {
+        if is_active_turn_line(line, still_immediate) {
+            return false;
+        }
+        if !is_box_continuation(line) {
+            still_immediate = false;
+        }
+    }
+    true
+}
+
 /// Polls and outbox preflight must not correct an old status across an in-flight send.
 pub(crate) async fn recover_footer_if_free(w: &crate::Workspace, agent: &crate::core::Terminal) -> Option<crate::core::Terminal> {
     let _turn = crate::terminal_gate(w, &agent.address, agent.created_ms, crate::TerminalAccess::Task)
@@ -2784,6 +2949,100 @@ mod tests {
         ] {
             assert!(!has_running_tasks_footer(inactive), "expected no active footer for {inactive:?}");
         }
+    }
+
+    #[test]
+    fn idle_with_background_tasks_distinguishes_hanging_bg_command_from_active_turns_and_normal_idle() {
+        // 1. Bare `>` prompt + hanging background command banner + running-tasks footer => TRUE
+        let hanging_bare = "\
+I started the dev server in the background.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(idle_with_background_tasks(hanging_bare));
+
+        // 2. Placeholder prompt + hanging background command => TRUE
+        let hanging_placeholder = "\
+Thought for 4s\n\
+\n\
+Started the background build.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] cargo build --release ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(idle_with_background_tasks(hanging_placeholder));
+
+        // 3. Banner appearing above the composer box instead of below => TRUE
+        let banner_above = "\
+Started the watcher.\n\
+● [18:29:09] npm run watch ... running\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+❯\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel · 2 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(idle_with_background_tasks(banner_above));
+
+        // 4. Normal idle (no running tasks footer) => FALSE
+        let normal_idle = "\
+Completed the previous turn.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  ? for shortcuts                                 auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(normal_idle));
+
+        // 5. Genuinely working: active braille spinner above composer => FALSE
+        let active_spinner = "\
+⠋ Thinking...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_spinner));
+
+        // 6. Genuinely working: `Thought for` right above composer with no response yet => FALSE
+        let active_thought = "\
+Thought for 6s\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_thought));
+
+        // 7. Genuinely working: active tool call with box output right above composer => FALSE
+        let active_tool = "\
+● Running cargo test\n\
+  │ Compiling herdr-workspace\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_tool));
+
+        // 8. Genuinely working: bare `Running command...` right above composer => FALSE
+        let active_running = "\
+Running command...\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_running));
+
+        // 9. Unsubmitted user text in composer (not idle!) => FALSE
+        let typed_in_composer = "\
+I started the dev server in the background.\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+> check the server logs\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(typed_in_composer));
     }
 
     #[test]

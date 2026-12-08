@@ -92,3 +92,113 @@ import Testing
     try await waitUntil { !store.anyTurnRunning }
     #expect(group.messages.last { $0.role == .assistant }?.authorID == dmt.id)
 }
+
+@MainActor @Test func isTurnUnavailableSteerErrorMatchesOnlyEndedTurnErrors() {
+    let (store, _) = steerStore(ScriptedTurnBackend())
+    #expect(store.isTurnUnavailableSteerError(BackendError.unavailable(SteerCopy.endedFirst)))
+    #expect(store.isTurnUnavailableSteerError(BackendError.http(409, "The intended turn is no longer available.")))
+    #expect(store.isTurnUnavailableSteerError(HerdrClient.Failure.http(409, "The intended turn is no longer available.")))
+    #expect(store.isTurnUnavailableSteerError(BackendError.unavailable("This turn is not ready for live guidance.")))
+
+    #expect(!store.isTurnUnavailableSteerError(BackendError.unavailable("This recipient is unavailable.")))
+    #expect(!store.isTurnUnavailableSteerError(BackendError.unavailable("This recipient left the group.")))
+    #expect(!store.isTurnUnavailableSteerError(HerdrClient.Failure.http(409, "No steerable session.")))
+    #expect(!store.isTurnUnavailableSteerError(HerdrClient.Failure.http(409, "The selected workspace cannot receive this follow-up.")))
+    #expect(!store.isTurnUnavailableSteerError(BackendError.http(409, "steer broke (steer_failed)")))
+    #expect(!store.isTurnUnavailableSteerError(BackendError.http(502, "The intended turn is no longer available.")))
+}
+
+@MainActor @Test func turnUnavailable409SteerAutoPromotesToNextMessageWithNoWarningOrFailure() async throws {
+    let backend = ScriptedTurnBackend(
+        steerFails: true,
+        steerError: .http(409, "The intended turn is no longer available.")
+    )
+    let (store, bot) = steerStore(backend)
+    try await startSteerableTurn(store, backend, running: true)
+
+    #expect(store.send(text: "follow up now"))
+    let bubble = try #require(bot.messages.first { $0.content == "follow up now" })
+
+    // While the first turn is still running, the 409 turn-unavailable steer is auto-promoted to "next"
+    // with NO failed badge and NO warning row.
+    try await waitUntil { bubble.metadata[SteerKey.steer] == "next" }
+    #expect(!store.hasConfirmedSendFailure(bot))
+    #expect(!bot.messages.contains { $0.role == .system && $0.content.contains("no longer available") })
+    #expect(store.turns.nextMessages.contains { $0.bubble === bubble })
+
+    // As soon as the first turn finishes, the promoted message sends automatically as the next turn.
+    await backend.emit(step(.completed), .token("First done."), .completed)
+    await backend.end(stream: 1)
+    try await backend.calls.wait { $0.contains("send:follow up now") }
+    #expect(!bubble.isSteer && bubble.metadata[SteerKey.steer] == nil)
+    #expect(!bot.messages.contains { $0.role == .system && $0.content.contains("no longer available") })
+
+    await backend.emit(.token("Second done."), .completed)
+    await backend.end()
+    try await waitUntil { store.isIdle(bot) }
+    #expect(await backend.calls.all == ["send:go", "steer-failed:follow up now", "send:follow up now"])
+    #expect(bot.messages.filter { $0.role == .user }.map(\.content) == ["go", "follow up now"])
+    #expect(store.turns.nextMessages.isEmpty)
+}
+
+@MainActor @Test func lateTurnUnavailable409AfterTurnEndedSendsImmediatelyWithNoWarning() async throws {
+    let backend = ScriptedTurnBackend(
+        steerFails: true,
+        steerError: .http(409, "The intended turn is no longer available.")
+    )
+    let (store, bot) = steerStore(backend)
+    try await startSteerableTurn(store, backend, running: false)
+    await backend.holdSteers()
+
+    #expect(store.send(text: "caught right at turn end"))
+    try await backend.calls.wait { $0.contains("steer-held:caught right at turn end") }
+    let bubble = try #require(bot.messages.first { $0.content == "caught right at turn end" })
+
+    // First turn completes while the steer RPC is in flight.
+    await backend.emit(.token("Done."), .completed)
+    await backend.end(stream: 1)
+    try await waitUntil { store.isIdle(bot) }
+
+    // Server answers 409 "The intended turn is no longer available." -> promotes and dispatches immediately!
+    await backend.releaseSteers()
+    try await backend.calls.wait { $0.contains("send:caught right at turn end") }
+    #expect(!bubble.isSteer && bubble.metadata[SteerKey.steer] == nil)
+    #expect(!store.hasConfirmedSendFailure(bot))
+    #expect(!bot.messages.contains { $0.role == .system && $0.content.contains("no longer available") })
+
+    await backend.emit(.token("Handled!"), .completed)
+    await backend.end()
+    try await waitUntil { store.isIdle(bot) }
+    #expect(bot.messages.filter { $0.role == .user }.map(\.content) == ["go", "caught right at turn end"])
+    #expect(store.turns.nextMessages.isEmpty)
+}
+
+@MainActor @Test func localTurnEndedFirstRaceAutoSendsAsNextMessageWithNoWarning() async throws {
+    let backend = ScriptedTurnBackend()
+    let (store, bot) = steerStore(backend)
+    try await startSteerableTurn(store, backend, running: false)
+    await backend.holdSteers()
+
+    // First steer holds the serial steer chain while the second steer waits behind `preceding`.
+    #expect(store.send(text: "first steer"))
+    try await backend.calls.wait { $0.contains("steer-held:first steer") }
+    #expect(store.send(text: "second steer"))
+    let second = try #require(bot.messages.first { $0.content == "second steer" })
+
+    // Turn finishes while first steer is still in flight; when released, second steer hits the local
+    // `SteerCopy.endedFirst` guard and must auto-promote + send immediately with no warning row.
+    await backend.emit(.token("Done."), .completed)
+    await backend.end(stream: 1)
+    try await waitUntil { store.isIdle(bot) }
+
+    await backend.releaseSteers()
+    try await backend.calls.wait { $0.contains("send:second steer") }
+    #expect(!second.isSteer && second.metadata[SteerKey.steer] == nil)
+    #expect(!store.hasConfirmedSendFailure(bot))
+    #expect(!bot.messages.contains { $0.role == .system && $0.content == SteerCopy.endedFirst })
+
+    await backend.emit(.token("Second reply."), .completed)
+    await backend.end()
+    try await waitUntil { store.isIdle(bot) }
+    #expect(store.turns.nextMessages.isEmpty)
+}
