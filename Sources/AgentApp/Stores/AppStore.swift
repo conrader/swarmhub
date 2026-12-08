@@ -423,6 +423,7 @@ import AppKit
         defer { restoringInspectorPreferences = false }
         if let raw = defaults.string(forKey: Self.inspectorTabKey), let tab = AgentInfoTab.fromPersisted(raw) {
             infoTab = tab
+            if raw != tab.rawValue { defaults.set(tab.rawValue, forKey: Self.inspectorTabKey) }
         }
         if defaults.object(forKey: Self.inspectorVisibleKey) != nil {
             inspectorVisibilityChoice = defaults.bool(forKey: Self.inspectorVisibleKey)

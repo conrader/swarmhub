@@ -436,7 +436,13 @@ async fn run_box_session<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             // Release control before notifying so the bot's very next browser call never hits PAUSED.
             drop(control);
             if person_handed_back {
-                notify_box_handback(&w, &bot, &key);
+                let w_notify = w.clone();
+                let bot_notify = bot.clone();
+                let key_notify = key.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    notify_box_handback(&w_notify, &bot_notify, &key_notify);
+                })
+                .await;
             }
         }
         None => transport(socket, stream).await,

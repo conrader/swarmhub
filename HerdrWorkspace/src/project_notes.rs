@@ -1389,11 +1389,16 @@ pub(super) fn spawn_background_embed(
                     _ => continue,
                 }
             };
-            let Ok((new_vecs, _stats)) =
-                embedder::compute_missing_vectors(&prepared, embedder, 32).await
-            else {
-                break;
-            };
+            let (new_vecs, _stats) =
+                match embedder::compute_missing_vectors(&prepared, embedder, 32).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        eprintln!(
+                            "SwarmHub background note embed paused for project {project} proposal {proposal}: {err}"
+                        );
+                        break;
+                    }
+                };
             if let Ok(db) = history.db()
                 && embedder::commit_revision_vectors(&db, &prepared, &model, &new_vecs)
                     .unwrap_or(false)
@@ -1703,6 +1708,15 @@ pub(super) fn export_project_to_dir(
         }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
+            let canonical_parent = std::fs::canonicalize(parent)?;
+            if !canonical_parent.starts_with(&canonical_root) {
+                return Err(format!("Refusing symlink-escaping export path: {}", file.path).into());
+            }
+        }
+        if std::fs::symlink_metadata(&dest)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(format!("Refusing to overwrite symlink export target: {}", file.path).into());
         }
         std::fs::write(&dest, file.content.as_bytes())?;
     }

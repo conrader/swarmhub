@@ -230,7 +230,7 @@ pub(crate) fn verify_ancestry(
     matcher: &AgentMatcher,
 ) -> bool {
     if ancestors.is_empty() {
-        return true;
+        return expected_root_pid.is_none();
     }
     let matching: Vec<&ProcessInfo> = ancestors
         .iter()
@@ -310,15 +310,39 @@ fn read_process_info(pid: u32, fetch_js_args: bool) -> Option<ProcessInfo> {
     Some(info)
 }
 
-/// Walks parent PIDs starting from `start_pid` up to PID 1.
+/// Walks parent PIDs starting from `start_pid` up to PID 1 using a single `ps` snapshot.
 pub(crate) fn collect_ancestors(start_pid: u32, fetch_js_args: bool) -> Vec<ProcessInfo> {
+    let table: Option<std::collections::HashMap<u32, ProcessInfo>> = run_ps(&["-ww", "-axo", "pid=,ppid=,tty=,comm="])
+        .or_else(|| run_ps(&["-axo", "pid=,ppid=,tty=,comm="]))
+        .map(|stdout| {
+            stdout
+                .lines()
+                .filter_map(parse_ps_line)
+                .map(|info| (info.pid, info))
+                .collect()
+        });
     let mut ancestors = Vec::new();
     let mut seen = HashSet::new();
     let mut current = start_pid;
     while current > 1 && ancestors.len() < MAX_ANCESTOR_DEPTH && seen.insert(current) {
-        let Some(info) = read_process_info(current, fetch_js_args) else {
-            break;
+        let mut info = match table.as_ref().and_then(|map| map.get(&current).cloned()) {
+            Some(found) => found,
+            None => match read_process_info(current, fetch_js_args) {
+                Some(found) => found,
+                None => break,
+            },
         };
+        if fetch_js_args
+            && info.args.is_none()
+            && comm_basename(&info.comm).is_some_and(is_js_runtime)
+            && let Some(args_out) = run_ps(&["-ww", "-o", "args=", "-p", &current.to_string()])
+                .or_else(|| run_ps(&["-o", "args=", "-p", &current.to_string()]))
+        {
+            let trimmed = args_out.trim();
+            if !trimmed.is_empty() {
+                info.args = Some(trimmed.to_owned());
+            }
+        }
         let next = info.ppid;
         ancestors.push(info);
         if next == 0 || next == current {

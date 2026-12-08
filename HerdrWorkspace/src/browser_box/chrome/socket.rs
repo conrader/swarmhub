@@ -473,15 +473,20 @@ pub(super) async fn run<I, O>(
                             let Some(resumed) = dispatched else {
                                 break;
                             };
-                            if resumed && !link.status().paused
+                            if resumed
                                 && let Some(history) = history
                             {
-                                crate::browser_box::notify_holder(
-                                    history,
-                                    data,
-                                    None,
-                                    super::CHROME_RESUME_NOTICE,
-                                );
+                                let history = history.clone();
+                                let data_dir = data.to_path_buf();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    crate::browser_box::notify_holder(
+                                        &history,
+                                        &data_dir,
+                                        None,
+                                        super::CHROME_RESUME_NOTICE,
+                                    );
+                                })
+                                .await;
                             }
                         }
                     }
