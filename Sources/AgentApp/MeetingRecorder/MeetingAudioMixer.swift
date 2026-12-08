@@ -1,0 +1,333 @@
+@preconcurrency import AVFoundation
+import Foundation
+
+/// Lock-protected single-channel PCM float ring buffer bridging CoreAudio Process Tap IO callbacks
+/// into the `AVAudioEngine` microphone tap thread without heap allocations on the audio thread.
+final class AudioFloatRingBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Float]
+    private var readIndex = 0
+    private var writeIndex = 0
+    private var available = 0
+
+    init(capacity: Int = 48_000 * 8) {
+        self.storage = Array(repeating: 0, count: max(1024, capacity))
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return available
+    }
+
+    func write(_ samples: UnsafeBufferPointer<Float>) {
+        guard !samples.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let cap = storage.count
+        for sample in samples {
+            storage[writeIndex] = sample
+            writeIndex = (writeIndex + 1) % cap
+            if available == cap {
+                readIndex = (readIndex + 1) % cap
+            } else {
+                available += 1
+            }
+        }
+    }
+
+    func write(_ array: [Float]) {
+        array.withUnsafeBufferPointer { write($0) }
+    }
+
+    /// Reads up to `frameCount` samples, zero-padding the tail if system audio is silent/underrun.
+    func read(count frameCount: Int) -> [Float] {
+        guard frameCount > 0 else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        var out = Array(repeating: Float(0), count: frameCount)
+        let cap = storage.count
+        let toRead = min(frameCount, available)
+        for i in 0..<toRead {
+            out[i] = storage[readIndex]
+            readIndex = (readIndex + 1) % cap
+        }
+        available -= toRead
+        return out
+    }
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        readIndex = 0
+        writeIndex = 0
+        available = 0
+    }
+}
+
+/// Pure 2-channel mixing, level metering, and deAPI-safe chunk planning (<= 45 min, < 20 MB).
+enum MeetingAudioMixer {
+    static let sampleRate: Double = 48_000
+    static let defaultBitRate: Int = 40_000 // 40 kbps AAC (spec: 32-48 kbps, ~18 MB/h)
+    static let maxChunkDurationSeconds: TimeInterval = 45 * 60 // 45 minutes
+    static let maxChunkBytes: Int = 20_000_000 // deAPI 20 MB upload ceiling
+    /// Safety margin below 20 MB when splitting AAC files by duration.
+    static let targetMaxChunkBytes: Int = 18_500_000
+
+    struct MixResult: Equatable, Sendable {
+        let interleavedStereo: [Float]
+        let leftLevel: Float
+        let rightLevel: Float
+    }
+
+    /// Interleaves Left (microphone / Konrad) and Right (system / Other) mono PCM buffers
+    /// into 2-channel stereo while preserving strict L/R speaker separation and computing RMS meters.
+    static func interleaveStereo(left: [Float], right: [Float]?) -> MixResult {
+        let frames = max(left.count, right?.count ?? 0)
+        guard frames > 0 else {
+            return MixResult(interleavedStereo: [], leftLevel: 0, rightLevel: 0)
+        }
+        var stereo = Array(repeating: Float(0), count: frames * 2)
+        var leftSumSq: Double = 0
+        var rightSumSq: Double = 0
+        for i in 0..<frames {
+            let l = i < left.count ? clampSample(left[i]) : 0
+            let r = (right != nil && i < right!.count) ? clampSample(right![i]) : 0
+            stereo[i * 2] = l
+            stereo[i * 2 + 1] = r
+            leftSumSq += Double(l) * Double(l)
+            rightSumSq += Double(r) * Double(r)
+        }
+        let leftRMS = Float(sqrt(leftSumSq / Double(frames)))
+        let rightRMS = Float(sqrt(rightSumSq / Double(frames)))
+        return MixResult(
+            interleavedStereo: stereo,
+            leftLevel: normalizedMeterLevel(rms: leftRMS),
+            rightLevel: right == nil ? 0 : normalizedMeterLevel(rms: rightRMS)
+        )
+    }
+
+    /// Maps linear RMS amplitude onto a visually responsive `[0, 1]` meter range (approx -50 dB..0 dB).
+    static func normalizedMeterLevel(rms: Float) -> Float {
+        guard rms.isFinite, rms > 0.000_1 else { return 0 }
+        let db = 20.0 * log10(Double(rms))
+        let normalized = (db + 50.0) / 50.0
+        return Float(min(max(normalized, 0), 1))
+    }
+
+    private static func clampSample(_ v: Float) -> Float {
+        guard v.isFinite else { return 0 }
+        return min(max(v, -1.0), 1.0)
+    }
+}
+
+struct AudioChunkRange: Equatable, Sendable {
+    let index: Int
+    let startSeconds: TimeInterval
+    let durationSeconds: TimeInterval
+    var endSeconds: TimeInterval { startSeconds + durationSeconds }
+}
+
+/// Deterministic chunk planner guaranteeing every output chunk is <= 45 min AND < 20 MB.
+enum MeetingChunkPlanner {
+    static func planChunks(
+        totalDurationSeconds: TimeInterval,
+        bitRateBps: Int = MeetingAudioMixer.defaultBitRate,
+        maxDurationSeconds: TimeInterval = MeetingAudioMixer.maxChunkDurationSeconds,
+        maxBytes: Int = MeetingAudioMixer.targetMaxChunkBytes
+    ) -> [AudioChunkRange] {
+        guard totalDurationSeconds.isFinite, totalDurationSeconds > 0 else { return [] }
+        let safeBitRate = max(16_000, bitRateBps)
+        let bytesPerSecond = Double(safeBitRate) / 8.0
+        // Leave ~5% container overhead for M4A atoms.
+        let maxDurationByBytes = (Double(maxBytes) * 0.95) / bytesPerSecond
+        let chunkSpan = max(1.0, min(maxDurationSeconds, maxDurationByBytes))
+
+        var ranges: [AudioChunkRange] = []
+        var cursor: TimeInterval = 0
+        var idx = 0
+        while cursor < totalDurationSeconds - 0.0001 {
+            let remaining = totalDurationSeconds - cursor
+            let len = min(chunkSpan, remaining)
+            ranges.append(AudioChunkRange(index: idx, startSeconds: cursor, durationSeconds: len))
+            cursor += len
+            idx += 1
+        }
+        return ranges
+    }
+
+    /// Estimates encoded M4A size in bytes for a given duration and bitrate.
+    static func estimatedBytes(durationSeconds: TimeInterval, bitRateBps: Int = MeetingAudioMixer.defaultBitRate) -> Int {
+        guard durationSeconds.isFinite, durationSeconds > 0 else { return 0 }
+        let bytesPerSecond = Double(max(16_000, bitRateBps)) / 8.0
+        return Int((durationSeconds * bytesPerSecond * 1.05).rounded(.up))
+    }
+}
+
+/// Offline-resilient local disk buffer during capture + M4A/AAC compression & chunking on Stop.
+final class MeetingDiskRecorder: @unchecked Sendable {
+    let sessionDirectory: URL
+    let rawPCMURL: URL
+    let sampleRate: Double
+    let channelCount: Int
+    private let queue = DispatchQueue(label: "com.konrad.swarmhub.meeting-disk-recorder")
+    private var audioFile: AVAudioFile?
+    private var framesWritten: AVAudioFramePosition = 0
+
+    init(baseDirectory: URL, sessionID: UUID = UUID(), sampleRate: Double = MeetingAudioMixer.sampleRate, channelCount: Int = 2) throws {
+        self.sampleRate = sampleRate
+        self.channelCount = max(1, min(channelCount, 2))
+        self.sessionDirectory = baseDirectory.appendingPathComponent(sessionID.uuidString, isDirectory: true)
+        self.rawPCMURL = sessionDirectory.appendingPathComponent("capture.caf")
+        try FileManager.default.createDirectory(at: sessionDirectory, withIntermediateDirectories: true)
+
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: self.channelCount,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        self.audioFile = try AVAudioFile(forWriting: rawPCMURL, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: true)
+    }
+
+    func appendStereoFrames(_ interleaved: [Float]) {
+        guard !interleaved.isEmpty else { return }
+        let frames = interleaved.count / channelCount
+        guard frames > 0 else { return }
+        queue.sync {
+            guard let file = audioFile,
+                  let format = AVAudioFormat(
+                    commonFormat: .pcmFormatFloat32,
+                    sampleRate: sampleRate,
+                    channels: AVAudioChannelCount(channelCount),
+                    interleaved: true
+                  ),
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))
+            else { return }
+            buffer.frameLength = AVAudioFrameCount(frames)
+            if let dst = buffer.audioBufferList.pointee.mBuffers.mData?.assumingMemoryBound(to: Float.self) {
+                interleaved.withUnsafeBufferPointer { src in
+                    guard let base = src.baseAddress else { return }
+                    dst.update(from: base, count: frames * channelCount)
+                }
+            }
+            try? file.write(from: buffer)
+            framesWritten += AVAudioFramePosition(frames)
+        }
+    }
+
+    func finishWriting() -> (rawURL: URL, durationSeconds: TimeInterval) {
+        queue.sync {
+            audioFile = nil
+            let dur = Double(framesWritten) / sampleRate
+            return (rawPCMURL, dur)
+        }
+    }
+
+    /// Extracts Left (`Konrad`) and optional Right (`Other`) mono WAV files from the raw stereo capture
+    /// so on-device Apple `SpeechAnalyzer` preserves free 2-channel 1:1 speaker separation.
+    static func extractMonoChannels(from stereoURL: URL, into directory: URL) throws -> (left: URL, right: URL?) {
+        let input = try AVAudioFile(forReading: stereoURL)
+        let format = input.processingFormat
+        let sampleRate = format.sampleRate
+        let channels = Int(format.channelCount)
+        let monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
+
+        let leftURL = directory.appendingPathComponent("channel-left.wav")
+        let rightURL = channels >= 2 ? directory.appendingPathComponent("channel-right.wav") : nil
+        let leftFile = try AVAudioFile(forWriting: leftURL, settings: monoFormat.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let rightFile = try rightURL.map {
+            try AVAudioFile(forWriting: $0, settings: monoFormat.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        }
+
+        let chunkFrames: AVAudioFrameCount = 16_384
+        let readBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames)!
+        let leftBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: chunkFrames)!
+        let rightBuf = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: chunkFrames)!
+
+        while input.framePosition < input.length {
+            try input.read(into: readBuf, frameCount: chunkFrames)
+            let count = Int(readBuf.frameLength)
+            if count == 0 { break }
+            leftBuf.frameLength = readBuf.frameLength
+            rightBuf.frameLength = readBuf.frameLength
+            if let chData = readBuf.floatChannelData {
+                leftBuf.floatChannelData?[0].update(from: chData[0], count: count)
+                try leftFile.write(from: leftBuf)
+                if let rightFile, channels >= 2 {
+                    rightBuf.floatChannelData?[0].update(from: chData[1], count: count)
+                    try rightFile.write(from: rightBuf)
+                }
+            }
+        }
+        return (leftURL, rightURL)
+    }
+
+    /// Compresses the captured PCM file into 1..N M4A/AAC chunks (32-48 kbps, each <= 45 min & < 20 MB).
+    static func exportM4AChunks(
+        from rawURL: URL,
+        into directory: URL,
+        bitRateBps: Int = MeetingAudioMixer.defaultBitRate,
+        maxChunkDuration: TimeInterval = MeetingAudioMixer.maxChunkDurationSeconds,
+        maxChunkBytes: Int = MeetingAudioMixer.targetMaxChunkBytes
+    ) throws -> [URL] {
+        let input = try AVAudioFile(forReading: rawURL)
+        let sampleRate = input.fileFormat.sampleRate
+        let channels = max(1, min(Int(input.fileFormat.channelCount), 2))
+        let totalDuration = Double(input.length) / sampleRate
+        let plan = MeetingChunkPlanner.planChunks(
+            totalDurationSeconds: max(totalDuration, 0.05),
+            bitRateBps: bitRateBps,
+            maxDurationSeconds: maxChunkDuration,
+            maxBytes: maxChunkBytes
+        )
+        let effectivePlan = plan.isEmpty
+            ? [AudioChunkRange(index: 0, startSeconds: 0, durationSeconds: max(totalDuration, 0.05))]
+            : plan
+
+        let aacSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channels,
+            AVEncoderBitRateKey: bitRateBps,
+            AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+        ]
+
+        var outputURLs: [URL] = []
+        let chunkReadFrames: AVAudioFrameCount = 16_384
+        let readBuf = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: chunkReadFrames)!
+
+        for range in effectivePlan {
+            let startFrame = AVAudioFramePosition((range.startSeconds * sampleRate).rounded(.down))
+            let targetFrames = AVAudioFramePosition((range.durationSeconds * sampleRate).rounded(.up))
+            let endFrame = min(input.length, startFrame + targetFrames)
+            guard endFrame > startFrame else { continue }
+
+            let filename = effectivePlan.count == 1
+                ? "audio.m4a"
+                : String(format: "audio-part-%02d.m4a", range.index + 1)
+            let outURL = directory.appendingPathComponent(filename)
+            try? FileManager.default.removeItem(at: outURL)
+
+            let outFile = try AVAudioFile(
+                forWriting: outURL,
+                settings: aacSettings,
+                commonFormat: input.processingFormat.commonFormat,
+                interleaved: input.processingFormat.isInterleaved
+            )
+
+            input.framePosition = startFrame
+            while input.framePosition < endFrame {
+                let remaining = AVAudioFrameCount(min(AVAudioFramePosition(chunkReadFrames), endFrame - input.framePosition))
+                try input.read(into: readBuf, frameCount: remaining)
+                if readBuf.frameLength == 0 { break }
+                try outFile.write(from: readBuf)
+            }
+            outputURLs.append(outURL)
+        }
+        return outputURLs
+    }
+}

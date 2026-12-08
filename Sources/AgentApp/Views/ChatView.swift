@@ -97,6 +97,7 @@ struct ChatView: View {
                             .accessibilityLabel("Open terminal for \(bot.name)").accessibilityIdentifier("chat.bot.terminal")
                     }
                 }
+                MeetingRecorderToolbarButton()
                 ShowDetailsItem()
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { headerWidth = $0 }
