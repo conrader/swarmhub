@@ -460,6 +460,11 @@ extension AppStore {
                            Self.applyHerdrReplyCorrelation(to: row, replyToId: item.replyToId, replyToExcerpt: item.replyToExcerpt, serverID: server.id, in: bot.messages) {
                             changed = true
                         }
+                        if item.kind == "said" {
+                            Self.recordHerdrReplyTimestamp(Date(timeIntervalSince1970: Double(item.atMs) / 1000),
+                                                           on: row, replyToId: item.replyToId, serverID: server.id, in: bot.messages)
+                            if reconcileUncertainSteers(in: bot) { changed = true }
+                        }
                     } else {
                         var metadata = ["herdrTeamEntry": entry]
                         if let journal { metadata["herdrJournal"] = journal }
@@ -505,6 +510,7 @@ extension AppStore {
                             notify(bot: bot, kind: kind, body: body)
                         }
                         if item.kind == "said", !followup, createsHerdrBots(bot) { herdrReplyEnded(row, from: bot, finished: true) }
+                        if item.kind == "said" { _ = reconcileUncertainSteers(in: bot) }
                         changed = true
                     }
                     if showsDirectChat(bot) { selectedRead = max(selectedRead, item.id) }

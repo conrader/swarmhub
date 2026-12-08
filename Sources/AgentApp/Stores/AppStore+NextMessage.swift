@@ -283,6 +283,9 @@ extension AppStore {
         endWait(user, in: bot)
         TurnWaitCopy.clearDestination(of: user)
         user.metadata[SteerKey.steer] = outcome
+        if outcome == "uncertain" {
+            reconcileUncertainSteers(in: bot)
+        }
         // Only a confirmed steer lets the next message join the same server work.
         if outcome == "server", let follower = turns.nextMessages.firstIndex(where: { $0.conversation === bot }),
            turns.nextMessages[follower].predecessor == .message(user.id) {

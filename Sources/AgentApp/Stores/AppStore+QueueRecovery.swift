@@ -192,6 +192,7 @@ extension AppStore {
                 row.metadata[SteerKey.steer] = "uncertain"
                 changed = true
             }
+            if reconcileUncertainSteers(in: conversation) { changed = true }
         }
         guard changed else { return }
         storeWriter.drain()   // the loaded store's digest

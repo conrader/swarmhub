@@ -317,6 +317,14 @@ pub(crate) fn idle_with_background_tasks(screen: &str) -> bool {
     }
     let mut tail: Vec<_> = screen.trim_end().lines().rev().take(30).collect();
     tail.reverse();
+    if tail.iter().any(|raw| {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        lower.contains("press up to edit queued messages")
+            || (trimmed.starts_with('▸') && lower.contains("(alt+m to send immediately)"))
+    }) {
+        return false;
+    }
     let mut bottom = tail.len();
     while bottom > 0 {
         let line = tail[bottom - 1].trim();
@@ -348,7 +356,7 @@ pub(crate) fn idle_with_background_tasks(screen: &str) -> bool {
                 && !crate::core::is_horizontal_rule(l)
                 && !crate::core::is_background_task_banner(l)
         })
-        .take(6)
+        .take(16)
         .collect();
     let mut still_immediate = true;
     for line in above {
@@ -3172,6 +3180,34 @@ I started the dev server in the background.\n\
 ● [18:29:09] npm run dev ... running\n\
   esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
         assert!(!idle_with_background_tasks(typed_in_composer));
+
+        // 10. Queued steer banner above bare composer with running tasks footer => FALSE
+        let queued_steer_with_bg = "\
+▸ Check the server logs (alt+m to send immediately)\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  Press up to edit queued messages   auto · Gemini 4 Neon · high · 1 task(s) · /tasks\n";
+        assert!(!idle_with_background_tasks(queued_steer_with_bg));
+
+        // 11. Active multi-step checklist (> 6 lines) with spinner + 1 task(s) footer => FALSE
+        let active_checklist = "\
+⢿  3/8 steps · Working\n\
+  ⎿  ✓ Step 1\n\
+     ✓ Step 2\n\
+     ● Step 3\n\
+     ○ Step 4\n\
+     ○ Step 5\n\
+     ○ Step 6\n\
+     ○ Step 7\n\
+     ○ Step 8\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────\n\
+● [18:29:09] npm run dev ... running\n\
+  esc to cancel · 1 task(s) · /tasks              auto · Gemini 4 Neon · high\n";
+        assert!(!idle_with_background_tasks(active_checklist));
     }
 
     #[test]

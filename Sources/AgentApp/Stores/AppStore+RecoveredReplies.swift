@@ -224,6 +224,9 @@ extension AppStore {
             serverID: serverID,
             in: conversation.messages
         )
+        if reply.atMs != nil {
+            Self.recordHerdrReplyTimestamp(ended, on: targetRow, replyToId: replyToId, serverID: serverID, in: conversation.messages)
+        }
         for part in earlier + [answer] {
             for key in [TurnKey.why, TurnKey.agent, TurnKey.ambiguous, TurnKey.reconnecting, "status"] { part.metadata[key] = nil }
             if var activity = part.activity, activity.endedAt == nil {
@@ -234,6 +237,7 @@ extension AppStore {
         let shown = Set(earlier.flatMap { $0.publishedResults?.items.map(\.id) ?? [] })
         let remaining = results.filter { !shown.contains($0.id) }
         if !remaining.isEmpty { answer.publishedResults = HerdrReplyResults(serverID: serverID, items: remaining) }
+        reconcileUncertainSteers(in: conversation)
         if let group { groupReplyArrived(answer, state: .finished, from: bot, in: group) }
         else {
             bot.recoverGoalResult(in: answer)

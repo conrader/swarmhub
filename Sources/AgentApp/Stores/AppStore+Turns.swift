@@ -69,9 +69,11 @@ extension AppStore {
             group?.objectWillChange.send()
             bot.objectWillChange.send()
         }
-        let buffer = TurnTextBuffer { orderChanged in
+        let targetConversation: any Conversation = group as (any Conversation)? ?? bot
+        let buffer = TurnTextBuffer { [weak self] orderChanged in
+            if orderChanged { _ = self?.reconcileUncertainSteers(in: targetConversation) }
             if let group { group.objectWillChange.send() } else { bot.objectWillChange.send() }
-            if orderChanged { self.objectWillChange.send() }
+            if orderChanged { self?.objectWillChange.send() }
         }
         turns.textBuffers[bufferID] = buffer
         defer { buffer.flush(); turns.textBuffers.removeValue(forKey: bufferID) }
@@ -290,6 +292,7 @@ extension AppStore {
             addWarning("\(bot.name): \(text)", in: conversation, after: assistant)
         }
         if case .stopsRest = outcome.round { turns.failureStreak += 1 } else if outcome.state == .finished { noteTurnSuccess() }
+        if outcome.state != .notSent { reconcileUncertainSteers(in: conversation) }
         return outcome
     }
 
@@ -401,13 +404,15 @@ extension AppStore {
         let outcome = finishTurn(end, assistant: assistant, bot: bot, in: conversation)
         if outcome.state == .finished, let herdr = activeBackend as? HerdrBackend,
            let correlation = herdr.takeReplyCorrelation(sessionID: turnSessionID(in: conversation, bot: bot)) {
-            Self.applyHerdrReplyCorrelation(
+            if Self.applyHerdrReplyCorrelation(
                 to: firstAssistant,
                 replyToId: correlation.replyToId,
                 replyToExcerpt: correlation.replyToExcerpt,
                 serverID: correlation.serverID,
                 in: conversation.messages
-            )
+            ) {
+                reconcileUncertainSteers(in: conversation)
+            }
         }
         if conversation === bot, isCurrent(token), let attempt = slot.goalAttempt {
             settleGoalTurn(in: bot, attempt: attempt, row: assistant, outcome: outcome, waitingForPerson: waitingForPerson)

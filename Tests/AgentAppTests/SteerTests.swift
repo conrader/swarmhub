@@ -276,3 +276,101 @@ import Testing
     try await waitUntil { store.isIdle(group) }
     #expect(store.turns.nextMessages.isEmpty)
 }
+
+@MainActor @Test func unconfirmedSteerAndWarningAreReconciledWhenSubsequentReplyArrives() async throws {
+    let backend = ScriptedTurnBackend(steerFails: true, steerError: .http(502, "lost response"))
+    let (store, bot) = steerStore(backend)
+    try await startSteerableTurn(store, backend, running: false)
+    #expect(store.send(text: "shorter"))
+    try await waitUntil { bot.messages.contains { $0.metadata[SteerKey.steer] == "uncertain" } }
+    let bubble = try #require(bot.messages.first { $0.content == "shorter" })
+    let warningText = BackendError.http(502, "lost response").localizedDescription
+    #expect(bot.messages.contains { $0.role == .system && $0.content == warningText })
+
+    await backend.emit(.completed); await backend.end()
+    try await waitUntil { store.isIdle(bot) }
+
+    // Genuine unconfirmed delivery with no subsequent reply still shows the warning.
+    #expect(bubble.metadata[SteerKey.steer] == "uncertain")
+    #expect(bot.messages.contains { $0.role == .system && $0.content == warningText })
+
+    // A subsequent non-empty assistant reply lands after the steer and warning row.
+    let reply = ChatMessage(role: .assistant, content: "Got it — keeping it brief.", turnState: .finished)
+    bot.messages.append(reply)
+    #expect(store.reconcileUncertainSteers(in: bot))
+    #expect(bubble.metadata[SteerKey.steer] == "delivered")
+    #expect(SteerCopy.caption(bubble) == "Delivered")
+    #expect(!bot.messages.contains { $0.role == .system && $0.content == warningText })
+}
+
+@MainActor @Test func unconfirmedSteerIsReconciledByServerCorrelationAndNotByUnrelatedUserTurn() throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Dekreta", backend: .herdr)
+    store.bots = [bot]
+
+    let steer = ChatMessage(role: .user, content: "check logs too", metadata: [SteerKey.steer: "uncertain"])
+    let warningText = try #require(HerdrClient.Failure.unconfirmedDelivery.errorDescription)
+    let warning = ChatMessage(role: .system, content: warningText, metadata: [TurnKey.tone: "warning"])
+    let nextUser = ChatMessage(role: .user, content: "unrelated question")
+    let nextReply = ChatMessage(role: .assistant, content: "Answer to unrelated question", turnState: .finished)
+    bot.messages = [steer, warning, nextUser, nextReply]
+
+    // An intervening non-steer user turn's reply does not falsely confirm the earlier uncertain steer.
+    #expect(!store.reconcileUncertainSteers(in: bot))
+    #expect(steer.metadata[SteerKey.steer] == "uncertain")
+    #expect(bot.messages.contains { $0 === warning })
+
+    // Explicit server correlation to the steer confirms it and clears the warning.
+    nextReply.replyToID = steer.id
+    #expect(store.reconcileUncertainSteers(in: bot))
+    #expect(steer.metadata[SteerKey.steer] == "server")
+    #expect(!bot.messages.contains { $0 === warning })
+}
+
+@MainActor @Test func unconfirmedSteerBelowOriginAssistantIsReconciledByOriginReplyTimestampButNotEarlierTaskReply() throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "Dekreta", backend: .herdr)
+    store.bots = [bot]
+
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    let firstUser = ChatMessage(role: .user, content: "deploy app", createdAt: t0, metadata: [AppStore.herdrTaskIDKey: "srv:100"])
+    let originReply = ChatMessage(role: .assistant, content: "Deploying now...", createdAt: t0.addingTimeInterval(1), turnState: .finished)
+    let steer = ChatMessage(role: .user, content: "change the voice", createdAt: t0.addingTimeInterval(20),
+                            metadata: [SteerKey.steer: "uncertain", TurnReplyText.origin: originReply.id.uuidString])
+    let warningText = try #require(HerdrClient.Failure.unconfirmedDelivery.errorDescription)
+    let warning = ChatMessage(role: .system, content: warningText, metadata: [TurnKey.tone: "warning"])
+    bot.messages = [firstUser, originReply, steer, warning]
+
+    // Reply explicitly answering the earlier non-steer task (srv:100) must not confirm the steer.
+    AppStore.recordHerdrReplyTimestamp(t0.addingTimeInterval(30), on: originReply, replyToId: 100, serverID: "srv", in: bot.messages)
+    #expect(!store.reconcileUncertainSteers(in: bot))
+    #expect(steer.metadata[SteerKey.steer] == "uncertain")
+    #expect(bot.messages.contains { $0 === warning })
+
+    // A later reply answering the steer (e.g. replyToId 101) confirms the steer on its origin row and clears the warning.
+    AppStore.recordHerdrReplyTimestamp(t0.addingTimeInterval(45), on: originReply, replyToId: 101, serverID: "srv", in: bot.messages)
+    #expect(store.reconcileUncertainSteers(in: bot))
+    #expect(steer.metadata[SteerKey.steer] == "delivered")
+    #expect(!bot.messages.contains { $0 === warning })
+}
+
+@MainActor @Test func ambiguousNotSentRowAndNeedsAttentionClearWhenConfirmedReplyArrives() throws {
+    let store = AppStore(storeURL: temporaryStore(), autoStart: false, keyStore: InMemoryKeyStore(), defaults: isolatedDefaults())
+    let bot = Bot(name: "SwarmHub", backend: .herdr)
+    store.bots = [bot]
+
+    let user = ChatMessage(role: .user, content: "status check")
+    let ambiguousReply = ChatMessage(role: .assistant, content: "", metadata: [TurnKey.forUser: user.id.uuidString, TurnKey.ambiguous: "1", TurnKey.why: "error"], turnState: .notSent)
+    let warningText = try #require(HerdrClient.Failure.unconfirmedDelivery.errorDescription)
+    let warning = ChatMessage(role: .system, content: warningText, metadata: [TurnKey.tone: "warning"])
+    bot.messages = [user, ambiguousReply, warning]
+    #expect(store.needsAttention(bot))
+
+    let recovered = ChatMessage(role: .assistant, content: "All services healthy.", turnState: .finished)
+    bot.messages.append(recovered)
+    #expect(store.reconcileUncertainSteers(in: bot))
+    #expect(ambiguousReply.turnState == .finished)
+    #expect(ambiguousReply.metadata[TurnKey.ambiguous] == nil)
+    #expect(!bot.messages.contains { $0 === warning })
+    #expect(!store.needsAttention(bot))
+}
