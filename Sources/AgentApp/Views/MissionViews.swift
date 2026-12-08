@@ -38,13 +38,15 @@ struct MissionStatusView: View {
 }
 
 private struct MissionStatusViewBody: View {
-    @Environment(\.pooledHostActive) private var hostActive
+    @Environment(\.pooledHostActive) private var envHostActive
+    @Environment(\.pooledHostActiveBox) private var activeBox
     let store: AppStore
     let bot: Bot
     let mission: HerdrClient.ServerMission
     @State private var busy = false
 
     var body: some View {
+        let hostActive = activeBox?.isActive ?? envHostActive
         TimelineView(.periodic(from: .now, by: hostActive ? 30 : 86_400)) { context in
             VStack(alignment: .leading, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {

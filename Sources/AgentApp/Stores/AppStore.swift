@@ -427,6 +427,9 @@ import AppKit
         let directory = storeURL?.deletingLastPathComponent() ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appending(path: "AgentApp", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true); fileURL = storeURL ?? directory.appending(path: "store.json")
         storeWriter = StoreWriter(url: fileURL)
+        workspaceSelection.onDisplayZoneSync = { [weak self] in
+            self?.syncWorkspaceDisplayZone()
+        }
         if autoStart, !TestRunGuard.isTestRun { saveDelay = .seconds(2) }
         var liveStoreIsHealthy = false
         if !readOnly, !demoMode, storeURL == nil || exclusiveWriter {
@@ -489,6 +492,7 @@ import AppKit
         if !demoMode, !readOnly, persistenceEnabled { migrateSampleBots(); migrateRetiredGeminiTemplates(); migrateToOneServer(); restoreLedger() }
         if persistenceEnabled { restoreInspectorPreferences() }
         selectVisibleChat()
+        syncWorkspaceDisplayZone()
         launchWorkEnabled = !demoMode && autoStart
         if connectivity != nil { listenForConnectivity() }
     }

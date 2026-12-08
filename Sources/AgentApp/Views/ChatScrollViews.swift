@@ -704,10 +704,10 @@ import SwiftUI
             }
         }
         if follow, model.follows(conversation) {
-            let notAtBottom = hasLater || destination != .latest
-                || (visible.height > 0 && visible.bottom.map { $0 > visible.height + Self.bottomTolerance } == true)
-            if notAtBottom {
+            if hasLater || destination != .latest {
                 latest()
+            } else if visible.height > 0, visible.bottom.map({ $0 > visible.height + Self.bottomTolerance }) == true {
+                proxy?.scrollTo(ChatScrollAnchor.bottom, anchor: .bottom)
             }
         }
     }
@@ -985,15 +985,14 @@ struct HistoryPageButton: View {
 }
 
 struct JumpToLatestButton: View {
-    @Environment(\.storeRelay) private var envRelay
+    @Environment(\.pooledHostActive) private var envHostActive
+    @Environment(\.pooledHostActiveBox) private var activeBox
     let scroll: ChatScrollModel
     let conversationID: UUID
     var hasLater: Bool = false
     let action: () -> Void
     var body: some View {
-        if envRelay != nil {
-            JumpToLatestLabel(scroll: scroll, conversationID: conversationID, hasLater: hasLater, action: action)
-        } else {
+        if activeBox?.isActive ?? envHostActive {
             ObservedJumpToLatestButton(scroll: scroll, conversationID: conversationID, hasLater: hasLater, action: action)
         }
     }

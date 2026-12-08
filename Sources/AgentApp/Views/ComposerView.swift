@@ -38,8 +38,12 @@ struct ComposerView: View {
     @State private var commandNotice: String?
     @State private var noticeDraft: String?
     @State private var imagePicker = false
-    @Environment(\.pooledHostActive) private var hostActive
-    @State private var importing = false; @State private var editorMonitor: Any?; @FocusState private var focused: Bool
+    @Environment(\.pooledHostActive) private var envHostActive
+    @Environment(\.pooledHostActiveBox) private var activeBox
+    private var isHostActive: Bool { activeBox?.isActive ?? envHostActive }
+    @State private var importing = false; @State private var editorMonitorBox = EditorMonitorBox(); @State private var focused = false
+    @State private var focusRequestToken = 0
+    private func requestEditorFocus() { focusRequestToken &+= 1 }
     private var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
     private var showsStop: Bool { isStreaming || canStop || isStopping }
     var placeholder: String {
@@ -65,7 +69,7 @@ struct ComposerView: View {
     }
     private func complete(_ member: GroupRouting.Member) {
         text = GroupRouting.complete(text, with: member.name)
-        focused = true
+        requestEditorFocus()
     }
     var todoSuggestions: [TodoMentionItem] {
         guard !todoMentionItems.isEmpty, todoMentionMenu.dismissed != text,
@@ -78,7 +82,7 @@ struct ComposerView: View {
     private func completeTodo(_ item: TodoMentionItem) {
         text = TodoMention.complete(text, with: item)
         todoMentionMenu.reset()
-        focused = true
+        requestEditorFocus()
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -200,7 +204,7 @@ struct ComposerView: View {
                             attachments.append(image)
                             sampleScreenshotID = image.id
                             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { text = SampleScreenshot.prompt }
-                            focused = true
+                            requestEditorFocus()
                         }
                         return
                     }
@@ -210,9 +214,9 @@ struct ComposerView: View {
                 if offersGoal {
                     Button("/goal") {
                         if !text.hasPrefix("/goal ") { text = "/goal " + text }
-                        focused = true
+                        requestEditorFocus()
                     }.help("Start a goal with this draft")
-                    GoalBudgetButton(draft: $text, sample: sampleChat) { focused = true }
+                    GoalBudgetButton(draft: $text, sample: sampleChat) { requestEditorFocus() }
                 }
                 Spacer(minLength: 4)
                 jump
@@ -223,23 +227,25 @@ struct ComposerView: View {
         }.padding(8)
             .glassSurface(in: RoundedRectangle(cornerRadius: 10, style: .continuous), tint: AppColor.raised.opacity(AppGlass.surfaceTint))
             .editorOutline(focused: focused, corner: 10)
-            .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 14).frame(maxWidth: 768)
+            .background {
+        ComposerHostActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
+            if active {
+                installEditorMonitor()
+            } else {
+                focused = false
+                removeEditorMonitor()
+            }
+        }
+    }
+    .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 14).frame(maxWidth: 768)
             .fileImporter(isPresented: $importing, allowedContentTypes: imagePicker ? [.image] : [.item], allowsMultipleSelection: true) { result in
                 guard case .success(let urls) = result else { return }
                 let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
                 attach(urls); scoped.forEach { $0.stopAccessingSecurityScopedResource() }
             }
             .onAppear(perform: installEditorMonitor).onDisappear { removeEditorMonitor() }
-            .onChange(of: hostActive) { _, active in
-                if active {
-                    installEditorMonitor()
-                } else {
-                    focused = false
-                    removeEditorMonitor()
-                }
-            }
-            .onChange(of: mentionMembers) { removeEditorMonitor(); installEditorMonitor() }
-            .onChange(of: todoMentionItems) { removeEditorMonitor(); installEditorMonitor() }
+            .onChange(of: mentionMembers) { installEditorMonitor() }
+            .onChange(of: todoMentionItems) { installEditorMonitor() }
             .onChange(of: text) { _, draft in
                 mentionMenu.reset()
                 todoMentionMenu.reset()
@@ -258,7 +264,15 @@ struct ComposerView: View {
             .padding(.vertical, ComposerMetrics.textInset).hidden()
             .frame(minHeight: ComposerMetrics.minInput, maxHeight: ComposerMetrics.maxInput).fixedSize(horizontal: false, vertical: true)
             .overlay {
-                TextEditor(text: $text).focused($focused).font(.body).scrollContentBackground(.hidden)
+                TextEditor(text: $text).font(.body).scrollContentBackground(.hidden)
+                    .background {
+                        ComposerEditorFocusBridge(
+                            focusRequestToken: focusRequestToken,
+                            isHostActive: isHostActive,
+                            onFocusChange: { focused = $0 },
+                            onDismantle: { editorMonitorBox.tearDown() }
+                        )
+                    }
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
                             if let ghost = ComposerSuggestion.ghost(text: text, suggestion: suggestion, streaming: isStreaming) {
@@ -280,13 +294,13 @@ struct ComposerView: View {
                     }
                     .padding(.vertical, ComposerMetrics.textInset - ComposerMetrics.editorInset)
                     .onChange(of: wantsFocus, initial: true) { _, requested in
-                        if requested { focused = true }
+                        if requested { requestEditorFocus() }
                     }
                     .task(id: wantsFocus) {
                         guard wantsFocus else { return }
                         await Task.yield()
                         guard !Task.isCancelled else { return }
-                        focused = true
+                        requestEditorFocus()
                         tookFocus()
                     }
                     .accessibilityLabel("Message")
@@ -313,7 +327,7 @@ struct ComposerView: View {
     private func insert(_ command: SlashCommand.Name) {
         commandNotice = nil
         text = command.insertion
-        focused = true
+        requestEditorFocus()
     }
 
     private func submit() {
@@ -325,7 +339,7 @@ struct ComposerView: View {
             slashMenu.reset()
             text = draft
             commandNotice = hint
-            focused = true
+            requestEditorFocus()
         case .notice(let notice): commandNotice = notice
         case .goal(let command):
             commandNotice = goalCommand(command)
@@ -337,9 +351,9 @@ struct ComposerView: View {
     /// Intercept menu keys before NSTextView uses them for caret movement, tabbing
     /// or newline insertion. Text paste and input-method composition stay in the editor.
     private func installEditorMonitor() {
-        guard hostActive, editorMonitor == nil else { return }
-        editorMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard hostActive, focused, event.window?.isKeyWindow == true, let editor = event.window?.firstResponder as? NSTextView,
+        guard isHostActive else { return }
+        editorMonitorBox.install { event in
+            guard isHostActive, focused, event.window?.isKeyWindow == true, let editor = event.window?.firstResponder as? NSTextView,
                   !editor.hasMarkedText() else { return event }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if modifiers.isEmpty, let choice = slashMenu.selection(for: text) {
@@ -395,7 +409,7 @@ struct ComposerView: View {
             return nil
         }
     }
-    private func removeEditorMonitor() { if let editorMonitor { NSEvent.removeMonitor(editorMonitor) }; editorMonitor = nil }
+    private func removeEditorMonitor() { editorMonitorBox.tearDown() }
 }
 
 /// When the suggested next message shows and when Tab may take it (it is only ever inserted, never sent).
@@ -489,5 +503,235 @@ private struct ReadingChip: View {
         case 53: dismissed = draft; return .dismiss
         default: return .unhandled
         }
+    }
+}
+
+@MainActor private final class EditorMonitorBox {
+    nonisolated(unsafe) private var monitor: Any?
+    private var onKeyDown: ((NSEvent) -> NSEvent?)?
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    func install(handler: @escaping (NSEvent) -> NSEvent?) {
+        onKeyDown = handler
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.onKeyDown?(event) ?? event
+        }
+    }
+
+    func tearDown() {
+        onKeyDown = nil
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+}
+
+private struct ComposerHostActiveObserver: View {
+    let activeBox: PooledHostActiveBox?
+    let envHostActive: Bool
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        let active = activeBox?.isActive ?? envHostActive
+        Color.clear.onChange(of: active) { _, next in
+            onChange(next)
+        }
+    }
+}
+
+/// Manages AppKit first-responder focus for `TextEditor` directly without SwiftUI `@FocusState`,
+/// preventing SwiftUI AttributeGraph focus cycles across pooled `NSHostingView`s and `NavigationSplitView`.
+private struct ComposerEditorFocusBridge: NSViewRepresentable {
+    let focusRequestToken: Int
+    let isHostActive: Bool
+    let onFocusChange: (Bool) -> Void
+    let onDismantle: () -> Void
+
+    final class BridgeView: NSView {
+        var onWindowChange: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    @MainActor final class Coordinator {
+        var lastFocusToken = 0
+        var lastHostActive = true
+        var pendingFocusRequest = false
+        var reportedFocused = false
+        var onFocusChange: (Bool) -> Void = { _ in }
+        var onDismantle: () -> Void = {}
+        weak var bridgeView: BridgeView?
+        weak var resolvedTextView: NSTextView?
+        private weak var observedWindow: NSWindow?
+        private var responderObserver: NSKeyValueObservation?
+        private var focusScheduled = false
+
+        deinit {
+            responderObserver?.invalidate()
+        }
+
+        func handleWindowChange(_ window: NSWindow?) {
+            if observedWindow !== window {
+                responderObserver?.invalidate()
+                responderObserver = nil
+                observedWindow = window
+                if let window {
+                    responderObserver = window.observe(\.firstResponder, options: [.initial, .new]) { [weak self] window, _ in
+                        Task { @MainActor [weak self, weak window] in
+                            guard let self, let window else { return }
+                            self.syncFocusedState(in: window)
+                        }
+                    }
+                } else {
+                    reportFocused(false)
+                }
+            }
+            if window != nil, pendingFocusRequest, lastHostActive {
+                scheduleMakeFirstResponder()
+            }
+        }
+
+        func update(focusRequestToken: Int, isHostActive: Bool, onFocusChange: @escaping (Bool) -> Void) {
+            self.onFocusChange = onFocusChange
+            let becameInactive = lastHostActive && !isHostActive
+            lastHostActive = isHostActive
+
+            if focusRequestToken != lastFocusToken {
+                lastFocusToken = focusRequestToken
+                if isHostActive {
+                    pendingFocusRequest = true
+                }
+            }
+
+            if becameInactive {
+                pendingFocusRequest = false
+                if let tv = findTextView(), let window = tv.window, window.firstResponder === tv {
+                    Task { @MainActor [weak window, weak tv] in
+                        if let window, let tv, window.firstResponder === tv {
+                            window.makeFirstResponder(nil)
+                        }
+                    }
+                }
+                reportFocused(false)
+            } else if pendingFocusRequest, isHostActive, bridgeView?.window != nil {
+                scheduleMakeFirstResponder()
+            }
+        }
+
+        func teardown() {
+            responderObserver?.invalidate()
+            responderObserver = nil
+            observedWindow = nil
+            resolvedTextView = nil
+            bridgeView = nil
+            pendingFocusRequest = false
+        }
+
+        private func scheduleMakeFirstResponder() {
+            guard !focusScheduled else { return }
+            focusScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.focusScheduled = false
+                self.attemptFocus(allowRetry: true)
+            }
+        }
+
+        private func attemptFocus(allowRetry: Bool) {
+            guard pendingFocusRequest, lastHostActive, let window = bridgeView?.window else { return }
+            guard let tv = findTextView() else {
+                if allowRetry {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.attemptFocus(allowRetry: false)
+                    }
+                }
+                return
+            }
+            pendingFocusRequest = false
+            if window.firstResponder !== tv {
+                window.makeFirstResponder(tv)
+            }
+            syncFocusedState(in: window)
+        }
+
+        private func syncFocusedState(in window: NSWindow) {
+            guard let tv = findTextView() else {
+                reportFocused(false)
+                return
+            }
+            reportFocused(lastHostActive && window.firstResponder === tv)
+        }
+
+        private func reportFocused(_ next: Bool) {
+            guard reportedFocused != next else { return }
+            reportedFocused = next
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.onFocusChange(self.reportedFocused)
+            }
+        }
+
+        private func findTextView() -> NSTextView? {
+            if let tv = resolvedTextView, tv.window != nil || tv.superview != nil {
+                return tv
+            }
+            var ancestor = bridgeView?.superview
+            for _ in 0..<6 {
+                guard let current = ancestor else { break }
+                if let tv = firstEditableTextView(in: current) {
+                    resolvedTextView = tv
+                    return tv
+                }
+                ancestor = current.superview
+            }
+            return nil
+        }
+
+        private func firstEditableTextView(in root: NSView) -> NSTextView? {
+            if let tv = root as? NSTextView, tv.isEditable, !tv.isFieldEditor {
+                return tv
+            }
+            for subview in root.subviews {
+                if let found = firstEditableTextView(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> BridgeView {
+        let view = BridgeView(frame: .zero)
+        let coordinator = context.coordinator
+        coordinator.bridgeView = view
+        coordinator.onDismantle = onDismantle
+        view.onWindowChange = { [weak coordinator] window in
+            coordinator?.handleWindowChange(window)
+        }
+        coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, onFocusChange: onFocusChange)
+        return view
+    }
+
+    func updateNSView(_ nsView: BridgeView, context: Context) {
+        context.coordinator.onDismantle = onDismantle
+        context.coordinator.update(focusRequestToken: focusRequestToken, isHostActive: isHostActive, onFocusChange: onFocusChange)
+    }
+
+    static func dismantleNSView(_ nsView: BridgeView, coordinator: Coordinator) {
+        nsView.onWindowChange = nil
+        coordinator.onDismantle()
+        coordinator.teardown()
     }
 }

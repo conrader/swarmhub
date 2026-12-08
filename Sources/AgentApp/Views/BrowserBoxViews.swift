@@ -620,6 +620,26 @@ struct BrowserBoxContent: View {
             BrowserBoxContentBody(store: relay.store, model: model, botName: botName, server: server, compact: compact, floating: floating, openWindow: openWindow)
         }
     }
+
+    static func statusLabel(state: BrowserBoxState?, problem: String?) -> String {
+        if let state { return state.label }
+        return problem == nil ? "Checking…" : "Disconnected"
+    }
+
+    static func showsDisconnectedCard(state: BrowserBoxState?, problem: String?, shownInWindow: Bool, chromeMode: Bool) -> Bool {
+        !chromeMode && !shownInWindow && state == nil && problem != nil
+    }
+
+    static func statusDotColor(state: BrowserBoxState?, problem: String?, link: BrowserBoxViewer.Link) -> Color {
+        if link == .controlling { return .orange }
+        switch state {
+        case .running: return AppColor.good
+        case .starting, .stopping: return AppColor.sky
+        case .none: return problem == nil ? .secondary : AppColor.caution
+        case .stopped, .off, .unknown: return .secondary
+        case .unavailable, .unknownBot: return AppColor.caution
+        }
+    }
 }
 
 private struct BrowserBoxContentBody: View {
@@ -693,32 +713,12 @@ private struct BrowserBoxContentBody: View {
         }
     }
 
-    static func statusLabel(state: BrowserBoxState?, problem: String?) -> String {
-        if let state { return state.label }
-        return problem == nil ? "Checking…" : "Disconnected"
-    }
-
-    static func showsDisconnectedCard(state: BrowserBoxState?, problem: String?, shownInWindow: Bool, chromeMode: Bool) -> Bool {
-        !chromeMode && !shownInWindow && state == nil && problem != nil
-    }
-
-    static func statusDotColor(state: BrowserBoxState?, problem: String?, link: BrowserBoxViewer.Link) -> Color {
-        if link == .controlling { return .orange }
-        switch state {
-        case .running: return AppColor.good
-        case .starting, .stopping: return AppColor.sky
-        case .none: return problem == nil ? .secondary : AppColor.caution
-        case .stopped, .off, .unknown: return .secondary
-        case .unavailable, .unknownBot: return AppColor.caution
-        }
-    }
-
     private var showsDisconnectedCard: Bool {
-        Self.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: shownInWindow, chromeMode: chromeMode)
+        BrowserBoxContent.showsDisconnectedCard(state: model.state, problem: model.problem, shownInWindow: shownInWindow, chromeMode: chromeMode)
     }
 
     private var statusDotColor: Color {
-        Self.statusDotColor(state: model.state, problem: model.problem, link: viewer.link)
+        BrowserBoxContent.statusDotColor(state: model.state, problem: model.problem, link: viewer.link)
     }
 
     private var header: some View {
@@ -733,7 +733,7 @@ private struct BrowserBoxContentBody: View {
             Spacer(minLength: 4)
             HStack(spacing: 5) {
                 Circle().fill(statusDotColor).frame(width: 7, height: 7)
-                Text(Self.statusLabel(state: model.state, problem: model.problem))
+                Text(BrowserBoxContent.statusLabel(state: model.state, problem: model.problem))
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
                     .accessibilityIdentifier("browserBox.state")

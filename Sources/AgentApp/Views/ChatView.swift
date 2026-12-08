@@ -65,7 +65,8 @@ struct ChatView: View {
 struct PooledChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.compactWorkspace) private var compact
-    @Environment(\.pooledHostActive) private var hostActive
+    @Environment(\.pooledHostActive) private var envHostActive
+    @Environment(\.pooledHostActiveBox) private var activeBox
     @ObservedObject var relay: StoreRelay
     let bot: Bot
     private let initialDraft: String
@@ -294,22 +295,24 @@ struct PooledChatView: View {
                 }
                 store.refreshSuggestion(for: bot, opened: true) }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                if hostActive, bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
+                if activeBox?.isActive ?? envHostActive, bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
             }
-            .onChange(of: hostActive, initial: true) { _, active in
-                viewport.setPoolActive(active)
-                if active {
-                    let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
-                    viewport.syncForPoolReveal(order: queue.order, model: store.chatScroll, rows: queue.transcript, revision: bot.historyRevision, follow: !selection.characters.holdsScroll)
-                    UISmokeProbe.renderedChats.insert(bot.id)
-                    if bot.backend == .herdr, store.launchWorkEnabled {
-                        Task { await store.refreshHerdrAgentReading(for: bot) }
-                        Task { await store.herdrChatShown(bot) }
+            .background {
+                PooledChatActiveObserver(activeBox: activeBox, envHostActive: envHostActive) { active in
+                    viewport.setPoolActive(active)
+                    if active {
+                        let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
+                        viewport.syncForPoolReveal(order: queue.order, model: store.chatScroll, rows: queue.transcript, revision: bot.historyRevision, follow: !selection.characters.holdsScroll)
+                        UISmokeProbe.renderedChats.insert(bot.id)
+                        if bot.backend == .herdr, store.launchWorkEnabled {
+                            Task { await store.refreshHerdrAgentReading(for: bot) }
+                            Task { await store.herdrChatShown(bot) }
+                        }
+                        store.refreshSuggestion(for: bot, opened: true)
+                    } else {
+                        terminal = nil
+                        highlightedMessageID = nil
                     }
-                    store.refreshSuggestion(for: bot, opened: true)
-                } else {
-                    terminal = nil
-                    highlightedMessageID = nil
                 }
             }
             .onDisappear { viewport.cancelOpeningExpansion() }
@@ -553,5 +556,18 @@ private struct ChatComposerHost: View {
     private func submit(_ value: String, items: [ChatAttachment]) {
         viewport.latest() // Sending always returns to the newest, wherever the person was reading.
         if store.send(text: value, attachments: items) { draft = ""; intake.items = [] }
+    }
+}
+
+private struct PooledChatActiveObserver: View {
+    let activeBox: PooledHostActiveBox?
+    let envHostActive: Bool
+    let onChange: (Bool) -> Void
+
+    var body: some View {
+        let active = activeBox?.isActive ?? envHostActive
+        Color.clear.onChange(of: active, initial: true) { _, next in
+            onChange(next)
+        }
     }
 }

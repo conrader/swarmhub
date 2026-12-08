@@ -2,6 +2,21 @@ import AppKit
 import Combine
 import SwiftUI
 
+/// Hosting view subclass that skips SwiftUI layout passes while frozen in the warm pool,
+/// avoiding offscreen layout churn and superview invalidation during bot switches.
+@MainActor final class PoolableHostingView: NSHostingView<AnyView> {
+    var isSlotFrozen = false
+
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+
+    override func layout() {
+        guard !isSlotFrozen else { return }
+        super.layout()
+    }
+}
+
 /// Environment values forwarded from `ContentView` into pooled `NSHostingView` roots so theme,
 /// time zone, compact layout, and approval inboxes stay live on active slots without rebuilding `rootView`.
 @Observable @MainActor final class PooledEnvironmentBox {
@@ -69,9 +84,9 @@ import SwiftUI
         let activeBox: PooledHostActiveBox
         let pauseSignal: AvatarPauseSignal
         let envBox: PooledEnvironmentBox
-        let host: NSHostingView<AnyView>
+        let host: PoolableHostingView
 
-        init(bot: Bot, relay: StoreRelay, activeBox: PooledHostActiveBox, pauseSignal: AvatarPauseSignal, envBox: PooledEnvironmentBox, host: NSHostingView<AnyView>) {
+        init(bot: Bot, relay: StoreRelay, activeBox: PooledHostActiveBox, pauseSignal: AvatarPauseSignal, envBox: PooledEnvironmentBox, host: PoolableHostingView) {
             self.bot = bot
             self.relay = relay
             self.activeBox = activeBox
@@ -80,33 +95,42 @@ import SwiftUI
             self.host = host
         }
 
-        func setActive(_ active: Bool, containerBounds: CGRect, env: EnvironmentValues?, infoTab: AgentInfoTab? = nil) {
+        func setActive(_ active: Bool, containerBounds: CGRect, env: EnvironmentValues?, infoTab: AgentInfoTab? = nil, in container: NSView? = nil) {
             if active {
+                host.isSlotFrozen = false
                 if let env { envBox.sync(from: env) }
                 if let infoTab, activeBox.infoTab != infoTab {
                     activeBox.infoTab = infoTab
                 }
+                if let container, host.superview !== container {
+                    container.addSubview(host)
+                }
                 if !containerBounds.isEmpty, host.frame != containerBounds {
                     host.frame = containerBounds
                 }
-                host.isHidden = false
-                pauseSignal.isPaused = false
-                activeBox.isActive = true
+                if host.isHidden { host.isHidden = false }
+                if pauseSignal.isPaused { pauseSignal.isPaused = false }
+                if !activeBox.isActive { activeBox.isActive = true }
                 relay.setActive(true)
             } else {
-                host.isHidden = true
-                pauseSignal.isPaused = true
-                activeBox.isActive = false
+                if !pauseSignal.isPaused { pauseSignal.isPaused = true }
+                if activeBox.isActive { activeBox.isActive = false }
                 relay.setActive(false)
+                if !host.isHidden { host.isHidden = true }
+                host.isSlotFrozen = true
             }
         }
 
         func tearDown() {
+            host.isSlotFrozen = false
             activeBox.isActive = false
             pauseSignal.isPaused = true
             relay.tearDown()
             host.isHidden = true
             host.rootView = AnyView(EmptyView())
+            host.needsUpdateConstraints = true
+            host.needsLayout = true
+            host.layoutSubtreeIfNeeded()
             host.removeFromSuperview()
         }
     }
@@ -121,6 +145,11 @@ import SwiftUI
     private(set) var activeInspectorBotID: UUID?
     private weak var observedStore: AppStore?
     private var botsCancellable: AnyCancellable?
+    private var selectionCancellable: AnyCancellable?
+    private var selectionEnv: EnvironmentValues?
+    private var selectionDetailsVisible = true
+    private var drivesChatFromSelection = false
+    private var drivesInspectorFromSelection = false
 
     var hasChatHosts: Bool { !chatSlots.isEmpty }
     var cachedBotIDs: [UUID] { lruOrder }
@@ -174,7 +203,7 @@ import SwiftUI
         touchLRU(bot.id)
 
         if let existing = chatSlots[bot.id] {
-            existing.setActive(true, containerBounds: chatContainer.bounds, env: env)
+            existing.setActive(true, containerBounds: chatContainer.bounds, env: env, in: chatContainer)
         } else {
             let slot = makeChatSlot(for: bot, store: store, env: env)
             chatSlots[bot.id] = slot
@@ -199,7 +228,7 @@ import SwiftUI
         touchLRU(bot.id)
 
         if let existing = inspectorSlots[bot.id] {
-            existing.setActive(true, containerBounds: inspectorContainer.bounds, env: env, infoTab: infoTab)
+            existing.setActive(true, containerBounds: inspectorContainer.bounds, env: env, infoTab: infoTab, in: inspectorContainer)
         } else {
             let slot = makeInspectorSlot(for: bot, infoTab: infoTab, store: store, env: env)
             inspectorSlots[bot.id] = slot
@@ -237,9 +266,59 @@ import SwiftUI
         lruOrder.removeAll { $0 == botID }
     }
 
+    func driveChatFromSelection(store: AppStore, env: EnvironmentValues) {
+        bindStoreIfNeeded(store)
+        selectionEnv = env
+        drivesChatFromSelection = true
+        bindSelectionIfNeeded(store)
+        showChat(bot: store.workspaceSelection.untrackedDirectBot, store: store, env: env)
+    }
+
+    func driveInspectorFromSelection(detailsVisible: Bool, store: AppStore, env: EnvironmentValues) {
+        bindStoreIfNeeded(store)
+        selectionEnv = env
+        selectionDetailsVisible = detailsVisible
+        drivesInspectorFromSelection = true
+        bindSelectionIfNeeded(store)
+        let sel = store.workspaceSelection
+        showInspector(
+            bot: sel.untrackedSelectedBot,
+            infoTab: sel.untrackedInfoTab,
+            isVisible: detailsVisible && sel.untrackedIsBotInspectorActive,
+            store: store,
+            env: env
+        )
+    }
+
+    private func bindSelectionIfNeeded(_ store: AppStore) {
+        guard selectionCancellable == nil else { return }
+        selectionCancellable = store.workspaceSelection.didChangePublisher.sink { [weak self, weak store] in
+            guard let self, let store, let env = self.selectionEnv else { return }
+            let sel = store.workspaceSelection
+            if self.drivesChatFromSelection {
+                self.showChat(bot: sel.untrackedDirectBot, store: store, env: env)
+            }
+            if self.drivesInspectorFromSelection {
+                self.showInspector(
+                    bot: sel.untrackedSelectedBot,
+                    infoTab: sel.untrackedInfoTab,
+                    isVisible: self.selectionDetailsVisible && sel.untrackedIsBotInspectorActive,
+                    store: store,
+                    env: env
+                )
+            }
+        }
+    }
+
     func tearDownAll() {
         botsCancellable?.cancel()
         botsCancellable = nil
+        selectionCancellable?.cancel()
+        selectionCancellable = nil
+        selectionEnv = nil
+        drivesChatFromSelection = false
+        drivesInspectorFromSelection = false
+        observedStore = nil
         activeChatBotID = nil
         activeInspectorBotID = nil
         for slot in chatSlots.values { slot.tearDown() }
@@ -278,7 +357,8 @@ import SwiftUI
             pauseSignal: pauseSignal,
             envBox: envBox
         )
-        let host = NSHostingView(rootView: AnyView(root))
+        let host = PoolableHostingView(rootView: AnyView(root))
+        host.sizingOptions = []
         return HostedSlot(bot: bot, relay: relay, activeBox: activeBox, pauseSignal: pauseSignal, envBox: envBox, host: host)
     }
 
@@ -295,7 +375,8 @@ import SwiftUI
             pauseSignal: pauseSignal,
             envBox: envBox
         )
-        let host = NSHostingView(rootView: AnyView(root))
+        let host = PoolableHostingView(rootView: AnyView(root))
+        host.sizingOptions = []
         return HostedSlot(bot: bot, relay: relay, activeBox: activeBox, pauseSignal: pauseSignal, envBox: envBox, host: host)
     }
 }
@@ -308,14 +389,33 @@ private struct PooledChatHostRoot: View {
     let activeBox: PooledHostActiveBox
     let pauseSignal: AvatarPauseSignal
     let envBox: PooledEnvironmentBox
-    @AppStorage("accent") private var accent = AppTheme.defaultAccent
+    @AppStorage private var accent: String
+
+    init(
+        bot: Bot,
+        initialDraft: String,
+        store: AppStore,
+        relay: StoreRelay,
+        activeBox: PooledHostActiveBox,
+        pauseSignal: AvatarPauseSignal,
+        envBox: PooledEnvironmentBox
+    ) {
+        self.bot = bot
+        self.initialDraft = initialDraft
+        self.store = store
+        self.relay = relay
+        self.activeBox = activeBox
+        self.pauseSignal = pauseSignal
+        self.envBox = envBox
+        self._accent = AppStorage(wrappedValue: AppTheme.defaultAccent, "accent", store: store.defaults)
+    }
 
     var body: some View {
         PooledChatView(relay: relay, bot: bot, initialDraft: initialDraft)
             .environment(\.storeRelay, relay)
             .environment(\.appStoreRef, store.storeRef)
             .environment(\.botAvatarPauseSignal, pauseSignal)
-            .environment(\.pooledHostActive, activeBox.isActive)
+            .environment(\.pooledHostActiveBox, activeBox)
             .environment(\.colorScheme, envBox.colorScheme)
             .environment(\.timeZone, envBox.timeZone)
             .environment(\.compactWorkspace, envBox.compactWorkspace)
@@ -335,15 +435,31 @@ private struct PooledInspectorHostRoot: View {
     let activeBox: PooledHostActiveBox
     let pauseSignal: AvatarPauseSignal
     let envBox: PooledEnvironmentBox
-    @AppStorage("accent") private var accent = AppTheme.defaultAccent
+    @AppStorage private var accent: String
+
+    init(
+        bot: Bot,
+        store: AppStore,
+        relay: StoreRelay,
+        activeBox: PooledHostActiveBox,
+        pauseSignal: AvatarPauseSignal,
+        envBox: PooledEnvironmentBox
+    ) {
+        self.bot = bot
+        self.store = store
+        self.relay = relay
+        self.activeBox = activeBox
+        self.pauseSignal = pauseSignal
+        self.envBox = envBox
+        self._accent = AppStorage(wrappedValue: AppTheme.defaultAccent, "accent", store: store.defaults)
+    }
 
     var body: some View {
         PooledInfoPanel(relay: relay, bot: bot, activeBox: activeBox)
             .environment(\.storeRelay, relay)
             .environment(\.appStoreRef, store.storeRef)
             .environment(\.botAvatarPauseSignal, pauseSignal)
-            .environment(\.pooledHostActive, activeBox.isActive)
-            .environment(\.inspectorVisible, activeBox.isActive)
+            .environment(\.pooledHostActiveBox, activeBox)
             .environment(\.colorScheme, envBox.colorScheme)
             .environment(\.timeZone, envBox.timeZone)
             .environment(\.compactWorkspace, envBox.compactWorkspace)
@@ -353,6 +469,49 @@ private struct PooledInspectorHostRoot: View {
             .environment(\.workspaceApprovals, envBox.workspaceApprovals)
             .tint(AppTheme.accentColor(for: accent))
             .defaultAppStorage(store.defaults)
+    }
+}
+
+struct SelectionWarmChatPoolRepresentable: NSViewRepresentable {
+    let controller: WarmBotPoolController
+    let store: AppStore
+
+    func makeNSView(context: Context) -> WarmPoolContainerNSView {
+        controller.driveChatFromSelection(store: store, env: context.environment)
+        return controller.chatContainer
+    }
+
+    func updateNSView(_ nsView: WarmPoolContainerNSView, context: Context) {
+        controller.driveChatFromSelection(store: store, env: context.environment)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: WarmPoolContainerNSView, context: Context) -> CGSize? {
+        CGSize(
+            width: max(ChromeMetrics.chatWidthWithInspector, proposal.width ?? ChromeMetrics.chatWidthWithInspector),
+            height: proposal.height ?? 600
+        )
+    }
+}
+
+struct SelectionWarmInspectorPoolRepresentable: NSViewRepresentable {
+    let controller: WarmBotPoolController
+    let store: AppStore
+    let detailsVisible: Bool
+
+    func makeNSView(context: Context) -> WarmPoolContainerNSView {
+        controller.driveInspectorFromSelection(detailsVisible: detailsVisible, store: store, env: context.environment)
+        return controller.inspectorContainer
+    }
+
+    func updateNSView(_ nsView: WarmPoolContainerNSView, context: Context) {
+        controller.driveInspectorFromSelection(detailsVisible: detailsVisible, store: store, env: context.environment)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: WarmPoolContainerNSView, context: Context) -> CGSize? {
+        CGSize(
+            width: max(ChromeMetrics.infoWidth.min, proposal.width ?? ChromeMetrics.infoWidth.ideal),
+            height: proposal.height ?? 600
+        )
     }
 }
 

@@ -20,8 +20,10 @@ struct HerdrTeamActivity: View {
 }
 
 private struct HerdrTeamActivityBody: View {
-    @Environment(\.inspectorVisible) private var visible
+    @Environment(\.inspectorVisible) private var envVisible
+    @Environment(\.pooledHostActiveBox) private var activeBox
     @Environment(\.timeZone) private var timeZone
+    private var visible: Bool { envVisible && (activeBox?.isActive ?? true) }
     let store: AppStore
     let bot: Bot
     @State private var recent: [HerdrClient.TeamPage.Exchange] = []

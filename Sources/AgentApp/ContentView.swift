@@ -49,14 +49,14 @@ struct ContentView: View {
     }
 
     @ViewBuilder private func inspector<Panel: View>(@ViewBuilder details: () -> Panel) -> some View {
-        let showingTerminal = store.inspectorTerminal != nil
+        let showingTerminal = store.workspaceSelection.hasShowingTerminal
         ZStack {
             details()
                 .environment(\.inspectorVisible, !showingTerminal)
                 .opacity(showingTerminal ? 0 : 1)
                 .allowsHitTesting(!showingTerminal)
                 .accessibilityHidden(showingTerminal)
-            if let request = store.inspectorTerminal {
+            if showingTerminal, let request = store.inspectorTerminal {
                 WorkspaceTerminals(request: request, docked: true)
                     .id(request.id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -66,23 +66,15 @@ struct ContentView: View {
     }
 
     private func workspace(detailsVisible: Bool, compact: Bool) -> some View {
+        let selection = store.workspaceSelection
         let sidebarHidden = compact ? store.compactPane != .sidebar : store.sidebarHidden
-        let activeBot = store.selectedBot
-        let activeGroup = store.selectedGroup
-        let activeHelper = (!store.showOnlyAttention && activeGroup == nil && activeBot != nil)
-            ? store.openHerdrHelper.flatMap { $0.botID == activeBot?.id ? $0 : nil }
-            : nil
-        let directBot: Bot? = (!store.showOnlyAttention && activeGroup == nil && activeHelper == nil) ? activeBot : nil
-        let hasDetail = store.showOnlyAttention || activeGroup != nil || activeBot != nil
-        let hasInspector = store.showOnlyAttention
-            ? (activeGroup != nil || activeBot != nil || store.inspectorTerminal != nil)
-            : (activeGroup != nil || activeBot != nil)
-        let inspectorPresented = hasInspector && detailsVisible
-        let botInspectorVisible = inspectorPresented && store.inspectorTerminal == nil && activeGroup == nil && activeBot != nil
+        let hasDetail = selection.hasDetail
+        let inspectorPresented = selection.hasInspector && detailsVisible
+        let botInspectorVisible = inspectorPresented && selection.isBotInspectorActive
         // App commands and pane buttons own the preference. A split view can report
         // a temporary collapse while resizing, even after the window has widened.
         return NavigationSplitView(columnVisibility: .constant(sidebarHidden ? .detailOnly : .all)) {
-            SidebarView(selection: $store.selectedBot, belowWorkflowBar: sampleBot != nil, isVisible: !sidebarHidden)
+            SidebarView(selection: .constant(nil), belowWorkflowBar: selection.hasSampleBot, isVisible: !sidebarHidden)
                 .navigationSplitViewColumnWidth(min: SidebarMetrics.width.min, ideal: SidebarMetrics.width.ideal, max: SidebarMetrics.width.max)
                 .background(SidebarWidthClamp())
                 .disabled(store.storeRestoreOffer != nil)
@@ -91,44 +83,13 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 Group {
                     if hasDetail {
-                        ZStack {
-                            if directBot != nil || warmPool.hasChatHosts {
-                                WarmChatPoolRepresentable(controller: warmPool, store: store, activeBot: directBot)
-                                    .opacity(directBot == nil ? 0 : 1)
-                                    .allowsHitTesting(directBot != nil)
-                                    .accessibilityHidden(directBot == nil)
-                            }
-                            if store.showOnlyAttention {
-                                WorkspaceActivityView(attentionOnly: true)
-                            } else if let group = activeGroup {
-                                GroupChatView(group: group, initialDraft: store.drafts.text(for: group.id)).id(group.id)
-                            } else if let bot = activeBot, let helper = activeHelper {
-                                // One of the bot's helper agents, read-only, in place of its chat.
-                                Group {
-                                    if let native = helper.native {
-                                        NativeSessionView(bot: bot, selection: helper, native: native)
-                                    } else {
-                                        HerdrHelperView(bot: bot, selection: helper)
-                                    }
-                                }.id(helper)
-                            }
-                        }
-                        .frame(minWidth: ChromeMetrics.chatWidthWithInspector)
-                        .rightColumn(isPresented: inspectorPresented, expandable: store.inspectorTerminal != nil) {
-                            inspector {
-                                if let group = activeGroup {
-                                    GroupInfoPanel(group: group)
-                                } else if let bot = activeBot {
-                                    WarmInspectorPoolRepresentable(
-                                        controller: warmPool,
-                                        store: store,
-                                        activeBot: bot,
-                                        infoTab: store.infoTab,
-                                        isVisible: botInspectorVisible
-                                    )
+                        WorkspaceDetailContent(warmPool: warmPool)
+                            .frame(minWidth: ChromeMetrics.chatWidthWithInspector)
+                            .rightColumn(isPresented: inspectorPresented, expandable: selection.hasShowingTerminal) {
+                                inspector {
+                                    WorkspaceInspectorContent(warmPool: warmPool, detailsVisible: detailsVisible)
                                 }
                             }
-                        }
                     } else {
                         SetupEmptyState()
                             .overlay(alignment: .topLeading) {
@@ -165,7 +126,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let bot = sampleBot {
+            if store.workspaceSelection.hasSampleBot, let bot = sampleBot {
                 SampleWorkflowTabs(bot: bot, previewColorScheme: $previewColorScheme)
                     .padding(.leading, ChromeMetrics.lightsClearance)
                     .padding(.trailing, 12).padding(.vertical, 6)
@@ -194,8 +155,8 @@ struct ContentView: View {
             if let notice = store.connectionNotice { ConnectionNoticeBar(text: notice) { store.dismissError() }.layoutPriority(1) }
         }
         .ignoresSafeArea(.container, edges: .top)
-        .preferredColorScheme(sampleBot == nil ? workspaceColorScheme : previewColorScheme ?? workspaceColorScheme)
-        .environment(\.timeZone, store.personDisplayZone)
+        .preferredColorScheme(store.workspaceSelection.hasSampleBot ? (previewColorScheme ?? workspaceColorScheme) : workspaceColorScheme)
+        .environment(\.timeZone, store.workspaceSelection.displayZone)
         .environment(\.appStoreRef, store.storeRef)
         .environment(\.storeRelay, store.sharedRelay)
         .onChange(of: windowActivity, initial: true) { _, activity in
@@ -244,5 +205,56 @@ struct ContentView: View {
                 Button("OK") { store.dismissError() }
             }
         } message: { Text(store.modalErrorMessage ?? "") }
+    }
+}
+
+private struct WorkspaceDetailContent: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var warmPool: WarmBotPoolController
+
+    var body: some View {
+        let selection = store.workspaceSelection
+        let directActive = selection.hasDirectBot
+        ZStack {
+            if directActive || warmPool.hasChatHosts {
+                SelectionWarmChatPoolRepresentable(controller: warmPool, store: store)
+                    .opacity(directActive ? 1 : 0)
+                    .allowsHitTesting(directActive)
+                    .accessibilityHidden(!directActive)
+            }
+            if selection.showOnlyAttention {
+                WorkspaceActivityView(attentionOnly: true)
+            } else if selection.hasGroup, let group = selection.selectedGroup {
+                GroupChatView(group: group, initialDraft: store.drafts.text(for: group.id)).id(group.id)
+            } else if selection.hasActiveHelper, let bot = selection.selectedBot, let helper = selection.openHerdrHelper {
+                // One of the bot's helper agents, read-only, in place of its chat.
+                Group {
+                    if let native = helper.native {
+                        NativeSessionView(bot: bot, selection: helper, native: native)
+                    } else {
+                        HerdrHelperView(bot: bot, selection: helper)
+                    }
+                }.id(helper)
+            }
+        }
+    }
+}
+
+private struct WorkspaceInspectorContent: View {
+    @EnvironmentObject private var store: AppStore
+    @ObservedObject var warmPool: WarmBotPoolController
+    let detailsVisible: Bool
+
+    var body: some View {
+        let selection = store.workspaceSelection
+        if selection.hasGroup, let group = selection.selectedGroup {
+            GroupInfoPanel(group: group)
+        } else if selection.hasSelectedBot {
+            SelectionWarmInspectorPoolRepresentable(
+                controller: warmPool,
+                store: store,
+                detailsVisible: detailsVisible
+            )
+        }
     }
 }

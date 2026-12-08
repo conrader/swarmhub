@@ -17,9 +17,9 @@ struct BotAvatar: View {
     var mainBotLabel: String? = nil
     var body: some View {
         if let envRelay, envRelay.bot === bot {
-            BotAvatarBody(bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
-                          facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
-                          isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+            PooledObservedBotAvatar(relay: envRelay, bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
+                                    facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
+                                    isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
         } else {
             StandaloneObservedBotAvatar(bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
                                         facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
@@ -33,6 +33,21 @@ struct BotAvatar: View {
     }
 }
 
+private struct PooledObservedBotAvatar: View {
+    @ObservedObject var relay: StoreRelay
+    let bot: Bot
+    let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
+    let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool
+    let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
+
+    var body: some View {
+        let _ = relay
+        BotAvatarBody(bot: bot, look: bot.avatarLook, accentColor: bot.accentColor, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
+                      facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
+                      isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
+    }
+}
+
 private struct StandaloneObservedBotAvatar: View {
     @ObservedObject var bot: Bot
     let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
@@ -40,7 +55,7 @@ private struct StandaloneObservedBotAvatar: View {
     let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
 
     var body: some View {
-        BotAvatarBody(bot: bot, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
+        BotAvatarBody(bot: bot, look: bot.avatarLook, accentColor: bot.accentColor, size: size, motion: motion, isWorking: isWorking, isHovered: isHovered, probe: probe,
                       facing: facing, isWaiting: isWaiting, isSelected: isSelected, hasActiveCodingAgent: hasActiveCodingAgent,
                       isBrowserBot: isBrowserBot, mainBotLabel: mainBotLabel)
     }
@@ -48,6 +63,8 @@ private struct StandaloneObservedBotAvatar: View {
 
 private struct BotAvatarBody: View {
     let bot: Bot
+    let look: AvatarLook
+    let accentColor: String?
     let size: CGFloat; let motion: AvatarMotionContext; let isWorking: Bool; let isHovered: Bool
     let probe: String?; let facing: AvatarFacing; let isWaiting: Bool; let isSelected: Bool
     let hasActiveCodingAgent: Bool; let isBrowserBot: Bool; let mainBotLabel: String?
@@ -58,13 +75,13 @@ private struct BotAvatarBody: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var mode: AvatarMotionMode {
-        AvatarMotion.mode(look: bot.avatarLook, context: motion, isWorking: isWorking || hasActiveCodingAgent, isHovered: isHovered,
+        AvatarMotion.mode(look: look, context: motion, isWorking: isWorking || hasActiveCodingAgent, isHovered: isHovered,
                           reduceMotion: reduceMotion, preference: settings.effective, isWaiting: isWaiting, isCelebrating: isCelebrating,
                           canIdle: activity.canIdle)
     }
 
     var body: some View {
-        let look = bot.avatarLook, mode = mode
+        let look = look, mode = mode
         Group {
             switch look {
             case .mark(let shape, let colour):
@@ -72,7 +89,7 @@ private struct BotAvatarBody: View {
                                facing: facing, context: motion, calm: settings.effective == .calm, isSelected: isSelected, fillHex: bot.sampleAvatarHex(for: colour))
             case .classic(let name):
                 AvatarImage(name: name)
-                    .modifier(ClassicAvatarFrame(size: size, accent: AvatarLook.accent(bot.accentColor), raised: AppColor.raised, separator: AppColor.separator))
+                    .modifier(ClassicAvatarFrame(size: size, accent: AvatarLook.accent(accentColor), raised: AppColor.raised, separator: AppColor.separator))
             }
         }
         .overlay(alignment: .bottomLeading) {
