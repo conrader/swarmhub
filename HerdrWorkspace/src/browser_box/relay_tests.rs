@@ -687,7 +687,7 @@ async fn cold_mcp_discovery_requests_return_empty_without_starting_box_or_chrome
     assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":5,"result":{"prompts":[]}}));
 
     c.send(json!({"jsonrpc":"2.0","id":6,"method":"logging/setLevel","params":{"level":"info"}})).await;
-    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":6,"result":{}}));
+    assert_eq!(c.recv().await, json!({"jsonrpc":"2.0","id":6,"error":{"code":-32601,"message":"Method not found"}}));
 
     c.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":6}})).await;
     c.send(json!({"jsonrpc":"2.0","id":7,"method":"ping"})).await;

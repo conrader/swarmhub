@@ -1043,9 +1043,13 @@ impl Relay {
                 self.initialized = Some(message);
                 return true;
             }
-            "ping" | "logging/setLevel" if self.upstream.is_none() => {
+            "ping" if self.upstream.is_none() => {
                 let Some(id) = &id else { return true };
                 return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+            }
+            "logging/setLevel" if self.upstream.is_none() => {
+                let Some(id) = &id else { return true };
+                return self.to_client(&rpc_error(id, -32601, "Method not found")).await;
             }
             "tools/list" if self.upstream.is_none() => {
                 let Some(id) = &id else { return true };
