@@ -24,6 +24,7 @@ struct Store {
     _lock: File,
     /// Counts the times `watch_changes` saw the journal move, for the event streams (`events`).
     changed: tokio::sync::watch::Sender<u64>,
+    note_vectors: crate::project_notes::VectorCache,
 }
 
 /// How often `watch_changes` looks at the journal while an event stream is open.
@@ -237,6 +238,14 @@ impl History {
         Self::open_at(&private_directory()?)
     }
 
+    pub(crate) fn default_db_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
+        Ok(private_directory()?.join("workspace.sqlite3"))
+    }
+
+    pub(crate) fn note_vectors(&self) -> &crate::project_notes::VectorCache {
+        &self.0.note_vectors
+    }
+
     pub(crate) fn open_at(directory: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         DirBuilder::new()
             .recursive(true)
@@ -294,6 +303,7 @@ impl History {
             file,
             _lock: lock,
             changed: tokio::sync::watch::Sender::new(0),
+            note_vectors: crate::project_notes::VectorCache::default(),
         })))
     }
 
@@ -1207,6 +1217,7 @@ pub(crate) fn migrations() -> &'static [&'static str] {
         include_str!("migrate-reply-to.sql"),
         include_str!("migrate-disable-card-defaults.sql"),
         include_str!("migrate-project-notes-phase1.sql"),
+        include_str!("migrate-project-notes-phase2.sql"),
     ]
 }
 
@@ -1297,6 +1308,21 @@ pub(crate) fn migrate(
             )?;
             if has_archived_ms {
                 let idempotent = script.replace("ALTER TABLE note_revisions ADD COLUMN archived_ms INTEGER;\n", "");
+                db.execute_batch(&idempotent)?;
+            } else {
+                db.execute_batch(script)?;
+            }
+        } else if target == 123 {
+            let has_auto_approve: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name = 'auto_approve_trusted_bots')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_auto_approve {
+                let idempotent = script.replace(
+                    "ALTER TABLE projects ADD COLUMN auto_approve_trusted_bots INTEGER NOT NULL DEFAULT 0 CHECK (auto_approve_trusted_bots IN (0, 1));\n",
+                    "",
+                );
                 db.execute_batch(&idempotent)?;
             } else {
                 db.execute_batch(script)?;

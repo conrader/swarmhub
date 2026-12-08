@@ -340,7 +340,8 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
         _ => {}
     }
     let ask = match name {
-        "note_search" | "note_get" | "note_propose" => cli::Ask::ProjectNote {
+        "note_search" | "note_get" | "note_propose" | "note_list" | "note_delta"
+        | "note_context_pack" => cli::Ask::ProjectNote {
             command: crate::project_notes::Command::parse(name, args)?,
         },
         "bot_list" => cli::Ask::List,
@@ -1382,12 +1383,15 @@ mod tests {
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 47);
+        assert_eq!(tools.len(), 50);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "note_search",
             "note_get",
             "note_propose",
+            "note_list",
+            "note_delta",
+            "note_context_pack",
             "bot_list",
             "bot_delivery_read",
             "bot_ask",
@@ -1440,9 +1444,12 @@ mod tests {
     #[test]
     fn project_notes_dispatch_only_scoped_commands() {
         for (name, args) in [
-            ("note_search", json!({"project":1,"query":"gasket"})),
+            ("note_search", json!({"project":1,"query":"gasket","limit":5,"expand_links":false})),
             ("note_get", json!({"project":1,"note":2,"revision":3})),
             ("note_propose", json!({"project":1,"key":"repair","title":"Repair","body":"Record","source":"Manual"})),
+            ("note_list", json!({"project":1,"prefix":"wiki/","limit":20,"offset":0})),
+            ("note_delta", json!({"project":1,"since_ms":1000,"limit":10})),
+            ("note_context_pack", json!({"project":1,"query":"gasket","max_chars":4000,"expand_links":true})),
         ] {
             assert!(matches!(parse_tool_call(name,&args), Ok(Action::Bot(cli::Ask::ProjectNote { .. }))));
             let mut forged = args;
