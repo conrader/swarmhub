@@ -1047,13 +1047,25 @@ impl Relay {
                 let Some(id) = &id else { return true };
                 return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
             }
+            "logging/setLevel" if self.upstream.is_none() => {
+                let Some(id) = &id else { return true };
+                return self.to_client(&rpc_error(id, -32601, "Method not found")).await;
+            }
             "tools/list" if self.upstream.is_none() => {
-                if let Some(id) = &id {
-                    let tools = self.opening().tools.unwrap_or_else(|| {
-                        serde_json::from_str(KNOWN_TOOLS).expect("tools.json")
-                    });
-                    return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":with_take_back(tools)})).await;
-                }
+                let Some(id) = &id else { return true };
+                let tools = self.opening().tools.unwrap_or_else(|| {
+                    serde_json::from_str(KNOWN_TOOLS).expect("tools.json")
+                });
+                return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":with_take_back(tools)})).await;
+            }
+            "resources/list" | "resources/templates/list" | "prompts/list" if self.upstream.is_none() => {
+                let Some(id) = &id else { return true };
+                let result = match method.as_str() {
+                    "resources/list" => json!({"resources": []}),
+                    "resources/templates/list" => json!({"resourceTemplates": []}),
+                    _ => json!({"prompts": []}),
+                };
+                return self.to_client(&json!({"jsonrpc":"2.0","id":id,"result":result})).await;
             }
             _ => {}
         }
