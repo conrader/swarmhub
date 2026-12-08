@@ -103,6 +103,15 @@ pub(crate) fn save_codex(journal: &Path, launch: &str, result: &Value) -> Result
     upsert(journal, launch, account.unwrap_or(""), |current| merge_codex(current, account, codex_read(result), now))
 }
 
+/// Saves a probed Codex `account/rateLimits/read` snapshot directly under `core_id` without a bot launch.
+pub(crate) fn save_codex_for_core(journal: &Path, core: &str, result: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    let account = result["accountId"].as_str().filter(|id| !id.trim().is_empty());
+    let now = crate::history::now();
+    upsert_for_core(&mut crate::history::connection(journal)?, core, account.unwrap_or(""), |current| {
+        merge_codex(current, account, codex_read(result), now)
+    })
+}
+
 /// The row key of a reading other than Codex's: its provider, then its account ("" when the program names none).
 fn key(provider: &str, account: Option<&str>) -> String {
     format!("{provider}:{}", account.unwrap_or(""))
@@ -115,12 +124,33 @@ fn upsert(journal: &Path, launch: &str, key: &str, update: impl Fn(Option<&Quota
     upsert_on(&mut crate::history::connection(journal)?, launch, key, false, update)
 }
 
-fn saved(db: &Connection, launch: &str, key: &str) -> Result<(String, Option<Quota>), Box<dyn std::error::Error>> {
-    let core: String = db.query_row("SELECT core_id FROM journal WHERE launch_key=?1", [launch], |r| r.get(0))?;
+fn saved_for_core(db: &Connection, core: &str, key: &str) -> Result<Option<Quota>, Box<dyn std::error::Error>> {
     let previous: Option<String> = db.query_row(
         "SELECT reading FROM codex_quota WHERE core_id=?1 AND account_id=?2", params![core, key], |r| r.get(0)
     ).optional()?;
-    Ok((core, previous.as_deref().map(serde_json::from_str).transpose()?))
+    Ok(previous.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+fn saved(db: &Connection, launch: &str, key: &str) -> Result<(String, Option<Quota>), Box<dyn std::error::Error>> {
+    let core: String = db.query_row("SELECT core_id FROM journal WHERE launch_key=?1", [launch], |r| r.get(0))?;
+    Ok((core.clone(), saved_for_core(db, &core, key)?))
+}
+
+fn upsert_for_core(
+    db: &mut Connection,
+    core: &str,
+    key: &str,
+    update: impl Fn(Option<&Quota>) -> Option<Quota>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = saved_for_core(&tx, core, key)?;
+    if let Some(quota) = update(current.as_ref()) {
+        tx.execute("INSERT INTO codex_quota(core_id,account_id,reading) VALUES(?1,?2,?3)
+            ON CONFLICT(core_id,account_id) DO UPDATE SET reading=excluded.reading",
+            params![core, key, serde_json::to_string(&quota)?])?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// `read_first`: look without a transaction and take the write lock only when there is something to save (the
@@ -293,6 +323,15 @@ pub(crate) fn antigravity_readings(usage: &Value, now_ms: i64) -> Vec<Quota> {
 /// The right to ask `agy usage` now: held while it runs, so a second hook leaves it alone, and dated, so an
 /// attempt (failed or not) waits `every_ms` before the next one. `None` when another holds it or it is too soon.
 pub(crate) fn claim_antigravity(file: &Path, now_ms: i64, every_ms: i64) -> Option<std::fs::File> {
+    claim_probe(file, now_ms, every_ms)
+}
+
+/// The right to run a background Codex quota probe now: same single-flight + backoff semantics as `claim_antigravity`.
+pub(crate) fn claim_codex_probe(file: &Path, now_ms: i64, every_ms: i64) -> Option<std::fs::File> {
+    claim_probe(file, now_ms, every_ms)
+}
+
+fn claim_probe(file: &Path, now_ms: i64, every_ms: i64) -> Option<std::fs::File> {
     use std::io::{Read, Seek, Write};
     let mut claim = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(file).ok()?;
     claim.try_lock().ok()?;
@@ -317,13 +356,67 @@ pub(crate) fn save_antigravity(journal: &Path, launch: &str, usage: &Value) -> R
     Ok(())
 }
 
+/// Cross-core fallback readings whose reset times have all passed by more than this are dropped.
+const CROSS_CORE_RESET_GRACE_MS: i64 = 24 * 3_600_000;
+
+fn is_stale_cross_core(quota: &Quota, now_ms: i64) -> bool {
+    if quota.provider == "Claude" && now_ms - quota.updated_ms > CLAUDE_STALE_MS {
+        return true;
+    }
+    let latest_reset_ms = [&quota.primary, &quota.secondary]
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w.resets_at.and_then(|s| s.checked_mul(1_000)))
+        .max();
+    match latest_reset_ms {
+        Some(reset_ms) => now_ms - reset_ms > CROSS_CORE_RESET_GRACE_MS,
+        None => now_ms - quota.updated_ms > CLAUDE_STALE_MS,
+    }
+}
+
 pub(crate) fn readings(db: &Connection, core: &str) -> rusqlite::Result<Vec<Quota>> {
-    let mut query = db.prepare("SELECT reading FROM codex_quota WHERE core_id=?1 ORDER BY account_id")?;
-    query.query_map([core], |row| {
-        let json: String = row.get(0)?;
-        serde_json::from_str(&json).map_err(|e| rusqlite::Error::FromSqlConversionFailure(
-            0, rusqlite::types::Type::Text, Box::new(e)))
-    })?.collect()
+    readings_at(db, core, crate::history::now())
+}
+
+fn readings_at(db: &Connection, core: &str, now_ms: i64) -> rusqlite::Result<Vec<Quota>> {
+    let mut query = db.prepare("SELECT core_id, account_id, reading FROM codex_quota")?;
+    let rows = query.query_map([], |row| {
+        let row_core: String = row.get(0)?;
+        let row_key: String = row.get(1)?;
+        let json: String = row.get(2)?;
+        let quota: Quota = serde_json::from_str(&json).map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+            2, rusqlite::types::Type::Text, Box::new(e)))?;
+        Ok((row_core, row_key, quota))
+    })?;
+    let mut by_account: std::collections::HashMap<(String, Option<String>, Option<String>), (String, bool, Quota)> =
+        std::collections::HashMap::new();
+    for row in rows {
+        let (row_core, row_key, quota) = row?;
+        let is_current = row_core == core;
+        if !is_current && is_stale_cross_core(&quota, now_ms) {
+            continue;
+        }
+        let dedupe_key = (
+            quota.provider.clone(),
+            quota.account_id.clone(),
+            quota.account_id.is_none().then_some(row_core),
+        );
+        match by_account.get_mut(&dedupe_key) {
+            None => {
+                by_account.insert(dedupe_key, (row_key, is_current, quota));
+            }
+            Some(existing) => {
+                let replace = (is_current && !existing.1)
+                    || (is_current == existing.1 && quota.updated_ms > existing.2.updated_ms);
+                if replace {
+                    *existing = (row_key, is_current, quota);
+                }
+            }
+        }
+    }
+    let mut ordered: Vec<(String, Quota)> = by_account.into_values().map(|(k, _, q)| (k, q)).collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(ordered.into_iter().map(|(_, q)| q).collect())
 }
 
 /// A reading's used-up windows: when the last of them resets (ms), if any still holds. A full window without a
@@ -436,7 +529,11 @@ mod tests {
 
         let db = history.db().unwrap();
         let saved = readings(&db, "core").unwrap();
-        assert!(readings(&db, "other-core").unwrap().is_empty());
+        // On another core, expired readings A (resetsAt=111) and B (resetsAt=222) are dropped,
+        // while the fresh undated anonymous reading still falls back across cores.
+        let other = readings(&db, "other-core").unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].account_id, None);
         let [unknown, a, b] = saved.as_slice() else { panic!("expected three separate readings") };
         assert_eq!((unknown.account_id.as_ref(), unknown.plan.as_ref(), unknown.primary.as_ref().unwrap().resets_at), (None, None, None));
         assert_eq!((a.account_id.as_deref(), a.plan.as_deref(), &a.secondary), (Some("A"), Some("pro"), &None));
@@ -609,5 +706,170 @@ mod tests {
         save_antigravity(history.file(), &launch, &empty).unwrap();
         let out: Vec<String> = exhausted(&db, 0).unwrap().into_iter().map(|(name, _)| name).collect();
         assert_eq!(out, ["Antigravity Gemini"]);
+    }
+
+    #[test]
+    fn cross_core_fallback_surfaces_fresh_reading_prefers_current_core_and_dedupes() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let mut db_rw = crate::history::connection(history.file()).unwrap();
+        let now_ms = 1_800_000_000_000_i64;
+        let future_reset_s = (now_ms / 1_000) + 3_600;
+        let old_older = Quota {
+            provider: "Codex".into(),
+            account_id: Some("acct-1".into()),
+            plan: Some("plus".into()),
+            primary: Some(Window { used_percent: 20, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
+            secondary: None,
+            extra_usage: false,
+            updated_ms: now_ms - 600_000,
+        };
+        let old_newer = Quota {
+            provider: "Codex".into(),
+            account_id: Some("acct-1".into()),
+            plan: Some("pro".into()),
+            primary: Some(Window { used_percent: 35, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
+            secondary: Some(Window { used_percent: 50, window_mins: Some(WEEK), resets_at: Some(future_reset_s + 86_400) }),
+            extra_usage: false,
+            updated_ms: now_ms - 60_000,
+        };
+        upsert_for_core(&mut db_rw, "core-1", "acct-1", |_| Some(old_older.clone())).unwrap();
+        upsert_for_core(&mut db_rw, "core-2", "acct-1", |_| Some(old_newer.clone())).unwrap();
+
+        let db = history.db().unwrap();
+        // New core has no row yet: surfaces the most recent non-stale Codex reading from core-2, deduped.
+        let fallback = readings_at(&db, "core-3", now_ms).unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].plan.as_deref(), Some("pro"));
+        assert_eq!(fallback[0].primary.as_ref().unwrap().used_percent, 35);
+
+        // Once core-3 writes its own row (even with an older or newer timestamp), core-3 wins with no duplicates.
+        let current = Quota {
+            provider: "Codex".into(),
+            account_id: Some("acct-1".into()),
+            plan: Some("pro".into()),
+            primary: Some(Window { used_percent: 42, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
+            secondary: None,
+            extra_usage: false,
+            updated_ms: now_ms - 120_000,
+        };
+        upsert_for_core(&mut db_rw, "core-3", "acct-1", |_| Some(current.clone())).unwrap();
+        let after = readings_at(&db, "core-3", now_ms).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].primary.as_ref().unwrap().used_percent, 42);
+    }
+
+    #[test]
+    fn cross_core_fallback_skips_expired_and_stale_readings() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let mut db_rw = crate::history::connection(history.file()).unwrap();
+        let now_ms = 1_800_000_000_000_i64;
+        let now_s = now_ms / 1_000;
+
+        // Expired > 24h ago: skipped on new core.
+        let expired_codex = Quota {
+            provider: "Codex".into(),
+            account_id: Some("expired".into()),
+            plan: Some("pro".into()),
+            primary: Some(Window { used_percent: 80, window_mins: Some(FIVE_HOURS), resets_at: Some(now_s - 24 * 3_600 - 60) }),
+            secondary: None,
+            extra_usage: false,
+            updated_ms: now_ms - 10_000,
+        };
+        // Expired < 24h ago (within grace): kept on new core.
+        let recent_codex = Quota {
+            provider: "Codex".into(),
+            account_id: Some("recent".into()),
+            plan: Some("pro".into()),
+            primary: Some(Window { used_percent: 15, window_mins: Some(FIVE_HOURS), resets_at: Some(now_s - 3_600) }),
+            secondary: None,
+            extra_usage: false,
+            updated_ms: now_ms - 10_000,
+        };
+        // Claude reading older than CLAUDE_STALE_MS even with a future reset: skipped on new core.
+        let stale_claude = Quota {
+            provider: "Claude".into(),
+            account_id: Some("claude-old".into()),
+            plan: Some("Max".into()),
+            primary: Some(Window { used_percent: 10, window_mins: Some(FIVE_HOURS), resets_at: Some(now_s + 3_600) }),
+            secondary: None,
+            extra_usage: false,
+            updated_ms: now_ms - CLAUDE_STALE_MS - 1,
+        };
+        // Undated reading older than CLAUDE_STALE_MS: skipped on new core.
+        let stale_undated = Quota {
+            provider: "Codex".into(),
+            account_id: Some("undated-old".into()),
+            plan: Some("plus".into()),
+            primary: Some(Window { used_percent: 5, window_mins: Some(FIVE_HOURS), resets_at: None }),
+            secondary: None,
+            extra_usage: false,
+            updated_ms: now_ms - CLAUDE_STALE_MS - 1,
+        };
+        upsert_for_core(&mut db_rw, "old-core", "expired", |_| Some(expired_codex.clone())).unwrap();
+        upsert_for_core(&mut db_rw, "old-core", "recent", |_| Some(recent_codex.clone())).unwrap();
+        upsert_for_core(&mut db_rw, "old-core", &key("Claude", Some("claude-old")), |_| Some(stale_claude.clone())).unwrap();
+        upsert_for_core(&mut db_rw, "old-core", "undated-old", |_| Some(stale_undated.clone())).unwrap();
+
+        let db = history.db().unwrap();
+        let fallback = readings_at(&db, "new-core", now_ms).unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].account_id.as_deref(), Some("recent"));
+    }
+
+    #[test]
+    fn save_codex_for_core_persists_snapshot_directly_under_core_id() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let snapshot = json!({
+            "accountId": "acct-pro-1",
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "limitId": "codex",
+                    "planType": "pro",
+                    "primary": {"usedPercent": 18, "windowDurationMins": 300, "resetsAt": 1_896_060_000},
+                    "secondary": {"usedPercent": 64, "windowDurationMins": 10080, "resetsAt": 1_896_400_000}
+                }
+            }
+        });
+        save_codex_for_core(history.file(), "core-live", &snapshot).unwrap();
+        let db = history.db().unwrap();
+        let saved = readings(&db, "core-live").unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].provider, "Codex");
+        assert_eq!(saved[0].account_id.as_deref(), Some("acct-pro-1"));
+        assert_eq!(saved[0].plan.as_deref(), Some("pro"));
+        assert_eq!(saved[0].primary, Some(Window { used_percent: 18, window_mins: Some(300), resets_at: Some(1_896_060_000) }));
+        assert_eq!(saved[0].secondary, Some(Window { used_percent: 64, window_mins: Some(10080), resets_at: Some(1_896_400_000) }));
+    }
+
+    #[test]
+    fn readings_keeps_unnamed_accounts_from_distinct_cores_separate() {
+        let (_dir, history) = crate::bots::testing::journal(&["Agent"]);
+        let mut db_rw = crate::history::connection(history.file()).unwrap();
+        let now_ms = 1_800_000_000_000_i64;
+        let future_reset_s = (now_ms / 1_000) + 3_600;
+        let core1_unnamed = Quota {
+            provider: "Codex".into(),
+            account_id: None,
+            plan: Some("plus".into()),
+            primary: Some(Window { used_percent: 10, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
+            secondary: None,
+            extra_usage: false,
+            updated_ms: now_ms - 10_000,
+        };
+        let core2_unnamed = Quota {
+            provider: "Codex".into(),
+            account_id: None,
+            plan: Some("pro".into()),
+            primary: Some(Window { used_percent: 55, window_mins: Some(FIVE_HOURS), resets_at: Some(future_reset_s) }),
+            secondary: None,
+            extra_usage: false,
+            updated_ms: now_ms - 5_000,
+        };
+        upsert_for_core(&mut db_rw, "core-1", "", |_| Some(core1_unnamed.clone())).unwrap();
+        upsert_for_core(&mut db_rw, "core-2", "", |_| Some(core2_unnamed.clone())).unwrap();
+
+        let db = history.db().unwrap();
+        let all = readings_at(&db, "core-3", now_ms).unwrap();
+        assert_eq!(all.len(), 2);
     }
 }

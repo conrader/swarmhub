@@ -53,8 +53,12 @@ fn protocol() -> io::Error {
 }
 
 impl AppServer {
-    pub(super) fn start(mut command: Command) -> io::Result<Self> {
-        let deadline = Instant::now() + TIMEOUT;
+    pub(super) fn start(command: Command) -> io::Result<Self> {
+        Self::start_with_timeout(command, TIMEOUT)
+    }
+
+    pub(super) fn start_with_timeout(mut command: Command, timeout: Duration) -> io::Result<Self> {
+        let deadline = Instant::now() + timeout;
         let mut process = command
             .args([
                 "app-server",
@@ -223,7 +227,11 @@ fn nonblocking(fd: libc::c_int) -> io::Result<()> {
 }
 
 pub(super) fn initialized(command: Command) -> io::Result<AppServer> {
-    let mut server = AppServer::start(command)?;
+    initialized_with_timeout(command, TIMEOUT)
+}
+
+pub(super) fn initialized_with_timeout(command: Command, timeout: Duration) -> io::Result<AppServer> {
+    let mut server = AppServer::start_with_timeout(command, timeout)?;
     server.send(json!({"id":1,"method":"initialize","params":{"clientInfo":{
         "name":"swarmhub-herdr","version":env!("CARGO_PKG_VERSION")
     }}}))?;

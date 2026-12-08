@@ -308,6 +308,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     antigravity_agent::start_step_polling(workspace.clone());
+    codex_agent::start_quota_probe(workspace.clone());
     if let Err(error) = drive_access::listen(workspace.clone()) {
         eprintln!("SwarmHub agent access to Drive is unavailable: {error}");
     }
