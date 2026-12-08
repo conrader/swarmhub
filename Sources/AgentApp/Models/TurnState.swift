@@ -52,9 +52,13 @@ struct TurnOutcome: Equatable {
             return .init(state: .notSent, why: "sign-in required", reason: reason)
         }
         let streamBreak = error as? StreamBreak
-        if let failure = (streamBreak?.underlying ?? error) as? HerdrClient.Failure,
-           failure == .unconfirmedDelivery || failure == .startNotObserved {
-            return .init(state: .notSent, why: "error", ambiguous: true, reason: reason)
+        if let failure = (streamBreak?.underlying ?? error) as? HerdrClient.Failure {
+            if failure == .unconfirmedDelivery || failure == .startNotObserved {
+                return .init(state: .notSent, why: "error", ambiguous: true, reason: reason)
+            }
+            if case .agentError(let detail) = failure {
+                return .init(state: .incomplete, why: "error", reason: detail)
+            }
         }
         if let streamBreak {
             if streamBreak.delivered {

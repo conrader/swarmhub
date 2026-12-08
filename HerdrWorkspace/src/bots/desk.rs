@@ -34,6 +34,16 @@ const WATCH: Duration = Duration::from_secs(20);
 const BLOCKED_MS: i64 = 60_000;
 /// A Gemini CLI agent that stays working/permission-blocked this long is checked for a cancelled turn or expired auth.
 const GEMINI_RECOVERY_MS: i64 = 25_000;
+/// A live bot terminal that stays in a non-quota `"error"` state this long is closed so queued work can launch fresh.
+const ERROR_RECOVERY_MS: i64 = 15_000;
+/// Base cooldown between consecutive non-quota error recoveries for the same bot.
+const ERROR_RECOVERY_BASE_COOLDOWN_MS: i64 = 30_000;
+/// Maximum cooldown between consecutive non-quota error recoveries for the same bot.
+const ERROR_RECOVERY_MAX_COOLDOWN_MS: i64 = 10 * 60_000;
+/// Quiet/window duration after which a bot's consecutive error recovery count resets.
+const ERROR_RECOVERY_WINDOW_MS: i64 = 15 * 60_000;
+/// Maximum non-quota error recoveries allowed per bot within `ERROR_RECOVERY_WINDOW_MS`.
+const MAX_ERROR_RECOVERIES_PER_WINDOW: u32 = 4;
 const HELPER: &str = "A helper may not write to bots, plan check-ins or record promises. Put what you need into your answer: the agent that started you reads it.";
 const UNKNOWN_BOT: &str = "This agent does not belong to a bot that SwarmHub knows on this server, so nothing was sent or planned. Tell the person what you wanted to do.";
 const STORAGE: &str = "The workspace could not use its saved history. Nothing was changed.";
@@ -1465,22 +1475,58 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         fail("Herdr Core changed before the queued message could be sent.");
         return true;
     }
-    let agent = match w.core.agent(&item.address, item.created_ms).await {
-        Ok(agent) => agent,
-        Err(crate::core::Failure::Missing) => {
-            fail("The agent ended before the queued message could be sent.");
-            return true;
+    let agent = if let Some(ref bot_id) = item.bot
+        && (item.address.is_empty() || item.created_ms == 0)
+    {
+        match resolve_bot_agent_for_person(w, &hello.core.id, bot_id).await {
+            Ok(Some(agent)) => {
+                if let Ok(db) = w.history.db() {
+                    let _ = db.execute(
+                        "UPDATE person_pending SET address=?2, created_ms=?3 WHERE id=?1 AND state='delivering'",
+                        params![item.id, agent.address, agent.created_ms],
+                    );
+                }
+                agent
+            }
+            Ok(None) => {
+                release();
+                return false;
+            }
+            Err(why) => {
+                fail(&why);
+                return true;
+            }
         }
-        Err(_) => {
-            release();
-            return false;
+    } else {
+        match w.core.agent(&item.address, item.created_ms).await {
+            Ok(agent) if agent.require_live().is_ok() => agent,
+            Ok(_) | Err(crate::core::Failure::Missing) => {
+                if item.bot.is_some()
+                    && w.history.db().is_ok_and(|db| {
+                        db.query_row(
+                            "SELECT address='' OR created_ms=0 FROM person_pending WHERE id=?1",
+                            [item.id],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
+                    })
+                {
+                    release();
+                    return false;
+                }
+                fail("The agent ended before the queued message could be sent.");
+                return true;
+            }
+            Err(_) => {
+                release();
+                return false;
+            }
         }
     };
-    if agent.require_live().is_err() {
-        fail("The agent ended before the queued message could be sent.");
-        return true;
-    }
-    let busy = agent.status.as_ref().is_some_and(|s| s.state == "blocked")
+    let busy = agent
+        .status
+        .as_ref()
+        .is_some_and(|s| matches!(s.state.as_str(), "blocked" | "error"))
         || effectively_working(w, &agent).await
         || agent
             .launch_key()
@@ -1516,6 +1562,37 @@ async fn deliver_person(w: &Workspace, item: &crate::history::PersonPending) -> 
         let _ = crate::history::History::finish_person_pending(&db, item.id, "failed");
     }
     true
+}
+
+async fn resolve_bot_agent_for_person(
+    w: &Workspace,
+    core_id: &str,
+    bot_id: &str,
+) -> Result<Option<Terminal>, String> {
+    let bot = match w.history.db().map(|db| super::one(&db, bot_id)) {
+        Ok(Ok(Some(bot))) => bot,
+        Ok(Ok(None)) => return Err("The bot was removed before the queued message could be sent.".into()),
+        _ => return Ok(None),
+    };
+    if bot.sleeping {
+        return Ok(None);
+    }
+    if w.history.db().is_ok_and(|db| super::quota_fallback::held(&db, &bot.id)) {
+        return Ok(None);
+    }
+    let Ok(mut agents) = w.core.agents().await else {
+        return Ok(None);
+    };
+    if let Some(index) = agent_of(&w.history, core_id, &agents, &bot) {
+        return Ok(Some(agents.swap_remove(index)));
+    }
+    match start(w, &bot, None).await {
+        Ok(agent) => Ok(Some(agent)),
+        Err(why) if why.contains("already starting") || why.contains("End the running session") => {
+            Ok(None)
+        }
+        Err(why) => Err(format!("The bot's agent could not be started: {why}")),
+    }
 }
 
 enum Outcome {
@@ -2020,9 +2097,9 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     } else { agent };
     // A pending desk review can precede the terminal's blocked status.
     let Some(launch) = agent.launch_key() else { return Outcome::Later; };
-    // Its agent stopped on a quota error, and the switch to a fallback is still to come (one watch tick, or up to
-    // ten minutes while the switch is held back): a task typed now would be lost with that agent.
-    if bot.fallback && w.history.db().is_ok_and(|db| quota_error(&db, &bot, &agent, now()).is_some()) {
+    // Its agent stopped on an error (quota fallback or non-quota error recovery is still to come):
+    // a task typed now would be rejected by Core or lost with that agent.
+    if agent.status.as_ref().is_some_and(|status| status.state == "error") {
         return Outcome::Later;
     }
     if agent.status.as_ref().is_some_and(|status| status.state == "blocked")
@@ -2289,11 +2366,59 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ErrorRecoveryState {
+    last_recovered_ms: i64,
+    consecutive: u32,
+    paused_noticed: bool,
+}
+
+impl ErrorRecoveryState {
+    fn can_recover(&mut self, at: i64) -> bool {
+        if self.consecutive > 0 && at.saturating_sub(self.last_recovered_ms) >= ERROR_RECOVERY_WINDOW_MS {
+            *self = Self::default();
+        }
+        if self.consecutive == 0 {
+            return true;
+        }
+        if self.consecutive >= MAX_ERROR_RECOVERIES_PER_WINDOW {
+            return false;
+        }
+        let shift = self.consecutive.saturating_sub(1).min(10);
+        let cooldown = ERROR_RECOVERY_BASE_COOLDOWN_MS
+            .saturating_mul(1_i64 << shift)
+            .min(ERROR_RECOVERY_MAX_COOLDOWN_MS);
+        at.saturating_sub(self.last_recovered_ms) >= cooldown
+    }
+
+    fn record_recovery(&mut self, at: i64) {
+        if self.consecutive > 0 && at.saturating_sub(self.last_recovered_ms) >= ERROR_RECOVERY_WINDOW_MS {
+            self.consecutive = 0;
+        }
+        self.last_recovered_ms = at;
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.paused_noticed = false;
+    }
+}
+
+#[derive(Clone)]
+struct PendingRecoveryBookkeeping {
+    bot_id: String,
+    key: String,
+    reason: String,
+}
+
 /// What the watch has seen before, to tell something new from something that lasts.
 #[derive(Default)]
 struct Seen {
     /// When each agent was first seen at a prompt, by launch key.
     blocked: BTreeMap<String, i64>,
+    /// When each live bot terminal was first seen in a non-quota `"error"` state, by launch key.
+    errored: BTreeMap<String, i64>,
+    /// Per-bot non-quota error recovery backoff and window cap, by bot id.
+    error_recovery: BTreeMap<String, ErrorRecoveryState>,
+    /// Recovery history writes whose terminal was already killed, awaiting a successful DB commit.
+    pending_recovery_bookkeeping: BTreeMap<String, PendingRecoveryBookkeeping>,
     /// When each Gemini CLI agent was first seen working or waiting on a permission prompt.
     gemini_busy: BTreeMap<String, i64>,
     /// How many looks in a row each project server could not be reached.
@@ -2303,10 +2428,122 @@ struct Seen {
     round: u32,
 }
 
+fn format_error_recovery_note(bot: &Bot, reason: &str, paused: bool) -> String {
+    let name = notes::line(&bot.name);
+    let detail = super::quota_fallback::one_line(reason);
+    if paused {
+        if detail.is_empty() {
+            format!("{name}'s session kept hitting errors; auto-recovery is paused for 15 minutes.")
+        } else {
+            format!(
+                "{name}'s session kept hitting errors ({detail}); auto-recovery is paused for 15 minutes."
+            )
+        }
+    } else if detail.is_empty() {
+        format!("{name}'s session hit an error and was reset so queued messages can continue.")
+    } else {
+        format!(
+            "{name}'s session hit an error ({detail}) and was reset so queued messages can continue."
+        )
+    }
+}
+
+fn recover_errored_session(
+    ctx: &super::Ctx<'_>,
+    bot: &Bot,
+    key: &str,
+    reason: &str,
+) -> rusqlite::Result<()> {
+    let launch_id: Option<i64> = ctx
+        .db
+        .query_row("SELECT id FROM journal WHERE launch_key=?1", [key], |r| r.get(0))
+        .optional()?;
+    let unanswered_task = super::quota_fallback::requeue_outbox_task(ctx, bot, key)?
+        .map(|(task, _)| task);
+    let note = format_error_recovery_note(bot, reason, false);
+    rules::entry(
+        ctx,
+        &bot.id,
+        "notice",
+        &note,
+        rules::About {
+            code: Some("error_recovery"),
+            journal: unanswered_task.or(launch_id),
+            ..rules::About::default()
+        },
+        unanswered_task.is_some(),
+        false,
+    )?;
+    rules::floor(ctx, key)?;
+    rules::give_back_all(ctx, bot)?;
+    rules::refresh_pending_on_session_replace(ctx, &bot.id)?;
+    Ok(())
+}
+
+fn record_paused_error_notice(
+    ctx: &super::Ctx<'_>,
+    bot: &Bot,
+    key: &str,
+    reason: &str,
+) -> rusqlite::Result<()> {
+    let launch_id: Option<i64> = ctx
+        .db
+        .query_row("SELECT id FROM journal WHERE launch_key=?1", [key], |r| r.get(0))
+        .optional()?;
+    let note = format_error_recovery_note(bot, reason, true);
+    rules::entry(
+        ctx,
+        &bot.id,
+        "notice",
+        &note,
+        rules::About {
+            code: Some("error_recovery_paused"),
+            journal: launch_id,
+            ..rules::About::default()
+        },
+        true,
+        true,
+    )?;
+    Ok(())
+}
+
+fn retry_pending_recovery_bookkeeping(
+    history: &crate::History,
+    pending: &mut BTreeMap<String, PendingRecoveryBookkeeping>,
+) -> bool {
+    let mut committed_any = false;
+    let keys: Vec<String> = pending.keys().cloned().collect();
+    for key in keys {
+        let Some(entry) = pending.get(&key) else {
+            continue;
+        };
+        let result = super::write(history, |ctx| {
+            let Some(bot) = super::one(ctx.db, &entry.bot_id)? else {
+                return Ok(());
+            };
+            recover_errored_session(ctx, &bot, &entry.key, &entry.reason)
+        });
+        if result.is_ok() {
+            pending.remove(&key);
+            committed_any = true;
+        }
+    }
+    committed_any
+}
+
 /// Notes what the main bot is told about.
 async fn watch(w: &Workspace, seen: &mut Seen) {
+    watch_at(w, seen, now()).await;
+}
+
+async fn watch_at(w: &Workspace, seen: &mut Seen, at: i64) {
     seen.round = seen.round.wrapping_add(1);
+    let mut recovered_any =
+        retry_pending_recovery_bookkeeping(&w.history, &mut seen.pending_recovery_bookkeeping);
     let (Ok(hello), Ok(agents)) = (w.core.identify().await, w.core.agents().await) else {
+        if recovered_any {
+            kick();
+        }
         return;
     };
     let person_waiting_bots: std::collections::HashSet<String> = w
@@ -2337,7 +2574,6 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             let _ = super::rotation::rotate_if_due(w, &hello.core.id, agent).await;
         }
     }
-    let at = now();
     if let Ok(db) = w.history.db() {
         let live_working: std::collections::HashSet<&str> = agents
             .iter()
@@ -2355,6 +2591,8 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
     let mut flags: Vec<(&str, String, String)> = Vec::new();
     let mut gemini_probes: Vec<(usize, String, Option<(String, bool)>)> = Vec::new();
     let mut quota_errors: Vec<(usize, Bot, String, super::quota_fallback::QuotaEvent, String)> = Vec::new();
+    let mut error_recoveries: Vec<(usize, Bot, String, String)> = Vec::new();
+    let mut paused_error_notices: Vec<(Bot, String, String)> = Vec::new();
     {
         let Ok(db) = w.history.db() else {
             return;
@@ -2380,17 +2618,33 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             }
         };
         let mut still = BTreeSet::new();
+        let mut still_errored = BTreeSet::new();
         let mut still_gemini_busy = BTreeSet::new();
         for (idx, agent) in agents.iter().enumerate() {
             let Some(key) = agent.launch_key().filter(|_| agent.require_live().is_ok()) else {
                 continue;
             };
-            // A bot's agent stopped on its provider's quota error.
+            // A bot's agent stopped on its provider's quota error, or another stuck error state.
             if let Some(status) = agent.status.as_ref().filter(|status| status.state == "error")
                 && let Ok(Who::Bot(bot)) = super::of_launch(&db, key)
-                && let Some(event) = quota_error(&db, &bot, agent, at)
             {
-                quota_errors.push((idx, *bot, key.to_owned(), event, status.msg.clone()));
+                if let Some(event) = quota_error(&db, &bot, agent, at) {
+                    quota_errors.push((idx, *bot, key.to_owned(), event, status.msg.clone()));
+                } else {
+                    still_errored.insert(key.to_owned());
+                    let since = *seen.errored.entry(key.to_owned()).or_insert(at);
+                    if at - since >= ERROR_RECOVERY_MS {
+                        let recovery = seen.error_recovery.entry(bot.id.clone()).or_default();
+                        if recovery.can_recover(at) {
+                            error_recoveries.push((idx, *bot, key.to_owned(), status.msg.clone()));
+                        } else if recovery.consecutive >= MAX_ERROR_RECOVERIES_PER_WINDOW
+                            && !recovery.paused_noticed
+                        {
+                            recovery.paused_noticed = true;
+                            paused_error_notices.push((*bot, key.to_owned(), status.msg.clone()));
+                        }
+                    }
+                }
             }
             if crate::gemini_agent::status::known(w.history.file(), key)
                 && let Some(status) = agent.status.as_ref()
@@ -2444,6 +2698,9 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             }
         }
         seen.blocked.retain(|key, _| still.contains(key));
+        seen.errored.retain(|key, _| still_errored.contains(key));
+        seen.error_recovery
+            .retain(|_, state| at.saturating_sub(state.last_recovered_ms) < ERROR_RECOVERY_WINDOW_MS);
         seen.gemini_busy.retain(|key, _| still_gemini_busy.contains(key));
 
         // Helpers that have ended since the last look, with no reply after their latest task.
@@ -2529,6 +2786,74 @@ async fn watch(w: &Workspace, seen: &mut Seen) {
             }
             kick();
         }
+    }
+    for (idx, bot, key, reason) in error_recoveries {
+        let allowed = seen
+            .error_recovery
+            .entry(bot.id.clone())
+            .or_default()
+            .can_recover(at);
+        if !allowed {
+            continue;
+        }
+        // Re-fetch live terminal before killing: it may have recovered, started a new turn,
+        // rotated launch_key, or transitioned to a quota error during earlier awaits.
+        let current = match w.core.agent(&agents[idx].address, agents[idx].created_ms).await {
+            Ok(current) => current,
+            Err(crate::core::Failure::Missing) => {
+                seen.errored.remove(&key);
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let still_non_quota_error = current.require_live().is_ok()
+            && current.launch_key() == Some(key.as_str())
+            && current
+                .status
+                .as_ref()
+                .is_some_and(|status| status.state == "error")
+            && w.history
+                .db()
+                .is_ok_and(|db| quota_error(&db, &bot, &current, at).is_none());
+        if !still_non_quota_error {
+            seen.errored.remove(&key);
+            continue;
+        }
+        let current_reason = current
+            .status
+            .as_ref()
+            .map_or(reason, |status| status.msg.clone());
+        if w.core.end(&current).await.is_ok() {
+            seen.error_recovery
+                .entry(bot.id.clone())
+                .or_default()
+                .record_recovery(at);
+            seen.errored.remove(&key);
+            if super::write(&w.history, |ctx| {
+                recover_errored_session(ctx, &bot, &key, &current_reason)
+            })
+            .is_err()
+            {
+                seen.pending_recovery_bookkeeping.insert(
+                    key.clone(),
+                    PendingRecoveryBookkeeping {
+                        bot_id: bot.id.clone(),
+                        key,
+                        reason: current_reason,
+                    },
+                );
+            } else {
+                recovered_any = true;
+            }
+        }
+    }
+    if recovered_any {
+        kick();
+    }
+    for (bot, key, reason) in paused_error_notices {
+        let _ = super::write(&w.history, |ctx| {
+            record_paused_error_notice(ctx, &bot, &key, &reason)
+        });
     }
     // Bots whose quota wait is over go back to their own model once idle: their fallback agent is ended, and the
     // next delivery starts the saved one. An agent that works or waits at a prompt keeps its bot where it is.
@@ -4085,5 +4410,701 @@ Started the background server.\n\
                 && last.contains("swarmhub-herdr bot reply 77 \"RESULT\""),
             "expected recency closing command at very end, got: {last}"
         );
+    }
+
+    fn spawn_mock_error_core(
+        socket: std::path::PathBuf,
+        terminals: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        killed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        send_calls: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let terminals = terminals.clone();
+                let killed = killed.clone();
+                let send_calls = send_calls.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "hello" => serde_json::json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys"
+                                ]
+                            }),
+                            "terminal.list" => {
+                                let list = terminals.lock().unwrap().clone();
+                                serde_json::json!({"terminals": list})
+                            }
+                            "terminal.get" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("");
+                                terminals
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(addr))
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!({"address": addr, "state": "ended"}))
+                            }
+                            "terminal.kill" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("").to_owned();
+                                killed.lock().unwrap().push(addr.clone());
+                                let mut list = terminals.lock().unwrap();
+                                let mut ended = list
+                                    .iter()
+                                    .find(|t| t["address"].as_str() == Some(&addr))
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!({"address": addr, "name": addr, "created_ms": 42}));
+                                ended["state"] = serde_json::json!("ended");
+                                list.retain(|t| t["address"].as_str() != Some(&addr));
+                                ended
+                            }
+                            "templates.list" => serde_json::json!({"templates": [
+                                {"name": "antigravity", "description": "test"},
+                                {"name": "codex", "description": "test"}
+                            ]}),
+                            "terminal.read" => serde_json::json!({"text": ">\n", "complete": true}),
+                            "terminal.send" => {
+                                send_calls.lock().unwrap().push(req["params"].clone());
+                                serde_json::json!({"status": "working", "started": true, "turn": 1})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        })
+    }
+
+    fn test_workspace(history: &crate::History, socket: std::path::PathBuf) -> Workspace {
+        Workspace {
+            core: crate::core::Core(socket),
+            worker_core: None,
+            history: history.clone(),
+            fleet_policy: Ok(None),
+            parks: crate::parks::Service::default(),
+            approvals: crate::approvals::Desk::default(),
+            drafts: crate::live_reply::Drafts::default(),
+            connected_files: None,
+            drive_access: crate::drive_access::Desk::default(),
+            drive_files: None,
+            github_project: None,
+            vault: None,
+            slack: None,
+            browser_boxes: Default::default(),
+            port: 0,
+            token: "test-token".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_quota_error_terminal_auto_recovers_after_grace_and_unblocks_work() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Admin"]);
+        let key = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        let error_msg = "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "error", "msg": error_msg},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-err-recovery.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), send_calls.clone());
+        let w = test_workspace(&history, socket);
+
+        // An unanswered outbox task is typed onto the errored terminal, and a person_pending message also waits.
+        let agent_term: Terminal = serde_json::from_value(terminals.lock().unwrap()[0].clone()).unwrap();
+        let (outbox_task, _) = history.start_task("core", &agent_term, "Check fleet.", None, false, &[]).unwrap();
+        let outbox_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot, cause, text, state, task, typed_ms, created_ms, give_up_ms)
+                 VALUES (?1, 'checkin', 'Check fleet.', 'typed', ?2, 1000, 1000, ?3) RETURNING id",
+                params![bot.id, outbox_task, now() + 600_000],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // While the terminal is in state="error", deliver and deliver_person MUST NOT burn queued items on it.
+        let queued_outbox_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot, cause, text, state, created_ms, give_up_ms)
+                 VALUES (?1, 'note', 'Follow-up note', 'pending', 1001, ?2) RETURNING id",
+                params![bot.id, now() + 600_000],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let waiting = ready_outbox(&history.db().unwrap());
+        assert_eq!(waiting.len(), 1);
+        assert!(matches!(deliver(&w, &waiting[0]).await, Outcome::Later));
+        assert!(send_calls.lock().unwrap().is_empty());
+
+        let (pending_task, _) = history.start_task("core", &agent_term, "Konrad queued msg", None, false, &[]).unwrap();
+        let pending_id = history
+            .enqueue_person_pending(Some(&bot.id), "core", &agent_term, pending_task, "Konrad queued msg")
+            .unwrap();
+        let pending_row = crate::history::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == pending_id)
+            .unwrap();
+        assert!(!deliver_person(&w, &pending_row).await);
+        assert!(send_calls.lock().unwrap().is_empty());
+        let pending_state: String = history
+            .db()
+            .unwrap()
+            .query_row("SELECT state FROM person_pending WHERE id=?1", [pending_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending_state, "pending");
+
+        // 1. First observation starts the grace timer without killing yet.
+        let mut seen = Seen::default();
+        let t0 = 1_000_000_i64;
+        watch_at(&w, &mut seen, t0).await;
+        assert!(killed.lock().unwrap().is_empty());
+        assert_eq!(seen.errored.get(&key).copied(), Some(t0));
+
+        // 2. Just before ERROR_RECOVERY_MS, still in grace period.
+        watch_at(&w, &mut seen, t0 + ERROR_RECOVERY_MS - 1).await;
+        assert!(killed.lock().unwrap().is_empty());
+
+        // 3. Past ERROR_RECOVERY_MS: terminal is killed, notice is recorded, no fake reply row, outbox requeued.
+        let kicks_before = kick_count();
+        watch_at(&w, &mut seen, t0 + ERROR_RECOVERY_MS).await;
+        assert_eq!(killed.lock().unwrap().as_slice(), &["t1"]);
+        assert!(kick_count() > kicks_before);
+        assert!(!seen.errored.contains_key(&key));
+
+        let db = history.db().unwrap();
+        let reply_count: i64 = db
+            .query_row("SELECT count(*) FROM journal WHERE reply_for=?1 AND kind='reply'", [&key], |r| r.get(0))
+            .unwrap();
+        assert_eq!(reply_count, 0, "error recovery must not forge a journal reply row");
+        let notice: (String, String) = db
+            .query_row(
+                "SELECT code, text FROM bot_history WHERE bot=?1 AND kind='notice' ORDER BY id DESC LIMIT 1",
+                [&bot.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(notice.0, "error_recovery");
+        assert!(notice.1.contains("FAILED_PRECONDITION (code 400)"));
+
+        // Requeued outbox carrier and refreshed queued note are both pending with retry_after_ms=0.
+        for id in [outbox_id, queued_outbox_id] {
+            let (state, retry): (String, i64) = db
+                .query_row("SELECT state, retry_after_ms FROM bot_outbox WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(state, "pending");
+            assert_eq!(retry, 0);
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn quota_error_still_uses_quota_fallback_instead_of_non_quota_recovery() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Admin"]);
+        let key = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        // Enable fallback model in settings so quota_fallback::on_quota switches and kills the session.
+        let mut set = Settings::default();
+        set.fallback_models = vec![super::super::FallbackModel {
+            template: "codex".into(),
+            model: "gpt-6.1-sol".into(),
+        }];
+        set.save(&history.db().unwrap()).unwrap();
+
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "error", "msg": "RESOURCE_EXHAUSTED: quota exceeded"},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-quota-vs-err.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals, killed.clone(), send_calls);
+        let w = test_workspace(&history, socket);
+
+        let mut seen = Seen::default();
+        watch_at(&w, &mut seen, 1_000_000).await;
+
+        assert_eq!(killed.lock().unwrap().as_slice(), &["t1"], "quota_fallback handles quota errors immediately");
+        assert!(seen.errored.is_empty(), "quota errors must never enter non-quota seen.errored");
+        assert!(seen.error_recovery.is_empty(), "quota errors must not consume non-quota recovery budget");
+        let code: String = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT code FROM bot_history WHERE bot=?1 AND kind='notice' ORDER BY id DESC LIMIT 1",
+                [&bot.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(code, "quota_fallback");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn repeated_non_quota_errors_respect_backoff_and_window_cap() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Admin"]);
+        let bot = testing::bot(&history, "Admin");
+        let terminals = Arc::new(Mutex::new(Vec::new()));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-err-backoff.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), send_calls);
+        let w = test_workspace(&history, socket);
+
+        let spawn_errored = |addr: &str, created_ms: u64| -> String {
+            let key = testing::session(&history, "Admin", addr);
+            *terminals.lock().unwrap() = vec![serde_json::json!({
+                "address": addr,
+                "created_ms": created_ms,
+                "name": bot.agent_name,
+                "state": "live",
+                "template": "antigravity",
+                "status": {"state": "error", "msg": "HTTP 503 Service Unavailable"},
+                "turn": 1,
+                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+            })];
+            key
+        };
+
+        let mut seen = Seen::default();
+        let mut at = 1_000_000_i64;
+
+        // 1st recovery: grace 15s, no prior cooldown -> recovers at at + 15s.
+        let _k1 = spawn_errored("t1", 42);
+        watch_at(&w, &mut seen, at).await;
+        at += ERROR_RECOVERY_MS;
+        watch_at(&w, &mut seen, at).await;
+        assert_eq!(killed.lock().unwrap().as_slice(), &["t1"]);
+        let rec1_at = at;
+
+        // 2nd recovery: 30s cooldown required after 1st recovery.
+        let _k2 = spawn_errored("t2", 42);
+        watch_at(&w, &mut seen, rec1_at + 1_000).await;
+        // Past 15s grace (at rec1_at + 16s), still within 30s cooldown -> NOT killed yet.
+        watch_at(&w, &mut seen, rec1_at + 16_000).await;
+        assert_eq!(killed.lock().unwrap().len(), 1);
+        // At rec1_at + 30s -> recovers!
+        at = rec1_at + ERROR_RECOVERY_BASE_COOLDOWN_MS;
+        watch_at(&w, &mut seen, at).await;
+        assert_eq!(killed.lock().unwrap().as_slice(), &["t1", "t2"]);
+        let rec2_at = at;
+
+        // 3rd recovery: 60s cooldown required after 2nd recovery.
+        let _k3 = spawn_errored("t3", 42);
+        watch_at(&w, &mut seen, rec2_at + 1_000).await;
+        watch_at(&w, &mut seen, rec2_at + 59_999).await;
+        assert_eq!(killed.lock().unwrap().len(), 2);
+        at = rec2_at + 60_000;
+        watch_at(&w, &mut seen, at).await;
+        assert_eq!(killed.lock().unwrap().as_slice(), &["t1", "t2", "t3"]);
+        let rec3_at = at;
+
+        // 4th recovery: 120s cooldown required after 3rd recovery.
+        let _k4 = spawn_errored("t4", 42);
+        watch_at(&w, &mut seen, rec3_at + 1_000).await;
+        watch_at(&w, &mut seen, rec3_at + 119_999).await;
+        assert_eq!(killed.lock().unwrap().len(), 3);
+        at = rec3_at + 120_000;
+        watch_at(&w, &mut seen, at).await;
+        assert_eq!(killed.lock().unwrap().as_slice(), &["t1", "t2", "t3", "t4"]);
+        let rec4_at = at;
+
+        // 5th consecutive error hits MAX_ERROR_RECOVERIES_PER_WINDOW (4): does not thrash, pauses with one notice.
+        let _k5 = spawn_errored("t5", 42);
+        watch_at(&w, &mut seen, rec4_at + 1_000).await;
+        watch_at(&w, &mut seen, rec4_at + 300_000).await;
+        watch_at(&w, &mut seen, rec4_at + 400_000).await;
+        assert_eq!(killed.lock().unwrap().len(), 4, "must stop recovering once per-window cap is reached");
+        let paused_count: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM bot_history WHERE bot=?1 AND code='error_recovery_paused'",
+                [&bot.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(paused_count, 1, "paused notice must be recorded at most once");
+
+        // Once ERROR_RECOVERY_WINDOW_MS passes, the window resets and recovery works again.
+        at = rec4_at + ERROR_RECOVERY_WINDOW_MS;
+        watch_at(&w, &mut seen, at).await;
+        // First tick after window reset records `seen.errored[t5]` (or if t5 was still tracked from earlier, recovers now!).
+        assert_eq!(killed.lock().unwrap().as_slice(), &["t1", "t2", "t3", "t4", "t5"]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn terminal_recovering_before_refetch_aborts_end() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::UnixListener,
+        };
+
+        let (scratch, history) = testing::journal(&["Admin"]);
+        let key = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        let recovered_on_get = Arc::new(AtomicBool::new(false));
+        let killed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let socket = scratch.path().join("desk-refetch-abort.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let recovered_flag = recovered_on_get.clone();
+        let killed_flag = killed.clone();
+        let bot_name = bot.agent_name.clone();
+        let launch_key = key.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let recovered_flag = recovered_flag.clone();
+                let killed_flag = killed_flag.clone();
+                let bot_name = bot_name.clone();
+                let launch_key = launch_key.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "hello" => serde_json::json!({
+                                "generation": 1,
+                                "version": "test",
+                                "core": {"id": "core"},
+                                "methods": [
+                                    "templates.list", "terminal.get", "terminal.list",
+                                    "terminal.run", "terminal.read", "terminal.send",
+                                    "terminal.interrupt", "terminal.kill", "terminal.keys"
+                                ]
+                            }),
+                            "terminal.list" => serde_json::json!({"terminals": [{
+                                "address": "t1",
+                                "created_ms": 42,
+                                "name": bot_name,
+                                "state": "live",
+                                "template": "antigravity",
+                                "status": {"state": "error", "msg": "HTTP 503"},
+                                "turn": 1,
+                                "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key}
+                            }]}),
+                            "terminal.get" => {
+                                let state = if recovered_flag.load(Ordering::SeqCst) {
+                                    "idle"
+                                } else {
+                                    "error"
+                                };
+                                serde_json::json!({
+                                    "address": "t1",
+                                    "created_ms": 42,
+                                    "name": bot_name,
+                                    "state": "live",
+                                    "template": "antigravity",
+                                    "status": {"state": state, "msg": ""},
+                                    "turn": 2,
+                                    "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": launch_key}
+                                })
+                            }
+                            "terminal.kill" => {
+                                let addr = req["params"]["terminal"].as_str().unwrap_or("").to_owned();
+                                killed_flag.lock().unwrap().push(addr);
+                                serde_json::json!({"address": "t1", "state": "ended"})
+                            }
+                            other => panic!("unexpected mock core method: {other}"),
+                        };
+                        let resp = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+                        let _ = writer.write_all(resp.as_bytes()).await;
+                        let _ = writer.write_all(b"\n").await;
+                    }
+                });
+            }
+        });
+        let w = test_workspace(&history, socket);
+
+        let mut seen = Seen::default();
+        let t0 = 1_000_000_i64;
+        watch_at(&w, &mut seen, t0).await;
+        assert_eq!(seen.errored.get(&key).copied(), Some(t0));
+
+        // Terminal clears its error right before the re-fetch in the recovery pass.
+        recovered_on_get.store(true, Ordering::SeqCst);
+        watch_at(&w, &mut seen, t0 + ERROR_RECOVERY_MS).await;
+
+        assert!(killed.lock().unwrap().is_empty(), "healthy terminal must not be killed");
+        assert!(!seen.errored.contains_key(&key), "errored tracking must clear when terminal recovers");
+        assert!(
+            seen.error_recovery.get(&bot.id).is_none_or(|r| r.consecutive == 0),
+            "aborted recovery must not consume recovery budget"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn person_pending_survives_auto_recovery_and_delivers_to_replacement_session() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Admin"]);
+        let key1 = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "error", "msg": "FAILED_PRECONDITION (code 400)"},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key1}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-person-pending-recovery.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), send_calls.clone());
+        let w = test_workspace(&history, socket);
+
+        let old_term: Terminal = serde_json::from_value(terminals.lock().unwrap()[0].clone()).unwrap();
+        let (pending_task, _) = history
+            .start_task("core", &old_term, "Konrad queued msg", None, false, &[])
+            .unwrap();
+        let pending_id = history
+            .enqueue_person_pending(Some(&bot.id), "core", &old_term, pending_task, "Konrad queued msg")
+            .unwrap();
+        let stale_snapshot = crate::history::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == pending_id)
+            .unwrap();
+
+        // While errored, deliver_person leaves it pending.
+        assert!(!deliver_person(&w, &stale_snapshot).await);
+
+        // Auto-recovery kills t1 and clears the stale terminal binding on person_pending.
+        let mut seen = Seen::default();
+        let t0 = 1_000_000_i64;
+        watch_at(&w, &mut seen, t0).await;
+        watch_at(&w, &mut seen, t0 + ERROR_RECOVERY_MS).await;
+        assert_eq!(killed.lock().unwrap().as_slice(), &["t1"]);
+
+        {
+            let db = history.db().unwrap();
+            let (state, addr, created_ms): (String, String, i64) = db
+                .query_row(
+                    "SELECT state, address, created_ms FROM person_pending WHERE id=?1",
+                    [pending_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(state, "pending");
+            assert_eq!(addr, "");
+            assert_eq!(created_ms, 0);
+            let task_state: String = db
+                .query_row("SELECT state FROM journal WHERE id=?1", [pending_task], |r| r.get(0))
+                .unwrap();
+            assert_eq!(task_state, "pending");
+        }
+
+        // Even if an in-flight deliver_person pass holds the stale snapshot, it must NOT mark NotSent.
+        assert!(!deliver_person(&w, &stale_snapshot).await);
+        {
+            let db = history.db().unwrap();
+            let state: String = db
+                .query_row("SELECT state FROM person_pending WHERE id=?1", [pending_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(state, "pending");
+        }
+
+        // Replacement session t2 starts for the bot; deliver_person delivers to t2 cleanly.
+        let key2 = testing::session(&history, "Admin", "t2");
+        *terminals.lock().unwrap() = vec![serde_json::json!({
+            "address": "t2",
+            "created_ms": 99,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "idle", "msg": ""},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key2}
+        })];
+        let refreshed_row = crate::history::History::pending_person_messages(&history.db().unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == pending_id)
+            .unwrap();
+        assert!(deliver_person(&w, &refreshed_row).await);
+
+        let calls = send_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["terminal"].as_str(), Some("t2"));
+        assert!(calls[0]["text"].as_str().unwrap_or("").contains("Konrad queued msg"));
+        drop(calls);
+
+        let db = history.db().unwrap();
+        let state: String = db
+            .query_row("SELECT state FROM person_pending WHERE id=?1", [pending_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "delivered");
+        let task_state: String = db
+            .query_row("SELECT state FROM journal WHERE id=?1", [pending_task], |r| r.get(0))
+            .unwrap();
+        assert_eq!(task_state, "sent");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_recovery_bookkeeping_is_retried_until_committed() {
+        use std::sync::{Arc, Mutex};
+
+        let (scratch, history) = testing::journal(&["Admin"]);
+        let key = testing::session(&history, "Admin", "t1");
+        let bot = testing::bot(&history, "Admin");
+        let terminals = Arc::new(Mutex::new(vec![serde_json::json!({
+            "address": "t1",
+            "created_ms": 42,
+            "name": bot.agent_name,
+            "state": "live",
+            "template": "antigravity",
+            "status": {"state": "error", "msg": "HTTP 503 Service Unavailable"},
+            "turn": 1,
+            "labels": {"swarmhub.workspace": "agent", "swarmhub.launch": key}
+        })]));
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let send_calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = scratch.path().join("desk-retry-bookkeeping.sock");
+        let server = spawn_mock_error_core(socket.clone(), terminals.clone(), killed.clone(), send_calls);
+        let w = test_workspace(&history, socket);
+
+        let agent_term: Terminal = serde_json::from_value(terminals.lock().unwrap()[0].clone()).unwrap();
+        let (outbox_task, _) = history.start_task("core", &agent_term, "Check fleet.", None, false, &[]).unwrap();
+        let outbox_id: i64 = history
+            .db()
+            .unwrap()
+            .query_row(
+                "INSERT INTO bot_outbox(bot, cause, text, state, task, typed_ms, created_ms, give_up_ms)
+                 VALUES (?1, 'checkin', 'Check fleet.', 'typed', ?2, 1000, 1000, ?3) RETURNING id",
+                params![bot.id, outbox_task, now() + 600_000],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (pending_task, _) = history.start_task("core", &agent_term, "Queued person msg", None, false, &[]).unwrap();
+        let pending_id = history
+            .enqueue_person_pending(Some(&bot.id), "core", &agent_term, pending_task, "Queued person msg")
+            .unwrap();
+
+        let mut seen = Seen::default();
+        let t0 = 1_000_000_i64;
+        watch_at(&w, &mut seen, t0).await;
+
+        // Hold an IMMEDIATE write lock on a separate connection so super::write fails with SQLITE_BUSY.
+        let lock_conn = rusqlite::Connection::open(history.file()).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        watch_at(&w, &mut seen, t0 + ERROR_RECOVERY_MS).await;
+        assert_eq!(killed.lock().unwrap().as_slice(), &["t1"]);
+        assert!(
+            seen.pending_recovery_bookkeeping.contains_key(&key),
+            "failed history write must stay queued in Seen for retry"
+        );
+        {
+            let db = history.db().unwrap();
+            let notice_count: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM bot_history WHERE bot=?1 AND code='error_recovery'",
+                    [&bot.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(notice_count, 0);
+            let outbox_state: String = db
+                .query_row("SELECT state FROM bot_outbox WHERE id=?1", [outbox_id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(outbox_state, "typed");
+        }
+
+        // Release the write lock; the next watch pass commits the pending recovery bookkeeping and clears it.
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        drop(lock_conn);
+
+        watch_at(&w, &mut seen, t0 + ERROR_RECOVERY_MS + 1_000).await;
+        assert!(
+            !seen.pending_recovery_bookkeeping.contains_key(&key),
+            "pending recovery bookkeeping must clear once committed"
+        );
+        let db = history.db().unwrap();
+        let notice_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM bot_history WHERE bot=?1 AND code='error_recovery'",
+                [&bot.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(notice_count, 1);
+        let (outbox_state, retry_after): (String, i64) = db
+            .query_row(
+                "SELECT state, retry_after_ms FROM bot_outbox WHERE id=?1",
+                [outbox_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outbox_state, "pending");
+        assert_eq!(retry_after, 0);
+        let (addr, created_ms): (String, i64) = db
+            .query_row(
+                "SELECT address, created_ms FROM person_pending WHERE id=?1",
+                [pending_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(addr, "");
+        assert_eq!(created_ms, 0);
+
+        server.abort();
     }
 }
