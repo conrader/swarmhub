@@ -19,7 +19,9 @@ struct TurnStateFooter: View {
     }
 
     static func retryTitle(for message: ChatMessage) -> String {
-        message.metadata[TurnKey.retry] == "confirm" ? "Send again (it may arrive twice)" : "Retry"
+        if message.metadata[TurnKey.retry] == "confirm" { return "Send again (it may arrive twice)" }
+        if message.turnState == .incomplete { return "Send again" }
+        return "Retry"
     }
 
     var body: some View {
@@ -31,7 +33,7 @@ struct TurnStateFooter: View {
                     Text(text)
                 }
             }
-            if message.turnState == .notSent, store.canRetry(message) {
+            if store.canRetry(message) {
                 Button(Self.retryTitle(for: message)) { store.retry(message) }
                     .onChange(of: message.metadata[TurnKey.retry]) { _, step in
                         if step == "confirm" { AccessibilityNotification.Announcement(Self.retryTitle(for: message)).post() }
