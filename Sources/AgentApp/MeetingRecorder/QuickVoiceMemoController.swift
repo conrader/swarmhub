@@ -10,6 +10,8 @@ import Foundation
     @Published private(set) var elapsedSeconds: TimeInterval = 0
     @Published private(set) var micLevel: Float = 0
     @Published private(set) var fallbackNotice: String? = nil
+    @Published private(set) var deliveryFailure: QuickVoiceMemoDeliveryFailure? = nil
+    @Published private(set) var targetBotID: UUID? = nil
 
     private let capture: any MeetingAudioCaptureProviding
     private let transcriber: any MeetingTranscribing
@@ -39,16 +41,18 @@ import Foundation
     var isBusy: Bool { state.isBusy || isStarting }
     var formattedElapsed: String { MeetingTimeFormatter.format(elapsedSeconds) }
 
-    func startRecording() async {
+    func startRecording(targetBotID: UUID? = nil) async {
         guard !isBusy else { return }
         guard canStartRecording(), reserveCapture() else {
             state = .failed("Meeting recording is currently active.")
             return
         }
 
+        self.targetBotID = targetBotID
         isStarting = true
         defer { isStarting = false }
         fallbackNotice = nil
+        deliveryFailure = nil
         micLevel = 0
         elapsedSeconds = 0
 
@@ -67,6 +71,7 @@ import Foundation
             state = .recording(startedAt: started)
             startTimer()
         } catch {
+            self.targetBotID = nil
             releaseCapture()
             state = .failed(error.localizedDescription)
         }
@@ -78,8 +83,11 @@ import Foundation
         defer { releaseCapture() }
         stopTimer()
         let activeStart = startedAt ?? now()
+        let resolvedTargetBotID = targetBotID
         startedAt = nil
+        targetBotID = nil
         micLevel = 0
+        deliveryFailure = nil
         state = .transcribing
 
         do {
@@ -96,9 +104,14 @@ import Foundation
             )
 
             let transcript = Self.formatTranscript(from: clientTranscript)
-            let audioURL = stopResult.chunkURLs.first ?? stopResult.rawAudioURL
+            let allAudioURLs = stopResult.chunkURLs.isEmpty ? [stopResult.rawAudioURL] : stopResult.chunkURLs
+            let audioURL = allAudioURLs.first ?? stopResult.rawAudioURL
             if transcript == nil {
-                fallbackNotice = "Local transcription unavailable — attached voice memo (.m4a)."
+                if allAudioURLs.count > 1 {
+                    fallbackNotice = "Local transcription unavailable — attaching \(allAudioURLs.count) voice memo chunks (.m4a)."
+                } else {
+                    fallbackNotice = "Local transcription unavailable — attached voice memo (.m4a)."
+                }
             } else {
                 fallbackNotice = nil
             }
@@ -106,8 +119,10 @@ import Foundation
             let result = QuickVoiceMemoResult(
                 transcript: transcript,
                 audioURL: audioURL,
+                audioURLs: allAudioURLs,
                 durationSeconds: duration,
-                sessionDirectory: stopResult.sessionDirectory
+                sessionDirectory: stopResult.sessionDirectory,
+                targetBotID: resolvedTargetBotID
             )
             state = .ready(result)
             return result
@@ -121,27 +136,43 @@ import Foundation
         isStarting = false
         stopTimer()
         startedAt = nil
+        targetBotID = nil
         await capture.cancelCapture()
         releaseCapture()
         micLevel = 0
         elapsedSeconds = 0
         fallbackNotice = nil
+        deliveryFailure = nil
         state = .idle
     }
 
-    func reportDeliveryFailure(_ message: String) {
+    func reportDeliveryFailure(_ message: String, result: QuickVoiceMemoResult? = nil) {
         fallbackNotice = message
+        if let result {
+            deliveryFailure = QuickVoiceMemoDeliveryFailure(message: message, result: result)
+        }
+    }
+
+    func clearDeliveryFailure() {
+        deliveryFailure = nil
+        fallbackNotice = nil
     }
 
     func dismissStatus(cleanupFiles: Bool = true) {
-        if cleanupFiles, case .ready(let result) = state {
-            cleanupSession(result)
+        if cleanupFiles {
+            if case .ready(let result) = state {
+                cleanupSession(result)
+            } else if let failure = deliveryFailure {
+                cleanupSession(failure.result)
+            }
         }
         if !state.isBusy {
             state = .idle
             elapsedSeconds = 0
             micLevel = 0
+            targetBotID = nil
         }
+        deliveryFailure = nil
         fallbackNotice = nil
     }
 

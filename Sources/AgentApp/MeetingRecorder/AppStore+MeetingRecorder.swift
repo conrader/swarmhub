@@ -71,29 +71,60 @@ extension AppStore {
         composerFocus = bot.id
     }
 
-    /// Delivers a completed Quick Voice Memo to `bot`'s draft composer:
-    /// inserts the local transcript when available, or gracefully attaches the `.m4a` audio file when unavailable.
+    /// Delivers a completed Quick Voice Memo to the snapshotted target bot's draft composer:
+    /// inserts the local transcript when available, or gracefully attaches all `.m4a` chunks when unavailable.
     @discardableResult
     func deliverVoiceMemo(
         _ result: QuickVoiceMemoResult,
         to bot: Bot,
         recorder: MeetingRecorderController? = nil
     ) async -> Bool {
+        let targetBot: Bot
+        if let targetBotID = result.targetBotID {
+            if targetBotID == bot.id {
+                targetBot = bot
+            } else if let matched = bots.first(where: { $0.id == targetBotID }) {
+                targetBot = matched
+            } else {
+                recorder?.voiceMemo.reportDeliveryFailure(
+                    "Target chat is no longer available; voice memo kept at \(result.sessionDirectory.path).",
+                    result: result
+                )
+                return false
+            }
+        } else {
+            targetBot = bot
+        }
+
         if let transcript = result.transcript?.trimmingCharacters(in: .whitespacesAndNewlines), !transcript.isEmpty {
-            insertVoiceMemoTranscript(transcript, into: bot)
+            insertVoiceMemoTranscript(transcript, into: targetBot)
+            recorder?.voiceMemo.clearDeliveryFailure()
             recorder?.voiceMemo.cleanupSession(result)
             return true
         }
 
-        let prepared = await prepareAttachmentsAsync([result.audioURL])
-        guard let attachment = prepared.first else {
+        let sourceURLs = result.audioURLs.isEmpty ? [result.audioURL] : result.audioURLs
+        let prepared = await prepareAttachmentsAsync(sourceURLs)
+        guard !prepared.isEmpty else {
             recorder?.voiceMemo.reportDeliveryFailure(
-                "Could not attach voice memo; audio kept at \(result.audioURL.path)."
+                "Could not attach voice memo; audio kept at \(result.audioURL.path).",
+                result: result
             )
             return false
         }
-        pendingComposerAttachment = PendingComposerAttachment(botID: bot.id, attachment: attachment)
-        composerFocus = bot.id
+
+        attachmentIntake(for: targetBot.id).items.append(contentsOf: prepared)
+        composerFocus = targetBot.id
+
+        if prepared.count < sourceURLs.count {
+            recorder?.voiceMemo.reportDeliveryFailure(
+                "Attached \(prepared.count) of \(sourceURLs.count) voice memo chunks; remaining audio kept at \(result.sessionDirectory.path).",
+                result: result
+            )
+            return true
+        }
+
+        recorder?.voiceMemo.clearDeliveryFailure()
         recorder?.voiceMemo.cleanupSession(result)
         return true
     }

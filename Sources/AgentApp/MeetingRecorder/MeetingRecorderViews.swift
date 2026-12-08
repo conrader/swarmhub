@@ -797,6 +797,7 @@ private struct QuickVoiceMemoPopoverSection: View {
 /// voice memo timers & levels never invalidate the composer or transcript.
 struct QuickVoiceMemoComposerControl: View {
     @ObservedObject var voiceMemo: QuickVoiceMemoController
+    var targetBotID: UUID? = nil
     let onDeliver: ((QuickVoiceMemoResult) -> Void)?
 
     var body: some View {
@@ -833,13 +834,98 @@ struct QuickVoiceMemoComposerControl: View {
                 }
             } else {
                 Button {
-                    Task { await voiceMemo.startRecording() }
+                    Task { await voiceMemo.startRecording(targetBotID: targetBotID) }
                 } label: {
                     Label("Voice Note", systemImage: "mic")
                 }
                 .help("Record a local $0 voice note into this draft")
                 .accessibilityIdentifier("composer.voiceMemo.start")
             }
+        }
+    }
+}
+
+/// Compact banner rendered in `ComposerView` when a voice memo delivery fails,
+/// recording fails, or local transcription falls back to audio attachment(s).
+struct QuickVoiceMemoStatusBanner: View {
+    @ObservedObject var voiceMemo: QuickVoiceMemoController
+    let onRetryDeliver: ((QuickVoiceMemoResult) -> Void)?
+
+    var body: some View {
+        if let failure = voiceMemo.deliveryFailure {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(failure.message)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .lineLimit(3)
+                Spacer(minLength: 4)
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting(failure.result.audioURLs)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                if let onRetryDeliver {
+                    Button("Retry") {
+                        onRetryDeliver(failure.result)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                Button {
+                    voiceMemo.dismissStatus(cleanupFiles: false)
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss (keeps saved audio file)")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .accessibilityIdentifier("composer.voiceMemo.deliveryFailure")
+        } else if case .failed(let message) = voiceMemo.state {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Button {
+                    voiceMemo.dismissStatus(cleanupFiles: false)
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .accessibilityIdentifier("composer.voiceMemo.error")
+        } else if let notice = voiceMemo.fallbackNotice {
+            HStack(spacing: 6) {
+                Image(systemName: "waveform")
+                    .foregroundStyle(.secondary)
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Button {
+                    voiceMemo.clearDeliveryFailure()
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
         }
     }
 }

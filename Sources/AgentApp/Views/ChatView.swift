@@ -443,6 +443,7 @@ private struct ChatComposerHost: View {
                              return notice
                          },
                          voiceMemo: store.meetingRecorder.voiceMemo,
+                         voiceMemoTargetBotID: bot.id,
                          onDeliverVoiceMemo: { result in
                              Task { @MainActor in
                                  _ = await store.deliverVoiceMemo(result, to: bot, recorder: store.meetingRecorder)

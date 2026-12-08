@@ -149,21 +149,21 @@ final class PendingMeetingStore: @unchecked Sendable {
         return (try? JSONDecoder().decode([MeetingPendingUpload].self, from: data)) ?? []
     }
 
-    func saveAll(_ items: [MeetingPendingUpload]) {
-        try? FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
-        guard let data = try? JSONEncoder().encode(items) else { return }
-        try? data.write(to: manifestURL, options: .atomic)
+    func saveAll(_ items: [MeetingPendingUpload]) throws {
+        try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(items)
+        try data.write(to: manifestURL, options: .atomic)
     }
 
-    func enqueue(_ item: MeetingPendingUpload) {
+    func enqueue(_ item: MeetingPendingUpload) throws {
         var current = loadAll().filter { $0.id != item.id }
         current.append(item)
-        saveAll(current)
+        try saveAll(current)
     }
 
-    func remove(id: UUID) {
+    func remove(id: UUID) throws {
         let remaining = loadAll().filter { $0.id != id }
-        saveAll(remaining)
+        try saveAll(remaining)
     }
 
     /// Removes the session's local recording directory (`capture.caf`, WAVs, M4A chunks) after

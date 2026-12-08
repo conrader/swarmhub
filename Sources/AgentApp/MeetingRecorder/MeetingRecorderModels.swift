@@ -211,6 +211,7 @@ struct MeetingPendingUpload: Codable, Equatable, Identifiable, Sendable {
 enum MeetingProcessingStage: Equatable, Sendable {
     case compressing
     case transcribingLocal
+    case quoting
     case awaitingUploadConfirmation(estimatedUSD: Double)
     case uploading
 
@@ -218,6 +219,7 @@ enum MeetingProcessingStage: Equatable, Sendable {
         switch self {
         case .compressing: "Compressing M4A…"
         case .transcribingLocal: "Transcribing locally ($0)…"
+        case .quoting: "Estimating price…"
         case .awaitingUploadConfirmation(let usd):
             String(format: "Ready to upload (est. ~$%.3f USD)", usd)
         case .uploading: "Uploading to workspace…"
@@ -646,8 +648,31 @@ enum MeetingQuickActionPrompt {
 struct QuickVoiceMemoResult: Equatable, Sendable {
     let transcript: String?
     let audioURL: URL
+    let audioURLs: [URL]
     let durationSeconds: TimeInterval
     let sessionDirectory: URL
+    let targetBotID: UUID?
+
+    init(
+        transcript: String?,
+        audioURL: URL,
+        audioURLs: [URL] = [],
+        durationSeconds: TimeInterval,
+        sessionDirectory: URL,
+        targetBotID: UUID? = nil
+    ) {
+        self.transcript = transcript
+        self.audioURL = audioURL
+        self.audioURLs = audioURLs.isEmpty ? [audioURL] : audioURLs
+        self.durationSeconds = durationSeconds
+        self.sessionDirectory = sessionDirectory
+        self.targetBotID = targetBotID
+    }
+}
+
+struct QuickVoiceMemoDeliveryFailure: Equatable, Sendable {
+    let message: String
+    let result: QuickVoiceMemoResult
 }
 
 enum QuickVoiceMemoState: Equatable, Sendable {

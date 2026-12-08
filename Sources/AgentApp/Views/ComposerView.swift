@@ -35,6 +35,7 @@ struct ComposerView: View {
     @State private var sampleScreenshotID: UUID?
     var goalCommand: (SlashCommand) -> String? = { _ in "Goals require a writable workspace bot chat." }
     var voiceMemo: QuickVoiceMemoController? = nil
+    var voiceMemoTargetBotID: UUID? = nil
     var onDeliverVoiceMemo: ((QuickVoiceMemoResult) -> Void)? = nil
     @State private var slashMenu = SlashMenu()
     @State private var commandNotice: String?
@@ -216,12 +217,19 @@ struct ComposerView: View {
                     GoalBudgetButton(draft: $text, sample: sampleChat) { focused = true }
                 }
                 if let voiceMemo {
-                    QuickVoiceMemoComposerControl(voiceMemo: voiceMemo, onDeliver: onDeliverVoiceMemo)
+                    QuickVoiceMemoComposerControl(
+                        voiceMemo: voiceMemo,
+                        targetBotID: voiceMemoTargetBotID,
+                        onDeliver: onDeliverVoiceMemo
+                    )
                 }
                 Spacer(minLength: 4)
                 jump
                 Text("⌘↵ send").font(.caption.monospaced()).foregroundStyle(AppColor.secondaryText)
             }.buttonStyle(.bordered).controlSize(.small)
+            if let voiceMemo {
+                QuickVoiceMemoStatusBanner(voiceMemo: voiceMemo, onRetryDeliver: onDeliverVoiceMemo)
+            }
             if let commandNotice, noticeDraft == text { Text(commandNotice).font(.callout).textSelection(.enabled) }
             if let hint, hint != SteerCopy.hint || canSteer { Text(hint).font(.caption).foregroundStyle(AppColor.secondaryText).padding(.leading, ComposerMetrics.control + ComposerMetrics.spacing) }
         }.padding(8)

@@ -49,6 +49,8 @@ import Foundation
     private var activeMicOnlyFallback = false
     private var activeCaptureOwner: CaptureOwner? = nil
     private var cachedReceiptSummariesByMeetingID: [String: MeetingRemoteSummary] = [:]
+    private var processingSessionDirectories: Set<URL> = []
+    private var activeQuoteToken: UUID? = nil
 
     init(
         capture: any MeetingAudioCaptureProviding = LiveMeetingAudioCapture(),
@@ -119,6 +121,7 @@ import Foundation
             return
         }
         activeCaptureOwner = .meeting
+        activeQuoteToken = nil
         isStartingCapture = true
         defer { isStartingCapture = false }
 
@@ -175,8 +178,22 @@ import Foundation
         systemLevel = 0
         state = .processing(.compressing)
 
+        var trackedProcessingDirs: [URL] = []
+        if let activeDir = capture.activeSessionDirectory,
+           let insertedDir = beginProcessingSessionDirectory(activeDir) {
+            trackedProcessingDirs.append(insertedDir)
+        }
+        defer {
+            for dir in trackedProcessingDirs {
+                processingSessionDirectories.remove(dir)
+            }
+        }
+
         do {
             let stopResult = try await capture.stopCapture()
+            if let insertedStopDir = beginProcessingSessionDirectory(stopResult.sessionDirectory) {
+                trackedProcessingDirs.append(insertedStopDir)
+            }
             let duration = max(stopResult.durationSeconds, elapsedSeconds)
             elapsedSeconds = duration
 
@@ -219,16 +236,23 @@ import Foundation
                 lastError: nil
             )
             // Always persist on disk first so nothing is lost on network failure or crash.
-            pendingStore.enqueue(pending)
+            try pendingStore.enqueue(pending)
             refreshLocalRecordings()
 
             if currentEngine == .deAPI {
                 // Show exact estimated price BEFORE uploading to billable deAPI!
+                let quoteToken = UUID()
+                activeQuoteToken = quoteToken
+                state = .processing(.quoting)
+                defer {
+                    if activeQuoteToken == quoteToken { activeQuoteToken = nil }
+                }
                 let quoted = await uploader.quoteMeeting(
                     durationSeconds: duration,
                     engine: .deAPI,
                     diarize: currentDiarize
                 )
+                guard activeQuoteToken == quoteToken, state == .processing(.quoting) else { return }
                 liveEstimatedPriceUSD = quoted
                 stagedPaidUpload = pending
                 state = .processing(.awaitingUploadConfirmation(estimatedUSD: quoted))
@@ -291,18 +315,30 @@ import Foundation
             rightChannelPath: staged.rightChannelPath,
             lastError: nil
         )
-        pendingStore.enqueue(localItem)
+        do {
+            try pendingStore.enqueue(localItem)
+        } catch {
+            stagedPaidUpload = staged
+            state = .failed(error.localizedDescription)
+            return
+        }
         refreshLocalRecordings()
         await uploadPendingItem(localItem)
     }
 
     func refreshLocalRecordings() {
         pendingUploads = pendingStore.loadAll()
-        var excluded: Set<URL> = []
-        if let activeDir = capture.activeSessionDirectory {
+        var excluded = processingSessionDirectories
+        if let activeDir = capture.activeSessionDirectory?.standardizedFileURL {
             excluded.insert(activeDir)
         }
         orphanRecordings = pendingStore.scanOrphanRecordings(excludingDirectories: excluded)
+    }
+
+    private func beginProcessingSessionDirectory(_ dir: URL) -> URL? {
+        let std = dir.standardizedFileURL
+        guard std != pendingStore.rootDirectory.standardizedFileURL else { return nil }
+        return processingSessionDirectories.insert(std).inserted ? std : nil
     }
 
     func refreshRecentMeetings() async {
@@ -377,8 +413,12 @@ import Foundation
         }
         let items = pendingStore.loadAll()
         if let item = items.first(where: { $0.id == id }) {
-            pendingStore.remove(id: id)
-            pendingStore.cleanupRecordingFiles(for: item)
+            do {
+                try pendingStore.remove(id: id)
+                pendingStore.cleanupRecordingFiles(for: item)
+            } catch {
+                state = .failed("Could not delete pending upload: \(error.localizedDescription)")
+            }
         }
         refreshLocalRecordings()
     }
@@ -419,6 +459,12 @@ import Foundation
         }
 
         let stagingSessionDir = pendingStore.rootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let trackedStagingDir = beginProcessingSessionDirectory(stagingSessionDir)
+        defer {
+            if let trackedStagingDir {
+                processingSessionDirectories.remove(trackedStagingDir)
+            }
+        }
         fallbackNotice = nil
         stagedPaidUpload = nil
         lastReceipt = nil
@@ -468,7 +514,7 @@ import Foundation
                 rightChannelPath: prepared.rightChannelURL?.path,
                 lastError: nil
             )
-            pendingStore.enqueue(updated)
+            try pendingStore.enqueue(updated)
 
             let oldStd = oldSessionDir.standardizedFileURL
             let newStd = stagingSessionDir.standardizedFileURL
@@ -488,8 +534,12 @@ import Foundation
     func recoverOrphanRecording(_ orphan: MeetingOrphanRecording) async {
         guard !isBusy, !voiceMemo.isBusy else { return }
         let inserted = activeProcessingOrphanIDs.insert(orphan.id).inserted
+        let trackedOrphanDir = beginProcessingSessionDirectory(orphan.sessionDirectory)
         defer {
             if inserted { activeProcessingOrphanIDs.remove(orphan.id) }
+            if let trackedOrphanDir {
+                processingSessionDirectories.remove(trackedOrphanDir)
+            }
         }
 
         if orphan.cafURL == nil, orphan.m4aURLs.count > 1 {
@@ -517,6 +567,11 @@ import Foundation
 
     func deleteOrphanRecording(_ orphan: MeetingOrphanRecording) {
         guard !activeProcessingOrphanIDs.contains(orphan.id) else { return }
+        let sessionStd = orphan.sessionDirectory.standardizedFileURL
+        guard !processingSessionDirectories.contains(sessionStd) else { return }
+        if let activeDir = capture.activeSessionDirectory?.standardizedFileURL, activeDir == sessionStd {
+            return
+        }
         pendingStore.deleteOrphanRecording(orphan)
         refreshLocalRecordings()
     }
@@ -536,18 +591,20 @@ import Foundation
     private func triggerUploadOrQuote(for item: MeetingPendingUpload) async {
         if item.metadata.engine == .deAPI {
             // Never auto-upload a billable deAPI item without explicit user confirmation.
-            let quoted: Double
-            do {
-                let inserted = activeProcessingPendingIDs.insert(item.id).inserted
-                defer {
-                    if inserted { activeProcessingPendingIDs.remove(item.id) }
-                }
-                quoted = await uploader.quoteMeeting(
-                    durationSeconds: item.metadata.durationSeconds,
-                    engine: .deAPI,
-                    diarize: item.metadata.diarize
-                )
+            let quoteToken = UUID()
+            activeQuoteToken = quoteToken
+            state = .processing(.quoting)
+            let inserted = activeProcessingPendingIDs.insert(item.id).inserted
+            defer {
+                if inserted { activeProcessingPendingIDs.remove(item.id) }
+                if activeQuoteToken == quoteToken { activeQuoteToken = nil }
             }
+            let quoted = await uploader.quoteMeeting(
+                durationSeconds: item.metadata.durationSeconds,
+                engine: .deAPI,
+                diarize: item.metadata.diarize
+            )
+            guard activeQuoteToken == quoteToken, state == .processing(.quoting) else { return }
             liveEstimatedPriceUSD = quoted
             stagedPaidUpload = item
             state = .processing(.awaitingUploadConfirmation(estimatedUSD: quoted))
@@ -614,7 +671,12 @@ import Foundation
             rightChannelPath: nil,
             lastError: nil
         )
-        pendingStore.enqueue(pending)
+        do {
+            try pendingStore.enqueue(pending)
+        } catch {
+            state = .failed(error.localizedDescription)
+            return
+        }
         refreshLocalRecordings()
         await triggerUploadOrQuote(for: pending)
     }
@@ -626,6 +688,12 @@ import Foundation
         copyIfAlreadySingleM4AChunk: Bool,
         rootOrphanURLsToAdopt: [URL] = []
     ) async {
+        let trackedSessionDir = beginProcessingSessionDirectory(sessionDirectory)
+        defer {
+            if let trackedSessionDir {
+                processingSessionDirectories.remove(trackedSessionDir)
+            }
+        }
         fallbackNotice = nil
         stagedPaidUpload = nil
         lastReceipt = nil
@@ -692,7 +760,7 @@ import Foundation
                 rightChannelPath: prepared.rightChannelURL?.path,
                 lastError: nil
             )
-            pendingStore.enqueue(pending)
+            try pendingStore.enqueue(pending)
 
             if !rootOrphanURLsToAdopt.isEmpty {
                 let fm = FileManager.default
@@ -718,6 +786,7 @@ import Foundation
 
     func cancelRecording() async {
         isStartingCapture = false
+        activeQuoteToken = nil
         stopTimer()
         await capture.cancelCapture()
         if activeCaptureOwner == .meeting {
@@ -732,6 +801,7 @@ import Foundation
     }
 
     func dismissStatus() {
+        activeQuoteToken = nil
         if case .completed = state { state = .idle }
         if case .failed = state { state = .idle }
         fallbackNotice = nil
@@ -746,8 +816,9 @@ import Foundation
         let urls = item.chunkPaths.map { URL(fileURLWithPath: $0) }
         do {
             let receipt = try await uploader.uploadMeeting(metadata: item.metadata, chunkURLs: urls)
-            pendingStore.remove(id: item.id)
-            pendingStore.cleanupRecordingFiles(for: item)
+            if (try? pendingStore.remove(id: item.id)) != nil {
+                pendingStore.cleanupRecordingFiles(for: item)
+            }
             refreshLocalRecordings()
             lastReceipt = receipt
             meetingTitle = ""
@@ -762,14 +833,14 @@ import Foundation
             state = .completed(receipt)
         } catch {
             if let rejectionMessage = Self.nonRetryableRejectionMessage(error) {
-                pendingStore.remove(id: item.id)
+                try? pendingStore.remove(id: item.id)
                 refreshLocalRecordings()
                 state = .failed("Upload rejected by server (not queued for retry): \(rejectionMessage)")
                 return
             }
             var failed = item
             failed.lastError = error.localizedDescription
-            pendingStore.enqueue(failed)
+            try? pendingStore.enqueue(failed)
             refreshLocalRecordings()
             state = .failed("Saved locally for retry. Upload failed: \(error.localizedDescription)")
         }
