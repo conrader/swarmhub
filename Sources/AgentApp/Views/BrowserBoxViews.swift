@@ -26,6 +26,9 @@ final class BrowserBoxWebView: WKWebView {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) else {
+            return super.performKeyEquivalent(with: event)
+        }
         if viewer?.handleCommandShortcut(event) == true { return true }
         return super.performKeyEquivalent(with: event)
     }
@@ -210,7 +213,10 @@ final class BrowserBoxWebView: WKWebView {
         let (raw, changeCount) = readPasteboard()
         if !force, changeCount == lastMacChangeCount { return }
         lastMacChangeCount = changeCount
-        guard let raw, !raw.isEmpty else { return }
+        guard let raw, !raw.isEmpty else {
+            lastSyncedClipboardText = nil
+            return
+        }
         let capped = Self.capClipboard(raw)
         if !force, capped == lastSyncedClipboardText { return }
         lastSyncedClipboardText = capped
