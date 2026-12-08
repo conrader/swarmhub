@@ -339,6 +339,100 @@ struct MessageSelectionTests {
         #expect(swiftUIText.selectedRange().length == 0, "clearing transcript selection also clears other non-editable NSText in transcript")
     }
 
+    @MainActor @Test func scrollWheelFastPathAvoidsContentViewHitTest() throws {
+        final class HitCountingContentView: NSView {
+            var hitTestCount = 0
+            override func hitTest(_ point: NSPoint) -> NSView? {
+                hitTestCount += 1
+                return super.hitTest(point)
+            }
+        }
+        _ = NSApplication.shared
+        let selection = MessageSelection()
+        let scrollModel = ChatScrollModel()
+        let viewport = ChatViewport()
+        let conversationID = UUID()
+        viewport.show(conversationID, order: [], model: scrollModel, rows: [])
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.contentView = nil; window.close() }
+
+        let content = HitCountingContentView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let sidebar = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 300))
+        let scroll = NSScrollView(frame: NSRect(x: 120, y: 0, width: 280, height: 300))
+        let doc = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 600))
+        let reader = MessageSelectionReader(frame: doc.bounds)
+        reader.selection = selection
+        doc.addSubview(reader)
+        scroll.documentView = doc
+        content.addSubview(sidebar)
+        content.addSubview(scroll)
+        window.contentView = content
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.orderFrontRegardless()
+        window.displayIfNeeded()
+        window.layoutIfNeeded()
+        try #require(!scroll.visibleRect.isEmpty)
+        selection.reader = reader
+        selection.viewport = viewport
+
+        func scrollEvent(at point: NSPoint, deltaY: Int32 = 8) throws -> NSEvent {
+            guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: deltaY, wheel2: 0, wheel3: 0) else {
+                Issue.record("Failed to create CGEvent")
+                throw CancellationError()
+            }
+            // `NSEvent(cgEvent:)` has windowNumber == 0, so `locationInWindow` equals AppKit global display coordinates
+            // derived from Quartz top-left `cg.location`, regardless of `window.frame.origin`.
+            let mainHeight = CGDisplayBounds(CGMainDisplayID()).height
+            cg.location = CGPoint(x: point.x, y: mainHeight - point.y)
+            guard let event = NSEvent(cgEvent: cg) else {
+                Issue.record("Failed to wrap CGEvent in NSEvent")
+                throw CancellationError()
+            }
+            try #require(abs(event.locationInWindow.x - point.x) < 2 && abs(event.locationInWindow.y - point.y) < 2,
+                         "Expected scrollEvent locationInWindow near \(point), got \(event.locationInWindow)")
+            return event
+        }
+
+        // 1. Scroll over sidebar (outside transcript) -> passes through, 0 contentView hitTest calls.
+        let outside = try scrollEvent(at: NSPoint(x: 40, y: 150))
+        #expect(selection.handle(outside, in: window) === outside)
+        #expect(content.hitTestCount == 0)
+        #expect(!scrollModel.scrolledUp(conversationID))
+
+        // 2. Scroll over transcript -> updates viewport scroll pin, 0 contentView hitTest calls.
+        let inside = try scrollEvent(at: NSPoint(x: 240, y: 150))
+        #expect(selection.handle(inside, in: window) === inside)
+        #expect(content.hitTestCount == 0)
+        #expect(scrollModel.scrolledUp(conversationID))
+
+        // 3. Overlapping sibling overlay above transcript -> blocks transcript fast-path while still avoiding contentView.hitTest.
+        let overlay = NSView(frame: NSRect(x: 180, y: 100, width: 140, height: 100))
+        content.addSubview(overlay)
+        let scrollModel2 = ChatScrollModel()
+        let viewport2 = ChatViewport()
+        viewport2.show(conversationID, order: [], model: scrollModel2, rows: [])
+        selection.viewport = viewport2
+        let overOverlay = try scrollEvent(at: NSPoint(x: 240, y: 150))
+        #expect(selection.handle(overOverlay, in: window) === overOverlay)
+        #expect(content.hitTestCount == 0)
+        #expect(!scrollModel2.scrolledUp(conversationID))
+        overlay.removeFromSuperview()
+
+        // 4. Nested horizontal NSScrollView inside transcript -> excluded from fast-path while avoiding contentView.hitTest.
+        let nestedScroll = NSScrollView(frame: NSRect(x: 20, y: 100, width: 200, height: 100))
+        doc.addSubview(nestedScroll)
+        let scrollModel3 = ChatScrollModel()
+        let viewport3 = ChatViewport()
+        viewport3.show(conversationID, order: [], model: scrollModel3, rows: [])
+        selection.viewport = viewport3
+        let overNested = try scrollEvent(at: NSPoint(x: 220, y: 150))
+        #expect(selection.handle(overNested, in: window) === overNested)
+        #expect(content.hitTestCount == 0)
+        #expect(!scrollModel3.scrolledUp(conversationID))
+    }
+
     @MainActor private func copyWindow(_ selection: MessageSelection) -> (NSWindow, MessageSelectionReader) {
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 300), styleMask: [.borderless], backing: .buffered, defer: true)

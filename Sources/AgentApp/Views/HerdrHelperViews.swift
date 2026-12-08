@@ -230,8 +230,11 @@ struct HerdrHelperRow: View {
     @ViewBuilder private var sessionTime: some View {
         let start = Date(timeIntervalSince1970: Double(helper.createdMs) / 1000)
         if helper.isWorking && helper.createdMs > 1_000_000_000_000 {
-            TimelineView(.periodic(from: .now, by: 1)) { tick in
-                Text(ActivityCopy.duration(max(0, tick.date.timeIntervalSince(start)), compact: true)).monospacedDigit()
+            LiveDurationText(
+                font: .monospacedSystemFont(ofSize: 10, weight: .regular),
+                alignment: .right
+            ) { now in
+                ActivityCopy.duration(max(0, now.timeIntervalSince(start)), compact: true)
             }
         } else if helper.showingAnswer, let end = helper.reply?.atMs, Double(end) >= Double(helper.createdMs) {
             Text(ActivityCopy.duration((Double(end) - Double(helper.createdMs)) / 1000, compact: true)).monospacedDigit()
@@ -300,23 +303,31 @@ struct NativeThreadDuration: View {
     var body: some View {
         let state = stateOverride ?? thread.state
         if state == "working", thread.createdMs > 0 {
-            // The sidebar, header and task card change seconds on the same session boundary.
-            let start = Date(timeIntervalSince1970: Double(thread.createdMs) / 1000)
-            TimelineView(.periodic(from: start, by: 1)) { tick in
-                caption(state, now: Int64((tick.date.timeIntervalSince1970 * 1000).rounded()))
+            LiveDurationText(
+                font: showsStatus
+                    ? .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+                    : .monospacedSystemFont(ofSize: 10, weight: .regular),
+                alignment: showsStatus ? .left : .right
+            ) { now in
+                Self.captionText(thread: thread, state: state, showsStatus: showsStatus, now: Int64((now.timeIntervalSince1970 * 1000).rounded()))
             }
         } else {
             caption(state, now: nil)
         }
     }
 
-    @ViewBuilder private func caption(_ state: String, now: Int64?) -> some View {
+    private static func captionText(thread: HerdrClient.NativeThread, state: String, showsStatus: Bool, now: Int64?) -> String? {
         let status = showsStatus ? HerdrClient.NativeThread.statusLabel(state) : nil
         if let ms = thread.elapsedMs(nowMs: now, state: state) {
             let elapsed = ActivityCopy.duration(Double(ms) / 1000, compact: true)
-            Text(verbatim: [status, elapsed].compactMap { $0 }.joined(separator: " · "))
-        } else if let status {
-            Text(verbatim: status)
+            return [status, elapsed].compactMap { $0 }.joined(separator: " · ")
+        }
+        return status
+    }
+
+    @ViewBuilder private func caption(_ state: String, now: Int64?) -> some View {
+        if let text = Self.captionText(thread: thread, state: state, showsStatus: showsStatus, now: now) {
+            Text(verbatim: text)
         }
     }
 }

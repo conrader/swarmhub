@@ -133,8 +133,9 @@ struct ChatView: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal).padding(.vertical, 6)
                     .accessibilityIdentifier("chat.quotaFallback")
             }
-            let hasStatusPanel = bot.goal != nil || bot.sampleProfile != nil
-            ScrollViewReader { proxy in
+            // Isolate ScrollView from VStack's sizeThatFits probes so StackLayout gives it the exact remaining frame.
+            Color.clear.overlay {
+                ScrollViewReader { proxy in
                 let _ = viewport.attach(proxy)
                 ScrollView {
                     VStack(spacing: 0) {
@@ -180,21 +181,20 @@ struct ChatView: View {
                         }
                         ChatBottomMarker()
                     }.frame(maxWidth: 720).frame(maxWidth: .infinity).messageSelectionContent(selection).environment(\.chatFolds, folds)
-                }.trackChatViewport(viewport, follow: { !selection.characters.holdsScroll }).background(AppColor.chat)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).trackChatViewport(viewport, follow: { !selection.characters.holdsScroll }).background(AppColor.chat)
                 // ⌘/⇧-click picks rows, ⌘C copies them; another conversation starts with none picked.
                 .messageSelection(selection, viewport: viewport).onChange(of: bot.id) { _, _ in selection.clear(); folds.state.foldAll() }
-                // Opens where it was left; new rows and streaming text follow only at the bottom.
-                // What the person writes with and what waits for them float at the bottom: the transcript passes beneath.
-                .floatingBar(edge: .bottom, backing: AppColor.chat) {
-                    if !hasStatusPanel { bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty) }
-                }
                 .task(id: ChatViewport.PositionKey(id: bot.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
                 .onChange(of: shown.last?.content) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: commands) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { _, new in viewport.observeShownCount(new, for: bot.id, follow: !selection.characters.holdsScroll) }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
+                }
             }
-            if hasStatusPanel { bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty) }
+            Rectangle().fill(AppColor.separator.opacity(0.6)).frame(height: 0.5)
+            bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty)
+                .background(AppColor.chat)
+                .layoutPriority(1)
         }.background(AppColor.chat)
             .environment(\.appStoreRef, store.storeRef)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }

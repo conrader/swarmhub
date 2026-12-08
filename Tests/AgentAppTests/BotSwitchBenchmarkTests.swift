@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 import SwiftUI
 import Testing
@@ -223,10 +224,18 @@ import Testing
         return sorted[idx]
     }
 
-    private static func mountContentWindow(for store: AppStore) -> (host: NSHostingView<AnyView>, window: NSWindow) {
+    private final class CountingHostingView: NSHostingView<AnyView> {
+        var layoutCount = 0
+        override func layout() {
+            layoutCount &+= 1
+            super.layout()
+        }
+    }
+
+    private static func mountContentWindow(for store: AppStore) -> (host: CountingHostingView, window: NSWindow) {
         _ = NSApplication.shared
         let size = CGSize(width: 1280, height: 760)
-        let host = NSHostingView(
+        let host = CountingHostingView(
             rootView: AnyView(
                 ContentView()
                     .environmentObject(store)
@@ -248,6 +257,27 @@ import Testing
         host.layoutSubtreeIfNeeded()
         CATransaction.flush()
         return (host, window)
+    }
+
+    private static func avatarContainerViews(in view: NSView) -> [NSView] {
+        var found: [NSView] = []
+        if String(describing: type(of: view)) == "BotAvatarNSView" {
+            found.append(view)
+        }
+        for child in view.subviews {
+            found.append(contentsOf: avatarContainerViews(in: child))
+        }
+        return found
+    }
+
+    private static func displayDirtySubtree(_ view: NSView) {
+        if view.needsDisplay {
+            view.displayIfNeeded()
+        }
+        view.layer?.displayIfNeeded()
+        for child in view.subviews {
+            displayDirtySubtree(child)
+        }
     }
 
     private static func ready(_ view: NSView, row: UUID) -> Bool {
@@ -567,17 +597,26 @@ import Testing
         let attentionBuildsBefore = store.attentionCache.builds
         let retiredBuildsBefore = store.lookupCaches.retiredServersBuilds
         let codingBuildsBefore = store.lookupCaches.activeCodingBotsBuilds
+        let avatarHosts = Self.avatarContainerViews(in: host)
+        #expect(avatarHosts.count >= 5, "Expected mounted AppKit BotAvatarCanvasHost containers (found \(avatarHosts.count))")
+        #expect(avatarHosts.allSatisfy { $0.subviews.isEmpty }, "Expected pure AppKit BotAvatarNSView leaves with 0 child NSHostingViews")
+        let layoutCountBefore = host.layoutCount
+        let drawsBefore = BotAvatarClock.shared.stats.draws
 
-        // 1. 48 clock ticks (2s @ 24Hz) must isolate canvas redraws without dirtying parent views or rebuilding attention.
+        // 1. 48 clock ticks (2s @ 24Hz) must redraw via pure AppKit display without triggering NSWindow/NSHostingView layout.
         var clockTickMs: [Double] = []
         for _ in 0..<48 {
             let t0 = CACurrentMediaTime()
             BotAvatarClock.shared.advanceFrameForTesting()
+            #expect(!host.needsLayout, "BotAvatarClock tick must never dirty root NSHostingView needsLayout")
+            Self.displayDirtySubtree(host)
             window.displayIfNeeded()
             host.layoutSubtreeIfNeeded()
             CATransaction.flush()
             clockTickMs.append((CACurrentMediaTime() - t0) * 1000)
         }
+        let avatarLayoutDelta = host.layoutCount - layoutCountBefore
+        let avatarDrawsDelta = BotAvatarClock.shared.stats.draws - drawsBefore
 
         // 2. 20 background presence token/cost polls + focus clears must not trigger attention rebuilds or layout spikes.
         var pollTickMs: [Double] = []
@@ -630,6 +669,8 @@ import Testing
                      attentionDelta, retiredDelta, codingDelta))
 
         if ProcessInfo.processInfo.environment["SWARM_BENCHMARK_NO_ASSERT"] != "1" {
+            #expect(avatarLayoutDelta == 0, "Expected 0 NSWindow/NSHostingView layout passes across 48 avatar ticks (delta=\(avatarLayoutDelta))")
+            #expect(avatarDrawsDelta > 0, "Expected AppKit avatar NSViews to draw on clock ticks (drawsDelta=\(avatarDrawsDelta))")
             #expect(attentionDelta == 0, "Idle avatar ticks and token/focus polls should not rebuild attention snapshot (delta=\(attentionDelta))")
             #expect(retiredDelta == 0, "retiredHerdrServers cache should hit with no Settings changes (delta=\(retiredDelta))")
             #expect(codingDelta == 0, "activeCodingBots cache should hit while herdrHelpers did not change (delta=\(codingDelta))")
@@ -638,6 +679,52 @@ import Testing
             #expect(pollP50 < 10.0, "Idle poll tick p50 \(pollP50)ms exceeded 10ms budget")
             #expect(pollP95 < 20.0, "Idle poll tick p95 \(pollP95)ms exceeded 20ms budget")
         }
+    }
+
+    @Test func applyServerCardsRepeatPollIsZeroParseAndSubMillisecond() {
+        let (store, _, _) = Self.makeHeavyFixtureStore()
+        let server = store.herdrServer(for: store.bots[0])
+        var cards: [HerdrServerCard] = []
+        var nextID = 1
+        for bot in store.bots {
+            let botID = bot.id.uuidString.lowercased()
+            for row in bot.messages where row.role == .assistant {
+                guard let journalStr = row.metadata["herdrJournal"]?.split(separator: ":").last,
+                      let journal = Int(journalStr),
+                      row.content.contains("```choices") else { continue }
+                cards.append(HerdrServerCard(
+                    id: nextID,
+                    bot: botID,
+                    journal: journal,
+                    card: 0,
+                    state: "withdrawn",
+                    reason: "Withdrawn",
+                    note: "done",
+                    askedMs: 1_765_000_000_000,
+                    question: "Should \(bot.name) proceed?",
+                    options: ["Proceed", "Hold"]
+                ))
+                nextID += 1
+            }
+        }
+        #expect(cards.count >= 50)
+        #expect(store.applyServerCards(cards, on: server))
+
+        let evalsBefore = store.lookupCaches.serverCardsEvaluations
+        let parsesBefore = ChoiceLifecycle.cardParseCount
+        var repeatMs: [Double] = []
+        for _ in 0..<20 {
+            let t0 = CACurrentMediaTime()
+            let changed = store.applyServerCards(cards, on: server)
+            repeatMs.append((CACurrentMediaTime() - t0) * 1000)
+            #expect(!changed)
+        }
+        let maxMs = repeatMs.max() ?? 0
+        let p50Ms = Self.percentile(repeatMs.sorted(), 0.50)
+        print(String(format: "ApplyServerCardsRepeatPollBenchmark cards=%d: p50=%.4fms max=%.4fms", cards.count, p50Ms, maxMs))
+        #expect(store.lookupCaches.serverCardsEvaluations == evalsBefore, "Repeat poll with identical cards must short-circuit in O(1)")
+        #expect(ChoiceLifecycle.cardParseCount == parsesBefore, "Repeat poll with identical cards must perform 0 markdown parses")
+        #expect(maxMs < 0.5, "Repeat poll took \(maxMs)ms, expected <0.5ms")
     }
 
     @Test func postSwitchExpansionMeetsFrameSpikeBudget() async throws {
@@ -721,5 +808,26 @@ import Testing
             #expect(postP95 < 160.0, "Post-switch expansion frame p95 \(postP95)ms exceeded 160ms budget")
             #expect(postMax < 300.0, "Post-switch expansion max single-frame spike \(postMax)ms exceeded 300ms budget")
         }
+    }
+
+    @MainActor @Test func liveDurationTickerSwitchesCadenceAndRefreshesOnVisibilityChange() {
+        let visibility = PassthroughSubject<Bool, Never>()
+        let ticker = LiveDurationTicker(visible: visibility.eraseToAnyPublisher(), initialInFront: false)
+        var ticks = 0
+        let token = NSObject()
+        ticker.add(ObjectIdentifier(token)) { _ in ticks += 1 }
+        #expect(ticker.timerInterval == 60)
+        #expect(ticks == 0)
+
+        visibility.send(true)
+        #expect(ticker.timerInterval == 1)
+        #expect(ticks == 1)
+
+        visibility.send(false)
+        #expect(ticker.timerInterval == 60)
+        #expect(ticks == 1)
+
+        ticker.remove(ObjectIdentifier(token))
+        #expect(ticker.timerInterval == 0)
     }
 }

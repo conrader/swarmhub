@@ -562,10 +562,21 @@ struct ClosedChoiceReason: View {
     let closure: ChoiceClosure
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            Label(closure.reason(now: context.date), systemImage: "clock.badge.xmark")
-                .font(.caption).foregroundStyle(.secondary)
+        Group {
+            if case .outOfDate = closure {
+                // Only `.outOfDate` depends on current time; align all out-of-date cards to one shared minute boundary.
+                TimelineView(.periodic(from: Date(timeIntervalSinceReferenceDate: 0), by: 60)) { context in
+                    label(now: context.date)
+                }
+            } else {
+                label(now: .now)
+            }
         }.accessibilityIdentifier("choice.closed")
+    }
+
+    private func label(now: Date) -> some View {
+        Label(closure.reason(now: now), systemImage: "clock.badge.xmark")
+            .font(.caption).foregroundStyle(.secondary)
     }
 }
 

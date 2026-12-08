@@ -70,10 +70,15 @@ extension AppStore {
             bot.objectWillChange.send()
         }
         let targetConversation: any Conversation = group as (any Conversation)? ?? bot
+        var invalidateCardsOnFlush = false
         let buffer = TurnTextBuffer { [weak self] orderChanged in
             if orderChanged { _ = self?.reconcileUncertainSteers(in: targetConversation) }
             if let group { group.objectWillChange.send() } else { bot.objectWillChange.send() }
             if orderChanged { self?.objectWillChange.send() }
+            if invalidateCardsOnFlush {
+                invalidateCardsOnFlush = false
+                self?.lookupCaches.invalidateServerCards()
+            }
         }
         turns.textBuffers[bufferID] = buffer
         defer { buffer.flush(); turns.textBuffers.removeValue(forKey: bufferID) }
@@ -84,8 +89,10 @@ extension AppStore {
             // Herdr emits the journal IDs just before its final snapshot. An intervening save
             // must not mark a draft as already containing the final journal text.
             let savedSnapshot = finalJournal != nil
+            var pendingJournalCardInvalidation = false
             if case .replace = event, let ids = finalJournal {
                 assistant.metadata["herdrJournal"] = ids
+                pendingJournalCardInvalidation = true
                 finalJournal = nil
             }
             var continued = false
@@ -102,6 +109,7 @@ extension AppStore {
                     autosaveIfDue()
                     continue
                 case .replace(let text) where earlierParts.isEmpty:
+                    if pendingJournalCardInvalidation { invalidateCardsOnFlush = true }
                     buffer.receive(text, replacing: true, row: row, at: now())
                     autosaveIfDue()
                     continue
@@ -176,6 +184,7 @@ extension AppStore {
                     TurnReplyText.keepProseTogether(previous, row)
                 }
                 row.lastTextAt = row.content.isEmpty ? nil : now()
+                if pendingJournalCardInvalidation { lookupCaches.invalidateServerCards() }
                 chatChanged(); autosaveIfDue()
                 // Like the buffer: a row that starts or stops counting for the sidebar's date may reorder it.
                 if !continued, dated.row === row, dated.was != row.contributesToSidebarDate { objectWillChange.send() }
@@ -237,7 +246,10 @@ extension AppStore {
                 }
             case .runActivity(let seconds, let tools): activitySummary = (seconds, tools)
             case .completed:
-                if let finalJournal { assistant.metadata["herdrJournal"] = finalJournal }
+                if let finalJournal {
+                    assistant.metadata["herdrJournal"] = finalJournal
+                    lookupCaches.invalidateServerCards()
+                }
                 completed = true
             case .failed(let value): failure = value
             }
