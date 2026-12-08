@@ -34,19 +34,23 @@ struct MarkdownContent: View {
                     if let run = rendered.run { CodeBlock(code: body, run: run) }
                 case .choices(let prompt, let options, _, let recommended):
                     let key = "picked.\(index)"
-                    let status = actionTarget.map { store.choiceStatus(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
-                    let closed = index >= 0 ? actionTarget.flatMap { store.choiceClosure(message, target: $0, key: key) } : nil
-                    ChoicesCard(prompt: prompt, promptRun: rendered.run, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: status?.picked ?? message.metadata[key],
-                                enabled: index >= 0 && status?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget, updates: updates)),
-                                closed: closed, askAgain: actionTarget.flatMap { target -> (() -> Void)? in store.askedChoiceAgain(message, target: target, key: key) ? nil : { store.askChoiceAgain(target: target, source: message, key: key, question: ChoiceLifecycle.questions(in: message.content)[key] ?? prompt) } }) { answer in
+                    let state = actionTarget.map { store.choiceState(message, target: $0, key: key, binary: ChoiceReply.isYesNo(options)) }
+                    let picked = state?.picked ?? message.metadata[key]
+                    let closed = index >= 0 ? state?.closed : nil
+                    let canAskAgain = picked == nil && closed?.asksAgain == true
+                    ChoicesCard(prompt: prompt, promptRun: rendered.run, options: options.map { ChatChoiceOption(label: $0, reply: $0) }, picked: picked,
+                                enabled: index >= 0 && state?.enabled == true, recommended: ChoiceFallback.marked(recommended, serverLevel: store.serverLevel(actionTarget, updates: updates)),
+                                closed: closed, askAgain: canAskAgain ? actionTarget.flatMap { target -> (() -> Void)? in store.askedChoiceAgain(message, target: target, key: key) ? nil : { store.askChoiceAgain(target: target, source: message, key: key, question: ChoiceLifecycle.questions(in: message.content)[key] ?? prompt) } } : nil) { answer in
                         guard let actionTarget else { return }
                         store.performCardAction(target: actionTarget, sourceID: message.id, index: index,
                                                 expected: block, choice: answer, shownContent: shownContent)
                     }
                 case .multiChoices(let prompt, let options):
-                    MultipleChoiceCard(prompt: prompt, promptRun: rendered.run, options: options, picked: message.metadata["picked.\(index)"],
-                        enabled: index >= 0 && actionTarget.map { store.choiceStatus(message, target: $0, key: "picked.\(index)", binary: false).enabled } == true,
-                        closed: index >= 0 ? actionTarget.flatMap { store.choiceClosure(message, target: $0, key: "picked.\(index)") } : nil) { answer in
+                    let key = "picked.\(index)"
+                    let state = index >= 0 ? actionTarget.map { store.choiceState(message, target: $0, key: key, binary: false) } : nil
+                    MultipleChoiceCard(prompt: prompt, promptRun: rendered.run, options: options, picked: message.metadata[key],
+                        enabled: state?.enabled == true,
+                        closed: state?.closed) { answer in
                         guard let actionTarget else { return }
                         store.performCardAction(target: actionTarget, sourceID: message.id, index: index, expected: block, choice: answer, shownContent: shownContent)
                     }.id(options)

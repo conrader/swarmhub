@@ -20,6 +20,7 @@ enum UserBubbleAppearance {
 
 struct MessageView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.deferTranscriptTextViews) private var deferTextViews
     @AppStorage("accent") private var accent = AppTheme.defaultAccent
     @ObservedObject var message: ChatMessage
     let repliedMessage: ChatMessage?
@@ -35,6 +36,7 @@ struct MessageView: View {
     @State private var showingReactions = false
     @State private var hoveringQuote = false
     @State private var hoveringJump = false
+    @State private var hoverUpgrade = false
     static let tapbacks = ["👍", "❤️", "😂", "‼️", "?"]
     /// Set on the reply that opens a run of the bot's rows: its face and name go above it, in its colour.
     var author: Bot? = nil
@@ -53,7 +55,10 @@ struct MessageView: View {
     }
 
     var body: some View {
-        row.task(id: message.id) {
+        row
+            .environment(\.deferTranscriptTextViews, deferTextViews && !hoverUpgrade)
+            .onHover { if $0 && deferTextViews && !hoverUpgrade { hoverUpgrade = true } }
+            .task(id: message.id) {
             // A reply read from the team history links the files its turn published by their paths on the bot's
             // machine. Fetch those publications once, so the links open them and the images show.
             guard case .bot(let botID)? = actionTarget, message.publishedResults?.files.isEmpty != false,
@@ -64,7 +69,8 @@ struct MessageView: View {
     }
 
     private var row: some View {
-        let canSendAsNext = store.canSendAsNextMessage(message)
+        let knownConversation: (any Conversation)? = actionTarget.flatMap { store.actionConversation($0)?.1 } ?? reviewBot
+        let canSendAsNext = store.canSendAsNextMessage(message, in: knownConversation)
         let showsLiveDelivery = store.deliveryStatusLine(for: message, now: store.now()) != nil
         let showsQueue = message.isQueuedUserMessage && !message.isSteer && !message.isCorrection
         return HStack(alignment: .top, spacing: 0) {

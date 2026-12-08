@@ -5,6 +5,7 @@ struct ChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.compactWorkspace) private var compact
     @EnvironmentObject private var store: AppStore; @ObservedObject var bot: Bot; @State private var draft: String
+    @State private var activeBotID: UUID
     @State private var headerWidth: CGFloat = .infinity
     private var intake: AttachmentIntake { store.attachmentIntake(for: bot.id) }
     @StateObject private var viewport = ChatViewport()
@@ -20,24 +21,34 @@ struct ChatView: View {
     init(bot: Bot, initialDraft: String = "", unfolded: Set<UUID> = []) {
         self.bot = bot
         _draft = State(initialValue: initialDraft)
+        _activeBotID = State(initialValue: bot.id)
         _folds = StateObject(wrappedValue: ChatFolds(open: unfolded))
     }
     private var jumpToLatest: JumpToLatestButton {
         JumpToLatestButton(scroll: store.chatScroll, conversationID: bot.id, hasLater: viewport.hasLater, action: viewport.latest)
     }
 
+    private static func splitRequests(
+        _ requests: [HerdrCreationProposal],
+        page: ArraySlice<ChatMessage>
+    ) -> ([UUID?: [HerdrCreationProposal]], [HerdrCreationProposal]) {
+        guard !requests.isEmpty else { return ([:], []) }
+        let pageIDs = Set(page.map(\.id))
+        let inlineRequests = Dictionary(grouping: requests, by: \.messageID)
+        let otherRequests = requests.filter { $0.messageID.map(pageIDs.contains) != true }
+        return (inlineRequests, otherRequests)
+    }
+
     var body: some View {
         let queue = bot.transcriptCache.projection(bot.messages, revision: bot.historyRevision)
         let shown = queue.transcript
-        let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown)
+        let _ = viewport.show(bot.id, order: queue.order, model: store.chatScroll, rows: shown, revision: bot.historyRevision)
         let commands = store.approvals(for: bot, in: nil, inboxes: approvalInboxes)
-        let page = shown[viewport.range]
-        let pageIDs = Set(page.map(\.id))
+        let page = shown[viewport.mountedRange.clamped(to: 0..<shown.count)]
         let requests = store.pendingHerdrBots(for: bot)
-        let inlineRequests = Dictionary(grouping: requests, by: \.messageID)
-        let otherRequests = requests.filter { $0.messageID.map(pageIDs.contains) != true }
+        let (inlineRequests, otherRequests) = Self.splitRequests(requests, page: page)
         let appStore = store, botName = bot.name
-        let _ = selection.show(rows: shown, order: queue.order, conversation: bot.id, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: botName) }
+        let _ = selection.show(rows: shown, order: queue.order, conversation: bot.id, revision: bot.historyRevision, body: appStore.transcriptBody) { appStore.copiedMessage($0, botName: botName) }
         let coding = store.hasActiveCodingAgent(bot)
         let answering = store.isAnswering(bot)
         let session = store.herdrTerminalSession(for: bot)
@@ -140,9 +151,11 @@ struct ChatView: View {
                             }.buttonStyle(.bordered).help("Edit the example changes or send them as written.")
                         }
                         let openers = Self.openers(page)
-                        let answers = Self.answerByQuestionID(shown)
+                        let answers = Self.answerMap(cached: queue.answerByQuestionID, tail: shown.suffix(4))
                         let awaitingAnswerIDs = Self.awaitingAnswerIDs(shown)
                         if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
+                        let deferOlder = viewport.deferNonTailTextViews
+                        let lastShownID = shown.last?.id
                         ForEach(page) { message in
                             MessageView(message: message, repliedMessage: message.replyToID.flatMap { id in queue.byID[id] },
                                         answerMessage: message.role == .user ? answers[message.id] : nil,
@@ -152,6 +165,7 @@ struct ChatView: View {
                                         actionTarget: .bot(botID: bot.id), reply: { store.replyTo = message }, author: author(of: message, openers: openers),
                                         reviewBot: bot, proposals: inlineRequests[message.id] ?? []).id(message.id).chatRow(message.id)
                                 .selectableMessage(message.id, in: selection)
+                                .environment(\.deferTranscriptTextViews, deferOlder && message.id != lastShownID)
                         }
                         if viewport.hasLater { HistoryPageButton(earlier: false, action: viewport.later) }
                         if bot.backend == .herdr, !bot.isReadOnlyArchive, !viewport.hasLater {
@@ -168,16 +182,22 @@ struct ChatView: View {
                 .floatingBar(edge: .bottom, backing: AppColor.chat) {
                     if !hasStatusPanel { bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty) }
                 }
-                .task(id: viewport.revision) { await viewport.position(proxy: proxy) }
-                .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
-                .onChange(of: commands) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
-                .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }
+                .task(id: ChatViewport.PositionKey(id: bot.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
+                .onChange(of: shown.last?.content) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .onChange(of: commands) { _, _ in if activeBotID == bot.id, !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
+                .onChange(of: shown.count) { _, new in viewport.observeShownCount(new, for: bot.id, follow: !selection.characters.holdsScroll) }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
             }
             if hasStatusPanel { bottomBar(queue: queue, otherRequests: otherRequests, hasCommands: !commands.isEmpty) }
         }.background(AppColor.chat)
             .sheet(item: $terminal) { target in HerdrTerminalSheet(bot: bot, agent: target.agent, title: target.title) }
-            .onChange(of: bot.id) { _, _ in terminal = nil; highlightedMessageID = nil }
+            .onChange(of: bot.id) { _, next in
+                activeBotID = next
+                let nextDraft = store.drafts.text(for: next)
+                if draft != nextDraft { draft = nextDraft }
+                terminal = nil
+                highlightedMessageID = nil
+            }
             .task(id: highlightedMessageID) {
                 guard highlightedMessageID != nil else { return }
                 try? await Task.sleep(for: .milliseconds(1200))
@@ -206,6 +226,7 @@ struct ChatView: View {
                 if bot.backend == .herdr, store.launchWorkEnabled { store.herdrChatReturned(bot) }
             }
             .onChange(of: draft) { _, value in
+                guard activeBotID == bot.id else { return }
                 store.drafts.set(value, for: bot.id)
                 if store.turns.bursts[bot.id] != nil {
                     let hasInput = !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !intake.items.isEmpty || intake.isReading
@@ -284,6 +305,17 @@ struct ChatView: View {
             map[questionID] = message
         }
         return map
+    }
+
+    /// Reuses the cached map and overlays any late `replyToID` assigned in place on recent tail turns.
+    static func answerMap(cached: [UUID: ChatMessage], tail: ArraySlice<ChatMessage>) -> [UUID: ChatMessage] {
+        var extra: [UUID: ChatMessage]?
+        for message in tail where message.role == .assistant {
+            guard let questionID = message.replyToID, cached[questionID] == nil else { continue }
+            if extra == nil { extra = cached }
+            if extra?[questionID] == nil { extra?[questionID] = message }
+        }
+        return extra ?? cached
     }
 
     /// User message IDs strictly after the latest assistant reply (excluding old pre-migration messages).

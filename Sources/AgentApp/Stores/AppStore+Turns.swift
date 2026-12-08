@@ -62,7 +62,7 @@ extension AppStore {
         // What the agent's server says the turn is waiting for; it goes with the reply into each new part.
         var agentStatus: String?
         let bufferID = group == nil ? bot.id : assistant.id
-        if group == nil { liveSteps.removeValue(forKey: bot.id) }
+        if group == nil, liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
         // A token, tool or status event redraws the chat it changed (and, in a group, the member's sidebar row), not
         // every view of the store; the reply row publishes its own properties.
         func chatChanged() {
@@ -208,7 +208,7 @@ extension AppStore {
             case .steps(let steps):
                 if group == nil {
                     if steps.isEmpty {
-                        liveSteps.removeValue(forKey: bot.id)
+                        if liveSteps[bot.id] != nil { liveSteps.removeValue(forKey: bot.id) }
                     } else {
                         liveSteps[bot.id] = steps
                     }

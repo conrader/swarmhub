@@ -99,7 +99,7 @@ struct ContentView: View {
                     }.id(helper).frame(minWidth: ChromeMetrics.chatWidthWithInspector)
                         .rightColumn(isPresented: detailsVisible, expandable: store.inspectorTerminal != nil) { inspector { InfoPanel(bot: bot) } }
                 } else if let bot = store.selectedBot {
-                    ChatView(bot: bot, initialDraft: store.drafts.text(for: bot.id)).id(bot.id).frame(minWidth: ChromeMetrics.chatWidthWithInspector).rightColumn(isPresented: detailsVisible, expandable: store.inspectorTerminal != nil) { inspector { InfoPanel(bot: bot) } }
+                    ChatView(bot: bot, initialDraft: store.drafts.text(for: bot.id)).frame(minWidth: ChromeMetrics.chatWidthWithInspector).rightColumn(isPresented: detailsVisible, expandable: store.inspectorTerminal != nil) { inspector { InfoPanel(bot: bot) } }
                 } else {
                     SetupEmptyState()
                         .overlay(alignment: .topLeading) {

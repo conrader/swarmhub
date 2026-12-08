@@ -53,7 +53,7 @@ struct GroupChatView: View {
                         }
                         if group.messages.isEmpty { Text("Message everyone, or address one bot with @name.").font(.caption).foregroundStyle(.secondary).padding(.vertical, 12) }
                         if viewport.hasEarlier { HistoryPageButton(earlier: true, action: viewport.earlier) }
-                        ForEach(shown[viewport.range]) { message in
+                        ForEach(shown[viewport.mountedRange.clamped(to: 0..<shown.count)]) { message in
                             GroupMessageRow(message: message, author: message.authorID.flatMap { id in store.bots.first { $0.id == id } },
                                             repliedMessage: message.replyToID.flatMap { id in group.messages.first { $0.id == id } }, groupID: group.id).id(message.id).chatRow(message.id)
                                 .selectableMessage(message.id, in: selection)
@@ -102,7 +102,7 @@ struct GroupChatView: View {
                     .frame(maxWidth: .infinity).glassGroup(spacing: 4)
                 }
                 .task(id: store.scrollTarget) { await viewport.reveal(store.scrollTarget, in: store) }
-                .task(id: viewport.revision) { await viewport.position(proxy: proxy) }
+                .task(id: ChatViewport.PositionKey(id: group.id, revision: viewport.revision)) { await viewport.position(proxy: proxy) }
                 .onChange(of: shown.last?.content) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: commands) { _, _ in if !selection.characters.holdsScroll { viewport.grew(proxy: proxy) } }
                 .onChange(of: shown.count) { old, new in viewport.arrived(new - old, follow: !selection.characters.holdsScroll) }

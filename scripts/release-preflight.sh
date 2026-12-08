@@ -35,7 +35,7 @@ wanted() { [[ "$SKIP" != *",$1,"* ]] || { skip "$1: left out by SWARMHUB_PREFLIG
 # The first line of a build log that says what went wrong, for a one-line failure.
 first_error() {
   local line
-  line="$(grep -m1 -E 'error(\[E[0-9]+\])?:|^ERROR|^fatal|panicked at' "$1")" || line="$(tail -n 1 "$1")"
+  line="$(grep -m1 -E 'error(\[E[0-9]+\])?:|^ERROR|^fatal|panicked at|Expectation failed:|✘' "$1")" || line="$(tail -n 1 "$1")"
   printf '%s' "${line:0:300}"
 }
 plist() { python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get(sys.argv[2],""))' "$@"; }
@@ -247,6 +247,13 @@ if wanted swift; then
     # shellcheck disable=SC2086
     if swift build $SWIFT_ARGS ${SWARMHUB_PREFLIGHT_SWIFT_FLAGS:-} > "$LOGS/swift.log" 2>&1; then
       ok "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS}"
+      # Gate releases on UI snappiness (bot switch, sidebar scroll, typing isolation, live ticks).
+      # shellcheck disable=SC2086
+      if swift test $SWIFT_ARGS ${SWARMHUB_PREFLIGHT_SWIFT_FLAGS:-} --no-parallel --filter BotSwitchBenchmarkTests > "$LOGS/swift-bench.log" 2>&1; then
+        ok "swift: BotSwitchBenchmarkTests"
+      else
+        fail "swift: BotSwitchBenchmarkTests failed: $(first_error "$LOGS/swift-bench.log")"
+      fi
     else
       fail "swift: swift build${SWIFT_ARGS:+ $SWIFT_ARGS} failed: $(first_error "$LOGS/swift.log")"
     fi

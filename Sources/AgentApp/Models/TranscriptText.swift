@@ -194,7 +194,14 @@ struct TranscriptText {
     }
 
     static func inline(_ source: String) -> AttributedString {
-        (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(source)
+        // CommonMark inline spans and autolinks only exist when one of these ASCII trigger bytes is present.
+        let hasInlineSyntax = source.utf8.contains { byte in
+            byte == 0x2A /* * */ || byte == 0x5F /* _ */ || byte == 0x60 /* ` */ ||
+            byte == 0x5B /* [ */ || byte == 0x7E /* ~ */ || byte == 0x5C /* \ */ ||
+            byte == 0x3C /* < */ || byte == 0x26 /* & */ || byte == 0x3A /* : */
+        }
+        if !hasInlineSyntax { return AttributedString(source) }
+        return (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(source)
     }
 
     @discardableResult private mutating func append(_ value: AttributedString, separator: String = "\n\n") -> Run {

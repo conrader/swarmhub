@@ -30,14 +30,13 @@ enum SidebarChat: Identifiable {
 
     /// Setup notices, empty streaming placeholders and drafts are not sent messages.
     func latestMessageDate(archive: ArchivedMessage?) -> Date {
-        var latest = archive?.timestamp ?? .distantPast
-        // Start at the end so older messages need only a date comparison while a reply is streaming.
-        for messages in messageLists {
-            for message in messages.reversed() where message.transcriptDate > latest && message.contributesToSidebarDate {
-                latest = message.transcriptDate
-            }
+        let cachedDate: Date = switch self {
+        case .bot(let bot):
+            bot.transcriptCache.latestSidebarDate(bot.messages, revision: bot.historyRevision)
+        case .group(let group):
+            group.transcriptCache.latestSidebarDate(group.messages, revision: group.historyRevision)
         }
-        return latest
+        return max(archive?.timestamp ?? .distantPast, cachedDate)
     }
 }
 
@@ -73,14 +72,14 @@ extension AppStore {
         let window = NSApp?.keyWindow
         let switching = openHerdrHelper != nil || openConversation?.id != chat.id
         let leaving = switching ? window?.firstResponder as? NSTextView : nil
-        helperComposerFocus = nil
+        if helperComposerFocus != nil { helperComposerFocus = nil }
         open(chat)
         if case .bot(let bot) = chat, bot.isReadOnlyArchive {
             composerKeyboard.cancel()
-            composerFocus = nil
+            if composerFocus != nil { composerFocus = nil }
         } else {
             let id = chat.id
-            composerFocus = id
+            if composerFocus != id { composerFocus = id }
             composerKeyboard.begin(in: window, leavingEditor: leaving) { [weak self] in self?.openConversation?.id == id && self?.openHerdrHelper == nil }
         }
     }

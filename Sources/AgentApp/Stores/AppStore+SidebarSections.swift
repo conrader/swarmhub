@@ -12,7 +12,34 @@ extension AppStore {
     }
 
     var sidebarLayout: SidebarLayout {
-        SidebarLayout.make(chats: showsSampleTeam ? unhiddenChats : sidebarChats, organisation: sidebar)
+        var hasher = Hasher()
+        hasher.combine(bots.count)
+        for bot in bots {
+            hasher.combine(bot.id)
+            hasher.combine(bot.isHidden)
+            hasher.combine(bot.historyRevision)
+            hasher.combine(bot.isDemo)
+            hasher.combine(bot.backend)
+            hasher.combine(bot.sampleRole)
+            hasher.combine(bot.isReadOnlyArchive)
+            hasher.combine(bot.transcriptCache.latestSidebarDate(bot.messages, revision: bot.historyRevision))
+            hasher.combine(grokHistory.newestVisible(for: bot.id)?.dedupeKey)
+        }
+        hasher.combine(groups.count)
+        for group in groups {
+            hasher.combine(group.id)
+            hasher.combine(group.isHidden)
+            hasher.combine(group.historyRevision)
+            hasher.combine(group.transcriptCache.latestSidebarDate(group.messages, revision: group.historyRevision))
+            hasher.combine(grokHistory.newestVisible(for: group.id)?.dedupeKey)
+        }
+        let key = hasher.finalize()
+        if let cached = lookupCaches.sidebarLayoutCache, cached.key == key, cached.organisation == sidebar {
+            return cached.layout
+        }
+        let built = SidebarLayout.make(chats: showsSampleTeam ? unhiddenChats : sidebarChats, organisation: sidebar)
+        lookupCaches.sidebarLayoutCache = (key, sidebar, built)
+        return built
     }
 
     func isPinned(_ chat: UUID) -> Bool { sidebar.pinned.contains(chat) }

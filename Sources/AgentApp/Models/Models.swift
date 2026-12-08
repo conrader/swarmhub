@@ -55,11 +55,14 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
         if let savedCache { return savedCache }
         let fresh = Saved(self); savedCache = fresh; return fresh
     }
+    /// Monotonically incremented whenever content, metadata, attachments, turnState, or continuedAt changes in place.
+    private(set) var contentRevision: Int = 0
     let id: UUID; let role: MessageRole; @Published var content: String {
         didSet {
             savedCache = nil
             renderedReply = nil
             cachedUserText = nil
+            contentRevision &+= 1
             mediaDidChange.send()
             if role != .user, attachments.isEmpty,
                SilentReply.isSilent(oldValue) != isSilent || metadata[TurnWaitCopy.key] == "line" {
@@ -75,7 +78,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     var cachedUserText: TranscriptText?
     let createdAt: Date
     /// First output after a delivered steer when this row reused an empty placeholder.
-    var continuedAt: Date? { didSet { savedCache = nil } }
+    var continuedAt: Date? { didSet { savedCache = nil; contentRevision &+= 1 } }
     private(set) var historyPlacement: Date?
     var transcriptDate: Date { continuedAt ?? historyPlacement ?? createdAt }
     /// The end of streaming renders the reply in full once more (its choices are inferred then).
@@ -84,6 +87,7 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     @Published var metadata: [String: String] {
         didSet {
             savedCache = nil
+            contentRevision &+= 1
             historyPlacement = TranscriptHistory.placement(in: metadata)
             if oldValue[TurnWaitCopy.key] != metadata[TurnWaitCopy.key] { structureDidChange.send() }
         }
@@ -93,14 +97,15 @@ final class ChatMessage: ObservableObject, Identifiable, Codable {
     var attachments: [ChatAttachment] {
         didSet {
             savedCache = nil
+            contentRevision &+= 1
             mediaDidChange.send()
             if oldValue.isEmpty != attachments.isEmpty { structureDidChange.send() }
         }
     }
     /// Group chats: the bot that wrote an assistant message (nil = the user, or a one-bot chat).
-    var authorID: UUID? { didSet { savedCache = nil } }
+    var authorID: UUID? { didSet { savedCache = nil; contentRevision &+= 1 } }
     /// P16: the state of the turn whose reply this row holds (nil = written before P16); encoded only when set.
-    @Published var turnState: TurnState? { didSet { savedCache = nil } }
+    @Published var turnState: TurnState? { didSet { savedCache = nil; contentRevision &+= 1 } }
     @Published var runSummary: RunSummary? { didSet { savedCache = nil } }
     @Published var checkingSavedReply = false
     var commandReview: HerdrClient.Approval.Reviewer? { didSet { savedCache = nil } }

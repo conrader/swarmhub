@@ -75,11 +75,13 @@ struct SidebarView: View {
             }.padding(.horizontal, SidebarMetrics.listInset).padding(.vertical, 4)
             ReviewUpdatesButton()
             let layout = store.sidebarLayout
-            let roots = Dictionary(grouping: store.herdrHelpers.keys.filter { $0.source == nil && store.herdrHelpers[$0]?.hasSidebarSessions == true }, by: \.botID)
+            let roots: [UUID: [HerdrHelperParent]] = store.herdrHelpers.isEmpty
+                ? [:]
+                : Dictionary(grouping: store.herdrHelpers.keys.filter { $0.source == nil && store.herdrHelpers[$0]?.hasSidebarSessions == true }, by: \.botID)
             SidebarSessionScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if !layout.pinned.isEmpty {
-                        let sessions = Dictionary(uniqueKeysWithValues: layout.pinned.compactMap { chat -> (UUID, [SidebarSessionGroup])? in
+                        let sessions: [UUID: [SidebarSessionGroup]] = roots.isEmpty ? [:] : Dictionary(uniqueKeysWithValues: layout.pinned.compactMap { chat -> (UUID, [SidebarSessionGroup])? in
                             guard case .bot(let bot) = chat, let parents = roots[bot.id] else { return nil }
                             let groups = store.sidebarSessionGroups(for: bot, roots: parents)
                             return groups.isEmpty ? nil : (bot.id, groups)
@@ -105,7 +107,7 @@ struct SidebarView: View {
                             if bucket.showsHeader && bucket.chats.isEmpty { SidebarEmptySectionLine() }
                             ForEach(bucket.chats) { chat in
                                 switch chat {
-                                case .bot(let bot): row(bot, groups: store.sidebarSessionGroups(for: bot, roots: roots[bot.id] ?? []))
+                                case .bot(let bot): row(bot, groups: roots[bot.id].map { store.sidebarSessionGroups(for: bot, roots: $0) } ?? [])
                                 case .group(let group): GroupRow(group: group, drafts: store.drafts, botToDelete: $groupToDelete, askNewSection: { sectionPrompt = .new($0) })
                                 }
                             }
@@ -121,7 +123,7 @@ struct SidebarView: View {
                         }.buttonStyle(.plain).padding(.top, 6)
                     }
                     if store.showingHiddenBots {
-                        ForEach(store.hiddenChatBots) { bot in row(bot, groups: store.sidebarSessionGroups(for: bot, roots: roots[bot.id] ?? [])) }
+                        ForEach(store.hiddenChatBots) { bot in row(bot, groups: roots[bot.id].map { store.sidebarSessionGroups(for: bot, roots: $0) } ?? []) }
                         ForEach(store.groups.filter(\.isHidden)) { group in GroupRow(group: group, drafts: store.drafts, botToDelete: $groupToDelete, askNewSection: { sectionPrompt = .new($0) }) }
                     }
                 }.padding(.horizontal, SidebarMetrics.listInset).padding(.top, 4)

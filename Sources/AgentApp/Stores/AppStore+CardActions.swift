@@ -102,18 +102,26 @@ extension AppStore {
     /// with several cards needs a block key to identify which one it answered.
     func choiceStatus(_ source: ChatMessage, target: ConversationActionTarget, key: String,
                       binary: Bool) -> (picked: String?, enabled: Bool) {
+        let state = choiceState(source, target: target, key: key, binary: binary)
+        return (state.picked, state.enabled)
+    }
+
+    /// Combined choice status and closure in one lookup so views don't compute closure twice per card.
+    func choiceState(_ source: ChatMessage, target: ConversationActionTarget, key: String,
+                     binary: Bool) -> (picked: String?, enabled: Bool, closed: ChoiceClosure?) {
         let picked = source.metadata[key]
-        guard picked == nil, let (bot, conversation) = actionConversation(target),
+        if picked != nil { return (picked, false, .answered) }
+        guard let (bot, conversation) = actionConversation(target),
               storeRestoreOffer == nil, !bot.isReadOnlyArchive, source.role == .assistant,
-              (!source.isStreaming && (source.turnState == nil || source.turnState == .finished)) || runningTurns.values.contains { $0.conversation === conversation && $0.botID == bot.id && $0.assistant === source && !$0.stopping && source.isStreaming },
+              (!source.isStreaming && (source.turnState == nil || source.turnState == .finished)) || runningTurns.values.contains(where: { $0.conversation === conversation && $0.botID == bot.id && $0.assistant === source && !$0.stopping && source.isStreaming }),
               !(conversation is GroupChat) || source.authorID == bot.id,
-              let index = rowPosition(of: source, in: conversation) else { return (picked, false) }
+              let index = rowPosition(of: source, in: conversation) else { return (picked, false, nil) }
 
         let later = conversation.messages.suffix(from: index + 1)
 
         for reply in later where reply.role == .user && reply.replyToID == source.id {
             if let answeredKey = reply.metadata[ChoiceReply.cardKey] {
-                if answeredKey == key { return (reply.content, false) }
+                if answeredKey == key { return (reply.content, false, ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index, now: now())) }
             } else if binary, !reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 // Older stores and composer replies link to the row, not a particular block.
                 let cards = ChatCardParser.parseVisibleReply(source.content).filter {
@@ -122,15 +130,15 @@ extension AppStore {
                     default: false
                     }
                 }
-                if cards.count <= 1 { return (reply.content, false) }
+                if cards.count <= 1 { return (reply.content, false, ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index, now: now())) }
             }
         }
         // A choice that no longer holds (answered elsewhere, replaced, out of date, withdrawn) takes no answer.
-        if key.hasPrefix("picked."), ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index,
-                                                             now: now()) != nil {
-            return (nil, false)
+        if key.hasPrefix("picked."),
+           let closed = ChoiceLifecycle.closure(source, key: key, messages: conversation.messages, position: index, now: now()) {
+            return (nil, false, closed)
         }
-        return (nil, true)
+        return (nil, true, nil)
     }
 
     /// A card action uses the target captured by its view, independent of the current chat selection.

@@ -177,7 +177,7 @@ struct SummarizeBotButton: View {
     let notice: (String) -> Void
 
     var body: some View {
-        if bot.messages.contains(where: { $0.role == .assistant && !$0.isStreaming && $0.presentation == .text }) {
+        if bot.messages.reversed().contains(where: { $0.role == .assistant && !$0.isStreaming && $0.presentation == .text }) {
             Button(store.summarizingChats.contains(bot.id) ? "Preparing chat summary…" : "Summarize & start fresh") {
                 notice("")
                 Task {
