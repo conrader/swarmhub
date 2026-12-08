@@ -1879,6 +1879,13 @@ pub(crate) fn refresh_pending_on_session_replace(ctx: &Ctx<'_>, bot: &str) -> ru
          (SELECT id FROM bot_outbox WHERE bot=?1 AND state='pending')",
         [bot],
     )?;
+    // Clear stale terminal bindings on bot-owned person_pending rows so automatic session
+    // replacements retarget to the bot's new terminal instead of failing with NotSent.
+    ctx.db.execute(
+        "UPDATE person_pending SET address='', created_ms=0
+         WHERE bot=?1 AND state IN ('pending', 'delivering')",
+        [bot],
+    )?;
     Ok(())
 }
 
