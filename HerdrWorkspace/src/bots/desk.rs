@@ -482,7 +482,7 @@ fn defer_busy(ctx: &super::Ctx<'_>, bot: &str) -> rusqlite::Result<()> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Turn { Working, Ready, Prompt, Offline, Unknown }
+pub(super) enum Turn { Working, Ready, Prompt, Offline, Unknown }
 
 fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Result<()> {
     match turn {
@@ -565,38 +565,59 @@ fn update_turn(ctx: &super::Ctx<'_>, target: &str, turn: Turn) -> rusqlite::Resu
     }
 }
 
-const HANDOFF_BUSY_CAP_MS: i64 = 10 * 60 * 1_000;
-const ASK_BUSY_CAP_MS: i64 = 30 * 60 * 1_000;
+const HANDOFF_BUSY_CAP_MS: i64 = rules::BUSY_WORKING_CAP_MS;
+const ASK_BUSY_CAP_MS: i64 = rules::BUSY_WORKING_CAP_MS;
 
 /// Refresh a short lease on delivered open hand-offs and asks while their launch is actively
-/// working. A missed poll or workspace restart cannot grant the whole grace period, and once
-/// the launch stops working (or hits its hard cap) expiry runs normally.
-pub(super) fn observe_handoff(
+/// working (up to the 60m hard ceiling). When a bot finishes a prior turn (`Turn::Ready`) during
+/// which an ask/handoff was queued into its working terminal, grant a fresh grace window so the
+/// receiver actually sees and accepts/answers it instead of expiring immediately on idle.
+pub(super) fn observe_handoff_turn(
     ctx: &super::Ctx<'_>,
     bot: &str,
-    working_launch: Option<&str>,
+    turn: Turn,
+    launch: Option<&str>,
 ) -> rusqlite::Result<()> {
+    if turn == Turn::Ready {
+        let _ = rules::grant_post_busy_grace_for_bot(ctx, bot, launch)?;
+    }
     ctx.db.execute(
         "DELETE FROM bot_handoff_busy WHERE message IN
         (SELECT id FROM bot_messages WHERE receiver=?1 AND state='open')",
         [bot],
     )?;
-    if let Some(key) = working_launch {
+    if turn == Turn::Working
+        && let Some(key) = launch
+    {
         ctx.db.execute(
             "INSERT INTO bot_handoff_busy(message,until_ms)
-             SELECT m.id,min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE m.delivered_ms+?5 END,?3+10000)
+             SELECT m.id,min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE max(m.deadline_ms,m.delivered_ms+?5) END,?3+10000)
              FROM bot_messages m JOIN bot_outbox o ON o.message=m.id AND o.cause='message' AND o.state='typed'
              JOIN journal t ON t.id=o.task JOIN journal l ON l.launch_key=?2
              WHERE m.receiver=?1 AND m.kind IN ('handoff','ask') AND m.state='open'
                AND m.delivered_ms<=?3 AND m.deadline_ms IS NOT NULL
                AND t.core_id=l.core_id AND t.address=l.address AND t.created_ms=l.created_ms
-               AND min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE m.delivered_ms+?5 END,?3+10000)>m.deadline_ms
+               AND min(CASE WHEN m.kind='ask' THEN max(m.deadline_ms,m.delivered_ms+?4) ELSE max(m.deadline_ms,m.delivered_ms+?5) END,?3+10000)>m.deadline_ms
                AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND NOT sleeping)
              ON CONFLICT(message) DO UPDATE SET until_ms=excluded.until_ms",
             params![bot, key, ctx.now, ASK_BUSY_CAP_MS, HANDOFF_BUSY_CAP_MS],
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn observe_handoff(
+    ctx: &super::Ctx<'_>,
+    bot: &str,
+    working_launch: Option<&str>,
+) -> rusqlite::Result<()> {
+    let turn = if working_launch.is_some() {
+        Turn::Working
+    } else {
+        Turn::Offline
+    };
+    observe_handoff_turn(ctx, bot, turn, working_launch)
 }
 
 const UNANSWERED_NUDGE_TTL_MS: i64 = 10 * 60 * 1_000;
@@ -758,7 +779,7 @@ pub(crate) async fn observe_turns(
                 },
             };
             super::write(&w.history, |ctx| {
-                observe_handoff(ctx, &target, agent.filter(|_| turn == Turn::Working).and_then(Terminal::launch_key))?;
+                observe_handoff_turn(ctx, &target, turn, agent.and_then(Terminal::launch_key))?;
                 update_turn(ctx, &target, turn)?;
                 if turn == Turn::Ready {
                     maybe_nudge_unanswered(ctx, &target, agent.and_then(Terminal::launch_key))?;
@@ -2106,13 +2127,27 @@ async fn deliver(w: &Workspace, item: &Waiting) -> Outcome {
         let _ = super::write(&w.history, |ctx| rules::rode(ctx, &riding, Some(item.id), record));
     }
     if item.recoverable {
-        let settled = super::write(&w.history, |ctx| rules::reconcile_delivery(ctx, item.id));
+        let settled = super::write(&w.history, |ctx| {
+            let requeued = rules::reconcile_delivery(ctx, item.id)?;
+            if !requeued && working {
+                rules::mark_outbox_delivered_while_working(ctx, item.id)?;
+                observe_handoff_turn(ctx, &bot.id, Turn::Working, Some(&key))?;
+            }
+            Ok(requeued)
+        });
         if sent.as_ref().is_ok_and(|receipt| receipt.started != Some(false)) && sent_full_notes { let _ = super::noted(&w.history,&bot.id,&key); }
         return if matches!(settled,Ok(true)) { Outcome::Deferred } else { Outcome::Typed };
     }
     match sent {
         Ok(_) => {
-            let _ = super::write(&w.history, |ctx| rules::typed(ctx, item.id));
+            let _ = super::write(&w.history, |ctx| {
+                rules::typed(ctx, item.id)?;
+                if working {
+                    rules::mark_outbox_delivered_while_working(ctx, item.id)?;
+                    observe_handoff_turn(ctx, &bot.id, Turn::Working, Some(&key))?;
+                }
+                Ok(())
+            });
             if sent_full_notes {
                 let _ = super::noted(&w.history, &bot.id, &key);
             }

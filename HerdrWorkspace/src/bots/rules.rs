@@ -905,11 +905,139 @@ pub(crate) fn final_status(
     Ok(Ok(format!("Recorded the final status for work #{} in history entry #{saved}.", work.id)))
 }
 
+/// Hard ceiling on pausing/extending open ask and hand-off expiry while the receiver is actively
+/// working on a turn (60 minutes) so genuinely hung/dead bots still expire.
+pub(crate) const BUSY_WORKING_CAP_MS: i64 = 60 * 60 * 1_000;
+/// Minimum fresh grace window granted once a receiver finishes a prior working turn during which
+/// an ask or hand-off was queued into its terminal (5 minutes; uses full `handoff_accept_seconds`
+/// or `ask_seconds` when longer).
+pub(crate) const POST_BUSY_GRACE_MIN_MS: i64 = 5 * 60 * 1_000;
+
+fn busy_queued_key(message_id: i64) -> String {
+    format!("busy_queued_msg:{message_id}")
+}
+
+/// Marks an open ask or hand-off delivered into an already-working terminal (queued behind an
+/// active prior turn), so once that prior turn finishes the receiver gets a fresh grace window
+/// instead of expiring immediately.
+pub(crate) fn mark_delivered_while_working(ctx: &Ctx<'_>, message_id: i64) -> rusqlite::Result<()> {
+    let open: bool = ctx.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_messages
+         WHERE id=?1 AND kind IN ('ask','handoff') AND state='open' AND delivered_ms IS NOT NULL)",
+        [message_id],
+        |row| row.get(0),
+    )?;
+    if open {
+        ctx.db.execute(
+            "INSERT OR REPLACE INTO bot_state(key,value) VALUES(?1,'1')",
+            [busy_queued_key(message_id)],
+        )?;
+    }
+    Ok(())
+}
+
+/// Marks the open ask or hand-off associated with `outbox_id` (if any) as delivered into an
+/// already-working terminal.
+pub(crate) fn mark_outbox_delivered_while_working(ctx: &Ctx<'_>, outbox_id: i64) -> rusqlite::Result<()> {
+    let message_id: Option<i64> = ctx
+        .db
+        .query_row(
+            "SELECT message FROM bot_outbox WHERE id=?1 AND cause='message'",
+            [outbox_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(id) = message_id {
+        mark_delivered_while_working(ctx, id)?;
+    }
+    Ok(())
+}
+
+/// Consumes the `busy_queued_msg:<id>` marker for one open ask/handoff (if present) and extends
+/// `deadline_ms` to grant a fresh post-busy grace window (at least 5m, or the full configured
+/// `handoff_accept_seconds` / `ask_seconds`), capped at `delivered_ms + BUSY_WORKING_CAP_MS`.
+/// Returns `true` when a marker was consumed.
+pub(crate) fn grant_post_busy_grace(ctx: &Ctx<'_>, message_id: i64) -> rusqlite::Result<bool> {
+    let key = busy_queued_key(message_id);
+    if ctx.db.execute("DELETE FROM bot_state WHERE key=?1", [&key])? == 0 {
+        return Ok(false);
+    }
+    let row: Option<(String, Option<i64>, Option<i64>)> = ctx
+        .db
+        .query_row(
+            "SELECT kind, delivered_ms, deadline_ms FROM bot_messages WHERE id=?1 AND state='open'",
+            [message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((kind, Some(delivered_ms), Some(deadline_ms))) = row else {
+        return Ok(true);
+    };
+    let configured = if kind == "ask" {
+        seconds(ctx.set.ask_seconds)
+    } else {
+        seconds(ctx.set.handoff_accept_seconds)
+    };
+    let fresh_grace = configured.max(POST_BUSY_GRACE_MIN_MS);
+    let hard_ceiling = deadline_ms.max(delivered_ms.saturating_add(BUSY_WORKING_CAP_MS));
+    let new_deadline = ctx.now.saturating_add(fresh_grace).min(hard_ceiling);
+    if new_deadline > deadline_ms {
+        ctx.db.execute(
+            "UPDATE bot_messages SET deadline_ms=?2 WHERE id=?1 AND state='open'",
+            params![message_id, new_deadline],
+        )?;
+    }
+    Ok(true)
+}
+
+/// Grants post-busy grace for every open ask/handoff queued into `bot`'s terminal while `bot` was
+/// working on a prior turn, once `bot` transitions to idle (`Turn::Ready`).
+pub(crate) fn grant_post_busy_grace_for_bot(
+    ctx: &Ctx<'_>,
+    bot: &str,
+    launch_key: Option<&str>,
+) -> rusqlite::Result<usize> {
+    let ids: Vec<i64> = if let Some(key) = launch_key {
+        ctx.db
+            .prepare_cached(
+                "SELECT m.id FROM bot_messages m
+                 JOIN bot_state s ON s.key = 'busy_queued_msg:' || m.id
+                 JOIN bot_outbox o ON o.message = m.id AND o.cause = 'message' AND o.state = 'typed'
+                 JOIN journal t ON t.id = o.task
+                 JOIN journal l ON l.launch_key = ?2
+                 WHERE m.receiver = ?1 AND m.kind IN ('ask','handoff') AND m.state = 'open'
+                   AND t.core_id = l.core_id AND t.address = l.address AND t.created_ms = l.created_ms
+                 ORDER BY m.id",
+            )?
+            .query_map(params![bot, key], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        ctx.db
+            .prepare_cached(
+                "SELECT m.id FROM bot_messages m
+                 JOIN bot_state s ON s.key = 'busy_queued_msg:' || m.id
+                 WHERE m.receiver = ?1 AND m.kind IN ('ask','handoff') AND m.state = 'open'
+                 ORDER BY m.id",
+            )?
+            .query_map([bot], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut granted = 0;
+    for id in ids {
+        if grant_post_busy_grace(ctx, id)? {
+            granted += 1;
+        }
+    }
+    Ok(granted)
+}
+
 fn close_message(ctx: &Ctx<'_>, id: i64, state: &str) -> rusqlite::Result<()> {
     ctx.db.execute(
         "UPDATE bot_messages SET state=?2,ended_ms=?3,deadline_ms=NULL WHERE id=?1",
         params![id, state, ctx.now],
     )?;
+    ctx.db.execute("DELETE FROM bot_state WHERE key=?1", [busy_queued_key(id)])?;
     Ok(())
 }
 
@@ -1104,6 +1232,7 @@ pub(crate) fn close(
                 "UPDATE bot_messages SET state='accepted',deadline_ms=NULL WHERE id=?1",
                 [id],
             )?;
+            ctx.db.execute("DELETE FROM bot_state WHERE key=?1", [busy_queued_key(id)])?;
             ctx.db.execute(
                 "UPDATE bot_work SET owner=?2 WHERE id=?1",
                 params![about.work, bot.id],
@@ -1774,6 +1903,7 @@ fn give_back(ctx: &Ctx<'_>, bot: &Bot, work: i64) -> rusqlite::Result<()> {
         if !accepted {
             ctx.db.execute("UPDATE bot_messages SET delivered_ms=NULL,deadline_ms=NULL WHERE id=?1", [about.id])?;
             ctx.db.execute("DELETE FROM bot_handoff_busy WHERE message=?1", [about.id])?;
+            ctx.db.execute("DELETE FROM bot_state WHERE key=?1", [busy_queued_key(about.id)])?;
         }
         let from = super::name_of(ctx.db, &about.sender);
         let text = notes::given_back(ctx.cmd, &from, about.id, &about.text, accepted, ctx.set);
@@ -2122,6 +2252,11 @@ pub(crate) fn on_reply(
             continue;
         }
         if capped_pairs.iter().any(|(work, peer)| *work == about.work && peer == &about.sender) {
+            continue;
+        }
+        if grant_post_busy_grace(ctx, id)? {
+            // This reply finished the prior turn during which `id` was queued; `id` now has a fresh
+            // grace window and the receiver is about to process it, so skip a premature reminder.
             continue;
         }
         let wrote: bool = db.query_row(
@@ -3366,19 +3501,19 @@ mod tests {
     }
 
     #[test]
-    fn handoff_grace_requires_current_work_and_ends_at_ten_minutes() {
-        for (observed, until) in [(true, 600_000), (false, 300_000)] {
+    fn handoff_grace_requires_current_work_and_ends_at_hard_cap() {
+        for (observed, until) in [(true, BUSY_WORKING_CAP_MS), (false, 300_000)] {
             let (_dir, history) = testing::journal(&["A", "B", "C"]);
             let set = Settings::default();
             let key = testing::session(&history, "B", "t1");
             let id = sent(&history, T0, &set, "A", Kind::Handoff, "B", "Audit").unwrap();
             type_into(&history, "B", &key, "t1", T0, &set);
             // A queued follow-up task and an earlier turn's reply do not cancel the hand-off's busy lease,
-            // while the 10-minute cap (or going idle) still expires it normally.
+            // while the 60-minute hard cap (or going idle/offline) still expires it normally.
             let _behind = sent(&history, T0 + 30_000, &set, "C", Kind::Ask, "B", "Follow-up").unwrap();
             type_into(&history, "B", &key, "t1", T0 + 30_000, &set);
             replied(&history, "B", &key, "Earlier turn done", T0 + 60_000, &set);
-            for age in [299_999, 300_000, 599_999, 600_000] {
+            for age in [299_999, 300_000, 600_000, 1_800_000, 3_599_999, 3_600_000] {
                 testing::at(&history, T0 + age, &set, |ctx| {
                     super::super::desk::observe_handoff(ctx, "b-id", observed.then_some(key.as_str()))?;
                     expire(ctx)
@@ -3392,10 +3527,10 @@ mod tests {
     }
 
     #[test]
-    fn ask_busy_grace_survives_ten_minutes_queued_tasks_and_earlier_replies_and_caps_at_thirty() {
+    fn ask_busy_grace_survives_ten_minutes_queued_tasks_and_earlier_replies_and_caps_at_sixty() {
         // Working bot keeps open ask alive past 10m even when newer tasks arrive behind it
-        // and an earlier turn replies, up to the 30m hard cap.
-        for (observed, until) in [(true, 1_800_000), (false, 600_000)] {
+        // and an earlier turn replies, up to the 60m hard cap.
+        for (observed, until) in [(true, BUSY_WORKING_CAP_MS), (false, 600_000)] {
             let (_dir, history) = testing::journal(&["A", "B", "C"]);
             let set = Settings::default();
             let key = testing::session(&history, "B", "t1");
@@ -3405,7 +3540,7 @@ mod tests {
             let _behind = sent(&history, T0 + 60_000, &set, "C", Kind::Ask, "B", "Follow-up task").unwrap();
             type_into(&history, "B", &key, "t1", T0 + 60_000, &set);
             replied(&history, "B", &key, "Finished earlier handoff", T0 + 120_000, &set);
-            for age in [599_999, 600_000, 1_200_000, 1_799_999, 1_800_000] {
+            for age in [599_999, 600_000, 1_200_000, 3_599_999, 3_600_000] {
                 testing::at(&history, T0 + age, &set, |ctx| {
                     super::super::desk::observe_handoff(ctx, "b-id", observed.then_some(key.as_str()))?;
                     expire(ctx)
@@ -5907,5 +6042,113 @@ mod tests {
         .unwrap();
         assert!(after_window.created);
         assert_ne!(after_window.id, first.id);
+    }
+
+    #[test]
+    fn handoff_and_ask_delivered_during_17m_working_turn_survive_and_get_fresh_grace_when_idle() {
+        use super::super::desk::{Turn, observe_handoff_turn};
+
+        // Reproduces live Operator incident (#3874):
+        // Operator starts a 17m turn at T0; at T0+4m37s Admin sends hand-off into the working terminal;
+        // it must NOT expire at +5m or +10m while Operator is still working, and when the 17m turn
+        // finishes at T0+17m04s it receives a fresh grace window and is accepted cleanly.
+        {
+            let (_dir, history) = testing::journal(&["Admin", "Operator"]);
+            let set = Settings { handoff_accept_seconds: 600, ..Settings::default() };
+            let key = testing::session(&history, "Operator", "t1");
+            let delivered_at = T0 + 277_000; // +4m37s into the 17m turn
+            let id = sent(&history, delivered_at, &set, "Admin", Kind::Handoff, "Operator", "Handle Stripe check").unwrap();
+            type_into(&history, "Operator", &key, "t1", delivered_at, &set);
+            testing::at(&history, delivered_at, &set, |ctx| {
+                mark_delivered_while_working(ctx, id)?;
+                observe_handoff_turn(ctx, "operator-id", Turn::Working, Some(key.as_str()))
+            });
+
+            // Past +5m, +10m02s (where #3874 previously expired), and +12m20s while still working: stays open.
+            for offset in [300_000, 602_000, 740_000] {
+                let at = delivered_at + offset;
+                testing::at(&history, at, &set, |ctx| {
+                    observe_handoff_turn(ctx, "operator-id", Turn::Working, Some(key.as_str()))?;
+                    expire(ctx)
+                });
+                assert_eq!(state(&history, id), "open", "handoff must stay open while working at +{offset}ms");
+            }
+
+            // At T0+17m04s (+12m27s after delivery), Operator finishes its prior turn and transitions to idle.
+            let turn_done = T0 + 1_024_000;
+            testing::at(&history, turn_done, &set, |ctx| {
+                observe_handoff_turn(ctx, "operator-id", Turn::Ready, Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "open", "handoff must get fresh grace when prior turn finishes");
+
+            // Operator accepts 15s later -> succeeds cleanly.
+            closed(&history, turn_done + 15_000, &set, "Operator", id, Closing::Accept).unwrap();
+            assert_eq!(state(&history, id), "accepted");
+        }
+
+        // If Operator finishes the 17m turn and stays IDLE without accepting, it stays open during
+        // the fresh grace window (>=5m, full 10m when configured) and then expires cleanly.
+        {
+            let (_dir, history) = testing::journal(&["Admin", "Operator"]);
+            let set = Settings::default(); // handoff_accept_seconds = 300s (5m)
+            let key = testing::session(&history, "Operator", "t1");
+            let delivered_at = T0 + 277_000;
+            let id = sent(&history, delivered_at, &set, "Admin", Kind::Handoff, "Operator", "Handle Stripe check").unwrap();
+            type_into(&history, "Operator", &key, "t1", delivered_at, &set);
+            testing::at(&history, delivered_at, &set, |ctx| {
+                mark_delivered_while_working(ctx, id)?;
+                observe_handoff_turn(ctx, "operator-id", Turn::Working, Some(key.as_str()))
+            });
+            let turn_done = T0 + 1_024_000;
+            testing::at(&history, turn_done - 1_000, &set, |ctx| {
+                observe_handoff_turn(ctx, "operator-id", Turn::Working, Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "open");
+
+            // Prior turn finishes -> fresh 5m grace window granted (until turn_done + 300_000).
+            testing::at(&history, turn_done, &set, |ctx| {
+                observe_handoff_turn(ctx, "operator-id", Turn::Ready, Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "open");
+            testing::at(&history, turn_done + POST_BUSY_GRACE_MIN_MS - 1, &set, |ctx| {
+                observe_handoff_turn(ctx, "operator-id", Turn::Ready, Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "open");
+            // Once the fresh grace window elapses while idle, it expires cleanly.
+            testing::at(&history, turn_done + POST_BUSY_GRACE_MIN_MS, &set, |ctx| {
+                observe_handoff_turn(ctx, "operator-id", Turn::Ready, Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "expired");
+        }
+
+        // Same protection for an open ask delivered while working + hard 60m ceiling still expires hung bots.
+        {
+            let (_dir, history) = testing::journal(&["Admin", "Operator"]);
+            let set = Settings::default();
+            let key = testing::session(&history, "Operator", "t1");
+            let id = sent(&history, T0, &set, "Admin", Kind::Ask, "Operator", "Confirm DNS record").unwrap();
+            type_into(&history, "Operator", &key, "t1", T0, &set);
+            testing::at(&history, T0, &set, |ctx| {
+                mark_delivered_while_working(ctx, id)?;
+                observe_handoff_turn(ctx, "operator-id", Turn::Working, Some(key.as_str()))
+            });
+            // Survives past 10m and 17m while working.
+            testing::at(&history, T0 + 17 * 60_000, &set, |ctx| {
+                observe_handoff_turn(ctx, "operator-id", Turn::Working, Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "open");
+            // Still expires cleanly at the 60m hard ceiling even if stuck working.
+            testing::at(&history, T0 + BUSY_WORKING_CAP_MS, &set, |ctx| {
+                observe_handoff_turn(ctx, "operator-id", Turn::Working, Some(key.as_str()))?;
+                expire(ctx)
+            });
+            assert_eq!(state(&history, id), "expired");
+        }
     }
 }
