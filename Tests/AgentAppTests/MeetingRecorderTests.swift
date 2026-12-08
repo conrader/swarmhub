@@ -286,6 +286,37 @@ private final class MockMeetingUploader: MeetingUploading, @unchecked Sendable {
         #expect(exported.length > 0)
     }
 
+    @Test func diskRecorderReplansM4AChunksToRespectMaxChunkBytes() throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sampleRate = 48_000.0
+        let recorder = try MeetingDiskRecorder(baseDirectory: dir, sampleRate: sampleRate, channelCount: 2)
+        let frames = Int(sampleRate * 20.0) // 20.0s stereo 48 kHz
+        let left = (0..<frames).map { i in Float(0.3 * sin(2.0 * .pi * 440.0 * Double(i) / sampleRate)) }
+        let right = (0..<frames).map { i in Float(0.2 * sin(2.0 * .pi * 880.0 * Double(i) / sampleRate)) }
+        let mixed = MeetingAudioMixer.interleaveStereo(left: left, right: right)
+        recorder.appendStereoFrames(mixed.interleavedStereo)
+
+        let finished = recorder.finishWriting()
+        #expect(abs(finished.durationSeconds - 20.0) < 0.01)
+
+        let maxChunkBytes = 120_000
+        let chunks = try MeetingDiskRecorder.exportM4AChunks(
+            from: finished.rawURL,
+            into: recorder.sessionDirectory,
+            bitRateBps: 40_000,
+            maxChunkBytes: maxChunkBytes
+        )
+        #expect(chunks.count >= 2)
+        #expect(!FileManager.default.fileExists(atPath: recorder.sessionDirectory.appendingPathComponent("audio.m4a").path))
+        for url in chunks {
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            #expect(size > 0 && size <= maxChunkBytes, "\(url.lastPathComponent) size=\(size) exceeded \(maxChunkBytes)")
+            #expect(url.pathExtension == "m4a")
+        }
+    }
+
     @Test func priceEstimateMatchesSpecRatesForLocalAndDeAPI() {
         #expect(MeetingPriceEstimate.estimatedUSD(durationSeconds: 3600, engine: .local, diarize: true) == 0.0)
         #expect(MeetingPriceEstimate.formattedPrice(durationSeconds: 3600, engine: .local, diarize: true) == "$0.00")
