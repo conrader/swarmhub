@@ -1,7 +1,7 @@
 //! Watching a bot's browser box and taking it over from the workspace. The socket itself is the
 //! desktop relay's (`desktop::upgrade` with a box ticket).
 
-use super::{FilesError, runtime::Kind, settings};
+use super::{FilesError, keys, runtime::Kind, settings};
 use crate::{ApiError, Workspace, desktop};
 use axum::{
     Json, Router,
@@ -9,7 +9,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -37,6 +37,24 @@ pub(crate) fn routes() -> Router<Workspace> {
         .route(
             "/api/browser-boxes/{bot}/files/{name}",
             get(download_file).delete(delete_file),
+        )
+        .route("/api/bots/{bot}/browser-box/keys", get(list_keys))
+        .route(
+            "/api/bots/{bot}/browser-box/passkeys/{cred_id}",
+            delete(delete_passkey),
+        )
+        .route("/api/bots/{bot}/browser-box/totp", post(add_totp))
+        .route(
+            "/api/bots/{bot}/browser-box/totp/{totp_id}",
+            delete(delete_totp),
+        )
+        .route(
+            "/api/bots/{bot}/browser-box/totp/{totp_id}/code",
+            get(totp_code),
+        )
+        .route(
+            "/api/bots/{bot}/browser-box/totp/{totp_id}/type",
+            post(type_totp),
         )
         .route("/api/browser-box", get(server_status).post(server_set))
         .route("/api/browser-box/bot", get(holder).post(give))
@@ -332,6 +350,159 @@ async fn delete_file(
     Ok(match super::delete_file(&w, &bot, &name).await {
         Ok(()) => Json(json!({"deleted": true})).into_response(),
         Err(err) => files_error_response(err),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AddTotpInput {
+    Uri {
+        uri: String,
+    },
+    Manual {
+        #[serde(default)]
+        issuer: String,
+        #[serde(default)]
+        account: String,
+        secret: String,
+        digits: Option<u32>,
+        period: Option<u64>,
+        algorithm: Option<String>,
+    },
+}
+
+async fn list_keys(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match keys::list_views(super::data(&w), &bot) {
+        Ok(views) => Json(views).into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response(),
+    })
+}
+
+async fn delete_passkey(
+    State(w): State<Workspace>,
+    Path((bot, cred_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match keys::delete_passkey(super::data(&w), &bot, &cred_id) {
+        Ok(Some(stored_id)) => {
+            w.browser_boxes.remove_live_passkey(&bot, &stored_id);
+            Json(json!({"deleted": true})).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "That passkey was not found."})),
+        )
+            .into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response(),
+    })
+}
+
+/// Adds a 2FA (TOTP) key from `otpauth://totp/...` or manual fields. Body is read as `Bytes` so
+/// parse errors never echo the secret back.
+async fn add_totp(
+    State(w): State<Workspace>,
+    Path(bot): Path<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    let refuse = |why: &str| (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response();
+    let Ok(input) = serde_json::from_slice::<AddTotpInput>(&body) else {
+        return Ok(refuse("The 2FA key request could not be read."));
+    };
+    drop(body);
+    let draft = match input {
+        AddTotpInput::Uri { uri } => match keys::parse_otpauth_totp(&uri) {
+            Ok(d) => d,
+            Err(why) => return Ok(refuse(&why)),
+        },
+        AddTotpInput::Manual {
+            issuer,
+            account,
+            secret,
+            digits,
+            period,
+            algorithm,
+        } => {
+            let alg = match algorithm.as_deref() {
+                Some(raw) => match keys::TotpAlgorithm::parse(raw) {
+                    Ok(a) => a,
+                    Err(why) => return Ok(refuse(&why)),
+                },
+                None => keys::TotpAlgorithm::Sha1,
+            };
+            keys::TotpDraft {
+                issuer,
+                account,
+                secret,
+                digits: digits.unwrap_or(6),
+                period: period.unwrap_or(30),
+                algorithm: alg,
+            }
+        }
+    };
+    Ok(match keys::add_totp(super::data(&w), &bot, draft) {
+        Ok(view) => Json(view).into_response(),
+        Err(why) => refuse(&why),
+    })
+}
+
+async fn delete_totp(
+    State(w): State<Workspace>,
+    Path((bot, totp_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match keys::delete_totp(super::data(&w), &bot, &totp_id) {
+        Ok(true) => Json(json!({"deleted": true})).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "That 2FA key was not found."})),
+        )
+            .into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response(),
+    })
+}
+
+async fn totp_code(
+    State(w): State<Workspace>,
+    Path((bot, totp_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    Ok(match keys::get_totp_code(super::data(&w), &bot, &totp_id) {
+        Ok(Some(code)) => Json(code).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "That 2FA key was not found."})),
+        )
+            .into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response(),
+    })
+}
+
+async fn type_totp(
+    State(w): State<Workspace>,
+    Path((bot, totp_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let bot = known(&w, &bot)?;
+    let code = match keys::get_totp_code(super::data(&w), &bot, &totp_id) {
+        Ok(Some(code)) => code,
+        Ok(None) => {
+            return Ok((
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "That 2FA key was not found."})),
+            )
+                .into_response());
+        }
+        Err(why) => {
+            return Ok((StatusCode::BAD_REQUEST, Json(json!({"error": why}))).into_response());
+        }
+    };
+    Ok(match w.browser_boxes.type_totp(&bot, code.code).await {
+        Ok(()) => Json(json!({"typed": true, "secondsRemaining": code.seconds_remaining})).into_response(),
+        Err(why) => (StatusCode::CONFLICT, Json(json!({"error": why}))).into_response(),
     })
 }
 

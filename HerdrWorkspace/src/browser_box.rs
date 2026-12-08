@@ -3,6 +3,7 @@
 
 mod cleanup;
 pub(crate) mod chrome;
+pub(crate) mod keys;
 pub(crate) mod relay;
 mod routes;
 pub(crate) mod runtime;
@@ -341,6 +342,11 @@ pub(crate) struct Boxes {
     pub(crate) workspace_of: std::sync::OnceLock<WorkspaceOf>,
     /// Which start each bot's current Chrome-mode tool is (`ChromeTool`); changed under the bot's start lock.
     chrome_tools: Mutex<HashMap<String, u64>>,
+    /// Live CDP WebAuthn authenticator supervisors per running Browser Box (`bot` -> handle).
+    webauthn: Mutex<HashMap<String, keys::AuthenticatorHandle>>,
+    /// Optional CDP connector override for tests (`keys::CdpConnect`).
+    #[cfg(test)]
+    pub(crate) webauthn_connect: std::sync::OnceLock<keys::CdpConnect>,
 }
 
 impl Default for Boxes {
@@ -363,6 +369,9 @@ impl Default for Boxes {
             #[cfg(test)]
             workspace_of: std::sync::OnceLock::new(),
             chrome_tools: Mutex::default(),
+            webauthn: Mutex::default(),
+            #[cfg(test)]
+            webauthn_connect: std::sync::OnceLock::new(),
         }
     }
 }
@@ -713,7 +722,49 @@ impl Boxes {
                 generation,
             },
         );
+        self.start_webauthn(data, bot, &runtime, &owner);
         Ok((port, secrets))
+    }
+
+    fn start_webauthn(&self, data: &Path, bot: &str, runtime: &Runtime, owner: &runtime::Owner) {
+        #[cfg(test)]
+        let handle = self
+            .webauthn_connect
+            .get()
+            .map(|connect| keys::spawn_authenticator(data.to_path_buf(), bot.to_string(), connect.clone()));
+        #[cfg(not(test))]
+        let handle = Some(keys::spawn_docker_authenticator(
+            data.to_path_buf(),
+            bot.to_string(),
+            runtime.clone(),
+            owner,
+        ));
+        #[cfg(test)]
+        let _ = (runtime, owner);
+        if let Some(handle) = handle {
+            self.webauthn.lock().unwrap().insert(bot.to_string(), handle);
+        }
+    }
+
+    pub(crate) fn stop_webauthn(&self, bot: &str) {
+        self.webauthn.lock().unwrap().remove(bot);
+    }
+
+    pub(crate) fn remove_live_passkey(&self, bot: &str, cred_id: &str) {
+        if let Some(handle) = self.webauthn.lock().unwrap().get(bot) {
+            handle.remove_passkey(cred_id.to_string());
+        }
+    }
+
+    pub(crate) async fn type_totp(&self, bot: &str, code: String) -> Result<(), String> {
+        let rx = {
+            let guard = self.webauthn.lock().unwrap();
+            let Some(handle) = guard.get(bot) else {
+                return Err("Browser Box is not running or its Chrome CDP session is not connected.".into());
+            };
+            handle.request_type_totp(code)?
+        };
+        keys::await_type_totp(rx).await
     }
 
     async fn image_ready(&self, runtime: &Runtime) -> Result<(), String> {
@@ -1219,6 +1270,7 @@ impl Boxes {
 
     /// The caller holds the bot lock. Verify against the original daemon before releasing state.
     async fn reconcile(&self, data: &Path, bot: &str, runtime: &Runtime, force: bool) -> Result<(), String> {
+        self.stop_webauthn(bot);
         if cleanup::reconcile(data, bot, runtime, force).await?.is_some() {
             self.running.lock().unwrap().remove(bot);
         }
@@ -1658,6 +1710,8 @@ pub(crate) fn finish_bot_removal(w: Workspace, bot: String) {
         let _guard = lock.lock().await;
         let data = data(&w);
         secrets::forget(data, &bot);
+        keys::forget(data, &bot);
+        boxes.stop_webauthn(&bot);
         // A re-registered bot may already have drained this exact obligation and started afresh.
         if matches!(cleanup::record(data, &bot), Ok(Some(r)) if r.pending && r.deleted)
             && let Err(why) = boxes.stop_locked(data, &bot, true).await

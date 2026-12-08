@@ -425,3 +425,156 @@ private func closedLoopbackPort() -> Int? {
     }
     return bound ? Int(UInt16(bigEndian: address.sin_port)) : nil
 }
+
+// MARK: Passkeys & 2FA client models
+
+@Test func passkeysAndTotpClientDecodeAndSendExpectedRoutes() async throws {
+    let botKeysPath = "/api/bots/2ffd6e56-0000-4000-8000-00000000abcd/browser-box"
+    let (c, host) = client { request -> (Int, Any) in
+        let path = request.url?.path ?? ""
+        if request.httpMethod == "GET", path == botKeysPath + "/keys" {
+            return (200, [
+                "passkeys": [[
+                    "id": "AbCd+Ef/Gh==",
+                    "rpId": "github.com",
+                    "userName": "konrad",
+                    "signCount": 4,
+                    "createdAtMs": 1_700_000_000_000,
+                    "lastUsedAtMs": 1_700_000_500_000
+                ]],
+                "totp": [[
+                    "id": "totp-1",
+                    "issuer": "GitHub",
+                    "account": "konrad@acme.io",
+                    "digits": 6,
+                    "period": 30,
+                    "createdAtMs": 1_700_000_000_000
+                ]]
+            ])
+        }
+        if request.httpMethod == "POST", path == botKeysPath + "/totp" {
+            return (200, [
+                "id": "totp-2",
+                "issuer": "Stripe",
+                "account": "ops@acme.io",
+                "digits": 8,
+                "period": 30,
+                "createdAtMs": 1_700_000_100_000
+            ])
+        }
+        if request.httpMethod == "GET", path == botKeysPath + "/totp/totp-1/code" {
+            return (200, [
+                "id": "totp-1",
+                "issuer": "GitHub",
+                "account": "konrad@acme.io",
+                "code": "482910",
+                "secondsRemaining": 17,
+                "period": 30,
+                "digits": 6
+            ])
+        }
+        if request.httpMethod == "POST", path == botKeysPath + "/totp/totp-1/type" {
+            return (200, ["typed": true, "secondsRemaining": 17])
+        }
+        if request.httpMethod == "DELETE", path.hasPrefix(botKeysPath + "/passkeys/") || path == botKeysPath + "/totp/totp-1" {
+            return (200, ["deleted": true])
+        }
+        return (404, Data())
+    }
+
+    let keys = try await c.browserBoxKeys(bot: bot)
+    #expect(keys.passkeys.count == 1)
+    #expect(keys.passkeys[0].id == "AbCd+Ef/Gh==")
+    #expect(keys.passkeys[0].rpId == "github.com")
+    #expect(keys.passkeys[0].userName == "konrad")
+    #expect(keys.passkeys[0].signCount == 4)
+    #expect(keys.totp.count == 1)
+    #expect(keys.totp[0].issuer == "GitHub")
+
+    let added = try await c.addBrowserBoxTotpUri(bot: bot, uri: "otpauth://totp/Stripe:ops@acme.io?secret=JBSWY3DPEHPK3PXP")
+    #expect(added.id == "totp-2")
+    #expect(added.digits == 8)
+
+    let code = try await c.browserBoxTotpCode(bot: bot, totpId: "totp-1")
+    #expect(code.code == "482910")
+    #expect(code.secondsRemaining == 17)
+    #expect(BrowserBoxKeysSheet.formattedCode(code.code) == "482 910")
+    #expect(BrowserBoxKeysSheet.formattedCode("12345678") == "1234 5678")
+
+    try await c.typeBrowserBoxTotpCode(bot: bot, totpId: "totp-1")
+    try await c.deleteBrowserBoxPasskey(bot: bot, credentialId: "AbCd+Ef/Gh==")
+    try await c.deleteBrowserBoxTotp(bot: bot, totpId: "totp-1")
+
+    let recorded = MockHTTPProtocol.recorded(host)
+    #expect(recorded.contains { $0.httpMethod == "DELETE" && ($0.url?.absoluteString.contains("AbCd%2BEf%2FGh%3D%3D") == true) })
+}
+
+@MainActor @Test func keysModelManagesPasskeysAndTotpLifecycle() async throws {
+    let passkeys = LockBox([[
+        "id": "pk-1",
+        "rpId": "cloudflare.com",
+        "userName": "ops@acme.io",
+        "signCount": 1,
+        "createdAtMs": 1_700_000_000_000
+    ] as [String: Any]])
+    let totps = LockBox<[[String: Any]]>([])
+
+    let (c, _) = client { request -> (Int, Any) in
+        let path = request.url?.path ?? ""
+        if request.httpMethod == "GET", path.hasSuffix("/browser-box/keys") {
+            return (200, [
+                "passkeys": passkeys.withLock { $0 },
+                "totp": totps.withLock { $0 }
+            ])
+        }
+        if request.httpMethod == "POST", path.hasSuffix("/browser-box/totp") {
+            let entry: [String: Any] = [
+                "id": "t-1",
+                "issuer": "GitHub",
+                "account": "konrad",
+                "digits": 6,
+                "period": 30,
+                "createdAtMs": 1_700_000_000_000
+            ]
+            totps.withLock { $0.append(entry) }
+            return (200, entry)
+        }
+        if request.httpMethod == "GET", path.hasSuffix("/browser-box/totp/t-1/code") {
+            return (200, [
+                "id": "t-1",
+                "issuer": "GitHub",
+                "account": "konrad",
+                "code": "654321",
+                "secondsRemaining": 22,
+                "period": 30,
+                "digits": 6
+            ])
+        }
+        if request.httpMethod == "DELETE", path.hasSuffix("/passkeys/pk-1") {
+            passkeys.withLock { $0.removeAll() }
+            return (200, ["deleted": true])
+        }
+        if request.httpMethod == "DELETE", path.hasSuffix("/totp/t-1") {
+            totps.withLock { $0.removeAll() }
+            return (200, ["deleted": true])
+        }
+        return (404, ["error": "Not found"])
+    }
+
+    let keysModel = BrowserBoxKeysModel(bot: bot) { c }
+    await keysModel.refresh()
+    #expect(keysModel.passkeys.count == 1)
+    #expect(keysModel.totp.isEmpty)
+
+    let added = await keysModel.addTotpUri("otpauth://totp/GitHub:konrad?secret=JBSWY3DPEHPK3PXP")
+    #expect(added)
+    #expect(keysModel.totp.count == 1)
+    #expect(keysModel.codes["t-1"]?.code == "654321")
+
+    await keysModel.deletePasskey(keysModel.passkeys[0])
+    #expect(keysModel.passkeys.isEmpty)
+
+    await keysModel.deleteTotp(keysModel.totp[0])
+    #expect(keysModel.totp.isEmpty)
+    #expect(keysModel.codes.isEmpty)
+}

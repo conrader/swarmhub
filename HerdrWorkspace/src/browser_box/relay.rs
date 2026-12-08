@@ -51,6 +51,8 @@ pub(super) const NOT_A_BOT: &str = "This session does not belong to a SwarmHub b
 const PAUSED: &str = "The person has taken over the browser. Wait, or ask them to hand it back.";
 /// The tool a bot ends the person's take-over with, added to the box's own tools.
 const TAKE_BACK: &str = "browser_take_back";
+/// Safe MCP tool returning a current RFC 6238 TOTP code without exposing the underlying seed secret.
+const TOTP_CODE: &str = "browser_totp_code";
 const TOOK_BACK: &str = "You have the browser again; the person's take-over ended and they were told.";
 const NOT_TAKEN: &str = "Nobody has taken over the browser; it is yours.";
 /// An answer that could not be checked for imported passwords (`secrets::Redacted::Unreadable`).
@@ -68,12 +70,32 @@ fn take_back_tool() -> Value {
         "annotations": {"title": "Take the browser back", "readOnlyHint": false}})
 }
 
-/// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back` (once).
+fn totp_code_tool() -> Value {
+    json!({"name": TOTP_CODE,
+        "description": "Get the current time-based 2FA (TOTP) verification code for a configured site/account in this Browser Box without revealing the secret seed.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "issuer_or_id": {
+                    "type": "string",
+                    "description": "Issuer, account, or TOTP entry id to match (optional if only one 2FA key is configured, or omit to list available labels)."
+                }
+            },
+            "additionalProperties": false
+        },
+        "annotations": {"title": "Get 2FA (TOTP) code", "readOnlyHint": true}})
+}
+
+/// A `tools/list` result as the agent sees it: without the tools not offered, with `browser_take_back`
+/// and `browser_totp_code` (once each).
 fn with_take_back(mut result: Value) -> Value {
     if let Some(tools) = result.get_mut("tools").and_then(Value::as_array_mut) {
         tools.retain(|tool| !NOT_OFFERED.iter().any(|name| tool["name"] == *name));
         if !tools.iter().any(|tool| tool["name"] == TAKE_BACK) {
             tools.push(take_back_tool());
+        }
+        if !tools.iter().any(|tool| tool["name"] == TOTP_CODE) {
+            tools.push(totp_code_tool());
         }
     }
     result
@@ -722,8 +744,11 @@ impl Relay {
         }
         match line {
             Line::Data(line) => {
-                // Checked before anything is read from it: a password never passes, nor a line that cannot be checked.
-                let line = match super::secrets::redact(&line, &super::secrets::load(&self.data, &self.bot)) {
+                // Checked before anything is read from it: a password, passkey privateKey, or TOTP seed never passes,
+                // nor a line that cannot be checked.
+                let mut redact_secrets = super::secrets::load(&self.data, &self.bot);
+                redact_secrets.extend(super::keys::sensitive_strings(&self.data, &self.bot));
+                let line = match super::secrets::redact(&line, &redact_secrets) {
                     super::secrets::Redacted::Clean => line,
                     super::secrets::Redacted::Masked(masked) => masked,
                     super::secrets::Redacted::Unreadable => {
@@ -832,6 +857,9 @@ impl Relay {
     fn chrome_gate(&self, tool: &str) -> Option<Answer> {
         if tool == FILE_UPLOAD {
             return refuse_with(chrome::NO_UPLOAD);
+        }
+        if tool == TOTP_CODE {
+            return refuse_with("2FA (TOTP) keys are configured per Browser Box.");
         }
         if !self.boxes.chrome.status().connected {
             return refuse_with(chrome::NOT_CONNECTED);
@@ -998,6 +1026,14 @@ impl Relay {
             };
             if let Some(answer) = answer {
                 return self.to_client(&answer(id)).await;
+            }
+            if mode == Mode::Box
+                && tool == TOTP_CODE
+            {
+                let issuer_or_id = message["params"]["arguments"]["issuer_or_id"].as_str();
+                return self
+                    .to_client(&answer_totp_code(id, &self.data, &self.bot, issuer_or_id))
+                    .await;
             }
             if mode == Mode::Box
                 && tool == FILE_UPLOAD
@@ -1307,6 +1343,49 @@ fn read_workspace_upload_blocking(
         ));
     }
     Ok((name, bytes))
+}
+
+fn answer_totp_code(id: &Value, data: &Path, bot: &str, issuer_or_id: Option<&str>) -> Value {
+    let format_labels = |items: &[super::keys::TotpView]| -> String {
+        items
+            .iter()
+            .map(|t| {
+                if t.account.is_empty() {
+                    format!("{} (id: {})", t.issuer, t.id)
+                } else {
+                    format!("{} — {} (id: {})", t.issuer, t.account, t.id)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let text = match super::keys::lookup_totp_code_for_bot(data, bot, issuer_or_id) {
+        Ok(super::keys::TotpLookup::NoneConfigured) => {
+            "No 2FA (TOTP) keys are configured in this Browser Box. Add one in the SwarmHub app under Desktop → Passkeys & 2FA.".to_string()
+        }
+        Ok(super::keys::TotpLookup::Single(c)) => {
+            let who = if c.account.is_empty() {
+                c.issuer
+            } else {
+                format!("{} ({})", c.issuer, c.account)
+            };
+            format!("2FA code for {who}: {} (valid for {}s)", c.code, c.seconds_remaining)
+        }
+        Ok(super::keys::TotpLookup::Multiple(items)) => {
+            format!(
+                "Multiple 2FA keys matched. Call browser_totp_code with issuer_or_id set to one of: {}",
+                format_labels(&items)
+            )
+        }
+        Ok(super::keys::TotpLookup::NotFound(items)) => {
+            format!(
+                "No 2FA key matched that query. Available 2FA keys: {}",
+                format_labels(&items)
+            )
+        }
+        Err(why) => return tool_error(id, &why),
+    };
+    json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":text}]}})
 }
 
 #[cfg(test)]
