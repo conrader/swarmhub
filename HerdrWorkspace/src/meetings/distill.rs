@@ -151,6 +151,27 @@ async fn run_custom_distiller(
     segments: &[TranscriptSegment],
     participants_hint: &[String],
 ) -> Result<DistilledNote, String> {
+    run_custom_distiller_with_timeout(
+        cmd,
+        title,
+        mode,
+        visibility,
+        segments,
+        participants_hint,
+        Duration::from_secs(90),
+    )
+    .await
+}
+
+pub(crate) async fn run_custom_distiller_with_timeout(
+    cmd: &str,
+    title: &str,
+    mode: CaptureMode,
+    visibility: Visibility,
+    segments: &[TranscriptSegment],
+    participants_hint: &[String],
+    timeout: Duration,
+) -> Result<DistilledNote, String> {
     let parts: Vec<&str> = cmd.split_whitespace().collect();
     let Some((program, args)) = parts.split_first() else {
         return Err("empty command".into());
@@ -175,13 +196,16 @@ async fn run_custom_distiller(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("spawn error: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&stdin_bytes).await;
-    }
-    let output = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output())
-        .await
-        .map_err(|_| "distiller timed out".to_owned())?
-        .map_err(|e| format!("wait error: {e}"))?;
+    let mut stdin_opt = child.stdin.take();
+    let output = tokio::time::timeout(timeout, async {
+        if let Some(mut stdin) = stdin_opt.take() {
+            let _ = stdin.write_all(&stdin_bytes).await;
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| "distiller timed out".to_owned())?
+    .map_err(|e| format!("wait error: {e}"))?;
     if !output.status.success() {
         return Err(format!("exit status {}", output.status));
     }
@@ -221,7 +245,8 @@ fn build_distill_prompt(
     for seg in segments.iter().take(400) {
         let ts = format_mmss(seg.start);
         let speaker = seg.speaker.as_deref().unwrap_or("Speaker");
-        lines.push(format!("[{ts}] {speaker}: {}", seg.text.trim()));
+        let clean = super::corpus::strip_spoofed_banner(seg.text.trim());
+        lines.push(format!("[{ts}] {speaker}: {clean}"));
     }
     format!(
         "Distill this meeting transcript into STRICT JSON with keys: \
@@ -267,9 +292,12 @@ fn merge_participants(
     let mut ordered = Vec::new();
     let mut seen = BTreeSet::new();
     let mut push = |name: &str| {
-        let clean = name.trim();
+        if ordered.len() >= super::MAX_PARTICIPANTS {
+            return;
+        }
+        let clean = super::sanitize_single_line(name, super::MAX_PARTICIPANT_CHARS);
         if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
-            ordered.push(clean.to_owned());
+            ordered.push(clean);
         }
     };
     push("Konrad");
@@ -375,14 +403,30 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
+fn yaml_scalar(value: &str, max_chars: usize) -> String {
+    let clean = super::sanitize_single_line(value, max_chars);
+    if !clean.is_empty()
+        && clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '+'))
+        && !clean.starts_with('-')
+        && !clean.ends_with(':')
+    {
+        clean
+    } else {
+        serde_json::to_string(&clean).unwrap_or_else(|_| "\"\"".into())
+    }
+}
+
 fn yaml_list(items: &[String]) -> String {
     if items.is_empty() {
         return "[]".into();
     }
     let rendered: Vec<String> = items
         .iter()
+        .take(super::MAX_PARTICIPANTS)
         .map(|item| {
-            let clean = item.replace('\n', " ").trim().to_owned();
+            let clean = super::sanitize_single_line(item, super::MAX_PARTICIPANT_CHARS);
             if clean
                 .chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
@@ -407,7 +451,7 @@ pub(crate) fn render_wiki_markdown(
     let mut out = String::new();
     out.push_str("---\n");
     out.push_str("type: meeting\n");
-    out.push_str(&format!("date: {}\n", fm.date_iso));
+    out.push_str(&format!("date: {}\n", yaml_scalar(&fm.date_iso, 64)));
     out.push_str(&format!("duration_min: {}\n", fm.duration_min));
     out.push_str(&format!("mode: {}\n", fm.mode.as_str()));
     out.push_str(&format!("visibility: {}\n", fm.visibility.as_str()));
@@ -415,12 +459,15 @@ pub(crate) fn render_wiki_markdown(
     out.push_str(&format!("projects: {}\n", yaml_list(&fm.projects)));
     out.push_str(&format!("cases: {}\n", yaml_list(&fm.cases)));
     out.push_str(&format!("tasks: {}\n", yaml_list(&fm.tasks)));
-    out.push_str(&format!("raw_ref: {}\n", fm.raw_ref));
-    out.push_str(&format!("engine: {}\n", fm.engine));
+    out.push_str(&format!("raw_ref: {}\n", yaml_scalar(&fm.raw_ref, 256)));
+    out.push_str(&format!("engine: {}\n", yaml_scalar(&fm.engine, 64)));
     out.push_str(&format!("cost_usd: {:.2}\n", fm.cost_usd));
     out.push_str("---\n\n");
 
-    out.push_str(&format!("# {}\n\n", title.trim()));
+    out.push_str(&format!(
+        "# {}\n\n",
+        super::sanitize_single_line(title, super::MAX_TITLE_CHARS)
+    ));
 
     out.push_str("## Podsumowanie\n");
     out.push_str(distilled.summary.trim());

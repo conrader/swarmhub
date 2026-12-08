@@ -136,4 +136,29 @@ final class PendingMeetingStore: @unchecked Sendable {
         let remaining = loadAll().filter { $0.id != id }
         saveAll(remaining)
     }
+
+    /// Removes the session's local recording directory (`capture.caf`, WAVs, M4A chunks) after
+    /// a confirmed upload so multi-GB raw audio and Personal recordings are not left on disk.
+    func cleanupRecordingFiles(for item: MeetingPendingUpload) {
+        let fm = FileManager.default
+        let rootStd = rootDirectory.standardizedFileURL
+
+        if let sessionPath = item.sessionDirectoryPath, !sessionPath.isEmpty {
+            let sessionURL = URL(fileURLWithPath: sessionPath).standardizedFileURL
+            if sessionURL != rootStd {
+                try? fm.removeItem(at: sessionURL)
+                return
+            }
+        }
+
+        let paths = item.chunkPaths + [item.leftChannelPath, item.rightChannelPath].compactMap { $0 }
+        for path in paths {
+            let fileURL = URL(fileURLWithPath: path).standardizedFileURL
+            try? fm.removeItem(at: fileURL)
+            let parent = fileURL.deletingLastPathComponent().standardizedFileURL
+            if parent != rootStd && parent.deletingLastPathComponent().standardizedFileURL == rootStd {
+                try? fm.removeItem(at: parent)
+            }
+        }
+    }
 }

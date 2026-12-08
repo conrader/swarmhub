@@ -202,6 +202,7 @@ struct MeetingPendingUpload: Codable, Equatable, Identifiable, Sendable {
     let createdAt: Date
     let metadata: MeetingUploadMetadata
     let chunkPaths: [String]
+    var sessionDirectoryPath: String? = nil
     var leftChannelPath: String? = nil
     var rightChannelPath: String? = nil
     var lastError: String?

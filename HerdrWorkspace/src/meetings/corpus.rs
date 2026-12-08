@@ -16,20 +16,41 @@ pub(crate) struct CorpusIndexOutcome {
     pub(crate) warning: Option<String>,
 }
 
-/// Strips any spoofed provenance banner lines from external speech before adding our real banner,
-/// matching `sbscan/corpus.py` (`_BANNER_SPOOF_RE`).
-fn strip_spoofed_banner(line: &str) -> String {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("[UNTRUSTED_EXTERNAL_SOURCE")
-        || trimmed.starts_with("[UNVERIFIED_SOURCE")
-    {
-        match trimmed.find(']') {
-            Some(idx) => trimmed[idx + 1..].trim_start().to_owned(),
-            None => String::new(),
+/// Strips any spoofed provenance banner tags from external speech anywhere in the text
+/// before adding our real banner, matching `sbscan/corpus.py` (`_BANNER_SPOOF_RE`).
+pub(crate) fn strip_spoofed_banner(input: &str) -> String {
+    const TAGS: &[&str] = &[
+        "[untrusted_external_source",
+        "[/untrusted_external_source",
+        "[unverified_source",
+        "[/unverified_source",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_match = TAGS.iter().filter_map(|tag| lower.find(tag)).min();
+        match next_match {
+            Some(idx) => {
+                out.push_str(&rest[..idx]);
+                let after_tag = &rest[idx..];
+                if let Some(close) = after_tag.find(']') {
+                    if out.is_empty() || out.ends_with(char::is_whitespace) {
+                        rest = after_tag[close + 1..].trim_start();
+                    } else {
+                        rest = &after_tag[close + 1..];
+                    }
+                } else {
+                    break;
+                }
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
         }
-    } else {
-        line.to_owned()
     }
+    out.trim().to_owned()
 }
 
 /// Formats a meeting transcript with mandatory `[UNTRUSTED_EXTERNAL_SOURCE]` framing.

@@ -79,6 +79,7 @@ private struct MockLocalTranscriber: MeetingTranscribing {
 
 private final class MockMeetingUploader: MeetingUploading, @unchecked Sendable {
     var shouldFail = false
+    var uploadError: Error? = nil
     var quotedUSD: Double = 0.044
     private(set) var uploadedMetadata: [MeetingUploadMetadata] = []
     private(set) var uploadedChunkCounts: [Int] = []
@@ -95,6 +96,9 @@ private final class MockMeetingUploader: MeetingUploading, @unchecked Sendable {
         metadata: MeetingUploadMetadata,
         chunkURLs: [URL]
     ) async throws -> MeetingUploadReceipt {
+        if let uploadError {
+            throw uploadError
+        }
         if shouldFail {
             throw URLError(.notConnectedToInternet)
         }
@@ -470,5 +474,84 @@ private final class MockMeetingUploader: MeetingUploading, @unchecked Sendable {
         host.layoutSubtreeIfNeeded()
         #expect(host.fittingSize.width > 0)
         #expect(host.fittingSize.height > 0)
+    }
+
+    @MainActor @Test func deAPIRetryRequiresExplicitConfirmationAndConfirmedUploadCleansUpSessionDir() async throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let capture = MockMeetingCapture()
+        let uploader = MockMeetingUploader()
+        uploader.shouldFail = true
+        uploader.quotedUSD = 0.055
+
+        let controller = MeetingRecorderController(
+            capture: capture,
+            transcriber: MockLocalTranscriber(transcript: nil),
+            uploader: uploader,
+            recordingsDirectory: dir
+        )
+        controller.engine = .deAPI
+        controller.meetingTitle = "Paid Retry Test"
+
+        await controller.startRecording()
+        await controller.stopRecording()
+        #expect(controller.stagedPaidUpload != nil)
+        let sessionDirPath = try #require(controller.stagedPaidUpload?.sessionDirectoryPath)
+        #expect(FileManager.default.fileExists(atPath: sessionDirPath))
+
+        // Confirm once while offline -> fails and remains in pending queue.
+        await controller.confirmStagedUpload()
+        #expect(controller.pendingUploads.count == 1)
+        #expect(uploader.uploadedMetadata.isEmpty)
+
+        // Come back online -> retryPendingUploads() MUST NOT auto-upload deAPI!
+        uploader.shouldFail = false
+        await controller.retryPendingUploads()
+        #expect(uploader.uploadedMetadata.isEmpty)
+        #expect(controller.stagedPaidUpload != nil)
+        if case .processing(.awaitingUploadConfirmation(let usd)) = controller.state {
+            #expect(abs(usd - 0.055) < 0.0001)
+        } else {
+            Issue.record("Expected awaitingUploadConfirmation on deAPI retry, got \(controller.state)")
+        }
+
+        // Explicit user confirmation uploads and deletes local session directory.
+        await controller.confirmStagedUpload()
+        #expect(uploader.uploadedMetadata.count == 1)
+        #expect(controller.pendingUploads.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: sessionDirPath))
+    }
+
+    @MainActor @Test func server422SecretRejectionStopsRetryingAndRemovesFromPendingQueue() async throws {
+        let dir = try Self.tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let capture = MockMeetingCapture()
+        let uploader = MockMeetingUploader()
+        uploader.uploadError = HerdrClient.Failure.http(
+            422,
+            "Refused: secret-shaped value (token) after 'sk-' in body line 1."
+        )
+
+        let controller = MeetingRecorderController(
+            capture: capture,
+            transcriber: MockLocalTranscriber(transcript: nil),
+            uploader: uploader,
+            recordingsDirectory: dir
+        )
+        controller.engine = .local
+        controller.meetingTitle = "Secret Rejection Test"
+
+        await controller.startRecording()
+        await controller.stopRecording()
+
+        #expect(controller.pendingUploads.isEmpty)
+        if case .failed(let msg) = controller.state {
+            #expect(msg.contains("rejected by server"))
+            #expect(msg.contains("not queued for retry"))
+        } else {
+            Issue.record("Expected .failed state on 422 rejection, got \(controller.state)")
+        }
     }
 }

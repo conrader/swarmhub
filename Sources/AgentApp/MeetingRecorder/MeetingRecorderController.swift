@@ -150,6 +150,7 @@ import Foundation
                 createdAt: now(),
                 metadata: metadata,
                 chunkPaths: stopResult.chunkURLs.map(\.path),
+                sessionDirectoryPath: stopResult.sessionDirectory.path,
                 leftChannelPath: stopResult.leftChannelURL?.path,
                 rightChannelPath: stopResult.rightChannelURL?.path,
                 lastError: nil
@@ -218,6 +219,7 @@ import Foundation
             createdAt: staged.createdAt,
             metadata: updatedMeta,
             chunkPaths: staged.chunkPaths,
+            sessionDirectoryPath: staged.sessionDirectoryPath,
             leftChannelPath: staged.leftChannelPath,
             rightChannelPath: staged.rightChannelPath,
             lastError: nil
@@ -231,6 +233,18 @@ import Foundation
         guard !state.isBusy else { return }
         let items = pendingStore.loadAll()
         guard let first = items.first else { return }
+        if first.metadata.engine == .deAPI {
+            // Never auto-upload a billable deAPI item without explicit user confirmation.
+            let quoted = await uploader.quoteMeeting(
+                durationSeconds: first.metadata.durationSeconds,
+                engine: .deAPI,
+                diarize: first.metadata.diarize
+            )
+            liveEstimatedPriceUSD = quoted
+            stagedPaidUpload = first
+            state = .processing(.awaitingUploadConfirmation(estimatedUSD: quoted))
+            return
+        }
         await uploadPendingItem(first)
     }
 
@@ -257,17 +271,31 @@ import Foundation
         do {
             let receipt = try await uploader.uploadMeeting(metadata: item.metadata, chunkURLs: urls)
             pendingStore.remove(id: item.id)
+            pendingStore.cleanupRecordingFiles(for: item)
             pendingUploads = pendingStore.loadAll()
             lastReceipt = receipt
             meetingTitle = ""
             state = .completed(receipt)
         } catch {
+            if let rejectionMessage = Self.nonRetryableRejectionMessage(error) {
+                pendingStore.remove(id: item.id)
+                pendingUploads = pendingStore.loadAll()
+                state = .failed("Upload rejected by server (not queued for retry): \(rejectionMessage)")
+                return
+            }
             var failed = item
             failed.lastError = error.localizedDescription
             pendingStore.enqueue(failed)
             pendingUploads = pendingStore.loadAll()
             state = .failed("Saved locally for retry. Upload failed: \(error.localizedDescription)")
         }
+    }
+
+    private static func nonRetryableRejectionMessage(_ error: Error) -> String? {
+        if case HerdrClient.Failure.http(let status, let message) = error, status == 422 {
+            return message.isEmpty ? "HTTP 422 (rejected)" : message
+        }
+        return nil
     }
 
     private func startTimer() {

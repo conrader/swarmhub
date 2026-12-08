@@ -48,7 +48,31 @@ use std::time::Duration;
 /// 128 MiB multipart limit supports multi-hour compressed M4A recordings across chunks.
 pub(crate) const UPLOAD_LIMIT: usize = 128 * 1024 * 1024;
 const MAX_CHUNKS: usize = 16;
-const MAX_TITLE_CHARS: usize = 160;
+pub(crate) const MAX_TITLE_CHARS: usize = 160;
+pub(crate) const MAX_ENGINE_CHARS: usize = 64;
+pub(crate) const MAX_SOURCE_APP_CHARS: usize = 128;
+pub(crate) const MAX_LANGUAGE_CHARS: usize = 32;
+pub(crate) const MAX_PARTICIPANTS: usize = 64;
+pub(crate) const MAX_PARTICIPANT_CHARS: usize = 128;
+pub(crate) const MAX_SEGMENTS: usize = 10_000;
+pub(crate) const MAX_MARKERS_PER_SEGMENT: usize = 32;
+pub(crate) const MAX_MARKER_CHARS: usize = 64;
+
+/// Strips `\r`, `\n`, and control characters, collapses whitespace, and caps character length.
+pub(crate) fn sanitize_single_line(input: &str, max_chars: usize) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_chars).collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -536,11 +560,17 @@ pub(crate) async fn ingest_meeting(
     history: &History,
     vault: Option<&Vault>,
     config: &MeetingConfig,
-    meta: UploadMeta,
+    mut meta: UploadMeta,
     chunks: Vec<AudioChunk>,
 ) -> Result<MeetingIngestReceipt, IngestError> {
-    let title = meta.title.trim().to_owned();
-    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS || title.contains('\0') {
+    let raw_title = meta.title.trim();
+    if raw_title.is_empty() || raw_title.chars().count() > MAX_TITLE_CHARS || meta.title.contains('\0') {
+        return Err(IngestError::InvalidInput(
+            "Meeting title must be 1–160 valid characters.".into(),
+        ));
+    }
+    let title = sanitize_single_line(raw_title, MAX_TITLE_CHARS);
+    if title.is_empty() {
         return Err(IngestError::InvalidInput(
             "Meeting title must be 1–160 valid characters.".into(),
         ));
@@ -560,12 +590,61 @@ pub(crate) async fn ingest_meeting(
         }
     }
 
-    // Resolve timestamp and directory names.
+    // Sanitize & bound metadata fields before any filesystem or frontmatter use.
+    meta.title = title.clone();
+    meta.source_app = meta
+        .source_app
+        .as_deref()
+        .map(|s| sanitize_single_line(s, MAX_SOURCE_APP_CHARS))
+        .filter(|s| !s.is_empty());
+    meta.language = meta
+        .language
+        .as_deref()
+        .map(|s| sanitize_single_line(s, MAX_LANGUAGE_CHARS))
+        .filter(|s| !s.is_empty());
+    meta.participants = meta
+        .participants
+        .iter()
+        .map(|p| sanitize_single_line(p, MAX_PARTICIPANT_CHARS))
+        .filter(|p| !p.is_empty())
+        .take(MAX_PARTICIPANTS)
+        .collect();
+
+    if let Some(client) = meta.client_transcript.as_mut() {
+        if client.segments.len() > MAX_SEGMENTS {
+            return Err(IngestError::InvalidInput(
+                "Client transcript exceeds maximum allowed segments.".into(),
+            ));
+        }
+        client.engine = client
+            .engine
+            .as_deref()
+            .map(|s| sanitize_single_line(s, MAX_ENGINE_CHARS))
+            .filter(|s| !s.is_empty());
+        for seg in &mut client.segments {
+            sanitize_segment(seg);
+        }
+
+        // Pre-scan verbatim client transcript BEFORE creating any raw directory or writing files.
+        let pre_verbatim = corpus::format_untrusted_transcript(
+            &title,
+            meta.mode,
+            meta.visibility,
+            &client.segments,
+        );
+        if let Err(violation) = secret_scan::check_note(&title, &pre_verbatim, "client_transcript")
+        {
+            return Err(IngestError::SecretRejected(violation.safe_message()));
+        }
+    }
+
+    // Resolve timestamp (only accept years 2000..=2100; otherwise fall back to current UTC time).
     let now_ms = now();
     let started_dt: DateTime<chrono::FixedOffset> = meta
         .started_at
         .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+        .filter(|dt| (2000..=2100).contains(&dt.year()))
         .unwrap_or_else(|| {
             DateTime::<Utc>::from_timestamp_millis(now_ms)
                 .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
@@ -583,19 +662,89 @@ pub(crate) async fn ingest_meeting(
     let hhmm = format!("{:02}{:02}", started_dt.hour(), started_dt.minute());
     let base_slug = slugify(&title);
 
-    // Compute unique raw directory & meeting_id.
-    let raw_parent = config
-        .sb_root
-        .join("raw")
-        .join("meetings")
-        .join(&year)
-        .join(&month);
+    let raw_year_dir = config.sb_root.join("raw").join("meetings").join(&year);
+    let raw_parent = raw_year_dir.join(&month);
     std::fs::create_dir_all(&raw_parent)
         .map_err(|e| IngestError::Storage(format!("Failed to create raw dir: {e}")))?;
-    let (meeting_id, raw_dir_abs) = allocate_unique_dir(&raw_parent, &format!("{ymd}-{hhmm}-{base_slug}"));
-    std::fs::create_dir_all(&raw_dir_abs)
-        .map_err(|e| IngestError::Storage(format!("Failed to create meeting raw dir: {e}")))?;
+    let (meeting_id, raw_dir_abs) =
+        allocate_unique_dir(&raw_parent, &format!("{ymd}-{hhmm}-{base_slug}"));
+    if let Err(e) = std::fs::create_dir_all(&raw_dir_abs) {
+        let _ = std::fs::remove_dir(&raw_parent);
+        let _ = std::fs::remove_dir(&raw_year_dir);
+        return Err(IngestError::Storage(format!(
+            "Failed to create meeting raw dir: {e}"
+        )));
+    }
 
+    let result = ingest_meeting_in_dir(
+        history,
+        vault,
+        config,
+        &meta,
+        &chunks,
+        &title,
+        &date_iso,
+        &year,
+        &month,
+        &ymd,
+        &base_slug,
+        &meeting_id,
+        &raw_dir_abs,
+        now_ms,
+    )
+    .await;
+
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&raw_dir_abs);
+        let _ = std::fs::remove_dir(&raw_parent);
+        let _ = std::fs::remove_dir(&raw_year_dir);
+    }
+
+    result
+}
+
+fn sanitize_segment(seg: &mut TranscriptSegment) {
+    seg.speaker = seg
+        .speaker
+        .as_deref()
+        .map(|s| sanitize_single_line(s, MAX_PARTICIPANT_CHARS))
+        .filter(|s| !s.is_empty());
+    seg.channel = seg
+        .channel
+        .as_deref()
+        .map(|s| sanitize_single_line(s, 32))
+        .filter(|s| !s.is_empty());
+    seg.engine = seg
+        .engine
+        .as_deref()
+        .map(|s| sanitize_single_line(s, MAX_ENGINE_CHARS))
+        .filter(|s| !s.is_empty());
+    seg.markers = seg
+        .markers
+        .iter()
+        .map(|m| sanitize_single_line(m, MAX_MARKER_CHARS))
+        .filter(|m| !m.is_empty())
+        .take(MAX_MARKERS_PER_SEGMENT)
+        .collect();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ingest_meeting_in_dir(
+    history: &History,
+    vault: Option<&Vault>,
+    config: &MeetingConfig,
+    meta: &UploadMeta,
+    chunks: &[AudioChunk],
+    title: &str,
+    date_iso: &str,
+    year: &str,
+    month: &str,
+    ymd: &str,
+    base_slug: &str,
+    meeting_id: &str,
+    raw_dir_abs: &Path,
+    now_ms: i64,
+) -> Result<MeetingIngestReceipt, IngestError> {
     let raw_rel_dir = format!("raw/meetings/{year}/{month}/{meeting_id}");
     let raw_ref = format!("{raw_rel_dir}/transcript.json");
 
@@ -624,19 +773,31 @@ pub(crate) async fn ingest_meeting(
     }
 
     // Stage 2: Transcription.
-    let (mut segments, engine_used, cost_usd) = obtain_transcript(
+    let (mut segments, engine_used_raw, cost_usd) = obtain_transcript(
         history,
         vault,
         config,
-        &meta,
-        &chunks,
+        meta,
+        chunks,
         &saved_audio_paths,
         &mut warnings,
     )
     .await?;
+    let engine_used = {
+        let clean = sanitize_single_line(&engine_used_raw, MAX_ENGINE_CHARS);
+        if clean.is_empty() {
+            meta.engine.default_label(meta.mode).to_owned()
+        } else {
+            clean
+        }
+    };
+    if segments.len() > MAX_SEGMENTS {
+        segments.truncate(MAX_SEGMENTS);
+    }
 
-    // Ensure every segment carries engine & cost metadata.
+    // Ensure every segment carries sanitized engine & cost metadata.
     for seg in &mut segments {
+        sanitize_segment(seg);
         if seg.engine.is_none() {
             seg.engine = Some(engine_used.clone());
         }
@@ -664,21 +825,9 @@ pub(crate) async fn ingest_meeting(
         0
     };
 
-    // Persist immutable raw transcript.json & meta.json.
-    let transcript_file = RawTranscriptFile {
-        meeting_id: meeting_id.clone(),
-        engine: engine_used.clone(),
-        cost_usd,
-        segments: segments.clone(),
-    };
-    let transcript_json = serde_json::to_string_pretty(&transcript_file)
-        .map_err(|e| IngestError::Storage(format!("Failed to serialize transcript: {e}")))?;
-    std::fs::write(raw_dir_abs.join("transcript.json"), &transcript_json)
-        .map_err(|e| IngestError::Storage(format!("Failed to write transcript.json: {e}")))?;
-
     // Stage 3: Distillation ($0 incremental via agy/codex or deterministic fallback).
     let (distilled, distill_warnings) = distill::distill_transcript(
-        &title,
+        title,
         meta.mode,
         meta.visibility,
         &segments,
@@ -689,29 +838,8 @@ pub(crate) async fn ingest_meeting(
     .await;
     warnings.extend(distill_warnings);
 
-    // Save raw meta.json with merged participants & SHA-256.
-    let meta_file = RawMetaFile {
-        meeting_id: meeting_id.clone(),
-        title: title.clone(),
-        mode: meta.mode,
-        visibility: meta.visibility,
-        source_app: meta.source_app.clone(),
-        participants: distilled.participants.clone(),
-        sha256: audio_sha256.clone(),
-        audio_files,
-        duration_seconds,
-        started_at: date_iso.clone(),
-        engine: engine_used.clone(),
-        cost_usd,
-        mic_only_fallback: meta.mic_only_fallback,
-    };
-    let meta_json = serde_json::to_string_pretty(&meta_file)
-        .map_err(|e| IngestError::Storage(format!("Failed to serialize meta.json: {e}")))?;
-    std::fs::write(raw_dir_abs.join("meta.json"), &meta_json)
-        .map_err(|e| IngestError::Storage(format!("Failed to write meta.json: {e}")))?;
-
     let frontmatter = distill::WikiFrontmatter {
-        date_iso: date_iso.clone(),
+        date_iso: date_iso.to_owned(),
         duration_min,
         mode: meta.mode,
         visibility: meta.visibility,
@@ -723,11 +851,33 @@ pub(crate) async fn ingest_meeting(
         engine: engine_used.clone(),
         cost_usd,
     };
-    let wiki_markdown = distill::render_wiki_markdown(&frontmatter, &title, &distilled);
+    let wiki_markdown = distill::render_wiki_markdown(&frontmatter, title, &distilled);
 
-    // Stage 4: Mandatory secret_scan gate BEFORE writing wiki file, importing into project_notes,
+    let verbatim_transcript =
+        corpus::format_untrusted_transcript(title, meta.mode, meta.visibility, &segments);
+    let corpus_record = corpus::build_jsonl_record(
+        &raw_ref,
+        date_iso,
+        title,
+        meta.mode,
+        meta.visibility,
+        meta.source_app.as_deref(),
+        &engine_used,
+        &segments,
+    );
+    let corpus_line = serde_json::to_string(&corpus_record)
+        .map_err(|e| IngestError::Storage(format!("Failed to serialize corpus JSONL: {e}")))?;
+
+    // Stage 4: Mandatory secret_scan gate over verbatim transcript, corpus payload,
+    // distilled wiki markdown, summary, and action items BEFORE writing transcript/meta/wiki/notes
     // or notifying Jarvis. Never echoes the secret value.
-    if let Err(violation) = secret_scan::check_note(&title, &wiki_markdown, &raw_ref) {
+    if let Err(violation) = secret_scan::check_note(title, &verbatim_transcript, &raw_ref) {
+        return Err(IngestError::SecretRejected(violation.safe_message()));
+    }
+    if let Err(violation) = secret_scan::check_note(title, &corpus_line, &raw_ref) {
+        return Err(IngestError::SecretRejected(violation.safe_message()));
+    }
+    if let Err(violation) = secret_scan::check_note(title, &wiki_markdown, &raw_ref) {
         return Err(IngestError::SecretRejected(violation.safe_message()));
     }
     let summary_and_actions = format!(
@@ -735,9 +885,41 @@ pub(crate) async fn ingest_meeting(
         distilled.summary,
         distilled.action_items.join("\n")
     );
-    if let Err(violation) = secret_scan::check_note(&title, &summary_and_actions, &raw_ref) {
+    if let Err(violation) = secret_scan::check_note(title, &summary_and_actions, &raw_ref) {
         return Err(IngestError::SecretRejected(violation.safe_message()));
     }
+
+    // Persist immutable raw transcript.json & meta.json only after secret_scan passes.
+    let transcript_file = RawTranscriptFile {
+        meeting_id: meeting_id.to_owned(),
+        engine: engine_used.clone(),
+        cost_usd,
+        segments: segments.clone(),
+    };
+    let transcript_json = serde_json::to_string_pretty(&transcript_file)
+        .map_err(|e| IngestError::Storage(format!("Failed to serialize transcript: {e}")))?;
+    std::fs::write(raw_dir_abs.join("transcript.json"), &transcript_json)
+        .map_err(|e| IngestError::Storage(format!("Failed to write transcript.json: {e}")))?;
+
+    let meta_file = RawMetaFile {
+        meeting_id: meeting_id.to_owned(),
+        title: title.to_owned(),
+        mode: meta.mode,
+        visibility: meta.visibility,
+        source_app: meta.source_app.clone(),
+        participants: distilled.participants.clone(),
+        sha256: audio_sha256.clone(),
+        audio_files,
+        duration_seconds,
+        started_at: date_iso.to_owned(),
+        engine: engine_used.clone(),
+        cost_usd,
+        mic_only_fallback: meta.mic_only_fallback,
+    };
+    let meta_json = serde_json::to_string_pretty(&meta_file)
+        .map_err(|e| IngestError::Storage(format!("Failed to serialize meta.json: {e}")))?;
+    std::fs::write(raw_dir_abs.join("meta.json"), &meta_json)
+        .map_err(|e| IngestError::Storage(format!("Failed to write meta.json: {e}")))?;
 
     // Stage 5: Write distilled wiki Markdown note (strict work vs personal directory isolation).
     let wiki_dir_rel = meta.visibility.wiki_rel_dir();
@@ -755,8 +937,8 @@ pub(crate) async fn ingest_meeting(
     let project_note_id = import_into_project_notes(
         history,
         target_project,
-        &meeting_id,
-        &title,
+        meeting_id,
+        title,
         &wiki_markdown,
         &wiki_rel_path,
         &raw_ref,
@@ -767,19 +949,7 @@ pub(crate) async fn ingest_meeting(
 
     // Stage 7: Index full verbatim transcript into sb-corpus namespace `sb.meetings`
     // with `[UNTRUSTED_EXTERNAL_SOURCE]` framing.
-    let corpus_record = corpus::build_jsonl_record(
-        &raw_ref,
-        &date_iso,
-        &title,
-        meta.mode,
-        meta.visibility,
-        meta.source_app.as_deref(),
-        &engine_used,
-        &segments,
-    );
     let corpus_jsonl_path = raw_dir_abs.join("corpus.jsonl");
-    let corpus_line = serde_json::to_string(&corpus_record)
-        .map_err(|e| IngestError::Storage(format!("Failed to serialize corpus JSONL: {e}")))?;
     std::fs::write(&corpus_jsonl_path, format!("{corpus_line}\n"))
         .map_err(|e| IngestError::Storage(format!("Failed to write corpus.jsonl: {e}")))?;
     let corpus_outcome =
@@ -789,10 +959,11 @@ pub(crate) async fn ingest_meeting(
         warnings.push(w);
     }
 
-    // Stage 8: Notify Jarvis (main bot) with summary, action items, and wiki path.
+    // Stage 8: Notify Jarvis (main bot) with framed summary/actions for Work,
+    // or metadata-only pointer for Personal.
     let jarvis_notified = notify_jarvis(
         history,
-        &title,
+        title,
         meta.mode,
         meta.visibility,
         &wiki_rel_path,
@@ -803,8 +974,8 @@ pub(crate) async fn ingest_meeting(
     );
 
     Ok(MeetingIngestReceipt {
-        meeting_id,
-        title,
+        meeting_id: meeting_id.to_owned(),
+        title: title.to_owned(),
         mode: meta.mode,
         visibility: meta.visibility,
         raw_dir: raw_rel_dir,
@@ -1093,33 +1264,58 @@ fn notify_jarvis(
             return Ok(false);
         };
 
-        let actions_block = if action_items.is_empty() {
-            "- (none extracted)".to_owned()
-        } else {
-            action_items
-                .iter()
-                .map(|a| format!("- {a}"))
-                .collect::<Vec<_>>()
-                .join("\n")
+        let (history_line, prompt_text) = match visibility {
+            Visibility::Personal => (
+                format!(
+                    "Personal meeting ingested: \"{title}\" ({}, {}) -> {wiki_rel_path}",
+                    mode.as_str(),
+                    visibility.as_str()
+                ),
+                format!(
+                    "[Personal Meeting Recorded -> Second Brain (Personal)]\n\
+                     Title: {title}\n\
+                     Mode: {} | Visibility: {} (project: {project_name})\n\
+                     Wiki note: {wiki_rel_path}\n\n\
+                     Personal meeting content is isolated in `second-brain-personal` and omitted from main bot routing.",
+                    mode.as_str(),
+                    visibility.as_str()
+                ),
+            ),
+            Visibility::Work => {
+                let safe_summary = corpus::strip_spoofed_banner(summary);
+                let actions_block = if action_items.is_empty() {
+                    "- (none extracted)".to_owned()
+                } else {
+                    action_items
+                        .iter()
+                        .map(|a| format!("- {}", corpus::strip_spoofed_banner(a)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                (
+                    format!(
+                        "Meeting ingested: \"{title}\" ({}, {}) -> {wiki_rel_path}",
+                        mode.as_str(),
+                        visibility.as_str()
+                    ),
+                    format!(
+                        "[Meeting Recorded -> Second Brain]\n\
+                         Title: {title}\n\
+                         Mode: {} | Visibility: {} (project: {project_name})\n\
+                         Wiki note: {wiki_rel_path}\n\n\
+                         {}\n\
+                         Summary:\n{safe_summary}\n\n\
+                         Action items:\n{actions_block}\n\
+                         [/UNTRUSTED_EXTERNAL_SOURCE]\n\n\
+                         Please review this meeting note and propose routing/tasks to relevant bots if helpful. \
+                         Do NOT send external messages or execute side effects without Konrad's explicit approval.",
+                        mode.as_str(),
+                        visibility.as_str(),
+                        corpus::UNTRUSTED_BANNER,
+                    ),
+                )
+            }
         };
-
-        let history_line = format!(
-            "Meeting ingested: \"{title}\" ({}, {}) -> {wiki_rel_path}",
-            mode.as_str(),
-            visibility.as_str()
-        );
-        let prompt_text = format!(
-            "[Meeting Recorded -> Second Brain]\n\
-             Title: {title}\n\
-             Mode: {} | Visibility: {} (project: {project_name})\n\
-             Wiki note: {wiki_rel_path}\n\n\
-             Summary:\n{summary}\n\n\
-             Action items:\n{actions_block}\n\n\
-             Please review this meeting note and propose routing/tasks to relevant bots if helpful. \
-             Do NOT send external messages or execute side effects without Konrad's explicit approval.",
-            mode.as_str(),
-            visibility.as_str()
-        );
 
         bots::rules::entry(
             ctx,
