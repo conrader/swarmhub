@@ -1171,6 +1171,7 @@ private struct TranscriptFixtureView: View {
     #expect(f.store.chats[chatBot.id]?.outbox.count == 1)
 
     let stopTask = Task { await f.store.stop(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
     let interrupt = try await f.next("/api/agents/t1/1/interrupt")
     #expect(f.store.chats[chatBot.id]?.outbox.isEmpty == true)
     #expect(f.store.chats[chatBot.id]?.draft == "queued follow-up")
@@ -1201,24 +1202,26 @@ private struct TranscriptFixtureView: View {
     try await f.next("/api/history/c/t1/1").finish(f.emptyFeed)
     await open.value
 
-    // Start an older background refresh while the bot is working, holding /api/layout so it commits after stop.
+    // Start an older background refresh while the bot is working, holding /api/app/layout so it commits after stop.
     let bgRefresh = Task { await f.store.refresh(in: f.connection) }
-    try await f.next("/api/bots").finish(#"{"main":"alpha","bots":[{"id":"a","name":"Alpha","agent_name":"alpha","main":true,"template":"","model":"","instructions":""}]}"#)
+    try await f.next("/api/bots").finish(#"{"main":"alpha","bots":[{"id":"a","name":"Alpha","agent_name":"alpha","main":true,"template":"","model":"","instructions":"","projects":[],"unread":0,"read_through":0}]}"#)
     try await f.next("/api/approvals").finish(#"{"pending":[]}"#)
-    try await f.next("/api/bot_history").finish(#"{"items":[],"missions":[]}"#)
+    try await f.next("/api/bots/history").finish(f.emptyFeed)
     let bgWorkspace = try await f.next("/api/workspace")
-    let bgLayout = try await f.next("/api/layout")
-    try await f.next("/api/browser").finish(#"{"bot":null}"#)
-    try await f.next("/api/fleet/todos").finish(#"{"items":[]}"#)
+    let bgLayout = try await f.next("/api/app/layout")
+    try await f.next("/api/browser-box/bot").finish(#"{"bot":null}"#)
+    try await f.next("/api/fleet/todos").finish("{}")
     bgWorkspace.finish(workingWorkspace)
 
     let stopTask = Task { await f.store.stop(chatBot, in: f.connection) }
+    try await f.next("/api/workspace").finish(workingWorkspace)
     try await f.next("/api/agents/t1/1/interrupt").finish(#"{"outcome":"stopped"}"#)
     try await f.next("/api/workspace").finish(idleWorkspace)
     await stopTask.value
     #expect(f.store.isBotWorking(chatBot, in: f.connection) == false)
 
     bgLayout.finish(#"{}"#)
+    try await f.next("/api/agents/t1/1/helpers").finish(#"{"helpers":[]}"#)
     await bgRefresh.value
     #expect(f.store.isBotWorking(chatBot, in: f.connection) == false)
 }

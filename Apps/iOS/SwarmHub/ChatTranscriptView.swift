@@ -6,7 +6,7 @@ struct ChatTranscriptView: View {
     var heldBurst: MobileStore.HeldBurst? = nil
     let loadOlder: () -> Void
     let answer: (String, ChatLine.Choices) -> Void
-    var restore: ((String) -> Void)? = nil
+    var restore: ((String, [TaskAttachment]) -> Void)? = nil
     var allowAnotherSend: ((String) -> Void)? = nil
     var dismissSendFailure: ((String) -> Void)? = nil
     var sendHeldNow: (() -> Void)? = nil
@@ -95,7 +95,7 @@ struct ChatTranscriptView: View {
                     .disabled(chat.loadingOlder != nil)
                     .font(.footnote).frame(maxWidth: .infinity)
                 }
-                let isDraftEmpty = draftIsEmpty ?? chat.draft.isEmpty
+                let isDraftEmpty = (draftIsEmpty ?? chat.draft.isEmpty) && chat.draftAttachments.isEmpty
                 let outboxByID = chat.outbox.isEmpty ? [:] : Dictionary(chat.outbox.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 let awaitingAnswerIDs = chat.awaitingAnswerEntryIDs()
                 ForEach(chat.entries) { entry in
@@ -106,6 +106,7 @@ struct ChatTranscriptView: View {
                             let item = outboxByID[line.displayID]
                             LineView(line: line, time: entry.time,
                                      restoreText: item?.text,
+                                     restoreAttachments: item?.attachments ?? [],
                                      restore: isDraftEmpty ? restore : nil,
                                      reviewed: item?.reviewed == true,
                                      review: item?.needsReview == true ? { allowAnotherSend?(line.displayID) } : nil,

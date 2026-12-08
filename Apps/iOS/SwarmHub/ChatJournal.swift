@@ -114,6 +114,7 @@ final class ChatJournalWriter: @unchecked Sendable {
     struct Saved: Codable, Equatable, Sendable {
         var session: SessionRef?
         var draft: String
+        var draftAttachments: [TaskAttachment]?
         var draftRevision: Int
         var outbox: [MobileStore.Chat.Outgoing]
         var dismissedSendFailures: Set<String>?
@@ -121,6 +122,7 @@ final class ChatJournalWriter: @unchecked Sendable {
         init(_ chat: MobileStore.Chat) {
             session = chat.session
             draft = chat.draft
+            draftAttachments = chat.draftAttachments.isEmpty ? nil : chat.draftAttachments
             draftRevision = chat.draftRevision
             outbox = chat.outbox
             dismissedSendFailures = chat.dismissedSendFailures.isEmpty ? nil : chat.dismissedSendFailures
@@ -130,6 +132,7 @@ final class ChatJournalWriter: @unchecked Sendable {
             var chat = MobileStore.Chat()
             chat.select(session)
             chat.draft = draft
+            chat.draftAttachments = draftAttachments ?? []
             chat.draftRevision = draftRevision
             chat.dismissedSendFailures = dismissedSendFailures ?? []
             chat.outbox = outbox.map { original in

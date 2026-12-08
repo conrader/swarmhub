@@ -26,6 +26,7 @@ import SwiftUI
         let botID: String
         let connectionID: UUID
         var lines: [String]
+        var attachments: [TaskAttachment] = []
         var isComposingFollowUp: Bool
         let createdAt: Date
 
@@ -548,12 +549,14 @@ import SwiftUI
     }
 
     private func cancelQueuedSendsForStop(_ botID: String, in connection: UUID) {
-        let heldText = cancelHeldBurst(for: botID)
+        let held = cancelHeldBurstWithAttachments(for: botID)
         var waitingTexts: [String] = []
+        var waitingAttachments: [TaskAttachment] = []
         if connection == connectionID, var chat = chats[botID] {
             let waiting = chat.outbox.filter { $0.delivery == .waiting }
             if !waiting.isEmpty {
                 waitingTexts = waiting.map(\.text)
+                waitingAttachments = waiting.flatMap(\.attachments)
                 chat.outbox.removeAll { $0.delivery == .waiting }
                 chat.rebuild()
                 chats[botID] = chat
@@ -564,12 +567,13 @@ import SwiftUI
                 writes[botID] = nil
             }
         }
-        let restoredParts = [heldText].compactMap { $0 } + waitingTexts
+        let restoredParts = [held?.text].compactMap { $0 } + waitingTexts
         let combined = restoredParts
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n")
-        if !combined.isEmpty {
-            restoreHeldBurstToDraft(combined, for: botID)
+        let restoredAttachments = (held?.attachments ?? []) + waitingAttachments
+        if !combined.isEmpty || !restoredAttachments.isEmpty {
+            restoreHeldBurstToDraft(combined, attachments: restoredAttachments, for: botID)
         }
     }
 
@@ -793,8 +797,9 @@ import SwiftUI
         guard connection == connectionID, var chat = chats[bot.id], let i = chat.outbox.firstIndex(where: { $0.id == id }),
               chat.outbox[i].needsReview else { return }
         chat.outbox[i].reviewed = true
-        if chat.draft.isEmpty {
+        if chat.draft.isEmpty && chat.draftAttachments.isEmpty {
             chat.draft = chat.outbox[i].text
+            chat.draftAttachments = chat.outbox[i].attachments
             chat.draftRevision += 1
         }
         chats[bot.id] = chat
@@ -896,11 +901,23 @@ import SwiftUI
 
     // MARK: Sending
 
-    func setDraft(_ draft: String, for bot: Bot, in connection: UUID, immediately: Bool = true) {
+    func setDraft(_ draft: String, attachments: [TaskAttachment]? = nil, for bot: Bot, in connection: UUID, immediately: Bool = true) {
         guard connection == connectionID else { return }
         var chat = chats[bot.id] ?? Chat()
-        if chat.draft == draft && chat.draftRevision > 0 && !immediately { return }
+        let attachmentsUnchanged = attachments == nil || chat.draftAttachments == attachments
+        if chat.draft == draft && attachmentsUnchanged && chat.draftRevision > 0 && !immediately { return }
         chat.draft = draft
+        if let attachments { chat.draftAttachments = attachments }
+        chat.draftRevision += 1
+        chats[bot.id] = chat
+        save(chat, for: bot.id, immediately: immediately)
+    }
+
+    func setDraftAttachments(_ attachments: [TaskAttachment], for bot: Bot, in connection: UUID, immediately: Bool = false) {
+        guard connection == connectionID else { return }
+        var chat = chats[bot.id] ?? Chat()
+        if chat.draftAttachments == attachments && chat.draftRevision > 0 && !immediately { return }
+        chat.draftAttachments = attachments
         chat.draftRevision += 1
         chats[bot.id] = chat
         save(chat, for: bot.id, immediately: immediately)
@@ -909,25 +926,44 @@ import SwiftUI
     /// Keep a copy and register the write synchronously in tap order. The next draft may be
     /// edited while this one is in flight. Only the matching acknowledged draft is cleared.
     @discardableResult
-    func submit(_ text: String, to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
+    func submit(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
         if burstQuiet > .zero {
-            holdBurst(text, to: bot, in: connection)
+            holdBurst(text, attachments: attachments, to: bot, in: connection)
             return nil
         }
-        return dispatchImmediate(text, to: bot, in: connection)
+        return dispatchImmediate(text, attachments: attachments, to: bot, in: connection)
     }
 
-    private func holdBurst(_ text: String, to bot: Bot, in connection: UUID) {
+    private func holdBurst(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, in connection: UUID) {
         guard api(for: connection) != nil else { return }
         retryChatStorage(in: connection)
         var chat = chats[bot.id] ?? Chat()
-        guard journal != nil, chat.canSend(text) else { return }
+        guard journal != nil, chat.canSend(text, attachments: attachments) else { return }
         chat.clearStopProblem()
         chats[bot.id] = chat
         if var existing = heldBursts[bot.id], existing.connectionID == connection {
-            existing.lines.append(text)
-            existing.isComposingFollowUp = false
-            heldBursts[bot.id] = existing
+            let combinedAttachments = existing.attachments + attachments
+            if (try? TaskAttachment.validate(combinedAttachments)) == nil {
+                flushHeldBurst(for: bot.id)
+                heldBurstTimers.removeValue(forKey: bot.id)?.cancel()
+                heldBursts[bot.id] = HeldBurst(
+                    id: UUID(),
+                    bot: bot,
+                    botID: bot.id,
+                    connectionID: connection,
+                    lines: text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [text],
+                    attachments: attachments,
+                    isComposingFollowUp: false,
+                    createdAt: .now
+                )
+            } else {
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    existing.lines.append(text)
+                }
+                existing.attachments = combinedAttachments
+                existing.isComposingFollowUp = false
+                heldBursts[bot.id] = existing
+            }
         } else {
             heldBurstTimers.removeValue(forKey: bot.id)?.cancel()
             heldBursts[bot.id] = HeldBurst(
@@ -935,13 +971,15 @@ import SwiftUI
                 bot: bot,
                 botID: bot.id,
                 connectionID: connection,
-                lines: [text],
+                lines: text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [text],
+                attachments: attachments,
                 isComposingFollowUp: false,
                 createdAt: .now
             )
         }
-        if chat.draft == text {
+        if chat.draft == text && chat.draftAttachments == attachments {
             chat.draft = ""
+            chat.draftAttachments = []
             chat.draftRevision += 1
             chats[bot.id] = chat
             save(chat, for: bot.id, immediately: false)
@@ -979,14 +1017,19 @@ import SwiftUI
         }
     }
 
-    private func restoreHeldBurstToDraft(_ merged: String, for botID: String) {
-        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    private func restoreHeldBurstToDraft(_ merged: String, attachments: [TaskAttachment] = [], for botID: String) {
+        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
         var chat = chats[botID] ?? Chat()
-        let existing = chat.draft
-        let combined = existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? merged
-            : merged + "\n" + existing
-        chat.draft = combined
+        if !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let existing = chat.draft
+            let combined = existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? merged
+                : merged + "\n" + existing
+            chat.draft = combined
+        }
+        if !attachments.isEmpty {
+            chat.draftAttachments = attachments + chat.draftAttachments
+        }
         chat.draftRevision += 1
         chats[botID] = chat
         save(chat, for: botID, immediately: false)
@@ -1001,13 +1044,13 @@ import SwiftUI
         heldBurstTimers.removeValue(forKey: botID)?.cancel()
         guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
         let merged = burst.mergedText
-        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard !merged.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !burst.attachments.isEmpty else { return nil }
         guard burst.connectionID == connectionID else {
-            restoreHeldBurstToDraft(merged, for: botID)
+            restoreHeldBurstToDraft(merged, attachments: burst.attachments, for: botID)
             return nil
         }
-        guard let write = dispatchImmediate(merged, to: burst.bot, in: burst.connectionID) else {
-            restoreHeldBurstToDraft(merged, for: botID)
+        guard let write = dispatchImmediate(merged, attachments: burst.attachments, to: burst.bot, in: burst.connectionID) else {
+            restoreHeldBurstToDraft(merged, attachments: burst.attachments, for: botID)
             return nil
         }
         return write
@@ -1021,20 +1064,25 @@ import SwiftUI
 
     @discardableResult
     func cancelHeldBurst(for botID: String) -> String? {
-        heldBurstTimers.removeValue(forKey: botID)?.cancel()
-        guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
-        return burst.mergedText
+        cancelHeldBurstWithAttachments(for: botID)?.text
     }
 
     @discardableResult
-    private func dispatchImmediate(_ text: String, to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
+    func cancelHeldBurstWithAttachments(for botID: String) -> (text: String, attachments: [TaskAttachment])? {
+        heldBurstTimers.removeValue(forKey: botID)?.cancel()
+        guard let burst = heldBursts.removeValue(forKey: botID) else { return nil }
+        return (burst.mergedText, burst.attachments)
+    }
+
+    @discardableResult
+    private func dispatchImmediate(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, in connection: UUID) -> Task<Void, Never>? {
         guard let api = api(for: connection) else { return nil }
         let message = text
         retryChatStorage(in: connection)
         var chat = chats[bot.id] ?? Chat()
-        guard let journal, chat.canSend(message) else { return nil }
+        guard let journal, chat.canSend(message, attachments: attachments) else { return nil }
         chat.clearStopProblem()
-        let item = Chat.Outgoing(id: "local" + UUID().uuidString, text: message,
+        let item = Chat.Outgoing(id: "local" + UUID().uuidString, text: message, attachments: attachments,
                                  atMs: Int64(Date.now.timeIntervalSince1970 * 1000), draftRevision: chat.draftRevision)
         chat.outbox.append(item)
         chat.rebuild()
@@ -1053,7 +1101,7 @@ import SwiftUI
             guard connectionID == connection else { return }
             let receipt: SendResult
             do {
-                receipt = try await deliver(message, to: bot, api: api, connection: connection, item: item)
+                receipt = try await deliver(message, attachments: attachments, to: bot, api: api, connection: connection, item: item)
             } catch {
                 // All fallible reads and local validation precede the POST. Write errors
                 // are classified at the POST itself, where a lost response is ambiguous.
@@ -1083,8 +1131,8 @@ import SwiftUI
         return write
     }
 
-    func send(_ text: String, to bot: Bot, in connection: UUID) async {
-        guard let write = submit(text, to: bot, in: connection) else { return }
+    func send(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, in connection: UUID) async {
+        guard let write = submit(text, attachments: attachments, to: bot, in: connection) else { return }
         await write.value
         if connectionID == connection { await loadChat(bot, in: connection) }
     }
@@ -1102,7 +1150,7 @@ import SwiftUI
         }
     }
 
-    private func deliver(_ text: String, to bot: Bot, api: WorkspaceAPI, connection: UUID, item: Chat.Outgoing) async throws -> SendResult {
+    private func deliver(_ text: String, attachments: [TaskAttachment] = [], to bot: Bot, api: WorkspaceAPI, connection: UUID, item: Chat.Outgoing) async throws -> SendResult {
         // Keep the queued state throughout preflight. Cross this durable boundary immediately before the POST.
         func beginPost(session: SessionRef?, baseline: Int?) throws {
             guard connectionID == connection, !Task.isCancelled, var chat = chats[bot.id],
@@ -1116,6 +1164,7 @@ import SwiftUI
         }
         guard connectionID == connection, !Task.isCancelled,
               chats[bot.id]?.outbox.contains(where: { $0.id == item.id }) == true else { throw CancellationError() }
+        try TaskAttachment.validate(attachments)
         var workspace = try await api.workspace()
         guard connection == connectionID else { throw CancellationError() }
         if let agent = Self.liveAgent(of: bot, in: workspace) {
@@ -1145,7 +1194,7 @@ import SwiftUI
                 guard connectionID == connection else { throw CancellationError() }
                 try beginPost(session: session, baseline: baseline)
                 do {
-                    let receipt = try await api.message(agent, core: workspace.core, text: text)
+                    let receipt = try await api.message(agent, core: workspace.core, text: text, files: attachments)
                     let delivery: MessageDelivery = receipt.taskId == nil && baseline == nil && receipt.delivery == .accepted
                         ? .uncertain("The server did not identify this task and its prior history was unavailable.")
                         : receipt.delivery
@@ -1154,18 +1203,18 @@ import SwiftUI
             }
         }
         let profiles = try await api.profiles()
-        let body = try JSONSerialization.data(withJSONObject: try Self.launchBody(for: bot, text: text, workspace: workspace, profiles: profiles))
+        let body = try JSONSerialization.data(withJSONObject: try Self.launchBody(for: bot, text: text, workspace: workspace, profiles: profiles, hasAttachments: !attachments.isEmpty))
         guard connectionID == connection else { throw CancellationError() }
         try beginPost(session: nil, baseline: nil)
         do {
-            let launched = try await api.launch(body)
+            let launched = try await api.launch(body, files: attachments)
             let session = SessionRef(core: launched.core ?? workspace.core, address: launched.address, createdMs: launched.createdMs)
             return SendResult(session: session, taskID: launched.taskId, baseline: 0, delivery: launched.delivery)
         } catch { return writeFailure(error) }
     }
 
     /// What starts a bot's agent with the person's message, the way the Mac app starts it.
-    nonisolated static func launchBody(for bot: Bot, text: String, workspace: Workspace, profiles: [Profile]) throws -> [String: Any] {
+    nonisolated static func launchBody(for bot: Bot, text: String, workspace: Workspace, profiles: [Profile], hasAttachments: Bool = false) throws -> [String: Any] {
         let usable = workspace.templates.filter { $0.error == nil }
         // Like the Mac app: a bot's own template, never another one, so its work stays on its program and account.
         let chosen = bot.template.isEmpty ? usable.first : usable.first(where: { $0.name == bot.template })
@@ -1175,10 +1224,13 @@ import SwiftUI
                 : "\(bot.name) runs on \(bot.template), which this server can't start right now. Check it in SwarmHub for Mac.")
         }
         let profile = profile(of: bot, in: profiles)
+        let effectiveText = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasAttachments
+            ? TaskAttachment.emptyTextFallback
+            : text
         var body: [String: Any] = [
             "name": profile?.runtimeName ?? bot.agentName,
             "template": template.name,
-            "task": Transcript.firstTask(text, instructions: bot.instructions),
+            "task": Transcript.firstTask(effectiveText, instructions: bot.instructions),
             "expected_core": workspace.core,
         ]
         if let profile { body["profile_id"] = profile.id }

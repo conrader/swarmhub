@@ -41,6 +41,7 @@ extension MobileStore {
         struct Outgoing: Codable, Equatable, Sendable {
             let id: String
             let text: String
+            var attachments: [TaskAttachment] = []
             let atMs: Int64
             let draftRevision: Int
             var delivery: MessageDelivery = .waiting
@@ -55,6 +56,39 @@ extension MobileStore {
                 if case .uncertain = delivery { return !reviewed }
                 return false
             }
+
+            enum CodingKeys: String, CodingKey {
+                case id, text, attachments, atMs, draftRevision, delivery, session, taskID, baseline, reviewed
+            }
+
+            init(id: String, text: String, attachments: [TaskAttachment] = [], atMs: Int64, draftRevision: Int,
+                 delivery: MessageDelivery = .waiting, session: SessionRef? = nil, taskID: Int? = nil,
+                 baseline: Int? = nil, reviewed: Bool = false) {
+                self.id = id
+                self.text = text
+                self.attachments = attachments
+                self.atMs = atMs
+                self.draftRevision = draftRevision
+                self.delivery = delivery
+                self.session = session
+                self.taskID = taskID
+                self.baseline = baseline
+                self.reviewed = reviewed
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                id = try c.decode(String.self, forKey: .id)
+                text = try c.decode(String.self, forKey: .text)
+                attachments = try c.decodeIfPresent([TaskAttachment].self, forKey: .attachments) ?? []
+                atMs = try c.decode(Int64.self, forKey: .atMs)
+                draftRevision = try c.decode(Int.self, forKey: .draftRevision)
+                delivery = try c.decodeIfPresent(MessageDelivery.self, forKey: .delivery) ?? .waiting
+                session = try c.decodeIfPresent(SessionRef.self, forKey: .session)
+                taskID = try c.decodeIfPresent(Int.self, forKey: .taskID)
+                baseline = try c.decodeIfPresent(Int.self, forKey: .baseline)
+                reviewed = try c.decodeIfPresent(Bool.self, forKey: .reviewed) ?? false
+            }
         }
 
         var session: SessionRef?
@@ -63,6 +97,7 @@ extension MobileStore {
         var hasStopProblem = false
         var clearStopProblemWhenIdle = false
         var draft = ""
+        var draftAttachments: [TaskAttachment] = []
         var draftRevision = 0
         var lastCompletedWrite: String?
         var outbox: [Outgoing] = []
@@ -192,10 +227,12 @@ extension MobileStore {
             rebuild()
         }
 
-        func canSend(_ text: String) -> Bool {
+        func canSend(_ text: String, attachments: [TaskAttachment] = []) -> Bool {
             let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !message.isEmpty && !outbox.contains {
-                guard $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == message else { return false }
+            guard !message.isEmpty || !attachments.isEmpty else { return false }
+            return !outbox.contains {
+                guard $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == message,
+                      $0.attachments == attachments else { return false }
                 switch $0.delivery {
                 case .waiting, .sending, .queued: return true
                 case .uncertain: return !$0.reviewed
@@ -238,8 +275,10 @@ extension MobileStore {
 
         mutating func clearAcknowledgedDraft(_ item: Outgoing) {
             guard item.draftRevision == draftRevision,
-                  draft == item.text else { return }
+                  draft == item.text,
+                  draftAttachments == item.attachments else { return }
             draft = ""
+            draftAttachments = []
             draftRevision += 1
         }
 
@@ -254,7 +293,7 @@ extension MobileStore {
                 var match = item.taskID
                 if item.taskID == nil, item.delivery == .accepted, item.session == session,
                    let baseline = item.baseline {
-                    let display = Transcript.task(item.text, id: "", at: 0, state: "sent")
+                    let display = Transcript.task(item.text, id: "", at: 0, state: "sent", fileNames: item.attachments.map(\.name))
                     match = history.keys.filter { id in
                         guard id > baseline, taskStates[id] == "sent", let row = history[id], row.localID == nil else { return false }
                         return row.role == .person && row.delivery == nil && row.text == display?.text && row.answering == display?.answering
@@ -294,7 +333,8 @@ extension MobileStore {
             visible += remaining.filter { !hidden.contains($0.id) }.map {
                 ChatLine(id: $0.id, role: .person, text: $0.text, atMs: $0.atMs,
                          pending: $0.delivery != .accepted, delivery: $0.delivery,
-                         journalID: $0.session == session ? $0.taskID : nil)
+                         journalID: $0.session == session ? $0.taskID : nil,
+                         attachments: $0.attachments)
             }
             visible.sort { $0.atMs < $1.atMs }
             if visible != lines {

@@ -24,6 +24,10 @@ struct ChatLine: Identifiable, Equatable, Sendable {
     var replyToExcerpt: String? = nil
     /// The journal row ID of the bot reply that answered this user message, when reported.
     var answerID: Int? = nil
+    /// Local image attachments for optimistic/pending outbox bubbles.
+    var attachments: [TaskAttachment] = []
+    /// Attachment filenames parsed from server history when local image bytes are absent.
+    var attachmentNames: [String] = []
     var displayID: String { localID ?? id }
 
     struct Choices: Equatable, Sendable {
@@ -57,7 +61,8 @@ enum Transcript {
         let id = "h\(item.id)"
         switch item.kind {
         case "task":
-            var line = task(item.text, id: id, at: item.atMs, state: item.state)
+            let fileNames = (item.files ?? []).map(\.name)
+            var line = task(item.text, id: id, at: item.atMs, state: item.state, fileNames: fileNames)
             line?.journalID = item.id
             if line?.role == .person {
                 line?.delivery = MessageDelivery(journalState: item.state, detail: item.detail)
@@ -75,7 +80,7 @@ enum Transcript {
         }
     }
 
-    static func task(_ raw: String, id: String, at: Int64, state: String) -> ChatLine? {
+    static func task(_ raw: String, id: String, at: Int64, state: String, fileNames: [String] = []) -> ChatLine? {
         var text = raw
         if text.hasPrefix(instructionsLead), let range = text.range(of: firstTaskMarker) {
             text = String(text[range.upperBound...])
@@ -101,9 +106,28 @@ enum Transcript {
             let answer = String(text[end.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             return ChatLine(id: id, role: .person, text: answer, atMs: at, answering: quoted, pending: pending)
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return ChatLine(id: id, role: .person, text: trimmed, atMs: at, pending: pending)
+        var attachmentNames: [String] = []
+        let attachedMarker = "\n\nAttached files (name and terminal path):\n"
+        if let range = text.range(of: attachedMarker) {
+            let jsonPart = String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let data = jsonPart.data(using: .utf8),
+               let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                let parsed = rows.compactMap { $0["name"] as? String }
+                if parsed.count == rows.count {
+                    attachmentNames = parsed
+                    text = String(text[..<range.lowerBound])
+                }
+            }
+        }
+        if !fileNames.isEmpty {
+            attachmentNames = fileNames
+        }
+        var trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !attachmentNames.isEmpty && trimmed == TaskAttachment.emptyTextFallback {
+            trimmed = ""
+        }
+        guard !trimmed.isEmpty || !attachmentNames.isEmpty else { return nil }
+        return ChatLine(id: id, role: .person, text: trimmed, atMs: at, pending: pending, attachmentNames: attachmentNames)
     }
 
     static func stripProfile(_ text: String) -> String {
