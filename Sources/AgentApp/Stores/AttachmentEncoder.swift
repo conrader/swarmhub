@@ -154,7 +154,11 @@ struct AttachmentEncoder {
               imageTypes[type] != nil || UTType(type)?.conforms(to: .image) == true else {
             throw AttachmentError.unsupported(name)
         }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { throw AttachmentError.unreadable(name) }
+        let rawIndex = CGImageSourceGetPrimaryImageIndex(source)
+        let index = (0..<count).contains(rawIndex) ? rawIndex : 0
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
         let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0, height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
         guard width > 0, height > 0 else { throw AttachmentError.unreadable(name) }
         let longEdge = max(width, height)
@@ -165,7 +169,7 @@ struct AttachmentEncoder {
         var edge = min(longEdge, maxEdge)
         while true {
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: edge]
-            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw AttachmentError.unreadable(name) }
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { throw AttachmentError.unreadable(name) }
             let attempts: [(UTType, Double?)] = hasAlpha ? [(.png, nil)] : [(.jpeg, 0.85), (.jpeg, 0.7), (.jpeg, 0.5)]
             for (format, quality) in attempts {
                 if let encoded = encode(image, as: format, quality: quality),

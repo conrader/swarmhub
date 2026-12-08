@@ -231,4 +231,25 @@ struct AttachmentEncoderImageTests {
         #expect(images[0].name == "Pasted image.heic")
         #expect(images[0].data == heic)
     }
+
+    @Test func heicUsesPrimaryImageIndexWhenNonZero() throws {
+        let output = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(output, UTType.heic.identifier as CFString, 2, nil))
+        let auxiliary = try Self.makeImage(width: 160, height: 160, alpha: false)
+        let primary = try Self.makeImage(width: 120, height: 80, alpha: false)
+        CGImageDestinationAddImage(destination, auxiliary, [kCGImagePropertyPrimaryImage: false] as CFDictionary)
+        CGImageDestinationAddImage(destination, primary, [kCGImagePropertyPrimaryImage: true] as CFDictionary)
+        #expect(CGImageDestinationFinalize(destination))
+
+        let data = output as Data
+        let source = try #require(CGImageSourceCreateWithData(data as CFData, nil))
+        #expect(CGImageSourceGetCount(source) == 2)
+        #expect(CGImageSourceGetPrimaryImageIndex(source) == 1)
+
+        let result = try AttachmentEncoder.encodeImageResult(data, name: "multi.heic")
+        #expect(result.name == "multi.jpg")
+        #expect(result.mime == "image/jpeg")
+        let meta = try Self.imageMetadata(result.data)
+        #expect(meta.width == 120 && meta.height == 80)
+    }
 }

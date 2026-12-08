@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -128,8 +129,21 @@ enum PasteboardAttachments {
             if let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) {
                 return Image(data: png, name: "Pasted image.png")
             }
-            return Image(data: tiff, name: "Pasted image.tiff")
+            return isReadableImage(tiff) ? Image(data: tiff, name: "Pasted image.tiff") : nil
         }
         return nil
+    }
+
+    private static func isReadableImage(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) != nil else { return false }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else { return false }
+        let rawIndex = CGImageSourceGetPrimaryImageIndex(source)
+        let index = (0..<count).contains(rawIndex) ? rawIndex : 0
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] ?? [:]
+        let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
+        return width > 0 && height > 0
     }
 }

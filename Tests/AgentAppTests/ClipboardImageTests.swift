@@ -36,4 +36,11 @@ import UniformTypeIdentifiers
         }
         #expect(urls == [file])
     }
+
+    @Test func unreadableTiffWithTextReturnsNilSoTextPasteWorks() {
+        let item = NSPasteboardItem()
+        item.setString("Plain text clipboard content", forType: .string)
+        item.setData(Data([0x49, 0x49, 0x2A, 0x00, 0xFF, 0xFF]), forType: .tiff)
+        #expect(PasteboardAttachments.item(files: [], items: [item]) == nil)
+    }
 }
