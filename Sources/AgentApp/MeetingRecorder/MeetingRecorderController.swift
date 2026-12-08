@@ -19,9 +19,16 @@ import Foundation
     @Published private(set) var liveEstimatedPriceUSD: Double = 0
     @Published private(set) var lastReceipt: MeetingUploadReceipt? = nil
     @Published private(set) var pendingUploads: [MeetingPendingUpload] = []
+    @Published private(set) var orphanRecordings: [MeetingOrphanRecording] = []
+    @Published private(set) var recentMeetings: [MeetingRemoteSummary] = []
+    @Published private(set) var isLoadingRecentMeetings: Bool = false
+    @Published private(set) var recentMeetingsError: String? = nil
 
     /// Staged paid upload waiting for explicit user click after seeing the price estimate.
     @Published private(set) var stagedPaidUpload: MeetingPendingUpload? = nil
+
+    /// Isolated Quick Voice Memo controller (keeps memo timer/levels off `AppStore`).
+    let voiceMemo: QuickVoiceMemoController
 
     private let capture: any MeetingAudioCaptureProviding
     private let transcriber: any MeetingTranscribing
@@ -44,7 +51,14 @@ import Foundation
         self.uploader = uploader
         self.pendingStore = PendingMeetingStore(rootDirectory: recordingsDirectory)
         self.now = now
-        self.pendingUploads = pendingStore.loadAll()
+        self.voiceMemo = QuickVoiceMemoController(
+            capture: capture,
+            transcriber: transcriber,
+            recordingsDirectory: recordingsDirectory.appendingPathComponent("voice-memos", isDirectory: true),
+            now: now
+        )
+        self.voiceMemo.canStartRecording = { [weak self] in !(self?.state.isBusy ?? false) }
+        self.refreshLocalRecordings()
     }
 
     var isRecording: Bool { state.isRecording }
@@ -67,6 +81,10 @@ import Foundation
 
     func startRecording() async {
         guard !state.isBusy else { return }
+        guard !voiceMemo.isBusy else {
+            state = .failed("Finish or cancel the active Quick Voice Memo first.")
+            return
+        }
         fallbackNotice = nil
         stagedPaidUpload = nil
         lastReceipt = nil
@@ -157,7 +175,7 @@ import Foundation
             )
             // Always persist on disk first so nothing is lost on network failure or crash.
             pendingStore.enqueue(pending)
-            pendingUploads = pendingStore.loadAll()
+            refreshLocalRecordings()
 
             if currentEngine == .deAPI {
                 // Show exact estimated price BEFORE uploading to billable deAPI!
@@ -225,27 +243,264 @@ import Foundation
             lastError: nil
         )
         pendingStore.enqueue(localItem)
-        pendingUploads = pendingStore.loadAll()
+        refreshLocalRecordings()
         await uploadPendingItem(localItem)
+    }
+
+    func refreshLocalRecordings() {
+        pendingUploads = pendingStore.loadAll()
+        var excluded: Set<URL> = []
+        if let activeDir = capture.activeSessionDirectory {
+            excluded.insert(activeDir)
+        }
+        orphanRecordings = pendingStore.scanOrphanRecordings(excludingDirectories: excluded)
+    }
+
+    func refreshRecentMeetings() async {
+        guard !isLoadingRecentMeetings else { return }
+        isLoadingRecentMeetings = true
+        defer { isLoadingRecentMeetings = false }
+        do {
+            let fetched = try await uploader.fetchRecentMeetings()
+            recentMeetings = fetched
+            recentMeetingsError = nil
+        } catch {
+            recentMeetingsError = error.localizedDescription
+        }
     }
 
     func retryPendingUploads() async {
         guard !state.isBusy else { return }
         let items = pendingStore.loadAll()
         guard let first = items.first else { return }
-        if first.metadata.engine == .deAPI {
+        await triggerUploadOrQuote(for: first)
+    }
+
+    func retryPendingUpload(id: UUID) async {
+        guard !state.isBusy else { return }
+        guard let item = pendingStore.loadAll().first(where: { $0.id == id }) else { return }
+        await triggerUploadOrQuote(for: item)
+    }
+
+    func deletePendingUpload(id: UUID) {
+        if stagedPaidUpload?.id == id {
+            stagedPaidUpload = nil
+            if case .processing(.awaitingUploadConfirmation) = state {
+                state = .idle
+            }
+        }
+        let items = pendingStore.loadAll()
+        if let item = items.first(where: { $0.id == id }) {
+            pendingStore.remove(id: id)
+            pendingStore.cleanupRecordingFiles(for: item)
+        }
+        refreshLocalRecordings()
+    }
+
+    func reexportPendingUpload(id: UUID) async {
+        guard !state.isBusy, !voiceMemo.isBusy else { return }
+        guard let item = pendingStore.loadAll().first(where: { $0.id == id }) else { return }
+
+        let fm = FileManager.default
+        let sessionDir: URL
+        if let existingDir = item.sessionDirectoryPath, !existingDir.isEmpty {
+            sessionDir = URL(fileURLWithPath: existingDir)
+        } else {
+            sessionDir = pendingStore.rootDirectory.appendingPathComponent(item.id.uuidString, isDirectory: true)
+        }
+
+        let rawCAF = sessionDir.appendingPathComponent("capture.caf")
+        let fallbackChunk = item.chunkPaths
+            .map { URL(fileURLWithPath: $0) }
+            .first { fm.fileExists(atPath: $0.path) }
+        guard let sourceURL = (fm.fileExists(atPath: rawCAF.path) ? rawCAF : fallbackChunk) else {
+            state = .failed("No local audio file found to re-export for '\(item.metadata.title)'.")
+            return
+        }
+
+        fallbackNotice = nil
+        stagedPaidUpload = nil
+        lastReceipt = nil
+        state = .processing(.compressing)
+
+        do {
+            let prepared = try await Task.detached(priority: .userInitiated) {
+                try MeetingDiskRecorder.prepareAudioSession(
+                    from: sourceURL,
+                    into: sessionDir,
+                    copyIfAlreadySingleM4AChunk: false
+                )
+            }.value
+
+            var transcript = item.metadata.clientTranscript
+            if item.metadata.engine == .local, transcript == nil {
+                state = .processing(.transcribingLocal)
+                transcript = await transcriber.transcribeLocal(
+                    leftChannelURL: prepared.leftChannelURL,
+                    rightChannelURL: prepared.rightChannelURL,
+                    mode: item.metadata.mode,
+                    locale: Locale.current
+                )
+            }
+
+            let updatedMeta = MeetingUploadMetadata(
+                title: item.metadata.title,
+                mode: item.metadata.mode,
+                visibility: item.metadata.visibility,
+                engine: item.metadata.engine,
+                sourceApp: item.metadata.sourceApp,
+                durationSeconds: max(prepared.durationSeconds, item.metadata.durationSeconds),
+                startedAt: item.metadata.startedAt,
+                language: item.metadata.language,
+                diarize: item.metadata.diarize,
+                participants: item.metadata.participants,
+                micOnlyFallback: item.metadata.micOnlyFallback,
+                clientTranscript: transcript
+            )
+            let updated = MeetingPendingUpload(
+                id: item.id,
+                createdAt: item.createdAt,
+                metadata: updatedMeta,
+                chunkPaths: prepared.chunkURLs.map(\.path),
+                sessionDirectoryPath: prepared.sessionDirectory.path,
+                leftChannelPath: prepared.leftChannelURL?.path,
+                rightChannelPath: prepared.rightChannelURL?.path,
+                lastError: nil
+            )
+            pendingStore.enqueue(updated)
+            refreshLocalRecordings()
+            await triggerUploadOrQuote(for: updated)
+        } catch {
+            state = .failed("Re-export failed: \(error.localizedDescription)")
+        }
+    }
+
+    func recoverOrphanRecording(_ orphan: MeetingOrphanRecording) async {
+        guard !state.isBusy, !voiceMemo.isBusy else { return }
+        let sourceURL = orphan.cafURL ?? orphan.primaryFileURL
+        let rootStd = pendingStore.rootDirectory.standardizedFileURL
+        let sessionDir = orphan.sessionDirectory.standardizedFileURL == rootStd
+            ? pendingStore.rootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            : orphan.sessionDirectory
+        await processAndQueueAudio(
+            sourceURL: sourceURL,
+            sessionDirectory: sessionDir,
+            defaultTitle: orphan.displayTitle,
+            copyIfAlreadySingleM4AChunk: orphan.cafURL == nil
+        )
+    }
+
+    func deleteOrphanRecording(_ orphan: MeetingOrphanRecording) {
+        pendingStore.deleteOrphanRecording(orphan)
+        refreshLocalRecordings()
+    }
+
+    func importAudioFile(at url: URL) async {
+        guard !state.isBusy, !voiceMemo.isBusy else { return }
+        let sessionDir = pendingStore.rootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let defaultTitle = url.deletingPathExtension().lastPathComponent
+        await processAndQueueAudio(
+            sourceURL: url,
+            sessionDirectory: sessionDir,
+            defaultTitle: defaultTitle.isEmpty ? "Imported Recording" : defaultTitle,
+            copyIfAlreadySingleM4AChunk: true
+        )
+    }
+
+    private func triggerUploadOrQuote(for item: MeetingPendingUpload) async {
+        if item.metadata.engine == .deAPI {
             // Never auto-upload a billable deAPI item without explicit user confirmation.
             let quoted = await uploader.quoteMeeting(
-                durationSeconds: first.metadata.durationSeconds,
+                durationSeconds: item.metadata.durationSeconds,
                 engine: .deAPI,
-                diarize: first.metadata.diarize
+                diarize: item.metadata.diarize
             )
             liveEstimatedPriceUSD = quoted
-            stagedPaidUpload = first
+            stagedPaidUpload = item
             state = .processing(.awaitingUploadConfirmation(estimatedUSD: quoted))
             return
         }
-        await uploadPendingItem(first)
+        await uploadPendingItem(item)
+    }
+
+    private func processAndQueueAudio(
+        sourceURL: URL,
+        sessionDirectory: URL,
+        defaultTitle: String,
+        copyIfAlreadySingleM4AChunk: Bool
+    ) async {
+        fallbackNotice = nil
+        stagedPaidUpload = nil
+        lastReceipt = nil
+        state = .processing(.compressing)
+
+        let scoped = sourceURL.startAccessingSecurityScopedResource()
+        defer { if scoped { sourceURL.stopAccessingSecurityScopedResource() } }
+
+        do {
+            let prepared = try await Task.detached(priority: .userInitiated) {
+                try MeetingDiskRecorder.prepareAudioSession(
+                    from: sourceURL,
+                    into: sessionDirectory,
+                    copyIfAlreadySingleM4AChunk: copyIfAlreadySingleM4AChunk
+                )
+            }.value
+
+            let duration = prepared.durationSeconds
+            elapsedSeconds = duration
+            let resolvedMode: MeetingCaptureMode = prepared.channelCount >= 2 ? .call : .offline
+            let currentVisibility = visibility
+            let currentEngine = engine
+            let currentDiarize = diarize
+            let trimmedTitle = meetingTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = trimmedTitle.isEmpty ? defaultTitle : trimmedTitle
+            let resolvedSourceApp = sourceApp.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            var clientTranscript: MeetingClientTranscript? = nil
+            if currentEngine == .local {
+                state = .processing(.transcribingLocal)
+                clientTranscript = await transcriber.transcribeLocal(
+                    leftChannelURL: prepared.leftChannelURL,
+                    rightChannelURL: prepared.rightChannelURL,
+                    mode: resolvedMode,
+                    locale: Locale.current
+                )
+            }
+
+            let createdDate = now()
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            let metadata = MeetingUploadMetadata(
+                title: resolvedTitle,
+                mode: resolvedMode,
+                visibility: currentVisibility,
+                engine: currentEngine,
+                sourceApp: resolvedSourceApp.isEmpty ? nil : resolvedSourceApp,
+                durationSeconds: duration,
+                startedAt: iso.string(from: createdDate),
+                language: nil,
+                diarize: currentDiarize,
+                participants: ["Konrad"],
+                micOnlyFallback: false,
+                clientTranscript: clientTranscript
+            )
+
+            let pending = MeetingPendingUpload(
+                id: UUID(),
+                createdAt: createdDate,
+                metadata: metadata,
+                chunkPaths: prepared.chunkURLs.map(\.path),
+                sessionDirectoryPath: prepared.sessionDirectory.path,
+                leftChannelPath: prepared.leftChannelURL?.path,
+                rightChannelPath: prepared.rightChannelURL?.path,
+                lastError: nil
+            )
+            pendingStore.enqueue(pending)
+            refreshLocalRecordings()
+            await triggerUploadOrQuote(for: pending)
+        } catch {
+            state = .failed(error.localizedDescription)
+        }
     }
 
     func cancelRecording() async {
@@ -272,21 +527,28 @@ import Foundation
             let receipt = try await uploader.uploadMeeting(metadata: item.metadata, chunkURLs: urls)
             pendingStore.remove(id: item.id)
             pendingStore.cleanupRecordingFiles(for: item)
-            pendingUploads = pendingStore.loadAll()
+            refreshLocalRecordings()
             lastReceipt = receipt
             meetingTitle = ""
+            let summaryItem = MeetingRemoteSummary(
+                receipt: receipt,
+                startedAt: item.metadata.startedAt,
+                durationSeconds: item.metadata.durationSeconds
+            )
+            recentMeetings.removeAll { $0.meetingId == summaryItem.meetingId }
+            recentMeetings.insert(summaryItem, at: 0)
             state = .completed(receipt)
         } catch {
             if let rejectionMessage = Self.nonRetryableRejectionMessage(error) {
                 pendingStore.remove(id: item.id)
-                pendingUploads = pendingStore.loadAll()
+                refreshLocalRecordings()
                 state = .failed("Upload rejected by server (not queued for retry): \(rejectionMessage)")
                 return
             }
             var failed = item
             failed.lastError = error.localizedDescription
             pendingStore.enqueue(failed)
-            pendingUploads = pendingStore.loadAll()
+            refreshLocalRecordings()
             state = .failed("Saved locally for retry. Upload failed: \(error.localizedDescription)")
         }
     }

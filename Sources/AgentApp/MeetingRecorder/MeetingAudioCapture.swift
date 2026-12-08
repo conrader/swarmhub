@@ -43,6 +43,8 @@ enum MeetingCaptureError: LocalizedError, Equatable, Sendable {
 /// Abstract audio capture backend so unit tests can exercise start/stop, permission denial,
 /// mic-only fallback, and level metering deterministically without audio hardware.
 protocol MeetingAudioCaptureProviding: AnyObject, Sendable {
+    var activeSessionDirectory: URL? { get }
+
     func startCapture(
         mode: MeetingCaptureMode,
         recordingsDirectory: URL,
@@ -51,6 +53,10 @@ protocol MeetingAudioCaptureProviding: AnyObject, Sendable {
 
     func stopCapture() async throws -> MeetingCaptureStopResult
     func cancelCapture() async
+}
+
+extension MeetingAudioCaptureProviding {
+    var activeSessionDirectory: URL? { nil }
 }
 
 /// Live macOS 2-channel audio capture:
@@ -68,6 +74,10 @@ final class LiveMeetingAudioCapture: MeetingAudioCaptureProviding, @unchecked Se
     private var systemRingBuffer: AudioFloatRingBuffer?
     private var activeMode: MeetingCaptureMode = .call
     private var activeMicOnlyFallback = false
+
+    var activeSessionDirectory: URL? {
+        lock.withLock { diskRecorder?.sessionDirectory }
+    }
 
     func startCapture(
         mode: MeetingCaptureMode,

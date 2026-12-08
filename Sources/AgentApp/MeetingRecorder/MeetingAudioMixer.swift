@@ -477,4 +477,78 @@ final class MeetingDiskRecorder: @unchecked Sendable {
         }
         throw lastError!
     }
+
+    struct PreparedAudioSession: Equatable, Sendable {
+        let sessionDirectory: URL
+        let chunkURLs: [URL]
+        let leftChannelURL: URL?
+        let rightChannelURL: URL?
+        let durationSeconds: TimeInterval
+        let channelCount: Int
+    }
+
+    /// Prepares an existing `.caf` or `.m4a` recording (orphan recovery or local file import)
+    /// into `sessionDirectory` with M4A chunks (`<= 45 min` and `< 20 MB`) and mono channel WAVs
+    /// for local on-device transcription. Never modifies or deletes `sourceURL`.
+    static func prepareAudioSession(
+        from sourceURL: URL,
+        into sessionDirectory: URL,
+        copyIfAlreadySingleM4AChunk: Bool = true,
+        maxChunkDuration: TimeInterval = MeetingAudioMixer.maxChunkDurationSeconds,
+        maxChunkBytes: Int = MeetingAudioMixer.targetMaxChunkBytes
+    ) throws -> PreparedAudioSession {
+        let fm = FileManager.default
+        try fm.createDirectory(at: sessionDirectory, withIntermediateDirectories: true)
+
+        let input = try AVAudioFile(forReading: sourceURL)
+        let sampleRate = input.fileFormat.sampleRate
+        let channels = max(1, min(Int(input.fileFormat.channelCount), 2))
+        let durationSeconds = sampleRate > 0 ? Double(input.length) / sampleRate : 0
+        guard input.length > 0, durationSeconds.isFinite, durationSeconds > 0 else {
+            throw MeetingCaptureError.engineFailure("Audio file '\(sourceURL.lastPathComponent)' contains no playable audio.")
+        }
+
+        let channelsResult = try? extractMonoChannels(from: sourceURL, into: sessionDirectory)
+
+        let fileSize = (try? sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let isSingleM4AChunk = sourceURL.pathExtension.lowercased() == "m4a"
+            && copyIfAlreadySingleM4AChunk
+            && durationSeconds <= maxChunkDuration
+            && fileSize > 0
+            && fileSize <= maxChunkBytes
+
+        let chunkURLs: [URL]
+        if isSingleM4AChunk {
+            let destURL = sessionDirectory.appendingPathComponent("audio.m4a")
+            if sourceURL.standardizedFileURL != destURL.standardizedFileURL {
+                try? fm.removeItem(at: destURL)
+                try fm.copyItem(at: sourceURL, to: destURL)
+            }
+            chunkURLs = [destURL]
+        } else {
+            // Clear stale chunk files in sessionDirectory before re-exporting from sourceURL.
+            if let existing = try? fm.contentsOfDirectory(at: sessionDirectory, includingPropertiesForKeys: nil) {
+                for item in existing where item.pathExtension.lowercased() == "m4a"
+                    && item.standardizedFileURL != sourceURL.standardizedFileURL {
+                    try? fm.removeItem(at: item)
+                }
+            }
+            chunkURLs = try exportM4AChunks(
+                from: sourceURL,
+                into: sessionDirectory,
+                bitRateBps: MeetingAudioMixer.defaultBitRate,
+                maxChunkDuration: maxChunkDuration,
+                maxChunkBytes: maxChunkBytes
+            )
+        }
+
+        return PreparedAudioSession(
+            sessionDirectory: sessionDirectory,
+            chunkURLs: chunkURLs,
+            leftChannelURL: channelsResult?.left,
+            rightChannelURL: channels >= 2 ? channelsResult?.right : nil,
+            durationSeconds: durationSeconds,
+            channelCount: channels
+        )
+    }
 }

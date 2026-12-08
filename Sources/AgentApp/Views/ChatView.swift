@@ -441,6 +441,12 @@ private struct ChatComposerHost: View {
                              if case .start = command, notice == nil { intake.items = []; store.replyTo = nil }
                              if notice == nil { store.chatScroll.personSent(bot.id) }
                              return notice
+                         },
+                         voiceMemo: store.meetingRecorder.voiceMemo,
+                         onDeliverVoiceMemo: { result in
+                             Task { @MainActor in
+                                 _ = await store.deliverVoiceMemo(result, to: bot, recorder: store.meetingRecorder)
+                             }
                          })
         }
         .background(ComposerFocusListener(chatID: bot.id, signal: store.composerFocusSignal) { wantsFocus = true })
@@ -449,6 +455,8 @@ private struct ChatComposerHost: View {
             let nextDraft = store.drafts.text(for: next)
             if draft != nextDraft { draft = nextDraft }
             wantsFocus = (store.composerFocusSignal.target == next)
+            takePendingAttachment()
+            takePendingInsertion()
         }
         .onChange(of: draft) { _, value in
             guard activeBotID == bot.id else { return }

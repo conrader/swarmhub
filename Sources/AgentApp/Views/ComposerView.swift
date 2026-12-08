@@ -34,6 +34,8 @@ struct ComposerView: View {
     var makeSampleScreenshot: (() -> ChatAttachment?)?
     @State private var sampleScreenshotID: UUID?
     var goalCommand: (SlashCommand) -> String? = { _ in "Goals require a writable workspace bot chat." }
+    var voiceMemo: QuickVoiceMemoController? = nil
+    var onDeliverVoiceMemo: ((QuickVoiceMemoResult) -> Void)? = nil
     @State private var slashMenu = SlashMenu()
     @State private var commandNotice: String?
     @State private var noticeDraft: String?
@@ -212,6 +214,9 @@ struct ComposerView: View {
                         focused = true
                     }.help("Start a goal with this draft")
                     GoalBudgetButton(draft: $text, sample: sampleChat) { focused = true }
+                }
+                if let voiceMemo {
+                    QuickVoiceMemoComposerControl(voiceMemo: voiceMemo, onDeliver: onDeliverVoiceMemo)
                 }
                 Spacer(minLength: 4)
                 jump

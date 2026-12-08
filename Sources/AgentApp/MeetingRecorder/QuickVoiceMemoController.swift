@@ -1,0 +1,167 @@
+import Combine
+import Foundation
+
+/// Isolated controller for Quick Voice Memo (mono `$0` local speech-to-text into the active bot's draft,
+/// falling back cleanly to attaching the `.m4a` audio file when local speech transcription is unavailable).
+/// Keeps timer & meter updates isolated away from `AppStore` to preserve v0.8.168 MainActor performance invariants.
+@MainActor final class QuickVoiceMemoController: ObservableObject {
+    @Published private(set) var state: QuickVoiceMemoState = .idle
+    @Published private(set) var elapsedSeconds: TimeInterval = 0
+    @Published private(set) var micLevel: Float = 0
+    @Published private(set) var fallbackNotice: String? = nil
+
+    private let capture: any MeetingAudioCaptureProviding
+    private let transcriber: any MeetingTranscribing
+    private let recordingsDirectory: URL
+    var canStartRecording: @MainActor () -> Bool
+    private let now: () -> Date
+    private var timerTask: Task<Void, Never>?
+    private var startedAt: Date?
+
+    init(
+        capture: any MeetingAudioCaptureProviding = LiveMeetingAudioCapture(),
+        transcriber: any MeetingTranscribing = AppleLocalMeetingTranscriber(),
+        recordingsDirectory: URL,
+        canStartRecording: @escaping @MainActor () -> Bool = { true },
+        now: @escaping () -> Date = Date.init
+    ) {
+        self.capture = capture
+        self.transcriber = transcriber
+        self.recordingsDirectory = recordingsDirectory
+        self.canStartRecording = canStartRecording
+        self.now = now
+    }
+
+    var isRecording: Bool { state.isRecording }
+    var isBusy: Bool { state.isBusy }
+    var formattedElapsed: String { MeetingTimeFormatter.format(elapsedSeconds) }
+
+    func startRecording() async {
+        guard !state.isBusy else { return }
+        guard canStartRecording() else {
+            state = .failed("Meeting recording is currently active.")
+            return
+        }
+
+        fallbackNotice = nil
+        micLevel = 0
+        elapsedSeconds = 0
+
+        do {
+            _ = try await capture.startCapture(
+                mode: .offline,
+                recordingsDirectory: recordingsDirectory
+            ) { [weak self] levels in
+                Task { @MainActor [weak self] in
+                    guard let self, self.state.isRecording else { return }
+                    self.micLevel = levels.mic
+                }
+            }
+            let started = now()
+            startedAt = started
+            state = .recording(startedAt: started)
+            startTimer()
+        } catch {
+            state = .failed(error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func stopRecording() async -> QuickVoiceMemoResult? {
+        guard state.isRecording else { return nil }
+        stopTimer()
+        let activeStart = startedAt ?? now()
+        startedAt = nil
+        micLevel = 0
+        state = .transcribing
+
+        do {
+            let stopResult = try await capture.stopCapture()
+            let duration = max(stopResult.durationSeconds, max(0, now().timeIntervalSince(activeStart)))
+            elapsedSeconds = duration
+
+            let speechInputURL = stopResult.leftChannelURL ?? stopResult.rawAudioURL
+            let clientTranscript = await transcriber.transcribeLocal(
+                leftChannelURL: speechInputURL,
+                rightChannelURL: nil,
+                mode: .offline,
+                locale: Locale.current
+            )
+
+            let transcript = Self.formatTranscript(from: clientTranscript)
+            let audioURL = stopResult.chunkURLs.first ?? stopResult.rawAudioURL
+            if transcript == nil {
+                fallbackNotice = "Local transcription unavailable — attached voice memo (.m4a)."
+            } else {
+                fallbackNotice = nil
+            }
+
+            let result = QuickVoiceMemoResult(
+                transcript: transcript,
+                audioURL: audioURL,
+                durationSeconds: duration,
+                sessionDirectory: stopResult.sessionDirectory
+            )
+            state = .ready(result)
+            return result
+        } catch {
+            state = .failed(error.localizedDescription)
+            return nil
+        }
+    }
+
+    func cancelRecording() async {
+        stopTimer()
+        startedAt = nil
+        await capture.cancelCapture()
+        micLevel = 0
+        elapsedSeconds = 0
+        fallbackNotice = nil
+        state = .idle
+    }
+
+    func dismissStatus(cleanupFiles: Bool = true) {
+        if cleanupFiles, case .ready(let result) = state {
+            cleanupSession(result)
+        }
+        if !state.isBusy {
+            state = .idle
+            elapsedSeconds = 0
+            micLevel = 0
+        }
+        fallbackNotice = nil
+    }
+
+    func cleanupSession(_ result: QuickVoiceMemoResult) {
+        let dirStd = result.sessionDirectory.standardizedFileURL
+        let rootStd = recordingsDirectory.standardizedFileURL
+        if dirStd != rootStd {
+            try? FileManager.default.removeItem(at: dirStd)
+        }
+    }
+
+    static func formatTranscript(from clientTranscript: MeetingClientTranscript?) -> String? {
+        guard let segments = clientTranscript?.segments, !segments.isEmpty else { return nil }
+        let parts = segments
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " ")
+    }
+
+    private func startTimer() {
+        stopTimer()
+        timerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, let started = self.startedAt, self.state.isRecording else { break }
+                self.elapsedSeconds = max(0, self.now().timeIntervalSince(started))
+            }
+        }
+    }
+
+    private func stopTimer() {
+        timerTask?.cancel()
+        timerTask = nil
+    }
+}
