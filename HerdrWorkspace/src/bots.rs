@@ -210,9 +210,12 @@ impl Settings {
     }
 
     pub(crate) fn load(db: &Connection) -> rusqlite::Result<Self> {
-        Ok(Self::saved(db)?
+        let mut settings = Self::saved(db)?
             .and_then(|text| serde_json::from_str(&text).and_then(Self::decode).ok())
-            .unwrap_or_default())
+            .unwrap_or_default();
+        settings.default_models.retain(|_, model| !crate::runtimes::is_banned_model(model));
+        settings.fallback_models.retain(|entry| !crate::runtimes::is_banned_model(&entry.model));
+        Ok(settings)
     }
 
     /// Why these settings cannot be saved.
@@ -1431,5 +1434,40 @@ mod tests {
         assert_eq!(Settings::load(&db).unwrap(), changed);
         drop(db);
         assert!(!any(&history));
+    }
+
+    #[test]
+    fn settings_load_filters_legacy_banned_carbon_models_while_writes_reject_them() {
+        let (_scratch, history) = testing::journal(&[]);
+        let db = history.db().unwrap();
+        let legacy = Settings {
+            timezone: "Europe/Warsaw".into(),
+            default_models: [
+                ("antigravity".into(), "gemini-4-carbon-medium".into()),
+                ("codex".into(), "gpt-6.2-sol".into()),
+            ]
+            .into(),
+            fallback_models: vec![
+                FallbackModel {
+                    template: "swarmhub-antigravity".into(),
+                    model: "gemini-4-carbon-low".into(),
+                },
+                FallbackModel {
+                    template: "swarmhub-codex".into(),
+                    model: "gpt-6.2-sol".into(),
+                },
+            ],
+            ..Settings::default()
+        };
+        assert!(legacy.problem().is_some());
+        legacy.save(&db).unwrap();
+
+        let loaded = Settings::load(&db).unwrap();
+        assert_eq!(loaded.timezone, "Europe/Warsaw");
+        assert!(!loaded.default_models.contains_key("antigravity"));
+        assert_eq!(loaded.default_models.get("codex").map(String::as_str), Some("gpt-6.2-sol"));
+        assert_eq!(loaded.fallback_models.len(), 1);
+        assert_eq!(loaded.fallback_models[0].template, "swarmhub-codex");
+        assert!(loaded.problem().is_none());
     }
 }

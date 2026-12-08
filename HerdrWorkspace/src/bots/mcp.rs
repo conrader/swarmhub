@@ -367,9 +367,10 @@ fn parse_tool_call(name: &str, args: &Value) -> Result<Action, String> {
             options: {
                 let flag = |name| args.get(name).map(|v: &Value| v.as_bool()
                     .ok_or_else(|| format!("Argument `{name}` must be a boolean."))).transpose();
-                let alert = flag("alert")?.unwrap_or(false)
-                    || flag("wake")?.unwrap_or(false)
-                    || flag("urgent")?.unwrap_or(false);
+                let alert_flag = flag("alert")?.unwrap_or(false);
+                let wake_flag = flag("wake")?.unwrap_or(false);
+                let urgent_flag = flag("urgent")?.unwrap_or(false);
+                let alert = alert_flag || wake_flag || urgent_flag;
                 let options = cli::TellOptions {
                     informational: flag("informational")?.unwrap_or(false),
                     alert,
@@ -1648,5 +1649,25 @@ mod tests {
         assert_eq!(reply["result"]["isError"], false);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Sent tell #7") && text.contains("file paths"), "{text}");
+
+        // Malformed wake/urgent is still rejected even when alert is true.
+        for bad_field in ["wake", "urgent"] {
+            let err_reply = handle_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "bot_tell",
+                        "arguments": { "to": "Infra", "text": "hi", "alert": true, bad_field: "yes" }
+                    }
+                }),
+                &|_| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(err_reply["result"]["isError"], true);
+            let msg = err_reply["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(msg.contains(bad_field) && msg.contains("boolean"), "{msg}");
+        }
     }
 }

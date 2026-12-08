@@ -34,7 +34,7 @@ pub(crate) fn retired_name(name: &str) -> bool {
 /// Reason a banned model ID is refused.
 pub(crate) const BANNED_MODEL_REASON: &str = "gemini-4-carbon-* models are banned and cannot be selected.";
 
-/// Whether a model ID is explicitly banned fleet-wide (Konrad's ban on `gemini-4-carbon-*`).
+/// Whether a model ID is explicitly banned fleet-wide (banned model family: `gemini-4-carbon-*`).
 pub(crate) fn is_banned_model(id: &str) -> bool {
     let lower = id.trim().to_ascii_lowercase();
     let bare = lower.rsplit('/').next().unwrap_or(&lower);

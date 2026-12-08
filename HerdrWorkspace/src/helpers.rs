@@ -1222,7 +1222,11 @@ fn review_tier_with_guard(
                 template: template_name.to_owned(),
                 model: model.to_owned(),
             };
-            if fit(templates, catalog, &fallback).is_ok() {
+            if effective_provider(&fallback.template, Some(&fallback.model), templates, catalog)
+                .as_deref()
+                .is_some_and(|p| p != author_provider)
+                && fit(templates, catalog, &fallback).is_ok()
+            {
                 return Some(fallback);
             }
         }
@@ -1428,15 +1432,17 @@ async fn start(
         Err(Unusable::Missing) => None,
         Err(Unusable::Invalid) => return Err(Unusable::Invalid.for_agent().to_owned()),
     };
-    let ag_discovered: Option<Vec<String>> = match templates.iter().find(|t| {
-        t.error.is_none()
-            && matches!(
-                catalog.model_target(t),
-                Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity))
-            )
-    }) {
-        Some(ag_template) => crate::runtimes::model_discovery::discovered_model_ids(w, &catalog, ag_template).await,
-        None => None,
+    let discover_ag = || async {
+        match templates.iter().find(|t| {
+            t.error.is_none()
+                && matches!(
+                    catalog.model_target(t),
+                    Some(crate::runtimes::ModelTarget::Builtin(crate::runtimes::ModelAgent::Antigravity))
+                )
+        }) {
+            Some(ag_template) => crate::runtimes::model_discovery::discovered_model_ids(w, &catalog, ag_template).await,
+            None => None,
+        }
     };
     let reviewer;
     let policy;
@@ -1444,12 +1450,15 @@ async fn start(
     let tier: &Tier = if review.is_some() {
         // Reviews never auto-select merely installed providers via on-demand fallback, and resolve
         // allowed review tiers before the normal easy-tier gate.
-        let db = stored(w.history.db())?;
-        let now_ms = crate::history::now();
-        let out = crate::bots::quota_fallback::out_of_quota(&db, now_ms).unwrap_or_default();
-        let ag_claude_tight = crate::ai_quota::antigravity_claude_tight(&db, now_ms).unwrap_or(false);
-        let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
-        let author = author_provider(&db, &key, &templates, &catalog)?;
+        let (out, ag_claude_tight, bot_settings, author) = {
+            let db = stored(w.history.db())?;
+            let now_ms = crate::history::now();
+            let out = crate::bots::quota_fallback::out_of_quota(&db, now_ms).unwrap_or_default();
+            let ag_claude_tight = crate::ai_quota::antigravity_claude_tight(&db, now_ms).unwrap_or(false);
+            let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
+            let author = author_provider(&db, &key, &templates, &catalog)?;
+            (out, ag_claude_tight, bot_settings, author)
+        };
         let mut allowed: Vec<Tier> = Vec::new();
         if let Some(ref p) = loaded_policy {
             if let Ok(easy) = p.tier(Difficulty::Easy) {
@@ -1461,6 +1470,10 @@ async fn start(
             template: m.template.clone(),
             model: m.model.clone(),
         }));
+        let needs_ag_discovery = ag_claude_tight
+            && !review_every_tool
+            && allowed.iter().any(|t| is_antigravity_claude(t, &templates, &catalog));
+        let ag_discovered = if needs_ag_discovery { discover_ag().await } else { None };
         reviewer = review_tier_with_guard(
             author.as_deref(),
             &allowed,
@@ -1475,6 +1488,58 @@ async fn start(
         policy = loaded_policy.unwrap_or_else(|| Policy::on_demand_default(reviewer.clone()));
         &reviewer
     } else {
+        let ag_discovered = match &loaded_policy {
+            Some(p) => {
+                let default = p.tier(difficulty)?;
+                let candidate = settings.choice.as_ref().unwrap_or(default);
+                if settings.choice.is_none()
+                    && !crate::runtimes::is_banned_model(&candidate.model)
+                    && is_antigravity_template(&candidate.template, &templates, &catalog)
+                {
+                    discover_ag().await
+                } else {
+                    None
+                }
+            }
+            None => {
+                let needs_ag_discovery = {
+                    let db = stored(w.history.db())?;
+                    let bot_settings = crate::bots::Settings::load(&db).unwrap_or_default();
+                    let out = crate::bots::quota_fallback::out_of_quota(&db, crate::history::now()).unwrap_or_default();
+                    let choice_ok = settings.choice.as_ref().is_some_and(|choice| {
+                        !crate::bots::quota_fallback::is_out(&out, &choice.template)
+                            && fit(&templates, &catalog, choice).is_ok()
+                    });
+                    if choice_ok {
+                        false
+                    } else {
+                        let bot_is_ag = crate::bots::of_launch(&db, &key)
+                            .ok()
+                            .and_then(|who| match who {
+                                crate::bots::Who::Bot(bot) => crate::bots::desk::launch_template_model(
+                                    &db,
+                                    &bot,
+                                    &templates,
+                                    &catalog,
+                                    &bot_settings.default_models,
+                                )
+                                .ok()
+                                .map(|(template, _)| is_antigravity_template(&template.name, &templates, &catalog)),
+                                _ => None,
+                            })
+                            .unwrap_or(false);
+                        let default_is_ag = crate::bots::desk::configured_template("", &templates, &catalog)
+                            .is_some_and(|t| is_antigravity_template(&t.name, &templates, &catalog));
+                        let fallback_is_ag = bot_settings
+                            .fallback_models
+                            .iter()
+                            .any(|m| is_antigravity_template(&m.template, &templates, &catalog));
+                        bot_is_ag || default_is_ag || fallback_is_ag
+                    }
+                };
+                if needs_ag_discovery { discover_ag().await } else { None }
+            }
+        };
         policy = match loaded_policy {
             Some(p) => p,
             None => {
@@ -2564,7 +2629,35 @@ mod tests {
             ),
             Some(codex_gpt5.clone())
         );
-        // 2. When Codex is unavailable/out of quota, fall back to Hydrogen Medium (or Neon Medium if Hydrogen unavailable).
+        // 2. When no other cross-provider tier qualifies (e.g. OpenAI author with AG Claude skipped and Codex same-vendor),
+        //    fall back to Hydrogen Medium (or Neon Medium if Hydrogen unavailable).
+        assert_eq!(
+            review_tier_with_guard(
+                Some("openai"),
+                &[agy_sonnet.clone(), codex_gpt5.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                true,
+                Some(&hydrogen),
+            ),
+            Some(Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-hydrogen-medium".into() })
+        );
+        assert_eq!(
+            review_tier_with_guard(
+                Some("openai"),
+                &[agy_sonnet.clone()],
+                &templates,
+                &catalog,
+                &[],
+                false,
+                true,
+                None,
+            ),
+            Some(Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-medium".into() })
+        );
+        // 3. Cross-vendor enforcement: when the author is Google, never fall back to Gemini.
         assert_eq!(
             review_tier_with_guard(
                 Some("google"),
@@ -2576,7 +2669,7 @@ mod tests {
                 true,
                 Some(&hydrogen),
             ),
-            Some(Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-hydrogen-medium".into() })
+            None
         );
         assert_eq!(
             review_tier_with_guard(
@@ -2589,7 +2682,7 @@ mod tests {
                 true,
                 None,
             ),
-            Some(Tier { template: "swarmhub-antigravity".into(), model: "gemini-4-neon-medium".into() })
+            None
         );
 
         // Review helpers are tagged distinctly in the `helpers` table (`is_review = 1`, `review-N` name).
